@@ -53,7 +53,7 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 
 | | |
 |---|---|
-| Order | A call the gateway cannot be reached for **stops the run** (exit 2). Nothing is sent ahead of it; the next start resumes at that call. |
+| Order | A call the gateway cannot be reached for **stops the run** (exit 2). Nothing is sent ahead of it; the next start resumes at that call. (As a service, it waits 20 s and starts again from that call — see **As a Windows service**.) |
 | Nothing twice | Each call goes under the key `wcmirror:<ts>:<pid>:<n>` of its spool line. Sent again, the gateway replays its own answer — same document, same fiscal number. |
 | Progress | `--state`: lines done per spool file and who has the shift open, rewritten after every call. If the file is lost, everything is sent again under the same keys — harmless, see below. |
 | Unfinished line | A last line without its line end is the tee mid-write; it waits for the next pass. |
@@ -137,7 +137,7 @@ is [`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-he
 
 | | |
 |---|---|
-| When | At start; every 30 s from a thread of its own (a call to the gateway may block for minutes); at once after an error; a last time when the run ends by itself, with `stopped: 1`. A killed mirror goes stale. |
+| When | At start; every 30 s from a thread of its own (a call to the gateway may block for minutes); at once after an error; a last time when the run ends by itself or the service is stopped, with `stopped: 1`. A killed mirror goes stale. |
 | How | Written whole to `webcheck-mirror.heartbeat.json.<pid>.tmp` in the same folder, flushed, renamed over the file. A reader never sees half a file. |
 | Never in the way | A failed write is counted (`heartbeat_writes_failed`) and tried again; it never stops the mirror. |
 
@@ -164,7 +164,34 @@ Error kinds (a fixed set):
 
 An error's `text` can carry call identities and file paths; the gateway forwards it only under
 the operator's extended-diagnostics consent. `rss_bytes` is `null` on Windows: reading it needs a
-system call this crate cannot make without `unsafe`, which it forbids.
+system call this crate cannot make without `unsafe`, which it forbids (the one exception is the
+block the service manager's library generates, in `src/service_windows.rs`).
+
+## As a Windows service
+
+In a console window `run --follow` stops when somebody closes the window. On a register PC it
+runs as a Windows service instead: no window, started with Windows (nobody needs to log on),
+started again after a crash, stopped gracefully by the service manager. From an
+administrator's command prompt:
+
+```
+prro-webcheck-mirror service install --name PrroWebCheckMirror ^
+    -- --gateway http://127.0.0.1:18080 ^
+    --state "C:\PRRO Rig\mirror.state.json" --journal "C:\PRRO Rig\mirror.journal.jsonl" ^
+    --fn-map 4001252340=4001601370 --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions" ^
+    "%ProgramData%\PrroWebCheckTee\spool"
+sc start PrroWebCheckMirror
+```
+
+| | |
+|---|---|
+| Install | Everything after `--` is `run`'s arguments, checked exactly as `run` checks them: a set `run` refuses is refused with `run`'s own message and nothing is registered. `--follow` is implied (given or not). Relative paths (`--state`, `--journal`, `--heartbeat-dir`, the spool folder, `--log-dir`) are made full first: a service starts in the Windows system folder. The service runs as LocalSystem, starts with Windows, and after a crash is started again in 60 s, 60 s, then 300 s (the count starts over after a day without one) — the gateway's own settings. It is registered, not started: `sc start NAME`. A name already installed is refused (`service "NAME" is already installed`). The command line it is started with is `prro-webcheck-mirror.exe service run --name NAME --log-dir DIR -- <run's arguments>` (`sc qc NAME` shows it). |
+| Log | No console: what `run` prints — a line per pass that did something, the reason a pass failed — goes to `DIR\webcheck-mirror-service-YYYY-MM-DD.log`, each line after its time (UTC; the file's day is the UTC day). `DIR` is `--log-dir`, by default the folder `logs` beside the journal. The newest 30 of these files are kept; other files in the folder are never touched. As in the console: counts, call identities, file paths and the gateway's error texts — no receipt content. A line that cannot be written is lost; it never stops the mirror. |
+| Gateway down | A pass that fails — the gateway not reached (it may be restarting or being updated), the spool folder not there yet, a file that cannot be read or written — does **not** end the service: the reason goes to the log and to the heartbeat, and 20 s later the pass starts again, from the call it stopped at, under the same key. Order and "nothing twice" hold as in `run`. (In a console, `run` still stops with exit 2.) |
+| Stop | `sc stop NAME` (or the Services list, or the machine shutting down) is seen between two calls: the call in progress is finished and saved first (the state file is rewritten after every call), then the service stops; the heartbeat's last write says `stopped: 1`. Waiting 20 s after a failure, it stops at once. A call to a gateway that does not answer finishes with its retries first (about 10 s); a gateway that takes a connection and never answers holds a call up to 2 minutes per attempt. |
+| Refused at start | If the arguments it was installed with are refused when it starts (another version of the program, a hand-edited command line) or the heartbeat folder cannot be made, the reason goes to the log and the service stops with exit code 2. It is not started again by itself: somebody has to look. |
+| Uninstall | `prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]`: a graceful stop (waiting up to N s, default 90), then the service is removed. A service that does not stop in time is left installed and running — never killed. Not installed: `service "NAME" is not installed`. The state file, the journal, the heartbeat and the logs stay. |
+| By hand | `service run` is for the service manager only: typed in a console it is refused with an explanation. Use `run --follow` in a console. On a system other than Windows a complete `service` command (its arguments accepted) answers one line and exits 2. |
 
 ## What is translated
 
@@ -354,3 +381,34 @@ Shift reconciliation, `reconcile` (2026-12-15, Linux, on the build server):
   (`All.Bablo` under that PC's regional settings: a group separator other than a space makes
   the Z unreadable, which the report says, it does not guess); the real mirror binary in a
   Windows console (the kit was driven with a stub).
+
+The service mode, `service` (2026-12-18, Linux, on the build server):
+
+- 18 tests (`tests/service.rs`, `tests/service_serve.rs`, three in `tests/cli.rs`, one in
+  `src/main.rs`): the `service` command line — the service's own options before `--`, `run`'s
+  after it untouched (a `--name` or a `--` among them included), each refusal named; paths
+  with spaces, a trailing backslash, Cyrillic, quotes and an empty argument come back exactly
+  from the command line the service manager keeps — through a model of windows-service
+  0.8.1's quoting and of Rust's Windows argument parser, each model checked against the cases
+  its library and Microsoft's table pin; `service install` refuses each set `run` refuses, with
+  `run`'s own words; relative paths made full, nothing else changed; the log — a file a day,
+  each line after its time, only the newest kept, other files untouched, a log that cannot be
+  written stops nothing; the loop — a stop during a call ends it after that call (journalled,
+  saved; the next start begins with the next call), a gateway not reached is tried again after
+  the pause under the same key, a stop during the 20 s wait ends it at once, a spool folder
+  that appears later is waited for; refused arguments and a heartbeat folder that cannot be
+  made stop the service with exit code 2 and say why; the whole service against a gateway
+  that is not there — tried again until the stop, the day's log, the heartbeat ending with
+  `stopped: 1`, no receipt content in the log; off Windows each `service` command answers one
+  line, exit 2.
+- Teeth seen: six breakages — the stop not looked at between calls, a plain sleep for the wait
+  after a failure, no `--` in the service's command line, registering before checking,
+  `--heartbeat-dir` not made full, a failed pass ending the loop — each turned its tests red
+  (the last one at first only the loop's tests: the whole-service test did not notice it, and
+  was made to).
+- The Windows-only code (`src/service_windows.rs`, the Windows half of `src/main.rs`) passes
+  clippy with `-D warnings` for `x86_64-pc-windows-gnu`.
+- **Not verified:** the service itself on Windows — install, start, a stop, uninstall, the
+  restart after a crash, a stop at shutdown, a name already installed — has not been run
+  anywhere; nor anything on Vista / 7 (`i686-win7-windows-gnu`). CI's Windows job runs the tests
+  above there, not the service.

@@ -1,15 +1,21 @@
 //! `prro-webcheck-mirror translate …` — show what a recorded day would send to the gateway.
 //! `prro-webcheck-mirror run …`       — send it, and journal what the gateway answered.
 //! `prro-webcheck-mirror reconcile …` — a day's Z reports, WebCheck's beside the gateway's.
+//! `prro-webcheck-mirror service …`   — `run --follow` as a Windows service (install / uninstall / run).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use prro_webcheck_mirror::heartbeat::{self, Heartbeat};
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
-use prro_webcheck_mirror::run::{spool_files, Counts, HttpGateway, Retry, Runner};
+use prro_webcheck_mirror::run::{
+    pass_line, spool_files, Counts, HttpGateway, Retry, Runner, Settings,
+};
+use prro_webcheck_mirror::service;
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
     add_in_equivalent, translate, Config, Outcome, Session, Step,
@@ -21,6 +27,8 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
        prro-webcheck-mirror run --gateway URL --state FILE --journal FILE [--follow] [options] <spool folder>
        prro-webcheck-mirror reconcile --gateway URL --journal FILE [--date YYYY-MM-DD | --last]
                             <webcheck register>=<gateway register> <spool folder>
+       prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
+       prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
              what each recorded call would send to the gateway. Sends nothing.
@@ -32,6 +40,15 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
              the recording): WebCheck's Z (from the recording) beside the gateway's (read-only,
              GET URL/v1/print/<register>?number=<the Z the journal names>), line by line, and
              EQUAL / DIFFERS (n lines). Numbers only - safe to share. Sends nothing.
+  service    Windows only, from an administrator's prompt. install registers `run --follow`
+             with the arguments after `--` as the Windows service NAME: no console window,
+             starts with Windows, started again after a crash; start it with `sc start NAME`,
+             stop it with `sc stop NAME`. Relative paths are made full at install. A gateway
+             that cannot be reached (any pass that fails) is tried again every 20 s instead of
+             ending it. What run prints goes to DIR\\webcheck-mirror-service-YYYY-MM-DD.log
+             (default DIR: `logs` beside the journal; 30 days kept). uninstall stops it
+             gracefully (waiting up to N s, default 90) and removes it; the state file, the
+             journal and the logs stay.
 
 options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
@@ -86,6 +103,7 @@ struct Options {
     paths: Vec<String>,
 }
 
+/// An option that takes a value must also be named in `absolute_run_arguments`.
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         config: Config::new(),
@@ -170,6 +188,7 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Some("translate") => translate_command(&parse(&args[1..])?, out),
         Some("run") => run_command(&parse(&args[1..])?, out),
         Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
+        Some("service") => service_command(&args[1..], out),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -273,7 +292,9 @@ fn translate_command(options: &Options, out: &mut dyn Write) -> Result<(), Strin
     writeln!(out, "{summary}").map_err(|e| e.to_string())
 }
 
-fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+/// `run`'s settings, checked: what `run` refuses to start without. `service install` checks the
+/// same before it registers anything, and `service run` before it follows.
+fn run_settings(options: &Options) -> Result<Settings, String> {
     let missing = |what: &str| format!("run needs {what}\n\n{USAGE}");
     let gateway = options
         .gateway
@@ -296,6 +317,25 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
             "run needs at least one --fn-map PROD=TEST: without it no call is ever sent".to_owned(),
         );
     }
+    Ok(Settings {
+        gateway: gateway.to_owned(),
+        gateway_by_register: options.gateway_by_register.clone(),
+        config: options.config.clone(),
+        folder: PathBuf::from(folder),
+        state: state.to_path_buf(),
+        journal: journal.to_path_buf(),
+        heartbeat_dir: options.heartbeat_dir.clone(),
+    })
+}
+
+fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let settings = run_settings(options)?;
+    let (gateway, state, journal, folder) = (
+        settings.gateway.as_str(),
+        settings.state.as_path(),
+        settings.journal.as_path(),
+        settings.folder.as_path(),
+    );
 
     let mut gateway = options.gateway_by_register.iter().fold(
         HttpGateway::new(gateway, std::time::Duration::from_secs(120)),
@@ -333,14 +373,14 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
 fn run_loop(
     options: &Options,
     gateway: &mut HttpGateway,
-    folder: &str,
+    folder: &Path,
     state: &Path,
     journal: &Path,
     heartbeat: Option<&Heartbeat>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     loop {
-        let files = spool_files(Path::new(folder)).map_err(|e| {
+        let files = spool_files(folder).map_err(|e| {
             if let Some(heartbeat) = heartbeat {
                 heartbeat.error(heartbeat::kind::SPOOL_READ_FAILED, &e.to_string());
             }
@@ -358,16 +398,7 @@ fn run_loop(
         .map_err(|e| e.to_string())?;
         // While following, an idle pass prints nothing; a single pass always reports.
         if counts != Counts::default() || !options.follow {
-            let line = json!({
-                "pass": {
-                    "match": counts.matched,
-                    "diverged": counts.diverged,
-                    "rehearsed": counts.rehearsed,
-                    "not_mirrored": counts.not_mirrored,
-                    "ignored": counts.ignored,
-                    "unreadable_lines": counts.unreadable,
-                }
-            });
+            let line = pass_line(&counts);
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
         }
@@ -410,4 +441,233 @@ fn render(call: &spool::SpoolCall, outcome: &Outcome) -> Value {
         }
     }
     line
+}
+
+// ── service ──────────────────────────────────────────────────────────────────────────────────
+
+/// `service install | uninstall | run` — `run --follow` as a Windows service (src/service.rs).
+fn service_command(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    let command = service::parse(args).map_err(|e| format!("{e}\n\n{USAGE}"))?;
+    match command {
+        service::Command::Install {
+            name,
+            log_dir,
+            run_args,
+        } => {
+            // Refused before anything is registered, exactly as `run` refuses them.
+            run_settings(&parse(&run_args)?)?;
+            // The service starts in the Windows system folder: its paths must not depend on
+            // the folder this command was typed in.
+            let run_args = absolute_run_arguments(&run_args)?;
+            let settings = run_settings(&parse(&run_args)?)?;
+            let log_dir = match log_dir {
+                Some(dir) => std::path::absolute(&dir)
+                    .map_err(|e| format!("--log-dir {}: {e}", dir.display()))?,
+                None => service::default_log_dir(&settings.journal),
+            };
+            let description = format!(
+                "Sends the calls the tee recorded in {} to the PRRO gateway at {} (a test fiscal \
+                 number); journal {}. Log: {}",
+                settings.folder.display(),
+                settings.gateway,
+                settings.journal.display(),
+                log_dir.display()
+            );
+            service_install(
+                &name,
+                service::launch_arguments(&name, &log_dir, &run_args),
+                &description,
+            )?;
+            writeln!(
+                out,
+                "SERVICE_INSTALLED OK name={name} log={}\n\
+                 It starts with Windows. Start it now: sc start {name}",
+                log_dir.display()
+            )
+            .map_err(|e| e.to_string())
+        }
+        service::Command::Uninstall { name, wait } => {
+            service_uninstall(&name, wait)?;
+            writeln!(
+                out,
+                "SERVICE_UNINSTALLED OK name={name}\n\
+                 The state file, the journal and the logs were not touched."
+            )
+            .map_err(|e| e.to_string())
+        }
+        service::Command::Run {
+            name,
+            log_dir,
+            run_args,
+        } => {
+            // Checked here, refused inside the service, where its log can say why: a service
+            // has no console. (`service install` checked the same arguments.)
+            let settings = parse(&run_args).and_then(|options| run_settings(&options));
+            let log_dir = log_dir.or_else(|| {
+                settings
+                    .as_ref()
+                    .ok()
+                    .map(|settings| service::default_log_dir(&settings.journal))
+            });
+            service_run(&name, log_dir, settings)
+        }
+    }
+}
+
+/// `run`'s arguments with every path in them made full (`--state`, `--journal`,
+/// `--heartbeat-dir`, the spool folder): a service starts in the Windows system folder, so a
+/// path relative to the folder `service install` was typed in would point elsewhere. The
+/// arguments have been read by `parse` already, so they hold only its options.
+fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
+    let absolute = |text: &str| -> Result<String, String> {
+        std::path::absolute(text)
+            .map_err(|e| format!("{text}: {e}"))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| format!("{text}: its full path is not valid Unicode"))
+    };
+    let mut made = Vec::with_capacity(args.len());
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--state" | "--journal" | "--heartbeat-dir" => {
+                made.push(arg.clone());
+                if let Some(path) = rest.next() {
+                    made.push(absolute(path)?);
+                }
+            }
+            // `parse`'s other options that take a value: the value as it is.
+            "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
+            | "--gateway-map" => {
+                made.push(arg.clone());
+                made.extend(rest.next().cloned());
+            }
+            flag if flag.starts_with("--") => made.push(arg.clone()),
+            folder => made.push(absolute(folder)?),
+        }
+    }
+    Ok(made)
+}
+
+#[cfg(windows)]
+fn service_install(name: &str, arguments: Vec<OsString>, description: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("where is this program? {e}"))?;
+    prro_webcheck_mirror::service_windows::install(name, &exe, arguments, description)
+}
+
+#[cfg(windows)]
+fn service_uninstall(name: &str, wait: Duration) -> Result<(), String> {
+    prro_webcheck_mirror::service_windows::uninstall(name, wait)
+}
+
+#[cfg(windows)]
+fn service_run(
+    name: &str,
+    log_dir: Option<PathBuf>,
+    settings: Result<Settings, String>,
+) -> Result<(), String> {
+    let service_name = name.to_owned();
+    prro_webcheck_mirror::service_windows::run(name, move |stop| {
+        let log = log_dir
+            .map(|dir| service::DailyLog::new(dir, service::LOG_PREFIX, service::LOG_KEEP_DAYS));
+        let write = |line: &str| {
+            if let Some(log) = &log {
+                log.line(line);
+            }
+        };
+        service::serve(
+            &service_name,
+            settings,
+            &service::Timing::default(),
+            &stop,
+            &write,
+        )
+    })
+}
+
+/// What every `service` command answers where there is no Windows service manager.
+#[cfg(not(windows))]
+const NOT_WINDOWS: &str =
+    "Windows services exist only on Windows; use `prro-webcheck-mirror run --follow` here";
+
+#[cfg(not(windows))]
+fn service_install(_: &str, _: Vec<OsString>, _: &str) -> Result<(), String> {
+    Err(NOT_WINDOWS.to_owned())
+}
+
+#[cfg(not(windows))]
+fn service_uninstall(_: &str, _: Duration) -> Result<(), String> {
+    Err(NOT_WINDOWS.to_owned())
+}
+
+#[cfg(not(windows))]
+fn service_run(_: &str, _: Option<PathBuf>, _: Result<Settings, String>) -> Result<(), String> {
+    Err(NOT_WINDOWS.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn install_makes_the_paths_of_run_full_and_leaves_every_other_argument_as_it_is() {
+        let here = std::env::current_dir().unwrap();
+        let full = |name: &str| here.join(name).to_str().unwrap().to_owned();
+        let already_full = full("already full.json");
+        let given = strings(&[
+            "--follow",
+            "--gateway",
+            "http://127.0.0.1:18080",
+            "--state",
+            "mirror state.json",
+            "--journal",
+            &already_full,
+            "--heartbeat-dir",
+            "companions",
+            "--fn-map",
+            "4000000001=4000162280",
+            "--pay-map",
+            "5=FORM:5",
+            "--cashier-map",
+            "3123456789=3685909053",
+            "--gateway-map",
+            "4000162281=http://127.0.0.1:18081",
+            "--date",
+            "2026-12-17",
+            "--include-refused",
+            "--drop-acquirer-slip",
+            "--summary",
+            "--last",
+            "spool folder",
+        ]);
+        let made = absolute_run_arguments(&given).unwrap();
+
+        let expected: Vec<String> = given
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "mirror state.json" | "companions" | "spool folder" => full(arg),
+                _ => arg.clone(),
+            })
+            .collect();
+        assert_eq!(made, expected);
+        // `run` reads them as it reads the given ones, only with full paths.
+        let settings = run_settings(&parse(&made).unwrap()).unwrap();
+        assert_eq!(settings.state, here.join("mirror state.json"));
+        assert_eq!(settings.journal, here.join("already full.json"));
+        assert_eq!(settings.heartbeat_dir, Some(here.join("companions")));
+        assert_eq!(settings.folder, here.join("spool folder"));
+        assert_eq!(settings.gateway, "http://127.0.0.1:18080");
+        assert_eq!(
+            settings.gateway_by_register["4000162281"],
+            "http://127.0.0.1:18081"
+        );
+        assert_eq!(settings.config.fn_map["4000000001"], "4000162280");
+        assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
+        assert_eq!(settings.config.pay_map[&5], "FORM:5");
+        assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
+    }
 }

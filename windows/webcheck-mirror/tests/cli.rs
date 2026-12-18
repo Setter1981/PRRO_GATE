@@ -782,3 +782,125 @@ fn a_heartbeat_folder_that_cannot_be_made_stops_the_run_before_anything_is_sent(
     assert!(!dir.join("state.json").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ── service ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn service_install_refuses_what_run_refuses_with_runs_own_words_before_anything_is_registered() {
+    let gateway = "http://127.0.0.1:1";
+    let cases: [&[&str]; 6] = [
+        &["--state", "s", "--journal", "j", "--fn-map", "1=2", "spool"],
+        &[
+            "--gateway",
+            gateway,
+            "--journal",
+            "j",
+            "--fn-map",
+            "1=2",
+            "spool",
+        ],
+        &[
+            "--gateway",
+            gateway,
+            "--state",
+            "s",
+            "--journal",
+            "j",
+            "spool",
+        ],
+        &[
+            "--gateway",
+            gateway,
+            "--state",
+            "s",
+            "--journal",
+            "j",
+            "--fn-map",
+            "1=2",
+            "spool",
+            "spool",
+        ],
+        &["--gateway", gateway, "--pay-map", "2=CARD", "spool"],
+        &["--gateway", gateway, "--frobnicate", "spool"],
+    ];
+    let install: &[&str] = &["service", "install", "--name", "M", "--"];
+    for run_args in cases {
+        let as_run = run(&[&["run"][..], run_args].concat());
+        let as_service = run(&[install, run_args].concat());
+        assert_eq!(as_run.status.code(), Some(2), "{run_args:?}");
+        assert_eq!(as_service.status.code(), Some(2), "{run_args:?}");
+        assert!(as_service.stdout.is_empty(), "{run_args:?}");
+        // Exactly what `run` says — not the service manager's (or the platform's) answer.
+        assert_eq!(
+            String::from_utf8_lossy(&as_service.stderr),
+            String::from_utf8_lossy(&as_run.stderr),
+            "{run_args:?}"
+        );
+    }
+}
+
+#[test]
+fn a_service_command_that_is_not_complete_is_refused_with_the_usage_text() {
+    for args in [
+        &["service"][..],
+        &["service", "start", "--name", "M"],
+        &["service", "install", "--", "--follow"],
+        &["service", "install", "--name", "M", "--follow"],
+        &["service", "uninstall", "--name", "two words"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_service_commands_say_in_one_line_that_they_are_for_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let run_args = [
+        "--gateway".to_owned(),
+        "http://127.0.0.1:1".to_owned(),
+        "--state".to_owned(),
+        path("mirror state.json"),
+        "--journal".to_owned(),
+        path("mirror.journal.jsonl"),
+        "--fn-map".to_owned(),
+        "4000000001=4000162280".to_owned(),
+        "--heartbeat-dir".to_owned(),
+        path("companions"),
+        path("spool"),
+    ];
+    let with = |service: &[&str]| -> Vec<String> {
+        service
+            .iter()
+            .map(|a| (*a).to_owned())
+            .chain(run_args.iter().cloned())
+            .collect()
+    };
+    for args in [
+        with(&["service", "install", "--name", "PrroWebCheckMirror", "--"]),
+        with(&["service", "run", "--name", "PrroWebCheckMirror", "--"]),
+        vec![
+            "service".to_owned(),
+            "uninstall".to_owned(),
+            "--name".to_owned(),
+            "PrroWebCheckMirror".to_owned(),
+        ],
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Windows services exist only on Windows; use `prro-webcheck-mirror run --follow` here\n",
+            "{args:?}"
+        );
+    }
+    // Nothing was made: no state, no journal, no heartbeat, no log.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
