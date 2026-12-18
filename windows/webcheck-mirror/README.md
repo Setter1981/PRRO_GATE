@@ -381,3 +381,34 @@ Shift reconciliation, `reconcile` (2026-12-15, Linux, on the build server):
   (`All.Bablo` under that PC's regional settings: a group separator other than a space makes
   the Z unreadable, which the report says, it does not guess); the real mirror binary in a
   Windows console (the kit was driven with a stub).
+
+The service mode, `service` (2026-12-18, Linux, on the build server):
+
+- 18 tests (`tests/service.rs`, `tests/service_serve.rs`, three in `tests/cli.rs`, one in
+  `src/main.rs`): the `service` command line — the service's own options before `--`, `run`'s
+  after it untouched (a `--name` or a `--` among them included), each refusal named; paths
+  with spaces, a trailing backslash, Cyrillic, quotes and an empty argument come back exactly
+  from the command line the service manager keeps — through a model of windows-service
+  0.8.1's quoting and of Rust's Windows argument parser, each model checked against the cases
+  its library and Microsoft's table pin; `service install` refuses each set `run` refuses, with
+  `run`'s own words; relative paths made full, nothing else changed; the log — a file a day,
+  each line after its time, only the newest kept, other files untouched, a log that cannot be
+  written stops nothing; the loop — a stop during a call ends it after that call (journalled,
+  saved; the next start begins with the next call), a gateway not reached is tried again after
+  the pause under the same key, a stop during the 20 s wait ends it at once, a spool folder
+  that appears later is waited for; refused arguments and a heartbeat folder that cannot be
+  made stop the service with exit code 2 and say why; the whole service against a gateway
+  that is not there — tried again until the stop, the day's log, the heartbeat ending with
+  `stopped: 1`, no receipt content in the log; off Windows each `service` command answers one
+  line, exit 2.
+- Teeth seen: six breakages — the stop not looked at between calls, a plain sleep for the wait
+  after a failure, no `--` in the service's command line, registering before checking,
+  `--heartbeat-dir` not made full, a failed pass ending the loop — each turned its tests red
+  (the last one at first only the loop's tests: the whole-service test did not notice it, and
+  was made to).
+- The Windows-only code (`src/service_windows.rs`, the Windows half of `src/main.rs`) passes
+  clippy with `-D warnings` for `x86_64-pc-windows-gnu`.
+- **Not verified:** the service itself on Windows — install, start, a stop, uninstall, the
+  restart after a crash, a stop at shutdown, a name already installed — has not been run
+  anywhere; nor anything on Vista / 7 (`i686-win7-windows-gnu`). CI's Windows job runs the tests
+  above there, not the service.
