@@ -117,6 +117,13 @@ Output: `windows/webcheck-tee/src/bin/Release/net461/PrroWebCheckTee.dll` (.NET 
 AnyCPU — the framework WebCheck itself targets), and the same sources for an old Windows in
 `…/net40/PrroWebCheckTee.dll` (see **Old Windows** below).
 
+**Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
+in the assembly's informational version — the DLL's *product version* in Explorer's file
+properties, and the heartbeat's `version`: `0.1.0+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.1.0+unknown` when built
+without git or outside a checkout (the build does not fail then). The format every site tool
+shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
+
 Tests (any OS):
 
 ```
