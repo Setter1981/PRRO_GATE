@@ -66,7 +66,12 @@ fn the_file_has_the_shape_of_the_contract_and_nothing_else_is_left_in_the_folder
     );
     assert_eq!(file["schema_version"], 1);
     assert_eq!(file["component"], "webcheck-mirror");
-    assert_eq!(file["version"], env!("CARGO_PKG_VERSION"));
+    // The package's version and which build of it (`<version>+<build>`, src/build_info.rs).
+    assert_eq!(file["version"], prro_webcheck_mirror::build_info::VERSION);
+    assert!(file["version"]
+        .as_str()
+        .unwrap()
+        .starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")));
     assert_eq!(file["pid"], std::process::id());
     assert!(is_rfc3339_utc_second(file["started_at"].as_str().unwrap()));
     assert!(is_rfc3339_utc_second(file["updated_at"].as_str().unwrap()));

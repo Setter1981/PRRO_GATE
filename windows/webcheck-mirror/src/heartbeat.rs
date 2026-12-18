@@ -194,6 +194,8 @@ pub struct Host {
     pub os_version: Option<String>,
     /// `x86_64`, `x86`, `aarch64`, … (Rust's `std::env::consts::ARCH`).
     pub arch: &'static str,
+    /// The target triple the program was built for ([`crate::build_info::TARGET`]).
+    pub target: &'static str,
 }
 
 impl Host {
@@ -203,6 +205,7 @@ impl Host {
             os_family: std::env::consts::OS,
             os_version: os_version(),
             arch: std::env::consts::ARCH,
+            target: crate::build_info::TARGET,
         }
     }
 }
@@ -401,7 +404,7 @@ impl Heartbeat {
         let document = Document {
             schema_version: SCHEMA_VERSION,
             component: COMPONENT,
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::build_info::VERSION,
             pid: self.shared.pid,
             started_at: &self.shared.started_at,
             updated_at: rfc3339_utc(SystemTime::now()),

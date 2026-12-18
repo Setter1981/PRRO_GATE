@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
+use prro_webcheck_mirror::build_info;
 use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{
@@ -30,6 +31,7 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
                             <webcheck register>=<gateway register> <spool folder>
        prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
        prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
+       prro-webcheck-mirror --version
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
              what each recorded call would send to the gateway. Sends nothing.
@@ -219,6 +221,13 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Some("run") => run_command(&parse(&args[1..])?, out),
         Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
         Some("service") => service_command(&args[1..], out),
+        Some("--version" | "-V") if args.len() == 1 => writeln!(
+            out,
+            "prro-webcheck-mirror {} {}",
+            build_info::VERSION,
+            build_info::TARGET
+        )
+        .map_err(|e| e.to_string()),
         _ => Err(USAGE.to_owned()),
     }
 }

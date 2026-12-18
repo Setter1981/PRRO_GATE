@@ -472,13 +472,15 @@ pub fn serve_with(
         "closed shifts not compared (--no-reconcile)".to_owned()
     };
     log(&format!(
-        "service {name} started (prro-webcheck-mirror {}): gateway {}, spool {}, state {}, journal {}, {reconciled}, heartbeat detail {}",
+        "service {name} started (prro-webcheck-mirror {}): gateway {}, spool {}, state {}, journal {}, {reconciled}, heartbeat detail {}; build {} {}",
         env!("CARGO_PKG_VERSION"),
         settings.gateway,
         settings.folder.display(),
         settings.state.display(),
         settings.journal.display(),
         options.detail.name(),
+        crate::build_info::VERSION,
+        crate::build_info::TARGET,
     ));
     let code = follow(&settings, options, timing, stop, log);
     log(&format!("service {name} stopped (exit code {code})"));
