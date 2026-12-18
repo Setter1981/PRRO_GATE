@@ -596,7 +596,10 @@ mod tests {
             ..new.clone()
         })
         .unwrap();
-        assert!(!text.contains("build") && !text.contains("target"), "{text}");
+        assert!(
+            !text.contains("build") && !text.contains("target"),
+            "{text}"
+        );
         assert_eq!(
             serde_json::from_str::<Pulse>(&serde_json::to_string(&new).unwrap()).unwrap(),
             new

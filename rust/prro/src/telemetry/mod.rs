@@ -47,12 +47,7 @@ pub const BUILD: &str = env!("PRRO_BUILD_ID");
 pub const TARGET: &str = env!("PRRO_BUILD_TARGET");
 /// What `prro --version` and `prro version` print after `prro `:
 /// `0.1.0+16706dfe (x86_64-pc-windows-msvc)`.
-pub const VERSION_LINE: &str = concat!(
-    env!("PRRO_BUILD_ID"),
-    " (",
-    env!("PRRO_BUILD_TARGET"),
-    ")"
-);
+pub const VERSION_LINE: &str = concat!(env!("PRRO_BUILD_ID"), " (", env!("PRRO_BUILD_TARGET"), ")");
 
 /// `gateway_meta` keys.
 pub const META_INSTALL_ID: &str = "install.id";

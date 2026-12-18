@@ -52,8 +52,18 @@ mod tests {
     fn only_a_hex_commit_of_4_to_40_digits_is_taken() {
         assert_eq!(short_hash("16706dfe\n").as_deref(), Some("16706dfe"));
         assert_eq!(short_hash(" ABCD ").as_deref(), Some("abcd"));
-        assert_eq!(short_hash(&"a".repeat(40)).as_deref(), Some(&*"a".repeat(40)));
-        for bad in ["", "abc", "16706dfz", "fatal: not a git repository", &"a".repeat(41)] {
+        assert_eq!(
+            short_hash(&"a".repeat(40)).as_deref(),
+            Some(&*"a".repeat(40))
+        );
+        let too_long = "a".repeat(41);
+        for bad in [
+            "",
+            "abc",
+            "16706dfz",
+            "fatal: not a git repository",
+            too_long.as_str(),
+        ] {
             assert_eq!(short_hash(bad), None, "{bad:?}");
         }
     }

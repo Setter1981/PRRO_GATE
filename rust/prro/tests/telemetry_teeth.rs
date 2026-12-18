@@ -1507,7 +1507,10 @@ async fn pulses_and_reports_carry_the_build_and_the_target_and_the_version_stays
         assert_eq!(v["version"], bare.as_str(), "{v}");
     }
     let b = build_at(&g, 1, at(1, 0, 0)).await;
-    assert_eq!(b.report.gateway.build.as_deref(), Some(prro::telemetry::BUILD));
+    assert_eq!(
+        b.report.gateway.build.as_deref(),
+        Some(prro::telemetry::BUILD)
+    );
     assert_eq!(
         b.report.gateway.target.as_deref(),
         Some(prro::telemetry::TARGET)
@@ -1527,7 +1530,11 @@ fn a_companion_version_with_a_commit_goes_out_unchanged_and_maria_names_are_ordi
     let long = format!("0.1.0+{}", "a".repeat(70));
     for (component, version, updated) in [
         ("maria304-tap", "0.1.0+16706dfe", "2026-12-09T11:59:30Z"),
-        ("maria304-mirror", "0.1.0+16706dfe.dirty", "2026-12-09T11:00:00Z"),
+        (
+            "maria304-mirror",
+            "0.1.0+16706dfe.dirty",
+            "2026-12-09T11:00:00Z",
+        ),
         ("webcheck-mirror", long.as_str(), "2026-12-09T11:00:00Z"),
         ("webcheck-tee", "0.1.0+unknown", "2026-12-09T11:00:00Z"),
     ] {

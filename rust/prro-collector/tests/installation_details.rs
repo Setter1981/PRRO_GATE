@@ -49,9 +49,12 @@ async fn a_new_build_of_the_same_version_is_a_new_history_entry_and_is_shown() {
     let win64 = "x86_64-pc-windows-msvc";
     let win7 = "i686-win7-windows-gnu";
     let ok = |r: Resp| assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    ok(h
-        .pulse(&built(pulse(ID, 1, Some(c::PulseEvent::Start)), "0.1.0+aaaaaaaa", win64))
-        .await);
+    ok(h.pulse(&built(
+        pulse(ID, 1, Some(c::PulseEvent::Start)),
+        "0.1.0+aaaaaaaa",
+        win64,
+    ))
+    .await);
     assert_eq!(
         current(&h).await,
         (
@@ -61,14 +64,22 @@ async fn a_new_build_of_the_same_version_is_a_new_history_entry_and_is_shown() {
         )
     );
     h.clock.advance(chrono::Duration::minutes(5));
-    ok(h.pulse(&built(pulse(ID, 2, None), "0.1.0+aaaaaaaa", win64)).await);
-    assert_eq!(history(&h).await.len(), 1, "the same build again: one entry");
+    ok(h.pulse(&built(pulse(ID, 2, None), "0.1.0+aaaaaaaa", win64))
+        .await);
+    assert_eq!(
+        history(&h).await.len(),
+        1,
+        "the same build again: one entry"
+    );
 
     // The same version, another build (and the 32-bit one): a new entry.
     h.clock.advance(chrono::Duration::minutes(5));
-    ok(h
-        .pulse(&built(pulse(ID, 1, Some(c::PulseEvent::Start)), "0.1.0+bbbbbbbb", win7))
-        .await);
+    ok(h.pulse(&built(
+        pulse(ID, 1, Some(c::PulseEvent::Start)),
+        "0.1.0+bbbbbbbb",
+        win7,
+    ))
+    .await);
     let mut r = report(ID, 1, "0.1.0");
     r.gateway.build = Some("0.1.0+bbbbbbbb".into());
     r.gateway.target = Some(win7.into());
@@ -100,7 +111,13 @@ async fn a_new_build_of_the_same_version_is_a_new_history_entry_and_is_shown() {
     // The target beside the PC's own operating system.
     let pc = inst.split("<h2>ПК</h2>").nth(1).unwrap();
     let first_table = pc.split("</table>").next().unwrap();
-    for needle in [win7, "windows", "Windows 10 Pro 22H2", "19045.5247", "x86_64"] {
+    for needle in [
+        win7,
+        "windows",
+        "Windows 10 Pro 22H2",
+        "19045.5247",
+        "x86_64",
+    ] {
         assert!(first_table.contains(needle), "{needle} in {first_table}");
     }
     let versions = h.get("/versions", Some(&cookie)).await.body;
@@ -289,7 +306,10 @@ async fn a_database_of_the_first_schema_is_upgraded_in_place_and_keeps_its_rows(
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!((version.as_deref(), build, target), (Some("0.1.0"), None, None));
+    assert_eq!(
+        (version.as_deref(), build, target),
+        (Some("0.1.0"), None, None)
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM registers")
             .fetch_one(&pool)
@@ -298,11 +318,9 @@ async fn a_database_of_the_first_schema_is_upgraded_in_place_and_keeps_its_rows(
         1
     );
     // A delete still cascades into the rebuilt history.
-    assert!(
-        prro_collector::store::delete_installation(&pool, ID)
-            .await
-            .unwrap()
-    );
+    assert!(prro_collector::store::delete_installation(&pool, ID)
+        .await
+        .unwrap());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM installation_versions")
             .fetch_one(&pool)
