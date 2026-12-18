@@ -263,6 +263,11 @@ Heartbeat (2026-12-11):
 - **Not verified:** the heartbeat inside a real 1C process — the timer, `MainModule` and the
   registry read of the Windows version there; `File.Replace` racing a reader on Windows.
 
+Build identity (2026-12-18): **not built and not tested at all** — the build server has no .NET
+SDK. `BuildIdentity.targets`, the heartbeat's reading of the informational version and its test
+were written against the SDK's documented targets and the .NET 4.0 API, unrun. CI (`dotnet build`
+of both frameworks, the tests twice) is the first check; on a PC, the DLL's product version.
+
 **Not verified** — has never been run:
 
 - `install.ps1` without `-DryRun`, and `uninstall.ps1` (they need Administrator and change the
