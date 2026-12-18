@@ -1349,11 +1349,30 @@ fn the_backlog_is_the_spool_lines_not_dealt_with() {
     tap.close();
     std::fs::write(&path, tap.text()).expect("write");
     stand
-        .pass_with(&mut gateway, &[path], &config(), Some(&heartbeat))
+        .pass_with(
+            &mut gateway,
+            std::slice::from_ref(&path),
+            &config(),
+            Some(&heartbeat),
+        )
         .expect("a pass");
     let counters = heartbeat.counters();
     assert_eq!(counters["spool_lines_pending"], 0);
     assert_eq!((counters["match"], counters["passes"]), (1, 2));
+
+    // A closed connection whose last read is a frame cut short by its end: nothing is left
+    // there to deal with — it is not backlog for ever.
+    let mut cut = Tap::new();
+    cut.clock = 200;
+    cut.connect(2);
+    cut.read("c2d", &[0xFD, b'P', b'R']);
+    cut.close();
+    tap.lines.extend(cut.lines);
+    std::fs::write(&path, tap.text()).expect("write");
+    stand
+        .pass_with(&mut gateway, &[path], &config(), Some(&heartbeat))
+        .expect("a pass");
+    assert_eq!(heartbeat.counters()["spool_lines_pending"], 0);
 }
 
 #[test]
