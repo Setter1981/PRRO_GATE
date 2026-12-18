@@ -122,6 +122,39 @@ pub struct Counts {
     pub unreadable: u64,
 }
 
+/// The line `run` prints after a pass.
+pub fn pass_line(counts: &Counts) -> Value {
+    json!({
+        "pass": {
+            "match": counts.matched,
+            "diverged": counts.diverged,
+            "rehearsed": counts.rehearsed,
+            "not_mirrored": counts.not_mirrored,
+            "ignored": counts.ignored,
+            "unreadable_lines": counts.unreadable,
+        }
+    })
+}
+
+/// What `run` is started with, checked (the command line is read in `main.rs`). The service
+/// runs with the same.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// `--gateway`: the address of every register without one of its own.
+    pub gateway: String,
+    /// `--gateway-map`: the gateway's register → its own address.
+    pub gateway_by_register: BTreeMap<String, String>,
+    pub config: Config,
+    /// The spool folder.
+    pub folder: PathBuf,
+    /// `--state`.
+    pub state: PathBuf,
+    /// `--journal`.
+    pub journal: PathBuf,
+    /// `--heartbeat-dir`.
+    pub heartbeat_dir: Option<PathBuf>,
+}
+
 /// One pass over the spool: everything not yet done is translated, sent and journalled.
 pub struct Runner<'a, G: Gateway> {
     pub gateway: &'a mut G,
@@ -149,6 +182,17 @@ impl<G: Gateway> Runner<'_, G> {
 
     /// Process every complete, not yet done line of `files` (in the order given).
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
+        self.pass_unless_stopped(files, &|| false)
+    }
+
+    /// As [`Self::pass`], but `stop_requested` is asked before each line not yet done: once it
+    /// answers `true` the pass ends there, every line before it done and saved, the rest left
+    /// for the next pass (the service's stop).
+    pub fn pass_unless_stopped(
+        &mut self,
+        files: &[PathBuf],
+        stop_requested: &dyn Fn() -> bool,
+    ) -> Result<Counts, Stop> {
         self.beat(|h| h.add(counter::PASSES, 1));
         let mut state =
             load_state(self.state_path).map_err(|e| self.stop(kind::STATE_READ_FAILED, e))?;
@@ -192,6 +236,9 @@ impl<G: Gateway> Runner<'_, G> {
                 line_number += 1;
                 if line_number <= skip {
                     continue;
+                }
+                if stop_requested() {
+                    return Ok(counts);
                 }
                 let line = raw.trim();
                 if !line.is_empty() {

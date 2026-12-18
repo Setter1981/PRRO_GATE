@@ -7,5 +7,8 @@ pub mod decimal;
 pub mod heartbeat;
 pub mod reconcile;
 pub mod run;
+pub mod service;
+#[cfg(windows)]
+pub mod service_windows;
 pub mod spool;
 pub mod translate;
