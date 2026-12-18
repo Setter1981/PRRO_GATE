@@ -790,8 +790,24 @@ fn service_install_refuses_what_run_refuses_with_runs_own_words_before_anything_
     let gateway = "http://127.0.0.1:1";
     let cases: [&[&str]; 6] = [
         &["--state", "s", "--journal", "j", "--fn-map", "1=2", "spool"],
-        &["--gateway", gateway, "--journal", "j", "--fn-map", "1=2", "spool"],
-        &["--gateway", gateway, "--state", "s", "--journal", "j", "spool"],
+        &[
+            "--gateway",
+            gateway,
+            "--journal",
+            "j",
+            "--fn-map",
+            "1=2",
+            "spool",
+        ],
+        &[
+            "--gateway",
+            gateway,
+            "--state",
+            "s",
+            "--journal",
+            "j",
+            "spool",
+        ],
         &[
             "--gateway",
             gateway,

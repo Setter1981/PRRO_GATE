@@ -72,7 +72,14 @@ fn the_service_options_come_before_the_separator_and_everything_after_it_is_runs
         }
     );
     assert_eq!(
-        service::parse(&strings(&["uninstall", "--wait-seconds", "15", "--name", "M"])).unwrap(),
+        service::parse(&strings(&[
+            "uninstall",
+            "--wait-seconds",
+            "15",
+            "--name",
+            "M"
+        ]))
+        .unwrap(),
         Command::Uninstall {
             name: "M".to_owned(),
             wait: Duration::from_secs(15),
@@ -89,9 +96,15 @@ fn a_service_command_that_is_incomplete_or_wrong_is_refused_saying_what_is_wrong
             &["start", "--name", "M"],
             "service start: expected install | uninstall | run",
         ),
-        (&["install", "--", "--follow"], "service install needs --name NAME"),
+        (
+            &["install", "--", "--follow"],
+            "service install needs --name NAME",
+        ),
         (&["uninstall"], "service uninstall needs --name NAME"),
-        (&["install", "--name"], "service install: --name needs a value"),
+        (
+            &["install", "--name"],
+            "service install: --name needs a value",
+        ),
         (
             &["install", "--name", "M"],
             "service install: put `--` between --name NAME and the arguments of `run`",
@@ -99,7 +112,14 @@ fn a_service_command_that_is_incomplete_or_wrong_is_refused_saying_what_is_wrong
         (&["run", "--name", "M"], "service run: put `--`"),
         // `run`'s options without the separator are not taken for the service's.
         (
-            &["install", "--name", "M", "--gateway", "http://127.0.0.1:1", "--"],
+            &[
+                "install",
+                "--name",
+                "M",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--",
+            ],
             "service install: unexpected argument --gateway",
         ),
         (
@@ -321,7 +341,9 @@ fn paths_with_spaces_come_back_from_the_service_command_line_exactly_as_install_
 
 #[test]
 fn the_default_log_folder_is_logs_beside_the_journal() {
-    let journal = std::env::temp_dir().join("rig").join("mirror.journal.jsonl");
+    let journal = std::env::temp_dir()
+        .join("rig")
+        .join("mirror.journal.jsonl");
     assert_eq!(
         service::default_log_dir(&journal),
         std::env::temp_dir().join("rig").join("logs")
@@ -533,7 +555,9 @@ impl Rig {
             heartbeat: None,
             timing,
         }
-        .until_stopped(stop, &|line: &str| log.lock().unwrap().push(line.to_owned()));
+        .until_stopped(stop, &|line: &str| {
+            log.lock().unwrap().push(line.to_owned())
+        });
         log.into_inner().unwrap()
     }
     fn journal_keys(&self) -> Vec<Value> {
@@ -569,7 +593,11 @@ fn a_stop_ends_the_loop_after_the_call_in_progress_with_that_call_journalled_and
 
     let log = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
 
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     // The sale in progress was finished; the next one was not sent.
     assert_eq!(gateway.keys(), [key(1), key(2)]);
     assert_eq!(rig.journal_keys(), [json!(key(1)), json!(key(2))]);
@@ -649,7 +677,11 @@ fn a_stop_while_the_service_waits_after_a_failure_ends_the_wait_at_once() {
     let log = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
 
     stopper.join().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(gateway.keys(), [key(1)]);
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].ends_with("; trying again in 20 s"), "{}", log[0]);

@@ -85,7 +85,11 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
     stopper.join().unwrap();
     assert_eq!(code, 0);
     // The stop came during a 1 s wait: it was not waited out.
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 
     // One file, named by the day (UTC) of the time each of its lines begins with.
     let files: Vec<_> = std::fs::read_dir(&logs)
@@ -94,19 +98,22 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     let text = std::fs::read_to_string(logs.join(&files[0])).unwrap();
-    assert_eq!(files[0], format!("webcheck-mirror-service-{}.log", &text[..10]));
+    assert_eq!(
+        files[0],
+        format!("webcheck-mirror-service-{}.log", &text[..10])
+    );
     assert!(text.lines().all(|l| l.starts_with(&text[..10])), "{text}");
-    let lines: Vec<&str> = text
-        .lines()
-        .map(|l| l.split_once(' ').unwrap().1)
-        .collect();
+    let lines: Vec<&str> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
     assert!(
         lines[0].starts_with(
             "service PrroWebCheckMirror started (prro-webcheck-mirror 0.1.0): gateway http://127.0.0.1:1, spool "
         ),
         "{text}"
     );
-    assert_eq!(*lines.last().unwrap(), "service PrroWebCheckMirror stopped (exit code 0)");
+    assert_eq!(
+        *lines.last().unwrap(),
+        "service PrroWebCheckMirror stopped (exit code 0)"
+    );
     let failures = &lines[1..lines.len() - 1];
     assert!(!failures.is_empty(), "{text}");
     for failure in failures {
@@ -141,7 +148,10 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
     assert_eq!(beat["counters"]["stopped"], 1, "{beat}");
     let errors = beat["last_errors"].as_array().unwrap();
     assert_eq!(errors.len() as u64, passes, "{beat}");
-    assert!(errors.iter().all(|e| e["kind"] == "gateway_unreachable"), "{beat}");
+    assert!(
+        errors.iter().all(|e| e["kind"] == "gateway_unreachable"),
+        "{beat}"
+    );
     // Nothing was sent, so nothing is done: the next start begins with the shift open.
     assert!(!dir.path().join("mirror.state.json").exists());
     assert!(!dir.path().join("mirror.journal.jsonl").exists());
