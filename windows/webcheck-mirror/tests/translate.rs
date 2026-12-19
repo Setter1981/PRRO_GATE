@@ -111,7 +111,11 @@ fn calls_through_webchecks_server_entries_are_ignored_and_leave_the_session_as_i
     session.receipt_mirrored(4242, "GW-1");
     let before = session.clone();
 
-    let receipt = call(7, "Server.FiscalReceipt", &check(&format!("{BREAD}{CASH_12_50}")));
+    let receipt = call(
+        7,
+        "Server.FiscalReceipt",
+        &check(&format!("{BREAD}{CASH_12_50}")),
+    );
     let mut status = call(8, "Server.StatusBarXML", PROD_FN);
     status.ret = Some(format!(
         "<OutputParameters><Parameters Err='0' FN='{PROD_FN}' CheckID='3040412345' Offline='0'/></OutputParameters>"
