@@ -241,7 +241,11 @@ fn parse_line(text: &str) -> Parsed {
         return Parsed::Unreadable;
     };
     // A merged line holds reads `n` .. `n + reads - 1`, the last one read at `ts_last`.
-    let reads = value.get("reads").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let reads = value
+        .get("reads")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
     let last_ts = value.get("ts_last").and_then(Value::as_str).unwrap_or(ts);
     Parsed::Line(
         conn,

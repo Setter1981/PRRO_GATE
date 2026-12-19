@@ -912,7 +912,8 @@ mod tests {
 
     #[test]
     fn a_read_whose_number_is_not_the_next_starts_a_new_line() {
-        for n in [2, 0, 1] {
+        // A read skipped (lost), one numbered before, the same number again.
+        for n in [3, 0, 1] {
             let lines = lines_of(vec![
                 read(5, 1, Dir::C2d, at(0), b"a"),
                 read(5, n, Dir::C2d, at(1), b"b"),

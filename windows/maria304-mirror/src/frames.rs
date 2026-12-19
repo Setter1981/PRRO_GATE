@@ -321,7 +321,10 @@ mod tests {
             assert_eq!(merged.gaps, 0, "closed: {closed}");
             assert_eq!(merged.frames.len(), 5, "closed: {closed}");
             // Dated by the read that completed each frame: the last of its line.
-            assert_eq!((merged.frames[0].n, merged.frames[0].ts.as_str()), (7, "t7"));
+            assert_eq!(
+                (merged.frames[0].n, merged.frames[0].ts.as_str()),
+                (7, "t7")
+            );
         }
     }
 
