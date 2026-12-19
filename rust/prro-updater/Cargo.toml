@@ -20,7 +20,8 @@ path = "src/main.rs"
 test-support = ["prro-release-trust/test-support"]
 
 # Only crates already in the workspace lockfile, declared as `prro` declares them (no new
-# feature that would pull in a crate the lockfile does not have). No async runtime.
+# feature that would pull in a crate the lockfile does not have). No async runtime. (The
+# build-dependency below is the one exception, and it is not linked into the program.)
 [dependencies]
 prro-release-trust = { path = "../prro-release-trust" }
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +30,13 @@ chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "1"
+
+# The one crate this package adds to the lockfile: build.rs embeds the Windows application
+# manifest (`app.manifest`, `asInvoker` — why, in build.rs) with it. Pure Rust, no dependencies
+# of its own; it writes the resource object itself (gnu) or passes LINK.EXE its options (msvc),
+# so neither windres nor rc.exe is needed. Compiled on every host, used only for Windows targets.
+[build-dependencies]
+embed-manifest = "1.5.1"
 
 [dev-dependencies]
 # The tests sign with throwaway keys against a rehearsal root (`TrustRoot::rehearsal`), which

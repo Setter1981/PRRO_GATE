@@ -5,9 +5,11 @@
 //! (`{"v":1,"ts":…,"conn":5,"n":17,"dir":"c2d","hex":"fd55…"}`) or an event
 //! (`{"v":1,"ts":…,"conn":5,"ev":"open","detail":{"peer":…,"device":"HOST:PORT"}}`). `n` orders
 //! the reads of a connection, both directions together; lines of one connection may stand a few
-//! places out of `n` order in the file. A connection may run past midnight into the next day's
-//! file, so files are read in the order given and a connection is kept under the file its first
-//! line is in.
+//! places out of `n` order in the file. The tap's writer merges consecutive small reads of one
+//! direction into one line: `n` is then its first read, `"reads":K` says it holds reads `n` ..
+//! `n + K - 1`, `"ts_last"` is the last one's time, `hex` all their bytes. A connection may run
+//! past midnight into the next day's file, so files are read in the order given and a
+//! connection is kept under the file its first line is in.
 //!
 //! Only complete lines are read: a last line without its line end is the tap in the middle of a
 //! write and waits for the next pass. A complete line that is not a spool line is counted as
@@ -34,12 +36,16 @@ pub enum Dir {
     D2c,
 }
 
-/// One read of one direction.
+/// One read of one direction — or, for a line the tap merged, several consecutive ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
     pub n: u64,
+    /// The last read the line holds: `n`, or more for a merged line.
+    pub last_n: u64,
     pub dir: Dir,
     pub ts: String,
+    /// The last read's time (`ts`, or a merged line's `ts_last`).
+    pub last_ts: String,
     pub bytes: Vec<u8>,
 }
 
@@ -234,12 +240,21 @@ fn parse_line(text: &str) -> Parsed {
     ) else {
         return Parsed::Unreadable;
     };
+    // A merged line holds reads `n` .. `n + reads - 1`, the last one read at `ts_last`.
+    let reads = value
+        .get("reads")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    let last_ts = value.get("ts_last").and_then(Value::as_str).unwrap_or(ts);
     Parsed::Line(
         conn,
         Item::Read(Read {
             n,
+            last_n: n.saturating_add(reads - 1),
             dir,
             ts: ts.to_owned(),
+            last_ts: last_ts.to_owned(),
             bytes,
         }),
     )
@@ -282,5 +297,24 @@ mod tests {
             Parsed::Unreadable
         ));
         assert!(matches!(parse_line("{not json"), Parsed::Unreadable));
+    }
+
+    #[test]
+    fn a_merged_line_holds_its_reads_numbers_and_its_last_time() {
+        let Parsed::Line(5, Item::Read(merged)) = parse_line(
+            r#"{"v":1,"ts":"t1","conn":5,"n":17,"dir":"d2c","hex":"fd4f4b","reads":3,"ts_last":"t3"}"#,
+        ) else {
+            panic!("a merged line is a read");
+        };
+        assert_eq!((merged.n, merged.last_n), (17, 19));
+        assert_eq!((merged.ts.as_str(), merged.last_ts.as_str()), ("t1", "t3"));
+        assert_eq!(merged.bytes, [0xFD, b'O', b'K']);
+        let Parsed::Line(5, Item::Read(single)) =
+            parse_line(r#"{"v":1,"ts":"t1","conn":5,"n":17,"dir":"d2c","hex":"fd"}"#)
+        else {
+            panic!("a line of one read is a read");
+        };
+        assert_eq!((single.n, single.last_n), (17, 17));
+        assert_eq!(single.last_ts, "t1");
     }
 }

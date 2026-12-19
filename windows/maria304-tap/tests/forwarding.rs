@@ -157,7 +157,7 @@ fn reads_are_numbered_in_causal_order_an_answer_after_its_request() {
 
     let lines = spool_lines(spool.path());
     let conn = byte_conns(&lines)[0];
-    let mut reads: Vec<(u64, String, usize)> = lines
+    let mut reads: Vec<(u64, String, usize, u64)> = lines
         .iter()
         .filter(|l| l["conn"].as_u64() == Some(conn) && l.get("hex").is_some())
         .map(|l| {
@@ -165,12 +165,18 @@ fn reads_are_numbered_in_causal_order_an_answer_after_its_request() {
                 l["n"].as_u64().unwrap(),
                 l["dir"].as_str().unwrap().to_owned(),
                 l["hex"].as_str().unwrap().len() / 2,
+                // A line the writer merged holds `reads` reads, numbered on from `n`.
+                l.get("reads").map_or(1, |k| k.as_u64().unwrap()),
             )
         })
         .collect();
     reads.sort_by_key(|r| r.0);
-    // `n` runs 0, 1, 2, … without holes.
-    assert!(reads.iter().enumerate().all(|(i, r)| r.0 == i as u64));
+    // `n` runs 0, 1, 2, … without holes (a merged line standing for the reads it holds).
+    let mut next = 0;
+    for read in &reads {
+        assert_eq!(read.0, next, "a hole before read {}", read.0);
+        next += read.3;
+    }
     // Every answer byte is numbered after the whole of the request it answers.
     let cumulative = |sizes: &[Vec<u8>]| -> Vec<usize> {
         sizes
@@ -184,7 +190,7 @@ fn reads_are_numbered_in_causal_order_an_answer_after_its_request() {
     let request_ends = cumulative(&requests);
     let answer_ends = cumulative(&answers);
     let (mut up, mut down) = (0usize, 0usize);
-    for (n, dir, len) in reads {
+    for (n, dir, len, _) in reads {
         if dir == "c2d" {
             up += len;
         } else {
