@@ -1,6 +1,6 @@
 [package]
 name = "tls-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Stand tool: lets a client that speaks at most TLS 1.2 reach the tax service's TEST server (TLS 1.3 only); TLS 1.3 clients pass through untouched"
 publish = false

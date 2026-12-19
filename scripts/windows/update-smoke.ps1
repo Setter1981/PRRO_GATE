@@ -36,7 +36,8 @@
   Path to rust/prro/etc/prro.example.toml.
 
 .PARAMETER NewVersion
-  The version NewExe reports. Default 0.1.1.
+  The version NewExe reports. Default 0.2.1 (the patch number of rust/prro/Cargo.toml
+  raised by one; CI passes it explicitly).
 
 .PARAMETER Target
   The target triple both builds were made for. Default x86_64-pc-windows-gnu.
@@ -53,7 +54,7 @@ param(
     [Parameter(Mandatory = $true)][string]$NewExe,
     [Parameter(Mandatory = $true)][string]$SignExe,
     [Parameter(Mandatory = $true)][string]$ExampleConfig,
-    [string]$NewVersion = '0.1.1',
+    [string]$NewVersion = '0.2.1',
     [string]$Target = 'x86_64-pc-windows-gnu',
     [int]$Port = 18090,
     [int]$HttpPort = 18091,

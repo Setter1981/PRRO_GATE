@@ -14,7 +14,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Print the exact build and the target it was built for, and exit:
-    /// `prro 0.1.0+16706dfe (x86_64-pc-windows-msvc)`.
+    /// `prro 0.2.0+16706dfe (x86_64-pc-windows-msvc)`.
     Version,
     /// Apply DB migrations (via App::boot) and exit.
     Migrate {
