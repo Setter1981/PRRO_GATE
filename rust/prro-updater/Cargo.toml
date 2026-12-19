@@ -6,7 +6,10 @@ version = "0.2.0"
 edition = "2021"
 description = "The update service (slice K2: look, touch no program): verifies a signed kit manifest, keeps the local records of what is installed where, and compares the installed files with what the kit lists. Depends on prro-release-trust, never on prro."
 publish = false
-autobins = false
+
+[[bin]]
+name = "prro-updater"
+path = "src/main.rs"
 
 [features]
 # Test builds only: the shared crate's rehearsal trust root (`PRRO_TEST_RELEASE_ROOT`, throwaway

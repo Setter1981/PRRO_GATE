@@ -7,12 +7,22 @@
 //! **This build is slice K2: it looks and touches no program.** It reads a signed kit manifest
 //! ([`kit`]) — the signatures over the exact bytes first, two distinct keys of the trust root
 //! (the shared root's threshold; there is no build that accepts one) — compares the serial
-//! with this PC's floors ([`serial`]), and the release tool writes and signs kit manifests
-//! with the same parser ([`release`]).
+//! with this PC's floors ([`serial`]), keeps the local records of where each program is
+//! installed ([`record`]) and compares the installed files' SHA-256 with what the kit lists
+//! ([`plan`]); `prro-updater status | register | forget | list` ([`cli`]). The release tool
+//! writes and signs kit manifests with the same parser ([`release`]).
+//!
+//! What it writes, exactly: record files in its own state folder, by `register` and `forget`.
+//! It replaces, stops and starts no program, installs nothing and fetches nothing.
 
+pub mod cli;
+pub mod config;
 pub mod json;
 pub mod kit;
 pub mod names;
+pub mod plan;
+pub mod platform;
+pub mod record;
 pub mod release;
 pub mod serial;
 
