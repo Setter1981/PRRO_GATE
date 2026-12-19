@@ -127,8 +127,8 @@ impl Stream {
         self.bytes.extend_from_slice(&read.bytes);
         self.segments.push_back(Segment {
             len: read.bytes.len(),
-            n: read.n,
-            ts: read.ts.clone(),
+            n: read.last_n,
+            ts: read.last_ts.clone(),
         });
     }
 
