@@ -489,6 +489,12 @@ impl UpdateController {
         if audited_already {
             return;
         }
+        tracing::info!(
+            target: "prro::update",
+            "second signature of {} (reported only; this build does not require it): {}",
+            release.version,
+            result.in_words()
+        );
         let Some(pool) = self.audit_pool() else {
             return;
         };
