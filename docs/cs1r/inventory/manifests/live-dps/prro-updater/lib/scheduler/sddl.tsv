@@ -1,0 +1,10 @@
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::a_missing_or_null_dacl_is_everybody	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::a_read_only_entry_of_users_still_protects	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::a_write_entry_of_another_account_does_not_protect	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::deny_entries_neither_protect_nor_count	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::every_right_reads_as_its_access_mask_bits	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::hex_masks_count_by_their_bits	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::system_and_administrators_by_alias_or_sid	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::system_and_administrators_only	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::the_owner_is_reported_as_written	false
+live-dps	prro-updater	prro-updater	scheduler::sddl::tests::unknown_syntax_is_an_error_never_protected	false

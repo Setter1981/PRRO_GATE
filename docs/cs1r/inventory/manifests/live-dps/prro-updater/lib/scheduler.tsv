@@ -1,0 +1,14 @@
+live-dps	prro-updater	prro-updater	scheduler::tests::a_definition_that_is_not_our_jobs_shape_is_an_error	false
+live-dps	prro-updater	prro-updater	scheduler::tests::a_job_that_cannot_be_registered_exactly_is_refused	false
+live-dps	prro-updater	prro-updater	scheduler::tests::an_unsupported_platform_says_so_for_every_call	false
+live-dps	prro-updater	prro-updater	scheduler::tests::arguments_survive_windows_command_line_splitting	false
+live-dps	prro-updater	prro-updater	scheduler::tests::both_triggers_must_be_there_enabled_and_unending	false
+live-dps	prro-updater	prro-updater	scheduler::tests::enabled_and_the_principal_are_read_as_written	false
+live-dps	prro-updater	prro-updater	scheduler::tests::errors_show_the_code_and_never_need_the_text	false
+live-dps	prro-updater	prro-updater	scheduler::tests::protection_is_system_and_administrators_only	false
+live-dps	prro-updater	prro-updater	scheduler::tests::the_account_is_judged_by_the_user_id_only	false
+live-dps	prro-updater	prro-updater	scheduler::tests::the_program_compares_without_case_and_quotes_the_arguments_exactly	false
+live-dps	prro-updater	prro-updater	scheduler::tests::the_task_definition_is_the_proven_shape	false
+live-dps	prro-updater	prro-updater	scheduler::tests::the_task_definition_reads_back_and_is_judged_proven	false
+live-dps	prro-updater	prro-updater	scheduler::tests::the_vista_answer_reads	false
+live-dps	prro-updater	prro-updater	scheduler::tests::unknown_elements_and_prefixes_do_not_matter	false
