@@ -270,7 +270,7 @@ impl Run {
                 n: self.n,
                 dir: self.dir,
                 at: self.at,
-                last_at: self.last_at,
+                last_at: self.at,
                 reads: self.last_n - self.n + 1,
                 bytes: self.bytes,
             }
@@ -529,6 +529,9 @@ fn write_loop(
                 out.tick(stats);
             }
             Err(RecvTimeoutError::Timeout) => {
+                if let Some(run) = merger.take() {
+                    write_item(&run, &mut out, stats);
+                }
                 out.tick(stats);
             }
             Err(RecvTimeoutError::Disconnected) => break,
