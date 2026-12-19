@@ -15,6 +15,9 @@ register later (slices M1a / M3); the tap itself talks to nothing else.
 It sits in the path of a PRODUCTION register: if it is down, 1C cannot reach the device.
 Everything below is built around that.
 
+A register on a COM port is recorded in the same way through a pair of virtual COM ports:
+see [Serial mode](#serial-mode-a-register-on-a-com-port).
+
 ## What it guarantees
 
 | | |
@@ -28,6 +31,7 @@ Everything below is built around that.
 | The listener recovers | 10 failed accepts in a row close the listening socket and bind it again (`listener_reset`); while it cannot be bound the tap retries every 2 s and the heartbeat says `listening: null` with the reason. |
 | Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
 | Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
+| Serial mode | Every line above holds there too, with ports for sockets; what differs is in [Serial mode](#serial-mode-a-register-on-a-com-port). |
 
 ## On the register PC
 
@@ -66,11 +70,16 @@ only. Do not copy it into this repository, a ticket or a chat. One tap per spool
 
 ```
 maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N] [--heartbeat-dir DIR]
+maria304-tap run --listen-serial COMx --device-serial COMy --spool DIR [SERIAL LINE] [--heartbeat-dir DIR]
 maria304-tap status --spool DIR [--json]          exit 0 = alive, 3 = not running
 maria304-tap frames --spool FILE [--spool FILE …] [--json]
 maria304-tap service install --device HOST:PORT --spool DIR [--listen …] [--connect-timeout-ms N] [--heartbeat-dir DIR] [--name NAME]
+maria304-tap service install --listen-serial COMx --device-serial COMy --spool DIR [SERIAL LINE] [--heartbeat-dir DIR] [--name NAME]
 maria304-tap service uninstall [--name NAME]
 maria304-tap --version
+
+SERIAL LINE: [--serial-rate N] [--serial-data-bits 5|6|7|8] [--serial-parity none|odd|even|mark|space] [--serial-stop-bits 1|1.5|2]
+             default 115200, 8 data bits, EVEN parity, 2 stop bits (`115200 8E2`)
 ```
 
 `--version` says which build this is and what it was built for:
@@ -103,7 +112,8 @@ it, `#conn`, direction, the 4-letter command, the CRC verdict (`ok`, `bad`, `non
 before `CSIN1` —, `redacted` — the hidden password), the rest of the payload as CP866 text and
 as hex. Also `junk` (bytes outside any frame), `truncated` (a frame cut by the end of the
 connection), `gap` (reads missing from the spool: the streams restart there), and the spool's
-events. `--json`: one object per line with the same fields.
+events. `--json`: one object per line with the same fields. What a serial exchange adds —
+`probe`, `empty`, `unparsed`, `binary` — is in [Serial mode](#frames-of-a-serial-exchange).
 
 ## The spool
 
@@ -142,8 +152,9 @@ own fields:
 | `device`, `spool` | as configured |
 | `heartbeat_copy` | the `--heartbeat-dir` folder, or `null` |
 | `connected`, `current_conn` | 1C connected now, and its connection number |
-| `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`, `heartbeat_copy_writes_failed`; gauges `connected`, `stopped` |
-| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed`, `heartbeat_copy_failed` (once per run of failures) |
+| `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`, `heartbeat_copy_writes_failed`; serial mode: `breaks`, `parity_errors`, `framing_errors`, `overruns`, `line_changes`, `ports_lost`, `port_open_failures`, `bytes_discarded` (0 in the TCP mode); gauges `connected`, `stopped` |
+| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed`, `heartbeat_copy_failed` (once per run of failures); serial mode: `port_unavailable` (once per run of failures), `port_lost` |
+| `mode`, `serial` | `tcp` or `serial`; in the serial mode the ports and their state ([Serial mode](#what-is-recorded)), else `null` |
 
 **For the gateway: `--heartbeat-dir DIR`.** The gateway reads companions' heartbeats in one
 folder (on Windows `%ProgramData%\PrroWebCheckTee\companions`), not in the tap's spool. With
@@ -159,7 +170,9 @@ of the second. Without the option nothing is written anywhere else.
 
 A standalone crate (own `Cargo.lock`, not in the `rust/` workspace; toolchain pinned as the
 gateway's). Dependencies: `chrono` (local time zone), `ctrlc` (Ctrl+C / SIGTERM),
-`serde_json`, and on Windows `windows-service` (the same crate the gateway's service uses).
+`serde_json`, and on Windows `windows-service` (the same crate the gateway's service uses) and
+`windows-sys` for the COM port (not a new crate: the version `windows-service`, `ctrlc` and
+`tempfile` already bring in, with the features of the comm API added).
 
 ```
 cargo test --locked                                                   # Linux: real loopback sockets
@@ -167,7 +180,8 @@ cargo build --release --locked --target x86_64-pc-windows-msvc       # on Window
 cargo build --release --locked --target x86_64-pc-windows-gnu        # from Linux with mingw-w64
 ```
 
-No Unix-only API outside `cfg`; the Windows-only service module is `cfg(windows)`. CI
+No Unix-only API outside `cfg`; the Windows-only service and COM-port modules are
+`cfg(windows)`. CI
 (`.github/workflows/maria304-tap.yml`) runs fmt, clippy and the tests on Linux and Windows.
 
 The kit's `windows/setup/build.sh` packages it: `maria304-tap.exe` (taken from `$TAP_EXE`, or
@@ -236,3 +250,178 @@ Known behaviour, left as it is for now:
 - **A device silent longer than the grace after 1C half-closed** is cut: the grace restarts
   with every forwarded byte, not while nothing moves. (The DLL is not known to half-close at
   all.)
+
+## Serial mode: a register on a COM port
+
+```
+1C ──► vendor's library ──► COM10 ═══ com0com pair ═══ COM11 ──► maria304-tap ──► COM1 ──► Maria-304
+                                                                     │
+                                                                     └─► spool\frames-YYYYMMDD.jsonl
+```
+
+**Why com0com.** Windows has no way to put a program between an application and a COM port.
+com0com is a virtual null-modem driver: it makes a PAIR of ports wired to each other — what is
+written to one is read from the other, and the control lines are crossed (with its default
+wiring: DTR → the other end's DSR and DCD, RTS → its CTS). The library is pointed at one end
+(`COM10`) as if it were the register's port; the tap opens the other end (`--listen-serial
+COM11`, "the client side") and the real port (`--device-serial COM1`, "the device side") and
+relays between them. The tap installs nothing: com0com is installed by the operator (e.g. its
+`setupc install PortName=COM10 PortName=COM11`, default pin settings — not tried here).
+
+```
+maria304-tap run --listen-serial COM11 --device-serial COM1 --spool C:\ProgramData\PrroMaria304Tap\spool
+maria304-tap service install --listen-serial COM11 --device-serial COM1 --spool C:\ProgramData\PrroMaria304Tap\spool [--heartbeat-dir DIR]
+```
+
+The line is `115200 8E2` unless `--serial-rate`, `--serial-data-bits`, `--serial-parity`,
+`--serial-stop-bits` say otherwise (both ports are opened with it; com0com ignores it). Mixing
+the TCP options (`--listen`, `--device`, `--connect-timeout-ms`) with the serial ones is refused.
+Ports are `COM1` .. `COM255`; the tap opens every port as `\\.\COMn` (the only form in which
+ports above `COM9` open). The serial mode exists on Windows only (elsewhere `run` refuses it).
+The kit's scripts (`maria-tap-on.cmd` …) know only the TCP mode: in the serial mode the service
+is installed by hand from an administrator's prompt, and the spool folder's rights must be
+closed by hand too (see "The spool holds real receipts").
+
+**Switching the library:** in 1C's register settings, its port becomes `COM10` (the other end
+of the pair) instead of `COM1`.
+
+**Rollback — NOT just repointing.** While the tap runs it holds `COM1` open, and Windows lets one
+program at a time open a COM port: a library pointed back at `COM1` cannot open it then. And the
+service starts with Windows: after a reboot it would take `COM1` before the library. So:
+stop and remove the tap first (`maria304-tap service uninstall`, from an administrator's
+prompt), THEN point the library back at `COM1`. A tap that is still running while the library
+holds `COM1` only says "in use" every 2 s and touches nothing.
+
+### What the tap does with the two ports
+
+| | |
+|---|---|
+| Bytes | Each read is written to the other port at once: a read returns as soon as ANY byte has arrived (Windows: `ReadIntervalTimeout = ReadTotalTimeoutMultiplier = MAXDWORD`, constant 200 ms) and is never held to fill a buffer. The handles are overlapped, so a read waiting on one direction never holds up the other direction's write. No flow control of any kind (no RTS/CTS, DTR/DSR, XON/XOFF), NUL bytes kept, `fAbortOnError` off. Nothing is ever sent on the tap's own initiative. |
+| Control lines | Relayed, never invented: a port's DTR follows the other port's DSR, its RTS the other's CTS. So the register gets the library's DTR and RTS, and the library sees the register's own CTS (and its DSR as DSR and DCD). Waited for as events (`WaitCommEvent`, `EV_CTS \| EV_DSR \| EV_RLSD \| EV_RING \| EV_BREAK \| EV_ERR`), with a look every 250 ms anyway. When both ports are open (a "link"), each side's lines are copied to the other BEFORE any byte moves. The register's DCD and RING are recorded, not relayed (there is no output for them). A BREAK is recorded, not relayed. |
+| Line errors | BREAK, parity, framing and overrun are counted (heartbeat) and recorded (`line_error`); they never stop the relay. Windows reports each kind at most once per check, so several between two checks count once. |
+| Ports kept | Each port is opened once and kept. One that cannot be opened (in use, missing) is tried again every 2 s, the heartbeat saying why (`serial.device.error`); recorded once per run of failures (`port_unavailable`). One that fails while open (an adapter pulled, a driver error) is counted (`ports_lost`), recorded (`port_lost`, and the link's `ports_closed`), closed and opened again when it can be; the OTHER port stays open, its outputs set low (they showed the lost port's lines). What arrives at a port while the other is missing is thrown away when the link comes back — counted (`bytes_discarded`), never forwarded late. |
+| "1C connected" | The library holding its end of the pair open: com0com raises DSR and DCD at the tap's end when the other end is open with DTR on. It drives the `connected` gauge, `current_conn` and the `open` / `close` events — nothing else: bytes and lines are relayed whatever it says. |
+| Recording | Exactly the TCP mode's: the bytes go on first, the copy goes to the same bounded queue with a non-blocking offer; a full queue, a failing disk, a hung or panicking writer cost records, never bytes. The cashier's password is hidden the same way. |
+| Stop | As in the TCP mode, every wait bounded: the link's threads get 1 s, one stuck in a driver is left behind (`detached`); DTR and RTS are set low on both ports and both are closed (a port a stuck thread still holds closes when that thread ends). |
+
+### What is recorded
+
+The same spool, heartbeat, `status`, `frames` and `--heartbeat-dir` as the TCP mode. A **link**
+— both ports open — is one `conn`; `n` counts its reads AND its events (line changes are part of
+the wire), so they stand in order:
+
+```json
+{"v":1,"ts":"…","conn":4,"n":0,"ev":"ports_open","detail":{"listen_port":"COM11","device_port":"COM1","settings":"115200 8E2","client":{"cts":false,"dsr":true,"dcd":true,"ring":false},"device":{…},"set":{"client":{"dtr":true,"rts":true},"device":{"dtr":true,"rts":false}},"discarded":{"client":0,"device":0}}}
+{"v":1,"ts":"…","conn":4,"n":1,"ev":"open","detail":{"peer":"COM11","device":"COM1","seen_as":"DSR/DCD on"}}
+{"v":1,"ts":"…","conn":4,"n":2,"dir":"c2d","hex":"55"}
+{"v":1,"ts":"…","conn":4,"n":5,"ev":"lines","detail":{"side":"device","port":"COM1","cts":true,"dsr":true,"dcd":false,"ring":false,"set":{"port":"COM11","dtr":true,"rts":true}}}
+```
+
+- `c2d` = from the library's end (COM11) to the register (COM1); `d2c` the other way. `ts` is
+  taken when the bytes were read.
+- Link events: `ports_open` (each side's lines, the outputs set from them, stale bytes thrown
+  away), `lines` (`side`, the four input lines, `set`: the other port's DTR/RTS, or `null` when
+  only DCD or RING changed), `line_error` (`breaks`, `parity`, `framing`, `overrun`), `open` /
+  `close` (the library opening / closing its end; `close` has the bytes of that session),
+  `ports_closed` (`reason` `stop` / `client_error` / `device_error` / `tap_error`, the threads'
+  `ends`, `detached`, the link's bytes).
+- The tap's own (`conn` 0): `start` (with `mode` and `settings`), `stop`, `port_open`,
+  `port_unavailable`, `port_lost`.
+- A line change and a byte seen within a millisecond of each other by two threads can stand in
+  either order.
+
+Heartbeat: `mode: "serial"`; `listen` / `device` are the two ports; `listening` is the tap's
+end while it is open; `serial` = `{"settings", "client": {"port", "open", "error", "lines",
+"outputs"}, "device": {…}}`; the serial counters above. `status` adds `mode:`, `ports:`
+(open, or why not), `lines:`, `line errors:` and `port trouble:`.
+
+### Frames of a serial exchange
+
+`frames` reads a serial spool as a TCP one, plus:
+
+- `probe` — a `0x55` from the library where a frame could start: its own item, never glued to
+  junk or to the next frame, nor taken as the previous frame's CRC. A probe starts the
+  library's session over: CRC is off both ways until its `CSIN1`.
+- the register's `READY` answering a probe has no CRC: its next bytes are left for what follows.
+- `empty` — `0xFD 0x01 0xFE`, a packet with nothing in it (a CRC after it only when it checks
+  out).
+- `unparsed` — `0xFD` … a `0xFE` one to five bytes later, too early for any frame: shown as it
+  is, with its offset in the direction's stream; the frame after it is read normally.
+- `binary` — after the register answers with an `LBMP` or `LFNT` frame (a logo, a font), the
+  library's bytes up to the register's next bytes: one item of N bytes, never read as frames.
+- numbered events stand among the frames by their `n`, and count in the hole detection.
+
+A link lasts as long as both ports stay open — weeks — and so spans many day files: give
+`frames` the days in order (`--spool frames-20261218.jsonl --spool frames-20261219.jsonl`). A
+later day read alone starts with a `gap` line (the link's earlier reads are in the earlier
+files) and its first frame may be cut.
+
+Not known, so not guessed: what the payload of `LBMP` / `LFNT` and of their answers means, how
+long the raw data is (the register's next bytes are taken as its end — if it answers in the
+middle of an upload, the rest reads as frames/junk), what an empty packet means and whether it
+carries a CRC, the layout of a short packet.
+
+### Verified / not verified (serial mode)
+
+Verified on Linux (the build server), against the in-memory port the relay sees through the
+same trait as the Windows port (`src/serial/mem.rs`): every byte value both ways (`0x00`,
+`0x55`, `0xFF` included) in random pieces, both directions at once, unchanged and in order; the
+spool reassembling to exactly those bytes; one byte passed on without waiting for more (reads
+that would otherwise wait ten minutes); request/answer numbering; the lines copied both ways
+before any byte at a link's start; each line change relayed (DTR from DSR, RTS from CTS, both
+ways) without waiting for the poll (a ten-minute poll); DCD-only changes recorded, not relayed;
+`connected` and `open` / `close` from DSR/DCD, bytes passing whatever they say; breaks and line
+errors counted and recorded with the relay going on; a register port missing at the start
+(retried, the reason in the heartbeat, recorded once, the virtual port opened once), then
+plugged; each port vanishing mid-run and coming back with the other kept open (its outputs
+low); a 1 s-per-record writer, a writer hung at its disk write and a panicking writer leaving
+bytes and lines untouched; a stop leaving both ports closed with DTR/RTS low; a stop not
+waiting for a port whose driver never returns; the heartbeat and `status`; the password hidden;
+a recorded exchange read back by `frames`; the command line (defaults, every option, the
+service's arguments read back, every refusal); the COM name mapping, the Windows read and write
+timeouts and the DCB flag word (as plain numbers).
+
+Teeth checked (2026-12-19, on the build server), each mutation turning its test red and the
+restore green: the relay holding bytes until it has two (the single-byte test); NUL bytes
+dropped (transparency); `fNull` set in the DCB, the read-timeout multiplier zeroed (the Windows
+parameters); RTS taken from DSR (line relay); a watcher that only polls (the ten-minute-tick
+test); no initial copy to the register (lines before bytes); a blocking spool offer (slow
+spool: 30 round trips took 66 s); the relay giving up after a lost port, both ports closed on
+any failure (the vanish test); a port tried once only (the missing-port test); a stop waiting
+for every thread (the hung-driver test); DTR/RTS not lowered at the stop; `COM10` opened
+without `\\.\`; in `frames`: probes as junk again, a probe taken for a CRC, `READY` after a
+probe judged by the old CRC state, `LBMP` data read as frames, the short-packet rule off; the
+password scanner removed (the serial password test).
+
+The Windows port (`src/serial/windows.rs`) **has never run** — not against a real COM port,
+not against com0com, not under any emulator. It compiles and links: clippy of every target for
+`x86_64-pc-windows-gnu`, and the release build for 32-bit old Windows (`i686-win7-windows-gnu`,
+`-Zbuild-std`: no import that Vista lacks; the comm imports are `CreateFileW`, `ReadFile`,
+`WriteFile`, `GetOverlappedResult`, `CancelIoEx` (the newest, Vista), `SetupComm`,
+`GetCommState`, `SetCommState`, `SetCommTimeouts`, `SetCommMask`, `WaitCommEvent`,
+`GetCommModemStatus`, `EscapeCommFunction`, `ClearCommError`, `PurgeComm`, `CreateEventW`,
+`ResetEvent`, `WaitForSingleObject`, `CloseHandle`). A Windows-only test (a COM port that does
+not exist is reported, the tap keeps trying) runs on the `windows-latest` CI only and has not
+run yet.
+
+**Not verified** — never run:
+
+- the Win32 port itself: whether com0com reports the far end's DTR/RTS as DSR/DCD/CTS and fires
+  `WaitCommEvent` for them as assumed; the latency through the tap (the library waits 50 ms for
+  CTS after raising DTR, 2 s for a probe's answer, and expects a byte every 3 s); whether opening
+  the real port pulses DTR/RTS before `SetCommState` sets them (a driver may raise them at open);
+  what a pulled USB adapter's driver returns (an error, or endless timeouts — then the loss is
+  seen only when a call fails); `CancelIoEx` waking every pending call at the stop; what
+  com0com does with bytes the register sends while the library does not hold its end (dropped
+  at once, or a write that times out — which the tap would take for a lost port and reopen);
+- the library through the tap at all, a real Maria-304 on a real port, the line format
+  `115200 8E2` (taken from the task, not read off a device);
+- the service in the serial mode (install, start, stop, restart), and the kit scripts (TCP only).
+
+Known behaviour, left as it is for now:
+
+- **The tap holds the real port.** Repointing the library alone is not a rollback (above).
+- **No relay while a port is missing.** Both must be open for a link; while one is missing the
+  library sees no CTS/DSR/DCD from the register (as with no register connected) and bytes
+  arriving at the other port are thrown away when the link comes back.
+- **BREAK is not relayed**, only recorded; DCD and RING likewise.
