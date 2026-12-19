@@ -1,3 +1,4 @@
+test-support	prro	prro::example/update_sign	tests::a_kit_manifest_is_not_a_gateway_release_manifest	false
 test-support	prro	prro::example/update_sign	tests::countersign_ends_an_unended_last_line_first	false
 test-support	prro	prro::example/update_sign	tests::countersign_refuses_a_broken_signature_file_a_full_one_and_a_non_manifest	false
 test-support	prro	prro::example/update_sign	tests::keygen_points_to_the_trust_root_not_to_release_public_keys	false

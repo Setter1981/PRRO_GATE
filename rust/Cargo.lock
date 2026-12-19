@@ -2290,6 +2290,20 @@ name = "prro-testkit"
 version = "0.1.0"
 
 [[package]]
+name = "prro-updater"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "prro-release-trust",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "prro_crypto"
 version = "0.1.0-alpha.1"
 dependencies = [

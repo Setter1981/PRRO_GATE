@@ -48,8 +48,8 @@ jobs:
         # in CS-1R R1.3 (contract §12 member×dimension matrix) — every workspace
         # member now carries a fmt leg, no silent blanks. prro-print (receipt layout,
         # slice L) joined with its first commit; prro-release-trust (the self-update's trust
-        # check, moved out of prro, slice K1) too.
-        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -p prro-release-trust -- --check
+        # check, moved out of prro, slice K1) too; and prro-updater (the update service, K2).
+        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -p prro-release-trust -p prro-updater -- --check
       - name: cargo clippy (-D warnings, crate-scoped)
         working-directory: rust
         # --features test-support: builds the integration test targets
@@ -110,3 +110,10 @@ jobs:
         # self-update's trust check and download, moved out of prro (slice K1) — `-p prro
         # --no-deps` above no longer lints that code, so it is linted here.
         run: cargo clippy -p prro-print -p prro-release-trust --all-targets --no-deps --locked -- -D warnings
+
+      - name: cargo clippy prro-updater (-D warnings)
+        working-directory: rust
+        # The update service (slice K2). A leg of its own: `--all-targets` builds its tests,
+        # which switch on prro-release-trust's `test-support` (a dev-dependency feature); in the
+        # leg above that would change which of the shared crate's cfg-gated code is linted.
+        run: cargo clippy -p prro-updater --all-targets --no-deps --locked -- -D warnings

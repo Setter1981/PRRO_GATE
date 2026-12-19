@@ -1,0 +1,38 @@
+[package]
+name = "prro-updater"
+# One number for the whole shipped set of programs (0.2.0, #573); the update service is one of
+# them.
+version = "0.2.0"
+edition = "2021"
+description = "The update service (slice K2: look, touch no program): verifies a signed kit manifest, keeps the local records of what is installed where, and compares the installed files with what the kit lists. Depends on prro-release-trust, never on prro."
+publish = false
+
+[[bin]]
+name = "prro-updater"
+path = "src/main.rs"
+
+[features]
+# Test builds only: the shared crate's rehearsal trust root (`PRRO_TEST_RELEASE_ROOT`, throwaway
+# keys). Never a default feature; an optimised (release) build with it is a compile error
+# (src/lib.rs), as the shared crate's and `prro`'s are. cargo-mutants passes
+# `--features test-support` to every package it tests (rust/.cargo/mutants.toml), so the name
+# must exist here.
+test-support = ["prro-release-trust/test-support"]
+
+# Only crates already in the workspace lockfile, declared as `prro` declares them (no new
+# feature that would pull in a crate the lockfile does not have). No async runtime.
+[dependencies]
+prro-release-trust = { path = "../prro-release-trust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "1"
+
+[dev-dependencies]
+# The tests sign with throwaway keys against a rehearsal root (`TrustRoot::rehearsal`), which
+# the shared crate opens only under its `test-support`. A dev-dependency feature is switched on
+# for test builds only, so `cargo test -p prro-updater` needs no `--features`.
+prro-release-trust = { path = "../prro-release-trust", features = ["test-support"] }
+tempfile = "3"

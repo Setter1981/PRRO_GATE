@@ -1,0 +1,13 @@
+live-dps	prro-updater	prro-updater	plan::tests::a_field_is_bare_when_plain_and_quoted_otherwise	false
+live-dps	prro-updater	prro-updater	plan::tests::a_newer_kit_schema_refuses_every_record	false
+live-dps	prro-updater	prro-updater	plan::tests::a_refused_entry_without_a_record_is_shown	false
+live-dps	prro-updater	prro-updater	plan::tests::a_refused_record_or_entry_refuses_the_row	false
+live-dps	prro-updater	prro-updater	plan::tests::current_and_behind_by_the_installed_files_hash	false
+live-dps	prro-updater	prro-updater	plan::tests::each_state_is_one_line	false
+live-dps	prro-updater	prro-updater	plan::tests::every_refusal_on_the_way_to_a_comparison	false
+live-dps	prro-updater	prro-updater	plan::tests::idle_and_ready_need_a_heartbeat_in_the_record	false
+live-dps	prro-updater	prro-updater	plan::tests::managed_elsewhere_is_compared_and_reported	false
+live-dps	prro-updater	prro-updater	plan::tests::not_installed_here_and_unlisted	false
+live-dps	prro-updater	prro-updater	plan::tests::the_installed_file_is_the_root_joined_with_the_path	false
+live-dps	prro-updater	prro-updater	plan::tests::the_update_service_is_named_by_its_own_files_hash	false
+live-dps	prro-updater	prro-updater	plan::tests::two_instances_are_two_rows	false
