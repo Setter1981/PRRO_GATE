@@ -1,6 +1,6 @@
 [package]
 name = "maria304-mirror"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Parallel-run rig for a Maria-304: replays what 1C sent the real device (recorded by windows/maria304-tap) against the local PRRO gateway on a TEST fiscal number, and compares"
 publish = false

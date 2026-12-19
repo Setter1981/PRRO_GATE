@@ -19,7 +19,7 @@ prro-webcheck-import --version
 ```
 
 `--version` says which build this is and what it was built for:
-`prro-webcheck-import 0.1.0+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the
+`prro-webcheck-import 0.2.0+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the
 first 8 hex digits of the commit, `.dirty` after it when the sources had uncommitted changes,
 `+unknown` when built without git or outside a checkout (`build.rs`; the format every site tool
 shares).

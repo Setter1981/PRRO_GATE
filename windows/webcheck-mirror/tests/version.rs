@@ -8,7 +8,7 @@ use prro_webcheck_mirror::heartbeat::Heartbeat;
 
 const BIN: &str = env!("CARGO_BIN_EXE_prro-webcheck-mirror");
 
-/// `0.1.0+9ae4cc5e`, `0.1.0+9ae4cc5e.dirty` or `0.1.0+unknown`.
+/// `<package version>+9ae4cc5e`, `…+9ae4cc5e.dirty` or `…+unknown`.
 fn is_build_identity(version: &str) -> bool {
     let Some(build) = version.strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+")) else {
         return false;
@@ -24,17 +24,24 @@ fn the_build_identity_has_its_shape() {
         VERSION.len() <= 64,
         "the gateway cuts `version` at 64: {VERSION}"
     );
-    for good in ["0.1.0+9ae4cc5e", "0.1.0+9ae4cc5e.dirty", "0.1.0+unknown"] {
-        assert!(is_build_identity(good), "{good}");
+    // Relative to the package version, so a version bump changes nothing here.
+    let v = env!("CARGO_PKG_VERSION");
+    for good in [
+        format!("{v}+9ae4cc5e"),
+        format!("{v}+9ae4cc5e.dirty"),
+        format!("{v}+unknown"),
+    ] {
+        assert!(is_build_identity(&good), "{good}");
     }
     for bad in [
-        "0.1.0",
-        "0.1.0+",
-        "0.1.0+zz",
-        "0.1.0+9ae4cc5e-dirty",
-        "0.2.0+9ae4cc5e",
+        v.to_owned(),
+        format!("{v}+"),
+        format!("{v}+zz"),
+        format!("{v}+9ae4cc5e-dirty"),
+        // Another version's build (a `1` put before the package version).
+        format!("1{v}+9ae4cc5e"),
     ] {
-        assert!(!is_build_identity(bad), "{bad}");
+        assert!(!is_build_identity(&bad), "{bad}");
     }
     assert!(TARGET.split('-').count() >= 3, "{TARGET}");
 }
