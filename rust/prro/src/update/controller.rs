@@ -2977,7 +2977,10 @@ mod tests {
         assert_eq!(automatic[..11], base.lines()[..11]);
         assert_eq!(automatic[4], "staged=9.0.0 (urgent)");
         assert_eq!(automatic[11..], ["auto_install=on".to_string()]);
-        assert_eq!(with(Some(AutoInstall::Automatic)).waiting_for_operator(), None);
+        assert_eq!(
+            with(Some(AutoInstall::Automatic)).waiting_for_operator(),
+            None
+        );
         let banned = with(Some(AutoInstall::OnRequest)).lines();
         assert_eq!(banned[..11], base.lines()[..11]);
         assert_eq!(

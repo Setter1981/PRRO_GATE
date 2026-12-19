@@ -201,13 +201,12 @@ async fn the_auto_install_switch_is_answered_by_the_service() {
         r.stdout,
         vec!["UPDATE_AUTO_INSTALL OK already off: nothing changed".to_string()]
     );
-    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
-        "SELECT actor, event_payload_json FROM audit_log WHERE event_type = ?",
-    )
-    .bind(prro::update::events::AUTO_INSTALL_SET)
-    .fetch_all(app.db())
-    .await
-    .unwrap();
+    let rows: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT actor, event_payload_json FROM audit_log WHERE event_type = ?")
+            .bind(prro::update::events::AUTO_INSTALL_SET)
+            .fetch_all(app.db())
+            .await
+            .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0.as_deref(), Some("cli"));
     // No field rides along with the switch.

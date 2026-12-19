@@ -21,9 +21,9 @@ use prro::config::{AppConfig, UpdatesCfg};
 use prro::db::{open_pool, open_secure_pool};
 use prro::services::time_budget::SystemClock;
 use prro::update::apply::{Layout, Staged};
+use prro::update::auto_install::AutoInstall;
 use prro::update::controller::{answer, QuietProbe, UpdateController, UpdateRequest};
 use prro::update::decision::{decide, Decision, Snapshot};
-use prro::update::auto_install::AutoInstall;
 use prro::update::state::{self, Phase, UpdateState, STATE_SCHEMA_VERSION};
 use prro::update::{Release, Trust, Urgency, Version, RUNNING_VERSION};
 use sqlx::SqlitePool;
@@ -711,7 +711,11 @@ async fn the_auto_install_switch_shows_and_moves_the_mode() {
     // Off: saved, shown, audited once with the page's entrance.
     let r = send(
         &st.router,
-        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "off")],
+        ),
     )
     .await;
     ok_page(&r);
@@ -736,7 +740,11 @@ async fn the_auto_install_switch_shows_and_moves_the_mode() {
     // The same again: says so, no second row.
     let r = send(
         &st.router,
-        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "off")],
+        ),
     )
     .await;
     ok_page(&r);
@@ -766,7 +774,10 @@ async fn the_auto_install_switch_shows_and_moves_the_mode() {
     );
 
     // A form without a position: nothing moves.
-    for bad in [vec![("csrf", csrf.as_str())], vec![("csrf", csrf.as_str()), ("auto", "1")]] {
+    for bad in [
+        vec![("csrf", csrf.as_str())],
+        vec![("csrf", csrf.as_str()), ("auto", "1")],
+    ] {
         let r = send(&st.router, post(AUTO, Some(&cookie), &bad)).await;
         ok_page(&r);
         assert!(seen(&r).contains("Не збережено"), "{bad:?}: {}", r.body);
@@ -777,7 +788,11 @@ async fn the_auto_install_switch_shows_and_moves_the_mode() {
     // Back on: automatic, nothing shown as waiting.
     let r = send(
         &st.router,
-        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "on")]),
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "on")],
+        ),
     )
     .await;
     ok_page(&r);
@@ -831,7 +846,11 @@ async fn the_auto_install_switch_needs_a_session_and_the_forms_token() {
     assert!(!r.body.contains(AUTO_FORM), "{}", r.body);
     let r = send(
         &without.router,
-        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "off")],
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
@@ -846,7 +865,11 @@ async fn with_the_ban_on_the_install_button_keeps_its_rules() {
     let (cookie, csrf) = sign_in(&st.router).await;
     let r = send(
         &st.router,
-        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "off")],
+        ),
     )
     .await;
     ok_page(&r);
