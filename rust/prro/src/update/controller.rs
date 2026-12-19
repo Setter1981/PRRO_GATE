@@ -2612,7 +2612,7 @@ mod tests {
     /// release that WAITS is asked at every check: `a_waiting_release_is_asked_again_at_every_
     /// check_and_audited_once`.)
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_second_file_is_asked_and_audited_once_per_release() {
+    async fn the_second_file_of_a_release_with_enough_signatures_is_asked_and_audited_once() {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
