@@ -73,8 +73,9 @@ The diagnostics are not part of any build; each one's first comment has its comp
 - rustup with the toolchain of `rust/rust-toolchain.toml` (today `1.95.0`), its `rust-src`
   component (vista32: `-Zbuild-std`) and the `x86_64-pc-windows-gnu` target (win64);
 - mingw-w64: `i686-w64-mingw32-gcc-posix` / `g++-posix` / `ar` / `strip` / `objdump`
-  (Ubuntu `gcc-mingw-w64-i686-posix`, `g++-mingw-w64-i686-posix`) and `x86_64-w64-mingw32-gcc`
-  / `g++` / `ar` / `strip` (`gcc-mingw-w64-x86-64-win32`, `g++-mingw-w64-x86-64-win32`) —
+  (Ubuntu `gcc-mingw-w64-i686-posix`, `g++-mingw-w64-i686-posix`, `binutils-mingw-w64-i686`)
+  and `x86_64-w64-mingw32-gcc` / `g++` / `ar` / `strip` / `objdump`
+  (`gcc-mingw-w64-x86-64-win32`, `g++-mingw-w64-x86-64-win32`, `binutils-mingw-w64-x86-64`) —
   the builds so far used GCC 13 (13-posix for i686, 13-win32 for x86_64);
 - git, and the crates in cargo's registry or the network to fetch them (`--locked`).
 
