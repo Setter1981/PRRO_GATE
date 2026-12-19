@@ -405,6 +405,7 @@ pub fn router(state: AdminUiState) -> Router {
             "/shliuz/onovlennia/povtor",
             post(gateway::retry_failed_update),
         )
+        .route(gateway::AUTO_INSTALL_PATH, post(gateway::set_auto_install))
         .route("/problemy", get(problems::page))
         .route("/problemy/povidomyty", post(telemetry::user_report))
         .route("/shliuz/telemetriia", post(telemetry::post))

@@ -51,7 +51,9 @@ namespace PrroWebCheckTee
         /// <summary>
         /// Redact the arguments of one call. `WriteSettingsINI(fn, name, value)` is the one verb
         /// whose secret is positional: the value is dropped when the setting's NAME mentions a
-        /// password.
+        /// password. The rule goes by the METHOD's name, whichever of WebCheck's classes it was
+        /// called on: `Server.WriteSettingsINI` is held to it too — the server class has no such
+        /// method today, and one that appears tomorrow is covered today.
         /// </summary>
         public static string[] RedactArguments(string verb, string[] arguments)
         {
@@ -60,7 +62,10 @@ namespace PrroWebCheckTee
             {
                 result[i] = Redact(arguments[i]);
             }
-            if (string.Equals(verb, "WriteSettingsINI", StringComparison.OrdinalIgnoreCase)
+            string method = verb != null && verb.StartsWith(ServerPrefix, StringComparison.Ordinal)
+                ? verb.Substring(ServerPrefix.Length)
+                : verb;
+            if (string.Equals(method, "WriteSettingsINI", StringComparison.OrdinalIgnoreCase)
                 && result.Length == 3
                 && result[1] != null
                 && result[1].IndexOf("pass", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -74,8 +79,26 @@ namespace PrroWebCheckTee
             return result;
         }
 
-        /// <summary>Verbs recorded from the equipment-driver add-in start with this.</summary>
+        /// <summary>
+        /// Verbs recorded from the equipment-driver add-in start with this — those of the server
+        /// variant's add-in too (<see cref="ServerAddInPrefix"/>), so the named-value redaction
+        /// below holds for both.
+        /// </summary>
         public const string AddInPrefix = "AddIn.";
+
+        /// <summary>
+        /// Verbs recorded from the SERVER variant's class `WebCheckServer.ClassFiscal` start with
+        /// this: method `X` is recorded as `Server.X`, so no reader takes it for the client
+        /// class's `X` (ClassFiscalServerTee).
+        /// </summary>
+        public const string ServerPrefix = "Server.";
+
+        /// <summary>
+        /// Verbs recorded from the server variant's add-in `AddIn.vk_WebCheckServer` start with
+        /// this: `AddIn.Server.Call`, `AddIn.Server.SetProp` (VkWebCheckServerTee). Its method
+        /// numbers are its own, not `vk_WebCheck`'s.
+        /// </summary>
+        public const string ServerAddInPrefix = AddInPrefix + ServerPrefix;
 
         /// <summary>
         /// The add-in passes settings as two positional parameters, name then value —
@@ -118,7 +141,8 @@ namespace PrroWebCheckTee
 
         /// <summary>
         /// The same, with the parameters as they were AFTER the call (`out`) — the add-in hands
-        /// results back through its parameters. `outArguments == null` leaves the field out.
+        /// results back through its parameters, and so do the server class's `…EX` methods
+        /// through their `ref` one. `outArguments == null` leaves the field out.
         /// </summary>
         public static string Build(
             DateTimeOffset startedAt,

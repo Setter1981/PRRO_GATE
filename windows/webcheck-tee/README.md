@@ -1,12 +1,17 @@
 # WebCheck tee
 
-Two COM classes that 1C creates **instead of** WebCheck's own — one for each way 1C can reach
+Four COM classes that 1C creates **instead of** WebCheck's own — one for each way 1C can reach
 WebCheck:
 
 | 1C does | WebCheck's ProgID | The tee's class |
 |---|---|---|
 | `Новый COMОбъект("WebCheck.ClassFiscal")` | `WebCheck.ClassFiscal` | `ClassFiscalTee` |
 | equipment driver ("подключаемое оборудование") | `AddIn.vk_WebCheck` | `VkWebCheckTee` |
+| the **server variant** as a COM object | `WebCheckServer.ClassFiscal` | `ClassFiscalServerTee` |
+| the server variant as an equipment driver | `AddIn.vk_WebCheckServer` | `VkWebCheckServerTee` |
+
+The server variant is a separate library shipped beside WebCheck (its own version is unknown to
+us; ours is the one beside 6.0.8). On a site PC 1C 8 went through it.
 
 Every call is passed to the real WebCheck unchanged, its answer is returned unchanged, and one
 line describing the call is appended to a spool file. The register keeps working on WebCheck exactly as before; the spool
@@ -26,11 +31,11 @@ The tee does not talk to the gateway, to DPS or to the network. It only writes t
 
 | | |
 |---|---|
-| Pass-through | `ClassFiscalTee`: all 55 public methods of `ClassFiscal` (WebCheck 6.0.8) and its two public fields — same names, parameters, defaults. `VkWebCheckTee`: all 19 methods of the two 1C add-in interfaces (`IInitDone`, `ILanguageExtender`), by-ref results included. |
+| Pass-through | `ClassFiscalTee`: all 55 public methods of `ClassFiscal` (WebCheck 6.0.8) and its two public fields — same names, parameters, defaults. `VkWebCheckTee`: all 19 methods of the two 1C add-in interfaces (`IInitDone`, `ILanguageExtender`), by-ref results included. `ClassFiscalServerTee`: all 31 public methods of `WebCheckServer.ClassFiscal` (it has no fields or properties), the five `…EX` methods' `ref string` result included. `VkWebCheckServerTee`: `VkWebCheckTee` itself (it derives from it) under its own CLSID. |
 | WebCheck's answer wins | Return values and exceptions reach 1C as WebCheck produced them. |
 | Recording cannot break a call | Disk full, locked file, missing folder: the call is already answered and stays so. The only cost is time: one file append with a flush per call; if another 1C process holds the spool, at most 2 s, after which the line is dropped. The heartbeat (below) adds no I/O to a call at all. |
-| No calls of its own | `StatusBarXML()` **consumes** the pending Z/X report inside WebCheck, so the tee never "peeks". It records only the calls 1C makes. |
-| No key password on disk | Any XML attribute or element whose **name** contains `pass` (any case: `keypass`, `KeyPass`, `KEYPASS`, `Pass`, `ePass`, `password`…) is written as `***` — in every argument of every method and in return values. `WriteSettingsINI(fn, name, value)` drops the value when the name contains `pass`. The add-in gets the password as a setting, `SetP("keypass", value)`: in add-in calls a short parameter that names a password hides the parameter after it. WebCheck itself still receives the real password. |
+| No calls of its own | `StatusBarXML()` **consumes** the pending Z/X report inside WebCheck, so the tee never "peeks" — nor at the server class's `StatusBarXML(fn)`. It records only the calls 1C makes. |
+| No key password on disk | Any XML attribute or element whose **name** contains `pass` (any case: `keypass`, `KeyPass`, `KEYPASS`, `Pass`, `ePass`, `password`…) is written as `***` — in every argument of every method, in return values and in the `out` of a by-ref result. `WriteSettingsINI(fn, name, value)` drops the value when the name contains `pass` (the rule goes by the method's name: `Server.WriteSettingsINI` too, should the server class ever get one). The add-in gets the password as a setting, `SetP("keypass", value)`: in add-in calls (`AddIn.…`, the server add-in's `AddIn.Server.…` included) a short parameter that names a password hides the parameter after it. WebCheck itself still receives the real password. |
 | No fallback | If the real WebCheck cannot be created, creating the tee fails — 1C sees "object could not be created", as if WebCheck were missing. The tee never answers in WebCheck's place. |
 
 ## What is in the spool
@@ -60,6 +65,32 @@ For the fiscal methods the add-in writes back the very XML it handed to `ClassFi
 (`vk_WebCheck.cs`: `OpenShift` / `CloseShift` / `CashInOutcome` into parameter 1, `ProcessCheck`
 into parameter 2) — which is why the mirror needs no second translator for this path.
 
+**The server variant** is recorded under its **own** verbs, so that nothing reading the spool
+takes its calls for the client's:
+
+| Entry | Verb |
+|---|---|
+| `WebCheckServer.ClassFiscal`, method `X` | `Server.X` — `Server.FiscalReceipt`, `Server.StatusBarXML`, … |
+| `AddIn.vk_WebCheckServer` | `AddIn.Server.Call`, `AddIn.Server.SetProp` — the same layout as `AddIn.Call` / `AddIn.SetProp` |
+
+A server method without a `ref` parameter is recorded as a client one (no `out`; `StatusBarXML`
+here has its argument in `args`). A `…EX` method hands its result back through a `ref string`:
+`args` is what went in — the `ref` one's incoming value too — and `out` is **every** parameter as
+it is after the call, in order (the `AddIn.Call` convention):
+
+```json
+{"v":1,"ts":"…","pid":4242,"n":9,"verb":"Server.GetCheckEX",
+ "args":["<InputParameters><Parameters fn='4000000001' …/></InputParameters>",""],
+ "out":["<InputParameters><Parameters fn='4000000001' …/></InputParameters>","<check …/>"],
+ "ret":"true","error":null,"elapsed_ms":120}
+```
+
+When the call threw there is no `out`, and 1C's variable is left as 1C passed it. The server
+add-in's method **numbers** are its own and not known to us — they are recorded, not
+interpreted. The mirror does not translate any of these lines yet: it ignores them (pinned by
+`windows/webcheck-mirror/tests/translate.rs`,
+`calls_through_webchecks_server_entries_are_ignored_and_leave_the_session_as_it_was`).
+
 **The spool holds real receipts** (goods, sums, the fiscal number, cashier names). It stays on
 the register PC. Do not copy it into this repository, a ticket or a chat.
 
@@ -87,7 +118,7 @@ outside working hours. With several 1C processes on one PC the file shows whiche
 
 | Counter | |
 |---|---|
-| `calls_forwarded`, `calls_forwarded.<verb>` | Calls passed to the real WebCheck, in total and by method. |
+| `calls_forwarded`, `calls_forwarded.<verb>` | Calls passed to the real WebCheck, in total and by method (by the spool's verb: `calls_forwarded.Server.FiscalReceipt`, `calls_forwarded.AddIn.Server.Call` for the server entries). |
 | `webcheck_threw` | Calls the real WebCheck threw on. |
 | `webcheck_not_found` | Times the real WebCheck could not be created. |
 | `objects_created` | Tee objects 1C created. |
@@ -137,8 +168,9 @@ two .NET 4.5 APIs) — still on .NET 8.
 
 The forwarding methods and the tests' stand-in WebCheck are generated from
 `tools/classfiscal_methods.txt` — our own list of the interface's public methods (name, return
-type, parameters). After a WebCheck update: bring the list in line with the new version's
-methods, run the generator without `--check`, rebuild.
+type, parameters) — and those of the server class from `tools/classfiscalserver_methods.txt`
+(where a parameter may be `ref string`). After a WebCheck update: bring the lists in line with
+the new version's methods, run the generator without `--check`, rebuild.
 
 ## On the register PC
 
@@ -153,8 +185,11 @@ Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Ol
    powershell -ExecutionPolicy Bypass -File install.ps1 -DryRun
    ```
 
-   `smoke.ps1` must end with `Smoke passed`. The dry run must print the real WebCheck class
-   and what it would do.
+   `smoke.ps1` must end with `Smoke passed` (it drives all four classes with stand-ins; it
+   writes only into a temporary folder — the heartbeat's timer is kept off, so it leaves no
+   heartbeat behind). The dry run must print, for each of the four ProgIDs, either "not
+   registered on this PC - skipped" or the real WebCheck class and what it would do in each
+   registry view.
 
 2. **Install** — close 1C, then as Administrator:
 
@@ -162,9 +197,23 @@ Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Ol
    powershell -ExecutionPolicy Bypass -File install.ps1
    ```
 
-   For each of the two ProgIDs registered on the PC it records WebCheck's CLSID, registers the
-   tee, and — last — points the ProgID at the tee. A `.reg` backup of each ProgID key is
-   written to `%ProgramData%\PrroWebCheckTee`.
+   For each of the four ProgIDs registered on the PC it records WebCheck's CLSID, registers the
+   tee, and — last — points the ProgID at the tee. **A ProgID that is not registered** (in
+   neither registry view) **is skipped** with a line saying so, and the others are installed; only
+   when none of the four is registered does the script stop. (A ProgID registered per-user,
+   under `HKCU`, stops it before any change — see below.) *Checked by reading the script only*
+   (the earlier `-DryRun` runs found both ProgIDs, so they never went down this path). A `.reg`
+   backup of each ProgID key it switches is written to `%ProgramData%\PrroWebCheckTee`.
+
+   **Running it again over an install** — e.g. on a PC where the first two ProgIDs already
+   point at the tee and `PrroWebCheckTee.dll` has just been replaced by this one, to add the
+   server entries: a ProgID that already points at the tee is left pointing at it, gets no new
+   backup, and its recorded real CLSID is **not** rewritten (and a recorded value that is one of
+   the tee's own CLSIDs stops the script before anything is changed); the DLL is registered
+   again (regasm — so the two new classes exist); the ProgIDs not yet switched are switched.
+   Nothing is changed until everything has been looked at; the ProgIDs are switched last.
+   `-DryRun` says, per ProgID and registry view, which of the two it would be. *How this was
+   checked: by reading the script* (twice) — install.ps1 has never been run without `-DryRun`.
 
 3. **First call** — start 1C and do something harmless that reaches WebCheck (open the
    register form / request the status). Then:
@@ -173,9 +222,10 @@ Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Ol
    powershell -ExecutionPolicy Bypass -File status.ps1
    ```
 
-   It must show `-> the TEE` for both ProgIDs and a `calls-YYYYMMDD.jsonl` with at least one
-   call. Which verbs appear tells which way this 1C goes: plain names (`FiscalReceipt`,
-   `StatusBarXML`) = COM object; `AddIn.Call` = equipment driver.
+   It must show `-> the TEE` for each ProgID registered on the PC and a `calls-YYYYMMDD.jsonl`
+   with at least one call. Which verbs appear tells which way this 1C goes: plain names
+   (`FiscalReceipt`, `StatusBarXML`) = COM object; `AddIn.Call` = equipment driver;
+   `Server.…` = the server variant's COM object; `AddIn.Server.…` = the server variant's driver.
 
 4. **Remove** — close 1C, as Administrator:
 
@@ -183,16 +233,18 @@ Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Ol
    powershell -ExecutionPolicy Bypass -File uninstall.ps1
    ```
 
-   The ProgID is given back to WebCheck first, before anything else. The spool is left in place.
+   Every ProgID that points at the tee (any of the four) is given back to WebCheck first, before
+   anything else. The spool is left in place.
 
 ### If something is off
 
 | What you see | What it means | What to do |
 |---|---|---|
 | 1C cannot create the WebCheck object after install | The tee could not create the real WebCheck through COM (this step is **not verified** — see below) | `uninstall.ps1`; 1C works on WebCheck directly again. Send the error text. |
-| 1C works, but no spool file appears | 1C goes through neither of the two ProgIDs — most likely the server variant `WebCheckServer.ClassFiscal`, or the add-in loaded straight from its DLL file | `uninstall.ps1`. The tee does not cover those. Send what `status.ps1` prints. |
-| `status.ps1` shows `(WebCheck directly)` after it showed the tee | A WebCheck update re-registered its ProgID | Nothing is broken — recording stopped. Re-run `install.ps1` (after regenerating if the WebCheck version changed). |
-| `install.ps1` refuses: registered per-user | `WebCheck.ClassFiscal` also exists under `HKCU` and would shadow the tee | Not handled; send the output. |
+| 1C works, but no spool file appears | 1C goes through none of the four ProgIDs — most likely an add-in loaded straight from its DLL file, or a ProgID that was not registered when `install.ps1` ran | `uninstall.ps1`. The tee does not cover a DLL loaded by path. Send what `status.ps1` prints. |
+| Lines with `Server.…` / `AddIn.Server.…` verbs, but the mirror sends nothing for them | 1C goes through the server variant; the mirror does not translate its lines yet (the server add-in's method numbers are not known) | Nothing is broken on the register; the recording is kept for when the mirror learns them. |
+| `status.ps1` shows `(WebCheck directly)` after it showed the tee | A WebCheck update re-registered its ProgID | Nothing is broken — recording stopped. Re-run `install.ps1` (after regenerating if the WebCheck version changed); the ProgIDs still pointing at the tee are left as they are. |
+| `install.ps1` refuses: registered per-user | One of the four ProgIDs also exists under `HKCU` and would shadow the tee | Not handled; send the output. |
 
 ## Old Windows (Vista / 7)
 
@@ -267,6 +319,33 @@ Build identity (2026-12-18): **not built and not tested at all** — the build s
 SDK. `BuildIdentity.targets`, the heartbeat's reading of the informational version and its test
 were written against the SDK's documented targets and the .NET 4.0 API, unrun. CI (`dotnet build`
 of both frameworks, the tests twice) is the first check; on a PC, the DLL's product version.
+
+The server variant's entries (2026-12-19):
+
+- Verified: 67 tests (19 new), on Windows (.NET 8 SDK), with and without `-p:TeeNet40=true`:
+  every one of the 31 server methods reaches the stand-in with its arguments and its answer
+  comes back, under `Server.<method>`; a `ref` result reaches the caller late-bound (as 1C calls)
+  and the line has `args` / `out`; a throwing call leaves the `ref` value as passed and rethrows
+  the same exception; recording failure changes nothing; the server add-in records
+  `AddIn.Server.Call` / `SetProp` while the client add-in still records `AddIn.Call` /
+  `SetProp`; the password stays out of server arguments, `out` and `AddIn.Server.*` settings;
+  the real-CLSID guard refuses each of the four tee CLSIDs whichever class asks; the scripts'
+  tables match the classes. Eight deliberate breakages (no `Server.` prefix, `AddIn.Call` from
+  the server add-in, the `ref` result not handed back, no `out`, no named-value redaction for
+  `AddIn.Server.*`, the guard checking only the asking class, the generator dropping `ref`, the
+  mirror reading `Server.StatusBarXML` as `StatusBarXML`) each turned tests red. Both DLLs build
+  (warnings as errors). `smoke.ps1` (45 checks) passed in a 64-bit process with the net461 DLL
+  and in a 32-bit one with the net40 DLL, Windows PowerShell 5.1, .NET Framework 4.8; the
+  heartbeat file in `%ProgramData%` kept its time (before this change smoke's first call started
+  the heartbeat timer, which writes there). The four scripts parse in PowerShell 5.1. The two
+  existing generated files are byte for byte what they were.
+- **Not verified:** no real 1C has loaded the server classes, and no real
+  `WebCheckServer.ClassFiscal` / `vk_WebCheckServer` has been called through them — the
+  `ParameterModifier` that a COM proxy needs to hand a `ref` result back is written to the
+  documented API, untested against a COM object; the server add-in's method numbers are unknown;
+  the mirror does not translate these lines yet (it ignores them); `install.ps1`'s run over an
+  existing install and the two new entries in `install.ps1` / `uninstall.ps1` / `status.ps1` were
+  checked by reading only — none of the three ran on this change.
 
 **Not verified** — has never been run:
 

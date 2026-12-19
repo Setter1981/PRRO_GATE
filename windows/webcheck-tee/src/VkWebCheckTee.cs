@@ -13,6 +13,10 @@
 //
 // The same rules as ClassFiscalTee: no fallback, no calls of its own, recording never breaks a
 // call, the key password is never written.
+//
+// The server variant's add-in `AddIn.vk_WebCheckServer` is served by this same code:
+// VkWebCheckServerTee (VkWebCheckServerTee.cs) derives from this class and differs only in its
+// CLSID, its ProgID, the registry value it finds the real add-in by and the verbs it records.
 
 using System;
 using System.Collections.Generic;
@@ -74,6 +78,11 @@ namespace PrroWebCheckTee
 
         private readonly object _real;
 
+        // The verbs this object records under: CallVerb / SetPropVerb here, the server variant's
+        // own in VkWebCheckServerTee.
+        private readonly string _callVerb;
+        private readonly string _setPropVerb;
+
         // The real object's own declarations of the two interfaces, when it is a managed object
         // living in this CLR (then a cast to OUR interface types would fail: same IID, different
         // .NET types). When it is a COM proxy instead, ours are used and COM does the rest.
@@ -90,8 +99,19 @@ namespace PrroWebCheckTee
 
         /// <summary>For tests: wrap an object that is already there. Not visible to COM.</summary>
         internal VkWebCheckTee(object real)
+            : this(real, CallVerb, SetPropVerb)
+        {
+        }
+
+        /// <summary>
+        /// Wrap `real`, recording under the given verbs — the one thing in which the server
+        /// variant's tee (VkWebCheckServerTee) differs. Not visible to COM.
+        /// </summary>
+        internal VkWebCheckTee(object real, string callVerb, string setPropVerb)
         {
             _real = real;
+            _callVerb = callVerb;
+            _setPropVerb = setPropVerb;
             _initDone = InterfaceOf(real, typeof(IInitDone));
             _extender = InterfaceOf(real, typeof(ILanguageExtender));
         }
@@ -263,7 +283,7 @@ namespace PrroWebCheckTee
                 thrown = e;
             }
             watch.Stop();
-            Recorder.Record(startedAt, SetPropVerb, before, null, null, thrown, watch.ElapsedMilliseconds);
+            Recorder.Record(startedAt, _setPropVerb, before, null, null, thrown, watch.ElapsedMilliseconds);
             if (thrown != null)
             {
                 ExceptionDispatchInfo.Capture(thrown).Throw();
@@ -327,7 +347,7 @@ namespace PrroWebCheckTee
             {
                 // Recording only.
             }
-            Recorder.Record(startedAt, CallVerb, before, outText, result, thrown, watch.ElapsedMilliseconds);
+            Recorder.Record(startedAt, _callVerb, before, outText, result, thrown, watch.ElapsedMilliseconds);
 
             if (thrown != null)
             {

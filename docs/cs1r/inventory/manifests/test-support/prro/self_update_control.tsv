@@ -1,3 +1,4 @@
 test-support	prro	prro::self_update_control	a_service_without_its_controller_says_so	false
+test-support	prro	prro::self_update_control	the_auto_install_switch_is_answered_by_the_service	false
 test-support	prro	prro::self_update_control	the_update_route_refuses_like_the_action_route	false
 test-support	prro	prro::self_update_control	update_commands_are_answered_by_the_services_controller	false
