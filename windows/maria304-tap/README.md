@@ -65,17 +65,28 @@ only. Do not copy it into this repository, a ticket or a chat. One tap per spool
 ## Commands
 
 ```
-maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N]
+maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N] [--heartbeat-dir DIR]
 maria304-tap status --spool DIR [--json]          exit 0 = alive, 3 = not running
 maria304-tap frames --spool FILE [--spool FILE …] [--json]
-maria304-tap service install --device HOST:PORT --spool DIR [--listen …] [--connect-timeout-ms N] [--name NAME]
+maria304-tap service install --device HOST:PORT --spool DIR [--listen …] [--connect-timeout-ms N] [--heartbeat-dir DIR] [--name NAME]
 maria304-tap service uninstall [--name NAME]
+maria304-tap --version
 ```
 
+`--version` says which build this is and what it was built for:
+`maria304-tap 0.1.0+16706dfe (i686-win7-windows-gnu)` — the package version, `+`, the first 8
+hex digits of the commit, `.dirty` after it when the sources had uncommitted changes, `+unknown`
+when built without git or outside a checkout (`build.rs`; the format every site tool shares).
+The same identity is the heartbeat's `version` and the spool's `start` event's `version`.
+
 `--listen` defaults to `127.0.0.1:9104` (loopback only; another address only when given).
-`service …` needs an administrator's prompt and exists on Windows only; the service runs
-`maria304-tap service run …` with the settings given to `install` (the spool path made
-absolute). A service does not catch console events — Windows sends them to services when any
+`--heartbeat-dir` puts a second copy of the heartbeat where the gateway reads its companions
+(below). `service …` needs an administrator's prompt and exists on Windows only; the service
+runs `maria304-tap service run …` with the settings given to `install` (the spool and heartbeat
+folders made absolute; the program's path and every argument are quoted for the service
+manager, so folders with spaces — `%ProgramFiles%\PrroMaria304Tap` — work, also from a plain
+`cmd`). In cmd, do not end a quoted folder with a backslash: `"C:\…\spool\"` reaches the program
+as a folder ending in `"` (the backslash escapes the quote) and is refused with that reason. A service does not catch console events — Windows sends them to services when any
 user signs out.
 
 ### `frames` — the offline reader
@@ -126,11 +137,23 @@ own fields:
 
 | Field | |
 |---|---|
+| `version` | the build identity (`--version`) |
 | `listen`, `listening` | the configured address; the address actually listened on (`null` while it cannot bind — retried every 2 s) |
 | `device`, `spool` | as configured |
+| `heartbeat_copy` | the `--heartbeat-dir` folder, or `null` |
 | `connected`, `current_conn` | 1C connected now, and its connection number |
-| `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`; gauges `connected`, `stopped` |
-| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed` |
+| `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`, `heartbeat_copy_writes_failed`; gauges `connected`, `stopped` |
+| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed`, `heartbeat_copy_failed` (once per run of failures) |
+
+**For the gateway: `--heartbeat-dir DIR`.** The gateway reads companions' heartbeats in one
+folder (on Windows `%ProgramData%\PrroWebCheckTee\companions`), not in the tap's spool. With
+`--heartbeat-dir` that folder ALSO gets `maria304-tap.heartbeat.json`: the same bytes at every
+write, written the same way (a temporary file in that folder, then a rename), right after the
+spool folder's copy, by the heartbeat's own thread. The folder is made when missing. A copy that
+cannot be written is counted (`heartbeat_copy_writes_failed`, and a `heartbeat_copy_failed` error
+once per run of failures) and changes nothing else: forwarding never waits for the heartbeat
+thread, and the spool folder's copy — the one `status` reads — is written first, whatever becomes
+of the second. Without the option nothing is written anywhere else.
 
 ## Build and test
 

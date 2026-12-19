@@ -9,8 +9,15 @@
 //! `counters`, `last_errors`) plus the tap's own fields (`listen`, `listening`, `device`,
 //! `spool`, `connected`, `current_conn`), which a reader of that contract ignores.
 //!
+//! With `--heartbeat-dir DIR` every write also goes to `DIR\maria304-tap.heartbeat.json` (the
+//! companions folder the gateway reads): the same bytes, written the same way (a temporary file
+//! in DIR, then a rename), after the spool folder's copy, on the same thread. DIR is created
+//! when missing.
+//!
 //! A heartbeat that cannot be written never touches forwarding: the failure is counted
-//! (`heartbeat_writes_failed`) and the next write tries again.
+//! (`heartbeat_writes_failed`; for the second copy `heartbeat_copy_writes_failed`, and a
+//! `heartbeat_copy_failed` error once per run of failures) and the next write tries again. A
+//! second copy that cannot be written does not stop the first.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -56,6 +63,9 @@ pub mod kind {
     pub const RECORDER_PANICKED: &str = "recorder_panicked";
     /// A connection's own thread could not start or panicked; both sockets were closed.
     pub const SESSION_FAILED: &str = "session_failed";
+    /// The heartbeat's second copy (`--heartbeat-dir`) could not be written (recorded once per
+    /// run of failures, counted every time); the first copy and forwarding go on.
+    pub const HEARTBEAT_COPY_FAILED: &str = "heartbeat_copy_failed";
 }
 
 /// One entry of `last_errors`.
@@ -82,6 +92,8 @@ pub struct Stats {
     /// Spool lines lost: queue full, writer dead, disk failing.
     pub records_dropped: AtomicU64,
     pub heartbeat_writes_failed: AtomicU64,
+    /// Failed writes of the second copy (`--heartbeat-dir`).
+    pub heartbeat_copy_writes_failed: AtomicU64,
     connected: AtomicBool,
     current_conn: AtomicU64,
     listening: Mutex<Option<String>>,
@@ -99,6 +111,7 @@ pub struct Snapshot {
     pub records_written: u64,
     pub records_dropped: u64,
     pub heartbeat_writes_failed: u64,
+    pub heartbeat_copy_writes_failed: u64,
     pub connected: bool,
     pub current_conn: Option<u64>,
     pub listening: Option<String>,
@@ -154,6 +167,7 @@ impl Stats {
             records_written: load(&self.records_written),
             records_dropped: load(&self.records_dropped),
             heartbeat_writes_failed: load(&self.heartbeat_writes_failed),
+            heartbeat_copy_writes_failed: load(&self.heartbeat_copy_writes_failed),
             connected,
             current_conn: connected.then(|| load(&self.current_conn)),
             listening: self
@@ -180,6 +194,8 @@ pub struct Identity {
     pub listen: String,
     pub device: String,
     pub spool: String,
+    /// The folder of the second copy (`--heartbeat-dir`), if any.
+    pub heartbeat_copy: Option<String>,
 }
 
 /// The heartbeat document for `snapshot`.
@@ -192,7 +208,7 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
     json!({
         "schema_version": SCHEMA_VERSION,
         "component": COMPONENT,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::BUILD_IDENTITY,
         "pid": identity.pid,
         "started_at": identity.started_at,
         "updated_at": utc_now(),
@@ -206,6 +222,7 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
         "listening": snapshot.listening,
         "device": identity.device,
         "spool": identity.spool,
+        "heartbeat_copy": identity.heartbeat_copy,
         "connected": snapshot.connected,
         "current_conn": snapshot.current_conn,
         "counters": {
@@ -217,6 +234,7 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
             "records_written": snapshot.records_written,
             "records_dropped": snapshot.records_dropped,
             "heartbeat_writes_failed": snapshot.heartbeat_writes_failed,
+            "heartbeat_copy_writes_failed": snapshot.heartbeat_copy_writes_failed,
             "connected": u64::from(snapshot.connected),
             "stopped": u64::from(stopped),
         },
@@ -243,24 +261,49 @@ pub(crate) struct Ticker {
 }
 
 impl Ticker {
+    /// The thread: the file in `spool_dir`, and — when `copy_dir` is given — the same file in
+    /// it too.
     pub(crate) fn spawn(
         spool_dir: &Path,
+        copy_dir: Option<&Path>,
         identity: Identity,
         stats: Arc<Stats>,
         every: Duration,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<Beat>();
         let (done_tx, done) = mpsc::channel::<()>();
+        let temporary_name = format!("{FILE_NAME}.{}.tmp", identity.pid);
         let target = path(spool_dir);
-        let temporary = spool_dir.join(format!("{FILE_NAME}.{}.tmp", identity.pid));
+        let temporary = spool_dir.join(&temporary_name);
+        let copy = copy_dir.map(|dir| (dir.to_path_buf(), path(dir), dir.join(&temporary_name)));
         std::thread::Builder::new()
             .name("heartbeat".to_owned())
             .spawn(move || {
-                let write = |stopped: bool| {
+                let mut copy_failing = false;
+                let mut write = |stopped: bool| {
                     let bytes = serde_json::to_vec(&render(&identity, &stats.snapshot(), stopped))
                         .unwrap_or_default();
                     if replace_atomically(&target, &temporary, &bytes).is_err() {
                         Stats::add(&stats.heartbeat_writes_failed, 1);
+                    }
+                    // The second copy after the first, whatever became of it.
+                    let Some((dir, copy_target, copy_temporary)) = &copy else {
+                        return;
+                    };
+                    let copied = std::fs::create_dir_all(dir)
+                        .and_then(|()| replace_atomically(copy_target, copy_temporary, &bytes));
+                    match copied {
+                        Ok(()) => copy_failing = false,
+                        Err(e) => {
+                            Stats::add(&stats.heartbeat_copy_writes_failed, 1);
+                            if !copy_failing {
+                                copy_failing = true;
+                                stats.error(
+                                    kind::HEARTBEAT_COPY_FAILED,
+                                    &format!("{}: {e}", copy_target.display()),
+                                );
+                            }
+                        }
                     }
                 };
                 write(false);

@@ -11,6 +11,8 @@ Writers today:
 |---|---|---|
 | `webcheck-tee` | COM pass-through loaded **inside 1C's process** | `windows/webcheck-tee/src/Heartbeat.cs` |
 | `webcheck-mirror` | Replays the tee's spool against the gateway | `windows/webcheck-mirror/src/heartbeat.rs` |
+| `maria304-tap` | Recorder between 1C and a Maria-304 | `windows/maria304-tap/src/heartbeat.rs` (fields: its README) |
+| `maria304-mirror` | Replays the tap's spool against the gateway | `windows/maria304-mirror/src/heartbeat.rs` (counters and kinds: its README) |
 
 ## 1. Folder
 
@@ -24,6 +26,11 @@ One companions folder per PC. The default is
   `PRRO_WEBCHECK_TEE_COMPANIONS` (of the 1C process) overrides the folder.
 - **webcheck-mirror** writes only when started with `run --heartbeat-dir <folder>`; there is no
   default. Point it at the same folder as the tee.
+- **maria304-tap** always writes its heartbeat in its spool folder (its `status` reads it there),
+  and ALSO in the companions folder when started with `--heartbeat-dir <folder>` (`run`, or
+  `service install`). It writes every 10 s; it has no `rss_bytes` on Windows.
+- **maria304-mirror** writes only when started with `run --heartbeat-dir <folder>`, as
+  webcheck-mirror; same shape, `host` and timing as webcheck-mirror's.
 - Writers create the folder if it is missing.
 
 The reader is configured with the folder path and reads **every** file in it whose name ends
@@ -101,7 +108,7 @@ An `updated_at` in the future (clock set back) counts as fresh.
 |---|---|---|
 | `schema_version` | integer | `1`. A reader that meets a higher number reports the file as "unsupported schema" and uses nothing from it but its presence. |
 | `component` | string | As in the file name. |
-| `version` | string | The writer's own version — the package version, and to name the exact build the gateway's way, `+` and the short git commit: `0.1.0+16706dfe` (`.dirty` after it for a build from a changed tree, `+unknown` without git). The gateway relays it unchanged (cut at 64 characters); the collector keeps and shows it as sent. |
+| `version` | string | The writer's own version. `maria304-tap`, `maria304-mirror` and `webcheck-tee` write their build identity the gateway's way: `<version>+<first 8 hex digits of the commit>` (`0.1.0+16706dfe`), `.dirty` after it when built from uncommitted changes, `<version>+unknown` when built without git; at most 64 characters. The gateway relays it unchanged (cut at 64 characters); the collector keeps and shows it as sent. |
 | `pid` | integer | The writing process. |
 | `started_at` | string | When this process's heartbeat began. |
 | `updated_at` | string | When this file was written. |
