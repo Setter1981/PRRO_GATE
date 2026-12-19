@@ -863,10 +863,7 @@ mod tests {
             timestamp(at(0))
         );
         assert_eq!(lines, [before.clone()]);
-        assert_eq!(
-            line(&read(5, 17, Dir::C2d, at(0), &[0xFD, b'U'])),
-            before
-        );
+        assert_eq!(line(&read(5, 17, Dir::C2d, at(0), &[0xFD, b'U'])), before);
     }
 
     #[test]
@@ -969,10 +966,7 @@ mod tests {
         // Four quarters fill a run exactly; the fifth starts the next.
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0]["reads"], 4);
-        assert_eq!(
-            lines[0]["hex"].as_str().unwrap().len() / 2,
-            MERGE_MAX_BYTES
-        );
+        assert_eq!(lines[0]["hex"].as_str().unwrap().len() / 2, MERGE_MAX_BYTES);
         assert_eq!(lines[1]["n"], 4);
         assert!(lines[1].get("reads").is_none());
         // One byte too many never joins.
@@ -1005,8 +999,18 @@ mod tests {
         assert_ne!(file_name(before), file_name(after));
         let mut merger = Merger::default();
         let mut items: Vec<Item> = Vec::new();
-        items.extend(merger.push(read(5, 0, Dir::D2c, before, b"a")).into_iter().flatten());
-        items.extend(merger.push(read(5, 1, Dir::D2c, after, b"b")).into_iter().flatten());
+        items.extend(
+            merger
+                .push(read(5, 0, Dir::D2c, before, b"a"))
+                .into_iter()
+                .flatten(),
+        );
+        items.extend(
+            merger
+                .push(read(5, 1, Dir::D2c, after, b"b"))
+                .into_iter()
+                .flatten(),
+        );
         items.extend(merger.take());
         assert_eq!(items.len(), 2, "{items:?}");
         assert_eq!(file_name(item_time(&items[0])), file_name(before));
@@ -1020,7 +1024,10 @@ mod tests {
         assert!(merger.take().is_none());
         for n in 0..3 {
             let now = merger.push(read(5, n, Dir::D2c, at(n), b"x"));
-            assert!(now.iter().all(Option::is_none), "read {n} was written at once");
+            assert!(
+                now.iter().all(Option::is_none),
+                "read {n} was written at once"
+            );
         }
         assert!(merger.is_pending());
         match merger.take() {

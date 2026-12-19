@@ -243,7 +243,11 @@ fn a_writer_that_panics_counts_the_run_it_held_back_as_lost() {
     let dropped = stats.snapshot().records_dropped;
     // The third record is lost in hand. The first two are on disk — or held back in the run
     // when the writer died, and then that line is counted lost too.
-    assert_eq!(dropped, if on_disk < 2 { 2 } else { 1 }, "on disk: {on_disk}");
+    assert_eq!(
+        dropped,
+        if on_disk < 2 { 2 } else { 1 },
+        "on disk: {on_disk}"
+    );
 }
 
 #[test]
