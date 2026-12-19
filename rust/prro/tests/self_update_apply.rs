@@ -1946,7 +1946,11 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
         .expect("the failed package is remembered");
     assert_eq!(first.package_sha256, package_hash);
     assert_eq!(first.why, state::failure::PREFLIGHT_FAILED);
-    assert_eq!(files_in(&layout.backups_dir()).len(), 2, "one set of backups");
+    assert_eq!(
+        files_in(&layout.backups_dir()).len(),
+        2,
+        "one set of backups"
+    );
     assert_eq!(update_events(&db, "UPDATE_INSTALL_STARTED").await, 1);
 
     // The next checks: refused before anything is downloaded; one audit row, not one per check.
@@ -1957,7 +1961,11 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
         assert!(line.contains("not tried again"), "{line}");
         assert!(line.contains("--retry-failed"), "{line}");
     }
-    assert_eq!(requests_for(&server, "/rel/pkg").await, 1, "downloaded again");
+    assert_eq!(
+        requests_for(&server, "/rel/pkg").await,
+        1,
+        "downloaded again"
+    );
     assert_eq!(update_events(&db, "UPDATE_NOT_RETRIED").await, 1);
     // Nothing to install: the service is not stopped, nothing is backed up.
     let nothing = call(UpdateRequest::Install).await;
@@ -1970,13 +1978,20 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     // The operator asks for one more attempt: it is made in full, and fails again.
     let retried = call(UpdateRequest::CheckRetryFailed).await;
     assert_eq!(retried.exit_code, 0, "{retried:?}");
-    assert!(retried.stdout.join("\n").contains("once more"), "{retried:?}");
+    assert!(
+        retried.stdout.join("\n").contains("once more"),
+        "{retried:?}"
+    );
     assert_eq!(requests_for(&server, "/rel/pkg").await, 2);
     let installing = call(UpdateRequest::Install).await;
     assert_eq!(installing.exit_code, 0, "{installing:?}");
     serving_again_after(2).await;
     assert_eq!(update_events(&db, "UPDATE_INSTALL_STARTED").await, 2);
-    assert_eq!(files_in(&layout.backups_dir()).len(), 4, "a second set of backups");
+    assert_eq!(
+        files_in(&layout.backups_dir()).len(),
+        4,
+        "a second set of backups"
+    );
     let again = state::load(&layout.state_file())
         .unwrap()
         .unwrap()
@@ -1987,7 +2002,11 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     // And refused again, as before.
     let refused = call(UpdateRequest::Check).await;
     assert_eq!(refused.exit_code, 69, "{refused:?}");
-    assert_eq!(requests_for(&server, "/rel/pkg").await, 2, "downloaded again");
+    assert_eq!(
+        requests_for(&server, "/rel/pkg").await,
+        2,
+        "downloaded again"
+    );
 
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(60), serving)
@@ -2094,7 +2113,10 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
         &stand.options(Duration::from_secs(30), None),
     )
     .await;
-    assert!(matches!(outcome, InstallOutcome::NotInstalled(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, InstallOutcome::NotInstalled(_)),
+        "{outcome:?}"
+    );
     let first = failed_package().expect("remembered");
     assert_eq!(
         first.package_sha256,
@@ -2117,13 +2139,20 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
         &stand.options(Duration::from_secs(30), None),
     )
     .await;
-    assert!(matches!(outcome, InstallOutcome::NotInstalled(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, InstallOutcome::NotInstalled(_)),
+        "{outcome:?}"
+    );
     let again = failed_package().expect("remembered again");
     assert_eq!(again.package_sha256, first.package_sha256);
     assert!(when(&again) >= when(&first), "{again:?} / {first:?}");
 
     // Another package: forgotten as its install begins…
-    let good = good_preflight_stub(stand.dir.path(), version, &stand.dir.path().join("ran-from"));
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        version,
+        &stand.dir.path().join("ran-from"),
+    );
     let staged = stand.stage(&good, version, Urgency::Urgent);
     let outcome = apply::install(
         &stand.layout,
@@ -2168,10 +2197,17 @@ async fn pre_update_backups_are_pruned_when_an_update_ends() {
             &stand.options(Duration::from_secs(30), None),
         )
         .await;
-        assert!(matches!(outcome, InstallOutcome::NotInstalled(_)), "{outcome:?}");
+        assert!(
+            matches!(outcome, InstallOutcome::NotInstalled(_)),
+            "{outcome:?}"
+        );
     }
     let left = files_in(&stand.layout.backups_dir());
-    let of = |kind: &str| left.iter().filter(|n| n.contains(&format!("-{kind}-"))).count();
+    let of = |kind: &str| {
+        left.iter()
+            .filter(|n| n.contains(&format!("-{kind}-")))
+            .count()
+    };
     assert_eq!((of("main"), of("secure")), (3, 3), "{left:?}");
     let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
     for named in [st.backup_main.unwrap(), st.backup_secure.unwrap()] {
