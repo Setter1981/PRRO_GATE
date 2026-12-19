@@ -29,7 +29,7 @@ see [Serial mode](#serial-mode-a-register-on-a-com-port).
 | Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. The writer shares no lock with the forwarding threads (only the channel and atomic counters). Tested with a writer that takes 1 s at each file write, a writer hung at its file write, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
 | No password on disk | In the spool only (the device gets the real bytes): the cashier login `UPAS<10-character password><cashier>` with the 10 password bytes as `*`; the system key `SVSL<mode>[<password>]` with its WHOLE payload as `*` (the driver's parser guesses a 4-character password after the mode and nothing in the repository confirms where it ends); and ALWAYS the two bytes after such a frame's end — its CRC (a 16-bit CRC over a short password gives the password back), or, in a connection without CRC, the next frame's first two bytes. The scanner does not guess whether CRC is on; it still reads the bytes it hides, so a login that starts right there is hidden too. The frame's length byte stays, so the frame still reads (as `redacted`). Works when a command, its password or what follows is split across reads at any byte. |
 | The listener recovers | 10 failed accepts in a row close the listening socket and bind it again (`listener_reset`); while it cannot be bound the tap retries every 2 s and the heartbeat says `listening: null` with the reason. |
-| Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
+| Spool survives a crash | One write per line; nothing is held in the process but the writer's one run of small reads it is merging (see [The spool](#the-spool)): a crash loses at most that run — at most 4096 bytes, its last read not older than about 20 ms — and the line being written. `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
 | Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
 | Serial mode | Every line above holds there too, with ports for sockets; what differs is in [Serial mode](#serial-mode-a-register-on-a-com-port). |
 
@@ -121,6 +121,7 @@ events. `--json`: one object per line with the same fields. What a serial exchan
 
 ```json
 {"v":1,"ts":"2026-12-13T10:30:15.123+02:00","conn":5,"n":17,"dir":"c2d","hex":"fd55504153…"}
+{"v":1,"ts":"2026-12-13T10:30:15.130+02:00","conn":5,"n":18,"dir":"d2c","hex":"fd444f4e…","reads":3,"ts_last":"2026-12-13T10:30:15.134+02:00"}
 {"v":1,"ts":"2026-12-13T10:30:15.120+02:00","conn":5,"ev":"open","detail":{"peer":"127.0.0.1:50123","device":"192.168.1.50:9100"}}
 ```
 
@@ -130,9 +131,22 @@ events. `--json`: one object per line with the same fields. What a serial exchan
 - `n`: the read's number within the connection, both directions together, from 0, in the order
   the reads happened (a request's reads always come before the answer's). Lines of one
   connection can stand a few places out of `n` order in the file; `n` is the order.
-- `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of ONE read, as
-  forwarded (passwords and their CRC hidden). A read that could not be passed on (the other side's socket
+- `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of the line's read(s), as
+  forwarded (passwords and their CRC hidden — on the forwarding thread, before the writer sees
+  them). A read that could not be passed on (the other side's socket
   failed) is not recorded: its `n` is skipped and the `close` event says which side failed.
+- **Merged reads** (the second line above). The writer — never the forwarding threads — joins
+  consecutive reads into one line when each is the same connection and direction, the very
+  next `n`, read at most 20 ms after the one before (not before it), for the same day file, and
+  the line stays within 4096 bytes. Anything else (the other direction, a hole in `n`, a longer
+  pause, any event) writes the run out first, so the file's order is kept. A merged line has the
+  `ts` and `n` of its first read, `hex` of all its reads one after the other, and two more
+  fields: `reads` (how many, at least 2: it holds reads `n` .. `n + reads - 1`) and `ts_last`
+  (the last one's time). A line of one read is exactly as before. Putting a stream back
+  together from `hex` in `n` order gives the same bytes either way; `frames` and the mirror
+  count a merged line as its `reads` numbers when they look for holes, and date a frame it
+  completes by `ts_last`. The run is written as soon as the queue has been quiet for 20 ms, at
+  the stop and when recording ends. `records_written` counts lines.
 - Events: `start`, `stop` (`conn` 0: the tap's own), `open`, `close` (`detail.reason`:
   `client_closed`, `device_closed`, `client_error`, `device_error`, `stop`, `tap_error`; the
   bytes each way; `closed_after_grace`), `device_unreachable`, `refused_second_client`.
@@ -216,6 +230,25 @@ tell the coordinator (the never-waking stop test — the failure CI showed on Wi
 The Windows build compiles and links (`x86_64-pc-windows-gnu` from Linux: clippy of every
 target, release exe); it has not been run on Windows.
 
+Merged reads (2026-12-19), verified on Linux: the merger's rules one by one, deterministically
+(same connection and direction, the very next `n`, at most 20 ms after the run's last read —
+20 ms joins, 21 does not —, a read timed before the run's last one, local midnight, the
+4096-byte cap, an event writing the run out first, a run of one read written byte for byte as
+before); through the real writer, 10 000 one-byte reads written as a few lines that give the
+bytes back, every read in exactly one line; a run held back reaching the disk with no further
+record and no stop; a writer panic counting the run it held as a lost line; the password split
+over one-byte reads still hidden in the merged line; `frames` and the mirror reading a merged
+spool exactly as one line per read (the frames, the one hole, the times and numbers of the reads
+that completed them; the mirror also for a connection still open). Teeth checked, each mutation
+turning its tests red and the restore green: the 20 ms bound made exclusive; the `n` check, the
+direction check, the size cap removed; an event not writing the run out first (also the
+"`stop` comes last" checks of the `cli` and `forwarding` tests); the run not written when the
+queue goes quiet; `ts_last` taking the first read's time; a panic not counting the held run; in
+`frames` a merged line counted as one number (a false `gap 7`); in the mirror the same, an open
+connection cut by line index, a frame dated by a merged line's first read. Not verified: merging
+on the real COM port — the 20 ms gap is a choice made from the first run's 1–4 bytes a read, not
+a measurement of that port's pauses.
+
 **Not verified** — has never run:
 
 - against a real Maria-304 or through the vendor DLL: the DLL's timeouts, its reaction to an
@@ -267,7 +300,7 @@ wiring: DTR → the other end's DSR and DCD, RTS → its CTS). The library is po
 (`COM10`) as if it were the register's port; the tap opens the other end (`--listen-serial
 COM11`, "the client side") and the real port (`--device-serial COM1`, "the device side") and
 relays between them. The tap installs nothing: com0com is installed by the operator (e.g. its
-`setupc install PortName=COM10 PortName=COM11`, default pin settings — not tried here).
+`setupc install PortName=COM10 PortName=COM11`, default pin settings — that is how the pairs of the runs below were made).
 
 ```
 maria304-tap run --listen-serial COM11 --device-serial COM1 --spool C:\ProgramData\PrroMaria304Tap\spool
@@ -325,6 +358,10 @@ the wire), so they stand in order:
 
 - `c2d` = from the library's end (COM11) to the register (COM1); `d2c` the other way. `ts` is
   taken when the bytes were read.
+- A real COM port hands the bytes over a few at a time (the first run against a register,
+  2026-12-19: 1–4 bytes a read, so one line per read made a 54 KB answer some 14 000 lines,
+  1.3 MB): that is why the writer merges consecutive reads into one line ([The spool](#the-spool),
+  "Merged reads"); the bytes, their order and their numbering are unchanged.
 - Link events: `ports_open` (each side's lines, the outputs set from them, stale bytes thrown
   away), `lines` (`side`, the four input lines, `set`: the other port's DTR/RTS, or `null` when
   only DCD or RING changed), `line_error` (`breaks`, `parity`, `framing`, `overrun`), `open` /
@@ -399,30 +436,49 @@ without `\\.\`; in `frames`: probes as junk again, a probe taken for a CRC, `REA
 probe judged by the old CRC state, `LBMP` data read as frames, the short-packet rule off; the
 password scanner removed (the serial password test).
 
-The Windows port (`src/serial/windows.rs`) **has never run** — not against a real COM port,
-not against com0com, not under any emulator. It compiles and links: clippy of every target for
+The Windows port (`src/serial/windows.rs`) compiles and links: clippy of every target for
 `x86_64-pc-windows-gnu`, and the release build for 32-bit old Windows (`i686-win7-windows-gnu`,
 `-Zbuild-std`: no import that Vista lacks; the comm imports are `CreateFileW`, `ReadFile`,
 `WriteFile`, `GetOverlappedResult`, `CancelIoEx` (the newest, Vista), `SetupComm`,
 `GetCommState`, `SetCommState`, `SetCommTimeouts`, `SetCommMask`, `WaitCommEvent`,
 `GetCommModemStatus`, `EscapeCommFunction`, `ClearCommError`, `PurgeComm`, `CreateEventW`,
 `ResetEvent`, `WaitForSingleObject`, `CloseHandle`). A Windows-only test (a COM port that does
-not exist is reported, the tap keeps trying) runs on the `windows-latest` CI only and has not
-run yet.
+not exist is reported, the tap keeps trying) runs on the `windows-latest` CI only.
+
+**Run by hand on real Windows (2026-12-19, the build before read merging), not by any test in
+this repository:**
+
+- 64-bit Windows 11, two com0com 2.2.2.0 pairs, the tap between them (`run`, then as the
+  installed service): the far end's DTR arrives as DSR and RTS as CTS both ways in 1–11 ms (the
+  library waits 50 ms for CTS); a single byte passes at once (worst of 20: 30 ms); all 256 byte
+  values and 16 KiB blocks both ways unchanged; 200 request/answer exchanges; the far end
+  closing seen as DSR off; the tap's byte counters equal to the bytes sent, no record dropped.
+  The driver's two ends were played by .NET's `SerialPort`, the class the vendor's library uses.
+- The vendor's library (4.1) through the service on those virtual ports, against a stand-in
+  that answers only the probe: it opened the port, got `READY` for its probe and sent its first
+  commands (`CSIN1`, `SYNC`).
+- 32-bit Windows Vista SP2, a real Maria-304 on a real port (a PCI serial card), com0com 2.2.2.0
+  i386, the service: the vendor's library through the tap — an X report (54 KB of answer) and
+  sales; no break, parity, framing or overrun error (so the line is `115200 8E2`), no lost
+  port, no record dropped; the service started with Windows after a restart, took the
+  register's port, and the library connected as before. The real port hands over 1–4 bytes a
+  read (hence the merging above).
+- The service's install and uninstall in the serial mode, on both systems.
 
 **Not verified** — never run:
 
-- the Win32 port itself: whether com0com reports the far end's DTR/RTS as DSR/DCD/CTS and fires
-  `WaitCommEvent` for them as assumed; the latency through the tap (the library waits 50 ms for
-  CTS after raising DTR, 2 s for a probe's answer, and expects a byte every 3 s); whether opening
-  the real port pulses DTR/RTS before `SetCommState` sets them (a driver may raise them at open);
-  what a pulled USB adapter's driver returns (an error, or endless timeouts — then the loss is
-  seen only when a call fails); `CancelIoEx` waking every pending call at the stop; what
-  com0com does with bytes the register sends while the library does not hold its end (dropped
-  at once, or a write that times out — which the tap would take for a lost port and reopen);
-- the library through the tap at all, a real Maria-304 on a real port, the line format
-  `115200 8E2` (taken from the task, not read off a device);
-- the service in the serial mode (install, start, stop, restart), and the kit scripts (TCP only).
+- whether opening the real port pulses DTR/RTS before `SetCommState` sets them (a driver may
+  raise them at open; the register did not mind); what a pulled USB adapter's driver returns
+  (an error, or endless timeouts — then the loss is seen only when a call fails); what com0com
+  does with bytes the register sends while the library does not hold its end (dropped at once,
+  or a write that times out — which the tap would take for a lost port and reopen);
+- a stop with calls pending in a real driver (`CancelIoEx`) other than the service's ordinary
+  stop;
+- read merging on a real port (the 20 ms gap is a choice, not a measurement of that port).
+
+Seen on the real system and worth knowing: a port name can be free in the list of present
+ports and still be marked "in use" in Windows' COM name database (a device that had it once);
+com0com's `setupc` then asks in a window. Pick names that are free in both.
 
 Known behaviour, left as it is for now:
 

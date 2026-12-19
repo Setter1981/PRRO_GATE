@@ -13,7 +13,8 @@
 //! A connection still open in the spool is cut only as far as its reads are complete: up to the
 //! first missing `n` (a line still on its way to the file), and not into a frame whose CRC may
 //! still come. A closed connection is cut whole; a hole in its reads (records the tap dropped)
-//! restarts both streams after it.
+//! restarts both streams after it. A line the tap merged stands for all the reads it holds
+//! (`n` ..= `last_n`), and a frame it completes is dated by its last read.
 
 use maria304_driver::wire::codec::START;
 use maria304_driver::wire::{decode_frame, FrameError};
@@ -37,7 +38,7 @@ pub struct WireFrame {
     pub dir: Dir,
     /// The payload, CP866-decoded: the 4-character command, then its parameters.
     pub text: String,
-    /// The read that completed the frame.
+    /// The read that completed the frame (in a line the tap merged: its last read).
     pub n: u64,
     /// Its spool time.
     pub ts: String,
@@ -61,10 +62,16 @@ pub fn assemble(connection: &Connection) -> Assembled {
     reads.sort_by_key(|read| read.n);
     if !connection.closed {
         // Only the reads every earlier one of which is there.
+        let mut next: u64 = 0;
         let complete = reads
             .iter()
-            .enumerate()
-            .take_while(|(index, read)| read.n == *index as u64)
+            .take_while(|read| {
+                let follows = read.n == next;
+                if follows {
+                    next = read.last_n.saturating_add(1);
+                }
+                follows
+            })
             .count();
         reads.truncate(complete);
     }
@@ -78,7 +85,7 @@ pub fn assemble(connection: &Connection) -> Assembled {
             cutter.cut(Dir::D2c, &mut d2c, true);
             cutter.out.gaps += 1;
         }
-        expected = expected.max(read.n + 1);
+        expected = expected.max(read.last_n.saturating_add(1));
         match read.dir {
             Dir::C2d => {
                 c2d.push(read);
@@ -120,8 +127,8 @@ impl Stream {
         self.bytes.extend_from_slice(&read.bytes);
         self.segments.push_back(Segment {
             len: read.bytes.len(),
-            n: read.n,
-            ts: read.ts.clone(),
+            n: read.last_n,
+            ts: read.last_ts.clone(),
         });
     }
 
@@ -235,5 +242,103 @@ impl Cutter {
                 },
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use maria304_driver::wire::encode_frame_bytes;
+
+    use super::*;
+
+    fn exchange() -> Vec<(Dir, Vec<u8>)> {
+        let frame = |payload: &[u8], crc| encode_frame_bytes(payload, crc).unwrap();
+        vec![
+            (Dir::C2d, frame(b"CSIN1", false)),
+            (Dir::D2c, frame(b"DONE", true)),
+            (Dir::C2d, frame(b"PREP1", true)),
+            (Dir::D2c, frame(b"DONE", true)),
+            (Dir::D2c, frame(b"SOFTBLOCK", true)),
+        ]
+    }
+
+    /// The reads of `parts` one byte each, numbered from 0, as a COM port hands them over —
+    /// or, `merged`, as the tap's writer joins them: one line per part. `hole_before`: one read
+    /// lost before that part.
+    fn reads(parts: &[(Dir, Vec<u8>)], merged: bool, hole_before: Option<usize>) -> Vec<Read> {
+        let mut out = Vec::new();
+        let mut n = 0u64;
+        for (index, (dir, bytes)) in parts.iter().enumerate() {
+            if hole_before == Some(index) {
+                n += 1;
+            }
+            if merged {
+                let last_n = n + bytes.len() as u64 - 1;
+                out.push(Read {
+                    n,
+                    last_n,
+                    dir: *dir,
+                    ts: format!("t{n}"),
+                    last_ts: format!("t{last_n}"),
+                    bytes: bytes.clone(),
+                });
+                n = last_n + 1;
+            } else {
+                for &byte in bytes {
+                    out.push(Read {
+                        n,
+                        last_n: n,
+                        dir: *dir,
+                        ts: format!("t{n}"),
+                        last_ts: format!("t{n}"),
+                        bytes: vec![byte],
+                    });
+                    n += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn connection(reads: Vec<Read>, closed: bool) -> Connection {
+        Connection {
+            conn: 3,
+            file: "frames-20261219.jsonl".to_owned(),
+            device: None,
+            reads,
+            closed,
+        }
+    }
+
+    #[test]
+    fn merged_lines_cut_exactly_as_one_line_per_read() {
+        let parts = exchange();
+        for closed in [true, false] {
+            let one = assemble(&connection(reads(&parts, false, None), closed));
+            let merged = assemble(&connection(reads(&parts, true, None), closed));
+            assert_eq!(merged, one, "closed: {closed}");
+            // Not a hole, and a connection still open is cut through every merged line.
+            assert_eq!(merged.gaps, 0, "closed: {closed}");
+            assert_eq!(merged.frames.len(), 5, "closed: {closed}");
+            // Dated by the read that completed each frame: the last of its line.
+            assert_eq!(
+                (merged.frames[0].n, merged.frames[0].ts.as_str()),
+                (7, "t7")
+            );
+        }
+    }
+
+    #[test]
+    fn a_hole_among_merged_lines_is_still_one_hole() {
+        let parts = exchange();
+        let one = assemble(&connection(reads(&parts, false, Some(4)), true));
+        let merged = assemble(&connection(reads(&parts, true, Some(4)), true));
+        assert_eq!(merged, one);
+        assert_eq!(merged.gaps, 1);
+        // Still open: cut only up to the hole.
+        let one = assemble(&connection(reads(&parts, false, Some(4)), false));
+        let merged = assemble(&connection(reads(&parts, true, Some(4)), false));
+        assert_eq!(merged, one);
+        assert_eq!(merged.frames.len(), 4);
     }
 }

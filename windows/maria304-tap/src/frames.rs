@@ -14,7 +14,10 @@
 //! frame whose password (and CRC) the tap hid cannot check out — it is shown as `redacted`,
 //! not `bad` (see [`crate::redact`]). Bytes outside any frame are shown as `junk`, a frame cut by the
 //! end of the connection as `truncated`. When reads of a connection are missing from the
-//! spool (records dropped), both streams restart after the hole and a `gap` line says so.
+//! spool (records dropped), both streams restart after the hole and a `gap` line says so. A
+//! merged line (`reads` K: the writer joined reads `n` .. `n + K - 1` into one) counts as those
+//! K reads, and what it completes is dated by its last read (`ts_last`): which of its reads
+//! completed a frame inside it is not recorded.
 //!
 //! What a serial exchange has and TCP does not:
 //!
@@ -170,10 +173,11 @@ pub enum Entry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
-    /// The spool timestamp of the read that completed it (events: their own).
+    /// The spool timestamp of the read that completed it (events: their own; a merged spool
+    /// line: its last read's).
     pub ts: String,
     pub conn: u64,
-    /// The read (`n`) that completed it; none for events.
+    /// The read (`n`) that completed it (a merged spool line: its last read); none for events.
     pub n: Option<u64>,
     pub entry: Entry,
 }
@@ -302,8 +306,12 @@ pub struct Report {
 
 struct Chunk {
     n: u64,
+    /// The last read the line holds: `n` itself, or more for a merged line.
+    last_n: u64,
     dir: Dir,
     ts: String,
+    /// The last read's time (`ts_last` of a merged line).
+    last_ts: String,
     bytes: Vec<u8>,
 }
 
@@ -376,12 +384,25 @@ fn parse_line(raw: &[u8]) -> Option<(u64, Parsed)> {
         let n = value.get("n").and_then(Value::as_u64);
         return Some((conn, Parsed::Event(ts, ev.to_owned(), detail, n)));
     }
+    let n = value.get("n")?.as_u64()?;
+    // A merged line holds reads `n` .. `n + reads - 1`, the last one read at `ts_last`.
+    let reads = value
+        .get("reads")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    let last_ts = value
+        .get("ts_last")
+        .and_then(Value::as_str)
+        .map_or_else(|| ts.clone(), str::to_owned);
     Some((
         conn,
         Parsed::Read(Chunk {
-            n: value.get("n")?.as_u64()?,
+            n,
+            last_n: n.saturating_add(reads - 1),
             dir: Dir::parse(value.get("dir")?.as_str()?)?,
             ts,
+            last_ts,
             bytes: unhex(value.get("hex")?.as_str()?)?,
         }),
     ))
@@ -410,8 +431,8 @@ impl Stream {
         self.bytes.extend_from_slice(&read.bytes);
         self.segments.push_back(Segment {
             len: read.bytes.len(),
-            n: read.n,
-            ts: read.ts.clone(),
+            n: read.last_n,
+            ts: read.last_ts.clone(),
         });
     }
 
@@ -674,6 +695,14 @@ impl Numbered<'_> {
         }
     }
 
+    /// The last number it stands for (a merged read: its last read).
+    fn last_n(&self) -> u64 {
+        match self {
+            Numbered::Read(read) => read.last_n,
+            Numbered::Event(event) => event.0,
+        }
+    }
+
     fn ts(&self) -> &str {
         match self {
             Numbered::Read(read) => &read.ts,
@@ -716,7 +745,7 @@ fn assemble(conn: u64, data: Conn) -> Vec<Line> {
                 },
             );
         }
-        expected = expected.max(n + 1);
+        expected = expected.max(item.last_n().saturating_add(1));
         let read = match item {
             Numbered::Event((n, ts, ev, detail)) => {
                 assembler.emit(
