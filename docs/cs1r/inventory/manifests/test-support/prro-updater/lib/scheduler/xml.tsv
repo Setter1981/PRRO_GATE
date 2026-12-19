@@ -1,0 +1,4 @@
+test-support	prro-updater	prro-updater	scheduler::xml::tests::a_document_reads_into_elements_and_their_text	false
+test-support	prro-updater	prro-updater	scheduler::xml::tests::an_element_found_twice_is_an_error_not_the_first	false
+test-support	prro-updater	prro-updater	scheduler::xml::tests::entities_decode_and_unknown_ones_are_refused	false
+test-support	prro-updater	prro-updater	scheduler::xml::tests::malformed_documents_are_errors	false

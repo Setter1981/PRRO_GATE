@@ -14,6 +14,12 @@
 //!
 //! What it writes, exactly: record files in its own state folder, by `register` and `forget`.
 //! It replaces, stops and starts no program, installs nothing and fetches nothing.
+//!
+//! **Slice K3a** adds the seam of the system's job scheduler ([`scheduler`]: Windows' by its
+//! own tools, "not supported on this platform yet" elsewhere) and `prro-updater probe
+//! scheduler` ([`probe`]), which proves the scheduler on the PC it runs on — one job of its
+//! own registered, run, read back and removed again, with its files. Nothing else of K3 (no
+//! service, no judge, no probation, no fetch).
 
 pub mod cli;
 pub mod config;
@@ -22,8 +28,10 @@ pub mod kit;
 pub mod names;
 pub mod plan;
 pub mod platform;
+pub mod probe;
 pub mod record;
 pub mod release;
+pub mod scheduler;
 pub mod serial;
 
 // `test-support` opens the shared crate's rehearsal trust root (throwaway keys). It is never a
