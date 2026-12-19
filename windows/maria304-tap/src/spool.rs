@@ -249,7 +249,7 @@ impl Run {
             // Not before the last read (a clock set back), and at most `MERGE_GAP` after it.
             && at
                 .duration_since(self.last_at)
-                .is_ok_and(|gap| gap <= MERGE_GAP)
+                .is_ok_and(|gap| gap < MERGE_GAP)
             && self.bytes.len() + len <= MERGE_MAX_BYTES
             && file_name(at) == self.file
     }

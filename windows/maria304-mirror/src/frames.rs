@@ -85,7 +85,7 @@ pub fn assemble(connection: &Connection) -> Assembled {
             cutter.cut(Dir::D2c, &mut d2c, true);
             cutter.out.gaps += 1;
         }
-        expected = expected.max(read.last_n.saturating_add(1));
+        expected = expected.max(read.n + 1);
         match read.dir {
             Dir::C2d => {
                 c2d.push(read);
