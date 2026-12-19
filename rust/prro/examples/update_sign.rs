@@ -759,7 +759,8 @@ mod tests {
         );
     }
 
-    /// The production root (key A alone, two needed) accepts nothing the tool can make.
+    /// The production root (keys A, B and C, two needed) accepts nothing made with keys that
+    /// are not its own: every key of the root is shown as not verifying.
     #[test]
     fn verify_with_the_production_root_accepts_nothing() {
         let scratch = Scratch::new();
@@ -775,13 +776,15 @@ mod tests {
             Err("refused: 0 distinct keys of the trust root verify, 2 needed".to_string())
         );
         assert!(
-            out.contains(&"trust root: compiled in — 1 key, 2 distinct needed".to_string()),
+            out.contains(&"trust root: compiled in — 3 keys, 2 distinct needed".to_string()),
             "{out:?}"
         );
-        assert!(
-            out.contains(&"key 49de7e5f30f45e56: does not verify".to_string()),
-            "{out:?}"
-        );
+        for fingerprint in ["49de7e5f30f45e56", "b9c1aca56f5f091a", "7456353f3033e07f"] {
+            assert!(
+                out.contains(&format!("key {fingerprint}: does not verify")),
+                "{out:?}"
+            );
+        }
     }
 
     /// `verify` reads every file as a signature file: a malformed one is refused with the

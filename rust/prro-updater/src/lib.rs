@@ -56,9 +56,7 @@ mod tests {
         ));
     }
 
-    /// The threshold is the shared root's — compiled in, two distinct keys. The production
-    /// root holds one key today, so no real kit is accepted yet: the honest answer until the
-    /// other keys exist.
+    /// The threshold is the shared root's — compiled in, two distinct keys of its three.
     #[test]
     fn the_threshold_is_the_shared_roots_two_distinct_keys() {
         assert_eq!(prro_release_trust::RELEASE_ROOT_THRESHOLD, 2);
