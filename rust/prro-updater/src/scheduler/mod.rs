@@ -1065,7 +1065,12 @@ pub(crate) mod tests {
     fn enabled_and_the_principal_are_read_as_written() {
         let xml = task_xml(&spec()).unwrap();
         let boot = "<Enabled>true</Enabled>\r\n    </BootTrigger>";
-        for (value, enabled) in [("false", false), ("0", false), ("1", true), (" true ", true)] {
+        for (value, enabled) in [
+            ("false", false),
+            ("0", false),
+            ("1", true),
+            (" true ", true),
+        ] {
             let changed = xml.replace(boot, &format!("<Enabled>{value}</Enabled></BootTrigger>"));
             let facts = parse_task_xml(&changed).unwrap();
             assert_eq!(facts.boot_trigger.unwrap().enabled, enabled, "{value:?}");
@@ -1079,7 +1084,11 @@ pub(crate) mod tests {
         let end = xml.find("</Principals>").unwrap() + "</Principals>".len();
         for principals in ["<Principals></Principals>", ""] {
             let changed = format!("{}{principals}{}", &xml[..start], &xml[end..]);
-            assert_eq!(parse_task_xml(&changed).unwrap().user_id, None, "{principals:?}");
+            assert_eq!(
+                parse_task_xml(&changed).unwrap().user_id,
+                None,
+                "{principals:?}"
+            );
         }
         let no_triggers = {
             let start = xml.find("<Triggers>").unwrap();
