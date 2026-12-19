@@ -6,8 +6,10 @@
 //! `counters.stopped = 1`. A killed tap simply stops updating it. Its shape follows the
 //! companions' contract (`docs/operations/companion-heartbeat.md`: `schema_version`,
 //! `component`, `version`, `pid`, `started_at`, `updated_at`, `rss_bytes`, `host`,
-//! `counters`, `last_errors`) plus the tap's own fields (`listen`, `listening`, `device`,
-//! `spool`, `connected`, `current_conn`), which a reader of that contract ignores.
+//! `counters`, `last_errors`) plus the tap's own fields (`mode`, `listen`, `listening`,
+//! `device`, `spool`, `connected`, `current_conn`, `serial`), which a reader of that contract
+//! ignores. In the serial mode `listen` and `device` are the two ports, `listening` is the
+//! tap's end of the virtual pair while it is open, and `serial` says how each port is.
 //!
 //! With `--heartbeat-dir DIR` every write also goes to `DIR\maria304-tap.heartbeat.json` (the
 //! companions folder the gateway reads): the same bytes, written the same way (a temporary file
@@ -27,6 +29,8 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+
+use crate::serial::{Lines, Outputs};
 
 /// The file's name, in the spool folder.
 pub const FILE_NAME: &str = "maria304-tap.heartbeat.json";
@@ -66,6 +70,12 @@ pub mod kind {
     /// The heartbeat's second copy (`--heartbeat-dir`) could not be written (recorded once per
     /// run of failures, counted every time); the first copy and forwarding go on.
     pub const HEARTBEAT_COPY_FAILED: &str = "heartbeat_copy_failed";
+    /// Serial mode: a port could not be opened (in use, missing); tried again every 2 s,
+    /// recorded once per run of failures.
+    pub const PORT_UNAVAILABLE: &str = "port_unavailable";
+    /// Serial mode: an open port failed (an adapter pulled, a driver error); it was closed and
+    /// is opened again.
+    pub const PORT_LOST: &str = "port_lost";
 }
 
 /// One entry of `last_errors`.
@@ -94,10 +104,47 @@ pub struct Stats {
     pub heartbeat_writes_failed: AtomicU64,
     /// Failed writes of the second copy (`--heartbeat-dir`).
     pub heartbeat_copy_writes_failed: AtomicU64,
+    /// Serial mode: breaks seen on either port.
+    pub breaks: AtomicU64,
+    pub parity_errors: AtomicU64,
+    pub framing_errors: AtomicU64,
+    /// Serial mode: overruns (the port's hardware, or its input buffer).
+    pub overruns: AtomicU64,
+    /// Serial mode: input-line changes seen (and relayed when they are DSR or CTS).
+    pub line_changes: AtomicU64,
+    /// Serial mode: open ports that failed (closed, opened again).
+    pub ports_lost: AtomicU64,
+    /// Serial mode: failed attempts to open a port.
+    pub port_open_failures: AtomicU64,
+    /// Serial mode: bytes that had arrived at one port while the other was not open, thrown
+    /// away when both were (never forwarded late).
+    pub bytes_discarded: AtomicU64,
     connected: AtomicBool,
     current_conn: AtomicU64,
     listening: Mutex<Option<String>>,
     errors: Mutex<VecDeque<ErrorEntry>>,
+    serial: Mutex<SerialState>,
+}
+
+/// Serial mode: how the two ports are.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SerialState {
+    /// The tap's end of the virtual pair.
+    pub client: PortState,
+    /// The register's port.
+    pub device: PortState,
+}
+
+/// One port.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortState {
+    pub open: bool,
+    /// While it is not open: why the last attempt failed.
+    pub error: Option<String>,
+    /// While it is open and the other one too: its input lines, as last seen.
+    pub lines: Option<Lines>,
+    /// While it is open and the other one too: its outputs, as the tap set them.
+    pub outputs: Option<Outputs>,
 }
 
 /// The counters at one moment.
@@ -112,10 +159,19 @@ pub struct Snapshot {
     pub records_dropped: u64,
     pub heartbeat_writes_failed: u64,
     pub heartbeat_copy_writes_failed: u64,
+    pub breaks: u64,
+    pub parity_errors: u64,
+    pub framing_errors: u64,
+    pub overruns: u64,
+    pub line_changes: u64,
+    pub ports_lost: u64,
+    pub port_open_failures: u64,
+    pub bytes_discarded: u64,
     pub connected: bool,
     pub current_conn: Option<u64>,
     pub listening: Option<String>,
     pub errors: Vec<ErrorEntry>,
+    pub serial: SerialState,
 }
 
 impl Stats {
@@ -148,6 +204,11 @@ impl Stats {
         self.connected.store(conn.is_some(), Ordering::Relaxed);
     }
 
+    /// Change the serial ports' state (never held across I/O).
+    pub(crate) fn serial(&self, change: impl FnOnce(&mut SerialState)) {
+        change(&mut self.serial.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
     pub(crate) fn set_listening(&self, address: Option<String>) {
         *self
             .listening
@@ -168,6 +229,14 @@ impl Stats {
             records_dropped: load(&self.records_dropped),
             heartbeat_writes_failed: load(&self.heartbeat_writes_failed),
             heartbeat_copy_writes_failed: load(&self.heartbeat_copy_writes_failed),
+            breaks: load(&self.breaks),
+            parity_errors: load(&self.parity_errors),
+            framing_errors: load(&self.framing_errors),
+            overruns: load(&self.overruns),
+            line_changes: load(&self.line_changes),
+            ports_lost: load(&self.ports_lost),
+            port_open_failures: load(&self.port_open_failures),
+            bytes_discarded: load(&self.bytes_discarded),
             connected,
             current_conn: connected.then(|| load(&self.current_conn)),
             listening: self
@@ -182,6 +251,11 @@ impl Stats {
                 .iter()
                 .cloned()
                 .collect(),
+            serial: self
+                .serial
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 }
@@ -196,6 +270,47 @@ pub struct Identity {
     pub spool: String,
     /// The folder of the second copy (`--heartbeat-dir`), if any.
     pub heartbeat_copy: Option<String>,
+    /// The service's name when the service manager runs the tap; `None` in a console.
+    pub service: Option<String>,
+    /// The serial mode's ports and line format; `None`: the TCP mode.
+    pub serial: Option<SerialIdentity>,
+}
+
+/// What the serial mode was told.
+#[derive(Debug, Clone)]
+pub struct SerialIdentity {
+    pub listen_port: String,
+    pub device_port: String,
+    /// `115200 8E2`.
+    pub settings: String,
+}
+
+fn lines_json(lines: Option<Lines>) -> Value {
+    lines.map_or(
+        Value::Null,
+        |l| json!({"cts": l.cts, "dsr": l.dsr, "dcd": l.dcd, "ring": l.ring}),
+    )
+}
+
+fn outputs_json(outputs: Option<Outputs>) -> Value {
+    outputs.map_or(Value::Null, |o| json!({"dtr": o.dtr, "rts": o.rts}))
+}
+
+fn serial_json(identity: &SerialIdentity, state: &SerialState) -> Value {
+    let port = |name: &str, port: &PortState| {
+        json!({
+            "port": name,
+            "open": port.open,
+            "error": port.error,
+            "lines": lines_json(port.lines),
+            "outputs": outputs_json(port.outputs),
+        })
+    };
+    json!({
+        "settings": identity.settings,
+        "client": port(&identity.listen_port, &state.client),
+        "device": port(&identity.device_port, &state.device),
+    })
 }
 
 /// The heartbeat document for `snapshot`.
@@ -218,13 +333,19 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
             "os_version": os_version(),
             "arch": std::env::consts::ARCH,
         },
+        "mode": if identity.serial.is_some() { "serial" } else { "tcp" },
         "listen": identity.listen,
         "listening": snapshot.listening,
         "device": identity.device,
         "spool": identity.spool,
         "heartbeat_copy": identity.heartbeat_copy,
+        "service": identity.service,
         "connected": snapshot.connected,
         "current_conn": snapshot.current_conn,
+        "serial": identity
+            .serial
+            .as_ref()
+            .map(|serial| serial_json(serial, &snapshot.serial)),
         "counters": {
             "connections": snapshot.connections,
             "refused_second_client": snapshot.refused_second_client,
@@ -235,6 +356,14 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
             "records_dropped": snapshot.records_dropped,
             "heartbeat_writes_failed": snapshot.heartbeat_writes_failed,
             "heartbeat_copy_writes_failed": snapshot.heartbeat_copy_writes_failed,
+            "breaks": snapshot.breaks,
+            "parity_errors": snapshot.parity_errors,
+            "framing_errors": snapshot.framing_errors,
+            "overruns": snapshot.overruns,
+            "line_changes": snapshot.line_changes,
+            "ports_lost": snapshot.ports_lost,
+            "port_open_failures": snapshot.port_open_failures,
+            "bytes_discarded": snapshot.bytes_discarded,
             "connected": u64::from(snapshot.connected),
             "stopped": u64::from(stopped),
         },

@@ -15,6 +15,29 @@
 //! not `bad` (see [`crate::redact`]). Bytes outside any frame are shown as `junk`, a frame cut by the
 //! end of the connection as `truncated`. When reads of a connection are missing from the
 //! spool (records dropped), both streams restart after the hole and a `gap` line says so.
+//!
+//! What a serial exchange has and TCP does not:
+//!
+//! * **probes** — the library sends single `0x55` bytes outside any frame and the register
+//!   answers `READY`. In 1C's direction a `0x55` where a frame could start is a `probe` item of
+//!   its own, never part of junk or of the next frame. A probe starts the library's session
+//!   over, CRC off until its `CSIN1` ("CONNECTED (CRC disabled)"): both directions forget that
+//!   they used CRC. The register's `READY` after a probe has no CRC: when its next two bytes do
+//!   not check out as one, they are left for what follows (never taken as a `bad` CRC). Nor is
+//!   a probe right after one of 1C's frames taken as that frame's CRC.
+//! * **an empty packet** — `0xFD 0x01 0xFE`, a frame's layout with nothing in it: `empty`. A
+//!   CRC after it is taken only when it checks out.
+//! * **a short packet** — a `0xFE` one to five bytes after `0xFD` comes too early for any frame
+//!   (a payload is 4..=252 bytes and a length byte 5..=253, neither ever `0xFE`), so it ends
+//!   the packet there. Its layout is not known: `unparsed`, with its offset in the direction's
+//!   stream, never glued to the frame after it.
+//! * **binary data** — after the register answers with an `LBMP` or `LFNT` frame (a logo, a
+//!   font) the library sends raw data: 1C's bytes from then up to the register's next bytes
+//!   are one `binary` item of N bytes, never read as frames. Where that data ends is not known
+//!   from the frames; the register's next bytes are taken as its end.
+//!
+//! In a serial spool events carry an `n` (line changes, the library opening its end …): they
+//! stand among the frames by it, and count in the hole detection.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead};
@@ -30,6 +53,10 @@ pub const START: u8 = 0xFD;
 pub const END: u8 = 0xFE;
 pub const MIN_PAYLOAD: usize = 4;
 pub const MAX_PAYLOAD: usize = 252;
+/// The library's probe byte (serial).
+pub const PROBE: u8 = 0x55;
+/// The commands whose answer is followed by raw data from the library.
+pub const BINARY_AFTER: [&[u8; 4]; 2] = [b"LBMP", b"LFNT"];
 
 /// The Maria CRC-16 (port of `Resonance.EKKR.Message.ComputeCRC`, as `wire/crc.rs`).
 /// A frame followed by its own CRC bytes (little-endian) gives 0.
@@ -121,6 +148,24 @@ pub enum Entry {
     Gap { missing: u64 },
     /// A spool event (`open`, `close`, …).
     Event { ev: String, detail: Value },
+    /// The library's probe byte, outside any frame.
+    Probe { dir: Dir },
+    /// `0xFD 0x01 0xFE`: a packet with nothing in it.
+    Empty { dir: Dir, crc: Crc },
+    /// `0xFD` .. a `0xFE` too early for a frame: layout not known, shown as it is. `offset`:
+    /// the bytes of this direction (in this connection's spool) before it.
+    Unparsed {
+        dir: Dir,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    /// Raw data the library sent after an `LBMP` / `LFNT` answer, up to the register's next
+    /// bytes.
+    Binary {
+        dir: Dir,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +214,22 @@ impl Line {
                 self.ts
             ),
             Entry::Event { ev, detail } => format!("{} #{conn} event {ev} {detail}", self.ts),
+            Entry::Probe { dir } => format!("{} #{conn} {} probe 55", self.ts, dir.as_str()),
+            Entry::Empty { dir, crc } => {
+                format!("{} #{conn} {} empty crc={}", self.ts, dir.as_str(), crc.as_str())
+            }
+            Entry::Unparsed { dir, offset, bytes } => format!(
+                "{} #{conn} {} unparsed at {offset}: {}",
+                self.ts,
+                dir.as_str(),
+                hex(bytes)
+            ),
+            Entry::Binary { dir, offset, bytes } => format!(
+                "{} #{conn} {} binary {} bytes at {offset}",
+                self.ts,
+                dir.as_str(),
+                bytes.len()
+            ),
         }
     }
 
@@ -204,6 +265,28 @@ impl Line {
                 line["ev"] = json!(ev);
                 line["detail"] = detail.clone();
             }
+            Entry::Probe { dir } => {
+                line["kind"] = json!("probe");
+                line["dir"] = json!(dir.as_str());
+                line["hex"] = json!("55");
+            }
+            Entry::Empty { dir, crc } => {
+                line["kind"] = json!("empty");
+                line["dir"] = json!(dir.as_str());
+                line["crc"] = json!(crc.as_str());
+            }
+            Entry::Unparsed { dir, offset, bytes } | Entry::Binary { dir, offset, bytes } => {
+                let kind = if matches!(self.entry, Entry::Binary { .. }) {
+                    "binary"
+                } else {
+                    "unparsed"
+                };
+                line["kind"] = json!(kind);
+                line["dir"] = json!(dir.as_str());
+                line["offset"] = json!(offset);
+                line["len"] = json!(bytes.len());
+                line["hex"] = json!(hex(bytes));
+            }
         }
         line
     }
@@ -227,8 +310,10 @@ struct Chunk {
 #[derive(Default)]
 struct Conn {
     reads: Vec<Chunk>,
-    /// (ts, ev, detail), in file order.
+    /// (ts, ev, detail), in file order: events without an `n`.
     events: Vec<(String, String, Value)>,
+    /// (n, ts, ev, detail): events that are part of the wire (serial).
+    wire_events: Vec<(u64, String, String, Value)>,
 }
 
 /// Read spool files, in the order given (a connection may run past midnight into the next
@@ -253,7 +338,10 @@ pub fn read_files(paths: &[PathBuf]) -> io::Result<Report> {
                     });
                     match item {
                         Parsed::Read(read) => entry.reads.push(read),
-                        Parsed::Event(ts, ev, detail) => entry.events.push((ts, ev, detail)),
+                        Parsed::Event(ts, ev, detail, None) => entry.events.push((ts, ev, detail)),
+                        Parsed::Event(ts, ev, detail, Some(n)) => {
+                            entry.wire_events.push((n, ts, ev, detail));
+                        }
                     }
                 }
                 None => unreadable += 1,
@@ -273,7 +361,7 @@ pub fn read_files(paths: &[PathBuf]) -> io::Result<Report> {
 
 enum Parsed {
     Read(Chunk),
-    Event(String, String, Value),
+    Event(String, String, Value, Option<u64>),
 }
 
 fn parse_line(raw: &[u8]) -> Option<(u64, Parsed)> {
@@ -285,7 +373,8 @@ fn parse_line(raw: &[u8]) -> Option<(u64, Parsed)> {
     let conn = value.get("conn")?.as_u64()?;
     if let Some(ev) = value.get("ev").and_then(Value::as_str) {
         let detail = value.get("detail").cloned().unwrap_or(Value::Null);
-        return Some((conn, Parsed::Event(ts, ev.to_owned(), detail)));
+        let n = value.get("n").and_then(Value::as_u64);
+        return Some((conn, Parsed::Event(ts, ev.to_owned(), detail, n)));
     }
     Some((
         conn,
@@ -309,6 +398,8 @@ struct Segment {
 struct Stream {
     bytes: Vec<u8>,
     segments: VecDeque<Segment>,
+    /// Bytes taken so far (the offset of `bytes[0]` in the direction's stream).
+    taken: u64,
 }
 
 impl Stream {
@@ -327,6 +418,7 @@ impl Stream {
     /// Take the first `count` bytes; with the read their last byte came in.
     fn take(&mut self, count: usize) -> (Vec<u8>, u64, String) {
         let taken: Vec<u8> = self.bytes.drain(..count).collect();
+        self.taken += taken.len() as u64;
         let mut left = count;
         let mut last = (0, String::new());
         while left > 0 {
@@ -354,6 +446,29 @@ enum Found {
     NoFrame,
 }
 
+/// A packet that `0xFD` starts and a `0xFE` ends too early for a frame.
+enum Short {
+    /// `0xFD 0x01 0xFE`.
+    Empty,
+    /// Ends with the `0xFE` at this index.
+    Other(usize),
+}
+
+/// A `0xFE` at index 1..=5: before the earliest end of a frame (index 6: four payload bytes and
+/// the length byte), and neither a payload byte nor a length byte is ever `0xFE`.
+fn short_packet(bytes: &[u8]) -> Option<Short> {
+    let end = 1 + bytes
+        .iter()
+        .take(1 + MIN_PAYLOAD + 1)
+        .skip(1)
+        .position(|&b| b == END)?;
+    Some(if end == 2 && bytes[1] == 1 {
+        Short::Empty
+    } else {
+        Short::Other(end)
+    })
+}
+
 /// As `wire::codec::decode_frame`'s search: the first `0xFE` whose preceding byte equals its
 /// index - 1 (payload length + 1), with the payload 4..=252 bytes.
 fn find_frame(bytes: &[u8]) -> Found {
@@ -378,6 +493,15 @@ struct Assembler {
     crc_on: [bool; 2],
     out: Vec<(u64, u64, Line)>,
     emitted: u64,
+    /// A probe went out since the register's last frame: its `READY` carries no CRC.
+    probe_pending: bool,
+    /// 1C's bytes are raw data now (after an `LBMP` / `LFNT` answer) until the register speaks.
+    binary: bool,
+    /// The register's stream offset of the `LBMP` / `LFNT` frame that asked for that (once
+    /// per frame: the frame may be looked at again while its CRC bytes are awaited).
+    binary_armed_at: Option<u64>,
+    /// Just armed: the caller starts the raw data with 1C's next bytes.
+    arm: bool,
 }
 
 fn index(dir: Dir) -> usize {
@@ -404,19 +528,76 @@ impl Assembler {
 
     /// Cut what can be cut from `stream`; `at_end`: nothing more will come.
     fn drain(&mut self, dir: Dir, stream: &mut Stream, at_end: bool) {
+        if dir == Dir::C2d && self.binary {
+            // Raw data: held until its end (the register's next bytes, or the end).
+            if at_end {
+                self.binary = false;
+                if !stream.bytes.is_empty() {
+                    let offset = stream.taken;
+                    let (bytes, n, ts) = stream.take(stream.bytes.len());
+                    self.emit(n, ts, Entry::Binary { dir, offset, bytes });
+                }
+            }
+            return;
+        }
         while !stream.bytes.is_empty() {
+            if dir == Dir::C2d && stream.bytes[0] == PROBE {
+                let (_, n, ts) = stream.take(1);
+                // The library starts over: no CRC either way until its `CSIN1`.
+                self.crc_on = [false; 2];
+                self.probe_pending = true;
+                self.emit(n, ts, Entry::Probe { dir });
+                continue;
+            }
             if stream.bytes[0] != START {
                 let count = stream
                     .bytes
                     .iter()
-                    .position(|&b| b == START)
+                    .position(|&b| b == START || (dir == Dir::C2d && b == PROBE))
                     .unwrap_or(stream.bytes.len());
                 let (bytes, n, ts) = stream.take(count);
                 self.emit(n, ts, Entry::Junk { dir, bytes });
                 continue;
             }
+            match short_packet(&stream.bytes) {
+                Some(Short::Empty) => {
+                    let have_crc_bytes = stream.bytes.len() >= 5;
+                    if !have_crc_bytes && !at_end {
+                        return;
+                    }
+                    // A CRC only when it checks out: whether an empty packet has one is not
+                    // known, and the bytes after it are never taken on a guess.
+                    let crc = if have_crc_bytes && crc16(&stream.bytes[..5]) == 0 {
+                        Crc::Ok
+                    } else {
+                        Crc::None
+                    };
+                    let (_, n, ts) = stream.take(if crc == Crc::Ok { 5 } else { 3 });
+                    self.emit(n, ts, Entry::Empty { dir, crc });
+                    continue;
+                }
+                Some(Short::Other(end)) => {
+                    let offset = stream.taken;
+                    let (bytes, n, ts) = stream.take(end + 1);
+                    self.emit(n, ts, Entry::Unparsed { dir, offset, bytes });
+                    continue;
+                }
+                None => {}
+            }
             match find_frame(&stream.bytes) {
                 Found::Frame(end) => {
+                    let payload = &stream.bytes[1..end - 1];
+                    if dir == Dir::D2c
+                        && BINARY_AFTER
+                            .iter()
+                            .any(|command| payload.starts_with(*command))
+                        && self.binary_armed_at != Some(stream.taken)
+                    {
+                        self.binary_armed_at = Some(stream.taken);
+                        self.arm = true;
+                    }
+                    let ready_after_probe =
+                        dir == Dir::D2c && self.probe_pending && payload == b"READY";
                     let have_crc_bytes = stream.bytes.len() >= end + 3;
                     if !have_crc_bytes && !at_end {
                         // Two more bytes decide whether this frame has a CRC.
@@ -427,6 +608,13 @@ impl Assembler {
                     let (frame_len, crc) = if crc_checks {
                         self.crc_on[index(dir)] = true;
                         (end + 3, Crc::Ok)
+                    } else if ready_after_probe {
+                        // The answer to a probe carries no CRC: what follows is not taken.
+                        (end + 1, Crc::None)
+                    } else if dir == Dir::C2d && have_crc_bytes && stream.bytes[end + 1] == PROBE {
+                        // A probe right after the frame: the library started over, this frame
+                        // carried no CRC — the probe is not taken as one.
+                        (end + 1, Crc::None)
                     } else if crc_on && have_crc_bytes {
                         let payload = &stream.bytes[1..];
                         let redacted =
@@ -440,6 +628,9 @@ impl Assembler {
                     } else {
                         (end + 1, Crc::None)
                     };
+                    if dir == Dir::D2c {
+                        self.probe_pending = false;
+                    }
                     let (frame, n, ts) = stream.take(frame_len);
                     let payload = frame[1..end - 1].to_vec();
                     if dir == Dir::C2d && payload.starts_with(b"CSIN") {
@@ -469,38 +660,95 @@ impl Assembler {
     }
 }
 
-fn assemble(conn: u64, mut data: Conn) -> Vec<Line> {
-    data.reads.sort_by_key(|read| read.n);
+/// A read or a numbered event, in `n` order.
+enum Numbered<'a> {
+    Read(&'a Chunk),
+    Event(&'a (u64, String, String, Value)),
+}
+
+impl Numbered<'_> {
+    fn n(&self) -> u64 {
+        match self {
+            Numbered::Read(read) => read.n,
+            Numbered::Event(event) => event.0,
+        }
+    }
+
+    fn ts(&self) -> &str {
+        match self {
+            Numbered::Read(read) => &read.ts,
+            Numbered::Event(event) => &event.1,
+        }
+    }
+}
+
+fn assemble(conn: u64, data: Conn) -> Vec<Line> {
+    let mut numbered: Vec<Numbered<'_>> = data
+        .reads
+        .iter()
+        .map(Numbered::Read)
+        .chain(data.wire_events.iter().map(Numbered::Event))
+        .collect();
+    numbered.sort_by_key(Numbered::n);
     let mut assembler = Assembler {
         conn,
         crc_on: [false; 2],
         out: Vec::new(),
         emitted: 0,
+        probe_pending: false,
+        binary: false,
+        binary_armed_at: None,
+        arm: false,
     };
     let mut c2d = Stream::default();
     let mut d2c = Stream::default();
     let mut expected: u64 = 0;
-    for read in &data.reads {
-        if read.n > expected {
+    for item in &numbered {
+        let n = item.n();
+        if n > expected {
             assembler.drain(Dir::C2d, &mut c2d, true);
             assembler.drain(Dir::D2c, &mut d2c, true);
             assembler.emit(
-                read.n,
-                read.ts.clone(),
+                n,
+                item.ts().to_owned(),
                 Entry::Gap {
-                    missing: read.n - expected,
+                    missing: n - expected,
                 },
             );
         }
-        expected = expected.max(read.n + 1);
+        expected = expected.max(n + 1);
+        let read = match item {
+            Numbered::Event((n, ts, ev, detail)) => {
+                assembler.emit(
+                    *n,
+                    ts.clone(),
+                    Entry::Event {
+                        ev: ev.clone(),
+                        detail: detail.clone(),
+                    },
+                );
+                continue;
+            }
+            Numbered::Read(read) => read,
+        };
         match read.dir {
             Dir::C2d => {
                 c2d.push(read);
                 assembler.drain(Dir::C2d, &mut c2d, false);
             }
             Dir::D2c => {
+                if assembler.binary && !c2d.bytes.is_empty() {
+                    // The register speaks: the raw data before it is complete.
+                    assembler.drain(Dir::C2d, &mut c2d, true);
+                }
                 d2c.push(read);
                 assembler.drain(Dir::D2c, &mut d2c, false);
+                if std::mem::take(&mut assembler.arm) {
+                    // What 1C sent before the LBMP / LFNT answer is done with; its next bytes
+                    // are the raw data.
+                    assembler.drain(Dir::C2d, &mut c2d, true);
+                    assembler.binary = true;
+                }
             }
         }
     }
