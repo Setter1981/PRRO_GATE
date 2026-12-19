@@ -834,4 +834,44 @@ mod tests {
         let parsed = Cli::try_parse_from(["update_sign", "verify", "--manifest", "m.json"]);
         assert!(parsed.is_err());
     }
+
+    /// The two manifests are mutually unreadable (design §3.1; the update service's side is
+    /// pinned in prro-updater): a kit manifest has no `schema_version`, so the gateway's own
+    /// check refuses it as malformed even when a release key signed it; a kit's signature file
+    /// of two lines is not the gateway's one-line `.sig`; and `countersign` signs no kit.
+    #[test]
+    fn a_kit_manifest_is_not_a_gateway_release_manifest() {
+        use prro::update::manifest::{verify_manifest, Refusal, Trust};
+        let scratch = Scratch::new();
+        let (key, _) = scratch.keygen("k.key");
+        let (other, _) = scratch.keygen("o.key");
+        let kit = br#"{"kit_schema":1,"kit":"0.2.5","channel":"pilot","serial":41,"issued_at":"2027-01-15T18:00:00Z","updater":{"build":"0.2.4+1a2b3c4d","variants":{}},"components":[]}"#;
+        let line = sign_manifest(&std::fs::read(&key).unwrap(), kit).unwrap();
+        let trust = Trust::for_test(
+            vec![scratch.public(&key)],
+            "0.1.0".parse().unwrap(),
+            "x86_64-test-target",
+        );
+        match verify_manifest(&trust, kit, &line) {
+            Err(Refusal::Malformed(why)) => assert!(why.contains("schema_version"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let two_lines = format!(
+            "{line}{}",
+            sign_manifest(&std::fs::read(&other).unwrap(), kit).unwrap()
+        );
+        assert_eq!(
+            verify_manifest(&trust, kit, &two_lines),
+            Err(Refusal::MalformedSignature)
+        );
+        let manifest = scratch.path("kit.json");
+        std::fs::write(&manifest, kit).unwrap();
+        let sig = scratch.path("kit.json.sig");
+        let refused = scratch.countersign(&key, &manifest, &sig).unwrap_err();
+        assert!(
+            refused.contains("not a gateway release manifest"),
+            "{refused}"
+        );
+        assert!(!sig.exists());
+    }
 }

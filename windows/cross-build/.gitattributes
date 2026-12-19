@@ -1,0 +1,5 @@
+# vista-shim/shim.c is kept byte for byte as it was proven on a real Vista PC; a CRLF checkout
+# would change its bytes (not its meaning). LF everywhere, like the repository's other sources.
+*.c     text eol=lf
+*.md    text eol=lf
+*.lock  text eol=lf

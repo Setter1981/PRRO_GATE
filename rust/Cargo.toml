@@ -41,6 +41,9 @@ members = [
     # The release trust check and the download, shared by every program that installs a
     # release (the gateway's self-update re-exports it). Never depends on `prro`.
     "prro-release-trust",
+    # The update service (slice K2: look, touch no program): kit manifests, local records,
+    # `status`. Depends on prro-release-trust, never on `prro`.
+    "prro-updater",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]

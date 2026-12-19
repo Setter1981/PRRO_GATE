@@ -1,0 +1,13 @@
+live-dps	prro-updater	prro-updater	cli::tests::a_stored_manifest_that_does_not_verify_is_not_a_floor	false
+live-dps	prro-updater	prro-updater	cli::tests::list_and_status_show_refused_records	false
+live-dps	prro-updater	prro-updater	cli::tests::register_list_and_forget	false
+live-dps	prro-updater	prro-updater	cli::tests::register_refuses_a_root_over_a_guarded_folder	false
+live-dps	prro-updater	prro-updater	cli::tests::register_writes_the_own_target_as_the_default_variant	false
+live-dps	prro-updater	prro-updater	cli::tests::status_compares_the_serial_with_the_compiled_in_floor	false
+live-dps	prro-updater	prro-updater	cli::tests::status_compares_the_serial_with_the_stored_floor	false
+live-dps	prro-updater	prro-updater	cli::tests::status_names_the_update_service_by_its_own_hash	false
+live-dps	prro-updater	prro-updater	cli::tests::status_prints_the_kit_line_and_the_rows_and_writes_nothing	false
+live-dps	prro-updater	prro-updater	cli::tests::status_refuses_a_kit_that_does_not_verify	false
+live-dps	prro-updater	prro-updater	cli::tests::status_says_when_the_kit_has_expired	false
+live-dps	prro-updater	prro-updater	cli::tests::the_platforms_folders_are_the_default	false
+live-dps	prro-updater	prro-updater	cli::tests::usage_help_and_version	false

@@ -27,6 +27,8 @@ on:
       # The self-update's trust check and download, moved out of rust/prro/src (slice K1):
       # still under this gate, tested by prro's tests as well as its own (scripts/mutation/run.sh).
       - 'rust/prro-release-trust/src/**'
+      # The update service (slice K2): its mutants are tested by its own tests (scripts/mutation/run.sh).
+      - 'rust/prro-updater/src/**'
       - 'rust/.cargo/mutants.toml'
       - 'docs/mutation/baseline/survivors.txt'
       - 'scripts/mutation/**'
@@ -105,7 +107,7 @@ jobs:
             reason='git diff against the base failed'
           elif [ -z "$files" ]; then
             reason='empty diff — refusing to treat as out-of-path'
-          elif echo "$files" | grep -qE '^(rust/prro/src/|rust/prro-release-trust/src/|rust/\.cargo/mutants\.toml$|docs/mutation/baseline/survivors\.txt$|scripts/mutation/|\.github/workflows/mutation-diff\.yml$)'; then
+          elif echo "$files" | grep -qE '^(rust/prro/src/|rust/prro-release-trust/src/|rust/prro-updater/src/|rust/\.cargo/mutants\.toml$|docs/mutation/baseline/survivors\.txt$|scripts/mutation/|\.github/workflows/mutation-diff\.yml$)'; then
             reason='a mutation-relevant path changed'
           else
             inpath=false

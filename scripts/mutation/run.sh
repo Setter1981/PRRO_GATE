@@ -130,8 +130,14 @@ MUT_ARGS=(-j "$JOBS")
 # mutant with its own package's tests only, so a mutant of the shared crate is tested with
 # prro's tests too (TRUST_TEST_PKGS) — the gate it was under before the move. A run with no
 # such mutant is invoked exactly as before.
-DIFF_SRC=(prro/src prro-release-trust/src)
+DIFF_SRC=(prro/src prro-release-trust/src prro-updater/src)
 TRUST_TEST_PKGS=(--test-package=prro --test-package=prro-release-trust)
+# prro-updater/src — the update service (slice K2) — is mutated too, and its mutants are tested
+# with ITS OWN tests: it never depends on prro and no prro test reaches it. Named explicitly
+# (like the shared crate's packages above); once any --test-package is named it is the whole
+# list for every mutant of that run, so prro's own mutants beside an updater mutant get prro's
+# tests named as well (TRUST_TEST_PKGS already holds them).
+UPDATER_TEST_PKGS=(--test-package=prro-updater)
 
 case "$MODE" in
   full) ;;
@@ -171,6 +177,12 @@ case "$MODE" in
     # source (the selected runs decide it per group, in run_named).
     if grep -q '^+++ b/prro-release-trust/' /tmp/mutation.diff; then
       MUT_ARGS+=("${TRUST_TEST_PKGS[@]}")
+    fi
+    if grep -q '^+++ b/prro-updater/' /tmp/mutation.diff; then
+      if grep -q '^+++ b/prro/' /tmp/mutation.diff && ! grep -q '^+++ b/prro-release-trust/' /tmp/mutation.diff; then
+        MUT_ARGS+=(--test-package=prro)
+      fi
+      MUT_ARGS+=("${UPDATER_TEST_PKGS[@]}")
     fi
     # Self-check for the failure above: every `+++ b/` path must be WORKSPACE-relative
     # (`prro/src/...`). If `--relative` is ever dropped again they become `rust/prro/...`,
@@ -288,6 +300,14 @@ PY
   # DIFF_SRC above); every other group is invoked exactly as before.
   if grep -q '^prro-release-trust/' "$names"; then
     pkgs=("${TRUST_TEST_PKGS[@]}")
+  fi
+  # A group holding an updater mutant names the updater's tests (and prro's, for prro mutants
+  # in the same group — the shared crate's list already has them).
+  if grep -q '^prro-updater/' "$names"; then
+    if grep -q '^prro/' "$names" && ! grep -q '^prro-release-trust/' "$names"; then
+      pkgs+=(--test-package=prro)
+    fi
+    pkgs+=("${UPDATER_TEST_PKGS[@]}")
   fi
   if [ "${#re[@]}" -eq 0 ] || [ ! -s "$outdir.diff" ]; then
     echo "FATAL: could not pin the mutants of $names (no names / no synthetic diff)." >&2

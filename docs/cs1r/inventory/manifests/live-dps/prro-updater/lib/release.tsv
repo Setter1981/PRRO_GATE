@@ -1,0 +1,9 @@
+live-dps	prro-updater	prro-updater	release::tests::a_kit_is_written_from_its_description_and_reads_back	false
+live-dps	prro-updater	prro-updater	release::tests::a_signature_file_that_cannot_be_read_is_not_taken_for_an_absent_one	false
+live-dps	prro-updater	prro-updater	release::tests::different_builds_per_platform_are_refused	false
+live-dps	prro-updater	prro-updater	release::tests::signing_refuses_what_must_not_be_signed	false
+live-dps	prro-updater	prro-updater	release::tests::the_descriptions_own_mistakes_are_refused	false
+live-dps	prro-updater	prro-updater	release::tests::the_serial_is_one_above_the_previous_manifest_of_the_channel	false
+live-dps	prro-updater	prro-updater	release::tests::two_keys_sign_the_same_bytes_and_the_update_service_reads_them	false
+live-dps	prro-updater	prro-updater	release::tests::verifying_refuses_a_refused_entry_and_a_bad_signature_file	false
+live-dps	prro-updater	prro-updater	release::tests::what_the_parser_refuses_is_not_written	false
