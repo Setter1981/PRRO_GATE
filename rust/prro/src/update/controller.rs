@@ -2448,10 +2448,7 @@ mod tests {
         let set = auto_install::set(pool, AutoInstall::OnRequest, auto_install::VIA_CLI)
             .await
             .unwrap();
-        assert!(
-            matches!(set, auto_install::Set::Changed { .. }),
-            "{set:?}"
-        );
+        assert!(matches!(set, auto_install::Set::Changed { .. }), "{set:?}");
     }
 
     /// Wait until the loop has looked at the staged release — it recorded either that it waits
@@ -2485,7 +2482,10 @@ mod tests {
         let looping = c.clone().spawn_loop(rx);
         let look = the_loops_look(&c).await;
         let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
-        assert!(asked.is_err(), "{urgency:?}: the loop asked for the install");
+        assert!(
+            asked.is_err(),
+            "{urgency:?}: the loop asked for the install"
+        );
         assert!(c.take_install_request().is_none(), "{urgency:?}");
         // Still staged, and shown as waiting for the operator.
         let status = c.status_with_switch(&pool).await;
@@ -2568,7 +2568,10 @@ mod tests {
         let looping = c.clone().spawn_loop(rx);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while probe.looks.load(Ordering::SeqCst) < 2 {
-            assert!(tokio::time::Instant::now() < deadline, "the loop never looked");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loop never looked"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         ban(&pool).await;
@@ -2807,7 +2810,11 @@ mod tests {
         assert_eq!(switch_rows(&pool).await.len(), 2);
 
         for (request, body, command) in [
-            (UpdateRequest::AutoOn, r#"{"command":"auto-on"}"#, "update auto on"),
+            (
+                UpdateRequest::AutoOn,
+                r#"{"command":"auto-on"}"#,
+                "update auto on",
+            ),
             (
                 UpdateRequest::AutoOff,
                 r#"{"command":"auto-off"}"#,
@@ -2872,7 +2879,9 @@ mod tests {
             status.stdout.contains(&"auto_install=off".to_string()),
             "{status:?}"
         );
-        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        let pool = crate::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .unwrap();
         assert_eq!(
             auto_install::mode(&pool).await.unwrap(),
             AutoInstall::OnRequest
@@ -2926,7 +2935,10 @@ mod tests {
         c.check_soon();
         let looping = c.clone().spawn_loop(rx);
         assert_eq!(the_loops_look(&c).await, WAITS_FOR_OPERATOR);
-        assert_eq!(c.staged().expect("staged").release.version.to_string(), "0.2.0");
+        assert_eq!(
+            c.staged().expect("staged").release.version.to_string(),
+            "0.2.0"
+        );
         let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
         assert!(asked.is_err(), "a manifest switched the ban off");
         assert_eq!(

@@ -501,29 +501,26 @@ pub(super) async fn set_auto_install(
             Tone::Warn,
             "Не збережено: форма не вказала, що обрати. Оновіть сторінку.".to_string(),
         ),
-        Some(to) => {
-            match auto_install::set(&st.inner.main, to, super::AUDIT_ACTOR).await {
-                Ok(auto_install::Set::Changed {
-                    to: AutoInstall::Automatic,
-                    ..
-                }) => (
-                    Tone::Ok,
-                    "Збережено: шлюз сам встановлює оновлення, коли правила дозволяють."
-                        .to_string(),
-                ),
-                Ok(auto_install::Set::Changed { .. }) => (
-                    Tone::Ok,
-                    "Збережено: оновлення встановлюються лише за командою оператора. Шлюз і \
+        Some(to) => match auto_install::set(&st.inner.main, to, super::AUDIT_ACTOR).await {
+            Ok(auto_install::Set::Changed {
+                to: AutoInstall::Automatic,
+                ..
+            }) => (
+                Tone::Ok,
+                "Збережено: шлюз сам встановлює оновлення, коли правила дозволяють.".to_string(),
+            ),
+            Ok(auto_install::Set::Changed { .. }) => (
+                Tone::Ok,
+                "Збережено: оновлення встановлюються лише за командою оператора. Шлюз і \
                      далі сам перевіряє та завантажує їх."
-                        .to_string(),
-                ),
-                Ok(auto_install::Set::Unchanged(_)) => (
-                    Tone::Info,
-                    "Без змін: перемикач уже в цьому положенні.".to_string(),
-                ),
-                Err(e) => (Tone::Bad, format!("Не збережено: збій бази даних: {e}")),
-            }
-        }
+                    .to_string(),
+            ),
+            Ok(auto_install::Set::Unchanged(_)) => (
+                Tone::Info,
+                "Без змін: перемикач уже в цьому положенні.".to_string(),
+            ),
+            Err(e) => (Tone::Bad, format!("Не збережено: збій бази даних: {e}")),
+        },
     };
     let status = updates.status_with_switch(&st.inner.main).await;
     let body = format!(

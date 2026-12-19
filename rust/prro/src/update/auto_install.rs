@@ -83,7 +83,10 @@ pub async fn mode(pool: &SqlitePool) -> sqlx::Result<AutoInstall> {
 /// What [`set`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Set {
-    Changed { from: AutoInstall, to: AutoInstall },
+    Changed {
+        from: AutoInstall,
+        to: AutoInstall,
+    },
     /// Already in that position: nothing written, no audit row.
     Unchanged(AutoInstall),
 }
@@ -158,7 +161,9 @@ mod tests {
 
     async fn migrated() -> (tempfile::TempDir, SqlitePool) {
         let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        let pool = crate::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .unwrap();
         (dir, pool)
     }
 
@@ -203,7 +208,10 @@ mod tests {
         // Already automatic (no row): nothing written, not even the row.
         let same = set(&pool, AutoInstall::Automatic, VIA_CLI).await.unwrap();
         assert_eq!(same, Set::Unchanged(AutoInstall::Automatic));
-        assert_eq!(same.line(), "UPDATE_AUTO_INSTALL OK already on: nothing changed");
+        assert_eq!(
+            same.line(),
+            "UPDATE_AUTO_INSTALL OK already on: nothing changed"
+        );
         assert_eq!(store::meta_get(&pool, META_KEY).await.unwrap(), None);
         assert!(rows(&pool).await.is_empty());
 
@@ -235,7 +243,9 @@ mod tests {
         );
 
         // The same again: no second row.
-        let again = set(&pool, AutoInstall::OnRequest, "admin_ui").await.unwrap();
+        let again = set(&pool, AutoInstall::OnRequest, "admin_ui")
+            .await
+            .unwrap();
         assert_eq!(again, Set::Unchanged(AutoInstall::OnRequest));
         assert_eq!(
             again.line(),
@@ -244,7 +254,9 @@ mod tests {
         assert_eq!(rows(&pool).await.len(), 1);
 
         // And back, from the admin page.
-        let on = set(&pool, AutoInstall::Automatic, "admin_ui").await.unwrap();
+        let on = set(&pool, AutoInstall::Automatic, "admin_ui")
+            .await
+            .unwrap();
         assert_eq!(
             on,
             Set::Changed {
