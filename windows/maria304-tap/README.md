@@ -300,7 +300,7 @@ wiring: DTR → the other end's DSR and DCD, RTS → its CTS). The library is po
 (`COM10`) as if it were the register's port; the tap opens the other end (`--listen-serial
 COM11`, "the client side") and the real port (`--device-serial COM1`, "the device side") and
 relays between them. The tap installs nothing: com0com is installed by the operator (e.g. its
-`setupc install PortName=COM10 PortName=COM11`, default pin settings — not tried here).
+`setupc install PortName=COM10 PortName=COM11`, default pin settings — that is how the pairs of the runs below were made).
 
 ```
 maria304-tap run --listen-serial COM11 --device-serial COM1 --spool C:\ProgramData\PrroMaria304Tap\spool
@@ -436,30 +436,49 @@ without `\\.\`; in `frames`: probes as junk again, a probe taken for a CRC, `REA
 probe judged by the old CRC state, `LBMP` data read as frames, the short-packet rule off; the
 password scanner removed (the serial password test).
 
-The Windows port (`src/serial/windows.rs`) **has never run** — not against a real COM port,
-not against com0com, not under any emulator. It compiles and links: clippy of every target for
+The Windows port (`src/serial/windows.rs`) compiles and links: clippy of every target for
 `x86_64-pc-windows-gnu`, and the release build for 32-bit old Windows (`i686-win7-windows-gnu`,
 `-Zbuild-std`: no import that Vista lacks; the comm imports are `CreateFileW`, `ReadFile`,
 `WriteFile`, `GetOverlappedResult`, `CancelIoEx` (the newest, Vista), `SetupComm`,
 `GetCommState`, `SetCommState`, `SetCommTimeouts`, `SetCommMask`, `WaitCommEvent`,
 `GetCommModemStatus`, `EscapeCommFunction`, `ClearCommError`, `PurgeComm`, `CreateEventW`,
 `ResetEvent`, `WaitForSingleObject`, `CloseHandle`). A Windows-only test (a COM port that does
-not exist is reported, the tap keeps trying) runs on the `windows-latest` CI only and has not
-run yet.
+not exist is reported, the tap keeps trying) runs on the `windows-latest` CI only.
+
+**Run by hand on real Windows (2026-12-19, the build before read merging), not by any test in
+this repository:**
+
+- 64-bit Windows 11, two com0com 2.2.2.0 pairs, the tap between them (`run`, then as the
+  installed service): the far end's DTR arrives as DSR and RTS as CTS both ways in 1–11 ms (the
+  library waits 50 ms for CTS); a single byte passes at once (worst of 20: 30 ms); all 256 byte
+  values and 16 KiB blocks both ways unchanged; 200 request/answer exchanges; the far end
+  closing seen as DSR off; the tap's byte counters equal to the bytes sent, no record dropped.
+  The driver's two ends were played by .NET's `SerialPort`, the class the vendor's library uses.
+- The vendor's library (4.1) through the service on those virtual ports, against a stand-in
+  that answers only the probe: it opened the port, got `READY` for its probe and sent its first
+  commands (`CSIN1`, `SYNC`).
+- 32-bit Windows Vista SP2, a real Maria-304 on a real port (a PCI serial card), com0com 2.2.2.0
+  i386, the service: the vendor's library through the tap — an X report (54 KB of answer) and
+  sales; no break, parity, framing or overrun error (so the line is `115200 8E2`), no lost
+  port, no record dropped; the service started with Windows after a restart, took the
+  register's port, and the library connected as before. The real port hands over 1–4 bytes a
+  read (hence the merging above).
+- The service's install and uninstall in the serial mode, on both systems.
 
 **Not verified** — never run:
 
-- the Win32 port itself: whether com0com reports the far end's DTR/RTS as DSR/DCD/CTS and fires
-  `WaitCommEvent` for them as assumed; the latency through the tap (the library waits 50 ms for
-  CTS after raising DTR, 2 s for a probe's answer, and expects a byte every 3 s); whether opening
-  the real port pulses DTR/RTS before `SetCommState` sets them (a driver may raise them at open);
-  what a pulled USB adapter's driver returns (an error, or endless timeouts — then the loss is
-  seen only when a call fails); `CancelIoEx` waking every pending call at the stop; what
-  com0com does with bytes the register sends while the library does not hold its end (dropped
-  at once, or a write that times out — which the tap would take for a lost port and reopen);
-- the library through the tap at all, a real Maria-304 on a real port, the line format
-  `115200 8E2` (taken from the task, not read off a device);
-- the service in the serial mode (install, start, stop, restart), and the kit scripts (TCP only).
+- whether opening the real port pulses DTR/RTS before `SetCommState` sets them (a driver may
+  raise them at open; the register did not mind); what a pulled USB adapter's driver returns
+  (an error, or endless timeouts — then the loss is seen only when a call fails); what com0com
+  does with bytes the register sends while the library does not hold its end (dropped at once,
+  or a write that times out — which the tap would take for a lost port and reopen);
+- a stop with calls pending in a real driver (`CancelIoEx`) other than the service's ordinary
+  stop;
+- read merging on a real port (the 20 ms gap is a choice, not a measurement of that port).
+
+Seen on the real system and worth knowing: a port name can be free in the list of present
+ports and still be marked "in use" in Windows' COM name database (a device that had it once);
+com0com's `setupc` then asks in a window. Pick names that are free in both.
 
 Known behaviour, left as it is for now:
 
