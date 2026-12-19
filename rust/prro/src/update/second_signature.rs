@@ -200,8 +200,8 @@ mod tests {
         }
     }
 
-    /// The production root (key A alone, two needed) can say nothing but "not enough" — none
-    /// of these keys is A, so none counts.
+    /// The production root (keys A, B and C, two needed) says "not enough" here — none of
+    /// these throwaway keys is one of its three, so none counts.
     #[test]
     fn the_production_root_says_not_enough() {
         let (_root, a, b, _c) = root();

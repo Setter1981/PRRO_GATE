@@ -40,7 +40,9 @@ Several public keys may be listed: any one of them may sign. A key is rotated by
 release that lists the new key beside the old one, signed with the old one. Because any one
 listed key installs a gateway by itself, `RELEASE_PUBLIC_KEYS` stays the owner's key alone:
 the build server's key and the spare never go there — they go into the trust root
-(`RELEASE_ROOT_KEYS`, `rust/prro-release-trust/src/root.rs`), by a reviewed change.
+(`RELEASE_ROOT_KEYS`, `rust/prro-release-trust/src/root.rs`), by a reviewed change. The root
+holds three keys — the owner's (A), the second signature's (B) and the spare (C) — and any two
+of them are enough for it; their public halves and fingerprints are in that file.
 
 ### The second signature file (design §12.2) — observed, not yet required
 
