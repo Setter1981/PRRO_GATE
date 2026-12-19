@@ -1184,6 +1184,42 @@ async fn the_install_button_refuses_a_release_whose_second_signature_is_not_enou
     }
 }
 
+/// A staged release whose second signature is not enough (only the test seam stages one — the
+/// check never does) is refused by the button with the page's own words, whatever the rules
+/// say; nothing is asked for. "Enough" is installed.
+#[tokio::test]
+async fn the_install_button_refuses_a_staged_release_whose_second_signature_is_not_enough() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    st.updates
+        .attach(Arc::new(Fixed(Snapshot::default())), st.main.clone());
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let mut held = staged(Urgency::Urgent);
+    held.second_signature = SecondSignature::NotEnough { keys: 1, needed: 2 };
+    st.updates.set_staged(Some(held));
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    assert!(
+        r.body.contains(&esc(&page_refusal("not enough: 1 of 2"))),
+        "{}",
+        r.body
+    );
+    assert!(!seen(&r).contains("installing"), "{}", r.body);
+    assert!(st.updates.take_install_request().is_none());
+    st.updates.set_staged(Some(staged(Urgency::Urgent)));
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    assert!(seen(&r).contains("installing 9.4.2"), "{}", r.body);
+    assert!(st.updates.take_install_request().is_some());
+    assert_eq!(page_installs(&st.main).await, vec![false, true]);
+}
+
 /// «Спробувати ще раз» (the operator's `check --retry-failed`) does not take a release that
 /// waits for its second signature: the package is not asked of the source, nothing is staged,
 /// the failed package stays remembered as it was.
