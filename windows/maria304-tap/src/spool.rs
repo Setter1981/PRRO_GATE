@@ -28,6 +28,14 @@
 //! connected, refused ones included, and continues from the spool's newest file after a
 //! restart. Events: `start` and `stop` (conn 0, the tap's own), `open`, `close`,
 //! `device_unreachable`, `refused_second_client`.
+//!
+//! In the serial mode the line changes, breaks and line errors are part of the wire: those
+//! events, and every other event of a serial link, carry an `n` from the same counter as the
+//! reads, so they stand in order among them:
+//!
+//! ```text
+//! {"v":1,"ts":"…","conn":3,"n":42,"ev":"lines","detail":{"side":"client",…}}
+//! ```
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -96,6 +104,8 @@ pub enum Item {
     },
     Event {
         conn: u64,
+        /// Serial mode: its place among the connection's reads (see the module's notes).
+        n: Option<u64>,
         at: SystemTime,
         ev: &'static str,
         detail: Value,
@@ -136,12 +146,14 @@ pub fn line(item: &Item) -> String {
         ),
         Item::Event {
             conn,
+            n,
             at,
             ev,
             detail,
         } => format!(
-            "{{\"v\":{LINE_VERSION},\"ts\":\"{}\",\"conn\":{conn},\"ev\":\"{ev}\",\"detail\":{}}}\n",
+            "{{\"v\":{LINE_VERSION},\"ts\":\"{}\",\"conn\":{conn},{}\"ev\":\"{ev}\",\"detail\":{}}}\n",
             timestamp(*at),
+            n.map_or_else(String::new, |n| format!("\"n\":{n},")),
             detail
         ),
     }
@@ -208,7 +220,20 @@ impl Recorder {
     pub fn event(&self, conn: u64, ev: &'static str, detail: Value) {
         self.offer(Item::Event {
             conn,
+            n: None,
             at: SystemTime::now(),
+            ev,
+            detail,
+        });
+    }
+
+    /// An event that is part of the wire (serial mode): numbered `n` among the reads, timed
+    /// `at` when it was seen.
+    pub fn wire_event(&self, conn: u64, n: u64, at: SystemTime, ev: &'static str, detail: Value) {
+        self.offer(Item::Event {
+            conn,
+            n: Some(n),
+            at,
             ev,
             detail,
         });
@@ -542,5 +567,24 @@ mod tests {
         let parsed = DateTime::parse_from_rfc3339(ts).unwrap();
         assert_eq!(parsed.timestamp_millis(), 1_765_620_015_123);
         assert_eq!(ts.len(), "2026-12-13T10:00:15.123+02:00".len(), "{ts}");
+    }
+
+    #[test]
+    fn an_event_line_carries_n_only_when_it_is_part_of_the_wire() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_765_620_015_123);
+        let event = |n| Item::Event {
+            conn: 3,
+            n,
+            at,
+            ev: "lines",
+            detail: serde_json::json!({"side": "client"}),
+        };
+        let numbered: Value = serde_json::from_str(&line(&event(Some(42)))).unwrap();
+        assert_eq!(numbered["n"], 42);
+        assert_eq!(numbered["ev"], "lines");
+        assert_eq!(numbered["detail"]["side"], "client");
+        let plain: Value = serde_json::from_str(&line(&event(None))).unwrap();
+        assert!(plain.get("n").is_none());
+        assert_eq!(plain["conn"], 3);
     }
 }
