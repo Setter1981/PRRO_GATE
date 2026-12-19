@@ -334,10 +334,13 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
         vec!["update/controller.rs"]
     );
 
-    // The install request and the install.
+    // The install request and the install: one request, whatever the receiver is called.
     assert_eq!(
-        at_file(calls(&files, "self.install.send_replace(Some(")),
-        vec!["update/controller.rs"]
+        calls(&files, "install.send_replace(Some("),
+        vec![(
+            "update/controller.rs".to_string(),
+            "self.install.send_replace(Some(staged));".to_string()
+        )]
     );
     let install = body(&controller, "pub async fn install(&self)");
     assert!(
