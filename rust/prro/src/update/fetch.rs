@@ -105,7 +105,8 @@ pub enum SecondSignatureFile {
 
 /// The second signature file, `<manifest_url>.sig2` (design §12.2) — asked of the same
 /// source, with the same agent and the same discipline as the manifest and its `.sig`. Every
-/// outcome is an answer, never an error: this build only reports it.
+/// outcome is an answer, never an error: it is judged (`second_signature::judge`), and only
+/// "enough" lets the release be installed.
 pub fn fetch_second_signature(manifest_url: &str) -> SecondSignatureFile {
     use prro_release_trust::MaybeBody;
     let url = format!("{manifest_url}.sig2");

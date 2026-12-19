@@ -46,8 +46,16 @@ use prro::transports::dps::error::DpsError;
 use prro::update::apply::{
     self, InstallOptions, InstallOutcome, Layout, Staged, StartAction, Step,
 };
-use prro::update::manifest::{sha256_file, Release, Urgency, Version};
+use prro::update::manifest::{sha256_file, Release, TrustRoot, Urgency, Version};
+use prro::update::second_signature::SecondSignature;
 use prro::update::state::{self, Phase};
+
+/// A test trust for a release signed by `public` (the old rule's one key) and countersigned by
+/// `second` (`.sig2`): the rehearsal root is the two of them — two needed.
+fn trust_of(public: [u8; 32], second: [u8; 32]) -> prro::update::Trust {
+    prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET)
+        .with_root(TrustRoot::rehearsal(vec![public, second]))
+}
 
 const FN: &str = "4000000001";
 const CASHIER: &str = "upd-cashier";
@@ -298,6 +306,7 @@ impl Stand {
                 target: prro::update::BUILD_TARGET.into(),
             },
             package,
+            second_signature: SecondSignature::Enough { keys: 2, needed: 2 },
         }
     }
 
@@ -1164,10 +1173,13 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
     .unwrap();
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
     let signature = prro::update::manifest::sign_manifest(&pkcs8, &manifest_bytes).unwrap();
+    let (second, second_public) = prro::update::manifest::generate_key_pair().unwrap();
+    let countersigned = prro::update::manifest::sign_manifest(&second, &manifest_bytes).unwrap();
     let server = MockServer::start().await;
     for (p, body) in [
         ("/rel/manifest.json", manifest_bytes.clone()),
         ("/rel/manifest.json.sig", signature.into_bytes()),
+        ("/rel/manifest.json.sig2", countersigned.into_bytes()),
         ("/rel/pkg", package_bytes.clone()),
     ] {
         Mock::given(method("GET"))
@@ -1193,7 +1205,7 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
     .unwrap();
     let options = prro::update::serve::ServeOptions {
         exe: exe.clone(),
-        trust: prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        trust: trust_of(public, second_public),
         start_lock_wait: Duration::from_secs(5),
     };
     if pending_confirmation {
@@ -1830,10 +1842,13 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     .unwrap();
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
     let signature = prro::update::manifest::sign_manifest(&pkcs8, &manifest_bytes).unwrap();
+    let (second, second_public) = prro::update::manifest::generate_key_pair().unwrap();
+    let countersigned = prro::update::manifest::sign_manifest(&second, &manifest_bytes).unwrap();
     let server = MockServer::start().await;
     for (p, body) in [
         ("/rel/manifest.json", manifest_bytes.clone()),
         ("/rel/manifest.json.sig", signature.into_bytes()),
+        ("/rel/manifest.json.sig2", countersigned.into_bytes()),
         ("/rel/pkg", package_bytes.clone()),
     ] {
         Mock::given(method("GET"))
@@ -1863,7 +1878,7 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     );
     let options = prro::update::serve::ServeOptions {
         exe: exe.clone(),
-        trust: prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        trust: trust_of(public, second_public),
         start_lock_wait: Duration::from_secs(5),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -2082,10 +2097,13 @@ async fn a_rolled_back_release_is_not_taken_again() {
     .unwrap();
     let bytes = serde_json::to_vec(&manifest).unwrap();
     let sig = prro::update::manifest::sign_manifest(&pkcs8, &bytes).unwrap();
+    let (second, second_public) = prro::update::manifest::generate_key_pair().unwrap();
+    let sig2 = prro::update::manifest::sign_manifest(&second, &bytes).unwrap();
     let server = MockServer::start().await;
     for (p, body) in [
         ("/rel/manifest.json", bytes),
         ("/rel/manifest.json.sig", sig.into_bytes()),
+        ("/rel/manifest.json.sig2", sig2.into_bytes()),
         ("/rel/pkg", b"never asked for".to_vec()),
     ] {
         Mock::given(method("GET"))
@@ -2101,7 +2119,7 @@ async fn a_rolled_back_release_is_not_taken_again() {
             ..prro::config::UpdatesCfg::default()
         },
         stand.layout.clone(),
-        prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        trust_of(public, second_public),
         stand.config.clone(),
     );
     let r = controller.check().await.unwrap_err();

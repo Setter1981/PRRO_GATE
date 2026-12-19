@@ -22,6 +22,7 @@ use crate::db::models::enums::FiscalMode;
 use crate::db::repositories::fiscal_number_config;
 use crate::runtime::environment_guard;
 use crate::update::auto_install::{self, AutoInstall};
+use crate::update::controller::Withheld;
 
 /// Only the scheme and the host of an address — `https://cabinet.tax.gov.ua:9443`: no
 /// `user:password@` part, no path, no query.
@@ -408,9 +409,9 @@ fn update_block(
     }
     b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
     b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
-    // Design §12.2, release R: what the release's second signature showed — reported only.
+    // Design §12.2: what the release's second signature showed — required to install.
     b.push_str(&row(
-        "Другий підпис випуску (лише звіт)",
+        SECOND_SIGNATURE_ROW,
         &dash(&s.second_signature),
     ));
     // "Only by the button" (`update::auto_install`): after the rows above, which stay as they
@@ -474,6 +475,19 @@ fn update_block(
 /// Where the switch "only by the button" posts.
 pub const AUTO_INSTALL_PATH: &str = "/shliuz/onovlennia/avto";
 
+/// The block's row of the second signature (design §12.2): required, not a report.
+pub const SECOND_SIGNATURE_ROW: &str = "Другий підпис випуску (потрібен для встановлення)";
+
+/// What «Встановити зараз» answers when the release's second signature is not enough
+/// (`update::controller::Withheld::SecondSignature`).
+pub fn second_signature_refusal(version: &crate::update::Version, why: &str) -> String {
+    format!(
+        "Не встановлено: випуск {version} чекає на другий підпис ({why}). Шлюз встановлює випуск \
+         лише тоді, коли його маніфест підписали {} різні ключі випуску. Нічого не змінено.",
+        prro_release_trust::RELEASE_ROOT_THRESHOLD
+    )
+}
+
 /// `POST /shliuz/onovlennia/avto` — the switch "only by the button": the same
 /// [`crate::update::auto_install::set`] as `prro admin update auto on|off` (audited with the
 /// admin page's actor; the position already in force changes nothing and says so).
@@ -531,7 +545,8 @@ pub(super) async fn set_auto_install(
 }
 
 /// `POST /shliuz/onovlennia` — "install now", through the service's update controller (the
-/// same `install` the command line runs: the same rules, no override).
+/// same `install_by_operator` the command line runs: the same second signature and the same
+/// rules, no override).
 pub(super) async fn install_update(
     State(st): State<AdminUiState>,
     headers: HeaderMap,
@@ -546,10 +561,13 @@ pub(super) async fn install_update(
     let Some(updates) = st.updates().cloned() else {
         return super::pages::not_found().await;
     };
-    let answer = updates.install().await;
+    let answer = updates.install_by_operator(super::AUDIT_ACTOR).await;
     let (tone, text) = match &answer {
-        Ok(line) => (Tone::Ok, line.as_str()),
-        Err(line) => (Tone::Warn, line.as_str()),
+        Ok(line) => (Tone::Ok, line.clone()),
+        Err(Withheld::SecondSignature { version, why }) => {
+            (Tone::Bad, second_signature_refusal(version, why))
+        }
+        Err(withheld) => (Tone::Warn, withheld.line()),
     };
     crate::update::audit(
         &st.inner.main,
@@ -564,7 +582,7 @@ pub(super) async fn install_update(
     let status = updates.status_with_switch(&st.inner.main).await;
     let body = format!(
         "<h1>Шлюз</h1>{}",
-        update_block(&status, &sess.csrf, Some((tone, text)))
+        update_block(&status, &sess.csrf, Some((tone, &text)))
     );
     signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }

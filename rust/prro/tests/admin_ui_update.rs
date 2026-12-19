@@ -24,9 +24,12 @@ use prro::update::apply::{Layout, Staged};
 use prro::update::auto_install::AutoInstall;
 use prro::update::controller::{answer, QuietProbe, UpdateController, UpdateRequest};
 use prro::update::decision::{decide, Decision, Snapshot};
+use prro::update::manifest::TrustRoot;
+use prro::update::second_signature::SecondSignature;
 use prro::update::state::{self, Phase, UpdateState, STATE_SCHEMA_VERSION};
 use prro::update::{Release, Trust, Urgency, Version, RUNNING_VERSION};
 use sqlx::SqlitePool;
+use wiremock::ResponseTemplate;
 
 const INSTALL: &str = "/shliuz/onovlennia";
 const INSTALL_FORM: &str = "action=\"/shliuz/onovlennia\"";
@@ -118,6 +121,7 @@ fn staged(urgency: Urgency) -> Staged {
             target: "t".into(),
         },
         package: "/nonexistent/prro-9.4.2.pkg".into(),
+        second_signature: SecondSignature::Enough { keys: 2, needed: 2 },
     }
 }
 
@@ -475,10 +479,27 @@ const RETRY: &str = "/shliuz/onovlennia/povtor";
 const RETRY_FORM: &str = "action=\"/shliuz/onovlennia/povtor\"";
 const NOT_AGAIN: &str = "Сам не встановлюється знову";
 
-/// Release 9.4.2 of the package `body`, signed with `pkcs8`, served under `/rel/`.
-async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
+/// The second and the third key of the rehearsal root [`rooted`] gives (the first is the test's
+/// own release key, the old rule's one key): `publish` countersigns with the second.
+fn root_key(n: usize) -> &'static (Vec<u8>, [u8; 32]) {
+    static KEYS: std::sync::OnceLock<Vec<(Vec<u8>, [u8; 32])>> = std::sync::OnceLock::new();
+    &KEYS.get_or_init(|| {
+        (0..2)
+            .map(|_| prro::update::manifest::generate_key_pair().unwrap())
+            .collect()
+    })[n]
+}
+
+/// A test trust: `public` is the old rule's one key; the rehearsal root is `public` and the two
+/// [`root_key`]s, two needed.
+fn rooted(public: [u8; 32]) -> Trust {
+    Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t").with_root(TrustRoot::rehearsal(
+        vec![public, root_key(0).1, root_key(1).1],
+    ))
+}
+
+/// The bytes the source serves as the manifest of release 9.4.2 of the package `body`.
+fn manifest_of(body: &[u8]) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let pkg = dir.path().join("pkg");
     std::fs::write(&pkg, body).unwrap();
@@ -495,7 +516,31 @@ async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
         },
     )
     .unwrap();
-    let bytes = serde_json::to_vec(&manifest).unwrap();
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// `key`'s signature line over the manifest of `body`, as the source answers it.
+fn line_by(key: &[u8], body: &[u8]) -> Option<ResponseTemplate> {
+    let line = prro::update::manifest::sign_manifest(key, &manifest_of(body)).unwrap();
+    Some(ResponseTemplate::new(200).set_body_string(line))
+}
+
+/// Release 9.4.2 of the package `body`, signed with `pkcs8`, countersigned with
+/// `root_key(0)` (`.sig2`), served under `/rel/`.
+async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
+    publish_with(server, pkcs8, body, line_by(&root_key(0).0, body)).await;
+}
+
+/// [`publish`] with `.sig2` answering `second` (`None`: not there — 404).
+async fn publish_with(
+    server: &wiremock::MockServer,
+    pkcs8: &[u8],
+    body: &[u8],
+    second: Option<ResponseTemplate>,
+) {
+    use wiremock::matchers::{method, path};
+    use wiremock::Mock;
+    let bytes = manifest_of(body);
     let sig = prro::update::manifest::sign_manifest(pkcs8, &bytes).unwrap();
     for (p, b) in [
         ("/rel/manifest.json", bytes),
@@ -505,6 +550,13 @@ async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
         Mock::given(method("GET"))
             .and(path(p))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b))
+            .mount(server)
+            .await;
+    }
+    if let Some(answer) = second {
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json.sig2"))
+            .respond_with(answer)
             .mount(server)
             .await;
     }
@@ -574,7 +626,7 @@ async fn the_retry_button_takes_a_failed_package_once_more() {
             manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
             ..UpdatesCfg::default()
         },
-        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+        rooted(public),
     )
     .await;
     let (cookie, csrf) = sign_in(&st.router).await;
@@ -910,16 +962,16 @@ async fn with_the_ban_on_the_install_button_keeps_its_rules() {
     assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
 }
 
-const SECOND_SIGNATURE: &str = "Другий підпис випуску (лише звіт)";
+const SECOND_SIGNATURE: &str = "Другий підпис випуску (потрібен для встановлення)";
 
-/// Design §12.2, release R: the block names what the release's second signature showed —
-/// nothing before a check; after a check against a source without `.sig2`, "missing" — and
-/// the release is staged as before (the second signature is reported, never required).
+/// Design §12.2: the block names what the release's second signature showed — nothing before
+/// a check; after a check against a source without `.sig2`, "missing" — under a row that says
+/// it is required (no longer «лише звіт»), and the release is NOT staged (nothing to install).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_update_block_names_what_the_second_signature_showed() {
     let server = wiremock::MockServer::start().await;
     let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
-    publish(&server, &pkcs8, b"package 9.4.2").await;
+    publish_with(&server, &pkcs8, b"package 9.4.2", None).await;
     let st = stand_with(
         true,
         UpdatesCfg {
@@ -927,7 +979,7 @@ async fn the_update_block_names_what_the_second_signature_showed() {
             manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
             ..UpdatesCfg::default()
         },
-        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+        rooted(public),
     )
     .await;
     let (cookie, _) = sign_in(&st.router).await;
@@ -938,11 +990,17 @@ async fn the_update_block_names_what_the_second_signature_showed() {
         "{}",
         r.body
     );
+    assert!(!r.body.contains("лише звіт"), "{}", r.body);
 
     let checked = st.updates.check().await;
     assert_eq!(
         checked,
-        Ok("9.4.2 (urgent) is downloaded, verified and staged".to_string())
+        Err(
+            "release 9.4.2 waits for the second signature (missing): it is downloaded and \
+             installed only when 2 distinct keys of the trust root sign its manifest; nothing \
+             was changed"
+                .to_string()
+        )
     );
     let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
     ok_page(&r);
@@ -954,5 +1012,241 @@ async fn the_update_block_names_what_the_second_signature_showed() {
         )),
         "{text}"
     );
-    assert!(text.contains("Завантажена версія 9.4.2 (urgent)"), "{text}");
+    assert!(text.contains("Завантажена версія —"), "{text}");
+    assert!(!r.body.contains(INSTALL_FORM), "nothing staged: no button");
+    assert_eq!(package_requests(&server).await, 0);
+}
+
+/// The admin page's refusal of a release that waits for its second signature, `why` being
+/// what it waits for.
+fn page_refusal(why: &str) -> String {
+    format!(
+        "Не встановлено: випуск 9.4.2 чекає на другий підпис ({why}). Шлюз встановлює випуск \
+         лише тоді, коли його маніфест підписали 2 різні ключі випуску. Нічого не змінено."
+    )
+}
+
+/// The `UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE` rows' payloads, oldest first.
+async fn install_refused_rows(main: &SqlitePool) -> Vec<serde_json::Value> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         AND event_type = ? ORDER BY audit_id",
+    )
+    .bind(prro::update::events::INSTALL_REFUSED_SECOND_SIGNATURE)
+    .fetch_all(main)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect()
+}
+
+/// [`stand_with`] over the source `server` with the rehearsal root of [`rooted`], attached to
+/// a quiet service.
+async fn sourced(server: &wiremock::MockServer, public: [u8; 32]) -> Stand {
+    let st = stand_with(
+        true,
+        UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+            ..UpdatesCfg::default()
+        },
+        rooted(public),
+    )
+    .await;
+    st.updates
+        .attach(Arc::new(Fixed(Snapshot::default())), st.main.clone());
+    st
+}
+
+/// The button installs a release whose `.sig` is by the release key and `.sig2` by another
+/// key of the root — the second one, or the third.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_install_button_installs_a_release_signed_by_two_keys_of_the_root() {
+    for n in [0, 1] {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+        let body = b"package 9.4.2";
+        publish_with(&server, &pkcs8, body, line_by(&root_key(n).0, body)).await;
+        let st = sourced(&server, public).await;
+        assert_eq!(
+            st.updates.check().await,
+            Ok("9.4.2 (urgent) is downloaded, verified and staged".to_string())
+        );
+        let (cookie, csrf) = sign_in(&st.router).await;
+        let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+        assert!(r.body.contains(INSTALL_FORM), "{}", r.body);
+        let r = send(
+            &st.router,
+            post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+        )
+        .await;
+        ok_page(&r);
+        assert!(seen(&r).contains("installing 9.4.2"), "{n}: {}", r.body);
+        let asked = st.updates.take_install_request().expect("asked for");
+        assert_eq!(std::fs::read(&asked.package).unwrap(), body);
+        assert_eq!(package_requests(&server).await, 1);
+        assert_eq!(page_installs(&st.main).await, vec![true]);
+        assert!(install_refused_rows(&st.main).await.is_empty());
+    }
+}
+
+/// `.sig2` missing, by the release key again, by a key outside the root, malformed, too large,
+/// or not fetched: the page names the release's second signature, offers no button (nothing is
+/// staged), and the button's request is refused with the page's own words — the release waits;
+/// nothing was changed: no install asked for, the package never asked of the source, nothing
+/// staged, nothing remembered as failed; one audit row of its own (entrance `admin_ui`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_install_button_refuses_a_release_whose_second_signature_is_not_enough() {
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let (stranger, _) = prro::update::manifest::generate_key_pair().unwrap();
+    let body: &[u8] = b"package 9.4.2";
+    let cases: Vec<(&str, Option<ResponseTemplate>, &str)> = vec![
+        ("missing", None, "missing"),
+        ("the release key again", line_by(&pkcs8, body), "not enough: 1 of 2"),
+        ("a stranger", line_by(&stranger, body), "not enough: 1 of 2"),
+        (
+            "malformed",
+            Some(ResponseTemplate::new(200).set_body_string("ed25519 00\n")),
+            "refused: line 1 of the signature file: an `ed25519` signature is 128 hex digits",
+        ),
+        (
+            "too large",
+            Some(ResponseTemplate::new(200).set_body_string(format!("x {}\n", "00".repeat(40_000)))),
+            "refused: larger than 65536 bytes",
+        ),
+        ("not fetched", Some(ResponseTemplate::new(500)), "not fetched: "),
+    ];
+    for (name, second, expected) in cases {
+        let server = wiremock::MockServer::start().await;
+        publish_with(&server, &pkcs8, body, second).await;
+        let st = sourced(&server, public).await;
+        assert!(st.updates.check().await.is_err(), "{name}");
+        let shown = st.updates.status().install_waits.unwrap_or_default();
+        let why = shown
+            .strip_prefix("9.4.2 waits for the second signature (")
+            .and_then(|w| w.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{name}: {shown}"))
+            .to_string();
+        if expected.ends_with(": ") {
+            assert!(why.starts_with(expected), "{name}: {why}");
+        } else {
+            assert_eq!(why, expected, "{name}");
+        }
+        let (cookie, csrf) = sign_in(&st.router).await;
+        let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+        ok_page(&r);
+        assert!(
+            seen(&r).contains(&format!("{SECOND_SIGNATURE} 9.4.2: ")),
+            "{name}: {}",
+            r.body
+        );
+        assert!(!r.body.contains(INSTALL_FORM), "{name}: a button to install");
+        let r = send(
+            &st.router,
+            post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+        )
+        .await;
+        ok_page(&r);
+        assert!(
+            r.body.contains(&esc(&page_refusal(&why))),
+            "{name}: {}",
+            r.body
+        );
+        assert!(!seen(&r).contains("installing"), "{name}");
+        assert!(st.updates.take_install_request().is_none(), "{name}");
+        assert_eq!(package_requests(&server).await, 0, "{name}");
+        assert!(st.updates.staged().is_none(), "{name}");
+        assert_eq!(
+            state::load(&st.updates.layout().state_file()).unwrap(),
+            None,
+            "{name}: nothing remembered"
+        );
+        assert_eq!(page_installs(&st.main).await, vec![false], "{name}");
+        assert_eq!(
+            install_refused_rows(&st.main).await,
+            vec![serde_json::json!({ "version": "9.4.2", "why": why, "via": "admin_ui" })],
+            "{name}"
+        );
+    }
+}
+
+/// «Спробувати ще раз» (the operator's `check --retry-failed`) does not take a release that
+/// waits for its second signature: the package is not asked of the source, nothing is staged,
+/// the failed package stays remembered as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_retry_button_does_not_take_a_release_that_waits() {
+    let server = wiremock::MockServer::start().await;
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    publish_with(&server, &pkcs8, b"package 9.4.2", None).await;
+    let st = sourced(&server, public).await;
+    state_file_failed(&st.updates, b"package 9.4.2");
+    let before = state::load(&st.updates.layout().state_file()).unwrap();
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(
+        &st.router,
+        post(RETRY, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    assert!(
+        seen(&r).contains("release 9.4.2 waits for the second signature (missing)"),
+        "{}",
+        r.body
+    );
+    assert_eq!(package_requests(&server).await, 0);
+    assert!(st.updates.staged().is_none());
+    assert_eq!(
+        state::load(&st.updates.layout().state_file()).unwrap(),
+        before
+    );
+}
+
+/// "Only by the button" ON: the button refuses a release without its second signature (and
+/// nothing was downloaded for it); once `.sig2` is there the check stages it and the button
+/// installs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_ban_on_the_install_button_installs_only_with_the_second_signature() {
+    let server = wiremock::MockServer::start().await;
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let body: &[u8] = b"package 9.4.2";
+    publish_with(&server, &pkcs8, body, None).await;
+    let st = sourced(&server, public).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(
+        &st.router,
+        post(
+            AUTO,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("auto", "off")],
+        ),
+    )
+    .await;
+    ok_page(&r);
+    assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
+    assert!(st.updates.check().await.is_err());
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    assert!(
+        r.body.contains(&esc(&page_refusal("missing"))),
+        "{}",
+        r.body
+    );
+    assert!(st.updates.take_install_request().is_none());
+    assert_eq!(package_requests(&server).await, 0);
+
+    server.reset().await;
+    publish(&server, &pkcs8, body).await;
+    assert!(st.updates.check().await.unwrap().contains("staged"));
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    assert!(seen(&r).contains("installing 9.4.2"), "{}", r.body);
+    assert!(st.updates.take_install_request().is_some());
+    assert_eq!(page_installs(&st.main).await, vec![false, true]);
 }
