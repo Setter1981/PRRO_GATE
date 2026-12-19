@@ -881,6 +881,8 @@ mod tests {
     #[test]
     fn the_running_version_and_target_are_the_builds() {
         let t = Trust::production();
+        // The version the update compares with is the package's, never a number written down.
+        assert_eq!(crate::update::RUNNING_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(t.running().to_string(), crate::update::RUNNING_VERSION);
         assert_eq!(t.target(), crate::update::BUILD_TARGET);
         assert!(!t.target().is_empty());

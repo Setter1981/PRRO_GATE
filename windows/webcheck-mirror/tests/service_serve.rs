@@ -119,9 +119,11 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
     assert!(text.lines().all(|l| l.starts_with(&text[..10])), "{text}");
     let lines: Vec<&str> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
     assert!(
-        lines[0].starts_with(
-            "service PrroWebCheckMirror started (prro-webcheck-mirror 0.1.0): gateway http://127.0.0.1:1, spool "
-        ),
+        lines[0].starts_with(concat!(
+            "service PrroWebCheckMirror started (prro-webcheck-mirror ",
+            env!("CARGO_PKG_VERSION"),
+            "): gateway http://127.0.0.1:1, spool "
+        )),
         "{text}"
     );
     assert_eq!(

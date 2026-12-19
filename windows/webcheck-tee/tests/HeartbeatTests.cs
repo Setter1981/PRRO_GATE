@@ -121,11 +121,12 @@ public class HeartbeatTests : IDisposable
             beat.EnumerateObject().Select(p => p.Name).ToArray());
         Assert.Equal(1, beat.GetProperty("schema_version").GetInt32());
         Assert.Equal("webcheck-tee", beat.GetProperty("component").GetString());
-        // Which build: `0.1.0+<8 hex of the commit>`, `.dirty` after it, or `0.1.0+unknown`
-        // (BuildIdentity.targets) — the assembly's version, then the commit.
+        // Which build: `<version>+<8 hex of the commit>`, `.dirty` after it, or `<version>+unknown`
+        // (BuildIdentity.targets) — the assembly's version, then the commit. The version itself
+        // is checked against the assembly, not written here, so a version bump changes nothing.
         string version = beat.GetProperty("version").GetString();
         Assert.StartsWith(typeof(ClassFiscalTee).Assembly.GetName().Version.ToString(3) + "+", version);
-        Assert.Matches(@"^0\.1\.0\+([0-9a-f]{8}(\.dirty)?|unknown)$", version);
+        Assert.Matches(@"^[0-9]+\.[0-9]+\.[0-9]+\+([0-9a-f]{8}(\.dirty)?|unknown)$", version);
         Assert.Equal(
             ((System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
                 typeof(ClassFiscalTee).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute))).InformationalVersion,
