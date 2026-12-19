@@ -466,7 +466,8 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
         ),
     ];
     assert_eq!(midnight_rows(&h).await, want);
-    // A restart at 00:01, and a report that now closes register 1: the night stays as taken.
+    // A restart at 00:01, and a report that closes register 1 and opens register 2 after
+    // midnight: the night stays as taken (not taken again, register 2 not added).
     let again = prro_collector::state::build(
         h.st.cfg.clone(),
         h.st.pool.clone(),
@@ -478,7 +479,7 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     let mut r = report(A, 3, "0.1.0");
     r.registers = vec![
         shop_register(1, "4000000001", "CLOSED"),
-        shop_register(2, "4000000002", "CLOSED"),
+        shop_register(2, "4000000002", "OPENED"),
     ];
     post_report(&h, &r, SECRET).await;
     tick(&again).await.unwrap();
@@ -519,6 +520,12 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     // The next night everything is closed and B speaks again.
     h.clock.set(t("2026-12-15T21:50:00Z"));
     post_pulse(&h, &pulse(A, 1, None), SECRET).await;
+    let mut r = report(A, 4, "0.1.0");
+    r.registers = vec![
+        shop_register(1, "4000000001", "CLOSED"),
+        shop_register(2, "4000000002", "CLOSED"),
+    ];
+    post_report(&h, &r, SECRET).await;
     post_pulse(&h, &pulse(B, 2, None), SECRET_B).await;
     let mut r = report(B, 2, "0.1.0");
     let mut closed = register(1, "4000000009", "ONLINE");
