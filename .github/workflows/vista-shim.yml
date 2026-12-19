@@ -1,0 +1,58 @@
+name: vista-shim
+
+# The Vista stand-ins (windows/cross-build/vista-shim/shim.c), linked in front of the import
+# libraries of the 32-bit old-Windows build (windows/cross-build/README.md). The old-Windows
+# build itself is not run here (a tier-3 target: -Zbuild-std with RUSTC_BOOTSTRAP, and long);
+# this only compiles the C file with the build's compiler and flags, warnings as errors, and
+# checks that the object still defines the names it stands in for. NOT a required check:
+# path-filtered, runs only when the shim's folder changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/cross-build/vista-shim/**"
+      - ".github/workflows/vista-shim.yml"
+  pull_request:
+    paths:
+      - "windows/cross-build/vista-shim/**"
+      - ".github/workflows/vista-shim.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vista-shim-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shim:
+    name: vista shim (mingw-w64 i686)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install mingw-w64 (i686)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686
+      # The same compiler and flags as windows/cross-build/build-one.sh, plus -Werror.
+      - name: Compile shim.c
+        run: |
+          i686-w64-mingw32-gcc-posix --version | head -n 1
+          i686-w64-mingw32-gcc-posix -O2 -Wall -Wextra -Werror \
+            -c windows/cross-build/vista-shim/shim.c -o "$RUNNER_TEMP/shim.o"
+      # The four stand-ins (stdcall names) and the three import pointers the shim defines.
+      - name: The object defines the stand-ins
+        run: |
+          i686-w64-mingw32-nm "$RUNNER_TEMP/shim.o" > "$RUNNER_TEMP/shim.nm"
+          for sym in "T _TryAcquireSRWLockExclusive@4" "T _K32GetProcessMemoryInfo@12" \
+                     "T _WSASocketW@24" "T _FindFirstFileExW@24" \
+                     "D __imp_WSASocketW" "D __imp_NtCreateFile" "D __imp_FindFirstFileExW"; do
+            if grep -q " ${sym}\$" "$RUNNER_TEMP/shim.nm"; then
+              echo "ok      $sym"
+            else
+              echo "MISSING $sym"
+              missing=1
+            fi
+          done
+          test -z "${missing:-}"
