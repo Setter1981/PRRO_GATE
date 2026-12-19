@@ -1125,13 +1125,16 @@ pub async fn rollback(
     st.last_result = Some(format!("rolled back to {}: {reason}", st.from_version));
     // Remember the package: the program put back does not take it again by itself. (There
     // is none to remember without its hash — absent in no file U1 wrote.)
-    st.failed_package = st.package_sha256.clone().map(|package_sha256| FailedPackage {
-        package_sha256,
-        version: st.to_version.clone(),
-        why: failure::ROLLED_BACK.to_string(),
-        detail: reason.to_string(),
-        at: chrono::Utc::now().to_rfc3339(),
-    });
+    st.failed_package = st
+        .package_sha256
+        .clone()
+        .map(|package_sha256| FailedPackage {
+            package_sha256,
+            version: st.to_version.clone(),
+            why: failure::ROLLED_BACK.to_string(),
+            detail: reason.to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        });
     state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
     if let Ok(pool) = crate::db::open_pool_no_migrate(&st.db_path).await {
         audit(
@@ -1501,7 +1504,10 @@ mod tests {
         assert!(!now.contains(&name(&sets[0].0)), "{now:?}");
         assert!(!now.contains(&name(&sets[0].1)), "{now:?}");
         for kept in [&sets[1], &sets[2], &fourth] {
-            assert!(now.contains(&name(&kept.0)) && now.contains(&name(&kept.1)), "{now:?}");
+            assert!(
+                now.contains(&name(&kept.0)) && now.contains(&name(&kept.1)),
+                "{now:?}"
+            );
         }
         for f in foreign {
             assert!(now.contains(&f.to_string()), "{f} was touched: {now:?}");

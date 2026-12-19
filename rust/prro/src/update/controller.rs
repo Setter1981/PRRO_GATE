@@ -363,9 +363,9 @@ impl UpdateController {
         // A package that failed its pre-flight or was rolled back is not taken again by
         // itself — refused before anything is downloaded — unless the operator asked for one
         // more attempt (module docs). A release with another package is not this one.
-        let failed = last.and_then(|s| s.failed_package).filter(|f| {
-            f.package_sha256 == super::manifest::to_hex(&release.package_sha256)
-        });
+        let failed = last
+            .and_then(|s| s.failed_package)
+            .filter(|f| f.package_sha256 == super::manifest::to_hex(&release.package_sha256));
         if let Some(failed) = &failed {
             if !retry_failed {
                 self.audit_not_retried(failed).await;
@@ -1502,7 +1502,9 @@ mod tests {
             Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
             dir.path().join("prro.toml"),
         );
-        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        let pool = crate::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .unwrap();
         c.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
         (dir, c, pool)
     }
@@ -1512,8 +1514,9 @@ mod tests {
     fn remember_failed(c: &UpdateController, body: &[u8], why: &str) -> String {
         let hashed = c.layout().staging_dir.with_file_name("hashed");
         std::fs::write(&hashed, body).unwrap();
-        let hash =
-            crate::update::manifest::to_hex(&crate::update::manifest::sha256_file(&hashed).unwrap());
+        let hash = crate::update::manifest::to_hex(
+            &crate::update::manifest::sha256_file(&hashed).unwrap(),
+        );
         let phase = if why == state::failure::ROLLED_BACK {
             state::Phase::RolledBack
         } else {
@@ -1577,7 +1580,10 @@ mod tests {
     /// written for it, not one per check; `status` names it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_check_does_not_take_a_failed_package_again() {
-        for why in [state::failure::PREFLIGHT_FAILED, state::failure::ROLLED_BACK] {
+        for why in [
+            state::failure::PREFLIGHT_FAILED,
+            state::failure::ROLLED_BACK,
+        ] {
             let server = wiremock::MockServer::start().await;
             let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
             let (_dir, c, pool) = sourced(&server, public).await;
@@ -1640,7 +1646,10 @@ mod tests {
         );
         assert_eq!(package_requests(&server, "0.2.0").await, 1);
         let staged = c.staged().unwrap();
-        assert_eq!(std::fs::read(&staged.package).unwrap(), b"package two, rebuilt");
+        assert_eq!(
+            std::fs::read(&staged.package).unwrap(),
+            b"package two, rebuilt"
+        );
         assert_eq!(not_retried_rows(&pool).await, 0);
     }
 
@@ -1690,7 +1699,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let asked = tokio::time::timeout(Duration::from_millis(700), c.install_requested()).await;
-        assert!(asked.is_err(), "an install of the failed package was asked for");
+        assert!(
+            asked.is_err(),
+            "an install of the failed package was asked for"
+        );
         let last = c.status().last_result.unwrap_or_default();
         assert!(last.contains("not tried again"), "{last}");
         assert_eq!(package_requests(&server, "0.2.0").await, 0);
@@ -1701,7 +1713,10 @@ mod tests {
             .await
             .expect("another package is downloaded and its install asked for");
         let asked = c.take_install_request().unwrap();
-        assert_eq!(std::fs::read(&asked.package).unwrap(), b"package two, rebuilt");
+        assert_eq!(
+            std::fs::read(&asked.package).unwrap(),
+            b"package two, rebuilt"
+        );
         stop.send_replace(true);
         looping.await.unwrap().unwrap();
     }
@@ -1757,7 +1772,9 @@ mod tests {
              secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
-        let shown = offline_status(&cfg, c.layout()).failed_package.unwrap_or_default();
+        let shown = offline_status(&cfg, c.layout())
+            .failed_package
+            .unwrap_or_default();
         assert!(shown.starts_with("0.2.0 "), "{shown}");
         assert!(shown.contains(&hash[..12]), "{shown}");
         assert!(shown.contains("rolled back"), "{shown}");

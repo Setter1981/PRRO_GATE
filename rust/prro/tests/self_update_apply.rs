@@ -1807,7 +1807,10 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     write_exe(&exe, OLD_PROGRAM);
     let version = prro::update::RUNNING_VERSION;
     let package = dir.path().join("fails-its-preflight");
-    write_exe(&package, b"#!/bin/sh\n# a new program that fails its pre-flight\nexit 3\n");
+    write_exe(
+        &package,
+        b"#!/bin/sh\n# a new program that fails its pre-flight\nexit 3\n",
+    );
     let package_bytes = std::fs::read(&package).unwrap();
     let package_hash = prro::update::manifest::to_hex(&sha256_file(&package).unwrap());
 
@@ -1880,7 +1883,10 @@ async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
     let key_file = prro::runtime::control::key_file_path(&db);
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !key_file.exists() {
-        assert!(std::time::Instant::now() < deadline, "the service did not come up");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the service did not come up"
+        );
         assert!(!serving.is_finished(), "the service stopped");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

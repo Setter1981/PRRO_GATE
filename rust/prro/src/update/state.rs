@@ -171,7 +171,9 @@ impl FailedPackage {
         format!(
             "{} (package SHA-256 {}…) {} at {}",
             self.version,
-            self.package_sha256.get(..12).unwrap_or(&self.package_sha256),
+            self.package_sha256
+                .get(..12)
+                .unwrap_or(&self.package_sha256),
             self.why_in_words(),
             self.at
         )

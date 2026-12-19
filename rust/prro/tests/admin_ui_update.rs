@@ -513,9 +513,8 @@ async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
 fn state_file_failed(updates: &UpdateController, body: &[u8]) -> String {
     let hashed = updates.layout().staging_dir.with_file_name("hashed");
     std::fs::write(&hashed, body).unwrap();
-    let hash = prro::update::manifest::to_hex(
-        &prro::update::manifest::sha256_file(&hashed).unwrap(),
-    );
+    let hash =
+        prro::update::manifest::to_hex(&prro::update::manifest::sha256_file(&hashed).unwrap());
     state::store(
         &updates.layout().state_file(),
         &UpdateState {
