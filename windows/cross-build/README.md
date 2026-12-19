@@ -147,15 +147,22 @@ From the comments in the files and the trial notes of 2026-12-17 / 18, on the si
   to Windows' root store — Vista's has neither (`tlsdiag.c`); with them added the connection
   was made. Whether the `FindFirstFileExW` fallback (added 2026-12-18) was then seen working on
   that PC is not recorded in these files.
+- **Seen there since 2026-12-18, with the unoptimised gateway and the mirror (all five
+  stand-ins):** the gateway in a parallel run against the tax service's TEST server — several
+  hundred documents signed and accepted over the first day and night, no crash, no stopped
+  register; the mirror listing the recorder's folder (the `FindFirstFileExW` fallback) and
+  repeating every recorded operation. That is an observation of one PC over one day, not a
+  proof.
 - **Not proven on Vista:** the `TryAcquireSRWLockExclusive` fallback relies on the
-  undocumented layout of an SRW lock (it passed the stress program, nothing more); signing
-  with a key, a fiscal document, the gateway as a service, long running; the optimised build
-  (`PRRO_PROFILE=release`, the default here) was not tried on Vista when these files were
-  moved; `BCryptGenRandom` with the system generator flag (documented as unsupported on Vista:
-  a possible failure at run time, not at start) was not looked at.
+  undocumented layout of an SRW lock (it passed the stress program and the run above, nothing
+  more); the optimised build (`PRRO_PROFILE=release`, the default here) was not tried on Vista
+  when these files were moved; `BCryptGenRandom` with the system generator flag (documented as
+  unsupported on Vista) was not looked at — the run above signed without a failure.
 - **Windows 7 and later:** each stand-in passes the call to the real function. On Windows 11,
   with the shim's first version (the lock and memory stand-ins only), the stress program and
-  the gateway's Windows smoke test passed both normally and with `PRRO_VISTA_SHIM_FORCE`; the
-  three later stand-ins have no such recorded run. No Windows 7 PC has run these builds.
+  the gateway's Windows smoke test passed both normally and with `PRRO_VISTA_SHIM_FORCE`. On
+  2026-12-19 the optimised gateway with all five stand-ins passed the same smoke test on a
+  64-bit Windows, normally and with `PRRO_VISTA_SHIM_FORCE`. No Windows 7 PC has run these
+  builds.
 
 Windows XP is impossible: it has no `bcrypt.dll` / `ncrypt.dll`.
