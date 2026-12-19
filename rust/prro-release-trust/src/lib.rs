@@ -3,12 +3,16 @@
 //! release tool's signing, the release version, and the package's size and SHA-256 check.
 //!
 //! It depends on no program. The gateway (`prro`) re-exports these items at the paths they had
-//! before they moved here (`update::manifest`), so nothing that calls them changed; what a
-//! release manifest must say, the order of its checks and the decision to install stay the
-//! gateway's.
+//! before they moved here (`update::manifest`, `update::state`, `config`), so nothing that
+//! calls them changed; what a release manifest must say, the order of its checks and the
+//! decision to install stay the gateway's.
 
+mod address;
+mod files;
 mod release;
 
+pub use address::{carries_credentials, shown_address, without_credentials};
+pub use files::{sync_dir_of, with_suffix};
 pub use release::{
     from_hex, generate_key_pair, parse_signature, public_key_of, sha256_file, sign_manifest,
     signature_verifies, to_hex, verify_package, MalformedSignature, PackageRefusal, Version,

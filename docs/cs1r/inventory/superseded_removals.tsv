@@ -143,3 +143,4 @@ rust/prro/tests/webcheck_fake/mod.rs	-	-	-	the fake WebCheck folder of the two r
 prro	update::manifest::tests::versions_parse_strictly	prro-release-trust	release::tests::versions_parse_strictly	moved with `Version` (same body)
 prro	update::manifest::tests::the_compiled_in_release_key_is_the_gateways_own_and_only_one	prro-release-trust	release::tests::the_compiled_in_release_key_is_the_gateways_own_and_only_one	moved with `RELEASE_PUBLIC_KEYS` (same body, its pinned key constant with it)
 prro	update::manifest::tests::the_public_key_of_a_private_key_is_its_own	prro-release-trust	release::tests::the_public_key_of_a_private_key_is_its_own	moved with `public_key_of` (same body)
+prro	config::tests::every_address_in_a_message_loses_its_credentials_and_nothing_else	prro-release-trust	address::tests::every_address_in_a_message_loses_its_credentials_and_nothing_else	moved with `without_credentials` and `carries_credentials` (same body)

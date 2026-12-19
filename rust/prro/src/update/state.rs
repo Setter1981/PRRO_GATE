@@ -237,12 +237,9 @@ pub fn state_file_for(exe: &Path) -> PathBuf {
     with_suffix(exe, ".update-state.json")
 }
 
-/// `path` with `suffix` appended to its file name.
-pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
-}
+// `with_suffix` and `sync_dir_of`: in the shared release-trust crate (slice K1, the download
+// uses them), re-exported here at their old paths.
+pub use prro_release_trust::{sync_dir_of, with_suffix};
 
 /// Read the state file. `Ok(None)` — there is none (no update was ever started here).
 pub fn load(path: &Path) -> std::io::Result<Option<UpdateState>> {
@@ -282,24 +279,6 @@ pub fn store(path: &Path, state: &UpdateState) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)?;
     sync_dir_of(path);
     Ok(())
-}
-
-/// Make a rename in `path`'s folder durable (Unix; a no-op elsewhere, where the rename is
-/// already journaled by NTFS).
-pub fn sync_dir_of(path: &Path) {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 #[cfg(test)]

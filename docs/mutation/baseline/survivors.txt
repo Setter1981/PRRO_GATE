@@ -172,7 +172,7 @@ prro/src/update/fetch.rs:91:27: replace * with + in read_capped
 prro/src/update/fetch.rs:247:52: replace > with >= in download
 prro/src/update/fetch.rs:284:60: replace match guard actual < expected with true in download
 prro-release-trust/src/release.rs:101:45: replace | with ^ in from_hex
-prro/src/update/state.rs:229:5: replace sync_dir_of with ()
+prro-release-trust/src/files.rs:16:5: replace sync_dir_of with ()
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
