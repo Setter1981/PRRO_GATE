@@ -1,0 +1,3 @@
+test-support	prro	prro	update::auto_install::tests::a_change_is_audited_once_and_a_no_op_writes_nothing	false
+test-support	prro	prro	update::auto_install::tests::no_row_is_automatic_and_an_unknown_value_is_the_ban	false
+test-support	prro	prro	update::auto_install::tests::the_stopped_read_sees_the_position_and_creates_nothing	false

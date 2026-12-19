@@ -313,6 +313,17 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   last update, last result, and one button "Встановити зараз" — the same `install`. With a
   failed package remembered: the row «Сам не встановлюється знову» and the button «Спробувати
   ще раз» — the same `check --retry-failed`.
+* **"Only by the button"** — `prro admin update auto on|off --config <prro.toml>` and, on the
+  same block, the row «Встановлювати оновлення самостійно» with its switch (one implementation,
+  `update::auto_install`). `on` (the default; no setting = on): the loop installs a staged
+  release by itself when the rules allow. `off`: the gateway still checks, downloads and stages,
+  and `status` shows `auto_install=off` and `waiting_for_operator=<version> (<urgency>)` (the
+  page: «Чекає на оператора») — but the loop never installs, a normal release or an urgent one,
+  also after a restart; only the operator's `install` does, by the same rules. Kept in the main
+  database (`gateway_meta`, key `update.auto_install`), never in the config file or a manifest;
+  the loop reads it at every look, so a change needs no restart. Each change is audited
+  `UPDATE_AUTO_INSTALL_SET` (old, new, entrance); the position already in force changes
+  nothing. Answered by the running service; with the service stopped, set in its database.
 
 ## Known limits of this slice
 
