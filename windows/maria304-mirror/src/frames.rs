@@ -62,16 +62,10 @@ pub fn assemble(connection: &Connection) -> Assembled {
     reads.sort_by_key(|read| read.n);
     if !connection.closed {
         // Only the reads every earlier one of which is there.
-        let mut next: u64 = 0;
         let complete = reads
             .iter()
-            .take_while(|read| {
-                let follows = read.n == next;
-                if follows {
-                    next = read.last_n.saturating_add(1);
-                }
-                follows
-            })
+            .enumerate()
+            .take_while(|(index, read)| read.n == *index as u64)
             .count();
         reads.truncate(complete);
     }
@@ -85,7 +79,7 @@ pub fn assemble(connection: &Connection) -> Assembled {
             cutter.cut(Dir::D2c, &mut d2c, true);
             cutter.out.gaps += 1;
         }
-        expected = expected.max(read.n + 1);
+        expected = expected.max(read.last_n.saturating_add(1));
         match read.dir {
             Dir::C2d => {
                 c2d.push(read);
