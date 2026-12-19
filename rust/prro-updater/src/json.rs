@@ -208,10 +208,7 @@ mod tests {
         assert_eq!(num("1").as_bool(), None);
         assert_eq!(Json::Null.as_str(), None);
         assert_eq!(Json::Array(vec![]).as_object(), None);
-        assert_eq!(
-            Json::Object(vec![]).as_object().map(<[_]>::len),
-            Some(0)
-        );
+        assert_eq!(Json::Object(vec![]).as_object().map(<[_]>::len), Some(0));
         let o = vec![("k".to_string(), Json::Bool(true))];
         assert_eq!(member(&o, "k"), Some(&Json::Bool(true)));
         assert_eq!(member(&o, "x"), None);

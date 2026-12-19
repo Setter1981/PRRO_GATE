@@ -7,8 +7,7 @@ use prro_release_trust::{from_hex, Version};
 /// the heartbeat's `component`), an `instance`, a `channel`, a unit's `type`, `managed_by`.
 pub fn is_token(s: &str) -> bool {
     !s.is_empty()
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
@@ -85,9 +84,7 @@ pub fn url_problem(url: &str) -> Option<String> {
 /// Compared for equality only, never ordered.
 pub fn build_problem(build: &str) -> Option<String> {
     let Some((number, fingerprint)) = build.split_once('+') else {
-        return Some(format!(
-            "the build {build:?} is not <number>+<fingerprint>"
-        ));
+        return Some(format!("the build {build:?} is not <number>+<fingerprint>"));
     };
     if number.parse::<Version>().is_err() {
         return Some(format!(

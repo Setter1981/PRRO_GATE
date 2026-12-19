@@ -98,8 +98,7 @@ fn run(cmd: Cmd, out: &mut Vec<String>) -> Result<(), String> {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            let issued_at =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let issued_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let (bytes, kit) = write_kit(
                 &read(&description)?,
                 &base,
@@ -118,7 +117,12 @@ fn run(cmd: Cmd, out: &mut Vec<String>) -> Result<(), String> {
                     use std::io::Write;
                     f.write_all(&bytes).and_then(|()| f.sync_all())
                 })
-                .map_err(|e| format!("{}: {e} (a kit manifest is never overwritten)", path.display()))?;
+                .map_err(|e| {
+                    format!(
+                        "{}: {e} (a kit manifest is never overwritten)",
+                        path.display()
+                    )
+                })?;
             out.push(format!(
                 "{} written: kit {} channel {} serial {}, {} bytes; sign it with each key \
                  (kit_release sign --key <key file> --manifest {})",

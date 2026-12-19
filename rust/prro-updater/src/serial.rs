@@ -93,7 +93,11 @@ pub const SERIAL_CEILING: u64 = SERIAL_MAX - MAX_FORCED_JUMP;
 /// (`None`: the channel's first release). Exactly one above the last — unless `force`, which
 /// allows a larger step, never a step back, never more than [`MAX_FORCED_JUMP`]. Forced or not,
 /// never above [`SERIAL_CEILING`].
-pub fn next_serial(previous: Option<u64>, requested: Option<u64>, force: bool) -> Result<u64, String> {
+pub fn next_serial(
+    previous: Option<u64>,
+    requested: Option<u64>,
+    force: bool,
+) -> Result<u64, String> {
     let last = previous.unwrap_or(0);
     let next = match requested {
         None => last + 1,
@@ -140,8 +144,14 @@ mod tests {
     /// one more, two more.
     #[test]
     fn the_serial_table_against_the_stored_floor() {
-        assert_eq!(compare(39, A, stored(40), None), SerialVerdict::Older { floor: 40 });
-        assert_eq!(compare(1, A, stored(40), None), SerialVerdict::Older { floor: 40 });
+        assert_eq!(
+            compare(39, A, stored(40), None),
+            SerialVerdict::Older { floor: 40 }
+        );
+        assert_eq!(
+            compare(1, A, stored(40), None),
+            SerialVerdict::Older { floor: 40 }
+        );
         assert_eq!(compare(40, A, stored(40), None), SerialVerdict::Same);
         assert_eq!(compare(40, B, stored(40), None), SerialVerdict::Conflict);
         assert_eq!(compare(41, A, stored(40), None), SerialVerdict::New);
@@ -160,7 +170,10 @@ mod tests {
     /// bytes to compare an equal serial with).
     #[test]
     fn the_compiled_in_floor_alone() {
-        assert_eq!(compare(39, A, None, Some(40)), SerialVerdict::Older { floor: 40 });
+        assert_eq!(
+            compare(39, A, None, Some(40)),
+            SerialVerdict::Older { floor: 40 }
+        );
         assert_eq!(compare(40, A, None, Some(40)), SerialVerdict::New);
         assert_eq!(compare(41, A, None, Some(40)), SerialVerdict::New);
     }
@@ -170,19 +183,37 @@ mod tests {
     #[test]
     fn the_higher_of_the_two_floors_rules() {
         // Compiled-in higher.
-        assert_eq!(compare(45, B, stored(40), Some(50)), SerialVerdict::Older { floor: 50 });
-        assert_eq!(compare(40, A, stored(40), Some(50)), SerialVerdict::Older { floor: 50 });
+        assert_eq!(
+            compare(45, B, stored(40), Some(50)),
+            SerialVerdict::Older { floor: 50 }
+        );
+        assert_eq!(
+            compare(40, A, stored(40), Some(50)),
+            SerialVerdict::Older { floor: 50 }
+        );
         assert_eq!(compare(50, B, stored(40), Some(50)), SerialVerdict::New);
         assert_eq!(compare(51, B, stored(40), Some(50)), SerialVerdict::New);
         // Stored higher: the stored one rules, bytes included.
-        assert_eq!(compare(45, B, stored(60), Some(50)), SerialVerdict::Older { floor: 60 });
+        assert_eq!(
+            compare(45, B, stored(60), Some(50)),
+            SerialVerdict::Older { floor: 60 }
+        );
         assert_eq!(compare(60, A, stored(60), Some(50)), SerialVerdict::Same);
-        assert_eq!(compare(60, B, stored(60), Some(50)), SerialVerdict::Conflict);
+        assert_eq!(
+            compare(60, B, stored(60), Some(50)),
+            SerialVerdict::Conflict
+        );
         assert_eq!(compare(61, B, stored(60), Some(50)), SerialVerdict::New);
         // Equal floors: the stored one (it knows the bytes).
         assert_eq!(compare(50, A, stored(50), Some(50)), SerialVerdict::Same);
-        assert_eq!(compare(50, B, stored(50), Some(50)), SerialVerdict::Conflict);
-        assert_eq!(compare(49, A, stored(50), Some(50)), SerialVerdict::Older { floor: 50 });
+        assert_eq!(
+            compare(50, B, stored(50), Some(50)),
+            SerialVerdict::Conflict
+        );
+        assert_eq!(
+            compare(49, A, stored(50), Some(50)),
+            SerialVerdict::Older { floor: 50 }
+        );
     }
 
     #[test]
@@ -204,7 +235,10 @@ mod tests {
         assert_eq!(next_serial(Some(40), Some(41), true), Ok(41));
         for (n, shown) in [(42, "42"), (40, "40"), (39, "39"), (1_000_040, "1000040")] {
             let why = next_serial(Some(40), Some(n), false).unwrap_err();
-            assert!(why.starts_with(&format!("serial {shown} is not one above")), "{why}");
+            assert!(
+                why.starts_with(&format!("serial {shown} is not one above")),
+                "{why}"
+            );
         }
     }
 
@@ -229,7 +263,10 @@ mod tests {
     #[test]
     fn the_release_tool_never_goes_near_the_top_of_the_range() {
         assert_eq!(SERIAL_CEILING, 9_007_199_253_740_991);
-        assert_eq!(next_serial(Some(SERIAL_CEILING - 1), None, false), Ok(SERIAL_CEILING));
+        assert_eq!(
+            next_serial(Some(SERIAL_CEILING - 1), None, false),
+            Ok(SERIAL_CEILING)
+        );
         for (previous, requested, force) in [
             (Some(SERIAL_CEILING), None, false),
             (Some(SERIAL_CEILING), Some(SERIAL_CEILING + 1), false),

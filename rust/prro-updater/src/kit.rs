@@ -30,7 +30,9 @@ use chrono::{DateTime, FixedOffset, Utc};
 use prro_release_trust::{parse_signature_file, SignatureFileRefusal, TrustRoot, Version};
 
 use crate::json::{self, first_duplicate, member, Json};
-use crate::names::{build_problem, is_token, is_variant, path_problem, sha256_from_hex, url_problem};
+use crate::names::{
+    build_problem, is_token, is_variant, path_problem, sha256_from_hex, url_problem,
+};
 
 /// Largest kit manifest: 256 KiB (§3.2).
 pub const MAX_KIT_BYTES: usize = 256 * 1024;
@@ -278,9 +280,12 @@ pub(crate) fn parse_kit(bytes: &[u8]) -> Result<Kit, KitRefusal> {
         .filter(|n| *n >= 1)
         .ok_or_else(|| malformed("kit_schema", "is not a whole number from 1"))?;
     let kit_text = text(top, "kit")?;
-    let kit = kit_text
-        .parse::<Version>()
-        .map_err(|_| malformed("kit", format!("{kit_text:?} is not a MAJOR.MINOR.PATCH number")))?;
+    let kit = kit_text.parse::<Version>().map_err(|_| {
+        malformed(
+            "kit",
+            format!("{kit_text:?} is not a MAJOR.MINOR.PATCH number"),
+        )
+    })?;
     let channel = text(top, "channel")?;
     if !is_token(channel) {
         return Err(malformed(
@@ -291,7 +296,12 @@ pub(crate) fn parse_kit(bytes: &[u8]) -> Result<Kit, KitRefusal> {
     let serial = required(top, "serial")?
         .as_u64()
         .filter(|n| (1..=SERIAL_MAX).contains(n))
-        .ok_or_else(|| malformed("serial", format!("is not a whole number from 1 to {SERIAL_MAX}")))?;
+        .ok_or_else(|| {
+            malformed(
+                "serial",
+                format!("is not a whole number from 1 to {SERIAL_MAX}"),
+            )
+        })?;
     let issued_at = text(top, "issued_at")?;
     rfc3339("issued_at", issued_at)?;
     let expires_at = match member(top, "expires_at") {
@@ -327,7 +337,10 @@ fn parse_updater(value: &Json) -> Result<Updater, KitRefusal> {
         .as_object()
         .ok_or_else(|| malformed("updater", "is not an object"))?;
     if let Some(name) = first_duplicate(members) {
-        return Err(malformed("updater", format!("names the member {name:?} twice")));
+        return Err(malformed(
+            "updater",
+            format!("names the member {name:?} twice"),
+        ));
     }
     let build = member(members, "build")
         .ok_or_else(|| malformed("updater", "has no build"))?
@@ -336,7 +349,8 @@ fn parse_updater(value: &Json) -> Result<Updater, KitRefusal> {
     if let Some(why) = build_problem(build) {
         return Err(malformed("updater", why));
     }
-    let variants = member(members, "variants").ok_or_else(|| malformed("updater", "has no variants"))?;
+    let variants =
+        member(members, "variants").ok_or_else(|| malformed("updater", "has no variants"))?;
     let variants = parse_variants(variants, false).map_err(|why| malformed("updater", why))?;
     Ok(Updater {
         build: build.to_string(),
@@ -425,7 +439,10 @@ fn parse_components(value: &Json) -> Result<Vec<Entry>, KitRefusal> {
     let ids: Vec<Option<String>> = entries.iter().map(|e| e.id.clone()).collect();
     for entry in &mut entries {
         if let Some(id) = &entry.id {
-            let times = ids.iter().filter(|other| other.as_deref() == Some(id)).count();
+            let times = ids
+                .iter()
+                .filter(|other| other.as_deref() == Some(id))
+                .count();
             if times > 1 {
                 entry.descriptor = Err(format!("the kit lists the id {id} more than once"));
             }
@@ -519,8 +536,7 @@ fn parse_descriptor(members: &[(String, Json)]) -> Result<Descriptor, String> {
             None => return Err("retire is not true or false".into()),
             Some(true) => {
                 return Err(
-                    if member(members, "variants").is_some() || member(members, "build").is_some()
-                    {
+                    if member(members, "variants").is_some() || member(members, "build").is_some() {
                         "an entry with retire carries neither variants nor build".into()
                     } else {
                         "retire is not supported by this build".into()
@@ -537,7 +553,10 @@ fn parse_descriptor(members: &[(String, Json)]) -> Result<Descriptor, String> {
     if let Some(why) = build_problem(build) {
         return Err(why);
     }
-    let variants = parse_variants(member(members, "variants").ok_or("variants is required")?, true)?;
+    let variants = parse_variants(
+        member(members, "variants").ok_or("variants is required")?,
+        true,
+    )?;
     let gates = match member(members, "gates") {
         None => return Err("gates is required: [] says no condition, deliberately".into()),
         Some(Json::Array(gates)) => gates
@@ -602,14 +621,18 @@ fn parse_gate(gate: &Json) -> Result<Gate, String> {
                 "quiet" => match value.as_str() {
                     Some("between_documents") => Ok(Gate::Quiet(QuietLevel::BetweenDocuments)),
                     Some("between_shifts") => Ok(Gate::Quiet(QuietLevel::BetweenShifts)),
-                    _ => Err("the quiet gate's level is between_documents or between_shifts".into()),
+                    _ => {
+                        Err("the quiet gate's level is between_documents or between_shifts".into())
+                    }
                 },
                 "held" => value
                     .as_u64()
                     .filter(|secs| (1..=MAX_HELD_SECS).contains(secs))
                     .map(Gate::Held)
                     .ok_or_else(|| {
-                        format!("the held gate is a whole number of seconds from 1 to {MAX_HELD_SECS}")
+                        format!(
+                            "the held gate is a whole number of seconds from 1 to {MAX_HELD_SECS}"
+                        )
                     }),
                 "host_closed" => Err(HOST_CLOSED_RESERVED.into()),
                 other => Err(format!("unknown gate {other:?}")),
@@ -697,7 +720,8 @@ pub(crate) mod tests {
         let root = TrustRoot::rehearsal(vec![a.public, b.public, c.public]);
         let bytes = serde_json::to_vec(&a_manifest(vec![an_entry()])).unwrap();
         for pair in [[&a, &b], [&a, &c], [&b, &c]] {
-            let (kit, verified) = read_kit(&bytes, &signed_by(&pair, &bytes), &root, "pilot").unwrap();
+            let (kit, verified) =
+                read_kit(&bytes, &signed_by(&pair, &bytes), &root, "pilot").unwrap();
             assert_eq!(kit.serial, 41);
             assert_eq!((verified.distinct_keys(), verified.threshold()), (2, 2));
             assert_eq!(verified.bytes(), &bytes[..]);
@@ -720,7 +744,15 @@ pub(crate) mod tests {
             (signed_by(&[&a, &a], &bytes), 1),
             (signed_by(&[&a, &stranger], &bytes), 1),
             (signed_by(&[&stranger], &bytes), 0),
-            ([signed_by(&[&b], &bytes), unknown_alg.clone(), unknown_alg.clone()].concat(), 1),
+            (
+                [
+                    signed_by(&[&b], &bytes),
+                    unknown_alg.clone(),
+                    unknown_alg.clone(),
+                ]
+                .concat(),
+                1,
+            ),
         ] {
             assert_eq!(
                 verify(&bytes, &sig, &root),
@@ -746,7 +778,10 @@ pub(crate) mod tests {
         other.push(b' ');
         assert_eq!(
             verify(&other, &signed_by(&[&a, &b], &bytes), &root),
-            Err(KitRefusal::NotEnoughSignatures { found: 0, needed: 2 })
+            Err(KitRefusal::NotEnoughSignatures {
+                found: 0,
+                needed: 2
+            })
         );
         assert_eq!(
             verify(&bytes, b"", &root),
@@ -754,7 +789,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             verify(&bytes, b"ed25519 00\n", &root),
-            Err(KitRefusal::Signature(SignatureFileRefusal::MalformedEd25519(1)))
+            Err(KitRefusal::Signature(
+                SignatureFileRefusal::MalformedEd25519(1)
+            ))
         );
     }
 
@@ -796,7 +833,10 @@ pub(crate) mod tests {
         assert!(read_kit(&bytes, &sig, &root, "pilot").is_ok());
         assert_eq!(
             read_kit(&bytes, &signed_by(&[&a], &bytes), &root, "production").unwrap_err(),
-            KitRefusal::NotEnoughSignatures { found: 1, needed: 2 }
+            KitRefusal::NotEnoughSignatures {
+                found: 1,
+                needed: 2
+            }
         );
     }
 
@@ -880,12 +920,22 @@ pub(crate) mod tests {
             m["serial"] = good.clone();
             assert_eq!(parse_value(&m).unwrap().serial, good.as_u64().unwrap());
         }
-        for bad in [json!(0), json!(SERIAL_MAX + 1), json!(1.5), json!(-1), json!("41"), json!(null)] {
+        for bad in [
+            json!(0),
+            json!(SERIAL_MAX + 1),
+            json!(1.5),
+            json!(-1),
+            json!("41"),
+            json!(null),
+        ] {
             let mut m = a_manifest(vec![]);
             m["serial"] = bad.clone();
             assert_eq!(
                 parse_value(&m),
-                Err(malformed("serial", format!("is not a whole number from 1 to {SERIAL_MAX}"))),
+                Err(malformed(
+                    "serial",
+                    format!("is not a whole number from 1 to {SERIAL_MAX}")
+                )),
                 "{bad}"
             );
         }
@@ -915,7 +965,10 @@ pub(crate) mod tests {
         assert_eq!(kit.components, Components::NewerSchema(2));
         assert_eq!(kit.serial, 41);
         m.as_object_mut().unwrap().remove("components");
-        assert_eq!(parse_value(&m).unwrap().components, Components::NewerSchema(2));
+        assert_eq!(
+            parse_value(&m).unwrap().components,
+            Components::NewerSchema(2)
+        );
         // Schema 1 needs them.
         let mut one = a_manifest(vec![]);
         one.as_object_mut().unwrap().remove("components");
@@ -925,17 +978,52 @@ pub(crate) mod tests {
     #[test]
     fn malformed_header_values_are_refused_naming_the_field() {
         let cases: Vec<(&str, Value, KitRefusal)> = vec![
-            ("kit", json!("0.2"), malformed("kit", "\"0.2\" is not a MAJOR.MINOR.PATCH number")),
+            (
+                "kit",
+                json!("0.2"),
+                malformed("kit", "\"0.2\" is not a MAJOR.MINOR.PATCH number"),
+            ),
             ("kit", json!(25), malformed("kit", "is not text")),
-            ("channel", json!("Pilot"), malformed("channel", "\"Pilot\" is not a token of a-z, 0-9 and -")),
-            ("channel", json!(""), malformed("channel", "\"\" is not a token of a-z, 0-9 and -")),
+            (
+                "channel",
+                json!("Pilot"),
+                malformed("channel", "\"Pilot\" is not a token of a-z, 0-9 and -"),
+            ),
+            (
+                "channel",
+                json!(""),
+                malformed("channel", "\"\" is not a token of a-z, 0-9 and -"),
+            ),
             ("channel", json!(null), malformed("channel", "is not text")),
-            ("issued_at", json!("yesterday"), malformed("issued_at", "\"yesterday\" is not an RFC 3339 time")),
+            (
+                "issued_at",
+                json!("yesterday"),
+                malformed("issued_at", "\"yesterday\" is not an RFC 3339 time"),
+            ),
             ("issued_at", json!(1), malformed("issued_at", "is not text")),
-            ("expires_at", json!("2027-13-01T00:00:00Z"), malformed("expires_at", "\"2027-13-01T00:00:00Z\" is not an RFC 3339 time")),
-            ("expires_at", json!(null), malformed("expires_at", "is not text")),
-            ("updater", json!([]), malformed("updater", "is not an object")),
-            ("components", json!({}), malformed("components", "is not a list")),
+            (
+                "expires_at",
+                json!("2027-13-01T00:00:00Z"),
+                malformed(
+                    "expires_at",
+                    "\"2027-13-01T00:00:00Z\" is not an RFC 3339 time",
+                ),
+            ),
+            (
+                "expires_at",
+                json!(null),
+                malformed("expires_at", "is not text"),
+            ),
+            (
+                "updater",
+                json!([]),
+                malformed("updater", "is not an object"),
+            ),
+            (
+                "components",
+                json!({}),
+                malformed("components", "is not a list"),
+            ),
         ];
         for (field, value, want) in cases {
             let mut m = a_manifest(vec![]);
@@ -951,18 +1039,36 @@ pub(crate) mod tests {
         let cases: Vec<(Value, &str)> = vec![
             (json!({"variants": {}}), "has no build"),
             (json!({"build": 1, "variants": {}}), "build is not text"),
-            (json!({"build": "0.2.4", "variants": {}}), "is not <number>+<fingerprint>"),
+            (
+                json!({"build": "0.2.4", "variants": {}}),
+                "is not <number>+<fingerprint>",
+            ),
             (json!({"build": "0.2.4+ab"}), "has no variants"),
-            (json!({"build": "0.2.4+ab", "variants": []}), "variants is not an object"),
-            (json!({"build": "0.2.4+ab", "variants": {"X86": {}}}), "the variant key \"X86\" is not a token"),
-            (json!({"build": "0.2.4+ab", "variants": {"x": {"path": "/abs", "size": 1, "sha256": HEX}}}), "variant x: the path \"/abs\""),
-            (json!({"build": "0.2.4+ab", "variants": {"x": {"path": "a", "size": 1, "sha256": HEX, "url": "a/b"}}}), "variant x: the url \"a/b\" is not a bare file name"),
+            (
+                json!({"build": "0.2.4+ab", "variants": []}),
+                "variants is not an object",
+            ),
+            (
+                json!({"build": "0.2.4+ab", "variants": {"X86": {}}}),
+                "the variant key \"X86\" is not a token",
+            ),
+            (
+                json!({"build": "0.2.4+ab", "variants": {"x": {"path": "/abs", "size": 1, "sha256": HEX}}}),
+                "variant x: the path \"/abs\"",
+            ),
+            (
+                json!({"build": "0.2.4+ab", "variants": {"x": {"path": "a", "size": 1, "sha256": HEX, "url": "a/b"}}}),
+                "variant x: the url \"a/b\" is not a bare file name",
+            ),
         ];
         for (updater, why) in cases {
             let mut m = a_manifest(vec![]);
             m["updater"] = updater.clone();
             match parse_value(&m) {
-                Err(KitRefusal::Malformed { field: "updater", why: got }) => {
+                Err(KitRefusal::Malformed {
+                    field: "updater",
+                    why: got,
+                }) => {
                     assert!(got.contains(why), "{updater}: {got}")
                 }
                 other => panic!("{updater}: {other:?}"),
@@ -1121,16 +1227,34 @@ pub(crate) mod tests {
             (json!({"host_closed": true}), HOST_CLOSED_RESERVED.into()),
             (json!("busy"), "unknown gate \"busy\"".into()),
             (json!({"busy": 1}), "unknown gate \"busy\"".into()),
-            (json!({"quiet": "now"}), "the quiet gate's level is between_documents or between_shifts".into()),
-            (json!({"quiet": 1}), "the quiet gate's level is between_documents or between_shifts".into()),
+            (
+                json!({"quiet": "now"}),
+                "the quiet gate's level is between_documents or between_shifts".into(),
+            ),
+            (
+                json!({"quiet": 1}),
+                "the quiet gate's level is between_documents or between_shifts".into(),
+            ),
             (json!({"held": 0}), held.clone()),
             (json!({"held": 31}), held.clone()),
             (json!({"held": "5"}), held.clone()),
             (json!({}), "a gate object has exactly one member".into()),
-            (json!({"quiet": "between_shifts", "held": 5}), "a gate object has exactly one member".into()),
-            (json!(1), "a gate is a word or an object of one member".into()),
-            (json!(null), "a gate is a word or an object of one member".into()),
-            (json!(["idle"]), "a gate is a word or an object of one member".into()),
+            (
+                json!({"quiet": "between_shifts", "held": 5}),
+                "a gate object has exactly one member".into(),
+            ),
+            (
+                json!(1),
+                "a gate is a word or an object of one member".into(),
+            ),
+            (
+                json!(null),
+                "a gate is a word or an object of one member".into(),
+            ),
+            (
+                json!(["idle"]),
+                "a gate is a word or an object of one member".into(),
+            ),
         ];
         for (gate, why) in cases {
             assert_eq!(
@@ -1259,29 +1383,165 @@ pub(crate) mod tests {
     #[test]
     fn the_id_build_and_variants_are_required_and_well_formed() {
         let cases: Vec<(Value, &str)> = vec![
-            (edited(|e| { e.remove("id"); }), "id is required"),
-            (edited(|e| { e.insert("id".into(), json!("Mirror")); }), "the id is not a token of a-z, 0-9 and -"),
-            (edited(|e| { e.insert("id".into(), json!(7)); }), "the id is not a token of a-z, 0-9 and -"),
-            (edited(|e| { e.remove("build"); }), "build is required"),
-            (edited(|e| { e.insert("build".into(), json!(1)); }), "build is not text"),
-            (edited(|e| { e.insert("build".into(), json!("0.2.5")); }), "is not <number>+<fingerprint>"),
-            (edited(|e| { e.remove("variants"); }), "variants is required"),
-            (edited(|e| { e.insert("variants".into(), json!([])); }), "variants is not an object"),
-            (edited(|e| { e.insert("variants".into(), json!({"x y": {}})); }), "the variant key \"x y\" is not a token"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": []})); }), "variant x: the file is not an object"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"size": 1, "sha256": HEX}})); }), "variant x: path is required"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": 1, "size": 1, "sha256": HEX}})); }), "variant x: path is not text"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a/../b", "size": 1, "sha256": HEX}})); }), "variant x: the path \"a/../b\""),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "sha256": HEX}})); }), "variant x: size is required"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": -1, "sha256": HEX}})); }), "variant x: size is not a whole number"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": 1}})); }), "variant x: sha256 is required"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": 1, "sha256": "ab"}})); }), "variant x: sha256 is not 64 hex digits"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": 1, "sha256": 5}})); }), "variant x: sha256 is not 64 hex digits"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": 1, "sha256": HEX, "url": 1}})); }), "variant x: url is not text"),
-            (edited(|e| { e.insert("variants".into(), json!({"x": {"path": "a", "size": 1, "sha256": HEX, "url": "https://host/x"}})); }), "variant x: the url \"https://host/x\" is not a bare file name"),
-            (edited(|e| { e.insert("beat_secs".into(), json!(0)); }), "beat_secs is a whole number of seconds, at least 1"),
-            (edited(|e| { e.insert("confirm_secs".into(), json!(0)); }), "confirm_secs is a whole number of seconds, at least 1"),
-            (edited(|e| { e.insert("confirm_secs".into(), json!("60")); }), "confirm_secs is a whole number of seconds, at least 1"),
+            (
+                edited(|e| {
+                    e.remove("id");
+                }),
+                "id is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert("id".into(), json!("Mirror"));
+                }),
+                "the id is not a token of a-z, 0-9 and -",
+            ),
+            (
+                edited(|e| {
+                    e.insert("id".into(), json!(7));
+                }),
+                "the id is not a token of a-z, 0-9 and -",
+            ),
+            (
+                edited(|e| {
+                    e.remove("build");
+                }),
+                "build is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert("build".into(), json!(1));
+                }),
+                "build is not text",
+            ),
+            (
+                edited(|e| {
+                    e.insert("build".into(), json!("0.2.5"));
+                }),
+                "is not <number>+<fingerprint>",
+            ),
+            (
+                edited(|e| {
+                    e.remove("variants");
+                }),
+                "variants is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!([]));
+                }),
+                "variants is not an object",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!({"x y": {}}));
+                }),
+                "the variant key \"x y\" is not a token",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!({"x": []}));
+                }),
+                "variant x: the file is not an object",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!({"x": {"size": 1, "sha256": HEX}}));
+                }),
+                "variant x: path is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": 1, "size": 1, "sha256": HEX}}),
+                    );
+                }),
+                "variant x: path is not text",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a/../b", "size": 1, "sha256": HEX}}),
+                    );
+                }),
+                "variant x: the path \"a/../b\"",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a", "sha256": HEX}}),
+                    );
+                }),
+                "variant x: size is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a", "size": -1, "sha256": HEX}}),
+                    );
+                }),
+                "variant x: size is not a whole number",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!({"x": {"path": "a", "size": 1}}));
+                }),
+                "variant x: sha256 is required",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a", "size": 1, "sha256": "ab"}}),
+                    );
+                }),
+                "variant x: sha256 is not 64 hex digits",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a", "size": 1, "sha256": 5}}),
+                    );
+                }),
+                "variant x: sha256 is not 64 hex digits",
+            ),
+            (
+                edited(|e| {
+                    e.insert(
+                        "variants".into(),
+                        json!({"x": {"path": "a", "size": 1, "sha256": HEX, "url": 1}}),
+                    );
+                }),
+                "variant x: url is not text",
+            ),
+            (
+                edited(|e| {
+                    e.insert("variants".into(), json!({"x": {"path": "a", "size": 1, "sha256": HEX, "url": "https://host/x"}}));
+                }),
+                "variant x: the url \"https://host/x\" is not a bare file name",
+            ),
+            (
+                edited(|e| {
+                    e.insert("beat_secs".into(), json!(0));
+                }),
+                "beat_secs is a whole number of seconds, at least 1",
+            ),
+            (
+                edited(|e| {
+                    e.insert("confirm_secs".into(), json!(0));
+                }),
+                "confirm_secs is a whole number of seconds, at least 1",
+            ),
+            (
+                edited(|e| {
+                    e.insert("confirm_secs".into(), json!("60"));
+                }),
+                "confirm_secs is a whole number of seconds, at least 1",
+            ),
         ];
         for (entry, why) in cases {
             let got = refused(entry.clone());
@@ -1314,15 +1574,26 @@ pub(crate) mod tests {
             e
         }]))
         .unwrap();
-        let twice = text.replacen("\"kind\":\"unit\"", "\"kind\":\"unit\",\"kind\":\"session\"", 1);
+        let twice = text.replacen(
+            "\"kind\":\"unit\"",
+            "\"kind\":\"unit\",\"kind\":\"session\"",
+            1,
+        );
         let kit = parse_kit(twice.as_bytes()).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
-        assert_eq!(entries[0].descriptor, Err("the member \"kind\" appears twice".into()));
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
+        assert_eq!(
+            entries[0].descriptor,
+            Err("the member \"kind\" appears twice".into())
+        );
         assert_eq!(entries[0].id.as_deref(), Some("webcheck-mirror"));
         assert!(entries[1].descriptor.is_ok());
         let in_file = text.replacen("\"size\":4194304", "\"size\":4194304,\"size\":1", 1);
         let kit = parse_kit(in_file.as_bytes()).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
         assert_eq!(
             entries[0].descriptor,
             Err("variant i686-win7-windows-gnu: the member \"size\" appears twice".into())
@@ -1333,7 +1604,9 @@ pub(crate) mod tests {
             1,
         );
         let kit = parse_kit(in_variants.as_bytes()).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
         assert_eq!(
             entries[0].descriptor,
             Err("variants names \"i686-win7-windows-gnu\" twice".into())
@@ -1341,9 +1614,14 @@ pub(crate) mod tests {
         // An id named twice gives the entry no id to be matched by.
         let id_twice = text.replacen("\"id\":\"other\"", "\"id\":\"other\",\"id\":\"third\"", 1);
         let kit = parse_kit(id_twice.as_bytes()).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
         assert_eq!(entries[1].id, None);
-        assert_eq!(entries[1].descriptor, Err("the member \"id\" appears twice".into()));
+        assert_eq!(
+            entries[1].descriptor,
+            Err("the member \"id\" appears twice".into())
+        );
     }
 
     /// A duplicate id refuses EVERY entry with it, whatever else they say; the others are read.
@@ -1353,8 +1631,11 @@ pub(crate) mod tests {
         broken_dup["gates"] = json!(null);
         let mut other = an_entry();
         other["id"] = json!("tls-bridge");
-        let kit = parse_value(&a_manifest(vec![an_entry(), other, an_entry(), broken_dup])).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
+        let kit =
+            parse_value(&a_manifest(vec![an_entry(), other, an_entry(), broken_dup])).unwrap();
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
         let why = Err("the kit lists the id webcheck-mirror more than once".to_string());
         assert_eq!(entries[0].descriptor, why);
         assert!(entries[1].descriptor.is_ok());
@@ -1370,10 +1651,20 @@ pub(crate) mod tests {
     /// refuses the manifest.
     #[test]
     fn an_entry_that_is_not_an_object_is_refused_alone() {
-        let kit = parse_value(&a_manifest(vec![json!("x"), an_entry(), json!({"id": "Bad"})])).unwrap();
-        let Components::Read(entries) = kit.components else { panic!() };
+        let kit = parse_value(&a_manifest(vec![
+            json!("x"),
+            an_entry(),
+            json!({"id": "Bad"}),
+        ]))
+        .unwrap();
+        let Components::Read(entries) = kit.components else {
+            panic!()
+        };
         assert_eq!(entries[0].id, None);
-        assert_eq!(entries[0].descriptor, Err("the entry is not an object".into()));
+        assert_eq!(
+            entries[0].descriptor,
+            Err("the entry is not an object".into())
+        );
         assert!(entries[1].descriptor.is_ok());
         assert_eq!(entries[2].id, None);
         assert_eq!(

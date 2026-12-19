@@ -244,8 +244,8 @@ fn entry_out(
     let variants = match input.remove("variants") {
         None => None,
         Some(value) => {
-            let described: BTreeMap<String, VariantInput> = serde_json::from_value(value)
-                .map_err(|e| format!("{what}: variants: {e}"))?;
+            let described: BTreeMap<String, VariantInput> =
+                serde_json::from_value(value).map_err(|e| format!("{what}: variants: {e}"))?;
             let (build, variants) = variants_out(&what, &described, base)?;
             input.insert("build".into(), Value::from(build));
             Some(variants)
@@ -256,7 +256,11 @@ fn entry_out(
             members.push((name.to_string(), Out::Plain(value)));
         }
     }
-    members.extend(input.into_iter().map(|(name, value)| (name, Out::Plain(value))));
+    members.extend(
+        input
+            .into_iter()
+            .map(|(name, value)| (name, Out::Plain(value))),
+    );
     if let Some(variants) = variants {
         members.push(("variants".into(), variants));
     }
@@ -359,8 +363,8 @@ pub fn sign_kit(
         added.push(b'\n');
     }
     added.extend_from_slice(line.as_bytes());
-    let after = parse_signature_file(&[existing.as_slice(), added.as_slice()].concat())
-        .map_err(|e| {
+    let after =
+        parse_signature_file(&[existing.as_slice(), added.as_slice()].concat()).map_err(|e| {
             format!(
                 "{}: with one more line: {e}; nothing was appended",
                 append.display()
@@ -556,9 +560,14 @@ mod tests {
             assert!(at(pair[0]) < at(pair[1]), "{pair:?} in {entry_text}");
         }
         assert_eq!(kit.serial, 1);
-        let Components::Read(entries) = &kit.components else { panic!() };
+        let Components::Read(entries) = &kit.components else {
+            panic!()
+        };
         let d = entries[0].descriptor.as_ref().unwrap();
-        assert_eq!((d.gates.clone(), d.confirm), (Vec::<Gate>::new(), Confirm::Running));
+        assert_eq!(
+            (d.gates.clone(), d.confirm),
+            (Vec::<Gate>::new(), Confirm::Running)
+        );
         assert_eq!(check_signable(&bytes), Ok(kit));
     }
 
@@ -569,25 +578,59 @@ mod tests {
         let r = Release::new();
         let (first, _) = r.write(&description(), None).unwrap();
         let previous = previous_of(&first).unwrap();
-        assert_eq!(previous, Previous { channel: "pilot".into(), serial: 1 });
+        assert_eq!(
+            previous,
+            Previous {
+                channel: "pilot".into(),
+                serial: 1
+            }
+        );
         let (second, kit) = r.write(&description(), Some(&previous)).unwrap();
         assert_eq!(kit.serial, 2);
         assert_eq!(previous_of(&second).unwrap().serial, 2);
         let d = serde_json::to_vec(&description()).unwrap();
-        let p40 = Previous { channel: "pilot".into(), serial: 40 };
-        assert_eq!(write_kit(&d, r.dir.path(), Some(&p40), Some(41), false, ISSUED).unwrap().1.serial, 41);
-        assert!(write_kit(&d, r.dir.path(), Some(&p40), Some(43), false, ISSUED)
+        let p40 = Previous {
+            channel: "pilot".into(),
+            serial: 40,
+        };
+        assert_eq!(
+            write_kit(&d, r.dir.path(), Some(&p40), Some(41), false, ISSUED)
+                .unwrap()
+                .1
+                .serial,
+            41
+        );
+        assert!(
+            write_kit(&d, r.dir.path(), Some(&p40), Some(43), false, ISSUED)
+                .unwrap_err()
+                .contains("is not one above the last published (40)")
+        );
+        assert_eq!(
+            write_kit(&d, r.dir.path(), Some(&p40), Some(43), true, ISSUED)
+                .unwrap()
+                .1
+                .serial,
+            43
+        );
+        assert!(
+            write_kit(&d, r.dir.path(), Some(&p40), Some(1_000_041), true, ISSUED)
+                .unwrap_err()
+                .contains("at most 1000000")
+        );
+        let other = Previous {
+            channel: "production".into(),
+            serial: 7,
+        };
+        assert!(
+            write_kit(&d, r.dir.path(), Some(&other), None, false, ISSUED)
+                .unwrap_err()
+                .starts_with(
+                    "the previous manifest is of the channel \"production\", this kit of \"pilot\""
+                )
+        );
+        assert!(previous_of(b"{}")
             .unwrap_err()
-            .contains("is not one above the last published (40)"));
-        assert_eq!(write_kit(&d, r.dir.path(), Some(&p40), Some(43), true, ISSUED).unwrap().1.serial, 43);
-        assert!(write_kit(&d, r.dir.path(), Some(&p40), Some(1_000_041), true, ISSUED)
-            .unwrap_err()
-            .contains("at most 1000000"));
-        let other = Previous { channel: "production".into(), serial: 7 };
-        assert!(write_kit(&d, r.dir.path(), Some(&other), None, false, ISSUED)
-            .unwrap_err()
-            .starts_with("the previous manifest is of the channel \"production\", this kit of \"pilot\""));
-        assert!(previous_of(b"{}").unwrap_err().starts_with("the previous manifest: "));
+            .starts_with("the previous manifest: "));
     }
 
     /// A different fingerprint (or number) per platform within one entry — or in the update
@@ -605,17 +648,26 @@ mod tests {
         let mut d = description();
         d["updater"]["variants"]["i686-win7-windows-gnu"] =
             json!({"build": "0.2.3+1a2b3c4d", "file": "dist/updater", "path": "prro-updater.exe"});
-        assert!(r.write(&d, None).unwrap_err().starts_with("the update service: its variants carry different builds"));
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .starts_with("the update service: its variants carry different builds"));
         // Three variants, two builds: still refused (the builds are compared as a set).
         let mut d = description();
         d["components"][0]["variants"]["aarch64-linux"] =
             json!({"build": "0.2.5+11111111", "file": "dist/updater", "path": "m"});
         d["components"][0]["variants"]["zz-target"] =
             json!({"build": "0.2.5+5e6f7a8b", "file": "dist/updater", "path": "m"});
-        assert!(r.write(&d, None).unwrap_err().contains("carry different builds"));
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .contains("carry different builds"));
         let mut d = description();
         d["updater"]["variants"] = json!({});
-        assert_eq!(r.write(&d, None).unwrap_err(), "the update service: no variant, so no build");
+        assert_eq!(
+            r.write(&d, None).unwrap_err(),
+            "the update service: no variant, so no build"
+        );
     }
 
     /// What the parser refuses is not written: `gates` or `confirm` missing, `ready` without
@@ -653,34 +705,62 @@ mod tests {
         let r = Release::new();
         let mut d = description();
         d["future"] = json!(1);
-        assert!(r.write(&d, None).unwrap_err().starts_with("the description: unknown field `future`"));
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .starts_with("the description: unknown field `future`"));
         let mut d = description();
         d["components"][0]["build"] = json!("0.2.5+5e6f7a8b");
-        assert!(r.write(&d, None).unwrap_err().starts_with("component webcheck-mirror: build is taken from its variants' builds"));
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .starts_with("component webcheck-mirror: build is taken from its variants' builds"));
         let mut d = description();
-        d["components"][0]["variants"]["x86_64-pc-windows-gnu"].as_object_mut().unwrap().remove("file");
-        assert!(r.write(&d, None).unwrap_err().starts_with("component webcheck-mirror: variants: missing field `file`"));
+        d["components"][0]["variants"]["x86_64-pc-windows-gnu"]
+            .as_object_mut()
+            .unwrap()
+            .remove("file");
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .starts_with("component webcheck-mirror: variants: missing field `file`"));
         let mut d = description();
         d["components"][0]["variants"]["x86_64-pc-windows-gnu"]["file"] = json!("dist/absent.exe");
         let why = r.write(&d, None).unwrap_err();
-        assert!(why.starts_with("component webcheck-mirror, variant x86_64-pc-windows-gnu: "), "{why}");
+        assert!(
+            why.starts_with("component webcheck-mirror, variant x86_64-pc-windows-gnu: "),
+            "{why}"
+        );
         assert!(why.contains("absent.exe"), "{why}");
         // An entry without an id is named by its position; without variants it is written as
         // described and the parser refuses it.
         let mut d = description();
         d["components"][0].as_object_mut().unwrap().remove("id");
         d["components"][0]["build"] = json!("x");
-        assert!(r.write(&d, None).unwrap_err().starts_with("component #1: build is taken"));
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .starts_with("component #1: build is taken"));
         let mut d = description();
-        d["components"][0].as_object_mut().unwrap().remove("variants");
-        assert!(r.write(&d, None).unwrap_err().contains("refused: build is required"));
+        d["components"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("variants");
+        assert!(r
+            .write(&d, None)
+            .unwrap_err()
+            .contains("refused: build is required"));
         // An absolute `file` is taken as it is.
         let mut d = description();
         let abs = r.file("elsewhere/m.exe", b"abs");
-        d["components"][0]["variants"]["x86_64-pc-windows-gnu"]["file"] = json!(abs.display().to_string());
+        d["components"][0]["variants"]["x86_64-pc-windows-gnu"]["file"] =
+            json!(abs.display().to_string());
         let (bytes, _) = r.write(&d, None).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["components"][0]["variants"]["x86_64-pc-windows-gnu"]["size"], json!(3));
+        assert_eq!(
+            v["components"][0]["variants"]["x86_64-pc-windows-gnu"]["size"],
+            json!(3)
+        );
     }
 
     /// Two keys sign the same bytes, each appending one line; the manifest is never touched;
@@ -697,8 +777,14 @@ mod tests {
         let kb = r.file("b.key", &b.pkcs8);
         let mut out = Vec::new();
         sign_kit(&ka, &manifest, &sig, &mut out).unwrap();
-        assert!(out[0].contains(&format!("by key {}", fingerprint(&a.public))), "{out:?}");
-        assert!(out[0].contains("kit 0.2.5 channel pilot serial 1"), "{out:?}");
+        assert!(
+            out[0].contains(&format!("by key {}", fingerprint(&a.public))),
+            "{out:?}"
+        );
+        assert!(
+            out[0].contains("kit 0.2.5 channel pilot serial 1"),
+            "{out:?}"
+        );
         assert_eq!(out[1], format!("{} now has 1 line(s)", sig.display()));
         let one_line = std::fs::read(&sig).unwrap();
         assert_eq!(one_line, signed_by(&[&a], &bytes));
@@ -712,11 +798,18 @@ mod tests {
             )
         );
         assert_eq!(out[1], format!("key {}: verifies", fingerprint(&a.public)));
-        assert_eq!(out[2], format!("key {}: does not verify", fingerprint(&b.public)));
+        assert_eq!(
+            out[2],
+            format!("key {}: does not verify", fingerprint(&b.public))
+        );
         let mut out = Vec::new();
         sign_kit(&kb, &manifest, &sig, &mut out).unwrap();
         assert_eq!(out[1], format!("{} now has 2 line(s)", sig.display()));
-        assert_eq!(std::fs::read(&manifest).unwrap(), bytes, "the manifest is never written");
+        assert_eq!(
+            std::fs::read(&manifest).unwrap(),
+            bytes,
+            "the manifest is never written"
+        );
         let sig_bytes = std::fs::read(&sig).unwrap();
         assert_eq!(sig_bytes, signed_by(&[&a, &b], &bytes));
         let mut out = Vec::new();
@@ -764,7 +857,10 @@ mod tests {
         let b = key();
         let kb = r.file("b.key", &b.pkcs8);
         sign_kit(&kb, &manifest, &unended, &mut Vec::new()).unwrap();
-        assert_eq!(std::fs::read(&unended).unwrap(), signed_by(&[&a, &b], &bytes));
+        assert_eq!(
+            std::fs::read(&unended).unwrap(),
+            signed_by(&[&a, &b], &bytes)
+        );
         let not_a_key = r.file("x.key", b"not a key");
         assert!(sign_kit(&not_a_key, &manifest, &unended, &mut Vec::new()).is_err());
     }
@@ -776,7 +872,8 @@ mod tests {
         let r = Release::new();
         let (a, b) = (key(), key());
         let root = TrustRoot::rehearsal(vec![a.public, b.public]);
-        let mut v: Value = serde_json::from_slice(&r.write(&description(), None).unwrap().0).unwrap();
+        let mut v: Value =
+            serde_json::from_slice(&r.write(&description(), None).unwrap().0).unwrap();
         v["components"][0]["gates"] = json!("idle");
         let bytes = serde_json::to_vec(&v).unwrap();
         let manifest = r.file("kit.json", &bytes);
