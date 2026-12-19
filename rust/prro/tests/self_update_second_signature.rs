@@ -316,11 +316,11 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
     let decision = at(check, "second_signature::may_install(", "check_inner");
     assert!(
         at(check, "verify_manifest(", "check_inner")
-            < at(check, "self.observe_second_signature(", "check_inner"),
+            < at(check, ".observe_second_signature(", "check_inner"),
         "the old rule first"
     );
     assert!(
-        at(check, "self.observe_second_signature(", "check_inner") < decision,
+        at(check, ".observe_second_signature(", "check_inner") < decision,
         "the second signature, then the decision"
     );
     for about_the_package in ["self.staged()", "failed_package", "fetch::download("] {
