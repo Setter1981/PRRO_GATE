@@ -58,10 +58,12 @@ pub fn clock_words(ms: i64) -> String {
     )
 }
 
-/// `328_000` → `5 хв 28 с`.
+/// `328_000` → `5 хв 28 с`; `14_400_000` → `4 год 0 хв`.
 fn secs_uk(ms: u64) -> String {
     let s = ms / 1000;
-    if s >= 60 {
+    if s >= 3600 {
+        format!("{} год {} хв", s / 3600, s % 3600 / 60)
+    } else if s >= 60 {
         format!("{} хв {} с", s / 60, s % 60)
     } else {
         format!("{s} с")
@@ -245,6 +247,10 @@ mod tests {
         assert_eq!(
             install_health(&none, &[], Some(120_001)),
             yellow("годинник ПК поспішає на 2 хв 0 с (за пульсом)")
+        );
+        assert_eq!(
+            install_health(&none, &[], Some(-4 * 3_600_000 - 60_000)),
+            yellow("годинник ПК відстає на 4 год 1 хв (за пульсом)")
         );
         // The gateway's own reading against the tax service, when there is one, decides.
         assert_eq!(

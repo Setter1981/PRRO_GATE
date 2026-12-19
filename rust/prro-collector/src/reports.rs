@@ -776,7 +776,10 @@ pub async fn morning(
     .bind(ts(now))
     .fetch_one(&mut *conn)
     .await?;
-    let since = since.unwrap_or_else(|| ts(now - Duration::hours(24)));
+    let (since_words, since) = match since {
+        Some(s) => ("Від попереднього зведення", s),
+        None => ("За добу", ts(now - Duration::hours(24))),
+    };
     let new_problems: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM problems WHERE first_seen_at > ?")
             .bind(&since)
@@ -797,7 +800,7 @@ pub async fn morning(
         .map(|p| p.name.as_str())
         .collect();
     let mut sections = vec![format!(
-        "Від попереднього зведення ({}): нових проблем {new_problems}, падінь {crashes}; \
+        "{since_words} (з {}): нових проблем {new_problems}, падінь {crashes}; \
          ПК мовчать: {} з {}{}",
         local_when(st, &since),
         silent.len(),

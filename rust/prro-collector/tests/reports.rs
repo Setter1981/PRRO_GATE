@@ -170,14 +170,18 @@ async fn seed(h: &H) {
     post_report(h, &r, SECRET).await;
     set_label(&h.st.pool, A, Some("Кава-ПК")).await.unwrap();
     // B: an older gateway — no names, no tax number.
-    post_pulse(h, &pulse(B, 1, None), SECRET_B).await;
+    let mut p = pulse(B, 1, None);
+    p.sent_at = "2026-12-14T12:00:00Z".into();
+    post_pulse(h, &p, SECRET_B).await;
     let mut r = report(B, 1, "0.1.0");
     r.counters = c::Counters::default();
     r.companions = vec![];
     r.registers = vec![register(1, "4000000009", "ONLINE")];
     post_report(h, &r, SECRET_B).await;
     // C: one pulse, nothing else.
-    post_pulse(h, &pulse(C, 1, None), SECRET_C).await;
+    let mut p = pulse(C, 1, None);
+    p.sent_at = "2026-12-14T12:00:00Z".into();
+    post_pulse(h, &p, SECRET_C).await;
 }
 
 #[tokio::test]
@@ -204,7 +208,8 @@ async fn the_two_reports_from_a_seeded_database() {
         "◦ точка без назви: 1 каса без зауважень",
         "▪ ПК cccccccc — 0.1.0 · ОС невідома",
         "О 00:00: знімка змін немає",
-        "Потребує уваги: ПК Кава-ПК",
+        "За добу (з 13.12 14:10): нових проблем 1, падінь 0; ПК мовчать: 0 з 3",
+        "Потребує уваги: ПК Кава-ПК, нові проблеми чи падіння.",
     ] {
         assert!(m.contains(needle), "{needle:?} in\n{m}");
     }
