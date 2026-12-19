@@ -320,7 +320,7 @@ impl Merger {
                 });
                 [before, None]
             }
-            other => [Some(other), None],
+            other => [self.take(), Some(other)],
         }
     }
 
@@ -461,7 +461,7 @@ pub fn start(
                 // held back (one line) and whatever is still queued are lost — counted, as
                 // every later offer is.
                 thread_dead.store(true, Ordering::SeqCst);
-                let mut lost: u64 = 1;
+                let mut lost: u64 = 1 + u64::from(merger.is_pending());
                 while rx.try_recv().is_ok() {
                     lost += 1;
                 }
@@ -529,9 +529,6 @@ fn write_loop(
                 out.tick(stats);
             }
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(run) = merger.take() {
-                    write_item(&run, &mut out, stats);
-                }
                 out.tick(stats);
             }
             Err(RecvTimeoutError::Disconnected) => break,
