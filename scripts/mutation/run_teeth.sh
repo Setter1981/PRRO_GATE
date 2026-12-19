@@ -79,8 +79,22 @@ case "${TEETH_SCENARIO:-clean}" in
   known_survivor) NAME='prro/src/a.rs:5:5: replace known_gap with 0' ;;
   # A mutant of the shared release-trust crate (K1), caught.
   trust)          NAME='prro-release-trust/src/b.rs:1:1: replace x with y' ;;
+  # A mutant of the update service (K2), caught; with a prro mutant on a line no item holds
+  # (so the selection puts both in the FULL group); and with a shared-crate mutant too.
+  updater)        NAME='prro-updater/src/c.rs:1:1: replace x with y' ;;
+  updater_mix)    NAME='prro/src/a.rs:9:9: replace z with 0'
+                  NAME2='prro-updater/src/c.rs:1:1: replace x with y' ;;
+  updater_mix3)   NAME='prro/src/a.rs:9:9: replace z with 0'
+                  NAME2='prro-updater/src/c.rs:1:1: replace x with y'
+                  NAME3='prro-release-trust/src/b.rs:1:1: replace x with y' ;;
   *)              NAME='prro/src/a.rs:1:1: replace x with y' ;;
 esac
+# Every mutant of the run, one per line (one, except in the K2 mix scenarios).
+names() {
+  printf '%s\n' "$NAME"
+  if [ -n "${NAME2:-}" ]; then printf '%s\n' "$NAME2"; fi
+  if [ -n "${NAME3:-}" ]; then printf '%s\n' "$NAME3"; fi
+}
 # A SELECTED run (per-mutant test selection) passes the chosen targets as --cargo-arg; the
 # full-suite re-run of its survivors does not.
 SELECTED_RUN=0
@@ -110,9 +124,9 @@ if [ "${LISTING:-0}" = 1 ]; then
     # Like cargo-mutants 27.1.0 (checked: `CARGO_TERM_COLOR=always cargo mutants --list`):
     # with colours forced, the listed names carry ESC sequences around the function name.
     live)        if [ "${CARGO_TERM_COLOR:-}" = always ]; then
-                   printf '%s\n' "$NAME" | sed 's/replace \([^ ]*\)/replace \x1b[38;5;13m\1\x1b[0m/'
+                   names | sed 's/replace \([^ ]*\)/replace \x1b[38;5;13m\1\x1b[0m/'
                  else
-                   printf '%s\n' "$NAME"
+                   names
                  fi ;;
     # The mechanism is dead: enumeration works, `--in-diff` matches nothing. This is the
     # exact shape of the three-week vacuity — and the shape `total == 0` used to hide.
@@ -141,6 +155,11 @@ case "${TEETH_SCENARIO:-clean}" in
 {"total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0,
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
+    ;;
+  updater|updater_mix|updater_mix3)
+    names > "$out/caught.txt"
+    n="$(grep -c . "$out/caught.txt")"
+    printf '{"total_mutants":%s,"caught":%s,"missed":0,"timeout":0,"unviable":0,\n "outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' "$n" "$n" > "$out/outcomes.json"
     ;;
   new_survivor|survivor)
     # `survivor` is the same finding on line 1, where an item holds it — so the selected
@@ -261,13 +280,24 @@ run_case() {
       mkdir -p rust/prro-release-trust/src
       printf 'fn b() {}\n' > rust/prro-release-trust/src/b.rs
     fi
+    # K2: the update service's source, changed below too when asked.
+    if [ -n "${TEETH_UPDATER_DIFF:-}" ]; then
+      mkdir -p rust/prro-updater/src
+      printf 'fn c() {}\n' > rust/prro-updater/src/c.rs
+    fi
     git add -A; git commit -qm base
     # No real remote: point `origin/main` at the base commit directly.
     git update-ref refs/remotes/origin/main HEAD
-    # A real, non-empty prro/src diff so the gate reaches cargo-mutants.
-    printf 'fn a() { let _ = 1 > 0; }\n' > rust/prro/src/a.rs
+    # A real, non-empty prro/src diff so the gate reaches cargo-mutants (unless a K2 case asks
+    # for a diff of the update service alone).
+    if [ -z "${TEETH_NO_PRRO_CHANGE:-}" ]; then
+      printf 'fn a() { let _ = 1 > 0; }\n' > rust/prro/src/a.rs
+    fi
     if [ -n "${TEETH_TRUST_DIFF:-}" ]; then
       printf 'fn b() { let _ = 1 > 0; }\n' > rust/prro-release-trust/src/b.rs
+    fi
+    if [ -n "${TEETH_UPDATER_DIFF:-}" ]; then
+      printf 'fn c() { let _ = 1 > 0; }\n' > rust/prro-updater/src/c.rs
     fi
     # CI tests a checkout of the PR: the change is COMMITTED (what --in-place requires).
     if [ -n "${TEETH_COMMIT_CHANGE:-}" ]; then git add -A; git commit -qm change; fi
@@ -502,6 +532,28 @@ TEETH_TRUST_DIFF=1 run_case "K1b trust-crate mutant, selected -> gate PASSES" 0 
 check    "K1b ...its run had prro's tests too" argv_has "--test-package=prro --test-package=prro-release-trust"
 run_case "K1c no trust-crate source in the diff -> gate PASSES" 0 clean ""
 check    "K1c ...and no --test-package reached cargo-mutants" bash -c '! case "$1" in *--test-package*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+
+# ── K2: the update service ──────────────────────────────────────────────────────────
+# prro-updater/src is under this gate too, and its mutants run ITS tests (it never depends on
+# prro; no prro test reaches it). Once a --test-package is named it is the whole list for the
+# run, so a prro mutant in the same run keeps prro's tests — named once, also beside the shared
+# crate's list. Each check below was seen RED with its line of run.sh removed.
+not_argv() { ! case "$LAST_ARGV_WITNESS" in *"$1"*) true ;; *) false ;; esac; }
+TEETH_UPDATER_DIFF=1 TEETH_NO_PRRO_CHANGE=1 run_case "K2a updater-only diff, unselected -> gate PASSES" 0 updater "" "" live "MUTATION_SELECT=0"
+check    "K2a ...the updater's source reached cargo-mutants" bash -c '[ "$1" != "<never-invoked>" ]' _ "$LAST_ARGV_WITNESS"
+check    "K2a ...its run named the updater's tests" argv_has "--test-package=prro-updater"
+check    "K2a ...and not prro's (no prro mutant beside it)" not_argv "--test-package=prro "
+TEETH_UPDATER_DIFF=1 run_case "K2b prro + updater diff, unselected -> gate PASSES" 0 updater "" "" live "MUTATION_SELECT=0"
+check    "K2b ...its run named prro's tests and the updater's" argv_has "--test-package=prro --test-package=prro-updater"
+TEETH_UPDATER_DIFF=1 TEETH_TRUST_DIFF=1 run_case "K2c prro + shared crate + updater diff, unselected -> gate PASSES" 0 updater "" "" live "MUTATION_SELECT=0"
+check    "K2c ...prro's tests named once, then the shared crate's and the updater's" argv_has "--test-package=prro --test-package=prro-release-trust --test-package=prro-updater "
+TEETH_UPDATER_DIFF=1 run_case "K2d updater mutant, selected -> gate PASSES" 0 updater ""
+check    "K2d ...its group named the updater's tests" argv_has "--test-package=prro-updater"
+check    "K2d ...and not prro's" not_argv "--test-package=prro "
+TEETH_UPDATER_DIFF=1 run_case "K2e prro + updater mutants in one group, selected -> gate PASSES" 0 updater_mix ""
+check    "K2e ...the group named prro's tests and the updater's" argv_has "--test-package=prro --test-package=prro-updater"
+TEETH_UPDATER_DIFF=1 TEETH_TRUST_DIFF=1 run_case "K2f prro + shared-crate + updater mutants in one group, selected -> gate PASSES" 0 updater_mix3 ""
+check    "K2f ...prro's tests named once" argv_has "--test-package=prro --test-package=prro-release-trust --test-package=prro-updater "
 
 echo "── mutation-gate teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]

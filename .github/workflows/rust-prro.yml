@@ -329,7 +329,7 @@ jobs:
       - name: Build CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
         if: steps.scope.outputs.heavy == 'true'
         working-directory: rust
-        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust --target x86_64-unknown-linux-gnu --locked
+        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust -p prro-updater --target x86_64-unknown-linux-gnu --locked
 
       - name: Test CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
         if: steps.scope.outputs.heavy == 'true'
@@ -337,6 +337,15 @@ jobs:
         # prro-release-trust: the self-update's trust check and download, moved out of
         # prro/src/update with their own unit tests (slice K1) — they run here, not in `-p prro`.
         run: cargo nextest run -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust --target x86_64-unknown-linux-gnu --locked
+
+      - name: Test prro-updater (the update service, slice K2)
+        if: steps.scope.outputs.heavy == 'true'
+        working-directory: rust
+        # An invocation of its own: its tests switch on prro-release-trust's `test-support` (a
+        # dev-dependency feature, for throwaway rehearsal roots), and in the line above that
+        # would change which of the shared crate's own tests run there (its no-seam test runs
+        # only without the feature). Built without the feature in the build leg above.
+        run: cargo nextest run -p prro-updater --target x86_64-unknown-linux-gnu --locked
 
       # CS-1R R1.2: forward additions-only inventory gate (three-way: live
       # `nextest list` == committed manifest per profile, additions-only vs base,
