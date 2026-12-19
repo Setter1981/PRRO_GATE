@@ -832,6 +832,77 @@ fn the_cashiers_password_reaches_the_register_but_not_the_spool() {
     assert!(c2d == spool_view(&login));
 }
 
+#[test]
+fn a_serial_exchange_reads_back_as_probes_and_frames() {
+    use maria304_tap::frames::{read_files, Crc, Entry};
+
+    let spool = tempfile::tempdir().unwrap();
+    let bench = start(spool.path());
+    bench.wait_link();
+    let exchange: [(&Wire, &Wire, Vec<u8>); 6] = [
+        (&bench.library, &bench.device, vec![0x55]),
+        // The answer to a probe: READY without a CRC.
+        (&bench.device, &bench.library, frame(b"READY", false)),
+        (&bench.library, &bench.device, frame(b"CSIN1", false)),
+        (&bench.device, &bench.library, frame(b"DONE", true)),
+        (&bench.library, &bench.device, frame(b"SYNC", true)),
+        (&bench.device, &bench.library, frame(b"DONE", true)),
+    ];
+    for (from, to, bytes) in &exchange {
+        let before = to.received().len();
+        from.send(bytes);
+        wait_received(to, before + bytes.len());
+    }
+    bench.library.set_lines(LIBRARY_ON);
+    wait_until("1C connected", DEADLINE, || bench.tap.stats().connected);
+    bench.tap.stop();
+    let files: Vec<_> = std::fs::read_dir(spool.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    let report = read_files(&files).unwrap();
+    let conn = link_conns(&spool_lines(spool.path()))[0];
+    let summary: Vec<String> = report
+        .lines
+        .iter()
+        .filter(|l| l.conn == conn)
+        .map(|l| match &l.entry {
+            Entry::Probe { dir } => format!("{} probe", dir.as_str()),
+            Entry::Frame { dir, payload, crc } => format!(
+                "{} {} {}",
+                dir.as_str(),
+                maria304_tap::frames::cp866(payload),
+                crc.as_str()
+            ),
+            Entry::Event { ev, .. } => format!("event {ev}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            "event ports_open",
+            "c2d probe",
+            "d2c READY none",
+            "c2d CSIN1 none",
+            "d2c DONE ok",
+            "c2d SYNC ok",
+            "d2c DONE ok",
+            "event lines",
+            "event open",
+            "event close",
+            "event ports_closed",
+        ]
+    );
+    // Nothing of a frame is lost to a probe: every frame came back with a verdict.
+    assert!(report
+        .lines
+        .iter()
+        .all(|l| !matches!(l.entry, Entry::Frame { crc: Crc::Bad, .. })));
+}
+
 /// The real ports (Windows CI only): a COM port that does not exist is an error with the
 /// reason — and the serial tap keeps trying, saying why.
 #[cfg(windows)]

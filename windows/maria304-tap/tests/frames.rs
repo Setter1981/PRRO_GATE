@@ -249,3 +249,242 @@ fn a_recording_made_by_the_tap_reads_back_as_the_frames_that_were_sent() {
     ];
     assert_eq!(frames, expected);
 }
+
+fn wire_event_line(conn: u64, n: u64, ev: &str) -> String {
+    format!(
+        "{{\"v\":1,\"ts\":\"2026-12-13T10:00:{:02}.000+02:00\",\"conn\":{conn},\"n\":{n},\"ev\":\"{ev}\",\"detail\":{{}}}}\n",
+        n % 60
+    )
+}
+
+/// A serial link's spool: reads numbered from 0 in the order given, with numbered events.
+struct SerialSpool {
+    text: String,
+    n: u64,
+    /// Bytes of 1C's direction so far.
+    c2d: u64,
+}
+
+impl SerialSpool {
+    const CONN: u64 = 3;
+
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            n: 0,
+            c2d: 0,
+        }
+    }
+
+    fn read(&mut self, dir: &str, bytes: &[u8]) -> &mut Self {
+        self.text += &read_line(Self::CONN, self.n, dir, bytes);
+        self.n += 1;
+        if dir == "c2d" {
+            self.c2d += bytes.len() as u64;
+        }
+        self
+    }
+
+    fn event(&mut self, ev: &str) -> &mut Self {
+        self.text += &wire_event_line(Self::CONN, self.n, ev);
+        self.n += 1;
+        self
+    }
+
+    fn summary(&self) -> Vec<String> {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().join("frames-20261213.jsonl");
+        std::fs::write(&path, &self.text).unwrap();
+        let report = read_files(&[path]).unwrap();
+        assert_eq!(report.unreadable_lines, 0);
+        report
+            .lines
+            .iter()
+            .map(|line| match &line.entry {
+                Entry::Event { ev, .. } => format!("event {ev}"),
+                Entry::Junk { dir, bytes } => format!("{} junk {}", dir.as_str(), hex(bytes)),
+                Entry::Truncated { dir, bytes } => {
+                    format!("{} truncated {}", dir.as_str(), hex(bytes))
+                }
+                Entry::Gap { missing } => format!("gap {missing}"),
+                Entry::Probe { dir } => format!("{} probe", dir.as_str()),
+                Entry::Empty { dir, crc } => format!("{} empty {}", dir.as_str(), crc.as_str()),
+                Entry::Unparsed { dir, offset, bytes } => {
+                    format!("{} unparsed at {offset} {}", dir.as_str(), hex(bytes))
+                }
+                Entry::Binary { dir, offset, bytes } => {
+                    format!("{} binary {} at {offset}", dir.as_str(), bytes.len())
+                }
+                entry => {
+                    let (dir, text, crc) = frame_of(entry).unwrap();
+                    format!("{} {text} {}", dir.as_str(), crc.as_str())
+                }
+            })
+            .collect()
+    }
+}
+
+/// A session with CRC on both ways, as after `CSIN1`.
+fn session_with_crc(spool: &mut SerialSpool) {
+    spool
+        .read("c2d", &frame(b"CSIN1", false))
+        .read("d2c", &frame(b"DONE", true))
+        .read("c2d", &frame(b"SYNC", true))
+        .read("d2c", &frame(b"DONE", true));
+}
+
+const SESSION: [&str; 4] = [
+    "c2d CSIN1 none",
+    "d2c DONE ok",
+    "c2d SYNC ok",
+    "d2c DONE ok",
+];
+
+#[test]
+fn a_probe_is_its_own_item_and_the_ready_that_answers_it_has_no_crc() {
+    let mut spool = SerialSpool::new();
+    session_with_crc(&mut spool);
+    // The library starts over: a probe, the register's READY without a CRC, CSIN1 again.
+    spool
+        .read("c2d", &[0x55])
+        .read("d2c", &frame(b"READY", false))
+        .read("c2d", &frame(b"CSIN1", false))
+        .read("d2c", &frame(b"DONE", true))
+        // Two probes and a frame in one read: never glued together.
+        .read("c2d", &[&[0x55, 0x55][..], &frame(b"SYNC", true)].concat())
+        .read("d2c", &frame(b"READY", false))
+        .read("d2c", &frame(b"DONE", true));
+    let mut expected: Vec<&str> = SESSION.to_vec();
+    expected.extend([
+        "c2d probe",
+        "d2c READY none",
+        "c2d CSIN1 none",
+        "d2c DONE ok",
+        "c2d probe",
+        "c2d probe",
+        "c2d SYNC ok",
+        "d2c READY none",
+        "d2c DONE ok",
+    ]);
+    assert_eq!(spool.summary(), expected);
+}
+
+#[test]
+fn a_probe_right_after_a_frame_is_not_taken_for_its_crc() {
+    let mut spool = SerialSpool::new();
+    session_with_crc(&mut spool);
+    // CRC is on in 1C's direction, but this frame carries none: a probe follows it at once.
+    spool
+        .read("c2d", &[frame(b"PREP1", false), vec![0x55]].concat())
+        .read("d2c", &frame(b"READY", false))
+        .read("c2d", &frame(b"CSIN1", false));
+    let mut expected: Vec<&str> = SESSION.to_vec();
+    expected.extend([
+        "c2d PREP1 none",
+        "c2d probe",
+        "d2c READY none",
+        "c2d CSIN1 none",
+    ]);
+    assert_eq!(spool.summary(), expected);
+}
+
+#[test]
+fn an_empty_packet_and_a_short_one_stand_alone() {
+    let mut spool = SerialSpool::new();
+    session_with_crc(&mut spool);
+    let offset = spool.c2d;
+    spool
+        // After a time-out: an empty packet, then an answer, in one read.
+        .read(
+            "d2c",
+            &[&[0xFD, 0x01, 0xFE][..], &frame(b"DONE", true)].concat(),
+        )
+        // A packet whose 0xFE comes too early for a frame: layout unknown.
+        .read(
+            "c2d",
+            &[&[0xFD, 0x41, 0x42, 0xFE][..], &frame(b"PREP1", true)].concat(),
+        )
+        .read("d2c", &frame(b"DONE", true));
+    let unparsed = format!("c2d unparsed at {offset} fd4142fe");
+    let mut expected: Vec<&str> = SESSION.to_vec();
+    expected.extend([
+        "d2c empty none",
+        "d2c DONE ok",
+        unparsed.as_str(),
+        "c2d PREP1 ok",
+        "d2c DONE ok",
+    ]);
+    assert_eq!(spool.summary(), expected);
+}
+
+#[test]
+fn the_data_after_an_lbmp_answer_is_one_binary_item_never_frames() {
+    let mut spool = SerialSpool::new();
+    session_with_crc(&mut spool);
+    spool
+        .read("c2d", &frame(b"LBMP0001", true))
+        .read("d2c", &frame(b"LBMP", true));
+    let offset = spool.c2d;
+    // A logo: bytes that look like frames, probes and frame ends, over three reads.
+    let mut logo = frame(b"DONE", true);
+    logo.extend([0x55, 0x55, 0xFD, 0x01, 0xFE, 0x00, 0xFF]);
+    logo.extend((0..=255u8).cycle().take(300));
+    let (a, rest) = logo.split_at(7);
+    let (b, c) = rest.split_at(100);
+    spool
+        .read("c2d", a)
+        .read("c2d", b)
+        .read("c2d", c)
+        // The register answers: the data is over, 1C's frames are frames again.
+        .read("d2c", &frame(b"DONE", true))
+        .read("c2d", &frame(b"LFNT01", true))
+        .read("d2c", &frame(b"LFNT", true))
+        .read("c2d", &[0xFD; 40])
+        .read("d2c", &frame(b"DONE", true))
+        .read("c2d", &frame(b"PREP1", true));
+    let binary = format!("c2d binary {} at {offset}", logo.len());
+    let font = format!(
+        "c2d binary 40 at {}",
+        offset + logo.len() as u64 + frame(b"LFNT01", true).len() as u64
+    );
+    let mut expected: Vec<&str> = SESSION.to_vec();
+    expected.extend([
+        "c2d LBMP0001 ok",
+        "d2c LBMP ok",
+        binary.as_str(),
+        "d2c DONE ok",
+        "c2d LFNT01 ok",
+        "d2c LFNT ok",
+        font.as_str(),
+        "d2c DONE ok",
+        "c2d PREP1 ok",
+    ]);
+    assert_eq!(spool.summary(), expected);
+}
+
+#[test]
+fn numbered_events_stand_among_the_frames_and_are_no_hole() {
+    let mut spool = SerialSpool::new();
+    spool
+        .event("ports_open")
+        .read("c2d", &[0x55])
+        .event("lines")
+        .read("d2c", &frame(b"READY", false))
+        .event("open");
+    // A record lost between two numbered events: one hole.
+    spool.n += 1;
+    spool.event("close").read("c2d", &frame(b"CSIN1", false));
+    assert_eq!(
+        spool.summary(),
+        [
+            "event ports_open",
+            "c2d probe",
+            "event lines",
+            "d2c READY none",
+            "event open",
+            "gap 1",
+            "event close",
+            "c2d CSIN1 none",
+        ]
+    );
+}
