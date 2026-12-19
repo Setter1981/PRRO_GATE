@@ -1447,3 +1447,273 @@ fn an_executable_under_opt_usr_or_program_files_is_installed_and_never_named() {
         );
     }
 }
+
+// ── which build this is ──────────────────────────────────────────────────────────────────────
+
+/// The commit git names for this crate's checkout (a worktree included), 8 hex digits.
+fn checkout_commit() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `build.rs` names the build: the package version, `+`, the commit of the checkout the crate
+/// was built from (`.dirty` or not); `+unknown` only where git cannot tell. The box builds
+/// from git worktrees, so this runs there against a `.git` FILE.
+#[test]
+fn the_build_identity_is_the_package_version_and_the_checkout_commit() {
+    let build = prro::telemetry::BUILD;
+    let rest = build
+        .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"))
+        .unwrap_or_else(|| panic!("{build} does not start with the package version"));
+    match checkout_commit() {
+        Some(head) => assert!(
+            rest == head || rest == format!("{head}.dirty"),
+            "{build}: HEAD is {head}"
+        ),
+        None => assert_eq!(rest, "unknown", "{build}: no git here"),
+    }
+    // A changed file under `src` re-runs build.rs (it watches `src`), so such a tree is
+    // always named dirty. (A tree changed only elsewhere may not be: no assertion there.)
+    let src_changed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["status", "--porcelain", "--untracked-files=no", "--", "src"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !o.stdout.is_empty());
+    if src_changed {
+        assert!(build.ends_with(".dirty"), "{build}: src has changes");
+    }
+    assert!(!prro::telemetry::TARGET.is_empty());
+    assert_eq!(
+        prro::telemetry::VERSION_LINE,
+        format!("{build} ({})", prro::telemetry::TARGET)
+    );
+}
+
+/// Every pulse (the first, an ordinary one, the stopping one) and every report carries the
+/// build and the target beside the version; the version itself stays the release version.
+#[tokio::test]
+async fn pulses_and_reports_carry_the_build_and_the_target_and_the_version_stays_bare() {
+    let bare = match option_env!("PRRO_GIT_SHA") {
+        None => env!("CARGO_PKG_VERSION").to_string(),
+        Some(_) => prro::problems::gateway_version(),
+    };
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    r.tick_at(at(0, 0, 0)).await.unwrap();
+    r.tick_at(at(0, 10, 0)).await.unwrap();
+    r.stopping_pulse(at(0, 11, 0)).await;
+    let pulses = s.bodies("/v1/pulse");
+    assert_eq!(pulses.len(), 3);
+    for p in &pulses {
+        let v: serde_json::Value = serde_json::from_slice(p).unwrap();
+        assert_eq!(v["build"], prro::telemetry::BUILD, "{v}");
+        assert_eq!(v["target"], prro::telemetry::TARGET, "{v}");
+        assert_eq!(v["version"], bare.as_str(), "{v}");
+    }
+    let b = build_at(&g, 1, at(1, 0, 0)).await;
+    assert_eq!(
+        b.report.gateway.build.as_deref(),
+        Some(prro::telemetry::BUILD)
+    );
+    assert_eq!(
+        b.report.gateway.target.as_deref(),
+        Some(prro::telemetry::TARGET)
+    );
+    assert_eq!(b.report.gateway.version, bare);
+    let v: serde_json::Value = serde_json::from_slice(&b.json).unwrap();
+    assert_eq!(v["gateway"]["build"], prro::telemetry::BUILD);
+    assert_eq!(v["gateway"]["target"], prro::telemetry::TARGET);
+}
+
+/// A companion's `version` goes out as its heartbeat wrote it (`0.1.0+<commit>` included), cut
+/// at 64 characters only; the name is not special: `maria304-tap` / `maria304-mirror` are read
+/// like the WebCheck mirror, and a stale one is a problem like the mirror (only the tee is not).
+#[test]
+fn a_companion_version_with_a_commit_goes_out_unchanged_and_maria_names_are_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("0.1.0+{}", "a".repeat(70));
+    for (component, version, updated) in [
+        ("maria304-tap", "0.1.0+16706dfe", "2026-12-09T11:59:30Z"),
+        (
+            "maria304-mirror",
+            "0.1.0+16706dfe.dirty",
+            "2026-12-09T11:00:00Z",
+        ),
+        ("webcheck-mirror", long.as_str(), "2026-12-09T11:00:00Z"),
+        ("webcheck-tee", "0.1.0+unknown", "2026-12-09T11:00:00Z"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{component}.heartbeat.json")),
+            format!(
+                r#"{{"schema_version":1,"component":"{component}","version":"{version}","pid":7,
+                    "started_at":"2026-12-09T08:00:00Z","updated_at":"{updated}"}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let seen: Vec<prro_telemetry_contract::Companion> =
+        companions::read_all(dir.path(), at(12, 0, 0))
+            .into_iter()
+            .map(|s| match s {
+                companions::Seen::Ok { companion, .. } => companion,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+    let by = |name: &str| seen.iter().find(|c| c.component == name).unwrap().clone();
+    let tap = by("maria304-tap");
+    assert_eq!(tap.version.as_deref(), Some("0.1.0+16706dfe"));
+    assert_eq!(tap.state, "alive");
+    assert!(!companions::is_problem(&tap));
+    let mirror = by("maria304-mirror");
+    assert_eq!(mirror.version.as_deref(), Some("0.1.0+16706dfe.dirty"));
+    assert_eq!(mirror.state, "stale");
+    assert!(companions::is_problem(&mirror), "stale like the mirror");
+    let wm = by("webcheck-mirror");
+    assert_eq!(wm.version.as_deref(), Some(&long[..64]));
+    assert!(companions::is_problem(&wm));
+    assert!(!companions::is_problem(&by("webcheck-tee")), "only the tee");
+}
+
+/// A register line says whether a shift was ever opened on the register (any row of `shifts`,
+/// whatever its state now): a register added and never used says `false`.
+#[tokio::test]
+async fn a_register_line_says_whether_a_shift_was_ever_opened() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Test).await;
+    register(&g, FN2, FiscalMode::Test).await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    assert_eq!(b.report.registers[0].shift_ever_opened, Some(false));
+    assert_eq!(b.report.registers[1].shift_ever_opened, Some(false));
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, opened_by_cashier_id) \
+         VALUES (?, ?, 'CLOSED', 'ONLINE', 'cashier-1')",
+    )
+    .bind(&uuid::Uuid::from_u128(0x5_0001).as_bytes()[..])
+    .bind(FN2)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let b = build_at(&g, 1, at(12, 5, 0)).await;
+    assert_eq!(b.report.registers[0].fiscal_number, FN1);
+    assert_eq!(b.report.registers[0].shift_ever_opened, Some(false));
+    assert_eq!(b.report.registers[1].fiscal_number, FN2);
+    assert_eq!(b.report.registers[1].shift_ever_opened, Some(true));
+    assert!(
+        text(&b).contains("\"shift_ever_opened\": true"),
+        "{}",
+        text(&b)
+    );
+}
+
+/// A register line with a shift open carries when it was opened — the business time of the
+/// shift's opening document, as UTC; a closed register carries none.
+#[tokio::test]
+async fn a_register_line_with_an_open_shift_says_when_it_was_opened() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Test).await;
+    register(&g, FN2, FiscalMode::Test).await;
+    let shift = uuid::Uuid::from_u128(0x5_0002);
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, opened_by_cashier_id) \
+         VALUES (?, ?, 'OPENED', 'ONLINE', 'cashier-1')",
+    )
+    .bind(&shift.as_bytes()[..])
+    .bind(FN1)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    for (f, state, current) in [(FN1, "OPENED", Some(shift)), (FN2, "CLOSED", None)] {
+        sqlx::query(
+            "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+             next_lnd) VALUES (?, 'ONLINE', ?, ?, 2)",
+        )
+        .bind(f)
+        .bind(state)
+        .bind(current.map(|s| s.as_bytes().to_vec()))
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let open_doc = uuid::Uuid::from_u128(0x6_0001);
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, shift_id, lnd, \
+             doc_type, state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+             payload_json, payload_sha256_canonical) \
+         VALUES (?, ?, ?, ?, 1, 'SHIFT_OPEN', 'ACK', 'b', 't', 'ONLINE', \
+                 '2026-12-09T08:01:00+02:00', '{}', ?)",
+    )
+    .bind(&open_doc.as_bytes()[..])
+    .bind(&uuid::Uuid::from_u128(0x7_0001).as_bytes()[..])
+    .bind(FN1)
+    .bind(&shift.as_bytes()[..])
+    .bind(&[0u8; 32][..])
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    assert_eq!(b.report.registers[0].shift_state, "OPENED");
+    assert_eq!(
+        b.report.registers[0].shift_opened_at.as_deref(),
+        Some("2026-12-09T06:01:00Z")
+    );
+    assert_eq!(
+        b.report.registers[0].shift_open_s,
+        Some(5 * 3600 + 59 * 60),
+        "06:01 to the report at 12:00"
+    );
+    assert_eq!(b.report.registers[1].shift_state, "CLOSED");
+    assert_eq!(b.report.registers[1].shift_opened_at, None);
+    assert_eq!(b.report.registers[1].shift_open_s, None);
+}
+
+/// A register line names the business and the shop as the receipt header prints them: the
+/// business's name and tax number, the shop's name and address (one line each, cut).
+#[tokio::test]
+async fn a_register_line_carries_the_business_and_the_shop_as_the_receipt_header_prints_them() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let long_street = format!("вул. {}", "Довга".repeat(40));
+    fn_repo::insert(
+        &g.main,
+        &NewFnConfig {
+            fiscal_number: FN1.into(),
+            tax_number: "1234567890".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: Some("ФОП Петренко Петро Петрович".into()),
+            point_name: Some("  Кава\n на   розі ".into()),
+            org_address: Some(long_street.clone()),
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    register(&g, FN2, FiscalMode::Test).await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    let r = &b.report.registers[0];
+    assert_eq!(r.tax_number.as_deref(), Some("1234567890"));
+    assert_eq!(r.point_name.as_deref(), Some("Кава на розі"));
+    let want: String = long_street.chars().take(120).collect();
+    assert_eq!(r.address.as_deref(), Some(want.as_str()));
+    let other = &b.report.registers[1];
+    assert_eq!(other.tax_number.as_deref(), Some("12345678"));
+    assert_eq!(
+        (other.point_name.as_deref(), other.address.as_deref()),
+        (None, None)
+    );
+    assert_eq!(r.org_name.as_deref(), Some("ФОП Петренко Петро Петрович"));
+    assert_eq!(other.org_name, None);
+    assert_eq!(build::header_text(" \t\r\n "), None);
+}

@@ -4,8 +4,10 @@
 //! levels ([`consent`]), both off by default, each changed on the fly from the admin page
 //! ("Шлюз") or `prro admin telemetry`, each change audited:
 //! * level 1 — "Статистика та помилки": counts, codes, states, the problem journal, the
-//!   registers' fiscal numbers and a problem document's numbers, process / host figures, crash
-//!   locations, log call sites; NO receipt content, XML, cashier data, hostname or free text;
+//!   registers' fiscal numbers and a problem document's numbers, per register what its receipt
+//!   header prints (the business's name and tax number — ЄДРПОУ or a sole proprietor's taxpayer
+//!   number —, the shop's name and address), process / host figures, crash locations, log call
+//!   sites; NO receipt content, XML, cashier data, hostname or free text;
 //! * level 2 — "Розширена діагностика" (needs level 1): adds the PROBLEM documents in full
 //!   (`cases`), crash / log messages, companions' error texts, the hostname.
 //!
@@ -21,6 +23,7 @@
 //! off purges the queue. Nothing on the fiscal path reads or waits on any of this.
 
 pub mod build;
+pub mod build_id;
 pub mod companions;
 pub mod consent;
 pub mod crash;
@@ -37,6 +40,16 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
 
 use crate::config::TelemetryCfg;
+
+/// This program's exact build, `0.1.0+16706dfe` ([`build_id`]; set by `build.rs`). Sent as
+/// `build` in every pulse and report; the release version (`version`) stays the package's.
+pub const BUILD: &str = env!("PRRO_BUILD_ID");
+/// The target triple this program was built for (`x86_64-pc-windows-msvc`,
+/// `i686-win7-windows-gnu`, …). Sent as `target` in every pulse and report.
+pub const TARGET: &str = env!("PRRO_BUILD_TARGET");
+/// What `prro --version` and `prro version` print after `prro `:
+/// `0.1.0+16706dfe (x86_64-pc-windows-msvc)`.
+pub const VERSION_LINE: &str = concat!(env!("PRRO_BUILD_ID"), " (", env!("PRRO_BUILD_TARGET"), ")");
 
 /// `gateway_meta` keys.
 pub const META_INSTALL_ID: &str = "install.id";

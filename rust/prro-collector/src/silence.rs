@@ -1,5 +1,6 @@
 //! The monitor (one tick a minute): silence, "did not come up", registers stopped too long, the
-//! collector's own quota, the daily digest, and — hourly — retention.
+//! collector's own quota, the midnight snapshot of open shifts and the morning and evening
+//! reports (`crate::reports`), and — hourly — retention.
 //!
 //! Register PCs are switched off at night, so silence alone is not news:
 //! * **silent** — pulses stopped with no `stopping` pulse before them, for
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use sqlx::{Row, SqliteConnection};
 
-use crate::alerts::{digest_text, enqueue};
+use crate::alerts::enqueue;
 use crate::state::AppState;
 use crate::store::{install_name, tz_of};
 use crate::util::{parse_ts, ts};
@@ -68,7 +69,7 @@ pub async fn tick(st: &AppState) -> anyhow::Result<()> {
         silence(&mut tx, st, now).await?;
         stopped_registers(&mut tx, st, now).await?;
         quota(&mut tx, st, now, used, free).await?;
-        digest(&mut tx, st, now).await?;
+        crate::reports::due(&mut tx, st, now).await?;
         tx.commit().await?;
     }
     let due = {
@@ -192,8 +193,8 @@ async fn stopped_registers(
 ) -> sqlx::Result<()> {
     let n = st.cfg.alerts.stopped_register_minutes;
     let rows = sqlx::query(
-        "SELECT install_id, ordinal, fiscal_number, node_mode, stopped_since FROM registers \
-         WHERE stopped_since IS NOT NULL AND stopped_since <= ?",
+        "SELECT install_id, ordinal, fiscal_number, node_mode, stopped_since, point_name, \
+         address FROM registers WHERE stopped_since IS NOT NULL AND stopped_since <= ?",
     )
     .bind(ts(now - Duration::minutes(n)))
     .fetch_all(&mut *conn)
@@ -201,10 +202,11 @@ async fn stopped_registers(
     for row in rows {
         let (id, ord, fiscal, mode, since): (String, i64, String, String, String) =
             (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+        let (point, address): (Option<String>, Option<String>) = (row.get(5), row.get(6));
         let name = install_name(conn, &id).await;
-        let text = format!(
-            "[каса зупинена] {name}: каса №{ord} ФН {fiscal} у {mode} понад {n} хв (з {since})"
-        );
+        let title =
+            crate::names::register_title(point.as_deref(), address.as_deref(), Some(&fiscal), ord);
+        let text = format!("[каса зупинена] {name}: {title} у {mode} понад {n} хв (з {since})");
         enqueue(
             conn,
             now,
@@ -251,28 +253,6 @@ async fn quota(
             );
             enqueue(conn, now, "quota", &format!("quota_disk:{day}"), &text).await?;
         }
-    }
-    Ok(())
-}
-
-async fn digest(
-    conn: &mut SqliteConnection,
-    st: &AppState,
-    now: DateTime<Utc>,
-) -> sqlx::Result<()> {
-    let local = now.with_timezone(&tz_of(&st.cfg.alerts.time_zone));
-    if local.hour() < st.cfg.alerts.digest_hour {
-        return Ok(());
-    }
-    let key = format!("digest:{}", local.date_naive());
-    let done = sqlx::query("SELECT 1 FROM alerts_log WHERE dedup_key = ?")
-        .bind(&key)
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_some();
-    if !done {
-        let text = digest_text(conn, now).await?;
-        enqueue(conn, now, "digest", &key, &text).await?;
     }
     Ok(())
 }

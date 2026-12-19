@@ -15,11 +15,14 @@
 //!   anything else — kept and retried with backoff (reports) or forgotten (pulses).
 //!
 //! # Consent levels ([`Report::consent_level`])
-//! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": the registers'
-//! fiscal numbers, counts, codes, states, the problem journal (with the local and fiscal
-//! number of a problem's document), process / host figures, crash locations, log call sites.
-//! Level 1 NEVER carries receipt content (goods, prices, sums, payments), XML, cashier names or
-//! tax ids, the hostname, or free text from the gateway's logs and journals. Level 2 —
+//! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
+//! what its receipt header prints — the business's name and tax number (ЄДРПОУ, or a sole
+//! proprietor's taxpayer number), the shop's name and address, the register's fiscal number;
+//! counts, codes, states (the current shift's opening time and duration included), the
+//! problem journal (with the local and fiscal number of a problem's document), process / host
+//! figures, crash locations, log call sites. Level 1 NEVER carries receipt content (goods,
+//! prices, sums, payments), XML, cashier names or tax ids, the hostname, or free text from the
+//! gateway's logs and journals. Level 2 —
 //! "Розширена діагностика" (needs level 1) — adds [`Report::cases`] (for PROBLEM documents
 //! only, bounded), crash and log messages, companions' error texts and the hostname. No level
 //! ever carries private keys, key passwords, key files, PIN hashes, the control-channel key,
@@ -118,11 +121,19 @@ pub struct Period {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gateway {
-    /// `0.1.0` or `0.1.0+<git sha>`.
+    /// The release version (`0.1.0`) — what versions are ordered, grouped and "fixed in" by.
+    /// (A sender may append `+<git sha>` when its build was given one.)
     pub version: String,
     pub git_sha: Option<String>,
     pub started_at: String,
     pub uptime_s: u64,
+    /// The exact build — see [`Pulse::build`]. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The target triple the program was built for — see [`Pulse::target`]. Absent from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// This PC. Every field `null` when it could not be read.
@@ -186,7 +197,7 @@ pub struct Process {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Register {
     pub ordinal: u32,
-    /// Public data (printed on every receipt).
+    /// Public data (printed on every receipt). `""` when the stored one is not a number token.
     pub fiscal_number: String,
     /// `test` or `production`.
     pub mode: String,
@@ -199,6 +210,36 @@ pub struct Register {
     /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
     /// that cannot read it.
     pub key_expires_in_days: Option<i64>,
+    /// Whether a shift was ever opened on this register on this gateway. A register gets its
+    /// offline codes only once it works, so "few offline codes" means something only when
+    /// `true`. Absent (`null`) from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_ever_opened: Option<bool>,
+    /// When the register's current shift was opened (RFC 3339, UTC): the business time of
+    /// its opening document. `null` while no shift is open, when that is not known, and from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_opened_at: Option<String>,
+    /// How long that shift had been open when the report was made, seconds (the gateway's
+    /// own figure). Absent whenever `shift_opened_at` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_open_s: Option<u64>,
+    /// The business's tax number the register is configured with — the ЄДРПОУ, or for a sole
+    /// proprietor the taxpayer number (`[0-9A-Za-z-]{1,32}`). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_number: Option<String>,
+    /// The business's name as the receipt header prints it (one line, at most 120
+    /// characters). Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    /// The shop's name as the receipt header prints it (one line, at most 120 characters).
+    /// Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_name: Option<String>,
+    /// The shop's address as the receipt header prints it (one line, at most 120 characters).
+    /// Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +354,8 @@ pub struct LogError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Companion {
     pub component: String,
+    /// The heartbeat's `version` as written (at most 64 characters) — a companion names its
+    /// exact build there the gateway's way, `0.1.0+<short git commit>`.
     pub version: Option<String>,
     pub pid: Option<u32>,
     pub started_at: Option<String>,
@@ -405,7 +448,11 @@ pub struct Pulse {
     pub install_id: String,
     /// Grows by one per pulse of this process run (restarts at 1).
     pub seq: u64,
+    /// When the pulse was made (RFC 3339, UTC, whole seconds). A pulse is sent at once and
+    /// never queued, so the collector's receive time minus this is the PC clock's difference
+    /// from the collector's plus the pulse's travel time.
     pub sent_at: String,
+    /// The release version (`0.1.0`) — see [`Gateway::version`].
     pub version: String,
     pub uptime_s: u64,
     pub registers_total: u32,
@@ -417,6 +464,17 @@ pub struct Pulse {
     /// without a `stopping` one has died (or its PC lost power / network).
     #[serde(default)]
     pub event: Option<PulseEvent>,
+    /// The exact build: `<version>+<short git commit>`, with `.dirty` appended when the
+    /// source tree had uncommitted changes, `<version>+unknown` when the build had no git
+    /// checkout (`0.1.0+16706dfe`). Two programs with the same `version` and a different
+    /// `build` are different programs. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The target triple the program was built for (`x86_64-pc-windows-msvc`,
+    /// `i686-win7-windows-gnu`) — which of the builds runs on this PC. Absent from older
+    /// senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// What a pulse marks.
@@ -471,6 +529,61 @@ pub struct HeartbeatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shift_ever_opened` is additive: an older sender's register line reads without it, and
+    /// a line that has none sends no key.
+    #[test]
+    fn shift_ever_opened_is_optional_and_travels_as_sent() {
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!(old.shift_ever_opened, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("shift_ever_opened"));
+        for v in [false, true] {
+            let r: Register =
+                serde_json::from_str(&format!("{reg},\"shift_ever_opened\":{v}}}")).unwrap();
+            assert_eq!(r.shift_ever_opened, Some(v));
+            assert!(serde_json::to_string(&r)
+                .unwrap()
+                .contains(&format!("\"shift_ever_opened\":{v}")));
+        }
+        // `shift_opened_at` likewise.
+        assert_eq!(old.shift_opened_at, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("shift_opened_at"));
+        let open: Register = serde_json::from_str(&format!(
+            "{reg},\"shift_opened_at\":\"2026-12-14T06:01:00Z\"}}"
+        ))
+        .unwrap();
+        assert_eq!(
+            open.shift_opened_at.as_deref(),
+            Some("2026-12-14T06:01:00Z")
+        );
+        // The shift's duration and what names the register: absent from older senders, as
+        // sent from newer ones.
+        assert_eq!(
+            (
+                old.shift_open_s,
+                old.tax_number.as_deref(),
+                old.point_name.as_deref(),
+                old.address.as_deref()
+            ),
+            (None, None, None, None)
+        );
+        let named: Register = serde_json::from_str(&format!(
+            "{reg},\"shift_open_s\":3600,\"tax_number\":\"12345678\",\
+             \"point_name\":\"Кава на розі\",\"address\":\"вул. Тиха, 1\"}}"
+        ))
+        .unwrap();
+        assert_eq!(named.shift_open_s, Some(3600));
+        assert_eq!(named.tax_number.as_deref(), Some("12345678"));
+        assert_eq!(named.point_name.as_deref(), Some("Кава на розі"));
+        assert_eq!(named.address.as_deref(), Some("вул. Тиха, 1"));
+    }
 
     #[test]
     fn a_heartbeat_reads_with_unknown_fields_and_defaults() {
@@ -539,9 +652,58 @@ mod tests {
             registers_stopped: 0,
             consent_level: 1,
             event: Some(PulseEvent::Start),
+            build: None,
+            target: None,
         };
         let text = serde_json::to_string(&pulse).unwrap();
         assert!(text.contains("\"schema_version\":1"));
         assert!(text.contains("\"event\":\"start\""));
+    }
+
+    /// `build` and `target` are additive: an older sender's envelope reads with them absent, a
+    /// newer one carries them, and a sender that has none sends no key.
+    #[test]
+    fn build_and_target_are_optional_and_travel_as_sent() {
+        let old: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"0.1.0",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1}"#,
+        )
+        .unwrap();
+        assert_eq!((old.build, old.target), (None, None));
+        let new: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"0.1.0",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "build":"0.1.0+16706dfe.dirty","target":"i686-win7-windows-gnu"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.build.as_deref(), Some("0.1.0+16706dfe.dirty"));
+        assert_eq!(new.target.as_deref(), Some("i686-win7-windows-gnu"));
+        let text = serde_json::to_string(&Pulse {
+            build: None,
+            target: None,
+            ..new.clone()
+        })
+        .unwrap();
+        assert!(
+            !text.contains("build") && !text.contains("target"),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Pulse>(&serde_json::to_string(&new).unwrap()).unwrap(),
+            new
+        );
+
+        let gw: Gateway = serde_json::from_str(
+            r#"{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1}"#,
+        )
+        .unwrap();
+        assert_eq!((gw.build, gw.target), (None, None));
+        let gw: Gateway = serde_json::from_str(
+            r#"{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1,
+                "build":"0.1.0+unknown","target":"x86_64-pc-windows-msvc"}"#,
+        )
+        .unwrap();
+        assert_eq!(gw.build.as_deref(), Some("0.1.0+unknown"));
+        assert_eq!(gw.target.as_deref(), Some("x86_64-pc-windows-msvc"));
     }
 }

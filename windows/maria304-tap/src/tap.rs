@@ -21,6 +21,10 @@
 //!   end-of-stream is passed on as one (`shutdown(Write)`) after everything before it.
 //! * `spool-writer`, `heartbeat` — see [`crate::spool`] and [`crate::heartbeat`].
 //!
+//! In the serial mode ([`Config::serial`]) there is no listener: the `serial` thread of
+//! [`crate::serial`] keeps the two COM ports open and relays between them, with the same spool
+//! writer, heartbeat and stop.
+//!
 //! Nothing here ever writes a byte to the device that 1C did not send.
 
 use std::io::{self, Read, Write};
@@ -35,8 +39,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::heartbeat::{kind, Beat, Identity, Snapshot, Stats, Ticker};
+use crate::heartbeat::{kind, Beat, Identity, SerialIdentity, Snapshot, Stats, Ticker};
 use crate::redact::Redactor;
+use crate::serial::{self, Opener, SerialConfig};
 use crate::spool::{self, panic_text, Dir, Item, Recorder, Writer, WriterHooks};
 use crate::stop::Stop;
 
@@ -73,6 +78,12 @@ pub struct Config {
     /// folder the gateway reads); `None`: only the spool folder's.
     pub heartbeat_dir: Option<PathBuf>,
     pub connect_timeout: Duration,
+    /// The serial mode's ports; `None`: the TCP mode (`listen`, `device`). In the serial mode
+    /// `listen` and `device` hold the two port names (the heartbeat's `listen`, `device`).
+    pub serial: Option<SerialConfig>,
+    /// The service's name when the service manager runs the tap (`service run`; the
+    /// heartbeat's `service`); `None` in a console.
+    pub service_name: Option<String>,
     /// Test hooks; all off in the program.
     pub hooks: Hooks,
 }
@@ -85,8 +96,19 @@ impl Config {
             spool_dir: spool_dir.into(),
             heartbeat_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            serial: None,
+            service_name: None,
             hooks: Hooks::default(),
         }
+    }
+
+    /// The serial mode: relay between `serial.listen_port` (the tap's end of the virtual
+    /// pair) and `serial.device_port` (the register's).
+    pub fn serial(serial: SerialConfig, spool_dir: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(serial.device_port.clone(), spool_dir);
+        config.listen.clone_from(&serial.listen_port);
+        config.serial = Some(serial);
+        config
     }
 }
 
@@ -97,7 +119,8 @@ pub struct Hooks {
     pub queue_capacity: Option<usize>,
     pub heartbeat_every: Option<Duration>,
     pub half_close_grace: Option<Duration>,
-    /// How long to wait between failed binds (default 2 s).
+    /// How long to wait between failed binds — in the serial mode between attempts to open a
+    /// port (default 2 s).
     pub bind_retry: Option<Duration>,
     /// Listener failures to inject.
     pub faults: Option<Arc<Faults>>,
@@ -105,6 +128,11 @@ pub struct Hooks {
     /// thread blocked in a read is never woken by it — what Windows does to a read blocked in
     /// another thread, made to happen on any system (stronger: not even the FIN goes out).
     pub sockets_do_not_wake: bool,
+    /// Serial mode: open ports with this instead of the system's COM ports.
+    pub serial_opener: Option<Arc<dyn Opener>>,
+    /// Serial mode: how long a line watcher waits for an event before it looks anyway
+    /// (default [`serial::relay::WATCH_TICK`]).
+    pub serial_watch_tick: Option<Duration>,
 }
 
 /// Listener failures a test injects (the program never does).
@@ -246,6 +274,8 @@ impl Drop for SlotGuard {
 pub struct Tap {
     shared: Arc<Shared>,
     accept_done: Option<mpsc::Receiver<()>>,
+    /// Serial mode: the relay's end, and whether its link closed in time.
+    serial_done: Option<mpsc::Receiver<bool>>,
     writer: Option<Writer>,
     ticker: Option<Ticker>,
     spool_dir: PathBuf,
@@ -291,6 +321,12 @@ impl Tap {
                 .heartbeat_dir
                 .as_ref()
                 .map(|dir| dir.display().to_string()),
+            service: config.service_name.clone(),
+            serial: config.serial.as_ref().map(|serial| SerialIdentity {
+                listen_port: serial.listen_port.clone(),
+                device_port: serial.device_port.clone(),
+                settings: serial.settings.describe(),
+            }),
         };
         let ticker = Ticker::spawn(
             &config.spool_dir,
@@ -302,16 +338,17 @@ impl Tap {
                 .heartbeat_every
                 .unwrap_or(crate::heartbeat::EVERY),
         )?;
-        recorder.event(
-            0,
-            "start",
-            json!({
-                "version": crate::BUILD_IDENTITY,
-                "pid": std::process::id(),
-                "listen": config.listen,
-                "device": config.device,
-            }),
-        );
+        let mut start = json!({
+            "version": crate::BUILD_IDENTITY,
+            "pid": std::process::id(),
+            "mode": if config.serial.is_some() { "serial" } else { "tcp" },
+            "listen": config.listen,
+            "device": config.device,
+        });
+        if let Some(serial) = &config.serial {
+            start["settings"] = json!(serial.settings.describe());
+        }
+        recorder.event(0, "start", start);
         let shared = Arc::new(Shared {
             device: config.device.clone(),
             connect_timeout: config.connect_timeout,
@@ -329,6 +366,35 @@ impl Tap {
             bound: Mutex::new(None),
             bound_changed: Condvar::new(),
         });
+        if let Some(serial_config) = config.serial.clone() {
+            let context = serial::relay::Context {
+                stats: Arc::clone(&shared.stats),
+                recorder: shared.recorder.clone(),
+                stop: shared.stop.clone(),
+                poke: shared.poke.clone(),
+                first_conn,
+                opener: config
+                    .hooks
+                    .serial_opener
+                    .clone()
+                    .unwrap_or_else(serial::system_opener),
+                retry: shared.bind_retry,
+                watch_tick: config
+                    .hooks
+                    .serial_watch_tick
+                    .unwrap_or(serial::relay::WATCH_TICK),
+            };
+            let serial_done = serial::relay::spawn(serial_config, context)?;
+            return Ok(Self {
+                shared,
+                accept_done: None,
+                serial_done: Some(serial_done),
+                writer: Some(writer),
+                ticker: Some(ticker),
+                spool_dir: config.spool_dir,
+                report: None,
+            });
+        }
         let (done_tx, accept_done) = mpsc::channel::<()>();
         let accept_shared = Arc::clone(&shared);
         let listen = config.listen.clone();
@@ -341,11 +407,25 @@ impl Tap {
         Ok(Self {
             shared,
             accept_done: Some(accept_done),
+            serial_done: None,
             writer: Some(writer),
             ticker: Some(ticker),
             spool_dir: config.spool_dir,
             report: None,
         })
+    }
+
+    /// Serial mode: wait up to `wait` until both ports are open; how they are then.
+    pub fn wait_ports(&self, wait: Duration) -> crate::heartbeat::SerialState {
+        let until = Instant::now() + wait;
+        loop {
+            let state = self.shared.stats.snapshot().serial;
+            let both = state.client.open && state.device.open;
+            if both || Instant::now() >= until || self.shared.stop.is_requested() {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The address the tap listens on, waiting up to `wait` for the bind.
@@ -401,11 +481,21 @@ impl Tap {
         if let Some(active) = &lock(&shared.slot).active {
             active.stop(&shared);
         }
-        let session_closed = shared.wait_idle(STOP_SESSION_WAIT);
-        let accept_ended = self
-            .accept_done
-            .take()
-            .is_some_and(|done| done.recv_timeout(STOP_ACCEPT_WAIT).is_ok());
+        let (session_closed, accept_ended) = match self.serial_done.take() {
+            // Serial mode: the relay closes its link (bounded) and both ports itself.
+            Some(done) => match done.recv_timeout(STOP_SESSION_WAIT + STOP_ACCEPT_WAIT) {
+                Ok(link_closed) => (link_closed, true),
+                Err(_) => (false, false),
+            },
+            None => {
+                let session_closed = shared.wait_idle(STOP_SESSION_WAIT);
+                let accept_ended = self
+                    .accept_done
+                    .take()
+                    .is_some_and(|done| done.recv_timeout(STOP_ACCEPT_WAIT).is_ok());
+                (session_closed, accept_ended)
+            }
+        };
         shared.recorder.event(
             0,
             "stop",

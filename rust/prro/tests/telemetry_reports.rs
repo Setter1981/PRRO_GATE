@@ -382,6 +382,10 @@ async fn level_1_carries_numbers_never_content_or_cashier_data_and_the_page_show
     assert_eq!(p["code"], "-5");
     assert_eq!(p["document"]["local_number"], 7);
     assert!(v.get("cases").is_none(), "no cases at level 1");
+    // The receipt header's business name and tax number go at level 1 (the owner's ruling,
+    // 2026-12-18: printed on every receipt and posted in the shop); the cashier does not.
+    assert_eq!(v["registers"][0]["org_name"], "ТОВ Ромашка");
+    assert_eq!(v["registers"][0]["tax_number"], "12345678");
     for forbidden in [
         GOODS,
         "Молоко",
@@ -389,7 +393,6 @@ async fn level_1_carries_numbers_never_content_or_cashier_data_and_the_page_show
         CASHIER_NAME,
         CASHIER_TIN,
         "<CHECK>",
-        "ТОВ Ромашка",
     ] {
         assert!(
             !text.contains(forbidden),

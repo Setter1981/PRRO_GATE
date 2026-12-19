@@ -1,7 +1,9 @@
 //! The report, built from an EXPLICIT list of typed fields — never by forwarding a row, a
 //! payload or a log line. Every string that comes from the ledger passes a token check
-//! (`problems::safe_code` / [`num_token`]) or is one of our own constants; receipt content and
-//! XML are read ONLY for `cases` and ONLY at level 2. The secure database (keys, key
+//! (`problems::safe_code` / [`num_token`]) or is one of our own constants — except a register's
+//! business name, shop name and address, the operator's own words the receipt header prints
+//! (and the shop posts), which go out as one line each, cut ([`header_text`]); receipt content
+//! and XML are read ONLY for `cases` and ONLY at level 2. The secure database (keys, key
 //! passwords, PIN hashes) is never opened here; the install secret goes in a header, never in
 //! the body.
 
@@ -38,6 +40,21 @@ pub struct Built {
     pub refusals_now: BTreeMap<(String, String), u64>,
     pub crash_seen: Option<String>,
     pub user_report_seen: i64,
+}
+
+/// Longest business name / shop name / address sent (characters).
+pub const MAX_HEADER_TEXT_CHARS: usize = 120;
+
+/// A receipt-header text (business name, shop name, address) as one line: control characters and runs of
+/// white space become one space, cut at [`MAX_HEADER_TEXT_CHARS`]; empty — nothing.
+pub fn header_text(s: &str) -> Option<String> {
+    let one_line = s
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cut: String = one_line.chars().take(MAX_HEADER_TEXT_CHARS).collect();
+    (!cut.is_empty()).then_some(cut)
 }
 
 /// A number-like token from the tax service (`[0-9A-Za-z-]{1,32}`), else nothing.
@@ -92,6 +109,27 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
 
     // Registers.
     let regs = ordinals(pool).await?;
+    // What names a register to a person — the receipt header's business name and tax number,
+    // shop name and address (`fiscal_number_config`, read only).
+    type Names = (String, Option<String>, Option<String>, Option<String>);
+    let names: BTreeMap<String, Names> = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT fiscal_number, tax_number, org_name, point_name, org_address \
+             FROM fiscal_number_config",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(f, t, o, p, a)| (f, (t, o, p, a)))
+    .collect();
     let ordinal_of: BTreeMap<String, u32> = regs
         .iter()
         .enumerate()
@@ -131,8 +169,29 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .bind(fiscal_number)
         .fetch_one(pool)
         .await?;
+        // Ever worked: a shift row of this register exists (an index seek on
+        // `ix_shifts_fn_state`; read only, outside every write transaction).
+        let shift_ever_opened: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shifts WHERE fiscal_number = ?)")
+                .bind(fiscal_number)
+                .fetch_one(pool)
+                .await?;
         let (node_mode, shift_state, offline_secs) =
             node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into(), 0));
+        // When the current shift was opened: the admin page's own read-only projection (the
+        // business time of the shift's SHIFT_OPEN document) — asked only while a shift is
+        // neither closed nor never opened; re-formatted by us (RFC 3339 UTC), else nothing.
+        let shift_opened_at = if matches!(shift_state.as_str(), "CLOSED" | "CREATED" | "UNKNOWN") {
+            None
+        } else {
+            crate::db::repositories::register_views::current_shift_opening(pool, fiscal_number)
+                .await?
+                .and_then(|s| s.opened_at)
+                .and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok())
+                .map(|t| t.with_timezone(&Utc))
+        };
+        let (tax_number, org_name, point_name, address) =
+            names.get(fiscal_number).cloned().unwrap_or_default();
         registers.push(c::Register {
             ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
             fiscal_number: num_token(fiscal_number).unwrap_or_default(),
@@ -152,6 +211,14 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                         .and_then(|b| b.soonest_key_expiry())
                 })
                 .map(|t| (t - i.now).num_days()),
+            shift_ever_opened: Some(shift_ever_opened != 0),
+            shift_opened_at: shift_opened_at.map(rfc3339),
+            shift_open_s: shift_opened_at
+                .and_then(|t| u64::try_from((i.now - t).num_seconds()).ok()),
+            tax_number: num_token(&tax_number),
+            org_name: org_name.as_deref().and_then(header_text),
+            point_name: point_name.as_deref().and_then(header_text),
+            address: address.as_deref().and_then(header_text),
         });
     }
 
@@ -439,6 +506,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             git_sha: crate::problems::git_sha().map(str::to_string),
             started_at: rfc3339(h.started_at),
             uptime_s: u64::try_from((i.now - h.started_at).num_seconds()).unwrap_or(0),
+            build: Some(super::BUILD.to_string()),
+            target: Some(super::TARGET.to_string()),
         },
         host: sysinfo::host(&h.db_path, level2),
         process,

@@ -4,7 +4,8 @@ use prro::{config::AppConfig, App};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "prro", version, about = "PRRO Gateway")]
+// `--version`: the exact build and the target it was built for (`telemetry::VERSION_LINE`).
+#[command(name = "prro", version = prro::telemetry::VERSION_LINE, about = "PRRO Gateway")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -12,7 +13,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Print build info and exit.
+    /// Print the exact build and the target it was built for, and exit:
+    /// `prro 0.1.0+16706dfe (x86_64-pc-windows-msvc)`.
     Version,
     /// Apply DB migrations (via App::boot) and exit.
     Migrate {
@@ -1185,7 +1187,7 @@ fn main() -> anyhow::Result<()> {
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Version => {
-            println!("prro {}", env!("CARGO_PKG_VERSION"));
+            println!("prro {}", prro::telemetry::VERSION_LINE);
             Ok(())
         }
         Cmd::Migrate { config } => {
