@@ -28,8 +28,11 @@
 //! * [`second_signature`] — the second signature file beside the manifest (design §12.2):
 //!   fetched once the manifest is accepted, checked against the trust root and REPORTED;
 //!   this build decides nothing by it (release R — "observed", not yet "required").
+//! * [`auto_install`] — "only by the button": the client's switch that forbids the loop's own
+//!   install (checked, downloaded and staged as before; installed only by the operator).
 
 pub mod apply;
+pub mod auto_install;
 pub mod controller;
 pub mod decision;
 pub mod fetch;
@@ -69,6 +72,9 @@ pub mod events {
     /// What the second signature file showed for an accepted release (once per release and
     /// result per run of the service, not once per check). Reported only: nothing was refused.
     pub const SECOND_SIGNATURE: &str = "UPDATE_SECOND_SIGNATURE";
+    /// The operator moved the automatic-install switch (`auto_install`): the old and the new
+    /// position and the entrance. Not written when the position was already in force.
+    pub const AUTO_INSTALL_SET: &str = "UPDATE_AUTO_INSTALL_SET";
 }
 
 /// Write one `audit_log` row of the self-update. Best-effort: an update step stands or falls

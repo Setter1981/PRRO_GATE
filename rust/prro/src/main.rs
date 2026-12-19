@@ -152,6 +152,17 @@ enum UpdateCmd {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Whether the gateway installs a staged release BY ITSELF: `on` (the default) — when the
+    /// rules allow; `off` — only on the operator's request (`install`, the admin page's
+    /// button), by the same rules. Checking, downloading and staging go on either way.
+    /// Answered by the running service; with the service stopped, set in its database.
+    Auto {
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        switch: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// The operator's way out of a REFUSED rollback (docs/operations/self-update.md):
     /// `--retry` tries the program in place again (also after its attempts are used up),
     /// `--confirm` declares it good. Audited CRITICAL. Only with the service stopped.
@@ -176,8 +187,9 @@ enum UpdateCmd {
 enum AdminCmd {
     /// Self-update (`docs/operations/self-update.md`): `status`, `check` (ask the update
     /// source now), `install` (now, if the rules allow — never over a document in flight; a
-    /// normal update never over an open shift). Answered by the RUNNING service; with the
-    /// service stopped only `status` answers.
+    /// normal update never over an open shift), `auto on|off` (whether the gateway installs by
+    /// itself). Answered by the RUNNING service; with the service stopped only `status` and
+    /// `auto` answer.
     Update {
         #[command(subcommand)]
         cmd: UpdateCmd,
@@ -1295,6 +1307,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                     UpdateCmd::Install { config } => {
                         prro::update::controller::run_command(&config, UpdateRequest::Install).await
+                    }
+                    UpdateCmd::Auto { switch, config } => {
+                        let request = if switch == "on" {
+                            UpdateRequest::AutoOn
+                        } else {
+                            UpdateRequest::AutoOff
+                        };
+                        prro::update::controller::run_command(&config, request).await
                     }
                     UpdateCmd::Resolve { config, retry, .. } => {
                         use prro::update::apply::Resolution;
