@@ -1,17 +1,24 @@
 //! The release trust check and the download, in ONE place for every program that installs a
 //! release: the release keys compiled into the binary, the signature file and its check, the
-//! release tool's signing, the release version, and the package's size and SHA-256 check.
+//! release tool's signing, the release version, the package's size and SHA-256 check, the HTTP
+//! agent (no redirects, a timeout on every read), the capped reads, the scheme rule and the
+//! resumable, verified download.
 //!
 //! It depends on no program. The gateway (`prro`) re-exports these items at the paths they had
-//! before they moved here (`update::manifest`, `update::state`, `config`), so nothing that
-//! calls them changed; what a release manifest must say, the order of its checks and the
-//! decision to install stay the gateway's.
+//! before they moved here (`update::manifest`, `update::fetch`, `update::state`, `config`), so
+//! nothing that calls them changed; what a release manifest must say, the order of its checks
+//! and the decision to install stay the gateway's.
 
 mod address;
+mod fetch;
 mod files;
 mod release;
 
 pub use address::{carries_credentials, shown_address, without_credentials};
+pub use fetch::{
+    available_space, download, download_deadline, get_capped, scheme_allowed, FetchError,
+    FREE_SPACE_MARGIN_BYTES, MANIFEST_DEADLINE, PLAIN_HTTP_ALLOWED, READ_TIMEOUT,
+};
 pub use files::{sync_dir_of, with_suffix};
 pub use release::{
     from_hex, generate_key_pair, parse_signature, public_key_of, sha256_file, sign_manifest,

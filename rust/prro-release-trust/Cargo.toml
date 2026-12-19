@@ -19,3 +19,5 @@ ring = "0.17"
 sha2 = "0.10"
 serde = "1"
 thiserror = "1"
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
+fs4 = "0.9"

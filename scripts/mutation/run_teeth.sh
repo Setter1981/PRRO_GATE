@@ -77,6 +77,8 @@ fi
 case "${TEETH_SCENARIO:-clean}" in
   new_survivor)   NAME='prro/src/a.rs:9:9: replace brand_new with 0' ;;
   known_survivor) NAME='prro/src/a.rs:5:5: replace known_gap with 0' ;;
+  # A mutant of the shared release-trust crate (K1), caught.
+  trust)          NAME='prro-release-trust/src/b.rs:1:1: replace x with y' ;;
   *)              NAME='prro/src/a.rs:1:1: replace x with y' ;;
 esac
 # A SELECTED run (per-mutant test selection) passes the chosen targets as --cargo-arg; the
@@ -133,7 +135,7 @@ mkdir -p "$out"
 : > "$out/unviable.txt"
 : > "$out/timeout.txt"
 case "${TEETH_SCENARIO:-clean}" in
-  clean)
+  clean|trust)
     printf '%s\n' "$NAME" > "$out/caught.txt"
     cat > "$out/outcomes.json" <<'J'
 {"total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0,
@@ -254,11 +256,19 @@ run_case() {
     git init -q
     git config user.email t@t; git config user.name t
     printf 'fn a() {}\n' > rust/prro/src/a.rs
+    # K1: the shared release-trust crate's source, changed below too when asked.
+    if [ -n "${TEETH_TRUST_DIFF:-}" ]; then
+      mkdir -p rust/prro-release-trust/src
+      printf 'fn b() {}\n' > rust/prro-release-trust/src/b.rs
+    fi
     git add -A; git commit -qm base
     # No real remote: point `origin/main` at the base commit directly.
     git update-ref refs/remotes/origin/main HEAD
     # A real, non-empty prro/src diff so the gate reaches cargo-mutants.
     printf 'fn a() { let _ = 1 > 0; }\n' > rust/prro/src/a.rs
+    if [ -n "${TEETH_TRUST_DIFF:-}" ]; then
+      printf 'fn b() { let _ = 1 > 0; }\n' > rust/prro-release-trust/src/b.rs
+    fi
     # CI tests a checkout of the PR: the change is COMMITTED (what --in-place requires).
     if [ -n "${TEETH_COMMIT_CHANGE:-}" ]; then git add -A; git commit -qm change; fi
   )
@@ -479,6 +489,19 @@ TEETH_COMMIT_CHANGE=1 run_case "S10b CARGO_TERM_COLOR=always, sharded, in place 
 TEETH_NO_SELECTOR=1 run_case "S7 selector missing -> full suite -> gate PASSES" 0 clean ""
 check    "S7 ...said so" out_has "falling back to the full suite"
 check    "S7 ...and ran without --cargo-arg" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+
+# ── K1: the shared release-trust crate ───────────────────────────────────────────
+# The self-update's trust check and download moved out of prro/src into
+# prro-release-trust/src. It stays under this gate: its source is in the diff, and its mutants
+# run prro's tests as well as its own (cargo-mutants would test them with their own package's
+# tests only, and most of the tests that pin that code are prro's). A run without it is
+# invoked exactly as before.
+TEETH_TRUST_DIFF=1 run_case "K1a trust-crate mutant, unselected -> gate PASSES" 0 trust "" "" live "MUTATION_SELECT=0"
+check    "K1a ...its run had prro's tests too" argv_has "--test-package=prro --test-package=prro-release-trust"
+TEETH_TRUST_DIFF=1 run_case "K1b trust-crate mutant, selected -> gate PASSES" 0 trust ""
+check    "K1b ...its run had prro's tests too" argv_has "--test-package=prro --test-package=prro-release-trust"
+run_case "K1c no trust-crate source in the diff -> gate PASSES" 0 clean ""
+check    "K1c ...and no --test-package reached cargo-mutants" bash -c '! case "$1" in *--test-package*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
 
 echo "── mutation-gate teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]

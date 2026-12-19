@@ -2269,10 +2269,12 @@ dependencies = [
 name = "prro-release-trust"
 version = "0.1.0"
 dependencies = [
+ "fs4",
  "ring",
  "serde",
  "sha2",
  "thiserror 1.0.69",
+ "ureq",
 ]
 
 [[package]]
