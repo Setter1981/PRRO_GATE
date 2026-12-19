@@ -2209,7 +2209,13 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
 async fn pre_update_backups_are_pruned_when_an_update_ends() {
     let stand = Stand::new().await;
     let fails = stand.stub("fails", "exit 3");
-    for _ in 0..5 {
+    for i in 0..5 {
+        // A backup's name carries its time to the second: installs in one second could not
+        // be told apart by age (the set the state names would then be kept beside three
+        // others). Installs are minutes apart in life; here more than a second.
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
         let staged = stand.stage(&fails, prro::update::RUNNING_VERSION, Urgency::Urgent);
         let outcome = apply::install(
             &stand.layout,

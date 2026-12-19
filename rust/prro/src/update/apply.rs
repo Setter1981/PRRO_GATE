@@ -338,8 +338,9 @@ fn prune_backups_in(layout: &Layout) -> Result<usize, String> {
 
 /// A pre-update backup's name, as `install` gives it through `db::backup::snapshot`:
 /// `pre-update-<version>-<main|secure>-YYYYMMDD-HHMMSS-<8 hex>.db` → the database and the
-/// stamp (`YYYYMMDDHHMMSS`, ordered as text). `None` for any other name: a file that is not an
-/// install's backup is never touched.
+/// stamp (`YYYYMMDDHHMMSS`, ordered as text; two backups of one second are ordered by name —
+/// installs are minutes apart). `None` for any other name: a file that is not an install's
+/// backup is never touched.
 fn pre_update_backup(name: &str) -> Option<(&'static str, String)> {
     let rest = name.strip_prefix("pre-update-")?.strip_suffix(".db")?;
     let mut parts = rest.rsplitn(4, '-');
