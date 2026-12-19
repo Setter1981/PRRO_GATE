@@ -347,6 +347,19 @@ jobs:
         # only without the feature). Built without the feature in the build leg above.
         run: cargo nextest run -p prro-updater --target x86_64-unknown-linux-gnu --locked
 
+      # The release sequence's teeth (scripts/release/teeth.sh): the real release scripts in a
+      # throwaway fixture, stand-ins for ssh, scp, curl and the build first on PATH, the real
+      # update_sign with throwaway keys; each rule also switched off in a copy and seen RED. No
+      # network, no build server. update_sign must be a test-support build (its verify takes the
+      # rehearsal root of those keys); the Test step above compiled the gateway's library with
+      # that feature, so this step links the one example and runs the script (about a minute).
+      - name: Release sequence teeth (scripts/release/teeth.sh, update_sign with test-support)
+        if: steps.scope.outputs.heavy == 'true'
+        working-directory: rust
+        run: |
+          cargo build -p prro --example update_sign --features test-support --target x86_64-unknown-linux-gnu --locked
+          UPDATE_SIGN="$PWD/target/x86_64-unknown-linux-gnu/debug/examples/update_sign" bash ../scripts/release/teeth.sh
+
       # CS-1R R1.2: forward additions-only inventory gate (three-way: live
       # `nextest list` == committed manifest per profile, additions-only vs base,
       # every new source test file recorded). Pins cargo-nextest to 0.9.137 (the
