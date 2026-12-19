@@ -168,7 +168,8 @@ public class ClassFiscalServerTeeTests : IDisposable
             }
             else
             {
-                Assert.Equal(made[i].Out, Strings(lines[i].GetProperty("out")));
+                Assert.True(lines[i].TryGetProperty("out", out JsonElement outs), made[i].Verb + ": a ref method's line has no out");
+                Assert.Equal(made[i].Out, Strings(outs));
             }
         }
         long[] numbers = lines.Select(l => l.GetProperty("n").GetInt64()).ToArray();
@@ -198,11 +199,13 @@ public class ClassFiscalServerTeeTests : IDisposable
         Assert.Equal(2, lines.Count);
         Assert.Equal("Server.GetCheckEX", lines[0].GetProperty("verb").GetString());
         Assert.Equal(new[] { query, "<as-1C-passed/>" }, Strings(lines[0].GetProperty("args")));
-        Assert.Equal(new[] { query, found }, Strings(lines[0].GetProperty("out")));
+        Assert.True(lines[0].TryGetProperty("out", out JsonElement out0), "a ref method's line has no out");
+        Assert.Equal(new[] { query, found }, Strings(out0));
         Assert.Equal("true", lines[0].GetProperty("ret").GetString());
         Assert.Equal(JsonValueKind.Null, lines[0].GetProperty("error").ValueKind);
         Assert.Equal(new[] { query, null }, Strings(lines[1].GetProperty("args")));
-        Assert.Equal(new[] { query, found }, Strings(lines[1].GetProperty("out")));
+        Assert.True(lines[1].TryGetProperty("out", out JsonElement out1), "a ref method's line has no out");
+        Assert.Equal(new[] { query, found }, Strings(out1));
     }
 
     [Fact]
