@@ -266,16 +266,18 @@ async fn not_installed(
 /// each per install) — never one the state file names, whatever its age (the set a rollback
 /// restores), and none at all while the state file cannot be read. Called where an update has
 /// just become terminal (not installed, confirmed, rolled back), never on a document's path.
-/// Best-effort: a failure is logged and changes nothing else.
-pub fn prune_pre_update_backups(layout: &Layout) {
+/// Best-effort: a failure is logged and changes nothing else. How many files were removed (0
+/// when the prune failed).
+pub fn prune_pre_update_backups(layout: &Layout) -> usize {
     let pruned = prune_backups_in(layout);
     match pruned {
-        Ok(0) => {}
         Ok(removed) => {
-            tracing::info!(target: "prro::update", removed, "old pre-update backups removed")
+            tracing::info!(target: "prro::update", removed, "old pre-update backups pruned");
+            removed
         }
         Err(e) => {
-            tracing::warn!(target: "prro::update", error = %e, "old pre-update backups were not pruned")
+            tracing::warn!(target: "prro::update", error = %e, "old pre-update backups were not pruned");
+            0
         }
     }
 }
@@ -1495,11 +1497,11 @@ mod tests {
             std::fs::write(l.backups_dir().join(f), "not ours").unwrap();
         }
         let all = left(&l);
-        prune_pre_update_backups(&l);
+        assert_eq!(prune_pre_update_backups(&l), 0);
         assert_eq!(left(&l), all, "three of each: nothing goes");
 
         let fourth = backup_set(&l, "0.3.0", "20261203-000000");
-        prune_pre_update_backups(&l);
+        assert_eq!(prune_pre_update_backups(&l), 2, "the oldest of each");
         let now = left(&l);
         assert!(!now.contains(&name(&sets[0].0)), "{now:?}");
         assert!(!now.contains(&name(&sets[0].1)), "{now:?}");
@@ -1533,7 +1535,7 @@ mod tests {
                 .map(|i| backup_set(&l, "0.2.0", &format!("2026120{i}-000000")))
                 .collect();
             state_naming(&l, phase, Some(&oldest));
-            prune_pre_update_backups(&l);
+            assert_eq!(prune_pre_update_backups(&l), 4, "{phase:?}");
             let now = left(&l);
             assert!(now.contains(&name(&oldest.0)), "{phase:?}: {now:?}");
             assert!(now.contains(&name(&oldest.1)), "{phase:?}: {now:?}");
@@ -1554,7 +1556,7 @@ mod tests {
         }
         std::fs::write(l.state_file(), b"{ half a fi").unwrap();
         let all = left(&l);
-        prune_pre_update_backups(&l);
+        assert_eq!(prune_pre_update_backups(&l), 0);
         assert_eq!(left(&l), all);
     }
 
@@ -1567,7 +1569,7 @@ mod tests {
         std::fs::create_dir_all(&l.staging_dir).unwrap();
         std::fs::write(l.backups_dir(), b"a file where the folder would be").unwrap();
         state_naming(&l, Phase::AwaitingConfirmation, None);
-        prune_pre_update_backups(&l);
+        assert_eq!(prune_pre_update_backups(&l), 0);
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         assert_eq!(confirm(&l, &pool).await, Ok(true));
         assert_eq!(
