@@ -622,8 +622,9 @@ mod tests {
     /// `may_kill`, a reserved word, a bad path, a duplicate id. Nothing is filled in.
     #[test]
     fn what_the_parser_refuses_is_not_written() {
+        type Edit = Box<dyn Fn(&mut Value)>;
         let r = Release::new();
-        let cases: Vec<(Box<dyn Fn(&mut Value)>, &str)> = vec![
+        let cases: Vec<(Edit, &str)> = vec![
             (Box::new(|d| { d["components"][0].as_object_mut().unwrap().remove("gates"); }), "entry 1 (webcheck-mirror): refused: gates is required"),
             (Box::new(|d| { d["components"][0].as_object_mut().unwrap().remove("confirm"); }), "entry 1 (webcheck-mirror): refused: confirm is required"),
             (Box::new(|d| { d["components"][0]["confirm"] = json!("ready"); }), "refused: confirm ready requires may_kill: true"),
