@@ -745,7 +745,7 @@ fn assemble(conn: u64, data: Conn) -> Vec<Line> {
                 },
             );
         }
-        expected = expected.max(n + 1);
+        expected = expected.max(item.last_n().saturating_add(1));
         let read = match item {
             Numbered::Event((n, ts, ev, detail)) => {
                 assembler.emit(

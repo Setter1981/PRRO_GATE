@@ -250,6 +250,7 @@ impl Run {
             && at
                 .duration_since(self.last_at)
                 .is_ok_and(|gap| gap <= MERGE_GAP)
+            && self.bytes.len() + len <= MERGE_MAX_BYTES
             && file_name(at) == self.file
     }
 
@@ -319,7 +320,7 @@ impl Merger {
                 });
                 [before, None]
             }
-            other => [self.take(), Some(other)],
+            other => [Some(other), None],
         }
     }
 
@@ -460,7 +461,7 @@ pub fn start(
                 // held back (one line) and whatever is still queued are lost — counted, as
                 // every later offer is.
                 thread_dead.store(true, Ordering::SeqCst);
-                let mut lost: u64 = 1 + u64::from(merger.is_pending());
+                let mut lost: u64 = 1;
                 while rx.try_recv().is_ok() {
                     lost += 1;
                 }
