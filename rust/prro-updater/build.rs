@@ -20,8 +20,9 @@ fn main() {
     println!("cargo:rustc-env=PRRO_UPDATER_TARGET={target}");
     // `embed-manifest` writes the manifest as a resource object linked into the binaries (gnu
     // targets) or hands it to LINK.EXE (`/MANIFEST:EMBED`, msvc). It reaches the `prro-updater`
-    // binary only (`cargo:rustc-link-arg-bins`), not the examples or the tests. A Windows target
-    // it does not know fails the build rather than ship a program without the manifest.
+    // binary only (`cargo:rustc-link-arg-bins`; also that binary's own unit-test build), not the
+    // examples, the library's tests or tests/. A Windows target it does not know fails the build
+    // rather than ship a program without the manifest.
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
         embed_manifest::embed_manifest_file(Path::new(&dir).join(MANIFEST))
