@@ -810,6 +810,36 @@ mod tests {
         cleaned_up(&rig, &fake);
     }
 
+    /// A mark path that cannot be read (here: a folder) is said — never taken for "no mark
+    /// yet" — and a mark that cannot be removed is a clean-up failure, never "removed".
+    #[test]
+    fn a_mark_that_cannot_be_read_or_removed_is_said() {
+        let rig = Rig::new();
+        let mut fake = FakeScheduler::default();
+        let dir = rig.probe_dir.clone();
+        fake.on_run = Some(Box::new(move |_: &JobSpec| {
+            std::fs::create_dir(mark_file(&dir, NONCE)).unwrap();
+        }));
+        let report = rig.run(&fake, &FakeClock::default());
+        let mark = line(&report, "mark");
+        assert!(
+            mark.starts_with("not seen in 60 s (a mark file is there but does not read: "),
+            "{mark}"
+        );
+        let removed = line(&report, "removed");
+        let prefix = format!(
+            "no: the mark {}: ",
+            mark_file(&rig.probe_dir, NONCE).display()
+        );
+        assert!(removed.starts_with(&prefix), "{removed}");
+        assert!(matches!(report.verdict, Verdict::NotProven(_)));
+        assert!(fake.jobs.borrow().is_empty(), "the job is removed all the same");
+        assert!(matches!(
+            read_mark(&mark_file(&rig.probe_dir, NONCE), NONCE),
+            Some(Err(_))
+        ));
+    }
+
     #[test]
     fn a_create_that_fails_is_not_proven_and_nothing_else_is_reached() {
         let rig = Rig::new();

@@ -489,6 +489,10 @@ mod tests {
         assert_eq!(decode_text(&[0xFE, 0xFF, 0, b'h', 0, b'i']), "hi");
         // UTF-16LE without its mark (icacls /save may write it so).
         assert_eq!(decode_text(&[b'o', 0, b'k', 0]), "ok");
+        // ...only when the first byte is an ASCII character: two zeros, or a byte of the
+        // console's code page before a zero, are not taken for UTF-16.
+        assert_eq!(decode_text(&[0, 0, b'a']), "\0\0a");
+        assert_eq!(decode_text(&[0x8e, 0]), "\u{fffd}\0");
         // The console's code page: not UTF-8 — lossy, the ASCII kept.
         assert_eq!(decode_text(b"<A>\x8e\xe8</A>"), "<A>\u{fffd}\u{fffd}</A>");
         // An odd byte at the end of UTF-16 is a replacement, not a panic.
@@ -690,6 +694,35 @@ mod tests {
                     .map(|e| e.unwrap().path())
                     .collect()
             }
+        }
+
+        /// A work folder that cannot be looked into (here: a file, not a folder) is an error
+        /// naming the path — never taken for "nothing there" — and no tool is run.
+        #[test]
+        fn a_work_folder_that_cannot_be_looked_into_is_an_error() {
+            let stand = Stand::new();
+            let not_a_folder = stand.dir.join("not-a-folder");
+            std::fs::write(&not_a_folder, b"x").unwrap();
+            let scheduler = ToolScheduler {
+                work_dir: not_a_folder.clone(),
+                ..stand.scheduler.clone()
+            };
+            let job = spec();
+            let path = not_a_folder.join(format!("{}.xml", job.name));
+            match scheduler.fresh_path(&format!("{}.xml", job.name)) {
+                Err(SchedulerError::Local { what, why }) => {
+                    assert_eq!(what, path.display().to_string());
+                    assert!(!why.contains("already there"), "{why}");
+                }
+                other => panic!("{other:?}"),
+            }
+            match scheduler.create(&job) {
+                Err(SchedulerError::Local { what, .. }) => {
+                    assert_eq!(what, path.display().to_string())
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(stand.log("schtasks").is_empty(), "no tool was run");
         }
 
         #[test]

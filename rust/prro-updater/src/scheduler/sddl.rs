@@ -17,6 +17,10 @@ const ADMINISTRATORS: [&str; 2] = ["BA", "S-1-5-32-544"];
 /// `GENERIC_ALL`, `GENERIC_WRITE`.
 pub const WRITE_BITS: u32 =
     0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x1000_0000 | 0x4000_0000;
+// Nine distinct single bits: `a | b` and `a ^ b` are the same number, so the eight `|` → `^`
+// mutants of the line above are equivalent and accepted in docs/mutation/baseline/
+// survivors.txt (keyed by line 19: keep the constant there). The value itself is pinned by a
+// test, bit by bit.
 
 /// What the security descriptor says about who may change the job.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -97,10 +101,14 @@ fn rights(field: &str) -> Result<u32, String> {
 /// A trustee: a two-letter alias or an `S-1-…` SID.
 fn check_sid(sid: &str) -> Result<(), String> {
     let alias = sid.len() == 2 && sid.chars().all(|c| c.is_ascii_uppercase());
-    let numeric = sid.len() > 4
-        && sid[..4].eq_ignore_ascii_case("S-1-")
-        && sid[4..].split('-').all(|part| {
-            !part.is_empty() && part.len() <= 10 && part.chars().all(|c| c.is_ascii_digit())
+    // No byte slicing: a trustee with a non-ASCII character must be refused, not panic.
+    let numeric = sid
+        .strip_prefix("S-1-")
+        .or_else(|| sid.strip_prefix("s-1-"))
+        .is_some_and(|rest| {
+            rest.split('-').all(|part| {
+                !part.is_empty() && part.len() <= 10 && part.bytes().all(|b| b.is_ascii_digit())
+            })
         });
     if alias || numeric {
         Ok(())
@@ -352,6 +360,8 @@ mod tests {
                 "BU",
             ),
             ("D:(XA;;FA;;;BU;(@User.x == \"a;b)\"))", "BU"),
+            // A parenthesis inside a quoted string of a condition is text, not nesting.
+            ("D:(XA;;FA;;;BU;(@User.x == \"a(b\"))", "BU"),
             ("D:(ZA;;FA;;;BU;(x))", "BU"),
         ] {
             assert_eq!(others(sddl), vec![who.to_string()], "{sddl}");
@@ -381,6 +391,52 @@ mod tests {
         }
         // Read, execute, synchronize, read control, list: no change.
         assert!(others("D:(A;;0x1200a9;;;BU)(A;;0X120089;;;AU)(A;;0x1;;;WD)").is_empty());
+        // The design's nine bits, and nothing else.
+        assert_eq!(WRITE_BITS, 0x500D_0116);
+    }
+
+    /// Every two-letter right is its access-mask bits — and allows a change exactly when one of
+    /// them is a write bit (the conservative reading: a key or label right on a file counts by
+    /// its bits too).
+    #[test]
+    fn every_right_reads_as_its_access_mask_bits() {
+        for (token, mask, writes) in [
+            ("GA", 0x1000_0000, true),
+            ("GR", 0x8000_0000, false),
+            ("GW", 0x4000_0000, true),
+            ("GX", 0x2000_0000, false),
+            ("RC", 0x2_0000, false),
+            ("SD", 0x1_0000, true),
+            ("WD", 0x4_0000, true),
+            ("WO", 0x8_0000, true),
+            ("CC", 0x1, false),
+            ("DC", 0x2, true),
+            ("LC", 0x4, true),
+            ("SW", 0x8, false),
+            ("RP", 0x10, true),
+            ("WP", 0x20, false),
+            ("DT", 0x40, false),
+            ("LO", 0x80, false),
+            ("CR", 0x100, true),
+            ("FA", 0x1F_01FF, true),
+            ("FR", 0x12_0089, false),
+            ("FW", 0x12_0116, true),
+            ("FX", 0x12_00A0, false),
+            ("KA", 0xF_003F, true),
+            ("KR", 0x2_0019, true),
+            ("KW", 0x2_0006, true),
+            ("KX", 0x2_0019, true),
+            ("NR", 0x1, false),
+            ("NW", 0x2, true),
+            ("NX", 0x4, true),
+        ] {
+            assert_eq!(rights(token), Ok(mask), "{token}");
+            let who = others(&format!("D:(A;;{token};;;BU)"));
+            assert_eq!(who.is_empty(), !writes, "{token}");
+        }
+        // Several rights together: their bits together.
+        assert_eq!(rights("CCSWLO"), Ok(0x89));
+        assert_eq!(rights("GRGX"), Ok(0xA000_0000));
     }
 
     #[test]
@@ -443,6 +499,20 @@ mod tests {
             "D:(A;;FA;;;SY)D:(A;;FA;;;BU)",
             "O:S-1-5-x",
             "G:12D:",
+            // An audit list that is not closed: the whole string is not read.
+            "D:(A;;FA;;;SY)S:(AU;SA;FA;;;WD",
+            "D:(A;;FA;;;SY)S:\"",
+            // Entry flags of an odd length; a hex mask with a sign; GUIDs that are not.
+            "D:(A;CIO;FA;;;SY)",
+            "D:(A;;0x+2;;;BU)",
+            "D:(OA;;FA;zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz;;BU)",
+            "D:(OA;;FA;abcd;;BU)",
+            "D:(OA;;FA;;bf967aba-0de6-11d0-a285-00aa003049e2x;BU)",
+            // Trustees: an alias is two capitals; no non-ASCII (refused, never a panic).
+            "D:(A;;FA;;;EVERYONE)",
+            "D:(A;;FA;;;sy)",
+            "O:S-1\u{416}5D:",
+            "D:(A;;FA;;;S-1-\u{416})",
         ] {
             assert!(sddl_protection(sddl).is_err(), "{sddl:?} must not read");
         }

@@ -181,14 +181,20 @@ pub struct Env {
     /// Reads an environment variable (the platform's default folders; the probe mark's
     /// account; Windows' `SystemRoot`).
     pub env_var: fn(&str) -> Option<OsString>,
-    /// The scheduler `probe scheduler` proves; `None`: this platform's own
-    /// ([`crate::scheduler::this_platform`]).
-    pub scheduler: Option<Rc<dyn Scheduler>>,
+    /// Makes the scheduler `probe scheduler` proves, for the probe's folder (where the Windows
+    /// tools' temporary files go). There is no default: [`Env::real`] gives this platform's own
+    /// ([`crate::scheduler::this_platform`]) and is the ONE place that reaches the system's
+    /// scheduler; a test gives its own (a fake, or a refusal) — so no test can register a job
+    /// of the system's scheduler without saying so.
+    pub scheduler: SchedulerFor,
     /// The clock `probe scheduler` waits by.
     pub clock: Rc<dyn Clock>,
     /// A fresh nonce for `probe scheduler` (32 lowercase hex digits).
     pub nonce: fn() -> String,
 }
+
+/// See [`Env::scheduler`].
+pub type SchedulerFor = Rc<dyn Fn(&Path) -> Rc<dyn Scheduler>>;
 
 impl Env {
     /// The running program's.
@@ -201,7 +207,13 @@ impl Env {
             now: Utc::now(),
             compiled_floors: COMPILED_FLOORS,
             env_var: |name| std::env::var_os(name),
-            scheduler: None,
+            scheduler: Rc::new(|probe_dir: &Path| -> Rc<dyn Scheduler> {
+                Rc::from(this_platform(
+                    Os::this(),
+                    &|name| std::env::var_os(name),
+                    probe_dir,
+                ))
+            }),
             clock: Rc::new(RealClock::started()),
             nonce: fresh_nonce,
         }
@@ -328,8 +340,8 @@ where
     }
 }
 
-/// `probe scheduler`: the proof over the platform's scheduler (or the one `env` gives), its
-/// lines printed; exit 0 only when PROVEN.
+/// `probe scheduler`: the proof over the scheduler `env` gives, its lines printed; exit 0
+/// only when PROVEN.
 fn probe_cmd(
     env: &Env,
     state: &Path,
@@ -337,13 +349,10 @@ fn probe_cmd(
     out: &mut Vec<String>,
 ) -> Result<(), Failure> {
     let probe_dir = state.join(PROBE_DIR);
-    let platform: Rc<dyn Scheduler> = match &env.scheduler {
-        Some(scheduler) => scheduler.clone(),
-        None => Rc::from(this_platform(env.os, &env.env_var, &probe_dir)),
-    };
+    let scheduler = (env.scheduler)(&probe_dir);
     let nonce = (env.nonce)();
     let report = probe_scheduler(&Probe {
-        scheduler: platform.as_ref(),
+        scheduler: scheduler.as_ref(),
         clock: env.clock.as_ref(),
         probe_dir: &probe_dir,
         program: env.own_exe.clone(),
@@ -650,6 +659,10 @@ mod tests {
             let (t2, roots) = real_dir();
             let (t3, files) = real_dir();
             let (t4, program) = real_dir();
+            // The site's own `ProgramData`: a test that switches to the Windows layout lands
+            // here, never in the PC's own.
+            let (t5, program_data) = real_dir();
+            VARS.with(|vars| *vars.borrow_mut() = vec![("ProgramData", program_data.into())]);
             let exe = program.join("prro-updater");
             std::fs::write(&exe, EXE_BYTES).unwrap();
             let config = files.join("config.json");
@@ -667,7 +680,7 @@ mod tests {
             )
             .unwrap();
             Site {
-                _dirs: vec![t1, t2, t3, t4],
+                _dirs: vec![t1, t2, t3, t4, t5],
                 state,
                 config,
                 roots,
@@ -687,8 +700,10 @@ mod tests {
                 own_exe: Some(self.exe.clone()),
                 now: self.now,
                 compiled_floors: self.floors,
-                env_var: |_| None,
-                scheduler: None,
+                env_var: test_var,
+                // No scheduler unless the test gives one: `probe scheduler` without it fails
+                // the test loudly instead of reaching the system's scheduler.
+                scheduler: Rc::new(|_: &Path| -> Rc<dyn Scheduler> { Rc::new(NoneGiven) }),
                 clock: Rc::new(FakeClock::default()),
                 nonce: || PROBE_NONCE.to_string(),
             }
@@ -1275,6 +1290,86 @@ mod tests {
         (env, probe_dir)
     }
 
+    /// What a test's `Env` has for a scheduler until the test gives one: every call fails the
+    /// test.
+    struct NoneGiven;
+
+    impl NoneGiven {
+        fn refuse(&self) -> ! {
+            panic!(
+                "this test runs `probe scheduler` without giving a scheduler (`given(...)`); \
+                 the system's scheduler is reached only by Env::real"
+            )
+        }
+    }
+
+    impl Scheduler for NoneGiven {
+        fn create(&self, _: &JobSpec) -> Result<(), crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+        fn run_now(&self, _: &str) -> Result<(), crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+        fn read_back(
+            &self,
+            _: &str,
+        ) -> Result<crate::scheduler::JobFacts, crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+        fn protection(
+            &self,
+            _: &str,
+        ) -> Result<crate::scheduler::Protection, crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+        fn delete(&self, _: &str) -> Result<(), crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+        fn exists(&self, _: &str) -> Result<bool, crate::scheduler::SchedulerError> {
+            self.refuse()
+        }
+    }
+
+    /// The scheduler a test gives its `Env`.
+    fn given(scheduler: Rc<dyn Scheduler>) -> SchedulerFor {
+        Rc::new(move |_: &Path| scheduler.clone())
+    }
+
+    /// A test's `Env` reaches no scheduler it was not given; and in the program's own code
+    /// only `Env::real` reaches the system's (`this_platform`) — so `cargo test` on a register
+    /// PC registers no job (the one opt-in test of the real thing is tests/scheduler_probe.rs).
+    #[test]
+    fn no_test_reaches_the_systems_scheduler_unless_it_says_so() {
+        let site = Site::new();
+        let (_t, program_data) = real_dir();
+        // The Windows layout (a temporary ProgramData): the state folder is absolute on every
+        // platform, so the command reaches the point where it asks for its scheduler.
+        let (env, _) = windows_env(&site, &program_data);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(["prro-updater", "probe", "scheduler"], &env, &mut Vec::new())
+        }));
+        let payload = refused.expect_err("a test's Env reached a scheduler unasked");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(message.contains("without giving a scheduler"), "{message}");
+        let source = include_str!("cli.rs");
+        let code = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert_eq!(code.matches("this_platform(").count(), 1, "one call only");
+        let real = &code[code.find("pub fn real() -> Env {").unwrap()..];
+        let real = &real[..real.find("\n    }\n").unwrap()];
+        assert!(real.contains("this_platform("), "and it is in Env::real");
+        for (file, text) in [
+            ("probe.rs", include_str!("probe.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            assert!(!text.contains("this_platform("), "{file} calls it");
+        }
+    }
+
     /// A scheduler that does what it is asked; its job writes its mark as `probe-mark` would.
     fn marking_scheduler(probe_dir: &Path) -> FakeScheduler {
         let dir = probe_dir.to_path_buf();
@@ -1295,7 +1390,7 @@ mod tests {
         let (_t, program_data) = real_dir();
         let (mut env, probe_dir) = windows_env(&site, &program_data);
         let fake = Rc::new(marking_scheduler(&probe_dir));
-        env.scheduler = Some(fake.clone());
+        env.scheduler = given(fake.clone());
         let mut out = Vec::new();
         run(["prro-updater", "probe", "scheduler"], &env, &mut out).unwrap();
         assert_eq!(
@@ -1333,7 +1428,7 @@ mod tests {
         let (_t, program_data) = real_dir();
         let (mut env, probe_dir) = windows_env(&site, &program_data);
         let fake = Rc::new(FakeScheduler::default());
-        env.scheduler = Some(fake.clone());
+        env.scheduler = given(fake.clone());
         let mut out = Vec::new();
         let err = run(
             ["prro-updater", "probe", "scheduler", "--wait-seconds", "5"],
@@ -1357,10 +1452,17 @@ mod tests {
     }
 
     /// Off Windows there is no scheduler implementation yet: said, exit 1, nothing touched.
+    /// (The Linux layout and the Linux platform's own scheduler, given explicitly: it is
+    /// `Unsupported` whatever PC runs the test. Not on Windows, where the Linux layout's state
+    /// folder is not an absolute path.)
+    #[cfg(not(windows))]
     #[test]
     fn probe_scheduler_is_not_supported_off_windows_yet() {
         let site = Site::new();
-        let env = site.env();
+        let mut env = site.env();
+        env.scheduler = Rc::new(|dir: &Path| -> Rc<dyn Scheduler> {
+            Rc::from(this_platform(Os::Linux, &|_: &str| None, dir))
+        });
         let mut out = Vec::new();
         let err = run(["prro-updater", "probe", "scheduler"], &env, &mut out).unwrap_err();
         assert_eq!(
@@ -1402,7 +1504,7 @@ mod tests {
         // The ends of the range are taken.
         let fake = Rc::new(FakeScheduler::default());
         let mut env = env;
-        env.scheduler = Some(fake);
+        env.scheduler = given(fake);
         for wait in ["5", "600"] {
             let mut out = Vec::new();
             let err = run(

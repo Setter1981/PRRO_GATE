@@ -52,6 +52,8 @@ impl Pc {
             .arg(self.base.join("config.json"))
             .args(words)
             .env("PRRO_TEST_RELEASE_ROOT", self.root_value())
+            // Whatever a run reads of the platform's folders is this test's (Windows).
+            .env("ProgramData", self.base.join("program-data"))
             .output()
             .unwrap()
     }
@@ -170,17 +172,22 @@ fn a_usage_mistake_exits_2() {
 }
 
 /// `probe-mark` with a nonce that is not 32 lowercase hex digits: a usage error before
-/// anything is written (on every platform; the probe folder is not even looked at).
+/// anything is written (on every platform; the probe folder is not even looked at — and on
+/// Windows the program's `ProgramData` is this test's temporary folder all the same).
 #[test]
 fn probe_mark_refuses_a_nonce_that_could_name_another_file() {
+    let pc = Pc::new();
+    let program_data = pc.base.join("program-data");
     for nonce in ["..\\..\\x", "0123456789abcdef0123456789abc/de", "ABC"] {
         let out = Command::new(PROGRAM)
             .args(["probe-mark", "--nonce", nonce])
+            .env("ProgramData", &program_data)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{nonce}");
         assert!(out.stdout.is_empty());
     }
+    assert!(!program_data.exists(), "nothing written");
 }
 
 /// Off Windows the scheduler probe says it is not supported yet: every line, exit 1, and
