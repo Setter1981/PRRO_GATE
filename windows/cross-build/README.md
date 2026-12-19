@@ -18,6 +18,7 @@ Everything a released program is built from is in this checkout: these scripts, 
 |------|------|
 | `build-one.sh` | one program for one platform → a stripped `.exe` (vista32: with the stand-ins and the import check) |
 | `build-kit.sh` | the whole set, both platforms, from the checkout's commit, with `VERSION.txt`; the list of programs is `PROGRAMS` at its top |
+| `check-vista-imports.sh` | the import check of a vista32 `.exe` (below); run by `build-one.sh`, usable on any program |
 | `common.sh` | sourced by both: the checkout, the toolchain, cargo |
 | `vista-shim/shim.c` | the stand-ins (below) |
 | `vista-shim/stress/` | the lock stress program for the `TryAcquireSRWLockExclusive` stand-in |
@@ -121,10 +122,11 @@ for each fallback.
 ### The import check
 
 After each vista32 build the stripped program's import table (`i686-w64-mingw32-objdump -p`)
-is searched for `TryAcquireSRWLockExclusive|K32GetProcessMemoryInfo|WSASocketW|FindFirstFileExW`.
-The count must be 0 — those names must come from the stand-ins, not from Windows. A non-zero
-count fails `build-one.sh` (and with it the kit), and the program is not left at its output
-path.
+is searched for `TryAcquireSRWLockExclusive|K32GetProcessMemoryInfo|WSASocketW|FindFirstFileExW`
+(`check-vista-imports.sh`). The count must be 0 — those names must come from the stand-ins, not
+from Windows. A non-zero count, or an import table that cannot be read, fails `build-one.sh`
+(and with it the kit), and the program is not left at its output path. The same script checks
+any `.exe` by hand: `bash windows/cross-build/check-vista-imports.sh <program.exe>...`.
 
 ### What was proven on a real Vista, and what was not
 

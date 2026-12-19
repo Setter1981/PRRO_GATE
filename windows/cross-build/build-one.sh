@@ -119,24 +119,11 @@ built="$target_dir/$triple/$profile/$bin.exe"
 "$strip_tool" -o "$out.tmp" "$built"
 
 if [ "$platform" = vista32 ]; then
-    # The names Vista lacks (TryAcquireSRWLockExclusive, K32GetProcessMemoryInfo) or treats
-    # differently (WSASocketW, FindFirstFileExW) must come from the stand-ins, not from Windows.
-    vista_names='TryAcquireSRWLockExclusive|K32GetProcessMemoryInfo|WSASocketW|FindFirstFileExW'
-    imports="$("$objdump" -p "$out.tmp")" || {
+    # The names Vista lacks or treats differently must come from the stand-ins, not Windows.
+    PRRO_OBJDUMP="$objdump" bash "$here/check-vista-imports.sh" "$out.tmp" || {
         rm -f "$out.tmp"
-        die "$objdump could not read $out.tmp"
+        die "$bin.exe failed the import check: the stand-ins were not linked in front"
     }
-    if ! printf '%s\n' "$imports" | grep -q 'DLL Name:'; then
-        rm -f "$out.tmp"
-        die "no import table read from $out.tmp"
-    fi
-    count="$(printf '%s\n' "$imports" | grep -c -E "$vista_names" || true)"
-    echo "== imports that Vista lacks or treats differently: $count"
-    if [ "$count" != 0 ]; then
-        printf '%s\n' "$imports" | grep -E "$vista_names" >&2 || true
-        rm -f "$out.tmp"
-        die "$bin.exe imports $count of them from Windows: the stand-ins were not linked in front"
-    fi
 fi
 
 mv -f "$out.tmp" "$out"
