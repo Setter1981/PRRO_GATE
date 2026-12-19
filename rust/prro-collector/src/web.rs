@@ -758,7 +758,7 @@ async fn installation_body(
     .bind(id)
     .fetch_all(&st.pool)
     .await?;
-    let rows: Vec<Vec<String>> = nights
+    let night_rows: Vec<Vec<String>> = nights
         .iter()
         .map(|r| {
             let known = n(r, 6) != 0;
@@ -788,7 +788,7 @@ async fn installation_body(
         })
         .collect();
     b.push_str("<h2>Зміни, відкриті о 00:00</h2>");
-    b.push_str(&table(&["Ніч", "Каса", "Стан", "Відкрита з"], &rows));
+    b.push_str(&table(&["Ніч", "Каса", "Стан", "Відкрита з"], &night_rows));
 
     b.push_str("<h2>Проблеми</h2>");
     b.push_str(&table(
