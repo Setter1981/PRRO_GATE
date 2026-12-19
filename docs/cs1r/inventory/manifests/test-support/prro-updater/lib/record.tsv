@@ -1,4 +1,5 @@
 test-support	prro-updater	prro-updater	record::tests::a_file_name_is_id_dot_instance_dot_json	false
+test-support	prro-updater	prro-updater	record::tests::a_missing_records_folder_is_no_records_an_unlistable_one_is_an_error	false
 test-support	prro-updater	prro-updater	record::tests::a_record_managed_elsewhere_needs_no_known_unit_type	false
 test-support	prro-updater	prro-updater	record::tests::a_record_of_a_newer_schema_is_refused_unread	false
 test-support	prro-updater	prro-updater	record::tests::a_record_round_trips_through_its_file	false
