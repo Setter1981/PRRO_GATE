@@ -1879,8 +1879,8 @@ mod tests {
 
     // ─── the second signature (design §12.2) — release R: OBSERVED and reported, never
     // required. Each test name says what "required" (release R+1) will do in its case: the
-    // `__required_refuses_it` ones are where the decision flips; until then every release
-    // here is staged exactly as without the second file. ───
+    // `_where_required_will_refuse` ones are where the decision flips; until then every
+    // release here is staged exactly as without the second file. ───
 
     use crate::update::manifest::TrustRoot;
     use wiremock::ResponseTemplate;
@@ -2026,7 +2026,7 @@ mod tests {
     /// A in `.sig`, B in `.sig2`: staged as before, reported "enough" (and audited once, as
     /// information). Required: accepted as well.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_file_by_another_root_key_is_reported_enough__required_accepts_it_too() {
+    async fn another_root_keys_line_is_reported_enough_where_required_will_accept() {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
@@ -2077,7 +2077,7 @@ mod tests {
     /// No `.sig2` at the source: staged as before, reported "missing", audited as a warning.
     /// Required: refused (`second signature missing`).
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_a_second_file_the_release_is_reported_missing__required_refuses_it() {
+    async fn no_second_file_is_reported_missing_where_required_will_refuse() {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
@@ -2098,7 +2098,7 @@ mod tests {
     /// A malformed `.sig2` (a known algorithm's line that is not 128 hex digits; a file over
     /// 64 KiB): staged as before, reported refused with the reason. Required: refused.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_malformed_second_file_is_reported_refused__required_refuses_it() {
+    async fn a_malformed_second_file_is_reported_refused_where_required_will_refuse() {
         for (second, says) in [
             (
                 "ed25519 00\n".to_string(),
@@ -2125,7 +2125,7 @@ mod tests {
     /// A again in `.sig2` (the same key twice), or a key outside the root: staged as before,
     /// reported "not enough: 1". Required: refused (`not enough signatures`).
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_same_key_twice_is_reported_not_enough_1__required_refuses_it() {
+    async fn the_same_key_twice_is_reported_not_enough_1_where_required_will_refuse() {
         let stranger = crate::update::manifest::generate_key_pair().unwrap();
         for by in ["A again", "a stranger"] {
             let server = wiremock::MockServer::start().await;
@@ -2157,7 +2157,7 @@ mod tests {
     /// check's own result never names the second file (it is not taken for a failure of the
     /// update source). Required: refused.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_file_that_fails_or_hangs_changes_nothing__required_refuses_it() {
+    async fn a_failing_or_hanging_second_file_changes_nothing_where_required_will_refuse() {
         for (name, second) in [
             ("none", None),
             ("failing", Some(ResponseTemplate::new(500))),
