@@ -111,7 +111,10 @@ fn execution_levels(bytes: &[u8]) -> Vec<String> {
     const ELEMENT: &[u8] = b"requestedExecutionLevel";
     let mut levels = Vec::new();
     let mut at = 0;
-    while let Some(found) = bytes[at..].windows(ELEMENT.len()).position(|w| w == ELEMENT) {
+    while let Some(found) = bytes[at..]
+        .windows(ELEMENT.len())
+        .position(|w| w == ELEMENT)
+    {
         at += found + ELEMENT.len();
         let rest = &bytes[at..];
         let end = rest.iter().take(256).position(|&b| b == b'>');
@@ -132,8 +135,16 @@ fn execution_levels(bytes: &[u8]) -> Vec<String> {
 #[test]
 fn the_windows_manifest_asks_for_no_elevation_and_nothing_else() {
     assert_eq!(execution_levels(APP_MANIFEST.as_bytes()), ["asInvoker"]);
-    assert!(APP_MANIFEST.contains(r#"uiAccess="false""#), "{APP_MANIFEST}");
-    for absent in ["compatibility", "windowsSettings", "dependency", "assemblyIdentity"] {
+    assert!(
+        APP_MANIFEST.contains(r#"uiAccess="false""#),
+        "{APP_MANIFEST}"
+    );
+    for absent in [
+        "compatibility",
+        "windowsSettings",
+        "dependency",
+        "assemblyIdentity",
+    ] {
         assert!(!APP_MANIFEST.contains(absent), "{absent} in {APP_MANIFEST}");
     }
 }
