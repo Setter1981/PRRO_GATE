@@ -2026,6 +2026,20 @@ async fn a_rolled_back_release_is_not_taken_again() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let (stand, _) = swapped_stand().await;
+    // Backups of four earlier installs: the rollback that ends prunes them to three of each
+    // database — never the set it restored.
+    let backups = stand.layout.backups_dir();
+    for i in 1..=4 {
+        for kind in ["main", "secure"] {
+            std::fs::write(
+                backups.join(format!(
+                    "pre-update-0.0.{i}-{kind}-2025010{i}-000000-0a1b2c3d.db"
+                )),
+                "an earlier install's backup",
+            )
+            .unwrap();
+        }
+    }
     for attempt in 1..=apply::MAX_START_ATTEMPTS {
         assert_eq!(
             start(&stand).await,
@@ -2036,6 +2050,12 @@ async fn a_rolled_back_release_is_not_taken_again() {
     assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
     let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
     assert_eq!(st.phase, Phase::RolledBack);
+    let left = files_in(&backups);
+    assert_eq!(left.len(), 6, "{left:?}");
+    for named in [st.backup_main.clone(), st.backup_secure.clone()] {
+        let named = named.expect("the restored set");
+        assert!(named.exists(), "{} was removed", named.display());
+    }
     let package_hash = prro::update::manifest::to_hex(&sha256_file(&gateway()).unwrap());
     let failed = st
         .failed_package
