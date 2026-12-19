@@ -719,6 +719,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "embed-manifest"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba92c8f4591bf29f89716b45e5f5f56577adbb81426e5620c6e994da7c88bb7a"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2295,6 +2301,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
+ "embed-manifest",
  "prro-release-trust",
  "serde",
  "serde_json",

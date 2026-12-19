@@ -1,3 +1,4 @@
 test-support	prro-updater	prro-updater::cli	a_usage_mistake_exits_2	false
 test-support	prro-updater	prro-updater::cli	register_status_and_forget_as_a_person_runs_them	false
+test-support	prro-updater	prro-updater::cli	the_windows_manifest_asks_for_no_elevation_and_nothing_else	false
 test-support	prro-updater	prro-updater::cli	version_names_the_number_and_the_target	false
