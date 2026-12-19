@@ -29,7 +29,7 @@ see [Serial mode](#serial-mode-a-register-on-a-com-port).
 | Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. The writer shares no lock with the forwarding threads (only the channel and atomic counters). Tested with a writer that takes 1 s at each file write, a writer hung at its file write, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
 | No password on disk | In the spool only (the device gets the real bytes): the cashier login `UPAS<10-character password><cashier>` with the 10 password bytes as `*`; the system key `SVSL<mode>[<password>]` with its WHOLE payload as `*` (the driver's parser guesses a 4-character password after the mode and nothing in the repository confirms where it ends); and ALWAYS the two bytes after such a frame's end — its CRC (a 16-bit CRC over a short password gives the password back), or, in a connection without CRC, the next frame's first two bytes. The scanner does not guess whether CRC is on; it still reads the bytes it hides, so a login that starts right there is hidden too. The frame's length byte stays, so the frame still reads (as `redacted`). Works when a command, its password or what follows is split across reads at any byte. |
 | The listener recovers | 10 failed accepts in a row close the listening socket and bind it again (`listener_reset`); while it cannot be bound the tap retries every 2 s and the heartbeat says `listening: null` with the reason. |
-| Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
+| Spool survives a crash | One write per line; nothing is held in the process but the writer's one run of small reads it is merging (see [The spool](#the-spool)): a crash loses at most that run — at most 4096 bytes, its last read not older than about 20 ms — and the line being written. `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
 | Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
 | Serial mode | Every line above holds there too, with ports for sockets; what differs is in [Serial mode](#serial-mode-a-register-on-a-com-port). |
 
@@ -121,6 +121,7 @@ events. `--json`: one object per line with the same fields. What a serial exchan
 
 ```json
 {"v":1,"ts":"2026-12-13T10:30:15.123+02:00","conn":5,"n":17,"dir":"c2d","hex":"fd55504153…"}
+{"v":1,"ts":"2026-12-13T10:30:15.130+02:00","conn":5,"n":18,"dir":"d2c","hex":"fd444f4e…","reads":3,"ts_last":"2026-12-13T10:30:15.134+02:00"}
 {"v":1,"ts":"2026-12-13T10:30:15.120+02:00","conn":5,"ev":"open","detail":{"peer":"127.0.0.1:50123","device":"192.168.1.50:9100"}}
 ```
 
@@ -130,9 +131,22 @@ events. `--json`: one object per line with the same fields. What a serial exchan
 - `n`: the read's number within the connection, both directions together, from 0, in the order
   the reads happened (a request's reads always come before the answer's). Lines of one
   connection can stand a few places out of `n` order in the file; `n` is the order.
-- `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of ONE read, as
-  forwarded (passwords and their CRC hidden). A read that could not be passed on (the other side's socket
+- `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of the line's read(s), as
+  forwarded (passwords and their CRC hidden — on the forwarding thread, before the writer sees
+  them). A read that could not be passed on (the other side's socket
   failed) is not recorded: its `n` is skipped and the `close` event says which side failed.
+- **Merged reads** (the second line above). The writer — never the forwarding threads — joins
+  consecutive reads into one line when each is the same connection and direction, the very
+  next `n`, read at most 20 ms after the one before (not before it), for the same day file, and
+  the line stays within 4096 bytes. Anything else (the other direction, a hole in `n`, a longer
+  pause, any event) writes the run out first, so the file's order is kept. A merged line has the
+  `ts` and `n` of its first read, `hex` of all its reads one after the other, and two more
+  fields: `reads` (how many, at least 2: it holds reads `n` .. `n + reads - 1`) and `ts_last`
+  (the last one's time). A line of one read is exactly as before. Putting a stream back
+  together from `hex` in `n` order gives the same bytes either way; `frames` and the mirror
+  count a merged line as its `reads` numbers when they look for holes, and date a frame it
+  completes by `ts_last`. The run is written as soon as the queue has been quiet for 20 ms, at
+  the stop and when recording ends. `records_written` counts lines.
 - Events: `start`, `stop` (`conn` 0: the tap's own), `open`, `close` (`detail.reason`:
   `client_closed`, `device_closed`, `client_error`, `device_error`, `stop`, `tap_error`; the
   bytes each way; `closed_after_grace`), `device_unreachable`, `refused_second_client`.
@@ -325,6 +339,10 @@ the wire), so they stand in order:
 
 - `c2d` = from the library's end (COM11) to the register (COM1); `d2c` the other way. `ts` is
   taken when the bytes were read.
+- A real COM port hands the bytes over a few at a time (the first run against a register,
+  2026-12-19: 1–4 bytes a read, so one line per read made a 54 KB answer some 14 000 lines,
+  1.3 MB): that is why the writer merges consecutive reads into one line ([The spool](#the-spool),
+  "Merged reads"); the bytes, their order and their numbering are unchanged.
 - Link events: `ports_open` (each side's lines, the outputs set from them, stale bytes thrown
   away), `lines` (`side`, the four input lines, `set`: the other port's DTR/RTS, or `null` when
   only DCD or RING changed), `line_error` (`breaks`, `parity`, `framing`, `overrun`), `open` /

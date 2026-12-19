@@ -488,3 +488,125 @@ fn numbered_events_stand_among_the_frames_and_are_no_hole() {
         ]
     );
 }
+
+/// An exchange read one byte at a time (as a real COM port hands it over), hidden as the
+/// forwarding threads hide it, every read 1 ms after the one before; one read lost between the
+/// register's last two answers; a `close` at the end.
+fn one_byte_reads() -> Vec<maria304_tap::spool::Item> {
+    use maria304_tap::spool::Item;
+    use std::time::{Duration, SystemTime};
+
+    let base = SystemTime::UNIX_EPOCH + Duration::from_millis(1_765_620_015_123);
+    let parts = [
+        (Dir::C2d, frame(b"CSIN1", false)),
+        (Dir::D2c, frame(b"DONE", true)),
+        (Dir::C2d, frame(b"UPAS0123456789Cashier", true)),
+        (Dir::D2c, frame(b"DONE", true)),
+        (Dir::C2d, frame(b"PREP1", true)),
+        (Dir::D2c, frame(b"DONE", true)),
+        (Dir::D2c, frame(b"SOFTBLOCK", true)),
+    ];
+    let mut redactors = [Redactor::new(), Redactor::new()];
+    let mut items = Vec::new();
+    let mut n = 0u64;
+    for (index, (dir, bytes)) in parts.iter().enumerate() {
+        if index == 6 {
+            // A read the spool lost: the two answers around it must not join.
+            n += 1;
+        }
+        for &byte in bytes {
+            let mut copy = vec![byte];
+            redactors[usize::from(*dir == Dir::D2c)].redact(&mut copy);
+            items.push(Item::Bytes {
+                conn: 9,
+                n,
+                dir: *dir,
+                at: base + Duration::from_millis(n),
+                bytes: copy,
+            });
+            n += 1;
+        }
+    }
+    items.push(Item::Event {
+        conn: 9,
+        n: None,
+        at: base + Duration::from_millis(n),
+        ev: "close",
+        detail: serde_json::json!({"reason": "client_closed"}),
+    });
+    items
+}
+
+#[test]
+fn a_merged_spool_reads_back_exactly_as_one_line_per_read() {
+    use maria304_tap::spool::{line, Merger};
+
+    let place = tempfile::tempdir().unwrap();
+    let per_read = place.path().join("per-read.jsonl");
+    let merged = place.path().join("merged.jsonl");
+    let per_read_text: String = one_byte_reads().iter().map(line).collect();
+    let mut merger = Merger::default();
+    let mut merged_text = String::new();
+    for item in one_byte_reads() {
+        for item in merger.push(item).iter().flatten() {
+            merged_text += &line(item);
+        }
+    }
+    merged_text.extend(merger.take().as_ref().map(line));
+    std::fs::write(&per_read, &per_read_text).unwrap();
+    std::fs::write(&merged, &merged_text).unwrap();
+    // Each frame is one run — the two answers around the lost read too: the numbering breaks
+    // there — and the event one line.
+    assert_eq!(merged_text.lines().count(), 8, "{merged_text}");
+    assert_eq!(per_read_text.lines().count(), 86);
+    // The password, split over 26 one-byte reads, stays hidden in the merged line.
+    assert!(merged_text.contains(&format!("\"hex\":\"{}", hex(b"\xFDUPAS**********"))));
+    assert!(!merged_text.contains(&hex(b"0123456789")));
+
+    // The bytes, put back together in `n` order, are the same.
+    let values = |text: &str| -> Vec<Value> {
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    for dir in ["c2d", "d2c"] {
+        assert!(
+            common::reassemble(&values(&merged_text), 9, dir)
+                == common::reassemble(&values(&per_read_text), 9, dir),
+            "{dir}"
+        );
+    }
+
+    // The reader gives the very same lines — the frames, the one hole, the times and numbers
+    // of the reads that completed them (each frame ends where its run does).
+    let one = read_files(&[per_read]).unwrap();
+    let joined = read_files(&[merged]).unwrap();
+    assert_eq!(joined.unreadable_lines, 0);
+    assert_eq!(joined.lines, one.lines);
+    let summary: Vec<String> = joined
+        .lines
+        .iter()
+        .map(|line| match &line.entry {
+            Entry::Event { ev, .. } => format!("event {ev}"),
+            Entry::Gap { missing } => format!("gap {missing}"),
+            entry => {
+                let (dir, text, crc) = frame_of(entry).expect("only frames");
+                format!("{} {text} {}", dir.as_str(), crc.as_str())
+            }
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            "c2d CSIN1 none",
+            "d2c DONE ok",
+            "c2d UPAS**********Cashier redacted",
+            "d2c DONE ok",
+            "c2d PREP1 ok",
+            "d2c DONE ok",
+            "gap 1",
+            "d2c SOFTBLOCK ok",
+            "event close",
+        ]
+    );
+}

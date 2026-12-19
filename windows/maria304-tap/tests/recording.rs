@@ -4,11 +4,15 @@
 mod common;
 
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
-use maria304_tap::spool::WriterHooks;
+use maria304_tap::heartbeat::Stats;
+use maria304_tap::redact::Redactor;
+use maria304_tap::spool::{self, line, unhex, Dir, Item, Merger, WriterHooks, MERGE_MAX_BYTES};
 use maria304_tap::tap::Hooks;
+use serde_json::Value;
 
 /// What the DLL sends around a login: `CSIN1`, `SYNC`, `UPAS` with the password and the
 /// cashier, then the system key with its password (`SVSL`), all with CRCs.
@@ -101,6 +105,145 @@ fn the_passwords_are_in_no_spool_file_when_frames_are_read_whole() {
         }
     }
     assert!(files >= 2, "the spool file and the heartbeat");
+}
+
+/// A fixed instant for records made by hand: what the writer merges follows from their times.
+fn at(ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(1_765_620_015_123 + ms)
+}
+
+fn read(conn: u64, n: u64, dir: Dir, at: SystemTime, bytes: &[u8]) -> Item {
+    Item::Bytes {
+        conn,
+        n,
+        dir,
+        at,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// How many reads the spool lines hold (a merged line holds `reads`).
+fn reads_on_disk(lines: &[Value]) -> u64 {
+    lines
+        .iter()
+        .filter(|l| l.get("hex").is_some())
+        .map(|l| l.get("reads").map_or(1, |k| k.as_u64().unwrap()))
+        .sum()
+}
+
+#[test]
+fn a_password_split_over_one_byte_reads_stays_hidden_in_the_merged_line() {
+    // As the forwarding thread does it: each read hidden on its own by the direction's one
+    // scanner, BEFORE it is offered — the writer's merger only joins bytes already hidden.
+    let stream = login().concat();
+    let mut redactor = Redactor::new();
+    let mut merger = Merger::default();
+    let mut lines = Vec::new();
+    for (n, byte) in (0u64..).zip(&stream) {
+        let mut copy = vec![*byte];
+        redactor.redact(&mut copy);
+        let item = read(3, n, Dir::C2d, at(n), &copy);
+        lines.extend(merger.push(item).iter().flatten().map(line));
+    }
+    lines.extend(merger.take().as_ref().map(line));
+    assert_eq!(lines.len(), 1, "one merged line: {lines:?}");
+    let value: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(value["reads"], stream.len());
+    let bytes = unhex(value["hex"].as_str().unwrap()).unwrap();
+    assert!(bytes == spool_view(&login()));
+    for secret in SECRETS {
+        let shown = String::from_utf8_lossy(secret);
+        assert!(!contains(&bytes, secret), "{shown} in the merged line");
+        assert!(!lines[0].contains(&spool::hex(secret)), "{shown} as hex");
+        assert!(!lines[0].contains(&*shown), "{shown} as text");
+    }
+}
+
+#[test]
+fn a_burst_of_one_byte_reads_is_written_as_a_few_lines_that_give_the_bytes_back() {
+    let place = tempfile::tempdir().unwrap();
+    let stats = Arc::new(Stats::default());
+    let (recorder, writer) = spool::start(
+        place.path().to_path_buf(),
+        20_000,
+        Arc::clone(&stats),
+        WriterHooks::default(),
+    )
+    .unwrap();
+    // 10 000 one-byte reads a millisecond apart, as a COM port hands a long answer over.
+    let bytes = Rng::new(11).bytes(10_000);
+    for (n, byte) in (0u64..).zip(&bytes) {
+        recorder.offer(read(4, n, Dir::D2c, at(n), &[*byte]));
+    }
+    assert!(writer.finish(DEADLINE), "the writer stops");
+    let lines = spool_lines(place.path());
+    // Three full-or-less runs of 4096; a few more only if the writer saw the queue quiet for
+    // 20 ms while the reads were being offered.
+    assert!((3..50).contains(&lines.len()), "{} lines", lines.len());
+    assert_eq!(stats.snapshot().records_written, lines.len() as u64);
+    assert_eq!(stats.snapshot().records_dropped, 0);
+    assert!(reassemble(&lines, 4, "d2c") == bytes);
+    // Every read is in exactly one line, numbered on without a hole, no line over the cap.
+    let mut sorted: Vec<&Value> = lines.iter().collect();
+    sorted.sort_by_key(|l| l["n"].as_u64().unwrap());
+    let mut next = 0;
+    for l in sorted {
+        assert_eq!(l["n"], next);
+        next += l.get("reads").map_or(1, |k| k.as_u64().unwrap());
+        assert!(l["hex"].as_str().unwrap().len() / 2 <= MERGE_MAX_BYTES);
+    }
+    assert_eq!(next, 10_000);
+}
+
+#[test]
+fn a_run_held_back_reaches_the_disk_soon_without_another_record() {
+    let place = tempfile::tempdir().unwrap();
+    let stats = Arc::new(Stats::default());
+    let (recorder, writer) = spool::start(
+        place.path().to_path_buf(),
+        16,
+        Arc::clone(&stats),
+        WriterHooks::default(),
+    )
+    .unwrap();
+    for n in 0..3 {
+        recorder.offer(read(4, n, Dir::C2d, at(n), b"z"));
+    }
+    // No further record, no stop, the queue still open: the writer writes the run out once the
+    // queue has been quiet for 20 ms.
+    wait_until("the reads are on disk", Duration::from_secs(2), || {
+        reassemble(&spool_lines(place.path()), 4, "c2d") == b"zzz"
+    });
+    drop(recorder);
+    assert!(writer.finish(DEADLINE));
+}
+
+#[test]
+fn a_writer_that_panics_counts_the_run_it_held_back_as_lost() {
+    let place = tempfile::tempdir().unwrap();
+    let stats = Arc::new(Stats::default());
+    let hooks = WriterHooks {
+        panic_on_item: Some(3),
+        ..WriterHooks::default()
+    };
+    let (recorder, writer) =
+        spool::start(place.path().to_path_buf(), 16, Arc::clone(&stats), hooks).unwrap();
+    for n in 0..3 {
+        recorder.offer(read(4, n, Dir::C2d, at(n), b"z"));
+    }
+    wait_until("the panic is recorded", DEADLINE, || {
+        stats
+            .snapshot()
+            .errors
+            .iter()
+            .any(|e| e.kind == "writer_panicked")
+    });
+    assert!(writer.finish(DEADLINE));
+    let on_disk = reads_on_disk(&spool_lines(place.path()));
+    let dropped = stats.snapshot().records_dropped;
+    // The third record is lost in hand. The first two are on disk — or held back in the run
+    // when the writer died, and then that line is counted lost too.
+    assert_eq!(dropped, if on_disk < 2 { 2 } else { 1 }, "on disk: {on_disk}");
 }
 
 #[test]

@@ -5,24 +5,44 @@
 //! (counted in `records_dropped`), never the bytes, which were already forwarded.
 //!
 //! The writer appends one JSON line per record to `frames-YYYYMMDD.jsonl` (the LOCAL date of
-//! the record's own timestamp), each line in a single write — no buffering in the process, so
-//! a crash loses at most the line being written — and `fsync`s at most once a second (a power
-//! loss can lose what the OS had not written out yet: at most about a second). A line that
-//! cannot be written is dropped and counted; after a failure the file is tried again at most
-//! once a second. If the open file disappears from its folder it is opened again (folder
+//! the record's own timestamp), each line in a single write, and `fsync`s at most once a second
+//! (a power loss can lose what the OS had not written out yet: at most about a second). A line
+//! that cannot be written is dropped and counted; after a failure the file is tried again at
+//! most once a second. If the open file disappears from its folder it is opened again (folder
 //! re-created). A panic in the writer ends recording, not the process: the queue's receiver
 //! goes with it and every later offer counts as dropped.
+//!
+//! **Small reads are merged — by the writer only** ([`Merger`]; the forwarding threads offer
+//! every read as before). A real COM port hands the bytes over a few at a time (1–4 bytes a
+//! read): one line per read made a 54 KB answer some 14 000 lines, 23 times the traffic. So the
+//! writer holds back at most ONE run of reads and adds a read to it only when it is the same
+//! connection and direction, the very next `n`, read not before the run's last read and at most
+//! [`MERGE_GAP`] after it, for the same day file, and the run stays within [`MERGE_MAX_BYTES`].
+//! Anything else — another read, any event — writes the run out first, so the order in the file
+//! is kept. The run is written as soon as the queue has been quiet for `MERGE_GAP`, at the stop
+//! and when the queue closes. Nothing else is held in the process: a crash loses at most the
+//! pending run — at most 4096 bytes, its last read not older than about 20 ms (a steady stream
+//! of reads that all merge keeps one run open until it is full: 4096 bytes are some 0.4 s of a
+//! 115 200-baud line) — plus the line being written.
 //!
 //! Lines (`v` = 1):
 //!
 //! ```text
 //! {"v":1,"ts":"2026-12-13T10:30:15.123+02:00","conn":5,"n":17,"dir":"c2d","hex":"fd55504153…"}
+//! {"v":1,"ts":"2026-12-13T10:30:15.130+02:00","conn":5,"n":18,"dir":"d2c","hex":"fd444f4e…","reads":3,"ts_last":"2026-12-13T10:30:15.134+02:00"}
 //! {"v":1,"ts":"2026-12-13T10:30:15.120+02:00","conn":5,"ev":"open","detail":{…}}
 //! ```
 //!
-//! `hex` is the bytes of ONE read, as forwarded, except the cashier's password (see
-//! [`crate::redact`]). `n` counts the reads of one connection, both directions together, from
-//! 0, in the order they were read: a request's reads always have smaller `n` than the answer's.
+//! `hex` is the bytes as forwarded, except the cashier's password (see [`crate::redact`]: it is
+//! hidden on the forwarding thread, before the record is offered, so a merged line only joins
+//! bytes already hidden). A line of ONE read is that read, exactly as before merging existed. A
+//! merged line has the `ts` and `n` of its first read, `hex` of all its reads one after the
+//! other, and two more fields: `reads` (how many, at least 2: the line holds reads `n` ..
+//! `n + reads - 1`) and `ts_last` (the time of the last one). A reader that puts a stream
+//! together from `hex` in `n` order gets the same bytes either way; one that looks for holes in
+//! `n` must count a line as `reads` numbers. `n` counts the reads of one connection, both
+//! directions together, from 0, in the order they were read: a request's reads always have
+//! smaller `n` than the answer's.
 //! Lines of one connection can stand a few places out of `n` order in the file (the two
 //! directions' threads race to the queue); `n` is the order. `conn` numbers the clients that
 //! connected, refused ones included, and continues from the spool's newest file after a
@@ -65,6 +85,12 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(1);
 /// How often the writer wakes up when idle (sync, stop, vanished-file check).
 const TICK: Duration = Duration::from_millis(200);
+/// A read at most this long after the held-back run's last read joins the run ([`Merger`]);
+/// the writer also waits no longer than this for one before writing the run out.
+pub const MERGE_GAP: Duration = Duration::from_millis(20);
+/// A merged line holds at most this many bytes. (A single read longer than that is written
+/// whole, alone.)
+pub const MERGE_MAX_BYTES: usize = 4096;
 
 /// Which way the bytes went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,6 +126,22 @@ pub enum Item {
         n: u64,
         dir: Dir,
         at: SystemTime,
+        bytes: Vec<u8>,
+    },
+    /// Consecutive reads of one direction written as one line — made by the writer's
+    /// [`Merger`], never by the forwarding threads.
+    Reads {
+        conn: u64,
+        /// The first read's number: the line holds reads `n` .. `n + reads - 1`.
+        n: u64,
+        dir: Dir,
+        /// The first read's time.
+        at: SystemTime,
+        /// The last read's time.
+        last_at: SystemTime,
+        /// How many reads (at least 2).
+        reads: u64,
+        /// Their bytes, one read after the other.
         bytes: Vec<u8>,
     },
     Event {
@@ -144,6 +186,21 @@ pub fn line(item: &Item) -> String {
             dir.as_str(),
             hex(bytes)
         ),
+        Item::Reads {
+            conn,
+            n,
+            dir,
+            at,
+            last_at,
+            reads,
+            bytes,
+        } => format!(
+            "{{\"v\":{LINE_VERSION},\"ts\":\"{}\",\"conn\":{conn},\"n\":{n},\"dir\":\"{}\",\"hex\":\"{}\",\"reads\":{reads},\"ts_last\":\"{}\"}}\n",
+            timestamp(*at),
+            dir.as_str(),
+            hex(bytes),
+            timestamp(*last_at)
+        ),
         Item::Event {
             conn,
             n,
@@ -161,7 +218,120 @@ pub fn line(item: &Item) -> String {
 
 fn item_time(item: &Item) -> SystemTime {
     match item {
-        Item::Bytes { at, .. } | Item::Event { at, .. } => *at,
+        Item::Bytes { at, .. } | Item::Reads { at, .. } | Item::Event { at, .. } => *at,
+    }
+}
+
+/// The run of reads the writer holds back.
+#[derive(Debug)]
+struct Run {
+    conn: u64,
+    /// The first read's number.
+    n: u64,
+    /// The last read's number.
+    last_n: u64,
+    dir: Dir,
+    /// The first read's time.
+    at: SystemTime,
+    /// The last read's time.
+    last_at: SystemTime,
+    /// The day file of the first read; every read of the run belongs in it.
+    file: String,
+    bytes: Vec<u8>,
+}
+
+impl Run {
+    /// Does a read with these properties join this run?
+    fn takes(&self, conn: u64, n: u64, dir: Dir, at: SystemTime, len: usize) -> bool {
+        conn == self.conn
+            && dir == self.dir
+            && self.last_n.checked_add(1) == Some(n)
+            // Not before the last read (a clock set back), and at most `MERGE_GAP` after it.
+            && at
+                .duration_since(self.last_at)
+                .is_ok_and(|gap| gap <= MERGE_GAP)
+            && self.bytes.len() + len <= MERGE_MAX_BYTES
+            && file_name(at) == self.file
+    }
+
+    /// The line to write: a run of one read is that read, unchanged.
+    fn into_item(self) -> Item {
+        if self.last_n == self.n {
+            Item::Bytes {
+                conn: self.conn,
+                n: self.n,
+                dir: self.dir,
+                at: self.at,
+                bytes: self.bytes,
+            }
+        } else {
+            Item::Reads {
+                conn: self.conn,
+                n: self.n,
+                dir: self.dir,
+                at: self.at,
+                last_at: self.last_at,
+                reads: self.last_n - self.n + 1,
+                bytes: self.bytes,
+            }
+        }
+    }
+}
+
+/// The writer's merging of consecutive small reads into one line (see the module's notes).
+/// Pure — no I/O, no clock: what it does follows from the records alone. It holds at most one
+/// run of reads.
+#[derive(Debug, Default)]
+pub struct Merger {
+    pending: Option<Run>,
+}
+
+impl Merger {
+    /// Take `item`. Returns what is to be written now, in this order: the run held back, when
+    /// `item` does not join it; then `item` itself when it is not a read (an event is never
+    /// held back). A read that does not join the run becomes the run held back.
+    pub fn push(&mut self, item: Item) -> [Option<Item>; 2] {
+        match item {
+            Item::Bytes {
+                conn,
+                n,
+                dir,
+                at,
+                bytes,
+            } => {
+                if let Some(run) = &mut self.pending {
+                    if run.takes(conn, n, dir, at, bytes.len()) {
+                        run.bytes.extend_from_slice(&bytes);
+                        run.last_n = n;
+                        run.last_at = at;
+                        return [None, None];
+                    }
+                }
+                let before = self.take();
+                self.pending = Some(Run {
+                    conn,
+                    n,
+                    last_n: n,
+                    dir,
+                    at,
+                    last_at: at,
+                    file: file_name(at),
+                    bytes,
+                });
+                [before, None]
+            }
+            other => [self.take(), Some(other)],
+        }
+    }
+
+    /// The run held back, to be written now (the queue went quiet, the stop, the queue's end).
+    pub fn take(&mut self) -> Option<Item> {
+        self.pending.take().map(Run::into_item)
+    }
+
+    /// A run is held back.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
     }
 }
 
@@ -281,14 +451,17 @@ pub fn start(
         .name("spool-writer".to_owned())
         .spawn(move || {
             let stats = thread_stats;
+            // Outside the part that unwinds: after a panic, the run it held back is known.
+            let mut merger = Merger::default();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_loop(&rx, &dir, &stats, &thread_stop, &hooks);
+                write_loop(&rx, &dir, &stats, &thread_stop, &hooks, &mut merger);
             }));
             if let Err(payload) = result {
-                // Recording ends here; forwarding does not notice. The record in hand and
-                // whatever is still queued are lost — counted, as every later offer is.
+                // Recording ends here; forwarding does not notice. The record in hand, the run
+                // held back (one line) and whatever is still queued are lost — counted, as
+                // every later offer is.
                 thread_dead.store(true, Ordering::SeqCst);
-                let mut lost: u64 = 1;
+                let mut lost: u64 = 1 + u64::from(merger.is_pending());
                 while rx.try_recv().is_ok() {
                     lost += 1;
                 }
@@ -332,30 +505,52 @@ fn write_loop(
     stats: &Stats,
     stop: &AtomicBool,
     hooks: &WriterHooks,
+    merger: &mut Merger,
 ) {
     let mut out = DayFile::new(dir.to_path_buf(), hooks.clone());
     let mut handled: u64 = 0;
-    let mut handle = |item: Item, out: &mut DayFile| {
+    let mut handle = |item: Item, merger: &mut Merger, out: &mut DayFile| {
         handled += 1;
         if hooks.panic_on_item == Some(handled) {
             panic!("test hook: writer panics on record {handled}");
         }
-        out.append(&file_name(item_time(&item)), line(&item).as_bytes(), stats);
+        for item in merger.push(item).into_iter().flatten() {
+            write_item(&item, out, stats);
+        }
     };
     loop {
-        match rx.recv_timeout(TICK) {
-            Ok(item) => handle(item, &mut out),
-            Err(RecvTimeoutError::Timeout) => out.tick(stats),
+        // A run held back is written once the queue has been quiet for `MERGE_GAP`.
+        let wait = if merger.is_pending() { MERGE_GAP } else { TICK };
+        match rx.recv_timeout(wait) {
+            Ok(item) => {
+                handle(item, merger, &mut out);
+                // Reads that join the run write nothing for a while: the sync and the look for
+                // the file must not wait for a quiet queue.
+                out.tick(stats);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(run) = merger.take() {
+                    write_item(&run, &mut out, stats);
+                }
+                out.tick(stats);
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if stop.load(Ordering::SeqCst) {
             while let Ok(item) = rx.try_recv() {
-                handle(item, &mut out);
+                handle(item, merger, &mut out);
             }
             break;
         }
     }
+    if let Some(run) = merger.take() {
+        write_item(&run, &mut out, stats);
+    }
     out.close();
+}
+
+fn write_item(item: &Item, out: &mut DayFile, stats: &Stats) {
+    out.append(&file_name(item_time(item)), line(item).as_bytes(), stats);
 }
 
 /// The open spool file and what the writer knows about it. Owned by the writer thread alone:
@@ -441,7 +636,8 @@ impl DayFile {
             gate.wait();
         }
         let (_, file) = self.open.as_mut().expect("opened above");
-        // One write per line: nothing is held back in the process.
+        // One write per line: no buffer here (the merger's one run is held before its line is
+        // made, never after).
         file.write_all(line)
     }
 
@@ -586,5 +782,254 @@ mod tests {
         let plain: Value = serde_json::from_str(&line(&event(None))).unwrap();
         assert!(plain.get("n").is_none());
         assert_eq!(plain["conn"], 3);
+    }
+
+    // ── The merger ──────────────────────────────────────────────────────────
+
+    const T0_MS: u64 = 1_765_620_015_123;
+
+    fn at(ms: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(T0_MS + ms)
+    }
+
+    fn read(conn: u64, n: u64, dir: Dir, at: SystemTime, bytes: &[u8]) -> Item {
+        Item::Bytes {
+            conn,
+            n,
+            dir,
+            at,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn event(conn: u64, at: SystemTime) -> Item {
+        Item::Event {
+            conn,
+            n: None,
+            at,
+            ev: "close",
+            detail: serde_json::json!({"reason": "client_closed"}),
+        }
+    }
+
+    /// The lines `items` become: what the merger gives back as they come, then the run it
+    /// still holds (the writer's stop).
+    fn lines_of(items: Vec<Item>) -> Vec<String> {
+        let mut merger = Merger::default();
+        let mut lines = Vec::new();
+        for item in items {
+            lines.extend(merger.push(item).iter().flatten().map(line));
+        }
+        lines.extend(merger.take().as_ref().map(line));
+        lines
+    }
+
+    fn parsed(lines: &[String]) -> Vec<Value> {
+        lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn two_reads_close_together_are_one_line_with_the_first_ts_and_the_last() {
+        let lines = lines_of(vec![
+            read(5, 17, Dir::C2d, at(0), &[0xFD]),
+            read(5, 18, Dir::C2d, at(7), &[b'U', b'P']),
+        ]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let value = &parsed(&lines)[0];
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["conn"], 5);
+        assert_eq!(value["n"], 17);
+        assert_eq!(value["dir"], "c2d");
+        assert_eq!(value["hex"], "fd5550");
+        assert_eq!(value["reads"], 2);
+        assert_eq!(value["ts"], timestamp(at(0)));
+        assert_eq!(value["ts_last"], timestamp(at(7)));
+        assert_ne!(timestamp(at(0)), timestamp(at(7)));
+        // The two fields come after the usual ones.
+        assert!(lines[0].ends_with(&format!(
+            ",\"hex\":\"fd5550\",\"reads\":2,\"ts_last\":\"{}\"}}\n",
+            timestamp(at(7))
+        )));
+    }
+
+    #[test]
+    fn a_single_read_is_written_exactly_as_before_merging() {
+        let lines = lines_of(vec![read(5, 17, Dir::C2d, at(0), &[0xFD, b'U'])]);
+        let before = format!(
+            "{{\"v\":1,\"ts\":\"{}\",\"conn\":5,\"n\":17,\"dir\":\"c2d\",\"hex\":\"fd55\"}}\n",
+            timestamp(at(0))
+        );
+        assert_eq!(lines, [before.clone()]);
+        assert_eq!(
+            line(&read(5, 17, Dir::C2d, at(0), &[0xFD, b'U'])),
+            before
+        );
+    }
+
+    #[test]
+    fn a_change_of_direction_starts_a_new_line() {
+        let lines = parsed(&lines_of(vec![
+            read(5, 0, Dir::C2d, at(0), b"Q"),
+            read(5, 1, Dir::D2c, at(1), b"A"),
+        ]));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["dir"], "c2d");
+        assert_eq!(lines[0]["hex"], "51");
+        assert_eq!(lines[1]["dir"], "d2c");
+        assert_eq!(lines[1]["hex"], "41");
+        assert!(lines.iter().all(|l| l.get("reads").is_none()));
+    }
+
+    #[test]
+    fn a_read_exactly_merge_gap_after_joins_one_a_millisecond_later_does_not() {
+        let gap = u64::try_from(MERGE_GAP.as_millis()).unwrap();
+        let exactly = lines_of(vec![
+            read(5, 0, Dir::D2c, at(0), b"a"),
+            read(5, 1, Dir::D2c, at(gap), b"b"),
+        ]);
+        assert_eq!(exactly.len(), 1, "{exactly:?}");
+        assert_eq!(parsed(&exactly)[0]["reads"], 2);
+        let later = lines_of(vec![
+            read(5, 0, Dir::D2c, at(0), b"a"),
+            read(5, 1, Dir::D2c, at(gap + 1), b"b"),
+        ]);
+        assert_eq!(later.len(), 2, "{later:?}");
+    }
+
+    #[test]
+    fn the_gap_is_counted_from_the_last_read_of_the_run() {
+        let step = u64::try_from(MERGE_GAP.as_millis()).unwrap();
+        // Each read MERGE_GAP after the one before: the run spans three gaps, still one line.
+        let lines = parsed(&lines_of(
+            (0..4)
+                .map(|i| read(5, i, Dir::D2c, at(i * step), &[0x30 + i as u8]))
+                .collect(),
+        ));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["reads"], 4);
+        assert_eq!(lines[0]["ts_last"], timestamp(at(3 * step)));
+    }
+
+    #[test]
+    fn a_read_whose_number_is_not_the_next_starts_a_new_line() {
+        for n in [2, 0, 1] {
+            let lines = lines_of(vec![
+                read(5, 1, Dir::C2d, at(0), b"a"),
+                read(5, n, Dir::C2d, at(1), b"b"),
+            ]);
+            assert_eq!(lines.len(), 2, "n {n}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_of_another_connection_starts_a_new_line() {
+        let lines = parsed(&lines_of(vec![
+            read(5, 3, Dir::C2d, at(0), b"a"),
+            read(6, 4, Dir::C2d, at(1), b"b"),
+        ]));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["conn"], 5);
+        assert_eq!(lines[1]["conn"], 6);
+    }
+
+    #[test]
+    fn an_event_writes_the_run_out_first_and_is_never_merged_across() {
+        let lines = parsed(&lines_of(vec![
+            read(5, 0, Dir::C2d, at(0), b"a"),
+            event(5, at(1)),
+            read(5, 1, Dir::C2d, at(2), b"b"),
+        ]));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["hex"], "61");
+        assert_eq!(lines[1]["ev"], "close");
+        assert_eq!(lines[2]["hex"], "62");
+        // And the event is written at once, not held.
+        let mut merger = Merger::default();
+        assert!(merger
+            .push(read(5, 0, Dir::C2d, at(0), b"a"))
+            .iter()
+            .all(Option::is_none));
+        let now = merger.push(event(5, at(1)));
+        assert!(matches!(now[0], Some(Item::Bytes { n: 0, .. })));
+        assert!(matches!(now[1], Some(Item::Event { .. })));
+        assert!(!merger.is_pending());
+    }
+
+    #[test]
+    fn a_run_never_grows_past_the_size_cap() {
+        let quarter = MERGE_MAX_BYTES / 4;
+        let lines = parsed(&lines_of(
+            (0..5)
+                .map(|i| read(5, i, Dir::D2c, at(i), &vec![i as u8; quarter]))
+                .collect(),
+        ));
+        // Four quarters fill a run exactly; the fifth starts the next.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["reads"], 4);
+        assert_eq!(
+            lines[0]["hex"].as_str().unwrap().len() / 2,
+            MERGE_MAX_BYTES
+        );
+        assert_eq!(lines[1]["n"], 4);
+        assert!(lines[1].get("reads").is_none());
+        // One byte too many never joins.
+        let lines = lines_of(vec![
+            read(5, 0, Dir::D2c, at(0), &vec![1; MERGE_MAX_BYTES]),
+            read(5, 1, Dir::D2c, at(1), &[2]),
+        ]);
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn a_read_timed_before_the_runs_last_one_starts_a_new_line() {
+        let lines = parsed(&lines_of(vec![
+            read(5, 0, Dir::C2d, at(10), b"a"),
+            read(5, 1, Dir::C2d, at(9), b"b"),
+        ]));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn reads_either_side_of_local_midnight_stay_in_their_own_day_files() {
+        use chrono::TimeZone;
+        let midnight: SystemTime = Local
+            .with_ymd_and_hms(2026, 12, 20, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .into();
+        let before = midnight - Duration::from_millis(3);
+        let after = midnight + Duration::from_millis(3);
+        assert_ne!(file_name(before), file_name(after));
+        let mut merger = Merger::default();
+        let mut items: Vec<Item> = Vec::new();
+        items.extend(merger.push(read(5, 0, Dir::D2c, before, b"a")).into_iter().flatten());
+        items.extend(merger.push(read(5, 1, Dir::D2c, after, b"b")).into_iter().flatten());
+        items.extend(merger.take());
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(file_name(item_time(&items[0])), file_name(before));
+        assert_eq!(file_name(item_time(&items[1])), file_name(after));
+    }
+
+    #[test]
+    fn take_hands_over_the_run_held_back_once() {
+        let mut merger = Merger::default();
+        assert!(!merger.is_pending());
+        assert!(merger.take().is_none());
+        for n in 0..3 {
+            let now = merger.push(read(5, n, Dir::D2c, at(n), b"x"));
+            assert!(now.iter().all(Option::is_none), "read {n} was written at once");
+        }
+        assert!(merger.is_pending());
+        match merger.take() {
+            Some(Item::Reads {
+                n, reads, bytes, ..
+            }) => assert_eq!((n, reads, bytes), (0, 3, b"xxx".to_vec())),
+            other => panic!("{other:?}"),
+        }
+        assert!(!merger.is_pending());
+        assert!(merger.take().is_none());
     }
 }
