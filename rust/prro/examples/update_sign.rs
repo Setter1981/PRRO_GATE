@@ -413,8 +413,9 @@ mod tests {
 
         /// Run the tool with `words` (as typed after `update_sign --`) against `root`.
         fn tool(&self, root: &TrustRoot, words: &[&str]) -> (Result<(), String>, Vec<String>) {
-            let cli = Cli::try_parse_from(std::iter::once("update_sign").chain(words.iter().copied()))
-                .unwrap_or_else(|e| panic!("{words:?}: {e}"));
+            let cli =
+                Cli::try_parse_from(std::iter::once("update_sign").chain(words.iter().copied()))
+                    .unwrap_or_else(|e| panic!("{words:?}: {e}"));
             let mut out = Vec::new();
             let result = run(cli.cmd, root, &mut out);
             (result, out)
@@ -457,7 +458,10 @@ mod tests {
                 ],
             );
             r.unwrap();
-            (out_dir.join("manifest.json"), out_dir.join("manifest.json.sig"))
+            (
+                out_dir.join("manifest.json"),
+                out_dir.join("manifest.json.sig"),
+            )
         }
 
         fn countersign(&self, key: &Path, manifest: &Path, append: &Path) -> Result<(), String> {
@@ -493,11 +497,17 @@ mod tests {
     fn the_printed_public_half_equals_what_keygen_printed() {
         let scratch = Scratch::new();
         let (key, printed) = scratch.keygen("a.key");
-        assert!(printed[0].starts_with("private key written to "), "{printed:?}");
+        assert!(
+            printed[0].starts_with("private key written to "),
+            "{printed:?}"
+        );
         let (r, shown) = scratch.tool(&TrustRoot::production(), &["pubkey", "--key", s(&key)]);
         r.unwrap();
         assert_eq!(shown, printed[1..].to_vec());
-        assert_eq!(shown[0], format!("public key: {}", to_hex(&scratch.public(&key))));
+        assert_eq!(
+            shown[0],
+            format!("public key: {}", to_hex(&scratch.public(&key)))
+        );
         // Another key file prints another public half.
         let (other, _) = scratch.keygen("b.key");
         let (_, shown_other) =
@@ -511,8 +521,10 @@ mod tests {
         let scratch = Scratch::new();
         let not_a_key = scratch.path("x");
         std::fs::write(&not_a_key, b"not a key").unwrap();
-        let (r, shown) =
-            scratch.tool(&TrustRoot::production(), &["pubkey", "--key", s(&not_a_key)]);
+        let (r, shown) = scratch.tool(
+            &TrustRoot::production(),
+            &["pubkey", "--key", s(&not_a_key)],
+        );
         assert!(r.unwrap_err().contains("not an Ed25519 PKCS#8 private key"));
         assert!(shown.is_empty());
     }
@@ -526,14 +538,20 @@ mod tests {
         let (key, printed) = scratch.keygen("c.key");
         let text = printed.join("\n");
         assert!(!text.contains("add to RELEASE_PUBLIC_KEYS"), "{text}");
-        assert!(text.contains("for the trust root only (RELEASE_ROOT_KEYS"), "{text}");
+        assert!(
+            text.contains("for the trust root only (RELEASE_ROOT_KEYS"),
+            "{text}"
+        );
         assert!(
             text.contains("never into RELEASE_PUBLIC_KEYS, which is the owner's key alone"),
             "{text}"
         );
         let hex = to_hex(&scratch.public(&key));
         assert!(printed.contains(&format!("public key: {hex}")), "{text}");
-        assert!(printed.contains(&format!("fingerprint: {}", &hex[..16])), "{text}");
+        assert!(
+            printed.contains(&format!("fingerprint: {}", &hex[..16])),
+            "{text}"
+        );
         // Nothing private on the screen.
         assert!(!text.contains(&seed_hex(&key)), "{text}");
         // An existing file is never overwritten.
@@ -571,7 +589,8 @@ mod tests {
             "the earlier bytes kept, exactly one line added"
         );
         assert_eq!(parse_signature_file(&after_two).unwrap().lines.len(), 2);
-        assert_eq!(std::fs::read(&sig).unwrap(), sig_before, "`.sig` untouched");
+        let sig_after = std::fs::read(&sig).unwrap();
+        assert_eq!(sig_after, sig_before, "`.sig` untouched");
         // A's line in the second file is the same line `sign` wrote into `.sig`: the same key
         // over the same bytes.
         assert_eq!(expected_a.as_bytes(), sig_before.as_slice());
@@ -589,8 +608,8 @@ mod tests {
         let a_line = std::fs::read_to_string(&sig).unwrap();
         std::fs::write(&unended, a_line.trim_end()).unwrap();
         scratch.countersign(&b, &manifest, &unended).unwrap();
-        let b_line = sign_manifest(&std::fs::read(&b).unwrap(), &std::fs::read(&manifest).unwrap())
-            .unwrap();
+        let manifest_bytes = std::fs::read(&manifest).unwrap();
+        let b_line = sign_manifest(&std::fs::read(&b).unwrap(), &manifest_bytes).unwrap();
         assert_eq!(
             std::fs::read_to_string(&unended).unwrap(),
             format!("{a_line}{b_line}")
@@ -610,9 +629,11 @@ mod tests {
         let (a, _) = scratch.keygen("a.key");
         let (manifest, sig) = scratch.signed_release(&a, "rel");
         let line = std::fs::read_to_string(&sig).unwrap();
+        let broken = "not a signature\n".to_string();
+        let full = line.repeat(16);
         for (name, content, says) in [
-            ("broken.sig", "not a signature\n".to_string(), "not a signature file"),
-            ("full.sig", line.repeat(16), "with one more line"),
+            ("broken.sig", broken, "not a signature file"),
+            ("full.sig", full, "with one more line"),
         ] {
             let file = scratch.path(name);
             std::fs::write(&file, &content).unwrap();
@@ -623,7 +644,8 @@ mod tests {
         let fifteen = scratch.path("fifteen.sig");
         std::fs::write(&fifteen, line.repeat(15)).unwrap();
         scratch.countersign(&a, &manifest, &fifteen).unwrap();
-        assert_eq!(parse_signature_file(&std::fs::read(&fifteen).unwrap()).unwrap().lines.len(), 16);
+        let after = parse_signature_file(&std::fs::read(&fifteen).unwrap()).unwrap();
+        assert_eq!(after.lines.len(), 16);
 
         let package = scratch.path("prro.exe");
         let package_before = std::fs::read(&package).unwrap();
@@ -639,12 +661,20 @@ mod tests {
         let (a, _) = scratch.keygen("a.key");
         let (b, _) = scratch.keygen("b.key");
         let (c, _) = scratch.keygen("c.key");
-        let root = TrustRoot::rehearsal(vec![scratch.public(&a), scratch.public(&b), scratch.public(&c)]);
-        (root, a, b, c)
+        let keys = vec![scratch.public(&a), scratch.public(&b), scratch.public(&c)];
+        (TrustRoot::rehearsal(keys), a, b, c)
     }
 
     fn verify_words<'a>(manifest: &'a Path, sig: &'a Path, sig2: &'a Path) -> Vec<&'a str> {
-        vec!["verify", "--manifest", s(manifest), "--sig", s(sig), "--sig2", s(sig2)]
+        vec![
+            "verify",
+            "--manifest",
+            s(manifest),
+            "--sig",
+            s(sig),
+            "--sig2",
+            s(sig2),
+        ]
     }
 
     /// `verify` accepts two distinct keys of the root across the two files (A in `.sig`, B in
@@ -659,9 +689,10 @@ mod tests {
         let (r, out) = scratch.tool(&root, &verify_words(&manifest, &sig, &sig2));
         assert_eq!(r, Ok(()), "{out:?}");
         let fp = |k: &Path| fingerprint(&scratch.public(k));
+        let header = "trust root: REHEARSAL (PRRO_TEST_RELEASE_ROOT, a test build) — 3 keys, \
+                      2 distinct needed";
         for shown in [
-            "trust root: REHEARSAL (PRRO_TEST_RELEASE_ROOT, a test build) — 3 keys, 2 distinct needed"
-                .to_string(),
+            header.to_string(),
             format!("key {}: verifies", fp(&a)),
             format!("key {}: verifies", fp(&b)),
             format!("key {}: does not verify", fp(&c)),
@@ -688,7 +719,8 @@ mod tests {
         let fp_a = fingerprint(&scratch.public(&a));
 
         // One key alone: `.sig` only.
-        let (r, out) = scratch.tool(&root, &["verify", "--manifest", s(&manifest), "--sig", s(&sig)]);
+        let alone = ["verify", "--manifest", s(&manifest), "--sig", s(&sig)];
+        let (r, out) = scratch.tool(&root, &alone);
         assert_eq!(
             r,
             Err("refused: 1 distinct key of the trust root verifies, 2 needed".to_string())
@@ -713,10 +745,14 @@ mod tests {
             Err("refused: 1 distinct key of the trust root verifies, 2 needed".to_string())
         );
         let fp_s = fingerprint(&scratch.public(&stranger));
-        assert!(!out.join("\n").contains(&fp_s), "a key outside the root is not named: {out:?}");
+        assert!(
+            !out.join("\n").contains(&fp_s),
+            "a key outside the root is not named: {out:?}"
+        );
 
         // No key of the root: the stranger alone.
-        let (r, _) = scratch.tool(&root, &["verify", "--manifest", s(&manifest), "--sig", s(&outside)]);
+        let stranger_alone = ["verify", "--manifest", s(&manifest), "--sig", s(&outside)];
+        let (r, _) = scratch.tool(&root, &stranger_alone);
         assert_eq!(
             r,
             Err("refused: 0 distinct keys of the trust root verify, 2 needed".to_string())
@@ -732,7 +768,8 @@ mod tests {
         let (manifest, sig) = scratch.signed_release(&a, "rel");
         let sig2 = scratch.path("rel/manifest.json.sig2");
         scratch.countersign(&b, &manifest, &sig2).unwrap();
-        let (r, out) = scratch.tool(&TrustRoot::production(), &verify_words(&manifest, &sig, &sig2));
+        let words = verify_words(&manifest, &sig, &sig2);
+        let (r, out) = scratch.tool(&TrustRoot::production(), &words);
         assert_eq!(
             r,
             Err("refused: 0 distinct keys of the trust root verify, 2 needed".to_string())
@@ -741,7 +778,10 @@ mod tests {
             out.contains(&"trust root: compiled in — 1 key, 2 distinct needed".to_string()),
             "{out:?}"
         );
-        assert!(out.contains(&"key 49de7e5f30f45e56: does not verify".to_string()), "{out:?}");
+        assert!(
+            out.contains(&"key 49de7e5f30f45e56: does not verify".to_string()),
+            "{out:?}"
+        );
     }
 
     /// `verify` reads every file as a signature file: a malformed one is refused with the
@@ -755,7 +795,10 @@ mod tests {
         std::fs::write(&malformed, "ed25519 00\n").unwrap();
         let (r, _) = scratch.tool(&root, &verify_words(&manifest, &sig, &malformed));
         let e = r.unwrap_err();
-        assert!(e.contains("an `ed25519` signature is 128 hex digits") && e.ends_with("refused"), "{e}");
+        assert!(
+            e.contains("an `ed25519` signature is 128 hex digits") && e.ends_with("refused"),
+            "{e}"
+        );
 
         let with_unknown = scratch.path("rel/unknown.sig2");
         std::fs::write(&with_unknown, "future-alg 00ff\n").unwrap();
@@ -772,7 +815,10 @@ mod tests {
         let unknown_only = scratch.path("rel/unknown-only.sig2");
         std::fs::write(&unknown_only, "future-alg 00ff\nother 0011\n").unwrap();
         let (r, out) = scratch.tool(&root, &verify_words(&manifest, &sig, &unknown_only));
-        assert!(r.unwrap_err().starts_with("refused: 1 distinct key"), "{out:?}");
+        assert!(
+            r.unwrap_err().starts_with("refused: 1 distinct key"),
+            "{out:?}"
+        );
         assert!(
             out.contains(&format!(
                 "{}: 0 ed25519 lines, 2 lines of an unknown algorithm ignored",
@@ -785,6 +831,7 @@ mod tests {
     /// `verify` needs at least one `--sig`.
     #[test]
     fn verify_needs_a_signature_file() {
-        assert!(Cli::try_parse_from(["update_sign", "verify", "--manifest", "m.json"]).is_err());
+        let parsed = Cli::try_parse_from(["update_sign", "verify", "--manifest", "m.json"]);
+        assert!(parsed.is_err());
     }
 }

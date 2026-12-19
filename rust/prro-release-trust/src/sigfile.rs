@@ -88,9 +88,7 @@ pub enum SignatureFileRefusal {
     TooManyLines(usize),
     #[error("line {0} of the signature file is not two words, `<algorithm> <hex>`")]
     NotTwoWords(usize),
-    #[error(
-        "line {0} of the signature file: the algorithm is not a token of a-z, 0-9 and `-`"
-    )]
+    #[error("line {0} of the signature file: the algorithm is not a token of a-z, 0-9 and `-`")]
     BadAlgorithm(usize),
     #[error("line {0} of the signature file: the signature is not hex of even length")]
     BadHex(usize),
@@ -198,7 +196,10 @@ mod tests {
     fn several_lines_are_read_in_order() {
         let (a, b, c) = (line(), line(), line());
         let file = parse(&format!("{a}{b}{c}")).unwrap();
-        assert_eq!(file.lines, vec![ed25519_of(&a), ed25519_of(&b), ed25519_of(&c)]);
+        assert_eq!(
+            file.lines,
+            vec![ed25519_of(&a), ed25519_of(&b), ed25519_of(&c)]
+        );
         assert_eq!(file.ignored, 0);
     }
 
@@ -281,9 +282,15 @@ mod tests {
     fn the_algorithm_is_a_token_of_lower_case_letters_digits_and_dashes() {
         for good in ["a", "x-1", "0", "-", "ed448-v2"] {
             assert!(is_algorithm_token(good.as_bytes()), "{good}");
-            assert_eq!(parse(&format!("{good} 00")).map(|f| f.ignored), Ok(1), "{good}");
+            assert_eq!(
+                parse(&format!("{good} 00")).map(|f| f.ignored),
+                Ok(1),
+                "{good}"
+            );
         }
-        for bad in ["ED25519", "Ed25519", "ed_25519", "ed.25519", "é", "ed25519:"] {
+        for bad in [
+            "ED25519", "Ed25519", "ed_25519", "ed.25519", "é", "ed25519:",
+        ] {
             assert!(!is_algorithm_token(bad.as_bytes()), "{bad}");
             assert_eq!(
                 parse(&format!("{bad} 00")),
@@ -306,7 +313,11 @@ mod tests {
             ("future zz\n".to_string(), 1),
             (format!("ed25519 {}\n", "0".repeat(127)), 1),
         ] {
-            assert_eq!(parse(&text), Err(SignatureFileRefusal::BadHex(at)), "{text:?}");
+            assert_eq!(
+                parse(&text),
+                Err(SignatureFileRefusal::BadHex(at)),
+                "{text:?}"
+            );
         }
         assert_eq!(parse("future 0000").map(|f| f.ignored), Ok(1));
     }

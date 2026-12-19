@@ -182,9 +182,7 @@ pub fn fingerprint(public_key: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release::{
-        from_hex, generate_key_pair, sign_manifest, to_hex, RELEASE_PUBLIC_KEYS,
-    };
+    use crate::release::{from_hex, generate_key_pair, sign_manifest, to_hex, RELEASE_PUBLIC_KEYS};
     use crate::sigfile::parse_signature_file;
 
     const MANIFEST: &[u8] = b"{\"schema_version\":1,\"version\":\"9.9.9\"}";
@@ -312,7 +310,10 @@ mod tests {
             vec!["49de7e5f30f45e5637bbb9332af13708e435447d6026219eedba358192381e01".to_string()]
         );
         assert_eq!(root.keys(), RELEASE_PUBLIC_KEYS);
-        assert!(root.keys().len() < root.threshold(), "one key: nothing can be accepted");
+        assert!(
+            root.keys().len() < root.threshold(),
+            "one key: nothing can be accepted"
+        );
         let (s1, s2, s3) = (key(), key(), key());
         let v = root.verify(MANIFEST, &lines_by(&[&s1, &s2, &s3]));
         assert_eq!(v.distinct_keys(), 0);
@@ -323,7 +324,10 @@ mod tests {
     #[test]
     fn the_production_roots_keys_are_all_different() {
         for (i, k) in RELEASE_ROOT_KEYS.iter().enumerate() {
-            assert!(!RELEASE_ROOT_KEYS[..i].contains(k), "key {i} is listed twice");
+            assert!(
+                !RELEASE_ROOT_KEYS[..i].contains(k),
+                "key {i} is listed twice"
+            );
         }
     }
 

@@ -33,8 +33,8 @@ pub use release::{
 #[cfg(any(test, feature = "test-support"))]
 pub use root::rehearsal_root_from;
 pub use root::{
-    fingerprint, release_root, RootVerification, TrustRoot, REHEARSAL_ROOT_ENV,
-    RELEASE_ROOT_KEYS, RELEASE_ROOT_THRESHOLD,
+    fingerprint, release_root, RootVerification, TrustRoot, REHEARSAL_ROOT_ENV, RELEASE_ROOT_KEYS,
+    RELEASE_ROOT_THRESHOLD,
 };
 pub use sigfile::{
     parse_signature_file, SignatureFile, SignatureFileRefusal, SignatureLine, ED25519,
