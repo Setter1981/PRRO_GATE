@@ -1,0 +1,11 @@
+live-dps	prro	prro::example/update_sign	tests::countersign_ends_an_unended_last_line_first	false
+live-dps	prro	prro::example/update_sign	tests::countersign_refuses_a_broken_signature_file_a_full_one_and_a_non_manifest	false
+live-dps	prro	prro::example/update_sign	tests::keygen_points_to_the_trust_root_not_to_release_public_keys	false
+live-dps	prro	prro::example/update_sign	tests::pubkey_of_a_file_that_is_not_a_key_fails	false
+live-dps	prro	prro::example/update_sign	tests::signing_existing_bytes_leaves_the_manifest_unchanged_and_appends_one_line	false
+live-dps	prro	prro::example/update_sign	tests::the_printed_public_half_equals_what_keygen_printed	false
+live-dps	prro	prro::example/update_sign	tests::verify_accepts_two_distinct_keys_of_the_root_and_names_them	false
+live-dps	prro	prro::example/update_sign	tests::verify_needs_a_signature_file	false
+live-dps	prro	prro::example/update_sign	tests::verify_refuses_a_malformed_file_and_ignores_an_unknown_algorithm	false
+live-dps	prro	prro::example/update_sign	tests::verify_refuses_one_key_the_same_key_twice_and_a_key_outside_the_root	false
+live-dps	prro	prro::example/update_sign	tests::verify_with_the_production_root_accepts_nothing	false
