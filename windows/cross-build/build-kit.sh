@@ -51,6 +51,9 @@ version="$(awk -F'"' '/^version *=/ { print $2; exit }' "$root/rust/prro/Cargo.t
 
 mkdir -p "$out_root"
 out_root="$(cd "$out_root" && pwd)"
+case "$out_root/" in
+"$root"/*) die "the output root $out_root is inside the checkout: the kit would make it dirty" ;;
+esac
 kit="$out_root/$commit"
 partial="$kit.partial"
 [ ! -e "$kit" ] || die "$kit is already there: a kit is never overwritten - move it away first"

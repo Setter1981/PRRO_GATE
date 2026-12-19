@@ -138,20 +138,23 @@ From the comments in the files and the trial notes of 2026-12-17 / 18, on the si
   and can with the two attribute rights added — `netdiag.c`, variants A and C; listing a folder
   with `FindExInfoBasic` fails with 87 (the mirror could not list the recorder's folder).
   Each of these is why the corresponding stand-in exists.
-- **Run there, 2026-12-17, with the unoptimised gateway and the stress program:** the lock
-  stress program, 30 s on the fallback path, `RESULT: OK`; the gateway's `--version` /
-  `--help`, `migrate`, `doctor` (local checks), `admin add-fn`, and `serve` answering
-  `GET /v1/status`. The TLS connection to the tax service's TEST server needed the two
-  Let's Encrypt roots (ISRG Root X1, X2) added to Windows' root store — Vista's has neither
-  (`tlsdiag.c`); with them added the connection was made.
+- **Run there, 2026-12-17, with the unoptimised gateway and the stress program** (the shim
+  then had every stand-in but `FindFirstFileExW`): the lock stress program, 30 s on the
+  fallback path, `RESULT: OK`; the gateway's `--version` / `--help`, `migrate`, `doctor`
+  (local checks), `admin add-fn`, and `serve` answering `GET /v1/status`. The TLS connection
+  to the tax service's TEST server needed the two Let's Encrypt roots (ISRG Root X1, X2) added
+  to Windows' root store — Vista's has neither (`tlsdiag.c`); with them added the connection
+  was made. Whether the `FindFirstFileExW` fallback (added 2026-12-18) was then seen working on
+  that PC is not recorded in these files.
 - **Not proven on Vista:** the `TryAcquireSRWLockExclusive` fallback relies on the
   undocumented layout of an SRW lock (it passed the stress program, nothing more); signing
   with a key, a fiscal document, the gateway as a service, long running; the optimised build
   (`PRRO_PROFILE=release`, the default here) was not tried on Vista when these files were
   moved; `BCryptGenRandom` with the system generator flag (documented as unsupported on Vista:
   a possible failure at run time, not at start) was not looked at.
-- **Windows 7 and later:** each stand-in passes the call to the real function. On Windows 11
-  the stress program and the gateway's Windows smoke test passed both normally and with
-  `PRRO_VISTA_SHIM_FORCE`. No Windows 7 PC has run these builds.
+- **Windows 7 and later:** each stand-in passes the call to the real function. On Windows 11,
+  with the shim's first version (the lock and memory stand-ins only), the stress program and
+  the gateway's Windows smoke test passed both normally and with `PRRO_VISTA_SHIM_FORCE`; the
+  three later stand-ins have no such recorded run. No Windows 7 PC has run these builds.
 
 Windows XP is impossible: it has no `bcrypt.dll` / `ncrypt.dll`.

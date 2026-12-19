@@ -122,7 +122,7 @@ if [ "$platform" = vista32 ]; then
     # The names Vista lacks or treats differently must come from the stand-ins, not Windows.
     PRRO_OBJDUMP="$objdump" bash "$here/check-vista-imports.sh" "$out.tmp" || {
         rm -f "$out.tmp"
-        die "$bin.exe failed the import check: the stand-ins were not linked in front"
+        die "$bin.exe failed the import check (above): not linked with the stand-ins in front?"
     }
 fi
 
