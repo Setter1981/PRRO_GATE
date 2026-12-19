@@ -50,8 +50,9 @@ jobs:
     runs-on: windows-latest
     # 40 for the gateway smokes; +30 for the update smoke: two more builds of the prro crate
     # alone (test-support adds no dependency feature, so the cached dependencies are reused)
-    # and two runs of the script (each waits up to 3 min for the install, normally far less).
-    timeout-minutes: 70
+    # and two runs of the script (each waits up to 3 min for the install, normally far less);
+    # +5 for prro-updater's tests (a small crate whose dependencies the gateway's build shares).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       # The kit's gateway setup and Windows checks, with fakes only (a fake WebCheck folder, a
@@ -66,6 +67,12 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           workspaces: rust
+      # The update service's own tests, on Windows: among them that prro-updater.exe carries its
+      # application manifest (asInvoker; without it Windows' installer detection demands elevation
+      # for a 32-bit program named "...update...", see rust/prro-updater/build.rs).
+      - name: prro-updater tests
+        working-directory: rust
+        run: cargo test -p prro-updater --locked
       - name: Build prro.exe
         working-directory: rust
         run: cargo build -p prro --bin prro --locked

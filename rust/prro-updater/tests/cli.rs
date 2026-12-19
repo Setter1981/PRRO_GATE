@@ -101,6 +101,55 @@ fn version_names_the_number_and_the_target() {
     );
 }
 
+/// The Windows application manifest build.rs embeds (why it is there: build.rs).
+const APP_MANIFEST: &str = include_str!("../app.manifest");
+
+/// The `level` of every `requestedExecutionLevel` element in `bytes`: a manifest's text, or a
+/// whole program file (an embedded manifest is plain UTF-8 XML in the resource section; LINK.EXE
+/// may rewrite it with single quotes).
+fn execution_levels(bytes: &[u8]) -> Vec<String> {
+    const ELEMENT: &[u8] = b"requestedExecutionLevel";
+    let mut levels = Vec::new();
+    let mut at = 0;
+    while let Some(found) = bytes[at..].windows(ELEMENT.len()).position(|w| w == ELEMENT) {
+        at += found + ELEMENT.len();
+        let rest = &bytes[at..];
+        let end = rest.iter().take(256).position(|&b| b == b'>');
+        let tag = String::from_utf8_lossy(&rest[..end.unwrap_or(rest.len().min(256))]);
+        if let Some(value) = tag.split(" level=").nth(1) {
+            let mut chars = value.chars();
+            if let Some(quote) = chars.next() {
+                levels.push(chars.as_str().split(quote).next().unwrap_or("").to_owned());
+            }
+        }
+    }
+    levels
+}
+
+/// The manifest asks for no elevation (`asInvoker`, no UI access) and says nothing else: no
+/// `supportedOS` list, code page, long paths or DPI setting — each would change how Windows treats
+/// the program, and none was wanted.
+#[test]
+fn the_windows_manifest_asks_for_no_elevation_and_nothing_else() {
+    assert_eq!(execution_levels(APP_MANIFEST.as_bytes()), ["asInvoker"]);
+    assert!(APP_MANIFEST.contains(r#"uiAccess="false""#), "{APP_MANIFEST}");
+    for absent in ["compatibility", "windowsSettings", "dependency", "assemblyIdentity"] {
+        assert!(!APP_MANIFEST.contains(absent), "{absent} in {APP_MANIFEST}");
+    }
+}
+
+/// The built Windows program carries that manifest. Without it Windows' installer detection
+/// demands elevation for a 32-bit program named `…update…`, and an ordinary user's
+/// `prro-updater.exe status` never runs.
+#[cfg(windows)]
+#[test]
+fn the_windows_program_carries_the_manifest_as_invoker() {
+    let program = std::fs::read(PROGRAM).unwrap();
+    let mut levels = execution_levels(&program);
+    levels.dedup();
+    assert_eq!(levels, ["asInvoker"], "{PROGRAM}");
+}
+
 #[test]
 fn a_usage_mistake_exits_2() {
     let out = Command::new(PROGRAM).arg("frobnicate").output().unwrap();
