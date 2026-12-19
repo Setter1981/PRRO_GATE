@@ -1,4 +1,5 @@
-//! The command line (design §7.4): `prro-updater status | register | forget | list`.
+//! The command line (design §7.4): `prro-updater status | register | forget | list`, and
+//! `prro-updater probe scheduler` (slice K3a).
 //!
 //! This build only LOOKS (slice K2, §19). `status`, run by hand, verifies a kit manifest given
 //! as local files, reads the records, compares the installed files' SHA-256 with what the kit
@@ -7,10 +8,20 @@
 //! folder's permissions decide who can). It replaces, stops and starts no program, installs
 //! nothing and fetches nothing.
 //!
-//! Exit codes: 0 done; 1 refused or failed (one line on stderr says why); 2 a usage error.
+//! `probe scheduler [--wait-seconds N]` (an administrator; [`crate::probe`] says what it proves,
+//! what it cannot, and what it creates and removes) registers one job of the system's
+//! scheduler, has it run, reads it back, and removes it and its files again; its job runs the
+//! hidden `probe-mark --nonce <32 hex>`, which writes `<state>/probe/mark-<nonce>.json` and
+//! nothing else. Neither takes `--state` or `--config`: the job runs as the system account and
+//! finds the state folder by the platform's rule, so the probe uses that rule too.
+//!
+//! Exit codes: 0 done (for `probe`: PROVEN); 1 refused or failed, or not proven (one line on
+//! stderr says why); 2 a usage error.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -21,7 +32,12 @@ use crate::config::{load_config, Config};
 use crate::kit::{read_kit, Kit, Verified};
 use crate::plan::{field, plan, updater_shown, Platform};
 use crate::platform::{Os, OWN_TARGET};
+use crate::probe::{
+    fresh_nonce, is_nonce, probe_scheduler, write_mark, Clock, Probe, RealClock, Verdict,
+    DEFAULT_WAIT_SECONDS, PROBE_DIR, WAIT_SECONDS,
+};
 use crate::record::{forget, load_records, register, Guarded, Loaded, Record, Registered, Unit};
+use crate::scheduler::{this_platform, Scheduler};
 use crate::serial::{compare, compiled_floor, SerialVerdict, StoredFloor, COMPILED_FLOORS};
 
 /// `prro-updater --version`: the program's own number and the target it was built for.
@@ -47,7 +63,8 @@ pub const ACCEPTED_DIR: &str = "accepted";
     version = VERSION,
     about = "The update service. This build only looks: it compares the installed programs with \
              a signed kit manifest and keeps the records of where they are installed; it replaces, \
-             stops and starts no program."
+             stops and starts no program. `probe scheduler` proves this PC's job scheduler and \
+             removes what the proof created."
 )]
 struct Cli {
     /// The update service's state folder (default: the platform's).
@@ -111,6 +128,40 @@ enum Cmd {
     },
     /// Print the records.
     List,
+    /// Prove a part of this PC the update service will rely on (an administrator).
+    Probe {
+        #[command(subcommand)]
+        what: ProbeWhat,
+    },
+    /// What the probe's job runs: writes `<state>/probe/mark-<nonce>.json` and exits.
+    #[command(hide = true)]
+    ProbeMark {
+        /// 32 lowercase hex digits.
+        #[arg(long, value_parser = nonce_arg)]
+        nonce: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProbeWhat {
+    /// Register a job of the system's scheduler (the system account, at boot and every 15
+    /// minutes) that runs this program; have it run now and see its mark; read it back (its
+    /// action, account, triggers, who may change it); then delete it and remove its files.
+    /// Changes nothing else. Prints one line per step and `result=PROVEN` or why not.
+    Scheduler {
+        /// How long to wait for the job's mark, in seconds (5 to 600).
+        #[arg(long, default_value_t = DEFAULT_WAIT_SECONDS,
+              value_parser = clap::value_parser!(u64).range(WAIT_SECONDS))]
+        wait_seconds: u64,
+    },
+}
+
+fn nonce_arg(value: &str) -> Result<String, String> {
+    if is_nonce(value) {
+        Ok(value.to_string())
+    } else {
+        Err("not 32 lowercase hex digits".into())
+    }
 }
 
 /// Everything the commands take from outside the command line — so a test gives its own.
@@ -127,8 +178,16 @@ pub struct Env {
     pub now: DateTime<Utc>,
     /// The compiled-in replay floors.
     pub compiled_floors: &'static [(&'static str, u64)],
-    /// Reads an environment variable (the platform's default folders).
+    /// Reads an environment variable (the platform's default folders; the probe mark's
+    /// account; Windows' `SystemRoot`).
     pub env_var: fn(&str) -> Option<OsString>,
+    /// The scheduler `probe scheduler` proves; `None`: this platform's own
+    /// ([`crate::scheduler::this_platform`]).
+    pub scheduler: Option<Rc<dyn Scheduler>>,
+    /// The clock `probe scheduler` waits by.
+    pub clock: Rc<dyn Clock>,
+    /// A fresh nonce for `probe scheduler` (32 lowercase hex digits).
+    pub nonce: fn() -> String,
 }
 
 impl Env {
@@ -142,6 +201,9 @@ impl Env {
             now: Utc::now(),
             compiled_floors: COMPILED_FLOORS,
             env_var: |name| std::env::var_os(name),
+            scheduler: None,
+            clock: Rc::new(RealClock::started()),
+            nonce: fresh_nonce,
         }
     }
 }
@@ -189,6 +251,16 @@ where
             return Ok(());
         }
     };
+    let probing = matches!(cli.cmd, Cmd::Probe { .. } | Cmd::ProbeMark { .. });
+    if probing && (cli.state.is_some() || cli.config.is_some()) {
+        return Err(Failure {
+            code: EXIT_USAGE,
+            message: "probe and probe-mark take no --state or --config: the probe's job runs as \
+                      the system account and finds the state folder by the platform's rule, so \
+                      the probe uses that rule too"
+                .into(),
+        });
+    }
     let state = cli.state.unwrap_or_else(|| env.os.state_dir(&env.env_var));
     if !state.is_absolute() {
         return Err(refused(format!(
@@ -244,6 +316,46 @@ where
             Err(why) => Err(refused(format!("refused: forget {id} {instance}: {why}"))),
         },
         Cmd::List => list(env, &state, &config, out),
+        Cmd::Probe {
+            what: ProbeWhat::Scheduler { wait_seconds },
+        } => probe_cmd(env, &state, Duration::from_secs(wait_seconds), out),
+        Cmd::ProbeMark { nonce } => {
+            let path = write_mark(&state.join(PROBE_DIR), &nonce, &env.env_var, env.now)
+                .map_err(|why| refused(format!("refused: probe-mark: {why}")))?;
+            out.push(format!("mark={}", path.display()));
+            Ok(())
+        }
+    }
+}
+
+/// `probe scheduler`: the proof over the platform's scheduler (or the one `env` gives), its
+/// lines printed; exit 0 only when PROVEN.
+fn probe_cmd(env: &Env, state: &Path, wait: Duration, out: &mut Vec<String>) -> Result<(), Failure> {
+    let probe_dir = state.join(PROBE_DIR);
+    let platform: Rc<dyn Scheduler> = match &env.scheduler {
+        Some(scheduler) => scheduler.clone(),
+        None => Rc::from(this_platform(env.os, &env.env_var, &probe_dir)),
+    };
+    let nonce = (env.nonce)();
+    let report = probe_scheduler(&Probe {
+        scheduler: platform.as_ref(),
+        clock: env.clock.as_ref(),
+        probe_dir: &probe_dir,
+        program: env.own_exe.clone(),
+        nonce: &nonce,
+        wait,
+        platform: env.os.name(),
+        target: &env.own_target,
+    });
+    out.extend(report.lines);
+    match report.verdict {
+        Verdict::Proven => Ok(()),
+        Verdict::NotProven(first) => Err(refused(format!(
+            "the scheduler is not proven on this PC: {first}"
+        ))),
+        Verdict::NotSupported => Err(refused(
+            "the scheduler probe is not supported on this platform yet",
+        )),
     }
 }
 
@@ -496,12 +608,18 @@ mod tests {
 
     use super::*;
     use crate::kit::tests::{a_manifest, an_entry, key, signed_by, Key};
+    use crate::probe::{mark_file, FakeClock};
     use crate::record::tests::real_dir;
     use crate::record::RECORDS_DIR;
+    use crate::scheduler::fake::{Call, FakeScheduler};
+    use crate::scheduler::JobSpec;
     use prro_release_trust::to_hex;
     use serde_json::{json, Value};
+    use std::cell::RefCell;
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const PROBE_NONCE: &str = "89abcdef0123456789abcdef01234567";
+    const PROBE_JOB: &str = "PrroUpdaterProbe-89abcdef";
     const MIRROR_BYTES: &[u8] = b"the mirror program";
     const EXE_BYTES: &[u8] = b"the update service program";
 
@@ -565,6 +683,9 @@ mod tests {
                 now: self.now,
                 compiled_floors: self.floors,
                 env_var: |_| None,
+                scheduler: None,
+                clock: Rc::new(FakeClock::default()),
+                nonce: || PROBE_NONCE.to_string(),
             }
         }
 
@@ -1115,5 +1236,233 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    thread_local! {
+        /// The environment a probe test's `Env` reads (`Env::env_var` is a plain `fn`).
+        static VARS: RefCell<Vec<(&'static str, OsString)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn test_var(name: &str) -> Option<OsString> {
+        VARS.with(|vars| {
+            vars.borrow()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    /// The Windows layout with `ProgramData` a temporary folder: the state folder is
+    /// `<it>/Prro/updater`, the probe's `<it>/Prro/updater/probe`.
+    fn windows_env(site: &Site, program_data: &Path) -> (Env, PathBuf) {
+        VARS.with(|vars| {
+            *vars.borrow_mut() = vec![
+                ("ProgramData", program_data.as_os_str().to_owned()),
+                ("USERNAME", "PC$".into()),
+                ("USERDOMAIN", "WORKGROUP".into()),
+            ]
+        });
+        let mut env = site.env();
+        env.os = Os::Windows;
+        env.own_target = "x86_64-pc-windows-gnu".into();
+        env.env_var = test_var;
+        let probe_dir = program_data.join("Prro").join("updater").join(PROBE_DIR);
+        (env, probe_dir)
+    }
+
+    /// A scheduler that does what it is asked; its job writes its mark as `probe-mark` would.
+    fn marking_scheduler(probe_dir: &Path) -> FakeScheduler {
+        let dir = probe_dir.to_path_buf();
+        FakeScheduler {
+            on_run: Some(Box::new(move |job: &JobSpec| {
+                let now = "2026-12-19T10:00:00Z".parse().unwrap();
+                write_mark(&dir, &job.arguments[2], &test_var, now).unwrap();
+            })),
+            ..FakeScheduler::default()
+        }
+    }
+
+    /// `probe scheduler`: its lines in order, PROVEN, exit 0; the job was this program's and
+    /// is gone, and nothing is left in the state folder.
+    #[test]
+    fn probe_scheduler_prints_its_lines_and_is_proven() {
+        let site = Site::new();
+        let (_t, program_data) = real_dir();
+        let (mut env, probe_dir) = windows_env(&site, &program_data);
+        let fake = Rc::new(marking_scheduler(&probe_dir));
+        env.scheduler = Some(fake.clone());
+        let mut out = Vec::new();
+        run(["prro-updater", "probe", "scheduler"], &env, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "probe=scheduler",
+                "platform=windows target=x86_64-pc-windows-gnu",
+                "job=PrroUpdaterProbe-89abcdef",
+                "created=yes",
+                "run_now=yes",
+                "mark=seen after 0.0 s, account WORKGROUP\\PC$",
+                "read_back.action=exact",
+                "read_back.account=system",
+                "read_back.triggers=boot + every 15 minutes",
+                "read_back.enabled=yes",
+                "read_back.protection=system and administrators only",
+                "removed=yes",
+                "result=PROVEN",
+            ]
+        );
+        assert!(fake.jobs.borrow().is_empty());
+        assert!(fake.calls.borrow().contains(&Call::Delete(PROBE_JOB.into())));
+        assert!(!probe_dir.exists());
+        assert!(!mark_file(&probe_dir, PROBE_NONCE).exists());
+    }
+
+    /// Not proven: the lines all the same, exit 1, stderr names the first thing missing; the
+    /// wait is the one asked for.
+    #[test]
+    fn probe_scheduler_not_proven_exits_1_and_says_why() {
+        let site = Site::new();
+        let (_t, program_data) = real_dir();
+        let (mut env, probe_dir) = windows_env(&site, &program_data);
+        let fake = Rc::new(FakeScheduler::default());
+        env.scheduler = Some(fake.clone());
+        let mut out = Vec::new();
+        let err = run(
+            ["prro-updater", "probe", "scheduler", "--wait-seconds", "5"],
+            &env,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Failure {
+                code: EXIT_REFUSED,
+                message: "the scheduler is not proven on this PC: mark: not seen in 5 s".into()
+            }
+        );
+        assert_eq!(out.len(), 13, "{out:?}");
+        assert_eq!(out[5], "mark=not seen in 5 s");
+        assert_eq!(out[12], "result=NOT PROVEN: mark: not seen in 5 s");
+        assert_eq!(env.clock.now(), Duration::from_secs(5));
+        assert!(fake.jobs.borrow().is_empty(), "the job is removed");
+        assert!(!probe_dir.exists());
+    }
+
+    /// Off Windows there is no scheduler implementation yet: said, exit 1, nothing touched.
+    #[test]
+    fn probe_scheduler_is_not_supported_off_windows_yet() {
+        let site = Site::new();
+        let env = site.env();
+        let mut out = Vec::new();
+        let err = run(["prro-updater", "probe", "scheduler"], &env, &mut out).unwrap_err();
+        assert_eq!(
+            err,
+            Failure {
+                code: EXIT_REFUSED,
+                message: "the scheduler probe is not supported on this platform yet".into()
+            }
+        );
+        assert_eq!(out[1], "platform=linux target=x86_64-unknown-linux-gnu");
+        assert_eq!(out[3], "created=no: not supported on this platform yet");
+        assert_eq!(
+            out.last().unwrap(),
+            "result=NOT SUPPORTED on this platform yet"
+        );
+    }
+
+    #[test]
+    fn probe_usage_mistakes_exit_2() {
+        let site = Site::new();
+        let (_t, program_data) = real_dir();
+        let (env, probe_dir) = windows_env(&site, &program_data);
+        for args in [
+            vec!["probe"],
+            vec!["probe", "scheduler", "--wait-seconds", "4"],
+            vec!["probe", "scheduler", "--wait-seconds", "601"],
+            vec!["probe", "scheduler", "--wait-seconds", "x"],
+            vec!["--state", "/tmp/x", "probe", "scheduler"],
+            vec!["--config", "/tmp/x", "probe", "scheduler"],
+            vec!["--state", "/tmp/x", "probe-mark", "--nonce", PROBE_NONCE],
+            vec!["probe-mark"],
+        ] {
+            let mut words = vec!["prro-updater"];
+            words.extend(args.iter());
+            let err = run(words, &env, &mut Vec::new()).unwrap_err();
+            assert_eq!(err.code, EXIT_USAGE, "{args:?}: {}", err.message);
+        }
+        assert!(!probe_dir.exists(), "nothing written");
+        // The ends of the range are taken.
+        let fake = Rc::new(FakeScheduler::default());
+        let mut env = env;
+        env.scheduler = Some(fake);
+        for wait in ["5", "600"] {
+            let mut out = Vec::new();
+            let err = run(
+                ["prro-updater", "probe", "scheduler", "--wait-seconds", wait],
+                &env,
+                &mut out,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, EXIT_REFUSED, "{wait}");
+            assert_eq!(out[5], format!("mark=not seen in {wait} s"));
+        }
+    }
+
+    /// `probe-mark` writes its mark into the probe folder of the platform's state folder, and
+    /// a nonce that is not 32 lowercase hex digits — a path separator above all — is a usage
+    /// error with nothing written.
+    #[test]
+    fn probe_mark_writes_its_mark_and_refuses_a_bad_nonce() {
+        let site = Site::new();
+        let (_t, program_data) = real_dir();
+        let (env, probe_dir) = windows_env(&site, &program_data);
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        for nonce in [
+            "89abcdef0123456789abcdef0123/567",
+            "89abcdef0123456789abcdef0123\\567",
+            "89abcdef0123456789abcdef0123..67",
+            "..\\..\\..\\..\\..\\..\\..\\..\\..\\x",
+            "89ABCDEF0123456789abcdef01234567",
+            "89abcdef0123456789abcdef0123456",
+            "89abcdef0123456789abcdef012345678",
+            "",
+        ] {
+            let err = run(
+                ["prro-updater", "probe-mark", "--nonce", nonce],
+                &env,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, EXIT_USAGE, "{nonce:?}: {}", err.message);
+        }
+        assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 0);
+        let mut out = Vec::new();
+        run(
+            ["prro-updater", "probe-mark", "--nonce", PROBE_NONCE],
+            &env,
+            &mut out,
+        )
+        .unwrap();
+        let mark = mark_file(&probe_dir, PROBE_NONCE);
+        assert_eq!(out, vec![format!("mark={}", mark.display())]);
+        let value: Value = serde_json::from_slice(&std::fs::read(&mark).unwrap()).unwrap();
+        assert_eq!(value["nonce"], json!(PROBE_NONCE));
+        assert_eq!(value["username"], json!("PC$"));
+        assert_eq!(value["userdomain"], json!("WORKGROUP"));
+        assert_eq!(value["time"], json!("2027-02-01T00:00:00+00:00"));
+        // Once only.
+        let err = run(
+            ["prro-updater", "probe-mark", "--nonce", PROBE_NONCE],
+            &env,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_REFUSED);
+        assert!(err.message.starts_with("refused: probe-mark: "), "{}", err.message);
+        // Hidden from --help; `probe` is listed.
+        let mut help = Vec::new();
+        run(["prro-updater", "--help"], &env, &mut help).unwrap();
+        assert!(help.iter().any(|l| l.trim_start().starts_with("probe ")), "{help:?}");
+        assert!(!help.iter().any(|l| l.contains("probe-mark")), "{help:?}");
     }
 }

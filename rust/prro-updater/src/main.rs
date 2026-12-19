@@ -1,5 +1,6 @@
-//! `prro-updater` — the update service. This build only looks (slice K2): see the library's
-//! `cli` module for the commands and what they write.
+//! `prro-updater` — the update service. This build only looks (slice K2) and can prove this
+//! PC's job scheduler (slice K3a, `probe scheduler`): see the library's `cli` module for the
+//! commands and what they write.
 
 fn main() {
     let mut out = Vec::new();
