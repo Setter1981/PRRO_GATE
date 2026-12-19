@@ -63,7 +63,9 @@ const SHOWN_COUNTERS: [&str; 7] = [
 ];
 
 pub fn shown_counter(name: &str) -> bool {
-    SHOWN_COUNTERS.contains(&name) || name.starts_with("diverged.") || name.starts_with("not_mirrored.")
+    SHOWN_COUNTERS.contains(&name)
+        || name.starts_with("diverged.")
+        || name.starts_with("not_mirrored.")
 }
 
 /// A shift in this state is not closed (never opened, closed and "no node state" are).
@@ -166,11 +168,13 @@ pub async fn companion_day(
             None if started_that_day => (BTreeMap::new(), false),
             None => (parse(&first), true),
         };
-        let entry = out.entry(component.clone()).or_insert_with(|| CompanionDay {
-            component,
-            counts: BTreeMap::new(),
-            partial: false,
-        });
+        let entry = out
+            .entry(component.clone())
+            .or_insert_with(|| CompanionDay {
+                component,
+                counts: BTreeMap::new(),
+                partial: false,
+            });
         entry.partial |= partial;
         for (k, v) in parse(&last) {
             let grown = v.saturating_sub(*base.get(&k).unwrap_or(&0));
@@ -250,7 +254,9 @@ async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
                 .map(str::to_string);
             let name = label
                 .and_then(|l| crate::names::one_line(&l, crate::names::NAME_CHARS))
-                .or_else(|| hostname.and_then(|h| crate::names::one_line(&h, crate::names::NAME_CHARS)))
+                .or_else(|| {
+                    hostname.and_then(|h| crate::names::one_line(&h, crate::names::NAME_CHARS))
+                })
                 .unwrap_or_else(|| truncate(&id, 8).to_string());
             Pc {
                 name,
@@ -572,7 +578,11 @@ async fn record(
 
 /// What the monitor tick does for the reports: the midnight snapshot when it is due, and each
 /// report once per local day from its hour on.
-pub async fn due(conn: &mut SqliteConnection, st: &AppState, now: DateTime<Utc>) -> sqlx::Result<()> {
+pub async fn due(
+    conn: &mut SqliteConnection,
+    st: &AppState,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
     midnight(conn, st, now).await?;
     let a = &st.cfg.alerts;
     let local = now.with_timezone(&tz_of(&a.time_zone));
@@ -608,12 +618,13 @@ pub async fn midnight(
         return Ok(false);
     }
     let night = local.date_naive().to_string();
-    let taken = sqlx::query("INSERT OR IGNORE INTO midnight_snapshots (night, taken_at) VALUES (?, ?)")
-        .bind(&night)
-        .bind(ts(now))
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+    let taken =
+        sqlx::query("INSERT OR IGNORE INTO midnight_snapshots (night, taken_at) VALUES (?, ?)")
+            .bind(&night)
+            .bind(ts(now))
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
     if taken == 0 {
         return Ok(false);
     }
@@ -623,7 +634,10 @@ pub async fn midnight(
     for pc in &pcs {
         // On air, or stopped normally (nothing changes while the gateway is down): its last
         // report stands. Silent (or never pulsed): unknown.
-        let known = matches!(pc.link(now, silent_after), Link::OnAir | Link::StoppedNormally);
+        let known = matches!(
+            pc.link(now, silent_after),
+            Link::OnAir | Link::StoppedNormally
+        );
         for r in regs.iter().filter(|r| r.install_id == pc.id) {
             if known && !shift_not_closed(&r.shift_state) {
                 continue;
@@ -672,8 +686,10 @@ async fn midnight_blocks(
             .await?;
     let Some(taken) = taken else {
         return Ok((
-            vec!["О 00:00: знімка змін немає — колектор не працював у першу годину після опівночі."
-                .into()],
+            vec![
+                "О 00:00: знімка змін немає — колектор не працював у першу годину після опівночі."
+                    .into(),
+            ],
             false,
         ));
     };
@@ -849,7 +865,12 @@ pub async fn morning(
         }
         let stopped = mine
             .iter()
-            .filter(|r| matches!(r.node_mode.to_ascii_uppercase().as_str(), "STOP_MODE" | "BLOCKED"))
+            .filter(|r| {
+                matches!(
+                    r.node_mode.to_ascii_uppercase().as_str(),
+                    "STOP_MODE" | "BLOCKED"
+                )
+            })
             .count();
         let held = mine.iter().filter(|r| r.held > 0).count();
         let old = mine
@@ -1187,7 +1208,9 @@ pub async fn evening(
     if open.is_empty() {
         sections.push("Відкритих змін зараз немає.".into());
     } else {
-        sections.push("Відкриті зміни зараз (за останнім звітом; поки точка працює — це нормально):".into());
+        sections.push(
+            "Відкриті зміни зараз (за останнім звітом; поки точка працює — це нормально):".into(),
+        );
         sections.extend(grouped(&open));
     }
     Ok(split(&header, &sections, PART_CHARS))
@@ -1202,12 +1225,23 @@ mod tests {
         let sections: Vec<String> = (0..40)
             .map(|i| format!("▪ ПК {i}\n{}", "довгий рядок ".repeat(20)))
             .collect();
-        let parts = split("PRRO: ранкове зведення 15.12.2026 09:00", &sections, PART_CHARS);
+        let parts = split(
+            "PRRO: ранкове зведення 15.12.2026 09:00",
+            &sections,
+            PART_CHARS,
+        );
         assert!(parts.len() > 1, "{}", parts.len());
         let n = parts.len();
         for (k, p) in parts.iter().enumerate() {
-            assert!(p.chars().count() <= PART_CHARS, "part {k}: {}", p.chars().count());
-            assert!(p.starts_with(&format!("PRRO: ранкове зведення 15.12.2026 09:00 ({}/{n})", k + 1)));
+            assert!(
+                p.chars().count() <= PART_CHARS,
+                "part {k}: {}",
+                p.chars().count()
+            );
+            assert!(p.starts_with(&format!(
+                "PRRO: ранкове зведення 15.12.2026 09:00 ({}/{n})",
+                k + 1
+            )));
         }
         // Every section whole, in order, in exactly one part.
         let all = parts.join("\n");
@@ -1236,7 +1270,11 @@ mod tests {
         assert_eq!(percent(0, 0), "—");
         assert!(shift_not_closed("OPENED") && shift_not_closed("CLOSING_LOCAL_PENDING_DRAIN"));
         assert!(shift_not_closed("REQUIRES_MANUAL_RECONCILIATION"));
-        assert!(!shift_not_closed("CLOSED") && !shift_not_closed("CREATED") && !shift_not_closed("UNKNOWN"));
+        assert!(
+            !shift_not_closed("CLOSED")
+                && !shift_not_closed("CREATED")
+                && !shift_not_closed("UNKNOWN")
+        );
         let shares = latency_shares(&[(
             "[250,500,1000,2000,5000,10000]".into(),
             "[10,20,30,4,3,2,1]".into(),

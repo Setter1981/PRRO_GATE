@@ -53,7 +53,11 @@ pub const DOC_YELLOW_SECS: u64 = 600;
 pub fn clock_words(ms: i64) -> String {
     format!(
         "{} на {}",
-        if ms < 0 { "відстає" } else { "поспішає" },
+        if ms < 0 {
+            "відстає"
+        } else {
+            "поспішає"
+        },
         secs_uk(ms.unsigned_abs())
     )
 }

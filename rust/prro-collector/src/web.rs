@@ -1433,7 +1433,10 @@ async fn search(
                         None => b,
                     }
                 })),
-                opt(&crate::names::shop_title(s(r, 6).as_deref(), s(r, 7).as_deref())),
+                opt(&crate::names::shop_title(
+                    s(r, 6).as_deref(),
+                    s(r, 7).as_deref(),
+                )),
             ]
         })
         .collect();
@@ -1442,7 +1445,14 @@ async fn search(
          установки)</p>{}",
         esc(&q),
         table(
-            &["Установка", "Id", "Каса", "ФН", "Мережа / підприємство", "Точка"],
+            &[
+                "Установка",
+                "Id",
+                "Каса",
+                "ФН",
+                "Мережа / підприємство",
+                "Точка"
+            ],
             &rows
         )
     );

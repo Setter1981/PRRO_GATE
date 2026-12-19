@@ -106,7 +106,12 @@ async fn seed(h: &H) {
     post_report(h, &r, SECRET).await;
     // Today.
     h.clock.set(t("2026-12-14T06:00:00Z"));
-    post_pulse(h, &pulse_of(A, 1, Some(c::PulseEvent::Start), "2026-12-14T06:00:00Z"), SECRET).await;
+    post_pulse(
+        h,
+        &pulse_of(A, 1, Some(c::PulseEvent::Start), "2026-12-14T06:00:00Z"),
+        SECRET,
+    )
+    .await;
     let mut r = report(A, 2, "0.1.0");
     r.gateway.build = Some("0.1.0+16706dfe".into());
     r.gateway.target = Some("x86_64-pc-windows-msvc".into());
@@ -134,7 +139,12 @@ async fn seed(h: &H) {
     post_report(h, &r, SECRET).await;
     // The mirror restarted at 12:00 (a new pid): its counters start from zero.
     h.clock.set(t("2026-12-14T12:00:00Z"));
-    post_pulse(h, &pulse_of(A, 1, Some(c::PulseEvent::Start), "2026-12-14T12:00:00Z"), SECRET).await;
+    post_pulse(
+        h,
+        &pulse_of(A, 1, Some(c::PulseEvent::Start), "2026-12-14T12:00:00Z"),
+        SECRET,
+    )
+    .await;
     let mut r = report(A, 3, "0.1.0");
     r.gateway.build = Some("0.1.0+16706dfe".into());
     r.gateway.target = Some("x86_64-pc-windows-msvc".into());
@@ -165,7 +175,12 @@ async fn seed(h: &H) {
     r.companions = vec![mirror(
         200,
         "2026-12-14T12:00:00Z",
-        &[("match", 5), ("diverged", 0), ("not_mirrored", 1), ("not_mirrored.X", 1)],
+        &[
+            ("match", 5),
+            ("diverged", 0),
+            ("not_mirrored", 1),
+            ("not_mirrored.X", 1),
+        ],
     )];
     post_report(h, &r, SECRET).await;
     set_label(&h.st.pool, A, Some("Кава-ПК")).await.unwrap();
@@ -191,7 +206,11 @@ async fn the_two_reports_from_a_seeded_database() {
     // Both reports as of 14:10 Kyiv.
     h.clock.set(t("2026-12-14T12:10:00Z"));
     let (morning, evening) = texts(&h).await;
-    println!("=== MORNING ===\n{}\n=== EVENING ===\n{}", morning.join("\n---\n"), evening.join("\n---\n"));
+    println!(
+        "=== MORNING ===\n{}\n=== EVENING ===\n{}",
+        morning.join("\n---\n"),
+        evening.join("\n---\n")
+    );
     assert_eq!(morning.len(), 1);
     let m = &morning[0];
     for needle in [
@@ -242,8 +261,10 @@ async fn each_report_is_recorded_once_a_day_from_its_hour_also_across_a_restart(
     let count = |kind: &'static str| {
         let h = &h;
         async move {
-            h.count(&format!("SELECT COUNT(*) FROM alerts_log WHERE kind = '{kind}'"))
-                .await
+            h.count(&format!(
+                "SELECT COUNT(*) FROM alerts_log WHERE kind = '{kind}'"
+            ))
+            .await
         }
     };
     h.clock.set(t("2026-12-14T06:59:00Z")); // 08:59 Kyiv
@@ -276,7 +297,10 @@ async fn each_report_is_recorded_once_a_day_from_its_hour_also_across_a_restart(
     // The next day: each again.
     h.clock.set(t("2026-12-15T19:30:00Z"));
     tick(&h.st).await.unwrap();
-    assert_eq!((count("digest").await, count("evening_report").await), (2, 2));
+    assert_eq!(
+        (count("digest").await, count("evening_report").await),
+        (2, 2)
+    );
 }
 
 #[tokio::test]
@@ -300,7 +324,10 @@ async fn the_former_digest_of_the_day_counts_as_that_mornings_report_and_each_ca
     tick(&h2.st).await.unwrap();
     assert_eq!(
         h2.alerts().await,
-        [("evening_report".to_string(), "evening:2026-12-14".to_string())]
+        [(
+            "evening_report".to_string(),
+            "evening:2026-12-14".to_string()
+        )]
     );
 }
 
@@ -325,9 +352,13 @@ async fn a_long_report_goes_in_parts_each_its_own_message_also_in_quiet_hours() 
         r.problems = vec![];
         r.companions = vec![];
         post_report(&h, &r, &secret).await;
-        set_label(&h.st.pool, &id, Some(&format!("Магазин номер {i} на довгій вулиці міста")))
-            .await
-            .unwrap();
+        set_label(
+            &h.st.pool,
+            &id,
+            Some(&format!("Магазин номер {i} на довгій вулиці міста")),
+        )
+        .await
+        .unwrap();
     }
     // A pending alert.
     let mut r = report(&format!("{:032x}", 1), 2, "0.1.0");
@@ -364,13 +395,16 @@ async fn a_long_report_goes_in_parts_each_its_own_message_also_in_quiet_hours() 
     for i in 1..=40 {
         let label = format!("Магазин номер {i} на довгій вулиці міста");
         assert_eq!(
-            sent.iter().filter(|s| s.contains(&format!("▪ ПК {label}\n"))).count(),
+            sent.iter()
+                .filter(|s| s.contains(&format!("▪ ПК {label}\n")))
+                .count(),
             1,
             "{label}: in exactly one part"
         );
     }
     assert_eq!(
-        h.count("SELECT COUNT(*) FROM alerts_log WHERE status != 'sent'").await,
+        h.count("SELECT COUNT(*) FROM alerts_log WHERE status != 'sent'")
+            .await,
         0
     );
 }
@@ -416,8 +450,20 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     h.clock.set(t("2026-12-14T22:00:30Z"));
     tick(&h.st).await.unwrap();
     let want = vec![
-        ("2026-12-15".to_string(), A.to_string(), 1, "OPENED".to_string(), true),
-        ("2026-12-15".to_string(), B.to_string(), 1, "OPENED".to_string(), false),
+        (
+            "2026-12-15".to_string(),
+            A.to_string(),
+            1,
+            "OPENED".to_string(),
+            true,
+        ),
+        (
+            "2026-12-15".to_string(),
+            B.to_string(),
+            1,
+            "OPENED".to_string(),
+            false,
+        ),
     ];
     assert_eq!(midnight_rows(&h).await, want);
     // A restart at 00:01, and a report that now closes register 1: the night stays as taken.
@@ -430,7 +476,10 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     );
     h.clock.set(t("2026-12-14T22:01:00Z"));
     let mut r = report(A, 3, "0.1.0");
-    r.registers = vec![shop_register(1, "4000000001", "CLOSED"), shop_register(2, "4000000002", "CLOSED")];
+    r.registers = vec![
+        shop_register(1, "4000000001", "CLOSED"),
+        shop_register(2, "4000000002", "CLOSED"),
+    ];
     post_report(&h, &r, SECRET).await;
     tick(&again).await.unwrap();
     assert_eq!(midnight_rows(&h).await, want);
@@ -441,7 +490,10 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     // The morning report names them; register 1 is closed now.
     h.clock.set(t("2026-12-15T07:00:00Z"));
     let mut conn = h.st.pool.acquire().await.unwrap();
-    let m = reports::morning(&mut conn, &h.st, h.now()).await.unwrap().join("\n");
+    let m = reports::morning(&mut conn, &h.st, h.now())
+        .await
+        .unwrap()
+        .join("\n");
     drop(conn);
     println!("=== MORNING AFTER MIDNIGHT ===\n{m}");
     for needle in [
@@ -454,7 +506,10 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     ] {
         assert!(m.contains(needle), "{needle:?} in\n{m}");
     }
-    assert!(!m.contains("4000000002: OPENED"), "closed by its last report");
+    assert!(
+        !m.contains("4000000002: OPENED"),
+        "closed by its last report"
+    );
     // The installation page keeps the history.
     let (cookie, _) = h.login().await;
     let page = h.get(&format!("/install/{A}"), Some(&cookie)).await.body;
@@ -474,7 +529,10 @@ async fn at_midnight_the_open_shifts_are_recorded_once_and_a_silent_pc_is_unknow
     tick(&h.st).await.unwrap();
     h.clock.set(t("2026-12-16T07:00:00Z"));
     let mut conn = h.st.pool.acquire().await.unwrap();
-    let m = reports::morning(&mut conn, &h.st, h.now()).await.unwrap().join("\n");
+    let m = reports::morning(&mut conn, &h.st, h.now())
+        .await
+        .unwrap()
+        .join("\n");
     assert!(m.contains("О 00:00 усі зміни були закриті."), "{m}");
 }
 
@@ -487,27 +545,56 @@ async fn labels_and_chains_are_set_and_cleared_and_a_deleted_installation_leaves
     post_report(&h, &r, SECRET).await;
     assert!(set_label(&h.st.pool, A, Some("  Кава-ПК ")).await.unwrap());
     assert!(!set_label(&h.st.pool, "no-such", Some("x")).await.unwrap());
-    assert!(set_chain(&h.st.pool, "12345678", Some("Кавова мережа"), h.now()).await.unwrap());
-    assert!(!set_chain(&h.st.pool, "12 34", Some("x"), h.now()).await.unwrap(), "not a tax number");
-    let dump = prro_collector::export::export(&h.st.pool, None, false).await.unwrap();
+    assert!(
+        set_chain(&h.st.pool, "12345678", Some("Кавова мережа"), h.now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !set_chain(&h.st.pool, "12 34", Some("x"), h.now())
+            .await
+            .unwrap(),
+        "not a tax number"
+    );
+    let dump = prro_collector::export::export(&h.st.pool, None, false)
+        .await
+        .unwrap();
     assert_eq!(dump["installations"][0]["label"], "Кава-ПК");
     assert_eq!(dump["chains"][0]["name"], "Кавова мережа");
     assert_eq!(dump["registers"][0]["tax_number"], "12345678");
     assert_eq!(dump["registers"][0]["org_name"], "ТОВ Ромашка");
     assert_eq!(dump["registers"][0]["point_name"], "Кава на розі");
     let (cookie, _) = h.login().await;
-    for q in ["12345678", "%D0%A0%D0%BE%D0%BC%D0%B0%D1%88%D0%BA%D0%B0", "4000000001", "%D0%9A%D0%B0%D0%B2%D0%BE%D0%B2%D0%B0"] {
+    for q in [
+        "12345678",
+        "%D0%A0%D0%BE%D0%BC%D0%B0%D1%88%D0%BA%D0%B0",
+        "4000000001",
+        "%D0%9A%D0%B0%D0%B2%D0%BE%D0%B2%D0%B0",
+    ] {
         let page = h.get(&format!("/search?q={q}"), Some(&cookie)).await.body;
         assert!(page.contains(&format!("/install/{A}")), "search {q}");
     }
     let inst = h.get(&format!("/install/{A}"), Some(&cookie)).await.body;
     assert!(inst.contains("Кавова мережа / ТОВ Ромашка (12345678)"));
     assert!(set_label(&h.st.pool, A, None).await.unwrap());
-    assert!(set_chain(&h.st.pool, "12345678", None, h.now()).await.unwrap());
-    assert!(!set_chain(&h.st.pool, "12345678", None, h.now()).await.unwrap(), "nothing to clear");
-    assert!(set_chain(&h.st.pool, "12345678", Some("Кавова мережа"), h.now()).await.unwrap());
+    assert!(set_chain(&h.st.pool, "12345678", None, h.now())
+        .await
+        .unwrap());
+    assert!(
+        !set_chain(&h.st.pool, "12345678", None, h.now())
+            .await
+            .unwrap(),
+        "nothing to clear"
+    );
+    assert!(
+        set_chain(&h.st.pool, "12345678", Some("Кавова мережа"), h.now())
+            .await
+            .unwrap()
+    );
     // Deleting the installation removes its registers (numbers and names) — not the chain.
-    assert!(prro_collector::store::delete_installation(&h.st.pool, A).await.unwrap());
+    assert!(prro_collector::store::delete_installation(&h.st.pool, A)
+        .await
+        .unwrap());
     assert_eq!(
         h.count("SELECT COUNT(*) FROM registers WHERE tax_number = '12345678' OR fiscal_number = '4000000001'").await,
         0

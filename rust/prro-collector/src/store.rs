@@ -764,18 +764,22 @@ pub async fn set_chain(
     if t.is_empty() || t.len() > 32 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Ok(false);
     }
-    let name = name.map(|n| truncate(n.trim(), 200)).filter(|n| !n.is_empty());
+    let name = name
+        .map(|n| truncate(n.trim(), 200))
+        .filter(|n| !n.is_empty());
     let n = match name {
-        Some(name) => sqlx::query(
-            "INSERT INTO chains (tax_number, name, updated_at) VALUES (?, ?, ?) \
+        Some(name) => {
+            sqlx::query(
+                "INSERT INTO chains (tax_number, name, updated_at) VALUES (?, ?, ?) \
              ON CONFLICT(tax_number) DO UPDATE SET name = excluded.name, \
              updated_at = excluded.updated_at",
-        )
-        .bind(t)
-        .bind(name)
-        .bind(ts(now))
-        .execute(pool)
-        .await?,
+            )
+            .bind(t)
+            .bind(name)
+            .bind(ts(now))
+            .execute(pool)
+            .await?
+        }
         None => {
             sqlx::query("DELETE FROM chains WHERE tax_number = ?")
                 .bind(t)

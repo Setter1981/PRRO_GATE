@@ -129,12 +129,11 @@ pub async fn flush(st: &AppState) -> anyhow::Result<usize> {
     let mut delivered = 0;
     loop {
         let now = st.now();
-        let sent_last_hour: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(1), 0) FROM telegram_sends WHERE sent_at > ?",
-        )
-        .bind(ts(now - chrono::Duration::hours(1)))
-        .fetch_one(&st.pool)
-        .await?;
+        let sent_last_hour: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(1), 0) FROM telegram_sends WHERE sent_at > ?")
+                .bind(ts(now - chrono::Duration::hours(1)))
+                .fetch_one(&st.pool)
+                .await?;
         if sent_last_hour >= i64::from(tg.max_messages_per_hour) {
             break;
         }

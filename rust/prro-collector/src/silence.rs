@@ -204,12 +204,8 @@ async fn stopped_registers(
             (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
         let (point, address): (Option<String>, Option<String>) = (row.get(5), row.get(6));
         let name = install_name(conn, &id).await;
-        let title = crate::names::register_title(
-            point.as_deref(),
-            address.as_deref(),
-            Some(&fiscal),
-            ord,
-        );
+        let title =
+            crate::names::register_title(point.as_deref(), address.as_deref(), Some(&fiscal), ord);
         let text = format!("[каса зупинена] {name}: {title} у {mode} понад {n} хв (з {since})");
         enqueue(
             conn,

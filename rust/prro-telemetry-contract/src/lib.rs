@@ -559,7 +559,10 @@ mod tests {
             "{reg},\"shift_opened_at\":\"2026-12-14T06:01:00Z\"}}"
         ))
         .unwrap();
-        assert_eq!(open.shift_opened_at.as_deref(), Some("2026-12-14T06:01:00Z"));
+        assert_eq!(
+            open.shift_opened_at.as_deref(),
+            Some("2026-12-14T06:01:00Z")
+        );
         // The shift's duration and what names the register: absent from older senders, as
         // sent from newer ones.
         assert_eq!(

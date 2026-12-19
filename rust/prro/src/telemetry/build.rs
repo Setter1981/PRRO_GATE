@@ -112,16 +112,24 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     // What names a register to a person — the receipt header's business name and tax number,
     // shop name and address (`fiscal_number_config`, read only).
     type Names = (String, Option<String>, Option<String>, Option<String>);
-    let names: BTreeMap<String, Names> =
-        sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>)>(
-            "SELECT fiscal_number, tax_number, org_name, point_name, org_address \
+    let names: BTreeMap<String, Names> = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT fiscal_number, tax_number, org_name, point_name, org_address \
              FROM fiscal_number_config",
-        )
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(f, t, o, p, a)| (f, (t, o, p, a)))
-        .collect();
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(f, t, o, p, a)| (f, (t, o, p, a)))
+    .collect();
     let ordinal_of: BTreeMap<String, u32> = regs
         .iter()
         .enumerate()
@@ -173,8 +181,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         // When the current shift was opened: the admin page's own read-only projection (the
         // business time of the shift's SHIFT_OPEN document) — asked only while a shift is
         // neither closed nor never opened; re-formatted by us (RFC 3339 UTC), else nothing.
-        let shift_opened_at = if matches!(shift_state.as_str(), "CLOSED" | "CREATED" | "UNKNOWN")
-        {
+        let shift_opened_at = if matches!(shift_state.as_str(), "CLOSED" | "CREATED" | "UNKNOWN") {
             None
         } else {
             crate::db::repositories::register_views::current_shift_opening(pool, fiscal_number)

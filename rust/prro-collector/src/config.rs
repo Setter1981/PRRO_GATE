@@ -356,12 +356,22 @@ mod tests {
     fn digest_hour_alone_still_sets_the_morning_report_and_the_evening_one_has_its_own() {
         let d = Config::parse("").unwrap().alerts;
         assert_eq!(
-            (d.digest_hour, d.morning_report, d.evening_report_hour, d.evening_report),
+            (
+                d.digest_hour,
+                d.morning_report,
+                d.evening_report_hour,
+                d.evening_report
+            ),
             (9, true, 21, true)
         );
         let old = Config::parse("[alerts]\ndigest_hour = 8").unwrap().alerts;
         assert_eq!(
-            (old.digest_hour, old.morning_report, old.evening_report_hour, old.evening_report),
+            (
+                old.digest_hour,
+                old.morning_report,
+                old.evening_report_hour,
+                old.evening_report
+            ),
             (8, true, 21, true)
         );
         let off = Config::parse(
@@ -370,10 +380,17 @@ mod tests {
         .unwrap()
         .alerts;
         assert_eq!(
-            (off.morning_report, off.evening_report, off.evening_report_hour),
+            (
+                off.morning_report,
+                off.evening_report,
+                off.evening_report_hour
+            ),
             (false, false, 20)
         );
         assert!(Config::parse("[alerts]\nevening_report_hour = 24").is_err());
-        assert!(Config::parse("[alerts]\nevening_hour = 20").is_err(), "a typo is an error");
+        assert!(
+            Config::parse("[alerts]\nevening_hour = 20").is_err(),
+            "a typo is an error"
+        );
     }
 }

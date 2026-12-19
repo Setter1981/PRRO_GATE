@@ -1709,7 +1709,10 @@ async fn a_register_line_carries_the_business_and_the_shop_as_the_receipt_header
     assert_eq!(r.address.as_deref(), Some(want.as_str()));
     let other = &b.report.registers[1];
     assert_eq!(other.tax_number.as_deref(), Some("12345678"));
-    assert_eq!((other.point_name.as_deref(), other.address.as_deref()), (None, None));
+    assert_eq!(
+        (other.point_name.as_deref(), other.address.as_deref()),
+        (None, None)
+    );
     assert_eq!(r.org_name.as_deref(), Some("ФОП Петренко Петро Петрович"));
     assert_eq!(other.org_name, None);
     assert_eq!(build::header_text(" \t\r\n "), None);

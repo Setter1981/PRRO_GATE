@@ -154,10 +154,7 @@ fn shop_lines(shops: &BTreeMap<String, Shop>, out: &mut Vec<String>) {
             out.push(format!("  · {reg}: {what}"));
         }
         if shop.quiet > 0 {
-            out.push(format!(
-                "  ще {} без зауважень",
-                registers_word(shop.quiet)
-            ));
+            out.push(format!("  ще {} без зауважень", registers_word(shop.quiet)));
         }
     }
 }
@@ -172,7 +169,12 @@ pub fn grouped(items: &[Item]) -> Vec<String> {
     let mut businesses: BTreeMap<(Option<String>, String), Shops> = BTreeMap::new();
     let mut unplaced: BTreeMap<String, Shops> = BTreeMap::new();
     for (p, what) in items {
-        let shops = match p.tax_number.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let shops = match p
+            .tax_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             Some(t) => businesses
                 .entry((
                     p.chain.clone().filter(|c| !c.trim().is_empty()),
@@ -193,7 +195,9 @@ pub fn grouped(items: &[Item]) -> Vec<String> {
     let any_free = businesses.keys().any(|(c, _)| c.is_none());
     // Chained businesses first (by chain), then the ones without a chain.
     let mut order: Vec<(&(Option<String>, String), &Shops)> = businesses.iter().collect();
-    order.sort_by(|a, b| (a.0 .0.is_none(), &a.0 .0, &a.0 .1).cmp(&(b.0 .0.is_none(), &b.0 .0, &b.0 .1)));
+    order.sort_by(|a, b| {
+        (a.0 .0.is_none(), &a.0 .0, &a.0 .1).cmp(&(b.0 .0.is_none(), &b.0 .0, &b.0 .1))
+    });
     let mut blocks = Vec::new();
     let mut last_chain: Option<Option<String>> = None;
     for ((chain, business), shops) in order {
@@ -246,7 +250,10 @@ mod tests {
             t(None, Some("м. Львів, пл. Ринок, 2"), Some("4000000002"), 1),
             "м. Львів, пл. Ринок, 2 · каса 4000000002"
         );
-        assert_eq!(t(Some("Кава"), None, Some("4000000003"), 1), "Кава · каса 4000000003");
+        assert_eq!(
+            t(Some("Кава"), None, Some("4000000003"), 1),
+            "Кава · каса 4000000003"
+        );
         assert_eq!(t(None, None, Some("4000000004"), 2), "каса 4000000004");
         assert_eq!(t(None, None, Some("  "), 6), "каса №6");
         assert_eq!(t(None, None, None, 6), "каса №6");
@@ -255,13 +262,24 @@ mod tests {
     #[test]
     fn long_names_are_cut_with_an_ellipsis_and_stay_on_one_line() {
         let long = "Дуже довга назва\nторгової точки ".repeat(5);
-        let title = register_title(Some(&long), Some(&"вул. Довга, ".repeat(10)), Some("4000000001"), 1);
+        let title = register_title(
+            Some(&long),
+            Some(&"вул. Довга, ".repeat(10)),
+            Some("4000000001"),
+            1,
+        );
         assert!(!title.contains('\n'), "{title}");
         let (shop, reg) = title.split_once(" · ").unwrap();
         assert_eq!(reg, "каса 4000000001");
         let (name, addr) = shop.split_once(", ").unwrap();
-        assert!(name.ends_with('…') && name.chars().count() == NAME_CHARS, "{name}");
-        assert!(addr.ends_with('…') && addr.chars().count() <= ADDRESS_CHARS, "{addr}");
+        assert!(
+            name.ends_with('…') && name.chars().count() == NAME_CHARS,
+            "{name}"
+        );
+        assert!(
+            addr.ends_with('…') && addr.chars().count() <= ADDRESS_CHARS,
+            "{addr}"
+        );
         assert_eq!(one_line("  \t ", 10), None);
         assert_eq!(one_line("коротко", 10).as_deref(), Some("коротко"));
         assert_eq!(
@@ -293,12 +311,18 @@ mod tests {
     #[test]
     fn registers_group_business_shop_register_and_quiet_ones_are_counted() {
         let items = vec![
-            (place(None, Some("12345678"), "Кава", "4000000001"), Some("зупинена".into())),
+            (
+                place(None, Some("12345678"), "Кава", "4000000001"),
+                Some("зупинена".into()),
+            ),
             (place(None, Some("12345678"), "Кава", "4000000002"), None),
             (place(None, Some("12345678"), "Кава", "4000000003"), None),
             (place(None, Some("12345678"), "Чай", "4000000004"), None),
             (place(None, Some("87654321"), "Хліб", "4000000005"), None),
-            (place(None, None, "Сир", "4000000006"), Some("утримано документів: 1".into())),
+            (
+                place(None, None, "Сир", "4000000006"),
+                Some("утримано документів: 1".into()),
+            ),
         ];
         assert_eq!(
             grouped(&items),
@@ -313,8 +337,14 @@ mod tests {
     #[test]
     fn a_chain_leads_its_businesses_and_the_rest_come_under_no_chain() {
         let items = vec![
-            (place(Some("Кавова мережа"), Some("22222222"), "Б", "4000000002"), None),
-            (place(Some("Кавова мережа"), Some("11111111"), "А", "4000000001"), Some("офлайн".into())),
+            (
+                place(Some("Кавова мережа"), Some("22222222"), "Б", "4000000002"),
+                None,
+            ),
+            (
+                place(Some("Кавова мережа"), Some("11111111"), "А", "4000000001"),
+                Some("офлайн".into()),
+            ),
             (place(None, Some("33333333"), "В", "4000000003"), None),
         ];
         assert_eq!(
