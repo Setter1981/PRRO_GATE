@@ -1,0 +1,2 @@
+live-dps	prro-release-trust	prro-release-trust	fetch::tests::a_shipped_build_asks_https_only_and_follows_no_redirect	false
+live-dps	prro-release-trust	prro-release-trust	fetch::tests::the_download_deadline_is_a_minute_plus_a_second_per_32_kib_at_most_two_hours	false

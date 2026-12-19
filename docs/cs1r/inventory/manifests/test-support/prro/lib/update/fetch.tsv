@@ -8,10 +8,8 @@ test-support	prro	prro	update::fetch::tests::a_part_longer_than_the_package_is_d
 test-support	prro	prro	update::fetch::tests::a_redirect_is_not_followed	false
 test-support	prro	prro	update::fetch::tests::a_resume_takes_only_the_missing_bytes	false
 test-support	prro	prro	update::fetch::tests::a_second_download_of_the_same_package_is_refused	false
-test-support	prro	prro	update::fetch::tests::a_shipped_build_asks_https_only_and_follows_no_redirect	false
 test-support	prro	prro	update::fetch::tests::a_truncated_download_is_resumed_with_a_range_request	false
 test-support	prro	prro	update::fetch::tests::no_download_without_free_space	false
 test-support	prro	prro	update::fetch::tests::package_urls_resolve_beside_the_manifest	false
-test-support	prro	prro	update::fetch::tests::the_download_deadline_is_a_minute_plus_a_second_per_32_kib_at_most_two_hours	false
 test-support	prro	prro	update::fetch::tests::the_free_space_asked_for_is_the_rest_of_the_package_plus_64_mib	false
 test-support	prro	prro	update::fetch::tests::the_manifest_and_its_signature_are_fetched_from_the_configured_address_only	false

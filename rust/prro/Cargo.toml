@@ -46,7 +46,11 @@ default = []
 # `boot_phase::run_boot_reconciliation` directly MUST pass
 # `--features test-support`.  Without it, those test targets fail to
 # compile — by design.
-test-support = []
+#
+# It also switches on the shared release-trust crate's own `test-support` (plain `http://` to
+# an update source, which the self-update's download allowed in a test build before it moved
+# there) — and only this feature does: a release build refuses both.
+test-support = ["prro-release-trust/test-support"]
 
 # W4-Z3 live-DPS smoke gate.  Gates the `tests/live_dps_extended_smoke.rs`
 # target (whole file is `#![cfg(feature = "live-dps")]`), so it does NOT
@@ -68,6 +72,10 @@ prro-domain = { path = "../prro-domain" }
 # Receipt printing (slice L): the pure layout crate the print view builder (`services::print_view`)
 # fills from the ledger. No I/O of its own; depends on serde only.
 prro-print = { path = "../prro-print" }
+# Self-update: the release trust check (keys, signature, version, the package's hash) in one
+# crate shared with every program that installs a release; re-exported at its old paths in
+# `update::manifest`. Depends on no program and adds no crate to the lockfile.
+prro-release-trust = { path = "../prro-release-trust" }
 # Receipt printing (slice B1): the QR of the admin print page, drawn by the page itself as an
 # inline SVG from the module matrix (`admin_ui::print::qr_svg`). No default features: no
 # `image` crate, no built-in renderers — pure Rust, the encoder only.
