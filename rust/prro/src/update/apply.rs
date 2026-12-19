@@ -1561,6 +1561,27 @@ mod tests {
         assert_eq!(left(&l), all);
     }
 
+    /// The backups' folder not there is nothing to prune (`Ok(0)`, not an error); a folder
+    /// that cannot be listed for another reason (a file in its place) is an error that names
+    /// it, and nothing is removed. No state file — `state::load` says "none" — so the folder
+    /// alone decides.
+    #[test]
+    fn a_missing_backups_folder_is_nothing_to_prune_an_unlistable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path(), "prro");
+        assert_eq!(state::load(&l.state_file()).unwrap(), None);
+        assert!(!l.backups_dir().exists());
+        assert_eq!(prune_backups_in(&l), Ok(0));
+
+        std::fs::create_dir_all(&l.staging_dir).unwrap();
+        let in_place = b"a file where the folder would be";
+        std::fs::write(l.backups_dir(), in_place).unwrap();
+        let e = prune_backups_in(&l).unwrap_err();
+        assert!(e.contains(&l.backups_dir().display().to_string()), "{e}");
+        assert_eq!(std::fs::read(l.backups_dir()).unwrap(), in_place);
+        assert_eq!(std::fs::read_dir(&l.staging_dir).unwrap().count(), 1);
+    }
+
     /// A prune that fails (here: the backups' folder is a file) is logged and changes no
     /// outcome: the confirmation stands.
     #[tokio::test]
