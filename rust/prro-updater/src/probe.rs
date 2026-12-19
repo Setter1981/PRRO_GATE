@@ -833,7 +833,10 @@ mod tests {
         );
         assert!(removed.starts_with(&prefix), "{removed}");
         assert!(matches!(report.verdict, Verdict::NotProven(_)));
-        assert!(fake.jobs.borrow().is_empty(), "the job is removed all the same");
+        assert!(
+            fake.jobs.borrow().is_empty(),
+            "the job is removed all the same"
+        );
         assert!(matches!(
             read_mark(&mark_file(&rig.probe_dir, NONCE), NONCE),
             Some(Err(_))

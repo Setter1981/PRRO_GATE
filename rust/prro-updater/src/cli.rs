@@ -1346,7 +1346,11 @@ mod tests {
         // platform, so the command reaches the point where it asks for its scheduler.
         let (env, _) = windows_env(&site, &program_data);
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(["prro-updater", "probe", "scheduler"], &env, &mut Vec::new())
+            run(
+                ["prro-updater", "probe", "scheduler"],
+                &env,
+                &mut Vec::new(),
+            )
         }));
         let payload = refused.expect_err("a test's Env reached a scheduler unasked");
         let message = payload
