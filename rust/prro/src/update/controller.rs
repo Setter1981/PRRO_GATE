@@ -3811,8 +3811,8 @@ mod tests {
         }
     }
 
-    /// The production trust's root is the compiled-in one (keys A, B and C, two needed). This
-    /// build observes against it and reports — it is not asked to accept by it.
+    /// The production trust's root is the compiled-in one (keys A, B and C, two needed): the
+    /// root this build judges the second signature by — and requires.
     #[test]
     fn the_production_trust_observes_against_the_compiled_in_root() {
         let root = Trust::production().root().clone();
