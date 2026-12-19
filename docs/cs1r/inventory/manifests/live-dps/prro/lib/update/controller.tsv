@@ -44,7 +44,7 @@ live-dps	prro	prro	update::controller::tests::the_operators_retry_takes_a_failed
 live-dps	prro	prro	update::controller::tests::the_production_root_never_installs_a_release_of_throwaway_keys	false
 live-dps	prro	prro	update::controller::tests::the_production_trust_observes_against_the_compiled_in_root	false
 live-dps	prro	prro	update::controller::tests::the_same_key_twice_is_reported_not_enough_1_where_required_will_refuse	false
-live-dps	prro	prro	update::controller::tests::the_second_file_is_asked_and_audited_once_per_release	false
+live-dps	prro	prro	update::controller::tests::the_second_file_of_a_release_with_enough_signatures_is_asked_and_audited_once	false
 live-dps	prro	prro	update::controller::tests::the_status_and_the_refusals_say_what_the_release_waits_for	false
 live-dps	prro	prro	update::controller::tests::the_status_lines_name_the_mode_and_what_waits	false
 live-dps	prro	prro	update::controller::tests::the_stop_waits_for_a_check_in_progress_to_end	false
