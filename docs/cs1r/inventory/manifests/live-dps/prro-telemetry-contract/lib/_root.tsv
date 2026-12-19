@@ -1,3 +1,5 @@
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::a_heartbeat_reads_with_unknown_fields_and_defaults	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::an_envelope_with_an_extra_field_and_no_optional_sections_reads	false
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::build_and_target_are_optional_and_travel_as_sent	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::cases_are_absent_unless_present	false
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::shift_ever_opened_is_optional_and_travels_as_sent	false

@@ -1,0 +1,4 @@
+test-support	prro-collector	prro-collector	names::tests::a_chain_leads_its_businesses_and_the_rest_come_under_no_chain	false
+test-support	prro-collector	prro-collector	names::tests::a_register_is_written_shop_address_number_with_each_fallback	false
+test-support	prro-collector	prro-collector	names::tests::long_names_are_cut_with_an_ellipsis_and_stay_on_one_line	false
+test-support	prro-collector	prro-collector	names::tests::registers_group_business_shop_register_and_quiet_ones_are_counted	false
