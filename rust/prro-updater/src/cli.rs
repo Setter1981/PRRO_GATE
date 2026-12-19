@@ -330,7 +330,12 @@ where
 
 /// `probe scheduler`: the proof over the platform's scheduler (or the one `env` gives), its
 /// lines printed; exit 0 only when PROVEN.
-fn probe_cmd(env: &Env, state: &Path, wait: Duration, out: &mut Vec<String>) -> Result<(), Failure> {
+fn probe_cmd(
+    env: &Env,
+    state: &Path,
+    wait: Duration,
+    out: &mut Vec<String>,
+) -> Result<(), Failure> {
     let probe_dir = state.join(PROBE_DIR);
     let platform: Rc<dyn Scheduler> = match &env.scheduler {
         Some(scheduler) => scheduler.clone(),
@@ -1312,7 +1317,10 @@ mod tests {
             ]
         );
         assert!(fake.jobs.borrow().is_empty());
-        assert!(fake.calls.borrow().contains(&Call::Delete(PROBE_JOB.into())));
+        assert!(fake
+            .calls
+            .borrow()
+            .contains(&Call::Delete(PROBE_JOB.into())));
         assert!(!probe_dir.exists());
         assert!(!mark_file(&probe_dir, PROBE_NONCE).exists());
     }
@@ -1458,11 +1466,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, EXIT_REFUSED);
-        assert!(err.message.starts_with("refused: probe-mark: "), "{}", err.message);
+        assert!(
+            err.message.starts_with("refused: probe-mark: "),
+            "{}",
+            err.message
+        );
         // Hidden from --help; `probe` is listed.
         let mut help = Vec::new();
         run(["prro-updater", "--help"], &env, &mut help).unwrap();
-        assert!(help.iter().any(|l| l.trim_start().starts_with("probe ")), "{help:?}");
+        assert!(
+            help.iter().any(|l| l.trim_start().starts_with("probe ")),
+            "{help:?}"
+        );
         assert!(!help.iter().any(|l| l.contains("probe-mark")), "{help:?}");
     }
 }

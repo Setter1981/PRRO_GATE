@@ -129,7 +129,9 @@ impl fmt::Display for SchedulerError {
                 }
                 Ok(())
             }
-            SchedulerError::Unreadable { what, why } => write!(f, "{what} could not be read: {why}"),
+            SchedulerError::Unreadable { what, why } => {
+                write!(f, "{what} could not be read: {why}")
+            }
             SchedulerError::Local { what, why } => write!(f, "{what}: {why}"),
             SchedulerError::Refused(why) => write!(f, "refused: {why}"),
         }
@@ -372,8 +374,14 @@ fn trigger(element: &Element) -> Result<Trigger, String> {
     let repetition = element.child("Repetition")?;
     Ok(Trigger {
         enabled: enabled_of(element)?,
-        interval: repetition.map(|r| text_of(r, "Interval")).transpose()?.flatten(),
-        duration: repetition.map(|r| text_of(r, "Duration")).transpose()?.flatten(),
+        interval: repetition
+            .map(|r| text_of(r, "Interval"))
+            .transpose()?
+            .flatten(),
+        duration: repetition
+            .map(|r| text_of(r, "Duration"))
+            .transpose()?
+            .flatten(),
         end_boundary: text_of(element, "EndBoundary")?,
     })
 }
@@ -396,10 +404,7 @@ pub fn parse_task_xml(text: &str) -> Result<JobFacts, String> {
         match action.name.as_str() {
             "Exec" => execs.push(action),
             "ComHandler" | "SendEmail" | "ShowMessage" => {
-                return Err(format!(
-                    "not our job's shape: a <{}> action",
-                    action.name
-                ))
+                return Err(format!("not our job's shape: a <{}> action", action.name))
             }
             _ => {}
         }
@@ -514,7 +519,10 @@ pub fn same_program(registered: &Path, found: &str) -> bool {
     };
     !found.contains('%')
         && registered.chars().count() == found.chars().count()
-        && registered.chars().zip(found.chars()).all(|(a, b)| fold(a) == fold(b))
+        && registered
+            .chars()
+            .zip(found.chars())
+            .all(|(a, b)| fold(a) == fold(b))
 }
 
 /// The verdict on what was read back for the job: the action exactly the registered one, the
@@ -568,9 +576,7 @@ pub fn judge_job(spec: &JobSpec, facts: &JobFacts) -> Vec<Missing> {
             (Some(i), _, _) if i != INTERVAL => Some(format!(
                 "the time trigger repeats every {i}, not {INTERVAL}"
             )),
-            (_, Some(d), _) if !d.is_empty() => {
-                Some(format!("the repetition stops after {d}"))
-            }
+            (_, Some(d), _) if !d.is_empty() => Some(format!("the repetition stops after {d}")),
             (_, _, Some(end)) => Some(format!("the time trigger ends at {end}")),
             _ => None,
         },
@@ -768,11 +774,7 @@ pub(crate) mod tests {
         JobSpec {
             name: "PrroUpdaterProbe-0123abcd".into(),
             program: abs("Prro/updater/prro-updater.exe"),
-            arguments: vec![
-                "probe-mark".into(),
-                "--nonce".into(),
-                "0123abcd".repeat(4),
-            ],
+            arguments: vec!["probe-mark".into(), "--nonce".into(), "0123abcd".repeat(4)],
             description: "a probe".into(),
         }
     }
@@ -945,7 +947,10 @@ pub(crate) mod tests {
         let ok = spec();
         for (edit, why) in [
             (spec_edit(|j| j.name = String::new()), "the job name \"\""),
-            (spec_edit(|j| j.name = "a\\b".into()), "the job name \"a\\\\b\""),
+            (
+                spec_edit(|j| j.name = "a\\b".into()),
+                "the job name \"a\\\\b\"",
+            ),
             (spec_edit(|j| j.name = "a b".into()), "the job name"),
             (spec_edit(|j| j.name = "x".repeat(65)), "the job name"),
             (spec_edit(|j| j.name = "..".into()), "the job name"),
@@ -965,7 +970,10 @@ pub(crate) mod tests {
                 spec_edit(|j| j.program = abs("a\u{7}b.exe")),
                 "the program holds the control character",
             ),
-            (spec_edit(|j| j.program = abs("%TEMP%/x.exe")), "the program"),
+            (
+                spec_edit(|j| j.program = abs("%TEMP%/x.exe")),
+                "the program",
+            ),
             (
                 spec_edit(|j| j.arguments.push("%PATH%".into())),
                 "the argument \"%PATH%\" holds a '%'",
@@ -978,7 +986,9 @@ pub(crate) mod tests {
         }
         let mut job = ok.clone();
         job.program = abs("%TEMP%/x.exe");
-        assert!(task_xml(&job).unwrap_err().ends_with("holds a '%' or a '\"'"));
+        assert!(task_xml(&job)
+            .unwrap_err()
+            .ends_with("holds a '%' or a '\"'"));
         for name in ["a", "A.b_c-9", &"x".repeat(64), ".a"] {
             let mut job = ok.clone();
             job.name = name.to_string();
@@ -1013,7 +1023,9 @@ pub(crate) mod tests {
         };
         let missing = judge_job(&job, &facts);
         assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(matches!(&missing[0], Missing::Action(w) if w.starts_with("the program is \"%SystemRoot%")));
+        assert!(
+            matches!(&missing[0], Missing::Action(w) if w.starts_with("the program is \"%SystemRoot%"))
+        );
         // With CRLF, a UTF-8 byte-order mark's character, the UTF-16 one: the same.
         let crlf = VISTA_READBACK.replace("\r\n", "\n").replace('\n', "\r\n");
         assert_eq!(parse_task_xml(&crlf).unwrap(), facts);
@@ -1036,9 +1048,15 @@ pub(crate) mod tests {
             .replace("<Exec>", "<Exec x=\"1\"><WorkingDirectory>C:\\</WorkingDirectory>");
         let facts = parse_task_xml(&extra).unwrap();
         assert_eq!(judge(&spec(), &facts, &protected()), vec![]);
-        let prefixed = xml.replace("<", "<t:").replace("<t:/", "</t:").replace("<t:?", "<?");
+        let prefixed = xml
+            .replace("<", "<t:")
+            .replace("<t:/", "</t:")
+            .replace("<t:?", "<?");
         let prefixed = prefixed.replace("xmlns=", "xmlns:t=");
-        assert_eq!(parse_task_xml(&prefixed).unwrap(), parse_task_xml(&xml).unwrap());
+        assert_eq!(
+            parse_task_xml(&prefixed).unwrap(),
+            parse_task_xml(&xml).unwrap()
+        );
     }
 
     #[test]
@@ -1132,8 +1150,14 @@ pub(crate) mod tests {
             );
         }
         // A non-ASCII path compares by its simple upper-case form.
-        assert!(same_program(&abs("Каса/Prro.exe"), &abs("КАСА/prro.EXE").display().to_string()));
-        assert!(!same_program(&abs("Каса/Prro.exe"), &abs("Касо/prro.exe").display().to_string()));
+        assert!(same_program(
+            &abs("Каса/Prro.exe"),
+            &abs("КАСА/prro.EXE").display().to_string()
+        ));
+        assert!(!same_program(
+            &abs("Каса/Prro.exe"),
+            &abs("Касо/prro.exe").display().to_string()
+        ));
     }
 
     #[test]
@@ -1263,7 +1287,10 @@ pub(crate) mod tests {
         );
         let mut p = protected();
         p.others = vec!["BU".into()];
-        assert_eq!(judge_protection(&p), vec![Missing::Writers(vec!["BU".into()])]);
+        assert_eq!(
+            judge_protection(&p),
+            vec![Missing::Writers(vec!["BU".into()])]
+        );
         let mut p = protected();
         p.everybody = true;
         assert_eq!(
@@ -1284,10 +1311,14 @@ pub(crate) mod tests {
             s.delete("x").unwrap_err(),
             s.exists("x").unwrap_err(),
         ];
-        for (e, what) in errors
-            .iter()
-            .zip(["create", "run now", "read back", "protection", "delete", "exists"])
-        {
+        for (e, what) in errors.iter().zip([
+            "create",
+            "run now",
+            "read back",
+            "protection",
+            "delete",
+            "exists",
+        ]) {
             assert_eq!(e, &SchedulerError::NotSupported { what });
             assert_eq!(
                 e.to_string(),

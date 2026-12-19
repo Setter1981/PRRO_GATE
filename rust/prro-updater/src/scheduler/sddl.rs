@@ -148,8 +148,9 @@ fn ace(body: &str) -> Result<Option<(String, bool)>, String> {
     if fields.len() < 6 {
         return Err(format!("the entry ({body}) has fewer than six fields"));
     }
-    let (kind, flags, rights_field, guid, inherit_guid, sid) =
-        (fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
+    let (kind, flags, rights_field, guid, inherit_guid, sid) = (
+        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+    );
     let allow = match kind {
         "A" | "OA" | "XA" | "ZA" => true,
         "D" | "OD" | "XD" => false,
@@ -346,7 +347,10 @@ mod tests {
             ("D:(A;;CR;;;BU)", "BU"),
             // Inherit-only still counts; so do the object and callback allow types.
             ("D:(A;OICIIO;GA;;;CO)", "CO"),
-            ("D:(OA;;WP;;;BU)(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)", "BU"),
+            (
+                "D:(OA;;WP;;;BU)(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)",
+                "BU",
+            ),
             ("D:(XA;;FA;;;BU;(@User.x == \"a;b)\"))", "BU"),
             ("D:(ZA;;FA;;;BU;(x))", "BU"),
         ] {
@@ -362,7 +366,15 @@ mod tests {
     #[test]
     fn hex_masks_count_by_their_bits() {
         for bit in [
-            0x2u32, 0x4, 0x10, 0x100, 0x10000, 0x40000, 0x80000, 0x1000_0000, 0x4000_0000,
+            0x2u32,
+            0x4,
+            0x10,
+            0x100,
+            0x10000,
+            0x40000,
+            0x80000,
+            0x1000_0000,
+            0x4000_0000,
         ] {
             let sddl = format!("D:(A;;{:#x};;;BU)", bit | 0x1);
             assert_eq!(others(&sddl), vec!["BU".to_string()], "{sddl}");
@@ -374,10 +386,7 @@ mod tests {
     #[test]
     fn deny_entries_neither_protect_nor_count() {
         assert!(others("D:(D;;FA;;;BU)(A;;FA;;;SY)").is_empty());
-        assert_eq!(
-            others("D:(D;;FA;;;BU)(A;;FA;;;BU)"),
-            vec!["BU".to_string()]
-        );
+        assert_eq!(others("D:(D;;FA;;;BU)(A;;FA;;;BU)"), vec!["BU".to_string()]);
     }
 
     #[test]
@@ -389,7 +398,11 @@ mod tests {
 
     #[test]
     fn a_missing_or_null_dacl_is_everybody() {
-        for sddl in ["O:SYG:SY", "D:NO_ACCESS_CONTROL", "O:BAD:PNO_ACCESS_CONTROL"] {
+        for sddl in [
+            "O:SYG:SY",
+            "D:NO_ACCESS_CONTROL",
+            "O:BAD:PNO_ACCESS_CONTROL",
+        ] {
             assert!(sddl_protection(sddl).unwrap().everybody, "{sddl}");
         }
         assert!(!sddl_protection("D:P").unwrap().everybody);

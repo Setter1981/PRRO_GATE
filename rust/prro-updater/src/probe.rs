@@ -149,7 +149,10 @@ mod fake_clock {
 
 /// A nonce: exactly 32 lowercase hex digits (it names a file and a job: nothing else passes).
 pub fn is_nonce(nonce: &str) -> bool {
-    nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A fresh nonce: SHA-256 over two keyed hashes of the standard library's per-process random
@@ -685,7 +688,10 @@ mod tests {
     /// no job left, no mark left, the probe folder (made by the run) gone.
     fn cleaned_up(rig: &Rig, fake: &FakeScheduler) {
         assert!(fake.jobs.borrow().is_empty(), "a job is left");
-        assert!(!mark_file(&rig.probe_dir, NONCE).exists(), "the mark is left");
+        assert!(
+            !mark_file(&rig.probe_dir, NONCE).exists(),
+            "the mark is left"
+        );
         assert!(!rig.probe_dir.exists(), "the probe folder is left");
         let calls = calls(fake);
         assert!(
@@ -833,7 +839,9 @@ mod tests {
             assert_eq!(line(&report, key), "not reached", "{key}");
         }
         assert_eq!(line(&report, "removed"), "yes");
-        assert!(matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("created: no: schtasks /Create exited with code 1")));
+        assert!(
+            matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("created: no: schtasks /Create exited with code 1"))
+        );
         // The clean-up looked for the job (there was none to delete).
         assert_eq!(
             calls(&fake),
@@ -897,7 +905,10 @@ mod tests {
         let rig = Rig::new();
         let (report, fake) = with_facts(&rig, |f| f.program = "%SystemRoot%\\x.exe".into());
         let action = line(&report, "read_back.action").to_string();
-        assert!(action.starts_with("differs: the program is \"%SystemRoot%"), "{action}");
+        assert!(
+            action.starts_with("differs: the program is \"%SystemRoot%"),
+            "{action}"
+        );
         assert_eq!(
             report.verdict,
             Verdict::NotProven(format!("read_back.action: {action}"))
@@ -1049,7 +1060,9 @@ mod tests {
             "not read: the job file's saved ACL could not be read: 1 lines, not the file's \
              name and its SDDL"
         );
-        assert!(matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("read_back.protection: not read")));
+        assert!(
+            matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("read_back.protection: not read"))
+        );
         cleaned_up(&rig, &fake);
     }
 
@@ -1153,7 +1166,9 @@ mod tests {
         assert_eq!(line(&report, "removed"), "yes: nothing was created");
         assert_eq!(calls(&fake), vec![Call::Exists(JOB.into())]);
         assert_eq!(fake.jobs.borrow().get(JOB), Some(&theirs));
-        assert!(matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("created: no: a job named")));
+        assert!(
+            matches!(&report.verdict, Verdict::NotProven(w) if w.starts_with("created: no: a job named"))
+        );
         // The scheduler cannot be asked: not proven, nothing made.
         let fake = FakeScheduler {
             fail_exists: Some(SchedulerError::NotStarted {

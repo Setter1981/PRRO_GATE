@@ -144,8 +144,14 @@ pub fn run_tool(
     })?;
     let (sender, outputs) = mpsc::channel();
     for (index, pipe) in [
-        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
     ]
     .into_iter()
     .enumerate()
@@ -262,9 +268,7 @@ pub fn icacls_saved_sddl(bytes: &[u8], file_name: &str) -> Result<String, String
         .collect();
     match lines[..] {
         [name, sddl] if name.eq_ignore_ascii_case(file_name) => Ok(sddl.to_string()),
-        [name, _] => Err(format!(
-            "it names the file {name:?}, not {file_name:?}"
-        )),
+        [name, _] => Err(format!("it names the file {name:?}, not {file_name:?}")),
         _ => Err(format!(
             "{} lines, not the file's name and its SDDL",
             lines.len()
@@ -362,7 +366,10 @@ impl Scheduler for ToolScheduler {
             .write(true)
             .create_new(true)
             .open(&file)
-            .and_then(|mut f| f.write_all(&utf16le_with_bom(&xml)).and_then(|()| f.sync_all()));
+            .and_then(|mut f| {
+                f.write_all(&utf16le_with_bom(&xml))
+                    .and_then(|()| f.sync_all())
+            });
         let result = match written {
             Err(e) => Err(SchedulerError::Local {
                 what: format!("writing {}", file.display()),
@@ -517,12 +524,25 @@ mod tests {
         assert_eq!(dirs.tools, PathBuf::from("D:\\WINNT\\System32"));
         assert_eq!(dirs.tasks, PathBuf::from("D:\\WINNT\\System32\\Tasks"));
         let s = ToolScheduler::windows(&env, Path::new("/w"));
-        assert_eq!(s.schtasks, Tool::at(PathBuf::from("D:\\WINNT\\System32\\schtasks.exe")));
-        assert_eq!(s.icacls, Tool::at(PathBuf::from("D:\\WINNT\\System32\\icacls.exe")));
+        assert_eq!(
+            s.schtasks,
+            Tool::at(PathBuf::from("D:\\WINNT\\System32\\schtasks.exe"))
+        );
+        assert_eq!(
+            s.icacls,
+            Tool::at(PathBuf::from("D:\\WINNT\\System32\\icacls.exe"))
+        );
         assert_eq!(s.deadline, Duration::from_secs(30));
         assert_eq!(s.work_dir, PathBuf::from("/w"));
         // A SystemRoot that is not an absolute drive path is not used.
-        for bad in ["Windows", "\\Windows", "C:Windows", "", "C:\\Win\ndows", "%SystemDrive%\\W"] {
+        for bad in [
+            "Windows",
+            "\\Windows",
+            "C:Windows",
+            "",
+            "C:\\Win\ndows",
+            "%SystemDrive%\\W",
+        ] {
             let env = move |name: &str| (name == "SystemRoot").then(|| OsString::from(bad));
             assert_eq!(
                 windows_dirs(&env).tools,
@@ -539,7 +559,8 @@ mod tests {
             }
         );
         // A 32-bit program on 64-bit Windows: the native tools, through Sysnative.
-        let wow64 = |name: &str| (name == "PROCESSOR_ARCHITEW6432").then(|| OsString::from("AMD64"));
+        let wow64 =
+            |name: &str| (name == "PROCESSOR_ARCHITEW6432").then(|| OsString::from("AMD64"));
         assert_eq!(
             windows_dirs(&wow64),
             WindowsDirs {
@@ -661,11 +682,18 @@ mod tests {
             let file = stand.work.join(format!("{}.xml", job.name));
             assert_eq!(
                 stand.log("schtasks"),
-                vec![format!("/Create /TN {} /XML {} /F", job.name, file.display())]
+                vec![format!(
+                    "/Create /TN {} /XML {} /F",
+                    job.name,
+                    file.display()
+                )]
             );
             let created = std::fs::read(stand.dir.join("created.xml")).unwrap();
             assert_eq!(created, utf16le_with_bom(&task_xml(&job).unwrap()));
-            assert!(stand.work_files().is_empty(), "the definition's file is removed");
+            assert!(
+                stand.work_files().is_empty(),
+                "the definition's file is removed"
+            );
             // A refusal: the code kept, the file removed all the same.
             stand.set("code", b"1");
             let err = stand.scheduler.create(&job).unwrap_err();
@@ -745,7 +773,10 @@ mod tests {
             stand.set("answer.xml", VISTA_READBACK.as_bytes());
             let facts = stand.scheduler.read_back(&name).unwrap();
             assert_eq!(facts.user_id.as_deref(), Some("S-1-5-18"));
-            assert_eq!(stand.log("schtasks"), vec![format!("/Query /TN {name} /XML")]);
+            assert_eq!(
+                stand.log("schtasks"),
+                vec![format!("/Query /TN {name} /XML")]
+            );
             // In UTF-16 too.
             stand.set("answer.xml", &utf16le_with_bom(VISTA_READBACK));
             assert_eq!(stand.scheduler.read_back(&name).unwrap(), facts);
@@ -769,7 +800,9 @@ mod tests {
             let saved = stand.work.join(format!("{name}.acl"));
             stand.set(
                 "saved.acl",
-                &utf16le_with_bom(&format!("{name}\r\nD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)\r\n")),
+                &utf16le_with_bom(&format!(
+                    "{name}\r\nD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)\r\n"
+                )),
             );
             let p = stand.scheduler.protection(&name).unwrap();
             assert_eq!(
@@ -793,7 +826,10 @@ mod tests {
                 "saved.acl",
                 &utf16le_with_bom(&format!("{name}\r\nD:(A;;FA;;;SY)(A;;FW;;;BU)\r\n")),
             );
-            assert_eq!(stand.scheduler.protection(&name).unwrap().others, vec!["BU"]);
+            assert_eq!(
+                stand.scheduler.protection(&name).unwrap().others,
+                vec!["BU"]
+            );
             // Not in the saved form, or not SDDL: could not be read — never protected.
             for text in [format!("{name}\r\n"), format!("{name}\r\nnot sddl\r\n")] {
                 stand.set("saved.acl", &utf16le_with_bom(&text));
@@ -845,7 +881,11 @@ mod tests {
                     seconds: 0
                 }
             );
-            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                started.elapsed()
+            );
         }
 
         #[test]

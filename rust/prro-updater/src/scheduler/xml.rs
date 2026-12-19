@@ -316,7 +316,10 @@ mod tests {
             ("<R a=\"1\"b=\"2\"/>", "<R>: malformed start tag"),
             ("<R><!-- open </R>", "a comment is not closed"),
             ("<R><![CDATA[ open</R>", "a CDATA section is not closed"),
-            ("<R><!ENTITY x></R>", "<R>: a <! construct inside an element"),
+            (
+                "<R><!ENTITY x></R>",
+                "<R>: a <! construct inside an element",
+            ),
             ("<R>]]></R>", "<R>: \"]]>\" in text"),
             ("<?xml open", "a processing instruction is not closed"),
             ("< R/>", "a name was expected"),
