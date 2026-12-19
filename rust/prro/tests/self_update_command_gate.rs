@@ -462,3 +462,45 @@ fn the_command_lines_retry_flag_is_its_own_request() {
         text(&s)
     );
 }
+
+/// `admin update auto off` turns the switch OFF and `auto on` turns it ON — the word on the
+/// REAL command line, not its opposite. Service stopped: the switch is set in the database,
+/// and `status` reads it back.
+#[test]
+fn the_command_lines_auto_word_is_the_switch_it_sets() {
+    let k = kit("", false);
+    let c = k.cfg.to_str().unwrap().to_string();
+    let switch_of = |k: &Kit| {
+        let s = run(k, &["admin", "update", "status", "--config", &c]);
+        assert!(s.status.success(), "{}", text(&s));
+        let out = String::from_utf8_lossy(&s.stdout).to_string();
+        out.lines()
+            .find(|l| l.starts_with("auto_install="))
+            .unwrap_or_else(|| panic!("no auto_install line: {out}"))
+            .to_string()
+    };
+    assert_eq!(switch_of(&k), "auto_install=on", "the default");
+
+    let off = run(&k, &["admin", "update", "auto", "off", "--config", &c]);
+    assert!(off.status.success(), "{}", text(&off));
+    assert!(
+        text(&off).contains("UPDATE_AUTO_INSTALL OK off (was on): "),
+        "{}",
+        text(&off)
+    );
+    assert_eq!(switch_of(&k), "auto_install=off");
+
+    let on = run(&k, &["admin", "update", "auto", "on", "--config", &c]);
+    assert!(on.status.success(), "{}", text(&on));
+    assert!(
+        text(&on).contains("UPDATE_AUTO_INSTALL OK on (was off): "),
+        "{}",
+        text(&on)
+    );
+    assert_eq!(switch_of(&k), "auto_install=on");
+
+    // Anything but the two words is refused by the command line itself: nothing is switched.
+    let other = run(&k, &["admin", "update", "auto", "yes", "--config", &c]);
+    assert_eq!(other.status.code(), Some(2), "{}", text(&other));
+    assert_eq!(switch_of(&k), "auto_install=on");
+}
