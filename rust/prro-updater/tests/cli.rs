@@ -94,7 +94,10 @@ fn version_names_the_number_and_the_target() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         text(&out.stdout),
-        format!("prro-updater {} ({OWN_TARGET})\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "prro-updater {} ({OWN_TARGET})\n",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 }
 
@@ -113,12 +116,31 @@ fn register_status_and_forget_as_a_person_runs_them() {
     let pc = Pc::new();
     let root = pc.base.join("roots/tool").display().to_string();
     let out = pc.run(&[
-        "register", "--id", "tool", "--kind", "unit", "--root", &root, "--unit-type",
-        if cfg!(windows) { "windows-service" } else if cfg!(target_os = "macos") { "launchd" } else { "systemd" },
-        "--unit-name", "tool.service", "--unit-label", "tool",
+        "register",
+        "--id",
+        "tool",
+        "--kind",
+        "unit",
+        "--root",
+        &root,
+        "--unit-type",
+        if cfg!(windows) {
+            "windows-service"
+        } else if cfg!(target_os = "macos") {
+            "launchd"
+        } else {
+            "systemd"
+        },
+        "--unit-name",
+        "tool.service",
+        "--unit-label",
+        "tool",
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "registered: tool 1 (records/tool.1.json)\n");
+    assert_eq!(
+        text(&out.stdout),
+        "registered: tool 1 (records/tool.1.json)\n"
+    );
     let out = pc.run(&["list"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(text(&out.stdout).contains("record=tool.1.json component=tool instance=1"));
@@ -148,7 +170,10 @@ fn register_status_and_forget_as_a_person_runs_them() {
     let out = pc.run(&["status", "--manifest", &other.display().to_string()]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = text(&out.stdout);
-    assert!(stdout.contains(&format!("updater=sha256:{} ", &me[..16])), "{stdout}");
+    assert!(
+        stdout.contains(&format!("updater=sha256:{} ", &me[..16])),
+        "{stdout}"
+    );
     assert!(stdout.contains(" converged=false "), "{stdout}");
     assert!(stdout.contains("state=behind"), "{stdout}");
 
@@ -166,8 +191,14 @@ fn register_status_and_forget_as_a_person_runs_them() {
 
     let out = pc.run(&["forget", "--id", "tool"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(text(&out.stdout), "forgotten: tool 1 (records/tool.1.json)\n");
+    assert_eq!(
+        text(&out.stdout),
+        "forgotten: tool 1 (records/tool.1.json)\n"
+    );
     let out = pc.run(&["forget", "--id", "tool"]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(text(&out.stderr), "refused: forget tool 1: no record of tool 1\n");
+    assert_eq!(
+        text(&out.stderr),
+        "refused: forget tool 1: no record of tool 1\n"
+    );
 }

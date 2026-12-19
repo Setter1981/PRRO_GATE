@@ -71,7 +71,8 @@ pub struct Plan {
 /// The installed file of a variant: the record's root joined with the descriptor's `/`-
 /// separated path (whose segments the parser has already checked, §9.2).
 pub fn installed_path(root: &Path, path: &str) -> PathBuf {
-    path.split('/').fold(root.to_path_buf(), |p, segment| p.join(segment))
+    path.split('/')
+        .fold(root.to_path_buf(), |p, segment| p.join(segment))
 }
 
 /// Make the plan.
@@ -288,7 +289,9 @@ impl Row {
                 by,
                 matching: false,
             } => field("state", &format!("behind (managed elsewhere: {by})")),
-            State::Refused(why) => format!("{} {}", field("state", "refused"), field("reason", why)),
+            State::Refused(why) => {
+                format!("{} {}", field("state", "refused"), field("reason", why))
+            }
             State::NotInstalledHere => field("state", "not installed here"),
             State::Unlisted => field("state", "unlisted"),
         };
@@ -386,7 +389,11 @@ mod tests {
     #[test]
     fn current_and_behind_by_the_installed_files_hash() {
         let k = kit(vec![an_entry()]);
-        let p = the_plan(&k, vec![loaded(record("webcheck-mirror", "1"))], &[(FILE, kit_hash())]);
+        let p = the_plan(
+            &k,
+            vec![loaded(record("webcheck-mirror", "1"))],
+            &[(FILE, kit_hash())],
+        );
         assert_eq!(
             p.rows,
             vec![Row {
@@ -399,7 +406,11 @@ mod tests {
             }]
         );
         assert!(p.converged);
-        let p = the_plan(&k, vec![loaded(record("webcheck-mirror", "1"))], &[(FILE, OTHER)]);
+        let p = the_plan(
+            &k,
+            vec![loaded(record("webcheck-mirror", "1"))],
+            &[(FILE, OTHER)],
+        );
         assert_eq!(p.rows[0].build, "sha256:3f3f3f3f3f3f3f3f");
         assert_eq!(p.rows[0].wanted, "0.2.5+5e6f7a8b");
         assert_eq!(p.rows[0].state, State::Behind);
@@ -498,14 +509,20 @@ mod tests {
         let k = kit(vec![an_entry()]);
         let p = the_plan(
             &k,
-            vec![loaded(record("webcheck-mirror", "2")), loaded(record("webcheck-mirror", "1"))],
+            vec![
+                loaded(record("webcheck-mirror", "2")),
+                loaded(record("webcheck-mirror", "1")),
+            ],
             &[
                 (FILE, kit_hash()),
                 ("/roots/webcheck-mirror-2/prro-webcheck-mirror.exe", OTHER),
             ],
         );
         assert_eq!(
-            p.rows.iter().map(|r| (r.instance.as_str(), &r.state)).collect::<Vec<_>>(),
+            p.rows
+                .iter()
+                .map(|r| (r.instance.as_str(), &r.state))
+                .collect::<Vec<_>>(),
             vec![("1", &State::Current), ("2", &State::Behind)]
         );
         assert!(!p.converged);
@@ -546,7 +563,9 @@ mod tests {
                 wanted,
                 format!(
                     "the installed file {}: missing",
-                    Path::new("/elsewhere").join("prro-webcheck-mirror.exe").display()
+                    Path::new("/elsewhere")
+                        .join("prro-webcheck-mirror.exe")
+                        .display()
                 ),
             ),
         ];
@@ -567,9 +586,12 @@ mod tests {
     /// file; a refused entry refuses the record of its id.
     #[test]
     fn a_refused_record_or_entry_refuses_the_row() {
-        let k = kit(vec![an_entry(), entry("tls-bridge", |e| {
-            e["gates"] = json!(null);
-        })]);
+        let k = kit(vec![
+            an_entry(),
+            entry("tls-bridge", |e| {
+                e["gates"] = json!(null);
+            }),
+        ]);
         let unreadable = Loaded {
             file: "x.json".into(),
             record: Err("not a record: EOF".into()),
@@ -669,12 +691,18 @@ mod tests {
     /// An entry refused without a usable id is shown by its position; one with an id by it.
     #[test]
     fn a_refused_entry_without_a_record_is_shown() {
-        let k = kit(vec![json!("not an object"), entry("tls-bridge", |e| {
-            e["confirm"] = json!("ready");
-        })]);
+        let k = kit(vec![
+            json!("not an object"),
+            entry("tls-bridge", |e| {
+                e["confirm"] = json!("ready");
+            }),
+        ]);
         let p = the_plan(&k, vec![], &[]);
         assert_eq!(
-            p.rows.iter().map(|r| (r.component.as_str(), &r.state)).collect::<Vec<_>>(),
+            p.rows
+                .iter()
+                .map(|r| (r.component.as_str(), &r.state))
+                .collect::<Vec<_>>(),
             vec![
                 ("#1", &State::Refused("the entry is not an object".into())),
                 (
@@ -736,16 +764,23 @@ mod tests {
             state,
             has_record: true,
         };
-        let head = "component=maria304-tap instance=2 build=sha256:3f9a3f9a3f9a3f9a wanted=0.2.3+77aa00bb";
+        let head =
+            "component=maria304-tap instance=2 build=sha256:3f9a3f9a3f9a3f9a wanted=0.2.3+77aa00bb";
         for (state, tail) in [
             (State::Current, "state=current"),
             (State::Behind, "state=behind"),
             (
-                State::Managed { by: "package".into(), matching: true },
+                State::Managed {
+                    by: "package".into(),
+                    matching: true,
+                },
                 "state=\"managed elsewhere (package)\"",
             ),
             (
-                State::Managed { by: "package".into(), matching: false },
+                State::Managed {
+                    by: "package".into(),
+                    matching: false,
+                },
                 "state=\"behind (managed elsewhere: package)\"",
             ),
             (

@@ -189,9 +189,7 @@ where
             return Ok(());
         }
     };
-    let state = cli
-        .state
-        .unwrap_or_else(|| env.os.state_dir(&env.env_var));
+    let state = cli.state.unwrap_or_else(|| env.os.state_dir(&env.env_var));
     if !state.is_absolute() {
         return Err(refused(format!(
             "the state folder {} is not an absolute path",
@@ -352,12 +350,17 @@ fn status(
         sha256_file(path).map_err(|e| e.to_string())
     });
     let own_hash = env.own_exe.as_deref().and_then(|p| sha256_file(p).ok());
-    out.push(header(env, &kit, &verified, the_plan.converged, own_hash, floor, replay));
+    out.push(header(
+        env,
+        &kit,
+        &verified,
+        the_plan.converged,
+        own_hash,
+        floor,
+        replay,
+    ));
     if let Some(why) = stored_problem {
-        out.push(format!(
-            "stored_floor=refused {}",
-            field("reason", &why)
-        ));
+        out.push(format!("stored_floor=refused {}", field("reason", &why)));
     }
     out.extend(the_plan.rows.iter().map(|row| row.line()));
     Ok(())
@@ -460,7 +463,10 @@ fn list_line(loaded: &Loaded) -> String {
         Ok(r) => r,
         Err(why) => return format!("{file} state=refused {}", field("reason", why)),
     };
-    let shown = |p: &Option<PathBuf>| p.as_ref().map_or("-".to_string(), |p| p.display().to_string());
+    let shown = |p: &Option<PathBuf>| {
+        p.as_ref()
+            .map_or("-".to_string(), |p| p.display().to_string())
+    };
     let mut line = [
         file,
         field("component", &r.id),
@@ -468,7 +474,10 @@ fn list_line(loaded: &Loaded) -> String {
         field("kind", &r.kind),
         field("root", &r.root.display().to_string()),
         field("variant", r.variant.as_deref().unwrap_or("-")),
-        field("unit", &r.unit.as_ref().map_or("-".to_string(), Unit::shown)),
+        field(
+            "unit",
+            &r.unit.as_ref().map_or("-".to_string(), Unit::shown),
+        ),
         field("heartbeat", &shown(&r.heartbeat)),
         field("managed_by", r.managed_by.as_deref().unwrap_or("-")),
     ]
@@ -529,8 +538,11 @@ mod tests {
             )
             .unwrap();
             std::fs::create_dir_all(roots.join("mirror")).unwrap();
-            std::fs::write(roots.join("mirror").join("prro-webcheck-mirror.exe"), MIRROR_BYTES)
-                .unwrap();
+            std::fs::write(
+                roots.join("mirror").join("prro-webcheck-mirror.exe"),
+                MIRROR_BYTES,
+            )
+            .unwrap();
             Site {
                 _dirs: vec![t1, t2, t3, t4],
                 state,
@@ -568,7 +580,13 @@ mod tests {
 
         /// A kit manifest of `entries` (edited by `edit`), signed by `signers`, written as
         /// `<name>` and `<name>.sig`.
-        fn kit(&self, name: &str, entries: Vec<Value>, signers: &[usize], edit: impl FnOnce(&mut Value)) -> PathBuf {
+        fn kit(
+            &self,
+            name: &str,
+            entries: Vec<Value>,
+            signers: &[usize],
+            edit: impl FnOnce(&mut Value),
+        ) -> PathBuf {
             let mut m = a_manifest(entries);
             edit(&mut m);
             let bytes = serde_json::to_vec_pretty(&m).unwrap();
@@ -591,8 +609,17 @@ mod tests {
         fn register_mirror(&self) {
             let root = self.roots.join("mirror").display().to_string();
             let (result, _) = self.run(&[
-                "register", "--id", "webcheck-mirror", "--kind", "unit", "--root", &root,
-                "--unit-type", "systemd", "--unit-name", "mirror.service",
+                "register",
+                "--id",
+                "webcheck-mirror",
+                "--kind",
+                "unit",
+                "--root",
+                &root,
+                "--unit-type",
+                "systemd",
+                "--unit-name",
+                "mirror.service",
             ]);
             result.unwrap();
         }
@@ -604,7 +631,9 @@ mod tests {
         /// Every file under the state folder, with its bytes.
         fn state_files(&self) -> Vec<(PathBuf, Vec<u8>)> {
             fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
-                let Ok(entries) = std::fs::read_dir(dir) else { return };
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
                 for e in entries.flatten() {
                     let p = e.path();
                     if p.is_dir() {
@@ -645,7 +674,11 @@ mod tests {
         );
         assert_eq!(site.state_files(), before, "status writes nothing");
         // The installed file changed: behind, not converged; still nothing written.
-        std::fs::write(site.roots.join("mirror").join("prro-webcheck-mirror.exe"), b"other").unwrap();
+        std::fs::write(
+            site.roots.join("mirror").join("prro-webcheck-mirror.exe"),
+            b"other",
+        )
+        .unwrap();
         let (result, out) = site.status(&manifest);
         result.unwrap();
         assert!(out[0].contains(" converged=false "), "{}", out[0]);
@@ -693,7 +726,9 @@ mod tests {
             })
         );
         assert!(out.is_empty());
-        let other = site.kit("other.json", vec![], &[0, 2], |m| m["channel"] = json!("production"));
+        let other = site.kit("other.json", vec![], &[0, 2], |m| {
+            m["channel"] = json!("production")
+        });
         let (result, _) = site.status(&other);
         assert!(result.unwrap_err().message.ends_with(
             "the kit manifest is for the channel \"production\"; this PC follows \"pilot\""
@@ -703,10 +738,16 @@ mod tests {
         // --sig names the signature file; the default is the manifest's path with `.sig`.
         let two = site.kit("two.json", vec![], &[0, 1], |_| {});
         let (result, _) = site.run(&[
-            "status", "--manifest", &two.display().to_string(),
-            "--sig", &with_suffix(&one, ".sig").display().to_string(),
+            "status",
+            "--manifest",
+            &two.display().to_string(),
+            "--sig",
+            &with_suffix(&one, ".sig").display().to_string(),
         ]);
-        assert!(result.unwrap_err().message.contains("not enough signatures"));
+        assert!(result
+            .unwrap_err()
+            .message
+            .contains("not enough signatures"));
     }
 
     fn accept(site: &Site, manifest: &Path) {
@@ -730,7 +771,10 @@ mod tests {
         let (result, _) = site.status(&older);
         assert_eq!(
             result.unwrap_err().message,
-            format!("refused: {}: older than accepted (serial 40 is below 41)", older.display())
+            format!(
+                "refused: {}: older than accepted (serial 40 is below 41)",
+                older.display()
+            )
         );
         let twin = site.kit("twin.json", vec![], &[0, 1], |m| m["kit"] = json!("0.2.6"));
         let (result, _) = site.status(&twin);
@@ -768,7 +812,10 @@ mod tests {
         );
         std::fs::remove_file(with_suffix(&stored, ".sig")).unwrap();
         let (_, out) = site.status(&manifest);
-        assert!(out[1].starts_with("stored_floor=refused reason="), "{out:?}");
+        assert!(
+            out[1].starts_with("stored_floor=refused reason="),
+            "{out:?}"
+        );
     }
 
     /// The compiled-in floor: below it refused, at it taken; the higher floor is shown.
@@ -778,7 +825,10 @@ mod tests {
         site.floors = &[("production", 99), ("pilot", 50)];
         let manifest = site.kit("kit.json", vec![], &[0, 1], |_| {});
         let (result, _) = site.status(&manifest);
-        assert!(result.unwrap_err().message.ends_with("older than accepted (serial 41 is below 50)"));
+        assert!(result
+            .unwrap_err()
+            .message
+            .ends_with("older than accepted (serial 41 is below 50)"));
         let at = site.kit("at.json", vec![], &[0, 1], |m| m["serial"] = json!(50));
         let (result, out) = site.status(&at);
         result.unwrap();
@@ -810,7 +860,11 @@ mod tests {
             m["expires_at"] = json!("2027-02-01T00:00:01Z")
         });
         let (_, out) = site.status(&future);
-        assert!(out[0].ends_with(" expires_at=2027-02-01T00:00:01+00:00 expired=no"), "{}", out[0]);
+        assert!(
+            out[0].ends_with(" expires_at=2027-02-01T00:00:01+00:00 expired=no"),
+            "{}",
+            out[0]
+        );
         let (_, out) = site.status(&site.kit("none.json", vec![], &[0, 1], |_| {}));
         assert!(!out[0].contains("expire"), "{}", out[0]);
     }
@@ -826,10 +880,21 @@ mod tests {
         site.register_mirror();
         let root = site.roots.join("mirror").display().to_string();
         let (result, out) = site.run(&[
-            "register", "--id", "webcheck-mirror", "--kind", "unit", "--root", &root,
-            "--unit-type", "systemd", "--unit-name", "mirror.service",
-            "--heartbeat", &site.roots.join("beat.json").display().to_string(),
-            "--variant", "i686-win7-windows-gnu",
+            "register",
+            "--id",
+            "webcheck-mirror",
+            "--kind",
+            "unit",
+            "--root",
+            &root,
+            "--unit-type",
+            "systemd",
+            "--unit-name",
+            "mirror.service",
+            "--heartbeat",
+            &site.roots.join("beat.json").display().to_string(),
+            "--variant",
+            "i686-win7-windows-gnu",
         ]);
         result.unwrap();
         assert_eq!(
@@ -851,7 +916,10 @@ mod tests {
         );
         let (result, out) = site.run(&["forget", "--id", "webcheck-mirror"]);
         result.unwrap();
-        assert_eq!(out, vec!["forgotten: webcheck-mirror 1 (records/webcheck-mirror.1.json)".to_string()]);
+        assert_eq!(
+            out,
+            vec!["forgotten: webcheck-mirror 1 (records/webcheck-mirror.1.json)".to_string()]
+        );
         let (result, _) = site.run(&["forget", "--id", "webcheck-mirror", "--instance", "1"]);
         assert_eq!(
             result,
@@ -867,7 +935,8 @@ mod tests {
     fn register_writes_the_own_target_as_the_default_variant() {
         let site = Site::new();
         site.register_mirror();
-        let bytes = std::fs::read(site.state.join(RECORDS_DIR).join("webcheck-mirror.1.json")).unwrap();
+        let bytes =
+            std::fs::read(site.state.join(RECORDS_DIR).join("webcheck-mirror.1.json")).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["variant"], json!(LINUX));
         assert_eq!(v["record_schema"], json!(1));
@@ -882,16 +951,31 @@ mod tests {
         std::fs::create_dir_all(&site.state).unwrap();
         let program = site.exe.parent().unwrap().to_path_buf();
         for (root, label) in [
-            (site.roots.join("gateway").join("data"), "a protected folder"),
+            (
+                site.roots.join("gateway").join("data"),
+                "a protected folder",
+            ),
             (site.state.clone(), "the update service's state folder"),
             (program.clone(), "the update service's program folder"),
         ] {
             let (result, _) = site.run(&[
-                "register", "--id", "x", "--kind", "unit", "--root", &root.display().to_string(),
-                "--unit-type", "systemd", "--unit-name", "x.service",
+                "register",
+                "--id",
+                "x",
+                "--kind",
+                "unit",
+                "--root",
+                &root.display().to_string(),
+                "--unit-type",
+                "systemd",
+                "--unit-name",
+                "x.service",
             ]);
             let message = result.unwrap_err().message;
-            assert!(message.starts_with("refused: register x 1: its root overlaps "), "{message}");
+            assert!(
+                message.starts_with("refused: register x 1: its root overlaps "),
+                "{message}"
+            );
             assert!(message.contains(label), "{message}");
             assert!(message.ends_with("; nothing was written"), "{message}");
         }
@@ -900,10 +984,22 @@ mod tests {
         std::fs::remove_file(&site.config).unwrap();
         let root = site.roots.join("mirror").display().to_string();
         let (result, _) = site.run(&[
-            "register", "--id", "m", "--kind", "unit", "--root", &root,
-            "--unit-type", "systemd", "--unit-name", "m.service",
+            "register",
+            "--id",
+            "m",
+            "--kind",
+            "unit",
+            "--root",
+            &root,
+            "--unit-type",
+            "systemd",
+            "--unit-name",
+            "m.service",
         ]);
-        assert!(result.unwrap_err().message.starts_with("the configuration "));
+        assert!(result
+            .unwrap_err()
+            .message
+            .starts_with("the configuration "));
     }
 
     /// `list` shows a record that cannot be read and one the set rules refuse; `status` shows
@@ -919,7 +1015,11 @@ mod tests {
         let (result, out) = site.run(&["list"]);
         result.unwrap();
         assert_eq!(out.len(), 4);
-        assert!(out[1].starts_with("record=broken.json state=refused reason=\"not a record: "), "{}", out[1]);
+        assert!(
+            out[1].starts_with("record=broken.json state=refused reason=\"not a record: "),
+            "{}",
+            out[1]
+        );
         assert!(out[2].ends_with(" state=refused reason=\"webcheck-mirror 1 is registered twice (also in webcheck-mirror.1.json)\""), "{}", out[2]);
         assert!(out[3].ends_with(" state=refused reason=\"webcheck-mirror 1 is registered twice (also in twin.json)\""), "{}", out[3]);
         let manifest = site.kit("kit.json", vec![site.mirror()], &[0, 1], |_| {});
@@ -950,10 +1050,18 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("status")), "{out:?}");
         assert!(VERSION.starts_with(env!("CARGO_PKG_VERSION")));
         assert!(VERSION.ends_with(&format!("({OWN_TARGET})")));
-        let err = run(["prro-updater", "--state", "relative/state", "list"], &env, &mut Vec::new()).unwrap_err();
+        let err = run(
+            ["prro-updater", "--state", "relative/state", "list"],
+            &env,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert_eq!(
             err,
-            Failure { code: EXIT_REFUSED, message: "the state folder relative/state is not an absolute path".into() }
+            Failure {
+                code: EXIT_REFUSED,
+                message: "the state folder relative/state is not an absolute path".into()
+            }
         );
     }
 
@@ -966,16 +1074,29 @@ mod tests {
         let env = site.env();
         let err = run(["prro-updater", "list"], &env, &mut Vec::new()).unwrap_err();
         assert!(
-            err.message.starts_with("the configuration /etc/prro-updater/config.json: "),
+            err.message
+                .starts_with("the configuration /etc/prro-updater/config.json: "),
             "{}",
             err.message
         );
-        let err = run(["prro-updater", "forget", "--id", "zz-none"], &env, &mut Vec::new()).unwrap_err();
-        assert_eq!(err.message, "refused: forget zz-none 1: no record of zz-none 1");
+        let err = run(
+            ["prro-updater", "forget", "--id", "zz-none"],
+            &env,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "refused: forget zz-none 1: no record of zz-none 1"
+        );
         let mut windows = site.env();
         windows.os = Os::Windows;
         windows.env_var = |name| (name == "ProgramData").then(|| OsString::from("D:\\PD"));
         let err = run(["prro-updater", "list"], &windows, &mut Vec::new()).unwrap_err();
-        assert!(err.message.starts_with("the state folder D:\\PD"), "{}", err.message);
+        assert!(
+            err.message.starts_with("the state folder D:\\PD"),
+            "{}",
+            err.message
+        );
     }
 }

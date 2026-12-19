@@ -3,7 +3,11 @@
 
 fn main() {
     let mut out = Vec::new();
-    let result = prro_updater::cli::run(std::env::args_os(), &prro_updater::cli::Env::real(), &mut out);
+    let result = prro_updater::cli::run(
+        std::env::args_os(),
+        &prro_updater::cli::Env::real(),
+        &mut out,
+    );
     for line in &out {
         println!("{line}");
     }

@@ -73,7 +73,11 @@ pub struct Unit {
 impl Unit {
     /// How the unit is named for a person: `<type>:<name or label>`.
     pub fn shown(&self) -> String {
-        let name = self.name.as_deref().or(self.label.as_deref()).unwrap_or("-");
+        let name = self
+            .name
+            .as_deref()
+            .or(self.label.as_deref())
+            .unwrap_or("-");
         format!("{}:{name}", self.unit_type)
     }
 }
@@ -93,7 +97,10 @@ impl Record {
     /// Why the record's fields are not well formed, if they are not.
     pub fn problem(&self) -> Option<String> {
         if !is_token(&self.id) {
-            return Some(format!("the id {:?} is not a token of a-z, 0-9 and -", self.id));
+            return Some(format!(
+                "the id {:?} is not a token of a-z, 0-9 and -",
+                self.id
+            ));
         }
         if !is_token(&self.instance) {
             return Some(format!(
@@ -375,11 +382,7 @@ pub fn load_records(
             .collect();
         set_problems(&parsed, guarded, case_insensitive)
     };
-    for (l, problem) in loaded
-        .iter_mut()
-        .filter(|l| l.record.is_ok())
-        .zip(problems)
-    {
+    for (l, problem) in loaded.iter_mut().filter(|l| l.record.is_ok()).zip(problems) {
         l.conflict = problem;
     }
     Ok(loaded)
@@ -400,15 +403,8 @@ pub fn root_problem(root: &Path) -> Option<String> {
     }
     root.ancestors()
         .skip(1)
-        .find(|above| {
-            std::fs::symlink_metadata(above).is_ok_and(|m| m.file_type().is_symlink())
-        })
-        .map(|above| {
-            format!(
-                "the folder {} above the root is a link",
-                above.display()
-            )
-        })
+        .find(|above| std::fs::symlink_metadata(above).is_ok_and(|m| m.file_type().is_symlink()))
+        .map(|above| format!("the folder {} above the root is a link", above.display()))
 }
 
 /// What [`register`] did.
@@ -583,7 +579,10 @@ pub(crate) mod tests {
         });
         let bytes = r.to_json().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.starts_with("{\n  \"record_schema\": 1,\n  \"id\": \"maria304-tap\""), "{text}");
+        assert!(
+            text.starts_with("{\n  \"record_schema\": 1,\n  \"id\": \"maria304-tap\""),
+            "{text}"
+        );
         assert!(text.ends_with("}\n"));
         assert_eq!(parse_record(&bytes).unwrap(), r);
         // `null` for what a record does not have, as the design writes it.
@@ -591,7 +590,10 @@ pub(crate) mod tests {
         let v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert_eq!(v["managed_by"], serde_json::Value::Null);
         assert_eq!(v["heartbeat"], serde_json::Value::Null);
-        assert_eq!(v["unit"], serde_json::json!({"type": "systemd", "name": "x.service"}));
+        assert_eq!(
+            v["unit"],
+            serde_json::json!({"type": "systemd", "name": "x.service"})
+        );
     }
 
     /// The schema first: a newer one is refused as such before anything else is read; schema
@@ -637,9 +639,8 @@ pub(crate) mod tests {
         assert!(parse_record(no_type.as_bytes())
             .unwrap_err()
             .contains("missing field `type`"));
-        let no_unit = format!(
-            r#"{{"record_schema":1,"id":"tls-bridge","kind":"unit","root":{root}}}"#
-        );
+        let no_unit =
+            format!(r#"{{"record_schema":1,"id":"tls-bridge","kind":"unit","root":{root}}}"#);
         assert_eq!(
             parse_record(no_unit.as_bytes()),
             Err("a unit record needs unit.type".into())
@@ -653,42 +654,132 @@ pub(crate) mod tests {
         let r = a_record("maria304-tap", &dir);
         assert_eq!(r.problem(), None);
         let cases: Vec<(Record, &str)> = vec![
-            (with(&r, |r| r.id = "Tap".into()), "the id \"Tap\" is not a token"),
-            (with(&r, |r| r.instance = "".into()), "the instance \"\" is not a token"),
-            (with(&r, |r| r.instance = "a.b".into()), "the instance \"a.b\" is not a token"),
-            (with(&r, |r| r.kind = "session".into()), "the kind \"session\" is not one this build knows"),
-            (with(&r, |r| r.root = PathBuf::from("relative/dir")), "is not an absolute path"),
-            (with(&r, |r| r.root = dir.join("..").join("x")), "has .. in it"),
-            (with(&r, |r| r.variant = Some("X86".into())), "the variant \"X86\" is not a token"),
+            (
+                with(&r, |r| r.id = "Tap".into()),
+                "the id \"Tap\" is not a token",
+            ),
+            (
+                with(&r, |r| r.instance = "".into()),
+                "the instance \"\" is not a token",
+            ),
+            (
+                with(&r, |r| r.instance = "a.b".into()),
+                "the instance \"a.b\" is not a token",
+            ),
+            (
+                with(&r, |r| r.kind = "session".into()),
+                "the kind \"session\" is not one this build knows",
+            ),
+            (
+                with(&r, |r| r.root = PathBuf::from("relative/dir")),
+                "is not an absolute path",
+            ),
+            (
+                with(&r, |r| r.root = dir.join("..").join("x")),
+                "has .. in it",
+            ),
+            (
+                with(&r, |r| r.variant = Some("X86".into())),
+                "the variant \"X86\" is not a token",
+            ),
             (with(&r, |r| r.unit = None), "a unit record needs unit.type"),
-            (with(&r, |r| r.unit.as_mut().unwrap().unit_type = "Systemd".into()), "unit.type \"Systemd\" is not a token"),
-            (with(&r, |r| r.unit.as_mut().unwrap().name = None), "a systemd unit needs unit.name"),
-            (with(&r, |r| r.unit.as_mut().unwrap().name = Some("".into())), "a systemd unit needs unit.name"),
-            (with(&r, |r| r.unit.as_mut().unwrap().name = Some("a\nb".into())), "a systemd unit needs unit.name"),
-            (with(&r, |r| r.unit = Some(Unit { unit_type: "windows-service".into(), name: None, label: Some("x".into()) })), "a windows-service unit needs unit.name"),
-            (with(&r, |r| r.unit = Some(Unit { unit_type: "launchd".into(), name: Some("x".into()), label: None })), "a launchd unit needs unit.label"),
-            (with(&r, |r| r.heartbeat = Some(PathBuf::from("beat.json"))), "the heartbeat beat.json is not an absolute path"),
-            (with(&r, |r| r.managed_by = Some("Package".into())), "managed_by \"Package\" is not a token"),
+            (
+                with(&r, |r| {
+                    r.unit.as_mut().unwrap().unit_type = "Systemd".into()
+                }),
+                "unit.type \"Systemd\" is not a token",
+            ),
+            (
+                with(&r, |r| r.unit.as_mut().unwrap().name = None),
+                "a systemd unit needs unit.name",
+            ),
+            (
+                with(&r, |r| r.unit.as_mut().unwrap().name = Some("".into())),
+                "a systemd unit needs unit.name",
+            ),
+            (
+                with(&r, |r| r.unit.as_mut().unwrap().name = Some("a\nb".into())),
+                "a systemd unit needs unit.name",
+            ),
+            (
+                with(&r, |r| {
+                    r.unit = Some(Unit {
+                        unit_type: "windows-service".into(),
+                        name: None,
+                        label: Some("x".into()),
+                    })
+                }),
+                "a windows-service unit needs unit.name",
+            ),
+            (
+                with(&r, |r| {
+                    r.unit = Some(Unit {
+                        unit_type: "launchd".into(),
+                        name: Some("x".into()),
+                        label: None,
+                    })
+                }),
+                "a launchd unit needs unit.label",
+            ),
+            (
+                with(&r, |r| r.heartbeat = Some(PathBuf::from("beat.json"))),
+                "the heartbeat beat.json is not an absolute path",
+            ),
+            (
+                with(&r, |r| r.managed_by = Some("Package".into())),
+                "managed_by \"Package\" is not a token",
+            ),
         ];
         for (record, why) in cases {
-            let got = record.problem().unwrap_or_else(|| panic!("{record:?} accepted"));
+            let got = record
+                .problem()
+                .unwrap_or_else(|| panic!("{record:?} accepted"));
             assert!(got.contains(why), "{got}");
         }
         // The types' own members, and a type this build does not know needs none.
         for good in [
-            Unit { unit_type: "windows-service".into(), name: Some("PrroMaria304Tap".into()), label: None },
-            Unit { unit_type: "launchd".into(), name: None, label: Some("ua.prro.tap".into()) },
-            Unit { unit_type: "openrc".into(), name: None, label: None },
+            Unit {
+                unit_type: "windows-service".into(),
+                name: Some("PrroMaria304Tap".into()),
+                label: None,
+            },
+            Unit {
+                unit_type: "launchd".into(),
+                name: None,
+                label: Some("ua.prro.tap".into()),
+            },
+            Unit {
+                unit_type: "openrc".into(),
+                name: None,
+                label: None,
+            },
         ] {
-            assert_eq!(with(&r, |r| r.unit = Some(good.clone())).problem(), None, "{good:?}");
+            assert_eq!(
+                with(&r, |r| r.unit = Some(good.clone())).problem(),
+                None,
+                "{good:?}"
+            );
         }
         assert_eq!(
-            Unit { unit_type: "launchd".into(), name: None, label: Some("l".into()) }.shown(),
+            Unit {
+                unit_type: "launchd".into(),
+                name: None,
+                label: Some("l".into())
+            }
+            .shown(),
             "launchd:l"
         );
-        assert_eq!(r.unit.as_ref().unwrap().shown(), "systemd:maria304-tap.service");
         assert_eq!(
-            Unit { unit_type: "openrc".into(), name: None, label: None }.shown(),
+            r.unit.as_ref().unwrap().shown(),
+            "systemd:maria304-tap.service"
+        );
+        assert_eq!(
+            Unit {
+                unit_type: "openrc".into(),
+                name: None,
+                label: None
+            }
+            .shown(),
             "openrc:-"
         );
     }
@@ -742,24 +833,37 @@ pub(crate) mod tests {
             ]
         );
         let guarded = [
-            Guarded { label: "a protected folder", path: p("/opt/gateway") },
-            Guarded { label: "the update service's state folder", path: p("/opt") },
+            Guarded {
+                label: "a protected folder",
+                path: p("/opt/gateway"),
+            },
+            Guarded {
+                label: "the update service's state folder",
+                path: p("/opt"),
+            },
         ];
         let probs = set_problems(&[("b", &b)], &guarded[..1], false);
         assert_eq!(probs, vec![None]);
         let probs = set_problems(&[("b", &b)], &guarded, false);
         assert_eq!(
             probs,
-            vec![Some("its root overlaps the update service's state folder /opt".into())]
+            vec![Some(
+                "its root overlaps the update service's state folder /opt".into()
+            )]
         );
         let under_gw = a_record("x", &p("/opt/gateway/data"));
         assert_eq!(
             set_problems(&[("x", &under_gw)], &guarded[..1], false),
-            vec![Some("its root overlaps a protected folder /opt/gateway".into())]
+            vec![Some(
+                "its root overlaps a protected folder /opt/gateway".into()
+            )]
         );
         // Case: on a case-insensitive platform /OPT/TAP1 is /opt/tap1.
         let upper = a_record("up", &p("/OPT/TAP1"));
-        assert_eq!(set_problems(&[("a", &a), ("u", &upper)], &[], false), vec![None, None]);
+        assert_eq!(
+            set_problems(&[("a", &a), ("u", &upper)], &[], false),
+            vec![None, None]
+        );
         assert!(set_problems(&[("a", &a), ("u", &upper)], &[], true)[0].is_some());
     }
 
@@ -791,15 +895,32 @@ pub(crate) mod tests {
         assert_eq!(loaded[0].record, Ok(a.clone()));
         assert_eq!(loaded[0].conflict, None);
         assert_eq!(loaded[1].record, Ok(b.clone()));
-        assert_eq!(loaded[1].conflict, Some("its root overlaps the root in c.1.json".into()));
+        assert_eq!(
+            loaded[1].conflict,
+            Some("its root overlaps the root in c.1.json".into())
+        );
         assert_eq!(loaded[2].record, Ok(inner.clone()));
-        assert_eq!(loaded[2].conflict, Some("its root overlaps the root in b.1.json".into()));
-        assert!(loaded[3].record.as_ref().unwrap_err().starts_with("not a record"));
+        assert_eq!(
+            loaded[2].conflict,
+            Some("its root overlaps the root in b.1.json".into())
+        );
+        assert!(loaded[3]
+            .record
+            .as_ref()
+            .unwrap_err()
+            .starts_with("not a record"));
         assert_eq!(loaded[3].conflict, None);
         // A guarded folder refuses the record whose root it overlaps.
-        let guard = [Guarded { label: "a protected folder", path: roots.join("a") }];
+        let guard = [Guarded {
+            label: "a protected folder",
+            path: roots.join("a"),
+        }];
         let loaded = load_records(&state, &guard, false).unwrap();
-        assert!(loaded[0].conflict.as_ref().unwrap().contains("a protected folder"));
+        assert!(loaded[0]
+            .conflict
+            .as_ref()
+            .unwrap()
+            .contains("a protected folder"));
     }
 
     #[test]
@@ -832,7 +953,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             root_problem(&link.join("sub")),
-            Some(format!("the folder {} above the root is a link", link.display()))
+            Some(format!(
+                "the folder {} above the root is a link",
+                link.display()
+            ))
         );
         assert_eq!(root_problem(&real.join("sub")), None);
     }
@@ -856,7 +980,10 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_record(&std::fs::read(&file).unwrap()), Ok(changed));
         // Nothing else is left in the folder (no temporary).
-        assert_eq!(std::fs::read_dir(state.join(RECORDS_DIR)).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(state.join(RECORDS_DIR)).unwrap().count(),
+            1
+        );
     }
 
     #[test]
@@ -869,12 +996,50 @@ pub(crate) mod tests {
         let tap = a_record("tap", &roots.join("tap"));
         register(&state, &tap, &[], LINUX, false).unwrap();
         let cases: Vec<(Record, Vec<Guarded>, &[&str], String)> = vec![
-            (with(&tap, |r| r.id = "Bad".into()), vec![], LINUX, "the id \"Bad\" is not a token".into()),
-            (a_record("bridge", &roots.join("bridge")), vec![], &["windows-service"], "the unit type systemd is not supported here (this platform: windows-service)".into()),
-            (a_record("missing", &roots.join("missing")), vec![], LINUX, format!("the root {}: ", roots.join("missing").display())),
-            (a_record("inner", &roots.join("tap").join("inner")), vec![], LINUX, "its root overlaps the root in tap.1.json".into()),
-            (with(&tap, |r| { r.id = "tap".into(); r.root = roots.join("bridge"); r.instance = "1".into(); }), vec![], LINUX, "".into()),
-            (a_record("bridge", &roots.join("bridge")), vec![Guarded { label: "the update service's state folder", path: roots.clone() }], LINUX, "its root overlaps the update service's state folder".into()),
+            (
+                with(&tap, |r| r.id = "Bad".into()),
+                vec![],
+                LINUX,
+                "the id \"Bad\" is not a token".into(),
+            ),
+            (
+                a_record("bridge", &roots.join("bridge")),
+                vec![],
+                &["windows-service"],
+                "the unit type systemd is not supported here (this platform: windows-service)"
+                    .into(),
+            ),
+            (
+                a_record("missing", &roots.join("missing")),
+                vec![],
+                LINUX,
+                format!("the root {}: ", roots.join("missing").display()),
+            ),
+            (
+                a_record("inner", &roots.join("tap").join("inner")),
+                vec![],
+                LINUX,
+                "its root overlaps the root in tap.1.json".into(),
+            ),
+            (
+                with(&tap, |r| {
+                    r.id = "tap".into();
+                    r.root = roots.join("bridge");
+                    r.instance = "1".into();
+                }),
+                vec![],
+                LINUX,
+                "".into(),
+            ),
+            (
+                a_record("bridge", &roots.join("bridge")),
+                vec![Guarded {
+                    label: "the update service's state folder",
+                    path: roots.clone(),
+                }],
+                LINUX,
+                "its root overlaps the update service's state folder".into(),
+            ),
         ];
         for (record, guarded, types, why) in cases {
             let result = register(&state, &record, &guarded, types, false);
@@ -901,7 +1066,11 @@ pub(crate) mod tests {
         let (_r, root) = real_dir();
         let r = with(&a_record("gateway", &root), |r| {
             r.managed_by = Some("self-update".into());
-            r.unit = Some(Unit { unit_type: "windows-service".into(), name: Some("Prro".into()), label: None });
+            r.unit = Some(Unit {
+                unit_type: "windows-service".into(),
+                name: Some("Prro".into()),
+                label: None,
+            });
         });
         assert!(register(&state, &r, &[], LINUX, false).is_ok());
     }
@@ -914,8 +1083,12 @@ pub(crate) mod tests {
         let (_r, roots) = real_dir();
         std::fs::create_dir_all(roots.join("a")).unwrap();
         write(&state, "broken.1.json", b"{");
-        let got = register(&state, &a_record("a", &roots.join("a")), &[], LINUX, false).unwrap_err();
-        assert!(got.starts_with("records/broken.1.json cannot be read (not a record"), "{got}");
+        let got =
+            register(&state, &a_record("a", &roots.join("a")), &[], LINUX, false).unwrap_err();
+        assert!(
+            got.starts_with("records/broken.1.json cannot be read (not a record"),
+            "{got}"
+        );
         std::fs::remove_file(state.join(RECORDS_DIR).join("broken.1.json")).unwrap();
         // Two records that conflict with each other (hand-made); a third inside one of them
         // is refused against it.
@@ -924,7 +1097,14 @@ pub(crate) mod tests {
         let y = a_record("y", &roots.join("b"));
         write(&state, "x.1.json", &x.to_json().unwrap());
         write(&state, "y.1.json", &y.to_json().unwrap());
-        let got = register(&state, &a_record("z", &roots.join("b/in")), &[], LINUX, false).unwrap_err();
+        let got = register(
+            &state,
+            &a_record("z", &roots.join("b/in")),
+            &[],
+            LINUX,
+            false,
+        )
+        .unwrap_err();
         assert!(got.starts_with("its root overlaps the root in"), "{got}");
         assert!(register(&state, &a_record("a", &roots.join("a")), &[], LINUX, false).is_ok());
     }
@@ -945,11 +1125,25 @@ pub(crate) mod tests {
         register(&state, &t1, &[], LINUX, false).unwrap();
         register(&state, &t2, &[], LINUX, false).unwrap();
         // A newer installer's record, and a hand-named one, are forgotten by what they say.
-        write(&state, "hand-made.json", br#"{"record_schema":9,"id":"tap","instance":"3"}"#);
-        write(&state, "default-instance.json", br#"{"record_schema":1,"id":"other"}"#);
+        write(
+            &state,
+            "hand-made.json",
+            br#"{"record_schema":9,"id":"tap","instance":"3"}"#,
+        );
+        write(
+            &state,
+            "default-instance.json",
+            br#"{"record_schema":1,"id":"other"}"#,
+        );
         write(&state, "garbage.json", b"{");
-        assert_eq!(forget(&state, "tap", "3"), Ok(vec!["hand-made.json".into()]));
-        assert_eq!(forget(&state, "other", "1"), Ok(vec!["default-instance.json".into()]));
+        assert_eq!(
+            forget(&state, "tap", "3"),
+            Ok(vec!["hand-made.json".into()])
+        );
+        assert_eq!(
+            forget(&state, "other", "1"),
+            Ok(vec!["default-instance.json".into()])
+        );
         assert_eq!(forget(&state, "tap", "1"), Ok(vec!["tap.1.json".into()]));
         assert_eq!(forget(&state, "tap", "1"), Err("no record of tap 1".into()));
         assert_eq!(forget(&state, "tap", "9"), Err("no record of tap 9".into()));

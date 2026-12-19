@@ -100,13 +100,21 @@ mod tests {
         );
         assert_eq!(
             Os::Windows.state_dir(&no_env),
-            PathBuf::from(r"C:\ProgramData").join("Prro").join("updater")
+            PathBuf::from(r"C:\ProgramData")
+                .join("Prro")
+                .join("updater")
         );
         assert_eq!(
             Os::Windows.config_file(&program_data),
-            PathBuf::from("D:\\PD").join("Prro").join("updater").join("config.json")
+            PathBuf::from("D:\\PD")
+                .join("Prro")
+                .join("updater")
+                .join("config.json")
         );
-        assert_eq!(Os::Linux.state_dir(&no_env), PathBuf::from("/var/lib/prro-updater"));
+        assert_eq!(
+            Os::Linux.state_dir(&no_env),
+            PathBuf::from("/var/lib/prro-updater")
+        );
         assert_eq!(
             Os::Linux.config_file(&no_env),
             PathBuf::from("/etc/prro-updater/config.json")

@@ -61,7 +61,9 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, String> {
     for folder in raw.protected {
         let path = PathBuf::from(&folder);
         if !path.is_absolute() {
-            return Err(format!("the protected folder {folder:?} is not an absolute path"));
+            return Err(format!(
+                "the protected folder {folder:?} is not an absolute path"
+            ));
         }
         protected.push(path);
     }
@@ -73,8 +75,8 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, String> {
 
 /// Read and parse the configuration file at `path`.
 pub fn load_config(path: &Path) -> Result<Config, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("the configuration {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("the configuration {}: {e}", path.display()))?;
     parse_config(&bytes).map_err(|e| format!("the configuration {}: {e}", path.display()))
 }
 
@@ -105,12 +107,30 @@ mod tests {
     #[test]
     fn a_configuration_of_another_schema_or_malformed_is_refused() {
         for (text, why) in [
-            (r#"{"config_schema":2,"channel":"pilot"}"#, "config_schema 2: this build reads config_schema 1"),
-            (r#"{"config_schema":0,"channel":"pilot"}"#, "config_schema 0: this build reads config_schema 1"),
-            (r#"{"channel":"pilot"}"#, "not a configuration: missing field `config_schema`"),
-            (r#"{"config_schema":1}"#, "not a configuration: missing field `channel`"),
-            (r#"{"config_schema":1,"channel":"Pilot"}"#, "the channel \"Pilot\" is not a token"),
-            (r#"{"config_schema":1,"channel":"pilot","protected":["rel/dir"]}"#, "the protected folder \"rel/dir\" is not an absolute path"),
+            (
+                r#"{"config_schema":2,"channel":"pilot"}"#,
+                "config_schema 2: this build reads config_schema 1",
+            ),
+            (
+                r#"{"config_schema":0,"channel":"pilot"}"#,
+                "config_schema 0: this build reads config_schema 1",
+            ),
+            (
+                r#"{"channel":"pilot"}"#,
+                "not a configuration: missing field `config_schema`",
+            ),
+            (
+                r#"{"config_schema":1}"#,
+                "not a configuration: missing field `channel`",
+            ),
+            (
+                r#"{"config_schema":1,"channel":"Pilot"}"#,
+                "the channel \"Pilot\" is not a token",
+            ),
+            (
+                r#"{"config_schema":1,"channel":"pilot","protected":["rel/dir"]}"#,
+                "the protected folder \"rel/dir\" is not an absolute path",
+            ),
             ("not json", "not a configuration"),
         ] {
             let got = parse_config(text.as_bytes()).unwrap_err();
