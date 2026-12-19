@@ -3,22 +3,30 @@
   Put the PRRO WebCheck tee between 1C and WebCheck.
 
 .DESCRIPTION
-  1C reaches WebCheck in one of two ways, and the tee takes over both:
+  1C reaches WebCheck in one of four ways, and the tee takes over each:
 
-    WebCheck.ClassFiscal   plain COM object            Новый COMОбъект("WebCheck.ClassFiscal")
-    AddIn.vk_WebCheck      equipment-driver add-in     "подключаемое оборудование"
+    WebCheck.ClassFiscal         plain COM object            Новый COMОбъект("WebCheck.ClassFiscal")
+    AddIn.vk_WebCheck            equipment-driver add-in     "подключаемое оборудование"
+    WebCheckServer.ClassFiscal   the server variant's COM object
+    AddIn.vk_WebCheckServer      the server variant's add-in
 
-  For each of the two that is registered on this PC the script makes the ProgID point at the
+  For each of the four that is registered on this PC the script makes the ProgID point at the
   tee's class, and tells the tee which class the ProgID pointed at before, so the tee can pass
-  every call on to the real WebCheck.
+  every call on to the real WebCheck. One that is not registered is skipped.
 
   Per registry view (32-bit / 64-bit) it changes:
-    1. HKLM\SOFTWARE\PrroWebCheckTee\RealClsid / RealAddInClsid   (new)     = WebCheck's CLSIDs
+    1. HKLM\SOFTWARE\PrroWebCheckTee\RealClsid / RealAddInClsid /
+       RealServerClsid / RealServerAddInClsid                     (new)     = WebCheck's CLSIDs
     2. the COM registration of PrroWebCheckTee.dll                (new)     via regasm /codebase
     3. HKLM\SOFTWARE\Classes\<ProgID>\CLSID                       (changed) = the tee's CLSID
 
   uninstall.ps1 reverses all three. A backup of each ProgID key is exported before step 3.
   Nothing is changed until everything has been looked at; the ProgIDs are switched last.
+
+  It may be run again over an install (say, after PrroWebCheckTee.dll was replaced by a newer
+  one): a ProgID that already points at the tee is left so, without a new backup, and its
+  recorded real CLSID is kept as it is; the DLL is registered again (so its newer classes
+  exist); the ProgIDs not yet switched are switched.
 
   Run as Administrator, with 1C CLOSED. Not run automatically by anything.
 
@@ -53,11 +61,13 @@ if (Test-Blank $TeeDll) {
     $TeeDll = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'PrroWebCheckTee.dll'
 }
 
-# The two entry points: ProgID 1C asks for, the tee class that answers instead, and the
+# The four entry points: ProgID 1C asks for, the tee class that answers instead, and the
 # registry value the tee reads the real class from (RealWebCheck.cs).
 $Entries = @(
-    @{ ProgId = 'WebCheck.ClassFiscal'; TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
-    @{ ProgId = 'AddIn.vk_WebCheck';    TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' }
+    @{ ProgId = 'WebCheck.ClassFiscal';       TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
+    @{ ProgId = 'AddIn.vk_WebCheck';          TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' },
+    @{ ProgId = 'WebCheckServer.ClassFiscal'; TeeClsid = '{BC537C5E-6C47-4F49-9F0D-CDC1F78B3BC1}'; Value = 'RealServerClsid' },
+    @{ ProgId = 'AddIn.vk_WebCheckServer';    TeeClsid = '{3B462E66-CAAE-4886-9587-579FA15C31AF}'; Value = 'RealServerAddInClsid' }
 )
 $TeeClsids  = @($Entries | ForEach-Object { $_.TeeClsid })
 $SettingKey = 'SOFTWARE\PrroWebCheckTee'
@@ -113,6 +123,9 @@ foreach ($entry in $Entries) {
     $progIdKey = "SOFTWARE\Classes\$($entry.ProgId)\CLSID"
     $real = $null
     $registeredIn = @()
+    # Names of the views in which the ProgID already points at the tee (an earlier install):
+    # left exactly as they are below - no backup, the recorded real CLSID not rewritten.
+    $switchedIn = @()
     foreach ($v in $views) {
         $hklm = Open-Hklm $v.View
         try {
@@ -128,6 +141,8 @@ foreach ($entry in $Entries) {
                         throw "$($entry.ProgId) points at different classes in the 32-bit and 64-bit views ($real / $current). This script does not handle that; nothing changed."
                     }
                     $real = $current
+                } else {
+                    $switchedIn += $v.Name
                 }
             }
             if ($null -eq $real) {
@@ -155,12 +170,16 @@ foreach ($entry in $Entries) {
     if (@($TeeClsids | Where-Object { $_ -ieq $real }).Count -gt 0) {
         throw "$($entry.ProgId): the real CLSID found is one of the tee's own ($real). Run uninstall.ps1; nothing changed."
     }
-    Write-Host "$($entry.ProgId): real WebCheck class $real"
-    $plan += @{ Entry = $entry; Real = $real; Views = $registeredIn; ProgIdKey = $progIdKey }
+    if ($switchedIn.Count -eq $registeredIn.Count) {
+        Write-Host "$($entry.ProgId): already points at the tee; recorded real WebCheck class $real"
+    } else {
+        Write-Host "$($entry.ProgId): real WebCheck class $real"
+    }
+    $plan += @{ Entry = $entry; Real = $real; Views = $registeredIn; Switched = $switchedIn; ProgIdKey = $progIdKey }
 }
 
 if ($plan.Count -eq 0) {
-    throw 'Neither WebCheck.ClassFiscal nor AddIn.vk_WebCheck is registered machine-wide on this PC. Is WebCheck installed? Nothing changed.'
+    throw 'None of WebCheck.ClassFiscal, AddIn.vk_WebCheck, WebCheckServer.ClassFiscal, AddIn.vk_WebCheckServer is registered machine-wide on this PC. Is WebCheck installed? Nothing changed.'
 }
 $usedViews = @()
 foreach ($v in $views) {
@@ -182,8 +201,13 @@ if ($DryRun) {
         Write-Host "[$($v.Name)] would run $($v.Regasm) on $TeeDll"
     }
     foreach ($item in $plan) {
-        $names = ($item.Views | ForEach-Object { $_.Name }) -join ', '
-        Write-Host "$($item.Entry.ProgId): would record $($item.Entry.Value) = $($item.Real) and point the ProgID at the tee $($item.Entry.TeeClsid) [$names]"
+        foreach ($v in $item.Views) {
+            if ($item.Switched -contains $v.Name) {
+                Write-Host "[$($v.Name)] $($item.Entry.ProgId): already points at the tee $($item.Entry.TeeClsid) - would leave it and its recorded $($item.Entry.Value) as they are"
+            } else {
+                Write-Host "[$($v.Name)] $($item.Entry.ProgId): would record $($item.Entry.Value) = $($item.Real) and point the ProgID at the tee $($item.Entry.TeeClsid)"
+            }
+        }
     }
     Write-Host 'Dry run: nothing was changed.'
     return
@@ -195,6 +219,12 @@ New-Item -ItemType Directory -Force -Path (Join-Path $DataRoot 'spool') | Out-Nu
 # --- Phase 2: back up, record, register - and only then switch the ProgIDs. ---------------
 foreach ($item in $plan) {
     foreach ($v in $item.Views) {
+        if ($item.Switched -contains $v.Name) {
+            # An earlier install's: its recorded real CLSID is the only record of WebCheck's own
+            # class there is - never rewritten.
+            Write-Host "[$($v.Name)] $($item.Entry.ProgId): already points at the tee; left as it is, its recorded real class kept."
+            continue
+        }
         $backup = Join-Path $DataRoot "backup-$($item.Entry.ProgId)-$($v.Name)-$stamp.reg"
         & reg.exe export "HKLM\SOFTWARE\Classes\$($item.Entry.ProgId)" $backup $v.RegFlag /y | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "[$($v.Name)] could not export a backup of $($item.Entry.ProgId). No ProgID was changed." }
@@ -221,6 +251,9 @@ foreach ($v in $usedViews) {
 # Last, and only after everything above succeeded in every view: hand the ProgIDs to the tee.
 foreach ($item in $plan) {
     foreach ($v in $item.Views) {
+        if ($item.Switched -contains $v.Name) {
+            continue
+        }
         $hklm = Open-Hklm $v.View
         try {
             $key = $hklm.OpenSubKey($item.ProgIdKey, $true)

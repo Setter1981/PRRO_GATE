@@ -125,6 +125,32 @@ public class RedactionTests
 
         Assert.Empty(SpoolLine.RedactArguments("StatusBarXML", null));
     }
+
+    [Fact]
+    public void The_server_entries_verbs_are_redacted_as_the_client_ones()
+    {
+        // The positional rule goes by the method's name, on either class.
+        Assert.Equal(
+            new[] { "4000000001", "KeyPassword", "***" },
+            SpoolLine.RedactArguments("Server.WriteSettingsINI", new[] { "4000000001", "KeyPassword", Secret }));
+
+        // The server add-in's settings: a short parameter naming a password hides the next one —
+        // in the parameters going in and in the ones coming out.
+        Assert.Equal(
+            new[] { "0", null, "keypass", "***" },
+            SpoolLine.RedactArguments("AddIn.Server.Call", new[] { "0", null, "keypass", Secret }));
+        Assert.Equal(
+            new[] { "Пароль", "***" },
+            SpoolLine.RedactArguments("AddIn.Server.Call", new[] { "Пароль", Secret }));
+
+        // And the pattern rule, whatever the verb.
+        string line = SpoolLine.Build(
+            new DateTimeOffset(2026, 12, 7, 10, 30, 15, TimeSpan.Zero), 1, 1, "Server.GetCheckEX",
+            new[] { "<P keypass='" + Secret + "'/>", "<in/>" },
+            new[] { "<P keypass='" + Secret + "'/>", "<KeyPass>" + Secret + "</KeyPass>" },
+            "<r Pass='" + Secret + "'/>", null, 1);
+        Assert.DoesNotContain(Secret, line, StringComparison.Ordinal);
+    }
 }
 
 public class LineFormatTests

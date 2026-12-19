@@ -1,0 +1,43 @@
+# The COM interface of the SERVER variant of the register software the tee stands in front of
+# (ProgID WebCheckServer.ClassFiscal — the server library shipped beside WebCheck 6.0.8; its own
+# version is unknown to us): one line per public method —
+#
+#     <return type> <Name>(<parameters>)
+#
+# Return type is bool, string or object; every parameter is a string, `= ""` marks an optional
+# one, `ref` one the method hands a result back through. The parameter is named `strFN` even
+# where it carries XML — the names are the vendor library's. The class has no public fields or
+# properties, and no `Show…` methods. This list is OUR description of that interface (names and
+# shapes only). The tee's forwarding methods and the test stand-in are generated from it
+# (tools/generate_forwarders.py); a method missing here is a call from 1C that would fail.
+bool Initialization(string strFN)
+bool Finalization(string strFN)
+bool OpenShift(string strFN)
+bool FiscalReceipt(string strFN)
+bool EPZtoCash(string strFN)
+bool ReportZ(string strFN)
+bool ReportX(string strFN)
+bool CashInOut(string strFN)
+bool AddPayForm(string strFN)
+bool UpdatePayFrom(string strFN)
+bool AddPRRO(string strFN)
+bool AddOperator(string strFN)
+bool SendMessage(string strFN)
+bool GetCheckcloudurl(string strFN)
+string StatusBarXML(string strFN)
+bool GetCurrentStatus(string strFN)
+bool GetSetingsRRO(string strFN)
+bool GetCheck(string strFN)
+bool GetCheckEX(string strFN, ref string xmlS)
+bool GetShiftStatusEX(string strFN, ref string xmlS)
+bool GetDocumentsByShift(string strFN)
+bool GetDocumentsByShiftEX(string strFN, ref string xmlS)
+bool GetShifts(string strFN)
+bool GetShiftsEX(string strFN, ref string xmlS)
+bool GetCashEX(string strFN, ref string xmlS)
+bool GetPeriodReport(string strFN)
+bool GetCheckFNbyUID(string strFN)
+bool OfflineToOnline(string strFN)
+bool GetOfflineNumbers(string strFN)
+bool OnlineToOffline(string strFN)
+bool SetSignSettings(string strFN)
