@@ -244,7 +244,7 @@ impl Run {
     /// Does a read with these properties join this run?
     fn takes(&self, conn: u64, n: u64, dir: Dir, at: SystemTime, len: usize) -> bool {
         conn == self.conn
-            && dir == self.dir
+            && self.last_n.checked_add(1) == Some(n)
             // Not before the last read (a clock set back), and at most `MERGE_GAP` after it.
             && at
                 .duration_since(self.last_at)

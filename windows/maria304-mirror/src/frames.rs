@@ -62,10 +62,16 @@ pub fn assemble(connection: &Connection) -> Assembled {
     reads.sort_by_key(|read| read.n);
     if !connection.closed {
         // Only the reads every earlier one of which is there.
+        let mut next: u64 = 0;
         let complete = reads
             .iter()
-            .enumerate()
-            .take_while(|(index, read)| read.n == *index as u64)
+            .take_while(|read| {
+                let follows = read.n == next;
+                if follows {
+                    next = read.last_n.saturating_add(1);
+                }
+                follows
+            })
             .count();
         reads.truncate(complete);
     }
@@ -121,8 +127,8 @@ impl Stream {
         self.bytes.extend_from_slice(&read.bytes);
         self.segments.push_back(Segment {
             len: read.bytes.len(),
-            n: read.last_n,
-            ts: read.last_ts.clone(),
+            n: read.n,
+            ts: read.ts.clone(),
         });
     }
 
