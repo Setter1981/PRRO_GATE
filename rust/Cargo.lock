@@ -2170,6 +2170,7 @@ dependencies = [
  "protoc-bin-vendored",
  "prro-domain",
  "prro-print",
+ "prro-release-trust",
  "prro-telemetry-contract",
  "prro_crypto",
  "prro_escpos",
@@ -2262,6 +2263,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "prro-release-trust"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "sha2",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

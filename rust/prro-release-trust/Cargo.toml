@@ -1,0 +1,21 @@
+[package]
+name = "prro-release-trust"
+version = "0.1.0"
+edition = "2021"
+description = "The release trust check and the download, shared by every program that installs a release: the compiled-in release keys, the signature file and its check, signing for the release tool, the release version, the package's size and SHA-256 check, and the resumable, verified download. Depends on no program."
+publish = false
+
+[features]
+# Test builds only: plain `http://` to an update source (local stub servers, `PLAIN_HTTP_ALLOWED`).
+# Never a default feature. Switched on by `prro`'s own `test-support`
+# (`prro/test-support` -> `prro-release-trust/test-support`); an optimised (release) build with
+# it is a compile error (src/lib.rs), exactly as `prro`'s is.
+test-support = []
+
+# Exactly the crates (and the declarations) `prro` already uses for this code, so the gateway's
+# dependency set and its feature set are unchanged. Every one is already in the workspace lockfile.
+[dependencies]
+ring = "0.17"
+sha2 = "0.10"
+serde = "1"
+thiserror = "1"

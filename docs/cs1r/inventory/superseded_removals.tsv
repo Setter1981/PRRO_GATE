@@ -131,3 +131,15 @@ prro::webcheck_import_binary	admin_ui_write_common::sha1_known_answers	prro::add
 prro::webcheck_import_binary	the_binary_imports_and_its_output_and_log_carry_no_password_and_no_full_tax_number	windows/webcheck-import@prro-webcheck-import::process	the_password_reaches_the_gateway_on_its_stdin_only	moved to the tool: the real tool binary and what it prints
 prro::webcheck_import_binary	the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder	windows/webcheck-import@prro-webcheck-import::process	the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder	moved to the tool: the real tool binary
 rust/prro/tests/webcheck_fake/mod.rs	-	-	-	the fake WebCheck folder of the two removed test files; no test of its own (the tool has its own: windows/webcheck-import/tests/common/mod.rs)
+#
+# Pending (branch feat/release-trust-crate, slice K1 of the component-updates design): the
+# self-update's trust check and download moved out of rust/prro/src (update/manifest.rs,
+# update/fetch.rs, the address helpers of config/mod.rs, two file helpers of update/state.rs)
+# into the workspace crate rust/prro-release-trust, a pure move re-exported at the old paths.
+# The unit tests that exercise ONLY moved code moved with it, same names, same bodies; they run
+# in the required leg's `cargo nextest run … -p prro-release-trust`. Every test that also
+# reaches code the gateway kept (the manifest check, the download through `Release`, the state
+# file) stayed where it was, unchanged.
+prro	update::manifest::tests::versions_parse_strictly	prro-release-trust	release::tests::versions_parse_strictly	moved with `Version` (same body)
+prro	update::manifest::tests::the_compiled_in_release_key_is_the_gateways_own_and_only_one	prro-release-trust	release::tests::the_compiled_in_release_key_is_the_gateways_own_and_only_one	moved with `RELEASE_PUBLIC_KEYS` (same body, its pinned key constant with it)
+prro	update::manifest::tests::the_public_key_of_a_private_key_is_its_own	prro-release-trust	release::tests::the_public_key_of_a_private_key_is_its_own	moved with `public_key_of` (same body)

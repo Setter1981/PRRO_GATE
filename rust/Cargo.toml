@@ -38,6 +38,9 @@ members = [
     # Receipt printing, slice L: the pure layout (document view -> print items -> fixed-width
     # text) and the check link. No I/O; depends on serde only and never on `prro`.
     "prro-print",
+    # The release trust check and the download, shared by every program that installs a
+    # release (the gateway's self-update re-exports it). Never depends on `prro`.
+    "prro-release-trust",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]

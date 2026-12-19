@@ -123,6 +123,16 @@ if [ -n "$SHARD" ]; then
 fi
 
 MUT_ARGS=(-j "$JOBS")
+
+# What the diff gate mutates: prro/src, and prro-release-trust/src — the self-update's trust
+# check and download, MOVED out of prro/src/update (slice K1). Most of the tests that pin that
+# code are prro's: they reach it through prro's re-exports and wrappers. cargo-mutants tests a
+# mutant with its own package's tests only, so a mutant of the shared crate is tested with
+# prro's tests too (TRUST_TEST_PKGS) — the gate it was under before the move. A run with no
+# such mutant is invoked exactly as before.
+DIFF_SRC=(prro/src prro-release-trust/src)
+TRUST_TEST_PKGS=(--test-package=prro --test-package=prro-release-trust)
+
 case "$MODE" in
   full) ;;
   diff|plan)
@@ -151,11 +161,16 @@ case "$MODE" in
     # two consecutive PRs. Verification if you ever doubt it: `cargo mutants --list
     # --in-diff <file>` on a diff you KNOW touches mutable code must print mutants,
     # not "no Rust source files". A silent zero is the failure signature.
-    git diff --relative "$BASE_REF" -- prro/src > /tmp/mutation.diff || true
+    git diff --relative "$BASE_REF" -- "${DIFF_SRC[@]}" > /tmp/mutation.diff || true
     if [ ! -s /tmp/mutation.diff ]; then
       [ "$MODE" = plan ] && echo "mutants=0"
       echo "no prro/src diff vs $BASE_REF — nothing to mutate."
       exit 0
+    fi
+    # The unselected run below gets the shared crate's test packages when the diff holds its
+    # source (the selected runs decide it per group, in run_named).
+    if grep -q '^+++ b/prro-release-trust/' /tmp/mutation.diff; then
+      MUT_ARGS+=("${TRUST_TEST_PKGS[@]}")
     fi
     # Self-check for the failure above: every `+++ b/` path must be WORKSPACE-relative
     # (`prro/src/...`). If `--relative` is ever dropped again they become `rust/prro/...`,
@@ -262,19 +277,24 @@ PY
   # `--in-place` runs one mutant at a time and cargo-mutants refuses `--jobs` with it
   # ("the argument '--jobs <JOBS>' cannot be used with '--in-place'"), so the worker count
   # is passed only for the copying mode.
-  local inplace=() jobs=(-j "$JOBS")
+  local inplace=() jobs=(-j "$JOBS") pkgs=()
   [ "${MUTATION_IN_PLACE:-0}" = 1 ] && { inplace=(--in-place); jobs=(); }
-  if [ "${MUTATION_IN_PLACE:-0}" = 1 ] && ! git diff --quiet -- prro/src; then
+  if [ "${MUTATION_IN_PLACE:-0}" = 1 ] && ! git diff --quiet -- "${DIFF_SRC[@]}"; then
     echo "FATAL: --in-place needs an unmodified prro/src, and it is modified (a mutant left" >&2
     echo "       behind by an interrupted run?). Refusing to test on top of it." >&2
     exit 4
+  fi
+  # A group holding a mutant of the shared release-trust crate runs prro's tests too (see
+  # DIFF_SRC above); every other group is invoked exactly as before.
+  if grep -q '^prro-release-trust/' "$names"; then
+    pkgs=("${TRUST_TEST_PKGS[@]}")
   fi
   if [ "${#re[@]}" -eq 0 ] || [ ! -s "$outdir.diff" ]; then
     echo "FATAL: could not pin the mutants of $names (no names / no synthetic diff)." >&2
     exit 6
   fi
-  echo ">>> cargo mutants ${jobs[*]} --in-diff <their lines> ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
-  cargo mutants "${jobs[@]}" --in-diff "$outdir.diff" "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
+  echo ">>> cargo mutants ${jobs[*]} --in-diff <their lines> ${inplace[*]} ${pkgs[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
+  cargo mutants "${jobs[@]}" --in-diff "$outdir.diff" "${inplace[@]}" "${pkgs[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
   if [ "$rc" -ne 0 ] && [ ! -f "$outdir/mutants.out/outcomes.json" ]; then
     echo "FATAL: cargo-mutants exited $rc and wrote no outcomes.json — it did not run." >&2
     exit 4
