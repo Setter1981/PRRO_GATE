@@ -26,8 +26,8 @@ pub const MAX_PATH_SEGMENTS: usize = 4;
 /// The names Windows gives to devices, in any case and with any extension (`nul.txt` is the
 /// device too).
 const DEVICE_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 /// One segment of a path, or a bare file name (§9.2): `A-Z a-z 0-9 . _ -`, not ending with a
@@ -200,7 +200,9 @@ mod tests {
                 assert!(why.contains("device name"), "{form}: {why}");
             }
         }
-        assert_eq!(DEVICE_NAMES.len(), 22);
+        // COM0 and LPT0 are reserved too (Microsoft's "Naming Files, Paths, and Namespaces").
+        assert_eq!(DEVICE_NAMES.len(), 24);
+        assert!(DEVICE_NAMES.contains(&"com0") && DEVICE_NAMES.contains(&"lpt0"));
     }
 
     /// A relative path of up to four segments; a leading, trailing or doubled `/` is an empty
