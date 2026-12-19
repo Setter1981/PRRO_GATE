@@ -137,6 +137,8 @@ impl Runner {
                 consent_level: level,
                 // The first pulse of this run says the service has come up.
                 event: (self.pulse_seq == 1).then_some(c::PulseEvent::Start),
+                build: Some(super::BUILD.to_string()),
+                target: Some(super::TARGET.to_string()),
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
@@ -276,6 +278,8 @@ impl Runner {
                 registers_stopped: u32::try_from(stopped).unwrap_or(0),
                 consent_level: level,
                 event: Some(c::PulseEvent::Stopping),
+                build: Some(super::BUILD.to_string()),
+                target: Some(super::TARGET.to_string()),
             };
             let body = serde_json::to_vec(&pulse).ok()?;
             Some(send::post(&target, body, false).await)

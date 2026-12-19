@@ -103,7 +103,8 @@ pub struct Retention {
     pub cases_days: i64,
     /// The (install, seq) receipts that make reports idempotent.
     pub receipts_days: i64,
-    /// Pulse events, crash events, user reports, the hourly bitmap, the alerts log.
+    /// Pulse events, crash events, user reports, the hourly bitmap, the alerts log, the
+    /// companions' daily counters, the midnight open-shift snapshots.
     pub events_days: i64,
 }
 
@@ -156,8 +157,17 @@ pub struct AlertsCfg {
     /// The database's used size above this share of `db_max_bytes`, or free disk below
     /// `min_free_disk_bytes` × (1 + this margin), → "quota close".
     pub quota_warn_percent: u64,
-    /// The daily digest's hour, in `time_zone`.
+    /// The morning report's hour («ранкове зведення»), in `time_zone` — the key keeps the name
+    /// of the daily digest it replaces, and its meaning.
     pub digest_hour: u32,
+    /// Send the morning report.
+    pub morning_report: bool,
+    /// The evening report's hour («вечірнє зведення»), in `time_zone`.
+    pub evening_report_hour: u32,
+    /// Send the evening report.
+    pub evening_report: bool,
+    /// The reports' days and hours, the midnight of the open-shift snapshot, and the times
+    /// shown on the pages.
     pub time_zone: String,
 }
 
@@ -167,6 +177,9 @@ impl Default for AlertsCfg {
             stopped_register_minutes: 15,
             quota_warn_percent: 85,
             digest_hour: 9,
+            morning_report: true,
+            evening_report_hour: 21,
+            evening_report: true,
             time_zone: "Europe/Kyiv".into(),
         }
     }
@@ -290,6 +303,10 @@ impl Config {
         }
         anyhow::ensure!(self.alerts.digest_hour < 24, "config: digest_hour 0..23");
         anyhow::ensure!(
+            self.alerts.evening_report_hour < 24,
+            "config: evening_report_hour 0..23"
+        );
+        anyhow::ensure!(
             self.limits.max_report_inflated_bytes >= self.limits.max_report_wire_bytes,
             "config: max_report_inflated_bytes below max_report_wire_bytes"
         );
@@ -333,5 +350,47 @@ mod tests {
         let c = Config::parse("[telegram]\nbot_token = \"123:SECRET\"\nchat_id = \"-1\"").unwrap();
         assert!(!format!("{:?}", c.telegram).contains("SECRET"));
         assert!(Config::parse("[silence]\ndefault_time_zone = \"Mars/Base\"").is_err());
+    }
+
+    #[test]
+    fn digest_hour_alone_still_sets_the_morning_report_and_the_evening_one_has_its_own() {
+        let d = Config::parse("").unwrap().alerts;
+        assert_eq!(
+            (
+                d.digest_hour,
+                d.morning_report,
+                d.evening_report_hour,
+                d.evening_report
+            ),
+            (9, true, 21, true)
+        );
+        let old = Config::parse("[alerts]\ndigest_hour = 8").unwrap().alerts;
+        assert_eq!(
+            (
+                old.digest_hour,
+                old.morning_report,
+                old.evening_report_hour,
+                old.evening_report
+            ),
+            (8, true, 21, true)
+        );
+        let off = Config::parse(
+            "[alerts]\nmorning_report = false\nevening_report = false\nevening_report_hour = 20",
+        )
+        .unwrap()
+        .alerts;
+        assert_eq!(
+            (
+                off.morning_report,
+                off.evening_report,
+                off.evening_report_hour
+            ),
+            (false, false, 20)
+        );
+        assert!(Config::parse("[alerts]\nevening_report_hour = 24").is_err());
+        assert!(
+            Config::parse("[alerts]\nevening_hour = 20").is_err(),
+            "a typo is an error"
+        );
     }
 }

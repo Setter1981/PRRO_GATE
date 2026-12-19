@@ -108,7 +108,7 @@ An `updated_at` in the future (clock set back) counts as fresh.
 |---|---|---|
 | `schema_version` | integer | `1`. A reader that meets a higher number reports the file as "unsupported schema" and uses nothing from it but its presence. |
 | `component` | string | As in the file name. |
-| `version` | string | The writer's own version. `maria304-tap`, `maria304-mirror` and `webcheck-tee` write their build identity: `<version>+<first 8 hex digits of the commit>` (`0.1.0+16706dfe`), `.dirty` after it when built from uncommitted changes, `<version>+unknown` when built without git; at most 64 characters. |
+| `version` | string | The writer's own version. `maria304-tap`, `maria304-mirror` and `webcheck-tee` write their build identity the gateway's way: `<version>+<first 8 hex digits of the commit>` (`0.1.0+16706dfe`), `.dirty` after it when built from uncommitted changes, `<version>+unknown` when built without git; at most 64 characters. The gateway relays it unchanged (cut at 64 characters); the collector keeps and shows it as sent. |
 | `pid` | integer | The writing process. |
 | `started_at` | string | When this process's heartbeat began. |
 | `updated_at` | string | When this file was written. |

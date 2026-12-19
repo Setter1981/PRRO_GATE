@@ -70,7 +70,31 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Delete everything recorded about one installation.
+    /// Name an installation (a PC) as the pages and the reports show it, or clear the name.
+    SetLabel {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        install_id: String,
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        label: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Put a business (by its tax number) into a chain («мережа»), or take it out (--clear).
+    /// The chain belongs to the business: deleting an installation leaves it.
+    SetChain {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tax_number: String,
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        name: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Delete everything recorded about one installation (its registers with their numbers and
+    /// names included). The chains set with set-chain stay: they belong to the businesses.
     DeleteInstallation {
         #[arg(long)]
         config: PathBuf,
@@ -205,6 +229,34 @@ async fn main() -> anyhow::Result<()> {
                 Some(path) => std::fs::write(path, text)?,
                 None => std::io::stdout().write_all(text.as_bytes())?,
             }
+        }
+        Cmd::SetLabel {
+            config,
+            install_id,
+            label,
+            clear,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let label = if clear { None } else { label };
+            anyhow::ensure!(
+                store::set_label(&pool, &install_id, label.as_deref()).await?,
+                "no such installation"
+            );
+            println!("ok");
+        }
+        Cmd::SetChain {
+            config,
+            tax_number,
+            name,
+            clear,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let name = if clear { None } else { name };
+            anyhow::ensure!(
+                store::set_chain(&pool, &tax_number, name.as_deref(), chrono::Utc::now()).await?,
+                "not a tax number, or no chain to clear"
+            );
+            println!("ok");
         }
         Cmd::DeleteInstallation {
             config,

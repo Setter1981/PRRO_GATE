@@ -1,1 +1,3 @@
+test-support	prro-collector	prro-collector	health::tests::few_offline_codes_are_a_reason_only_for_a_register_that_has_worked	false
+test-support	prro-collector	prro-collector	health::tests::the_clock_is_judged_on_the_gateways_own_reading_first_then_on_the_pulse	false
 test-support	prro-collector	prro-collector	health::tests::versions_order	false

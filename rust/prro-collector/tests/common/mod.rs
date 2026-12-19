@@ -237,6 +237,9 @@ pub fn pulse(id: &str, seq: u64, event: Option<c::PulseEvent>) -> c::Pulse {
         registers_stopped: 0,
         consent_level: 1,
         event,
+        // A gateway from before the build was sent; tests that need one set it.
+        build: None,
+        target: None,
     }
 }
 
@@ -274,6 +277,13 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         held_documents: 0,
         oldest_non_terminal_age_s: None,
         key_expires_in_days: None,
+        shift_ever_opened: None,
+        shift_opened_at: None,
+        shift_open_s: None,
+        tax_number: None,
+        org_name: None,
+        point_name: None,
+        address: None,
     }
 }
 
@@ -300,6 +310,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
             git_sha: Some("4707264e".into()),
             started_at: "2026-12-14T06:00:00Z".into(),
             uptime_s: 7_200,
+            build: None,
+            target: None,
         },
         host: c::Host {
             os_family: "windows".into(),

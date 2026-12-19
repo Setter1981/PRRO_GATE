@@ -51,6 +51,18 @@ pub async fn run(st: &AppState) -> anyhow::Result<u64> {
             "DELETE FROM install_daily_bytes WHERE day < ?",
             day(now - Duration::days(3)),
         ),
+        (
+            "DELETE FROM companion_counter_days WHERE day < ?",
+            day(now - Duration::days(r.events_days)),
+        ),
+        (
+            "DELETE FROM midnight_shifts WHERE night < ?",
+            day(now - Duration::days(r.events_days)),
+        ),
+        (
+            "DELETE FROM midnight_snapshots WHERE night < ?",
+            day(now - Duration::days(r.events_days)),
+        ),
     ] {
         removed += sqlx::query(sql)
             .bind(cutoff)

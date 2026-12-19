@@ -11,7 +11,7 @@ use crate::alerts;
 use crate::auth::Identity;
 use crate::health::{cmp_versions, install_health, register_health, Health};
 use crate::state::AppState;
-use crate::util::{client_day, truncate, ts};
+use crate::util::{client_day, parse_ts, truncate, ts};
 
 /// Bind a new installation (trust on first use). Nothing for a known one.
 pub async fn ensure_installation(
@@ -126,33 +126,52 @@ pub async fn apply_pulse(
         .execute(&mut *conn)
         .await?;
     }
-    // Alive again: a new silence is a new episode.
+    // Alive again: a new silence is a new episode. The build and target are the running
+    // program's: NULL from a gateway that does not name them. The clock: see
+    // [`pulse_clock_skew_ms`].
     sqlx::query(
-        "UPDATE installations SET last_seen_at = ?, current_version = ?, consent_level = ?, \
+        "UPDATE installations SET last_seen_at = ?, current_version = ?, current_build = ?, \
+         build_target = ?, consent_level = ?, pulse_clock_skew_ms = ?, \
          silent_alerted_at = NULL WHERE install_id = ?",
     )
     .bind(ts(now))
     .bind(truncate(&pulse.version, 64))
+    .bind(pulse.build.as_deref().map(|b| truncate(b, 64)))
+    .bind(pulse.target.as_deref().map(|t| truncate(t, 64)))
     .bind(i64::from(pulse.consent_level))
+    .bind(pulse_clock_skew_ms(&pulse.sent_at, now))
     .bind(id)
     .execute(&mut *conn)
     .await?;
-    version_seen(conn, id, &pulse.version, now).await
+    version_seen(conn, id, &pulse.version, pulse.build.as_deref(), now).await
 }
 
+/// How far the PC clock is ahead of the collector's (negative: behind), as one pulse shows it:
+/// its `sent_at` minus the time it was received, in ms. A pulse is sent at once and never
+/// queued, so the figure is the clock difference less the pulse's travel time (usually well
+/// under a second; the gateway gives up after 5 s), to the second (`sent_at` has whole
+/// seconds). `None` when `sent_at` does not read.
+pub fn pulse_clock_skew_ms(sent_at: &str, received_at: DateTime<Utc>) -> Option<i64> {
+    parse_ts(sent_at).map(|sent| (sent - received_at).num_milliseconds())
+}
+
+/// One history row per (version, build): a new build of the same version is a new entry
+/// (`''` — the sender named no build).
 async fn version_seen(
     conn: &mut SqliteConnection,
     id: &str,
     version: &str,
+    build: Option<&str>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO installation_versions (install_id, version, first_seen_at, last_seen_at) \
-         VALUES (?, ?, ?, ?) ON CONFLICT(install_id, version) DO UPDATE SET \
-         last_seen_at = excluded.last_seen_at",
+        "INSERT INTO installation_versions (install_id, version, build, first_seen_at, \
+         last_seen_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(install_id, version, build) \
+         DO UPDATE SET last_seen_at = excluded.last_seen_at",
     )
     .bind(id)
     .bind(truncate(version, 64))
+    .bind(build.map(|b| truncate(b, 64)).unwrap_or(""))
     .bind(ts(now))
     .bind(ts(now))
     .execute(&mut *conn)
@@ -208,13 +227,16 @@ pub async fn apply_report(
     .execute(&mut *conn)
     .await?;
 
-    let prev =
-        sqlx::query("SELECT last_report_seq, health FROM installations WHERE install_id = ?")
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let prev = sqlx::query(
+        "SELECT last_report_seq, health, pulse_clock_skew_ms FROM installations \
+         WHERE install_id = ?",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
     let prev_seq: Option<i64> = prev.get(0);
     let prev_health: String = prev.get(1);
+    let pulse_clock: Option<i64> = prev.get(2);
     let seq = r.seq as i64;
     let latest = prev_seq.is_none_or(|p| seq > p);
     let missing = match prev_seq {
@@ -234,15 +256,18 @@ pub async fn apply_report(
     .bind(id)
     .execute(&mut *conn)
     .await?;
-    version_seen(conn, id, version, now).await?;
+    version_seen(conn, id, version, r.gateway.build.as_deref(), now).await?;
 
     // The installation's latest picture — only from its newest report (late ones only count).
     if latest {
         sqlx::query(
-            "UPDATE installations SET current_version = ?, consent_level = ?, host_json = ?, \
-             process_json = ?, clock_skew_ms = ? WHERE install_id = ?",
+            "UPDATE installations SET current_version = ?, current_build = ?, build_target = ?, \
+             consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ? \
+             WHERE install_id = ?",
         )
         .bind(version)
+        .bind(r.gateway.build.as_deref().map(|b| truncate(b, 64)))
+        .bind(r.gateway.target.as_deref().map(|t| truncate(t, 64)))
         .bind(i64::from(r.consent_level))
         .bind(serde_json::to_string(&r.host).unwrap_or_default())
         .bind(serde_json::to_string(&r.process).unwrap_or_default())
@@ -262,7 +287,9 @@ pub async fn apply_report(
                 "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
                  shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
                  oldest_non_terminal_age_s, key_expires_in_days, health, health_reasons, \
-                 stopped_since, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 stopped_since, updated_at, shift_ever_opened, tax_number, org_name, \
+                 point_name, address, shift_opened_at, shift_open_s) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, ordinal) DO UPDATE SET \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
                  node_mode = excluded.node_mode, shift_state = excluded.shift_state, \
@@ -274,7 +301,12 @@ pub async fn apply_report(
                  health = excluded.health, health_reasons = excluded.health_reasons, \
                  stopped_since = CASE WHEN excluded.stopped_since IS NULL THEN NULL \
                    ELSE COALESCE(registers.stopped_since, excluded.stopped_since) END, \
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, \
+                 shift_ever_opened = excluded.shift_ever_opened, \
+                 tax_number = excluded.tax_number, org_name = excluded.org_name, \
+                 point_name = excluded.point_name, address = excluded.address, \
+                 shift_opened_at = excluded.shift_opened_at, \
+                 shift_open_s = excluded.shift_open_s",
             )
             .bind(id)
             .bind(i64::from(reg.ordinal))
@@ -291,10 +323,17 @@ pub async fn apply_report(
             .bind(why.join("; "))
             .bind(stopped.then(|| now_s.clone()))
             .bind(&now_s)
+            .bind(reg.shift_ever_opened)
+            .bind(reg.tax_number.as_deref().map(|t| truncate(t, 32)))
+            .bind(reg.org_name.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.point_name.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.address.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.shift_opened_at.as_deref().map(|t| truncate(t, 64)))
+            .bind(reg.shift_open_s.map(|s| s.min(i64::MAX as u64) as i64))
             .execute(&mut *conn)
             .await?;
         }
-        let (h, why) = install_health(r, &healths);
+        let (h, why) = install_health(r, &healths, pulse_clock);
         sqlx::query("UPDATE installations SET health = ?, health_reasons = ? WHERE install_id = ?")
             .bind(h.as_str())
             .bind(why.join("; "))
@@ -486,7 +525,9 @@ pub async fn apply_report(
     }
 
     if latest {
+        let counters_day = client_day(&r.period.to, now);
         for c in r.companions.iter().take(32) {
+            crate::reports::companion_counters_seen(conn, id, c, &counters_day).await?;
             sqlx::query(
                 "INSERT INTO companions (install_id, component, version, state, stale, updated_at, \
                  rss_bytes, counters_json, last_errors_json, host_json, received_at) \
@@ -692,8 +733,66 @@ pub async fn set_problem_status(
     Ok(n.rows_affected() > 0)
 }
 
+/// Name an installation (`None` / blank — clear the name). The page's form and
+/// `prro-collector set-label` both call this. `false` — no such installation.
+pub async fn set_label(
+    pool: &SqlitePool,
+    install_id: &str,
+    label: Option<&str>,
+) -> sqlx::Result<bool> {
+    let label = label
+        .map(|l| truncate(l.trim(), 200))
+        .filter(|l| !l.is_empty());
+    let n = sqlx::query("UPDATE installations SET label = ? WHERE install_id = ?")
+        .bind(label)
+        .bind(install_id)
+        .execute(pool)
+        .await?;
+    Ok(n.rows_affected() > 0)
+}
+
+/// Put a business (its tax number) into a chain (`None` / blank — out of any chain). A chain
+/// belongs to the business: deleting an installation leaves it. `false` — not a tax number
+/// (`[0-9A-Za-z-]{1,32}`), or nothing to clear.
+pub async fn set_chain(
+    pool: &SqlitePool,
+    tax_number: &str,
+    name: Option<&str>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let t = tax_number.trim();
+    if t.is_empty() || t.len() > 32 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Ok(false);
+    }
+    let name = name
+        .map(|n| truncate(n.trim(), 200))
+        .filter(|n| !n.is_empty());
+    let n = match name {
+        Some(name) => {
+            sqlx::query(
+                "INSERT INTO chains (tax_number, name, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(tax_number) DO UPDATE SET name = excluded.name, \
+             updated_at = excluded.updated_at",
+            )
+            .bind(t)
+            .bind(name)
+            .bind(ts(now))
+            .execute(pool)
+            .await?
+        }
+        None => {
+            sqlx::query("DELETE FROM chains WHERE tax_number = ?")
+                .bind(t)
+                .execute(pool)
+                .await?
+        }
+    };
+    Ok(n.rows_affected() > 0)
+}
+
 /// Remove an installation and everything recorded about it (problem rows that only it raised
-/// stay, without its occurrences). `false` — no such installation.
+/// stay, without its occurrences; the chains stay — they belong to the businesses). `false` —
+/// no such installation.
 pub async fn delete_installation(pool: &SqlitePool, install_id: &str) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM install_daily_bytes WHERE install_id = ?")

@@ -1,2 +1,3 @@
 live-dps	prro-collector	prro-collector	config::tests::defaults_and_typos	false
+live-dps	prro-collector	prro-collector	config::tests::digest_hour_alone_still_sets_the_morning_report_and_the_evening_one_has_its_own	false
 live-dps	prro-collector	prro-collector	config::tests::the_example_config_parses_with_the_defaults	false

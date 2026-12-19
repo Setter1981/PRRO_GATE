@@ -1,0 +1,3 @@
+live-dps	prro	prro	telemetry::build_id::tests::a_tree_is_dirty_when_status_lists_a_file	false
+live-dps	prro	prro	telemetry::build_id::tests::only_a_hex_commit_of_4_to_40_digits_is_taken	false
+live-dps	prro	prro	telemetry::build_id::tests::the_identity_is_version_plus_commit_dirty_or_unknown	false

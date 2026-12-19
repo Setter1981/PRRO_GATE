@@ -431,6 +431,9 @@ async fn over_the_database_cap_raw_reports_go_oldest_first_and_aggregates_stay()
         30
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM registers").await, 2);
+    // The cap is enforced before each write (`limits::make_room`), so the last report may
+    // leave the file above it until the next request: measure after one.
+    assert_eq!(h.pulse(&pulse(ID, 1, None)).await.status, StatusCode::OK);
     let used = prro_collector::limits::db_used_bytes(&h.st.pool)
         .await
         .unwrap();

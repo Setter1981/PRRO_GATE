@@ -96,14 +96,25 @@ async fn fn_row(dir: &Path) -> Option<(String, String, i64, i64, i64)> {
     row
 }
 
+/// `prro version` and `prro --version` print the same line: the package version first (the
+/// update smoke reads `prro <x.y.z>` off its start), then `+` and the build's commit, then
+/// the target triple in parentheses.
 #[test]
 fn version_prints_the_package_version() {
-    let out = prro(&["version"]);
-    assert!(out.status.success(), "exit: {:?}", out.status);
-    assert_eq!(
-        stdout(&out).trim(),
-        format!("prro {}", env!("CARGO_PKG_VERSION"))
+    let want = format!(
+        "prro {}+{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("PRRO_BUILD_ID")
+            .split_once('+')
+            .map(|(_, c)| c)
+            .unwrap_or("?"),
+        env!("PRRO_BUILD_TARGET")
     );
+    for args in [&["version"][..], &["--version"][..]] {
+        let out = prro(args);
+        assert!(out.status.success(), "{args:?} exit: {:?}", out.status);
+        assert_eq!(stdout(&out).trim(), want, "{args:?}");
+    }
 }
 
 #[test]

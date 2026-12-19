@@ -41,6 +41,39 @@ impl Roll {
 
 const HOUR: u64 = 3600;
 
+/// A PC clock off by more than this (ms) makes the installation yellow. Two minutes: far past
+/// what a pulse's travel time (under 5 s) or the gateway's own reading can add, near enough
+/// to matter for receipt times and the offline limits counted on that clock.
+pub const CLOCK_YELLOW_MS: u64 = 120_000;
+
+/// A document resting in a non-final state longer than this (s) makes its register yellow.
+pub const DOC_YELLOW_SECS: u64 = 600;
+
+/// `-328_000` → `відстає на 5 хв 28 с`; `121_000` → `поспішає на 2 хв 1 с`.
+pub fn clock_words(ms: i64) -> String {
+    format!(
+        "{} на {}",
+        if ms < 0 {
+            "відстає"
+        } else {
+            "поспішає"
+        },
+        secs_uk(ms.unsigned_abs())
+    )
+}
+
+/// `328_000` → `5 хв 28 с`; `14_400_000` → `4 год 0 хв`.
+fn secs_uk(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{} год {} хв", s / 3600, s % 3600 / 60)
+    } else if s >= 60 {
+        format!("{} хв {} с", s / 60, s % 60)
+    } else {
+        format!("{s} с")
+    }
+}
+
 pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     let mode = r.node_mode.to_ascii_uppercase();
@@ -64,7 +97,9 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     }
     match r.oldest_non_terminal_age_s {
         Some(a) if a > HOUR => h.add(Health::Red, format!("документ без фіналу {} хв", a / 60)),
-        Some(a) if a > 600 => h.add(Health::Yellow, format!("документ без фіналу {} хв", a / 60)),
+        Some(a) if a > DOC_YELLOW_SECS => {
+            h.add(Health::Yellow, format!("документ без фіналу {} хв", a / 60))
+        }
         _ => {}
     }
     let off = r.offline_seconds_this_month;
@@ -79,9 +114,12 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
             format!("офлайн цього місяця {} год із 168", off / HOUR),
         );
     }
+    // A register gets its offline codes once it works (a shift opened): before that, few codes
+    // say nothing. A gateway that does not say whether it worked is judged as before.
+    let worked = r.shift_ever_opened != Some(false);
     if r.free_offline_codes == 0 && mode == "OFFLINE" {
         h.add(Health::Red, "офлайн без вільних кодів".into());
-    } else if r.free_offline_codes < 10 {
+    } else if r.free_offline_codes < 10 && worked {
         h.add(
             Health::Yellow,
             format!("мало офлайн-кодів: {}", r.free_offline_codes),
@@ -95,21 +133,34 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     (h.level, h.reasons)
 }
 
-/// The installation: the worst register plus its own figures.
-pub fn install_health(report: &Report, registers: &[Health]) -> (Health, Vec<String>) {
+/// The installation: the worst register plus its own figures. The clock: the gateway's own
+/// reading against the tax service (`pc_clock`) when the report has one, else the newest
+/// pulse's ([`crate::store::pulse_clock_skew_ms`]).
+pub fn install_health(
+    report: &Report,
+    registers: &[Health],
+    pulse_clock_skew_ms: Option<i64>,
+) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     if let Some(worst) = registers.iter().copied().max() {
         if worst > Health::Green {
             h.add(worst, format!("каси: {}", worst.as_str()));
         }
     }
-    if let Some(c) = &report.pc_clock {
-        if c.skew_ms.unsigned_abs() > 120_000 {
-            h.add(
-                Health::Yellow,
-                format!("годинник ПК зсунутий на {} с", c.skew_ms / 1000),
-            );
+    match (&report.pc_clock, pulse_clock_skew_ms) {
+        (Some(c), _) => {
+            if c.skew_ms.unsigned_abs() > CLOCK_YELLOW_MS {
+                h.add(
+                    Health::Yellow,
+                    format!("годинник ПК зсунутий на {} с", c.skew_ms / 1000),
+                );
+            }
         }
+        (None, Some(ms)) if ms.unsigned_abs() > CLOCK_YELLOW_MS => h.add(
+            Health::Yellow,
+            format!("годинник ПК {} (за пульсом)", clock_words(ms)),
+        ),
+        (None, _) => {}
     }
     if let Some(free) = report.process.data_disk_free_bytes {
         if free < 512 << 20 {
@@ -166,6 +217,110 @@ pub fn cmp_versions(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bare_report(pc_clock_skew_ms: Option<i64>) -> Report {
+        let clock = pc_clock_skew_ms
+            .map(|ms| format!(r#"{{"skew_ms":{ms},"checked_at":"2026-12-14T08:00:00Z"}}"#))
+            .unwrap_or_else(|| "null".into());
+        serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"consent_level":1,"install_id":"a","seq":1,
+                "sent_at":"2026-12-14T08:00:00Z",
+                "period":{{"from":"2026-12-14T07:45:00Z","to":"2026-12-14T08:00:00Z"}},
+                "gateway":{{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1}},
+                "pc_clock":{clock}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_clock_is_judged_on_the_gateways_own_reading_first_then_on_the_pulse() {
+        let none = bare_report(None);
+        let yellow = |why: &str| (Health::Yellow, vec![why.to_string()]);
+        assert_eq!(install_health(&none, &[], None), (Health::Green, vec![]));
+        for ms in [0, -3_000, 3_000, -120_000, 120_000] {
+            assert_eq!(
+                install_health(&none, &[], Some(ms)),
+                (Health::Green, vec![]),
+                "{ms}"
+            );
+        }
+        assert_eq!(
+            install_health(&none, &[], Some(-328_000)),
+            yellow("годинник ПК відстає на 5 хв 28 с (за пульсом)")
+        );
+        assert_eq!(
+            install_health(&none, &[], Some(120_001)),
+            yellow("годинник ПК поспішає на 2 хв 0 с (за пульсом)")
+        );
+        assert_eq!(
+            install_health(&none, &[], Some(-4 * 3_600_000 - 60_000)),
+            yellow("годинник ПК відстає на 4 год 1 хв (за пульсом)")
+        );
+        // The gateway's own reading against the tax service, when there is one, decides.
+        assert_eq!(
+            install_health(&bare_report(Some(350)), &[], Some(-328_000)),
+            (Health::Green, vec![])
+        );
+        assert_eq!(
+            install_health(&bare_report(Some(-200_000)), &[], Some(0)),
+            yellow("годинник ПК зсунутий на -200 с")
+        );
+    }
+
+    #[test]
+    fn few_offline_codes_are_a_reason_only_for_a_register_that_has_worked() {
+        let reg = |codes: u64, node_mode: &str, worked: Option<bool>| Register {
+            ordinal: 1,
+            fiscal_number: "4000000001".into(),
+            mode: "test".into(),
+            node_mode: node_mode.into(),
+            shift_state: "CLOSED".into(),
+            free_offline_codes: codes,
+            offline_seconds_this_month: 0,
+            held_documents: 0,
+            oldest_non_terminal_age_s: None,
+            key_expires_in_days: None,
+            shift_ever_opened: worked,
+            shift_opened_at: None,
+            shift_open_s: None,
+            tax_number: None,
+            org_name: None,
+            point_name: None,
+            address: None,
+        };
+        let green = (Health::Green, Vec::<String>::new());
+        let few = |n: u64| (Health::Yellow, vec![format!("мало офлайн-кодів: {n}")]);
+        // Never worked: no codes yet is normal, and so are a few.
+        assert_eq!(register_health(&reg(0, "ONLINE", Some(false))), green);
+        assert_eq!(register_health(&reg(5, "ONLINE", Some(false))), green);
+        // Worked, or not said (an older gateway): as before.
+        for worked in [Some(true), None] {
+            assert_eq!(
+                register_health(&reg(0, "ONLINE", worked)),
+                few(0),
+                "{worked:?}"
+            );
+            assert_eq!(
+                register_health(&reg(9, "ONLINE", worked)),
+                few(9),
+                "{worked:?}"
+            );
+            assert_eq!(
+                register_health(&reg(10, "ONLINE", worked)),
+                green,
+                "{worked:?}"
+            );
+        }
+        // Offline without codes is red whatever it did before.
+        for worked in [Some(false), Some(true), None] {
+            let (h, why) = register_health(&reg(0, "OFFLINE", worked));
+            assert_eq!(h, Health::Red, "{worked:?}");
+            assert!(
+                why.contains(&"офлайн без вільних кодів".to_string()),
+                "{why:?}"
+            );
+        }
+    }
 
     #[test]
     fn versions_order() {
