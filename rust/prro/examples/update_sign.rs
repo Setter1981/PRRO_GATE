@@ -868,7 +868,10 @@ mod tests {
         std::fs::write(&manifest, kit).unwrap();
         let sig = scratch.path("kit.json.sig");
         let refused = scratch.countersign(&key, &manifest, &sig).unwrap_err();
-        assert!(refused.contains("not a gateway release manifest"), "{refused}");
+        assert!(
+            refused.contains("not a gateway release manifest"),
+            "{refused}"
+        );
         assert!(!sig.exists());
     }
 }
