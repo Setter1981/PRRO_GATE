@@ -816,6 +816,20 @@ mod tests {
             out[1].starts_with("stored_floor=refused reason="),
             "{out:?}"
         );
+        // A stored manifest that is there but cannot be read is reported too (only an absent
+        // one is no floor in silence).
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::create_dir(&stored).unwrap();
+        let (result, out) = site.status(&manifest);
+        result.unwrap();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            out[1].starts_with(&format!(
+                "stored_floor=refused reason=\"{}: ",
+                stored.display()
+            )),
+            "{out:?}"
+        );
     }
 
     /// The compiled-in floor: below it refused, at it taken; the higher floor is shown.

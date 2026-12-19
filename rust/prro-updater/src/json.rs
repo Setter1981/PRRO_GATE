@@ -221,4 +221,11 @@ mod tests {
             assert!(parse(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
         }
     }
+
+    /// What the reader says it expected, should a deserializer ever name it.
+    #[test]
+    fn the_reader_expects_a_json_value() {
+        let expected: &dyn serde::de::Expected = &JsonVisitor;
+        assert_eq!(expected.to_string(), "a JSON value");
+    }
 }
