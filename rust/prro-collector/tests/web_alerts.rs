@@ -381,7 +381,7 @@ async fn telegram_receives_each_alert_kind_once() {
         "[не запустилася]",
         "[каса зупинена]",
         "вільно на диску",
-        "зведення за добу",
+        "ранкове зведення",
     ] {
         assert_eq!(all.matches(marker).count(), 1, "{marker} in:\n{all}");
     }

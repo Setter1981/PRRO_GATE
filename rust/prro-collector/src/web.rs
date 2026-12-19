@@ -636,10 +636,15 @@ async fn installation_body(
     ));
 
     let regs = sqlx::query(
-        "SELECT ordinal, fiscal_number, mode, node_mode, shift_state, free_offline_codes, \
-         offline_seconds_this_month, held_documents, oldest_non_terminal_age_s, \
-         key_expires_in_days, health, health_reasons, stopped_since, updated_at, \
-         shift_ever_opened FROM registers WHERE install_id = ? ORDER BY ordinal",
+        "SELECT r.ordinal, r.fiscal_number, r.mode, r.node_mode, r.shift_state, \
+         r.free_offline_codes, r.offline_seconds_this_month, r.held_documents, \
+         r.oldest_non_terminal_age_s, r.key_expires_in_days, r.health, r.health_reasons, \
+         r.stopped_since, r.updated_at, r.shift_ever_opened, r.tax_number, r.org_name, \
+         r.point_name, r.address, c.name, r.shift_opened_at, r.shift_open_s \
+         FROM registers r LEFT JOIN chains c ON c.tax_number = r.tax_number \
+         WHERE r.install_id = ? \
+         ORDER BY c.name IS NULL, c.name, r.org_name, r.tax_number, r.point_name, r.address, \
+         r.fiscal_number, r.ordinal",
     )
     .bind(id)
     .fetch_all(&st.pool)
@@ -647,12 +652,32 @@ async fn installation_body(
     let rows: Vec<Vec<String>> = regs
         .iter()
         .map(|r| {
+            let business = s(r, 15).map(|t| {
+                let b = crate::names::business_title(s(r, 16).as_deref(), &t);
+                match s(r, 19) {
+                    Some(chain) => format!("{chain} / {b}"),
+                    None => b,
+                }
+            });
+            let shop = crate::names::shop_title(s(r, 17).as_deref(), s(r, 18).as_deref());
+            let shift = match (s(r, 20), r.try_get::<Option<i64>, _>(21).ok().flatten()) {
+                (Some(o), Some(secs)) => format!(
+                    "{} (з {}, {})",
+                    opt(&s(r, 4)),
+                    when(st, &Some(o)),
+                    esc(&crate::reports::duration_words(secs))
+                ),
+                (Some(o), None) => format!("{} (з {})", opt(&s(r, 4)), when(st, &Some(o))),
+                _ => opt(&s(r, 4)),
+            };
             vec![
                 n(r, 0).to_string(),
                 opt(&s(r, 1)),
+                opt(&business),
+                opt(&shop),
                 opt(&s(r, 2)),
                 opt(&s(r, 3)),
-                opt(&s(r, 4)),
+                shift,
                 match r.try_get::<Option<i64>, _>(14).ok().flatten() {
                     Some(0) => "ні".to_string(),
                     Some(_) => "так".to_string(),
@@ -686,6 +711,8 @@ async fn installation_body(
         &[
             "№",
             "ФН",
+            "Мережа / підприємство",
+            "Точка",
             "Режим",
             "Вузол",
             "Зміна",
@@ -724,6 +751,45 @@ async fn installation_body(
             ]
         })
         .collect();
+    let nights = sqlx::query(
+        "SELECT night, ordinal, fiscal_number, point_name, address, state, known, opened_at, \
+         open_s FROM midnight_shifts WHERE install_id = ? ORDER BY night DESC, ordinal LIMIT 200",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = nights
+        .iter()
+        .map(|r| {
+            let known = n(r, 6) != 0;
+            vec![
+                opt(&s(r, 0)),
+                esc(&crate::names::register_title(
+                    s(r, 3).as_deref(),
+                    s(r, 4).as_deref(),
+                    s(r, 2).as_deref(),
+                    n(r, 1),
+                )),
+                if known {
+                    opt(&s(r, 5))
+                } else {
+                    format!("невідомо (ПК мовчав; останній звіт: {})", opt(&s(r, 5)))
+                },
+                match (s(r, 7), r.try_get::<Option<i64>, _>(8).ok().flatten()) {
+                    (Some(o), Some(secs)) => format!(
+                        "{} ({} на час звіту)",
+                        when(st, &Some(o)),
+                        esc(&crate::reports::duration_words(secs))
+                    ),
+                    (Some(o), None) => when(st, &Some(o)),
+                    _ => "—".into(),
+                },
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Зміни, відкриті о 00:00</h2>");
+    b.push_str(&table(&["Ніч", "Каса", "Стан", "Відкрита з"], &rows));
+
     b.push_str("<h2>Проблеми</h2>");
     b.push_str(&table(
         &[
@@ -905,12 +971,13 @@ async fn installation_save(
     if !tz_ok || !hm_ok {
         return (StatusCode::BAD_REQUEST, "часовий пояс або години (ГГ:ХХ)").into_response();
     }
-    let label = crate::util::truncate(f.label.trim(), 200).to_string();
     let _w = st.write_lock.lock().await;
+    if let Err(e) = crate::store::set_label(&st.pool, &id, Some(&f.label)).await {
+        return server_error(e);
+    }
     let r = sqlx::query(
-        "UPDATE installations SET label = ?, time_zone = ?, quiet_from = ?, quiet_to = ? WHERE install_id = ?",
+        "UPDATE installations SET time_zone = ?, quiet_from = ?, quiet_to = ? WHERE install_id = ?",
     )
-    .bind((!label.is_empty()).then_some(label))
     .bind(f.time_zone.trim())
     .bind(f.quiet_from.trim())
     .bind(f.quiet_to.trim())
@@ -1320,11 +1387,18 @@ async fn search(
         Vec::new()
     } else {
         match sqlx::query(
-            "SELECT DISTINCT i.install_id, i.label, r.ordinal, r.fiscal_number FROM installations i \
+            "SELECT DISTINCT i.install_id, i.label, r.ordinal, r.fiscal_number, r.tax_number, \
+             r.org_name, r.point_name, r.address, c.name FROM installations i \
              LEFT JOIN registers r ON r.install_id = i.install_id \
-             WHERE r.fiscal_number = ? OR i.install_id LIKE ? || '%' OR instr(lower(i.label), lower(?)) > 0 \
+             LEFT JOIN chains c ON c.tax_number = r.tax_number \
+             WHERE r.fiscal_number = ? OR r.tax_number = ? OR i.install_id LIKE ? || '%' \
+             OR instr(lower(i.label), lower(?)) > 0 OR instr(lower(r.org_name), lower(?)) > 0 \
+             OR instr(lower(c.name), lower(?)) > 0 \
              LIMIT 100",
         )
+        .bind(&q)
+        .bind(&q)
+        .bind(&q)
         .bind(&q)
         .bind(&q)
         .bind(&q)
@@ -1352,13 +1426,25 @@ async fn search(
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "—".into()),
                 opt(&s(r, 3)),
+                opt(&s(r, 4).map(|t| {
+                    let b = crate::names::business_title(s(r, 5).as_deref(), &t);
+                    match s(r, 8) {
+                        Some(chain) => format!("{chain} / {b}"),
+                        None => b,
+                    }
+                })),
+                opt(&crate::names::shop_title(s(r, 6).as_deref(), s(r, 7).as_deref())),
             ]
         })
         .collect();
     let body = format!(
-        "<p>Запит: <b>{}</b></p>{}",
+        "<p>Запит: <b>{}</b> (ФН, податковий номер, назва підприємства чи мережі, назва чи id \
+         установки)</p>{}",
         esc(&q),
-        table(&["Установка", "Id", "Каса", "ФН"], &rows)
+        table(
+            &["Установка", "Id", "Каса", "ФН", "Мережа / підприємство", "Точка"],
+            &rows
+        )
     );
     page(&st, "Пошук", Some(&csrf), &body)
 }

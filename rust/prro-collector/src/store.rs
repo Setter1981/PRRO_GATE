@@ -287,8 +287,9 @@ pub async fn apply_report(
                 "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
                  shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
                  oldest_non_terminal_age_s, key_expires_in_days, health, health_reasons, \
-                 stopped_since, updated_at, shift_ever_opened) \
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 stopped_since, updated_at, shift_ever_opened, tax_number, org_name, \
+                 point_name, address, shift_opened_at, shift_open_s) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, ordinal) DO UPDATE SET \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
                  node_mode = excluded.node_mode, shift_state = excluded.shift_state, \
@@ -301,7 +302,11 @@ pub async fn apply_report(
                  stopped_since = CASE WHEN excluded.stopped_since IS NULL THEN NULL \
                    ELSE COALESCE(registers.stopped_since, excluded.stopped_since) END, \
                  updated_at = excluded.updated_at, \
-                 shift_ever_opened = excluded.shift_ever_opened",
+                 shift_ever_opened = excluded.shift_ever_opened, \
+                 tax_number = excluded.tax_number, org_name = excluded.org_name, \
+                 point_name = excluded.point_name, address = excluded.address, \
+                 shift_opened_at = excluded.shift_opened_at, \
+                 shift_open_s = excluded.shift_open_s",
             )
             .bind(id)
             .bind(i64::from(reg.ordinal))
@@ -319,6 +324,12 @@ pub async fn apply_report(
             .bind(stopped.then(|| now_s.clone()))
             .bind(&now_s)
             .bind(reg.shift_ever_opened)
+            .bind(reg.tax_number.as_deref().map(|t| truncate(t, 32)))
+            .bind(reg.org_name.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.point_name.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.address.as_deref().map(|t| truncate(t, 400)))
+            .bind(reg.shift_opened_at.as_deref().map(|t| truncate(t, 64)))
+            .bind(reg.shift_open_s.map(|s| s.min(i64::MAX as u64) as i64))
             .execute(&mut *conn)
             .await?;
         }
@@ -514,7 +525,9 @@ pub async fn apply_report(
     }
 
     if latest {
+        let counters_day = client_day(&r.period.to, now);
         for c in r.companions.iter().take(32) {
+            crate::reports::companion_counters_seen(conn, id, c, &counters_day).await?;
             sqlx::query(
                 "INSERT INTO companions (install_id, component, version, state, stale, updated_at, \
                  rss_bytes, counters_json, last_errors_json, host_json, received_at) \
@@ -720,8 +733,62 @@ pub async fn set_problem_status(
     Ok(n.rows_affected() > 0)
 }
 
+/// Name an installation (`None` / blank — clear the name). The page's form and
+/// `prro-collector set-label` both call this. `false` — no such installation.
+pub async fn set_label(
+    pool: &SqlitePool,
+    install_id: &str,
+    label: Option<&str>,
+) -> sqlx::Result<bool> {
+    let label = label
+        .map(|l| truncate(l.trim(), 200))
+        .filter(|l| !l.is_empty());
+    let n = sqlx::query("UPDATE installations SET label = ? WHERE install_id = ?")
+        .bind(label)
+        .bind(install_id)
+        .execute(pool)
+        .await?;
+    Ok(n.rows_affected() > 0)
+}
+
+/// Put a business (its tax number) into a chain (`None` / blank — out of any chain). A chain
+/// belongs to the business: deleting an installation leaves it. `false` — not a tax number
+/// (`[0-9A-Za-z-]{1,32}`), or nothing to clear.
+pub async fn set_chain(
+    pool: &SqlitePool,
+    tax_number: &str,
+    name: Option<&str>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let t = tax_number.trim();
+    if t.is_empty() || t.len() > 32 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Ok(false);
+    }
+    let name = name.map(|n| truncate(n.trim(), 200)).filter(|n| !n.is_empty());
+    let n = match name {
+        Some(name) => sqlx::query(
+            "INSERT INTO chains (tax_number, name, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(tax_number) DO UPDATE SET name = excluded.name, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(t)
+        .bind(name)
+        .bind(ts(now))
+        .execute(pool)
+        .await?,
+        None => {
+            sqlx::query("DELETE FROM chains WHERE tax_number = ?")
+                .bind(t)
+                .execute(pool)
+                .await?
+        }
+    };
+    Ok(n.rows_affected() > 0)
+}
+
 /// Remove an installation and everything recorded about it (problem rows that only it raised
-/// stay, without its occurrences). `false` — no such installation.
+/// stay, without its occurrences; the chains stay — they belong to the businesses). `false` —
+/// no such installation.
 pub async fn delete_installation(pool: &SqlitePool, install_id: &str) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM install_daily_bytes WHERE install_id = ?")

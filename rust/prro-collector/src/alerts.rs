@@ -38,18 +38,87 @@ pub async fn enqueue(
     Ok(n > 0)
 }
 
-/// Telegram's limit is 4096 characters; stay well below.
+/// Telegram's limit is 4096 characters; stay well below (alerts are grouped up to this many
+/// bytes).
 const MESSAGE_BUDGET: usize = 3500;
+/// Telegram's limit on one message, characters.
+pub const TELEGRAM_CHARS: usize = 4096;
+
+/// Record one part of a daily report (`crate::reports`): kept whole (a part is built under
+/// Telegram's limit), sent as a message of its own. `false` — already recorded.
+pub async fn enqueue_report(
+    conn: &mut SqliteConnection,
+    now: DateTime<Utc>,
+    kind: &str,
+    dedup_key: &str,
+    text: &str,
+) -> sqlx::Result<bool> {
+    let text: String = text.chars().take(TELEGRAM_CHARS).collect();
+    let n = sqlx::query(
+        "INSERT OR IGNORE INTO alerts_log (created_at, kind, dedup_key, text, next_attempt_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(ts(now))
+    .bind(kind)
+    .bind(truncate(dedup_key, 300))
+    .bind(&text)
+    .bind(ts(now))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        tracing::info!(kind, "report recorded");
+    }
+    Ok(n > 0)
+}
+
+/// A daily report's part: sent alone and whole.
+pub fn is_report(kind: &str) -> bool {
+    kind == crate::reports::MORNING_KIND || kind == crate::reports::EVENING_KIND
+}
 
 fn backoff(attempts: i64) -> chrono::Duration {
     let secs = 30i64.saturating_mul(1i64 << attempts.clamp(0, 7));
     chrono::Duration::seconds(secs.min(3600))
 }
 
-/// Send what is due, as one message. Returns how many alerts were delivered.
+/// The next message from the due rows (`(id, kind, text, attempts)`, oldest first): the
+/// pending alerts grouped (as many as fit [`MESSAGE_BUDGET`]); when none, the oldest report
+/// part alone.
+fn next_message(rows: &[(i64, String, String, i64)]) -> Option<(Vec<(i64, i64)>, String)> {
+    let mut picked: Vec<(i64, i64)> = Vec::new();
+    let mut body = String::new();
+    for (id, _, text, attempts) in rows.iter().filter(|r| !is_report(&r.1)) {
+        if !picked.is_empty() && body.len() + text.len() + 2 > MESSAGE_BUDGET {
+            break;
+        }
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(text);
+        picked.push((*id, *attempts));
+    }
+    if !picked.is_empty() {
+        let message = if picked.len() > 1 {
+            format!("PRRO: сповіщень {}\n\n{body}", picked.len())
+        } else {
+            body
+        };
+        return Some((picked, truncate(&message, 4000).to_string()));
+    }
+    let (id, _, text, attempts) = rows.iter().find(|r| is_report(&r.1))?;
+    Some((
+        vec![(*id, *attempts)],
+        text.chars().take(TELEGRAM_CHARS).collect(),
+    ))
+}
+
+/// Send what is due while the hourly message budget lasts: the pending alerts grouped into
+/// messages, each pending report part as a message of its own. Quiet hours do not hold
+/// anything back here (they only keep the silence alert from being raised). Returns how many
+/// rows were delivered; a failed send ends the round (its rows back off).
 pub async fn flush(st: &AppState) -> anyhow::Result<usize> {
     let tg = &st.cfg.telegram;
-    let now = st.now();
     if !tg.enabled() {
         let _w = st.write_lock.lock().await;
         sqlx::query("UPDATE alerts_log SET status = 'unsent' WHERE status = 'pending'")
@@ -57,87 +126,77 @@ pub async fn flush(st: &AppState) -> anyhow::Result<usize> {
             .await?;
         return Ok(0);
     }
-    let sent_last_hour: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(1), 0) FROM telegram_sends WHERE sent_at > ?")
-            .bind(ts(now - chrono::Duration::hours(1)))
-            .fetch_one(&st.pool)
-            .await?;
-    if sent_last_hour >= i64::from(tg.max_messages_per_hour) {
-        return Ok(0);
-    }
-    let rows = sqlx::query(
-        "SELECT id, text, attempts FROM alerts_log WHERE status = 'pending' \
-         AND next_attempt_at <= ? ORDER BY id LIMIT 100",
-    )
-    .bind(ts(now))
-    .fetch_all(&st.pool)
-    .await?;
-    let mut picked: Vec<(i64, i64)> = Vec::new();
-    let mut body = String::new();
-    for row in &rows {
-        let text: String = row.get(1);
-        if !picked.is_empty() && body.len() + text.len() + 2 > MESSAGE_BUDGET {
+    let mut delivered = 0;
+    loop {
+        let now = st.now();
+        let sent_last_hour: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(1), 0) FROM telegram_sends WHERE sent_at > ?",
+        )
+        .bind(ts(now - chrono::Duration::hours(1)))
+        .fetch_one(&st.pool)
+        .await?;
+        if sent_last_hour >= i64::from(tg.max_messages_per_hour) {
             break;
         }
-        if !body.is_empty() {
-            body.push_str("\n\n");
-        }
-        body.push_str(&text);
-        picked.push((row.get(0), row.get(2)));
-    }
-    if picked.is_empty() {
-        return Ok(0);
-    }
-    let message = if picked.len() > 1 {
-        format!("PRRO: сповіщень {}\n\n{body}", picked.len())
-    } else {
-        body
-    };
-    let api = format!(
-        "{}/bot{}/sendMessage",
-        tg.api_base.trim_end_matches('/'),
-        tg.bot_token.clone().unwrap_or_default()
-    );
-    let chat = tg.chat_id.clone().unwrap_or_default();
-    let timeout = Duration::from_secs(tg.timeout_seconds.max(1));
-    let message = truncate(&message, 4000).to_string();
-    let outcome = tokio::task::spawn_blocking(move || send(&api, &chat, &message, timeout))
-        .await
-        .unwrap_or_else(|e| Err(format!("task: {e}")));
-    let _w = st.write_lock.lock().await;
-    let now = st.now();
-    match outcome {
-        Ok(()) => {
-            for (id, _) in &picked {
-                sqlx::query("UPDATE alerts_log SET status = 'sent', sent_at = ? WHERE id = ?")
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query(
+            "SELECT id, kind, text, attempts FROM alerts_log WHERE status = 'pending' \
+             AND next_attempt_at <= ? ORDER BY id LIMIT 100",
+        )
+        .bind(ts(now))
+        .fetch_all(&st.pool)
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect();
+        let Some((picked, message)) = next_message(&rows) else {
+            break;
+        };
+        let api = format!(
+            "{}/bot{}/sendMessage",
+            tg.api_base.trim_end_matches('/'),
+            tg.bot_token.clone().unwrap_or_default()
+        );
+        let chat = tg.chat_id.clone().unwrap_or_default();
+        let timeout = Duration::from_secs(tg.timeout_seconds.max(1));
+        let outcome = tokio::task::spawn_blocking(move || send(&api, &chat, &message, timeout))
+            .await
+            .unwrap_or_else(|e| Err(format!("task: {e}")));
+        let _w = st.write_lock.lock().await;
+        let now = st.now();
+        match outcome {
+            Ok(()) => {
+                for (id, _) in &picked {
+                    sqlx::query("UPDATE alerts_log SET status = 'sent', sent_at = ? WHERE id = ?")
+                        .bind(ts(now))
+                        .bind(id)
+                        .execute(&st.pool)
+                        .await?;
+                }
+                sqlx::query("INSERT INTO telegram_sends (sent_at, alerts) VALUES (?, ?)")
                     .bind(ts(now))
+                    .bind(picked.len() as i64)
+                    .execute(&st.pool)
+                    .await?;
+                delivered += picked.len();
+            }
+            Err(why) => {
+                tracing::warn!(error = %why, alerts = picked.len(), "telegram send failed; will retry");
+                for (id, attempts) in &picked {
+                    sqlx::query(
+                        "UPDATE alerts_log SET attempts = attempts + 1, next_attempt_at = ?, \
+                         last_error = ? WHERE id = ?",
+                    )
+                    .bind(ts(now + backoff(*attempts)))
+                    .bind(&why)
                     .bind(id)
                     .execute(&st.pool)
                     .await?;
+                }
+                break;
             }
-            sqlx::query("INSERT INTO telegram_sends (sent_at, alerts) VALUES (?, ?)")
-                .bind(ts(now))
-                .bind(picked.len() as i64)
-                .execute(&st.pool)
-                .await?;
-            Ok(picked.len())
-        }
-        Err(why) => {
-            tracing::warn!(error = %why, alerts = picked.len(), "telegram send failed; will retry");
-            for (id, attempts) in &picked {
-                sqlx::query(
-                    "UPDATE alerts_log SET attempts = attempts + 1, next_attempt_at = ?, \
-                     last_error = ? WHERE id = ?",
-                )
-                .bind(ts(now + backoff(*attempts)))
-                .bind(&why)
-                .bind(id)
-                .execute(&st.pool)
-                .await?;
-            }
-            Ok(0)
         }
     }
+    Ok(delivered)
 }
 
 /// One `sendMessage`. The error never names the address (it holds the token).
@@ -161,62 +220,4 @@ fn send(api: &str, chat_id: &str, text: &str, timeout: Duration) -> Result<(), S
         Err(ureq::Error::Status(code, _)) => Err(format!("status {code}")),
         Err(ureq::Error::Transport(t)) => Err(format!("transport: {}", t.kind())),
     }
-}
-
-/// The daily digest's text (the last 24 hours).
-pub async fn digest_text(conn: &mut SqliteConnection, now: DateTime<Utc>) -> sqlx::Result<String> {
-    let since = ts(now - chrono::Duration::hours(24));
-    let day_from = crate::util::day(now - chrono::Duration::hours(24));
-    let installs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installations")
-        .fetch_one(&mut *conn)
-        .await?;
-    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installations WHERE last_seen_at > ?")
-        .bind(&since)
-        .fetch_one(&mut *conn)
-        .await?;
-    let red: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installations WHERE health = 'red'")
-        .fetch_one(&mut *conn)
-        .await?;
-    let new_problems: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM problems WHERE first_seen_at > ?")
-            .bind(&since)
-            .fetch_one(&mut *conn)
-            .await?;
-    let crashes: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM crash_events WHERE received_at > ?")
-            .bind(&since)
-            .fetch_one(&mut *conn)
-            .await?;
-    let docs: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(count), 0) FROM daily_docs WHERE day >= ?")
-            .bind(&day_from)
-            .fetch_one(&mut *conn)
-            .await?;
-    let user_reports: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_reports WHERE received_at > ?")
-            .bind(&since)
-            .fetch_one(&mut *conn)
-            .await?;
-    let top = sqlx::query(
-        "SELECT p.source, p.kind, p.code, SUM(o.count) AS n FROM problem_occurrences o \
-         JOIN problems p ON p.fingerprint = o.fingerprint WHERE o.day >= ? \
-         AND p.status != 'ignored' GROUP BY o.fingerprint ORDER BY n DESC LIMIT 5",
-    )
-    .bind(&day_from)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut text = format!(
-        "PRRO: зведення за добу\nУстановок: {installs}, на зв'язку: {seen}, червоних: {red}\n\
-         Документів: {docs}\nНових проблем: {new_problems}, падінь: {crashes}, \
-         повідомлень користувачів: {user_reports}"
-    );
-    if !top.is_empty() {
-        text.push_str("\nНайчастіші проблеми:");
-        for r in top {
-            let (s, k, c, n): (String, String, String, i64) =
-                (r.get(0), r.get(1), r.get(2), r.get(3));
-            text.push_str(&format!("\n• {s}/{k}/{c}: {n}"));
-        }
-    }
-    Ok(text)
 }

@@ -102,3 +102,27 @@ Going back to an older binary after a migration has run: it refuses the newer da
 - `0004_register_shift_ever_opened` — `registers.shift_ever_opened` (1 / 0 / NULL): whether a
   shift was ever opened on the register. A register that never opened one (0) is not yellow
   for having few or no offline codes; NULL (a gateway from before) is judged as before.
+- `0005_reports` — on `registers`: `tax_number`, `org_name`, `point_name`, `address` (what the
+  receipt header prints, from gateways that send them), `shift_opened_at`, `shift_open_s`;
+  `chains` (tax number → chain, set by hand); `companion_counter_days` (the companions' shown
+  counters per UTC day and run, for the evening report's day figures); `midnight_snapshots` and
+  `midnight_shifts` (who had a shift open at 00:00). All additive.
+
+## 6. Daily reports and names
+
+Besides the alerts, two reports go to the same chat (`[alerts]`): the morning one at
+`digest_hour` (default 9; the key of the former daily digest, so the upgrade day's morning is not
+sent twice) and the evening one at `evening_report_hour` (default 21), each once a day, each
+switched off with `morning_report = false` / `evening_report = false`. Quiet hours do not hold
+them back (quiet hours only keep the silence alert from being raised). A report longer than one
+Telegram message goes in numbered parts, each a message of its own. At the first monitor tick in
+the hour after 00:00 (`time_zone`) the collector records which registers had a shift open by
+their last report (a silent PC's registers as unknown); the morning report and the installation
+page show it.
+
+```sh
+prro-collector set-label --config /etc/prro-collector/collector.toml --install-id <id> --label "Кава-ПК 1"
+prro-collector set-label --config … --install-id <id> --clear
+prro-collector set-chain --config … --tax-number 12345678 --name "Кавова мережа"
+prro-collector set-chain --config … --tax-number 12345678 --clear
+```
