@@ -21,6 +21,11 @@ pub(crate) mod relay;
 #[cfg(windows)]
 pub mod windows;
 
+/// The serial mode's rollback rule: the README's rollback section opens with it, `status`
+/// prints it for a serial tap whose service is installed.
+pub const ROLLBACK_ORDER: &str = "In the serial mode the service keeps the register's port open: \
+     uninstall the service FIRST, then point the library back at that port.";
+
 /// The line rate unless told otherwise (the vendor library's).
 pub const DEFAULT_RATE: u32 = 115_200;
 /// The lowest and highest line rate accepted on the command line.

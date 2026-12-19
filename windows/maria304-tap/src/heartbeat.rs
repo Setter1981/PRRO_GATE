@@ -270,6 +270,8 @@ pub struct Identity {
     pub spool: String,
     /// The folder of the second copy (`--heartbeat-dir`), if any.
     pub heartbeat_copy: Option<String>,
+    /// The service's name when the service manager runs the tap; `None` in a console.
+    pub service: Option<String>,
     /// The serial mode's ports and line format; `None`: the TCP mode.
     pub serial: Option<SerialIdentity>,
 }
@@ -337,6 +339,7 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
         "device": identity.device,
         "spool": identity.spool,
         "heartbeat_copy": identity.heartbeat_copy,
+        "service": identity.service,
         "connected": snapshot.connected,
         "current_conn": snapshot.current_conn,
         "serial": identity

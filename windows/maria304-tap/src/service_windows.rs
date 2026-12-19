@@ -117,6 +117,14 @@ pub fn install(
     Ok(())
 }
 
+/// Whether a service of this name is registered — a query any user may make; `false` also when
+/// the service manager cannot be asked.
+pub fn is_installed(name: &str) -> bool {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(name, ServiceAccess::QUERY_STATUS))
+        .is_ok()
+}
+
 /// Stop the service gracefully (waiting up to `wait`) and take it off the list of services.
 /// A service that does not stop in time is left installed — never killed.
 pub fn uninstall(name: &str, wait: Duration) -> Result<(), String> {

@@ -22,7 +22,7 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
                         [--heartbeat-dir DIR]
        maria304-tap run --listen-serial COMx --device-serial COMy --spool DIR [SERIAL LINE]
                         [--heartbeat-dir DIR]
-       maria304-tap status --spool DIR [--json]
+       maria304-tap status --spool DIR [--json] [--name NAME]
        maria304-tap frames --spool FILE [--spool FILE ...] [--json]
        maria304-tap service install --device HOST:PORT --spool DIR [--listen IP:PORT]
                                     [--connect-timeout-ms N] [--heartbeat-dir DIR] [--name NAME]
@@ -44,7 +44,9 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
            --device-serial the port the register is on. Bytes and control lines are relayed both
            ways; both ports are kept open (retried every 2 s while one cannot be opened).
   status   Prints the heartbeat: alive or not, connected or not, counters, the last error.
-           Exit 0 when the tap is alive, 3 when not (stopped, stale, never ran).
+           Exit 0 when the tap is alive, 3 when not (stopped, stale, never ran). In the serial
+           mode, when it runs as a service or the service NAME is installed (default
+           PrroMaria304Tap), also the rollback order: uninstall the service FIRST.
   frames   OFFLINE: reads spool files (in the order given) and prints one line per Maria
            frame: time, connection, direction, command, CRC, the rest as text and hex.
   service  Windows only, from an administrator's prompt: install registers the tap as a
@@ -389,6 +391,9 @@ fn status_command(options: &Options) -> Result<ExitCode, String> {
     let [dir] = options.spool.as_slice() else {
         return Err(format!("status needs exactly one --spool DIR\n\n{USAGE}"));
     };
+    // The service asked about for the serial mode's rollback warning.
+    let name = options.name.as_deref().unwrap_or(DEFAULT_SERVICE_NAME);
+    check_name(name)?;
     let path = heartbeat::path(dir);
     let mut out = std::io::stdout().lock();
     let text = match std::fs::read_to_string(&path) {
@@ -415,6 +420,9 @@ fn status_command(options: &Options) -> Result<ExitCode, String> {
         let _ = writeln!(out, "{text}");
     } else {
         let _ = write!(out, "{}", summary(&value));
+        if let Some(warning) = rollback_warning(&value, || service_installed(name)) {
+            let _ = writeln!(out, "{warning}");
+        }
     }
     let alive = matches!(state(&value), State::Alive(_));
     Ok(if alive {
@@ -422,6 +430,17 @@ fn status_command(options: &Options) -> Result<ExitCode, String> {
     } else {
         ExitCode::from(3)
     })
+}
+
+/// The serial mode's rollback order, for a tap that runs as a service (its heartbeat says so)
+/// or whose service is installed (`installed` asks the service manager): the service holds the
+/// register's port, so repointing the library alone is no rollback.
+fn rollback_warning(value: &Value, installed: impl FnOnce() -> bool) -> Option<String> {
+    if value["mode"] != "serial" {
+        return None;
+    }
+    (value["service"].is_string() || installed())
+        .then(|| format!("rollback:      {}", serial::ROLLBACK_ORDER))
 }
 
 enum State {
@@ -714,6 +733,9 @@ fn service_command(args: &[String]) -> Result<ExitCode, String> {
                 "Service {name} installed (starts with Windows, restarted after a crash). \
                  Start it: sc start {name}"
             );
+            if config.serial.is_some() {
+                let _ = writeln!(std::io::stdout(), "{}", serial::ROLLBACK_ORDER);
+            }
             Ok(ExitCode::SUCCESS)
         }
         "uninstall" => {
@@ -725,7 +747,8 @@ fn service_command(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            let config = tap_config(&options)?;
+            let mut config = tap_config(&options)?;
+            config.service_name = Some(name.clone());
             service_run(&name, config)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -747,8 +770,8 @@ fn service_install(
         Some(serial) => format!(
             "Relays the serial line between {} (the tap's end of the virtual pair the vendor's \
              library uses) and the Maria-304 on {} ({}) unchanged and records it. Spool: {}. To \
-             go back: point the library at {} again, then remove this service (it holds {} \
-             open).",
+             go back: remove this service FIRST (it holds {} open), then point the library at \
+             {} again.",
             serial.listen_port,
             serial.device_port,
             serial.settings.describe(),
@@ -766,6 +789,16 @@ fn service_install(
         ),
     };
     maria304_tap::service_windows::install(name, &exe, arguments.to_vec(), &description)
+}
+
+#[cfg(windows)]
+fn service_installed(name: &str) -> bool {
+    maria304_tap::service_windows::is_installed(name)
+}
+
+#[cfg(not(windows))]
+fn service_installed(_: &str) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -799,6 +832,30 @@ fn service_run(_: &str, _: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_serial_tap_installed_as_a_service_is_told_the_rollback_order() {
+        let serial = |service: Value| serde_json::json!({"mode": "serial", "service": service});
+        let warning = format!("rollback:      {}", serial::ROLLBACK_ORDER);
+        // It runs as a service: its heartbeat says so.
+        assert_eq!(
+            rollback_warning(&serial(Value::from("PrroMaria304Tap")), || false),
+            Some(warning.clone())
+        );
+        // A console run, but the service is installed (the service manager says so).
+        assert_eq!(
+            rollback_warning(&serial(Value::Null), || true),
+            Some(warning)
+        );
+        // Neither: no warning.
+        assert_eq!(rollback_warning(&serial(Value::Null), || false), None);
+        // The TCP mode's rollback is repointing 1C alone: never this warning, nothing asked.
+        let tcp = serde_json::json!({"mode": "tcp", "service": "PrroMaria304Tap"});
+        assert_eq!(
+            rollback_warning(&tcp, || panic!("the service manager asked")),
+            None
+        );
+    }
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()

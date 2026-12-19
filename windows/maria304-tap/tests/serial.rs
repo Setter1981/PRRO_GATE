@@ -903,6 +903,23 @@ fn a_serial_exchange_reads_back_as_probes_and_frames() {
         .all(|l| !matches!(l.entry, Entry::Frame { crc: Crc::Bad, .. })));
 }
 
+#[test]
+fn the_heartbeat_says_whether_the_service_manager_runs_the_tap() {
+    for service in [None, Some("PrroMaria304Tap")] {
+        let spool = tempfile::tempdir().unwrap();
+        let opener = MemOpener::new();
+        let mut config = serial_config(spool.path(), &opener, Hooks::default());
+        config.service_name = service.map(str::to_owned);
+        let tap = Tap::start(config).expect("start the tap");
+        wait_until("a heartbeat", DEADLINE, || {
+            heartbeat(spool.path()).is_some()
+        });
+        let beat = heartbeat(spool.path()).unwrap();
+        assert_eq!(beat["service"], service.map_or(Value::Null, Value::from));
+        tap.stop();
+    }
+}
+
 /// The real ports (Windows CI only): a COM port that does not exist is an error with the
 /// reason — and the serial tap keeps trying, saying why.
 #[cfg(windows)]

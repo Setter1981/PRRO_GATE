@@ -151,6 +151,7 @@ own fields:
 | `listen`, `listening` | the configured address; the address actually listened on (`null` while it cannot bind — retried every 2 s) |
 | `device`, `spool` | as configured |
 | `heartbeat_copy` | the `--heartbeat-dir` folder, or `null` |
+| `service` | the service's name when the service manager runs the tap (`service run`), `null` in a console |
 | `connected`, `current_conn` | 1C connected now, and its connection number |
 | `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`, `heartbeat_copy_writes_failed`; serial mode: `breaks`, `parity_errors`, `framing_errors`, `overruns`, `line_changes`, `ports_lost`, `port_open_failures`, `bytes_discarded` (0 in the TCP mode); gauges `connected`, `stopped` |
 | `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed`, `heartbeat_copy_failed` (once per run of failures); serial mode: `port_unavailable` (once per run of failures), `port_lost` |
@@ -285,12 +286,17 @@ closed by hand too (see "The spool holds real receipts").
 **Switching the library:** in 1C's register settings, its port becomes `COM10` (the other end
 of the pair) instead of `COM1`.
 
-**Rollback — NOT just repointing.** While the tap runs it holds `COM1` open, and Windows lets one
-program at a time open a COM port: a library pointed back at `COM1` cannot open it then. And the
-service starts with Windows: after a reboot it would take `COM1` before the library. So:
-stop and remove the tap first (`maria304-tap service uninstall`, from an administrator's
-prompt), THEN point the library back at `COM1`. A tap that is still running while the library
-holds `COM1` only says "in use" every 2 s and touches nothing.
+### Rollback in the serial mode
+
+In the serial mode the service keeps the register's port open: uninstall the service FIRST, then point the library back at that port.
+
+Repointing alone is NOT a rollback. While the tap runs it holds `COM1` open, and Windows lets
+one program at a time open a COM port: a library pointed back at `COM1` cannot open it then.
+And the service starts with Windows: when Windows starts again it would take `COM1` before the
+library. So: `maria304-tap service uninstall` (from an administrator's prompt) first, THEN the
+library's port back to `COM1`. A tap that is still running while the library holds `COM1` only
+says "in use" every 2 s and touches nothing. `status` prints the same warning (as `rollback:`)
+for a serial tap that runs as a service or whose service is installed.
 
 ### What the tap does with the two ports
 

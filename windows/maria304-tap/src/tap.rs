@@ -81,6 +81,9 @@ pub struct Config {
     /// The serial mode's ports; `None`: the TCP mode (`listen`, `device`). In the serial mode
     /// `listen` and `device` hold the two port names (the heartbeat's `listen`, `device`).
     pub serial: Option<SerialConfig>,
+    /// The service's name when the service manager runs the tap (`service run`; the
+    /// heartbeat's `service`); `None` in a console.
+    pub service_name: Option<String>,
     /// Test hooks; all off in the program.
     pub hooks: Hooks,
 }
@@ -94,6 +97,7 @@ impl Config {
             heartbeat_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             serial: None,
+            service_name: None,
             hooks: Hooks::default(),
         }
     }
@@ -317,6 +321,7 @@ impl Tap {
                 .heartbeat_dir
                 .as_ref()
                 .map(|dir| dir.display().to_string()),
+            service: config.service_name.clone(),
             serial: config.serial.as_ref().map(|serial| SerialIdentity {
                 listen_port: serial.listen_port.clone(),
                 device_port: serial.device_port.clone(),
