@@ -166,6 +166,33 @@ public class HeartbeatTests : IDisposable
     }
 
     [Fact]
+    public void Calls_through_the_server_entries_are_counted_under_their_own_verbs()
+    {
+        var server = new ClassFiscalServerTee(new FakeWebCheckServer());
+        var serverAddIn = new VkWebCheckServerTee(new FakeWebCheckAddIn.FakeVk());
+
+        Assert.True(server.FiscalReceipt("<check/>"));
+        Assert.True(server.FiscalReceipt("<check/>"));
+        Assert.Equal("", server.StatusBarXML("4000000001"));
+        Assert.True(_tee.FiscalReceipt("<check/>"));
+        Array parameters = new object[] { "dev-1", "<x/>", "", 0, 0 };
+        object returned = null;
+        serverAddIn.CallAsFunc(5, ref returned, ref parameters);
+
+        Assert.Equal(
+            new Dictionary<string, long>
+            {
+                ["calls_forwarded"] = 5,
+                ["calls_forwarded.AddIn.Server.Call"] = 1,
+                ["calls_forwarded.FiscalReceipt"] = 1,
+                ["calls_forwarded.Server.FiscalReceipt"] = 2,
+                ["calls_forwarded.Server.StatusBarXML"] = 1,
+                ["spool_lines_written"] = 5,
+            },
+            Counters(Beat()));
+    }
+
+    [Fact]
     public void A_spool_that_cannot_be_written_shows_up_as_an_error_and_the_call_is_answered_as_ever()
     {
         string blocker = Path.Combine(Path.GetTempPath(), "prro-tee-hb-blocker-" + Guid.NewGuid().ToString("N"));

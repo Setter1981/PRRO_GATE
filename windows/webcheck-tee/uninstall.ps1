@@ -4,13 +4,15 @@
 
 .DESCRIPTION
   Reverses install.ps1, per registry view:
-    1. HKLM\SOFTWARE\Classes\WebCheck.ClassFiscal\CLSID and ...\AddIn.vk_WebCheck\CLSID
-       = the CLSIDs recorded in RealClsid / RealAddInClsid
+    1. HKLM\SOFTWARE\Classes\<ProgID>\CLSID of each of the four ProgIDs that points at the tee
+       (WebCheck.ClassFiscal, AddIn.vk_WebCheck, WebCheckServer.ClassFiscal,
+       AddIn.vk_WebCheckServer) = the CLSID recorded in RealClsid / RealAddInClsid /
+       RealServerClsid / RealServerAddInClsid
     2. regasm /unregister PrroWebCheckTee.dll
     3. HKLM\SOFTWARE\PrroWebCheckTee is removed
   The spool directory and the backups are left in place.
 
-  Step 1 is done FIRST, for both ProgIDs in every view, and does not depend on the DLL being
+  Step 1 is done FIRST, for all four ProgIDs in every view, and does not depend on the DLL being
   present: after it 1C talks to WebCheck directly again, whatever happens to the rest.
 
   Run as Administrator, with 1C CLOSED.
@@ -40,8 +42,10 @@ if (Test-Blank $TeeDll) {
 }
 
 $Entries = @(
-    @{ ProgId = 'WebCheck.ClassFiscal'; TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
-    @{ ProgId = 'AddIn.vk_WebCheck';    TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' }
+    @{ ProgId = 'WebCheck.ClassFiscal';       TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
+    @{ ProgId = 'AddIn.vk_WebCheck';          TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' },
+    @{ ProgId = 'WebCheckServer.ClassFiscal'; TeeClsid = '{BC537C5E-6C47-4F49-9F0D-CDC1F78B3BC1}'; Value = 'RealServerClsid' },
+    @{ ProgId = 'AddIn.vk_WebCheckServer';    TeeClsid = '{3B462E66-CAAE-4886-9587-579FA15C31AF}'; Value = 'RealServerAddInClsid' }
 )
 $SettingKey = 'SOFTWARE\PrroWebCheckTee'
 
@@ -92,7 +96,7 @@ foreach ($entry in $Entries) {
 }
 
 # 1. Give the ProgIDs back - first, and independently of everything below. A ProgID that
-#    cannot be restored does not stop the other one from being restored.
+#    cannot be restored does not stop the others from being restored.
 $problems = @()
 foreach ($entry in $Entries) {
     foreach ($v in $views) {

@@ -65,9 +65,29 @@ namespace PrroWebCheckTee
         /// <summary>Registry value holding the real class behind `AddIn.vk_WebCheck`.</summary>
         public const string AddInValue = "RealAddInClsid";
 
+        /// <summary>Registry value holding the real class behind `WebCheckServer.ClassFiscal`.</summary>
+        public const string ServerValue = "RealServerClsid";
+
+        /// <summary>Registry value holding the real class behind `AddIn.vk_WebCheckServer`.</summary>
+        public const string ServerAddInValue = "RealServerAddInClsid";
+
+        /// <summary>
+        /// The CLSIDs of the tee's own four classes. None of them is ever created as "the real
+        /// WebCheck": a mis-recorded value must not make one tee class create another tee class
+        /// (and loop, or record every call twice).
+        /// </summary>
+        internal static readonly Guid[] TeeClasses =
+        {
+            typeof(ClassFiscalTee).GUID,
+            typeof(VkWebCheckTee).GUID,
+            typeof(ClassFiscalServerTee).GUID,
+            typeof(VkWebCheckServerTee).GUID,
+        };
+
         /// <summary>
         /// Create the real WebCheck object whose CLSID the installer recorded under
-        /// `valueName`. `own` is the CLSID of the tee class asking — never to be created here.
+        /// `valueName`. `own` is the CLSID of the tee class asking — never to be created here,
+        /// nor any other of <see cref="TeeClasses"/>.
         /// </summary>
         public static object Create(string valueName, Guid own)
         {
@@ -104,7 +124,16 @@ namespace PrroWebCheckTee
 
         private static object CreateUnrecorded(string valueName, Guid own)
         {
-            string clsid = ReadRealClsid(valueName);
+            Guid real = RealClass(ReadRealClsid(valueName), valueName, own);
+            return Activator.CreateInstance(Type.GetTypeFromCLSID(real, true));
+        }
+
+        /// <summary>
+        /// The recorded CLSID `clsid` as the class to create — or why it must not be created. The
+        /// pure half of <see cref="Create"/>, tested without a registry.
+        /// </summary>
+        internal static Guid RealClass(string clsid, string valueName, Guid own)
+        {
             if (string.IsNullOrEmpty(clsid))
             {
                 throw new InvalidOperationException(
@@ -113,14 +142,15 @@ namespace PrroWebCheckTee
                     + "give the ProgID back to WebCheck.");
             }
             Guid real = new Guid(clsid);
-            if (real == own)
+            if (real == own || Array.IndexOf(TeeClasses, real) >= 0)
             {
-                // The recorded CLSID is the tee's own: creating it would recurse until the
-                // stack dies inside 1С.
+                // The recorded CLSID is one of the tee's own: creating the asking class would
+                // recurse until the stack dies inside 1С; another tee class would record every
+                // call twice and still never reach WebCheck.
                 throw new InvalidOperationException(
-                    "PrroWebCheckTee: the recorded real CLSID is the tee's own. Run uninstall.ps1.");
+                    "PrroWebCheckTee: the recorded real CLSID (" + valueName + ") is one of the tee's own. Run uninstall.ps1.");
             }
-            return Activator.CreateInstance(Type.GetTypeFromCLSID(real, true));
+            return real;
         }
 
         private static string ReadRealClsid(string valueName)

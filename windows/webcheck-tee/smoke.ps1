@@ -5,8 +5,9 @@
 .DESCRIPTION
   Loads PrroWebCheckTee.dll into this PowerShell process (.NET Framework 4.x - the runtime 1C
   will load it into), wraps a stand-in object instead of the real WebCheck, makes a few calls
-  and checks what came back and what was recorded. The spool goes to a temporary folder that
-  is removed at the end.
+  and checks what came back and what was recorded - for each of the tee's four classes. The
+  spool goes to a temporary folder that is removed at the end; the heartbeat's timer is kept
+  off (and its folder pointed at a temporary one too), so no heartbeat file is written.
 
   Changes nothing: no registry, no %ProgramData%, no COM registration. Needs no Administrator
   rights. What it does NOT check: creating the real WebCheck object through COM - that
@@ -50,6 +51,18 @@ public class PrroTeeSmokeStandIn
     public string StatusBarXML() { return "<status/>"; }
     public bool SetSignSettings(string strXML) { LastArgument = strXML; return true; }
     public bool OpenShift(string strXML) { throw new System.InvalidOperationException("boom"); }
+}
+
+// A stand-in for the server variant's class (WebCheckServer.ClassFiscal): StatusBarXML takes an
+// argument, the ...EX methods hand a result back through a ref string.
+public class PrroTeeSmokeServerStandIn
+{
+    public string LastArgument;
+    public bool FiscalReceipt(string strFN) { LastArgument = strFN; return strFN == "<ok/>"; }
+    public string StatusBarXML(string strFN) { return "<status fn='" + strFN + "'/>"; }
+    public bool GetCheckEX(string strFN, ref string xmlS) { LastArgument = xmlS; xmlS = "<check fn='" + strFN + "' num='17'/>"; return true; }
+    public bool SetSignSettings(string strFN) { LastArgument = strFN; return true; }
+    public bool OpenShift(string strFN) { throw new System.InvalidOperationException("server boom"); }
 }
 
 // A stand-in for the equipment-driver add-in (vk_WebCheck): its OWN declarations of the two
@@ -122,10 +135,15 @@ namespace PrroTeeSmokeAddIn
 '@
 
 $spool = Join-Path ([IO.Path]::GetTempPath()) ('prro-tee-smoke-' + [Guid]::NewGuid().ToString('N'))
+$companions = $spool + '-companions'
 $env:PRRO_WEBCHECK_TEE_SPOOL = $spool
+$env:PRRO_WEBCHECK_TEE_COMPANIONS = $companions
 try {
     Write-Host "Runtime: .NET $([Environment]::Version), $([IntPtr]::Size * 8)-bit process"
     $assembly = [Reflection.Assembly]::LoadFile($TeeDll)
+    # The first recorded call would start the heartbeat's timer (Heartbeat.cs), which writes the
+    # heartbeat file - on this PC, for this PowerShell. Kept off; before any call.
+    $assembly.GetType('PrroWebCheckTee.Heartbeat', $true).GetField('TimerEnabled', [Reflection.BindingFlags]'NonPublic, Static').SetValue($null, $false)
     $type = $assembly.GetType('PrroWebCheckTee.ClassFiscalTee', $true)
     $flags = [Reflection.BindingFlags]'NonPublic, Instance'
     $ctor = $type.GetConstructor($flags, $null, [Type[]]@([object]), $null)
@@ -195,9 +213,69 @@ try {
         Check 'add-in: the after-call parameters are recorded' ($call.out[1] -like "*operatorid='3123456789'*")
         Check 'add-in: the key password is NOT in the spool' (-not $text.Contains($secret))
     }
+
+    # --- the third entry point: the server variant's class WebCheckServer.ClassFiscal ------
+    $srvType = $assembly.GetType('PrroWebCheckTee.ClassFiscalServerTee', $true)
+    $srvCtor = $srvType.GetConstructor($flags, $null, [Type[]]@([object]), $null)
+    $srvStandIn = New-Object PrroTeeSmokeServerStandIn
+    $srv = $srvCtor.Invoke([object[]]@(, $srvStandIn.PSObject.BaseObject))
+
+    Check 'server: a call returns the real answer' ($srv.FiscalReceipt('<ok/>') -eq $true)
+    Check 'server: StatusBarXML gets its argument and its answer comes back' ($srv.StatusBarXML('4000000001') -eq "<status fn='4000000001'/>")
+    [string]$found = '<in/>'
+    Check 'server: a ref method returns the real answer' ($srv.GetCheckEX('4000000001', [ref]$found) -eq $true)
+    Check 'server: the real object received the incoming ref value' ($srvStandIn.LastArgument -eq '<in/>')
+    Check 'server: what the real object left in the ref parameter comes back' ($found -eq "<check fn='4000000001' num='17'/>")
+    Check 'server: SetSignSettings is forwarded' ($srv.SetSignSettings($xml) -eq $true)
+    Check 'server: the real object received the password unchanged' ($srvStandIn.LastArgument -eq $xml)
+    $thrown = $null
+    try { [void]$srv.OpenShift('<x/>') } catch { $thrown = $_.Exception }
+    while ($null -ne $thrown -and $null -ne $thrown.InnerException) { $thrown = $thrown.InnerException }
+    Check "server: the real object's exception reaches the caller" (($null -ne $thrown) -and ($thrown -is [InvalidOperationException]) -and ($thrown.Message -eq 'server boom'))
+
+    # --- the fourth entry point: the server variant's add-in -------------------------------
+    $vksType = $assembly.GetType('PrroWebCheckTee.VkWebCheckServerTee', $true)
+    $vksCtor = $vksType.GetConstructor($flags, $null, [Type[]]@([object]), $null)
+    $vksStandIn = New-Object PrroTeeSmokeAddIn.StandIn
+    $vks = $vksCtor.Invoke([object[]]@(, $vksStandIn.PSObject.BaseObject))
+
+    $vks.Init($null)
+    Check 'server add-in: Init reaches the real add-in through its own interface' ($vksStandIn.Initialised)
+    [string]$extension = ''
+    $vks.RegisterExtensionAs([ref]$extension)
+    Check 'server add-in: a by-ref result comes back' ($extension -eq 'vk_WebCheck')
+    [int]$number = 0
+    $vks.FindMethod('OpenShift', [ref]$number)
+    Check 'server add-in: FindMethod is forwarded' ($number -eq 5)
+    [object]$returned = $null
+    [Array]$parameters = [object[]]@('dev-1', "<InputParameters><Parameters CashierVATIN='3123456789'/></InputParameters>")
+    $vks.CallAsFunc($number, [ref]$returned, [ref]$parameters)
+    Check 'server add-in: a method call returns the real answer' ($returned -eq $true)
+    Check 'server add-in: the parameters come back as the add-in left them' ([string]$parameters.GetValue(1) -like "*operatorid='3123456789'*")
+    [object]$ok = $null
+    [Array]$setting = [object[]]@('keypass', $secret)
+    $vks.CallAsFunc(0, [ref]$ok, [ref]$setting)
+    Check 'server add-in: the real add-in received the password unchanged' ($vksStandIn.LastValue -eq $secret)
+
+    $text = [IO.File]::ReadAllText($files[0].FullName, [Text.Encoding]::UTF8)
+    $lines = @($text -split "`n" | Where-Object { $_ -ne '' })
+    Check 'server: seven more calls were recorded' ($lines.Count -eq 14)
+    if ($lines.Count -eq 14) {
+        $server = @($lines[7..13] | ForEach-Object { $_ | ConvertFrom-Json })
+        Check 'server: recorded under their own verbs' ((($server | ForEach-Object { $_.verb }) -join ',') -eq 'Server.FiscalReceipt,Server.StatusBarXML,Server.GetCheckEX,Server.SetSignSettings,Server.OpenShift,AddIn.Server.Call,AddIn.Server.Call')
+        Check 'server: StatusBarXML is recorded with its argument and its answer' (($server[1].args[0] -eq '4000000001') -and ($server[1].ret -eq "<status fn='4000000001'/>"))
+        Check 'server: a plain call has no out' ($null -eq $server[0].PSObject.Properties['out'])
+        Check 'server: the ref call is recorded with the value going in and all parameters after' (($server[2].args[1] -eq '<in/>') -and ($server[2].out[0] -eq '4000000001') -and ($server[2].out[1] -eq "<check fn='4000000001' num='17'/>"))
+        Check 'server: the failed call carries its error' ($server[4].error -eq 'System.InvalidOperationException: server boom')
+        Check 'server add-in: recorded with the method number and the name 1C used' (($server[5].args[0] -eq '5') -and ($server[5].args[1] -eq 'OpenShift'))
+        Check 'server: the key password is NOT in the spool' (-not $text.Contains($secret))
+    }
+    Check 'no heartbeat was written' (-not (Test-Path -LiteralPath $companions))
 } finally {
     Remove-Item Env:\PRRO_WEBCHECK_TEE_SPOOL -ErrorAction SilentlyContinue
+    Remove-Item Env:\PRRO_WEBCHECK_TEE_COMPANIONS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $spool) { Remove-Item -LiteralPath $spool -Recurse -Force }
+    if (Test-Path -LiteralPath $companions) { Remove-Item -LiteralPath $companions -Recurse -Force }
 }
 
 Write-Host ''
