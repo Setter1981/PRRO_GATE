@@ -39,6 +39,9 @@ pub use prro_release_trust::{
     from_hex, generate_key_pair, public_key_of, sha256_file, sign_manifest, signature_verifies,
     to_hex, Version, RELEASE_PUBLIC_KEYS,
 };
+// The trust root of the second signature (design §12.2): observed by this build, never asked to
+// accept anything ([`super::second_signature`]).
+pub use prro_release_trust::TrustRoot;
 use prro_release_trust::{parse_signature, MalformedSignature, PackageRefusal};
 
 /// The manifest schema this program reads.
@@ -151,7 +154,9 @@ impl From<PackageRefusal> for Refusal {
     }
 }
 
-/// What a manifest is checked against: the release keys, the running version and target.
+/// What a manifest is checked against: the release keys, the running version and target —
+/// and the trust root the second signature is OBSERVED against (design §12.2, release R: it
+/// is reported, it decides nothing; the acceptance is `keys`, "any one suffices", as before).
 ///
 /// Production code gets it only from [`Trust::production`]; a test build may inject its own
 /// key and pretend another running version ([`Trust::for_test`], `test-support` only).
@@ -160,10 +165,13 @@ pub struct Trust {
     keys: Vec<[u8; 32]>,
     running: Version,
     target: String,
+    root: TrustRoot,
 }
 
 impl Trust {
-    /// The keys compiled into this binary, its own version and target.
+    /// The keys compiled into this binary, its own version and target; the trust root the
+    /// shared crate gives this build ([`prro_release_trust::release_root`]: the compiled-in
+    /// root, or in a `test-support` build the rehearsal root `PRRO_TEST_RELEASE_ROOT` names).
     pub fn production() -> Self {
         Self {
             keys: RELEASE_PUBLIC_KEYS.to_vec(),
@@ -171,17 +179,34 @@ impl Trust {
                 .parse()
                 .expect("the crate version is MAJOR.MINOR.PATCH"),
             target: super::BUILD_TARGET.to_string(),
+            root: prro_release_trust::release_root(),
         }
     }
 
-    /// TEST SEAM (`test-support` only): other keys, a pretended running version and target.
+    /// TEST SEAM (`test-support` only): other keys, a pretended running version and target
+    /// (and the compiled-in trust root; [`Trust::with_root`] gives another).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(keys: Vec<[u8; 32]>, running: Version, target: &str) -> Self {
         Self {
             keys,
             running,
             target: target.to_string(),
+            root: TrustRoot::production(),
         }
+    }
+
+    /// TEST SEAM (`test-support` only): another trust root for the second signature — a
+    /// rehearsal root of throwaway keys ([`TrustRoot::rehearsal`]: its threshold is the
+    /// compiled-in one).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_root(mut self, root: TrustRoot) -> Self {
+        self.root = root;
+        self
+    }
+
+    /// The trust root the second signature is observed against.
+    pub fn root(&self) -> &TrustRoot {
+        &self.root
     }
 
     pub fn running(&self) -> Version {

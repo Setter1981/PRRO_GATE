@@ -653,3 +653,46 @@ async fn the_retry_button_takes_a_failed_package_once_more() {
     assert_eq!(rows[0]["via"], "admin_ui");
     assert_eq!(rows[0]["ok"], true);
 }
+
+const SECOND_SIGNATURE: &str = "Другий підпис випуску (лише звіт)";
+
+/// Design §12.2, release R: the block names what the release's second signature showed —
+/// nothing before a check; after a check against a source without `.sig2`, "missing" — and
+/// the release is staged as before (the second signature is reported, never required).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_update_block_names_what_the_second_signature_showed() {
+    let server = wiremock::MockServer::start().await;
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    publish(&server, &pkcs8, b"package 9.4.2").await;
+    let st = stand_with(
+        true,
+        UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+            ..UpdatesCfg::default()
+        },
+        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+    )
+    .await;
+    let (cookie, _) = sign_in(&st.router).await;
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    assert!(seen(&r).contains(&format!("{SECOND_SIGNATURE} —")), "{}", r.body);
+
+    let checked = st.updates.check().await;
+    assert_eq!(
+        checked,
+        Ok("9.4.2 (urgent) is downloaded, verified and staged".to_string())
+    );
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains(&format!(
+            "{SECOND_SIGNATURE} 9.4.2: missing: the update source has no second signature \
+             file (.sig2)"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("Завантажена версія 9.4.2 (urgent)"), "{text}");
+}
