@@ -33,18 +33,36 @@ const _: () = assert!(
 
 /// The keys of the production trust root (raw Ed25519 public keys).
 ///
-/// Today: key A alone — the owner's release key, the same key as in
-/// [`crate::RELEASE_PUBLIC_KEYS`] (hex
-/// `49de7e5f30f45e5637bbb9332af13708e435447d6026219eedba358192381e01`). With
-/// [`RELEASE_ROOT_THRESHOLD`] = 2 this root therefore accepts NOTHING yet. Key B (the build
-/// server's) and key C (the spare) are appended here, as the lines `update_sign -- keygen` /
-/// `pubkey` print, by a reviewed change once the owner has made them
-/// (`docs/operations/release-keys.md`) — three keys, all different, A's equal to the one in
-/// `RELEASE_PUBLIC_KEYS`, and `RELEASE_PUBLIC_KEYS` itself unchanged.
-pub const RELEASE_ROOT_KEYS: &[[u8; 32]] = &[[
-    0x49, 0xde, 0x7e, 0x5f, 0x30, 0xf4, 0x5e, 0x56, 0x37, 0xbb, 0xb9, 0x33, 0x2a, 0xf1, 0x37, 0x08,
-    0xe4, 0x35, 0x44, 0x7d, 0x60, 0x26, 0x21, 0x9e, 0xed, 0xba, 0x35, 0x81, 0x92, 0x38, 0x1e, 0x01,
-]];
+/// Three keys, all different, in this order (each as `update_sign -- keygen` / `pubkey`
+/// printed it):
+///
+/// - key A — the owner's release key, the same key as in [`crate::RELEASE_PUBLIC_KEYS`] (hex
+///   `49de7e5f30f45e5637bbb9332af13708e435447d6026219eedba358192381e01`);
+/// - key B — the second signature's key (hex
+///   `b9c1aca56f5f091a38cf8e64f3e000534144cc50b55648fb1166c156c53d4be6`);
+/// - key C — the spare (hex
+///   `7456353f3033e07fa2ae92847006e614a0d7b20f568595151dd0304241cf3812`).
+///
+/// With [`RELEASE_ROOT_THRESHOLD`] = 2, any two of the three make a release acceptable to the
+/// root; no one of them does. `RELEASE_PUBLIC_KEYS` itself is unchanged — key A alone — and B
+/// and C never go there. A key is added, replaced or retired here by a reviewed change only.
+pub const RELEASE_ROOT_KEYS: &[[u8; 32]] = &[
+    [
+        0x49, 0xde, 0x7e, 0x5f, 0x30, 0xf4, 0x5e, 0x56, 0x37, 0xbb, 0xb9, 0x33, 0x2a, 0xf1, 0x37,
+        0x08, 0xe4, 0x35, 0x44, 0x7d, 0x60, 0x26, 0x21, 0x9e, 0xed, 0xba, 0x35, 0x81, 0x92, 0x38,
+        0x1e, 0x01,
+    ],
+    [
+        0xb9, 0xc1, 0xac, 0xa5, 0x6f, 0x5f, 0x09, 0x1a, 0x38, 0xcf, 0x8e, 0x64, 0xf3, 0xe0, 0x00,
+        0x53, 0x41, 0x44, 0xcc, 0x50, 0xb5, 0x56, 0x48, 0xfb, 0x11, 0x66, 0xc1, 0x56, 0xc5, 0x3d,
+        0x4b, 0xe6,
+    ],
+    [
+        0x74, 0x56, 0x35, 0x3f, 0x30, 0x33, 0xe0, 0x7f, 0xa2, 0xae, 0x92, 0x84, 0x70, 0x06, 0xe6,
+        0x14, 0xa0, 0xd7, 0xb2, 0x0f, 0x56, 0x85, 0x95, 0x15, 0x1d, 0xd0, 0x30, 0x42, 0x41, 0xcf,
+        0x38, 0x12,
+    ],
+];
 
 /// TEST SEAM (`test-support` builds only): the environment variable that names a rehearsal
 /// root — public keys, 64 hex digits each, separated by commas. Read by [`release_root`], the
@@ -294,10 +312,13 @@ mod tests {
         assert_eq!(v.distinct_keys(), 0);
     }
 
-    /// The production root: key A alone — the same bytes as `RELEASE_PUBLIC_KEYS`' one key —
-    /// and the threshold 2: it can accept NOTHING yet. No signature by any other key moves it.
+    /// The production root: keys A, B and C, exactly these bytes in this order, and the
+    /// threshold 2. Key A is the same bytes as `RELEASE_PUBLIC_KEYS`' one key, and that list is
+    /// still key A alone — B and C are in the root only. No signature by a key outside the
+    /// root moves it. (No test holds a private half of these keys: that two of them are
+    /// enough is the rehearsal-root tests' subject — the same code, other keys.)
     #[test]
-    fn the_production_root_is_key_a_alone_and_accepts_nothing() {
+    fn the_production_root_is_keys_a_b_and_c_and_needs_two_of_them() {
         let root = TrustRoot::production();
         assert!(!root.is_rehearsal());
         assert_eq!(root.threshold(), 2);
@@ -307,13 +328,24 @@ mod tests {
                 .iter()
                 .map(|k| to_hex(k.as_slice()))
                 .collect::<Vec<_>>(),
-            vec!["49de7e5f30f45e5637bbb9332af13708e435447d6026219eedba358192381e01".to_string()]
+            vec![
+                "49de7e5f30f45e5637bbb9332af13708e435447d6026219eedba358192381e01".to_string(),
+                "b9c1aca56f5f091a38cf8e64f3e000534144cc50b55648fb1166c156c53d4be6".to_string(),
+                "7456353f3033e07fa2ae92847006e614a0d7b20f568595151dd0304241cf3812".to_string(),
+            ]
         );
-        assert_eq!(root.keys(), RELEASE_PUBLIC_KEYS);
-        assert!(
-            root.keys().len() < root.threshold(),
-            "one key: nothing can be accepted"
+        assert_eq!(
+            RELEASE_PUBLIC_KEYS.len(),
+            1,
+            "the old rule's list stays the owner's key alone"
         );
+        assert_eq!(&root.keys()[..1], RELEASE_PUBLIC_KEYS);
+        for other in &root.keys()[1..] {
+            assert!(
+                !RELEASE_PUBLIC_KEYS.contains(other),
+                "B and C never go into the any-one-key list"
+            );
+        }
         let (s1, s2, s3) = (key(), key(), key());
         let v = root.verify(MANIFEST, &lines_by(&[&s1, &s2, &s3]));
         assert_eq!(v.distinct_keys(), 0);
