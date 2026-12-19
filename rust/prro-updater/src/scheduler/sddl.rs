@@ -394,6 +394,13 @@ mod tests {
         let p = sddl_protection("O:S-1-5-21-9-9-9-1001D:(A;;FA;;;SY)").unwrap();
         assert_eq!(p.owner.as_deref(), Some("S-1-5-21-9-9-9-1001"));
         assert!(p.others.is_empty());
+        // A real account's SID: sub-authorities of up to ten digits.
+        let user = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let p = sddl_protection(&format!("O:{user}D:(A;;FA;;;{user})")).unwrap();
+        assert_eq!(p.owner.as_deref(), Some(user));
+        assert_eq!(p.others, vec![user.to_string()]);
+        // Eleven digits is not a sub-authority (32 bits).
+        assert!(sddl_protection("O:S-1-5-21-36238110150D:").is_err());
     }
 
     #[test]

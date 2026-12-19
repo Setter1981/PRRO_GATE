@@ -1220,6 +1220,23 @@ mod tests {
         );
         assert_eq!(report.verdict, Verdict::NotSupported);
         assert!(!rig.probe_dir.exists(), "nothing made on disk");
+        // A scheduler that answers whether a job is there but cannot create one: the same.
+        let fake = FakeScheduler {
+            fail_create: Some(SchedulerError::NotSupported { what: "create" }),
+            ..FakeScheduler::default()
+        };
+        let report = rig.run(&fake, &FakeClock::default());
+        assert_eq!(report.verdict, Verdict::NotSupported);
+        assert_eq!(
+            line(&report, "created"),
+            "no: not supported on this platform yet"
+        );
+        assert_eq!(line(&report, "removed"), "yes: nothing was created");
+        assert_eq!(
+            calls(&fake),
+            vec![Call::Exists(JOB.into()), Call::Create(JOB.into())]
+        );
+        assert!(!rig.probe_dir.exists());
     }
 
     #[test]

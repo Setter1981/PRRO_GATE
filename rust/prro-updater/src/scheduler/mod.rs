@@ -1059,6 +1059,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Enabled` is read as the schema's boolean (`true`/`false`/`1`/`0`), absent = enabled;
+    /// no principal, or no `Principals`, is no account.
+    #[test]
+    fn enabled_and_the_principal_are_read_as_written() {
+        let xml = task_xml(&spec()).unwrap();
+        let boot = "<Enabled>true</Enabled>\r\n    </BootTrigger>";
+        for (value, enabled) in [("false", false), ("0", false), ("1", true), (" true ", true)] {
+            let changed = xml.replace(boot, &format!("<Enabled>{value}</Enabled></BootTrigger>"));
+            let facts = parse_task_xml(&changed).unwrap();
+            assert_eq!(facts.boot_trigger.unwrap().enabled, enabled, "{value:?}");
+        }
+        let settings = "<Enabled>true</Enabled>\r\n    <Hidden>";
+        let disabled = xml.replace(settings, "<Enabled>false</Enabled><Hidden>");
+        assert!(!parse_task_xml(&disabled).unwrap().enabled);
+        let absent = xml.replace(settings, "<Hidden>");
+        assert!(parse_task_xml(&absent).unwrap().enabled);
+        let start = xml.find("<Principals>").unwrap();
+        let end = xml.find("</Principals>").unwrap() + "</Principals>".len();
+        for principals in ["<Principals></Principals>", ""] {
+            let changed = format!("{}{principals}{}", &xml[..start], &xml[end..]);
+            assert_eq!(parse_task_xml(&changed).unwrap().user_id, None, "{principals:?}");
+        }
+        let no_triggers = {
+            let start = xml.find("<Triggers>").unwrap();
+            let end = xml.find("</Triggers>").unwrap() + "</Triggers>".len();
+            format!("{}{}", &xml[..start], &xml[end..])
+        };
+        let facts = parse_task_xml(&no_triggers).unwrap();
+        assert_eq!((facts.boot_trigger, facts.time_trigger), (None, None));
+    }
+
     #[test]
     fn a_definition_that_is_not_our_jobs_shape_is_an_error() {
         let xml = task_xml(&spec()).unwrap();

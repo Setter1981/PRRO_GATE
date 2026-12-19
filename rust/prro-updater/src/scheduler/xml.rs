@@ -327,9 +327,10 @@ mod tests {
             let got = parse(doc).unwrap_err();
             assert!(got.starts_with(why), "{doc:?}: {got}");
         }
-        let deep = "<a>".repeat(40) + &"</a>".repeat(40);
+        // 32 levels are read, the 33rd is refused.
+        let deep = "<a>".repeat(33) + &"</a>".repeat(33);
         assert!(parse(&deep).unwrap_err().contains("nested deeper than 32"));
-        let ok = "<a>".repeat(31) + &"</a>".repeat(31);
+        let ok = "<a>".repeat(32) + &"</a>".repeat(32);
         assert!(parse(&ok).is_ok());
     }
 

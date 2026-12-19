@@ -568,6 +568,24 @@ mod tests {
             }
         );
         assert!(is_windows_drive_path(OsStr::new("c:/x")));
+        assert!(is_windows_drive_path(OsStr::new("C:\\")));
+        assert!(!is_windows_drive_path(OsStr::new("C:")));
+        assert!(!is_windows_drive_path(OsStr::new("1:\\x")));
+    }
+
+    /// A file of ours that is not there is removed already; one that cannot be removed is an
+    /// error (never "removed").
+    #[test]
+    fn removing_a_file_that_is_not_there_is_fine_and_a_failure_is_not() {
+        let (_t, dir) = crate::record::tests::real_dir();
+        assert_eq!(remove(&dir.join("absent")), Ok(()));
+        let file = dir.join("present");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(remove(&file), Ok(()));
+        assert!(!file.exists());
+        // A folder is not removed as a file.
+        assert!(matches!(remove(&dir), Err(SchedulerError::Local { .. })));
+        assert!(dir.exists());
     }
 
     #[test]
