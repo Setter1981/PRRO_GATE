@@ -1,9 +1,15 @@
 //! The update loop the supervisor owns, and the operator's update actions — ONE
 //! implementation behind both entrances (operator rule "єдинообразие"):
 //!
-//! * `prro admin update status | check | install` — through the running service's control
-//!   channel (`POST /v1/update`, `runtime::control`);
+//! * `prro admin update status | check [--retry-failed] | install` — through the running
+//!   service's control channel (`POST /v1/update`, `runtime::control`);
 //! * the admin page's gateway page ("Шлюз"): the same [`UpdateController`] methods.
+//!
+//! A release whose package failed its pre-flight or was rolled back (the state file's
+//! `failed_package`) is not taken again by the check — not downloaded, not installed — until
+//! a release with another package comes, or the operator asks for exactly one more attempt:
+//! `check --retry-failed` / the admin page's «Спробувати ще раз»
+//! ([`UpdateController::check_retrying_failed`]). The ordinary check never retries.
 //!
 //! `install` means "now, if the rules allow": it goes through the same [`decide`] as the
 //! loop — an operator cannot install over a document in flight, nor a normal release over an
@@ -86,6 +92,8 @@ pub struct Status {
     pub state: Option<String>,
     /// The state file's last result.
     pub state_result: Option<String>,
+    /// The package not taken again by itself (`FailedPackage::summary`), if any.
+    pub failed_package: Option<String>,
     pub last_check: Option<String>,
     pub last_result: Option<String>,
 }
@@ -108,6 +116,7 @@ impl Status {
             ),
             format!("state={}", or_dash(&self.state)),
             format!("state_result={}", or_dash(&self.state_result)),
+            format!("failed_package={}", or_dash(&self.failed_package)),
             format!("last_check={}", or_dash(&self.last_check)),
             format!("last_result={}", or_dash(&self.last_result)),
         ]
@@ -252,16 +261,30 @@ impl UpdateController {
                 .as_ref()
                 .map(|s| s.release.urgency.as_str().to_string()),
             state: st.as_ref().map(|s| s.phase.as_str().to_string()),
+            failed_package: None,
             state_result: st.and_then(|s| s.last_result),
             last_check: lock(&self.last_check).clone(),
             last_result: lock(&self.last_result).clone(),
         }
     }
 
-    /// `check`: ask the source, verify, download, stage. `Ok` — what happened, in words.
+    /// `check`: ask the source, verify, download, stage. `Ok` — what happened, in words. A
+    /// release whose package is remembered as failed is refused (module docs).
     pub async fn check(&self) -> Result<String, String> {
+        self.check_with(false).await
+    }
+
+    /// `check --retry-failed` (admin page: «Спробувати ще раз»): the same check, except that
+    /// a release whose package is remembered as failed is downloaded and staged once more —
+    /// one attempt: the install that follows goes by the same rules, and if it fails again the
+    /// package is remembered again.
+    pub async fn check_retrying_failed(&self) -> Result<String, String> {
+        self.check_with(true).await
+    }
+
+    async fn check_with(&self, retry_failed: bool) -> Result<String, String> {
         let _one = self.check_gate.lock().await;
-        let result = self.check_inner().await;
+        let result = self.check_inner(retry_failed).await;
         let line = match &result {
             Ok(s) | Err(s) => s.clone(),
         };
@@ -269,7 +292,8 @@ impl UpdateController {
         result
     }
 
-    async fn check_inner(&self) -> Result<String, String> {
+    async fn check_inner(&self, retry_failed: bool) -> Result<String, String> {
+        let _ = retry_failed;
         if !self.cfg.enabled {
             return Err("updates are disabled ([updates] enabled = false)".into());
         }
@@ -553,13 +577,15 @@ async fn stopped(rx: &mut watch::Receiver<bool>) {
 pub enum UpdateRequest {
     Status,
     Check,
+    /// `check --retry-failed` ([`UpdateController::check_retrying_failed`]).
+    CheckRetryFailed,
     Install,
 }
 
 impl UpdateRequest {
-    /// Parse a request body: exactly `{"command": "status" | "check" | "install"}` — any
-    /// other field is refused (serde ignores extra fields beside an internally tagged unit
-    /// variant, so it is checked here).
+    /// Parse a request body: exactly `{"command": "status" | "check" | "check-retry-failed"
+    /// | "install"}` — any other field is refused (serde ignores extra fields beside an
+    /// internally tagged unit variant, so it is checked here).
     pub fn from_body(body: &[u8]) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_slice(body).ok()?;
         if value.as_object().map(serde_json::Map::len) != Some(1) {
@@ -572,6 +598,7 @@ impl UpdateRequest {
         match self {
             UpdateRequest::Status => "update status",
             UpdateRequest::Check => "update check",
+            UpdateRequest::CheckRetryFailed => "update check --retry-failed",
             UpdateRequest::Install => "update install",
         }
     }
@@ -597,6 +624,10 @@ pub async fn answer(
     let report = match request {
         UpdateRequest::Status => done(controller.status().lines()),
         UpdateRequest::Check => match controller.check().await {
+            Ok(line) => done(vec![format!("UPDATE_CHECK OK {line}")]),
+            Err(line) => refused(69, line),
+        },
+        UpdateRequest::CheckRetryFailed => match controller.check_retrying_failed().await {
             Ok(line) => done(vec![format!("UPDATE_CHECK OK {line}")]),
             Err(line) => refused(69, line),
         },
@@ -739,6 +770,7 @@ pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status
         staged_version: None,
         staged_urgency: None,
         state: st.as_ref().map(|s| s.phase.as_str().to_string()),
+        failed_package: None,
         state_result: st.and_then(|s| s.last_result),
         last_check: None,
         last_result: Some("the service is not running".into()),
@@ -832,6 +864,7 @@ mod tests {
                     db_restored: false,
                     last_result: None,
                     updated_at: String::new(),
+                    failed_package: None,
                 },
             )
             .unwrap();
@@ -1382,5 +1415,291 @@ mod tests {
         assert!(with.updates.enabled);
         assert_eq!(with.updates.clamped_check_interval_secs(), 60);
         assert_eq!(with.updates.restart, crate::config::RestartMode::Exit);
+    }
+
+    // ─── a package that failed is not taken again by itself ───
+
+    /// A controller over the source `server`, its files in a folder of its own, attached to a
+    /// quiet service whose audit rows go to a migrated database.
+    async fn sourced(
+        server: &wiremock::MockServer,
+        public: [u8; 32],
+    ) -> (tempfile::TempDir, Arc<UpdateController>, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        c.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
+        (dir, c, pool)
+    }
+
+    /// The state file an install leaves after the package `body` of 0.2.0 failed for `why`
+    /// (`state::failure`). The package's SHA-256 (hex).
+    fn remember_failed(c: &UpdateController, body: &[u8], why: &str) -> String {
+        let hashed = c.layout().staging_dir.with_file_name("hashed");
+        std::fs::write(&hashed, body).unwrap();
+        let hash =
+            crate::update::manifest::to_hex(&crate::update::manifest::sha256_file(&hashed).unwrap());
+        let phase = if why == state::failure::ROLLED_BACK {
+            state::Phase::RolledBack
+        } else {
+            state::Phase::NotInstalled
+        };
+        state::store(
+            &c.layout().state_file(),
+            &state::UpdateState {
+                schema_version: state::STATE_SCHEMA_VERSION,
+                phase,
+                from_version: "0.0.1".into(),
+                to_version: "0.2.0".into(),
+                urgency: "urgent".into(),
+                package: None,
+                package_sha256: Some(hash.clone()),
+                issued_at: Some("2026-12-11T00:00:00Z".into()),
+                backup_main: None,
+                backup_secure: None,
+                db_path: "m.db".into(),
+                secure_db_path: "s.db".into(),
+                attempts: 0,
+                db_restored: false,
+                last_result: Some("exit 3".into()),
+                updated_at: String::new(),
+                failed_package: Some(state::FailedPackage {
+                    package_sha256: hash.clone(),
+                    version: "0.2.0".into(),
+                    why: why.into(),
+                    detail: "exit 3".into(),
+                    at: "2026-12-19T10:00:00+00:00".into(),
+                }),
+            },
+        )
+        .unwrap();
+        hash
+    }
+
+    /// How often the source was asked for the package of `version` (since its last `publish`).
+    async fn package_requests(server: &wiremock::MockServer, version: &str) -> usize {
+        let wanted = format!("/rel/pkg-{version}");
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == wanted)
+            .count()
+    }
+
+    async fn not_retried_rows(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
+            .bind(events::NOT_RETRIED)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A release whose package failed its pre-flight — or was rolled back — is not taken
+    /// again by the ordinary check: nothing is downloaded or staged; the one-line answer names
+    /// the release, its package, what happened, and how to try it once more; ONE audit row is
+    /// written for it, not one per check; `status` names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_check_does_not_take_a_failed_package_again() {
+        for why in [state::failure::PREFLIGHT_FAILED, state::failure::ROLLED_BACK] {
+            let server = wiremock::MockServer::start().await;
+            let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+            let (_dir, c, pool) = sourced(&server, public).await;
+            publish(&server, &pkcs8, "0.2.0", b"package two").await;
+            let hash = remember_failed(&c, b"package two", why);
+            let words = state::FailedPackage {
+                why: why.into(),
+                ..state::FailedPackage::default()
+            }
+            .why_in_words();
+            for _ in 0..3 {
+                let r = c.check().await.unwrap_err();
+                for said in [
+                    "release 0.2.0",
+                    &hash[..12],
+                    words.as_str(),
+                    "not tried again",
+                    "prro admin update check --retry-failed",
+                    "another package",
+                ] {
+                    assert!(r.contains(said), "{why}: {said:?} not in: {r}");
+                }
+            }
+            assert_eq!(package_requests(&server, "0.2.0").await, 0, "{why}");
+            assert!(c.staged().is_none(), "{why}");
+            assert_eq!(not_retried_rows(&pool).await, 1, "{why}");
+            let status = c.status();
+            assert!(
+                status
+                    .failed_package
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("0.2.0 ") && f.contains(&hash[..12])),
+                "{status:?}"
+            );
+            assert!(
+                status
+                    .lines()
+                    .iter()
+                    .any(|l| l.starts_with("failed_package=0.2.0 ")),
+                "{:?}",
+                status.lines()
+            );
+        }
+    }
+
+    /// A release with ANOTHER package (here: the same version, rebuilt) is taken as usual.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_with_another_package_is_taken() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.2.0", b"package two, rebuilt").await;
+        remember_failed(&c, b"package two", state::failure::PREFLIGHT_FAILED);
+        let r = c.check().await;
+        assert!(
+            r.as_ref()
+                .unwrap()
+                .contains("downloaded, verified and staged"),
+            "{r:?}"
+        );
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+        let staged = c.staged().unwrap();
+        assert_eq!(std::fs::read(&staged.package).unwrap(), b"package two, rebuilt");
+        assert_eq!(not_retried_rows(&pool).await, 0);
+    }
+
+    /// The operator's explicit retry takes the failed package once more — downloaded and
+    /// staged — and only that once: the next check finds it staged (nothing downloaded), and
+    /// after the attempt failed again the ordinary check refuses it as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operators_retry_takes_a_failed_package_exactly_once_more() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, _pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.2.0", b"package two").await;
+        remember_failed(&c, b"package two", state::failure::ROLLED_BACK);
+        let r = c.check_retrying_failed().await;
+        let line = r.as_ref().unwrap();
+        assert!(line.contains("downloaded, verified and staged"), "{r:?}");
+        assert!(line.contains("once more"), "{r:?}");
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+        assert_eq!(c.staged().unwrap().release.version.to_string(), "0.2.0");
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+        // The attempt failed again: the install remembered the package again, and the service
+        // serves on with a new controller (nothing staged).
+        c.set_staged(None);
+        remember_failed(&c, b"package two", state::failure::PREFLIGHT_FAILED);
+        let r = c.check().await.unwrap_err();
+        assert!(r.contains("not tried again"), "{r}");
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+    }
+
+    /// The loop goes through the same check: a failed package is not downloaded and no install
+    /// is asked for (the service is not stopped for it); a release with another package is
+    /// downloaded and its install asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loop_does_not_take_a_failed_package_again() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, _pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.2.0", b"package two").await;
+        remember_failed(&c, b"package two", state::failure::PREFLIGHT_FAILED);
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while c.status().last_check.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no check");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = tokio::time::timeout(Duration::from_millis(700), c.install_requested()).await;
+        assert!(asked.is_err(), "an install of the failed package was asked for");
+        let last = c.status().last_result.unwrap_or_default();
+        assert!(last.contains("not tried again"), "{last}");
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+
+        publish(&server, &pkcs8, "0.2.0", b"package two, rebuilt").await;
+        c.check_soon();
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("another package is downloaded and its install asked for");
+        let asked = c.take_install_request().unwrap();
+        assert_eq!(std::fs::read(&asked.package).unwrap(), b"package two, rebuilt");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The command line: `check` does not retry (exit 69, the one line); `check
+    /// --retry-failed` does (exit 0). Its request body is `{"command":"check-retry-failed"}`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_command_lines_check_does_not_retry_and_its_retry_does() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, _pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.2.0", b"package two").await;
+        remember_failed(&c, b"package two", state::failure::PREFLIGHT_FAILED);
+        let plain = answer(&c, UpdateRequest::Check).await;
+        assert_eq!(plain.exit_code, 69, "{plain:?}");
+        assert!(
+            plain
+                .stderr
+                .join("\n")
+                .contains("prro admin update check: release 0.2.0"),
+            "{plain:?}"
+        );
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+        let retry = answer(&c, UpdateRequest::CheckRetryFailed).await;
+        assert_eq!(retry.exit_code, 0, "{retry:?}");
+        assert!(
+            retry
+                .stdout
+                .join("\n")
+                .contains("UPDATE_CHECK OK 0.2.0 (urgent) is downloaded"),
+            "{retry:?}"
+        );
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+        let body = serde_json::to_string(&UpdateRequest::CheckRetryFailed).unwrap();
+        assert_eq!(body, r#"{"command":"check-retry-failed"}"#);
+        assert_eq!(
+            UpdateRequest::from_body(body.as_bytes()),
+            Some(UpdateRequest::CheckRetryFailed)
+        );
+        assert_eq!(
+            UpdateRequest::CheckRetryFailed.command(),
+            "update check --retry-failed"
+        );
+    }
+
+    /// `status` with the service stopped names the failed package too.
+    #[test]
+    fn the_stopped_services_status_names_a_failed_package() {
+        let (dir, c) = controller(true);
+        let hash = remember_failed(&c, b"package two", state::failure::ROLLED_BACK);
+        let cfg = crate::config::AppConfig::from_toml(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+             secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        let shown = offline_status(&cfg, c.layout()).failed_package.unwrap_or_default();
+        assert!(shown.starts_with("0.2.0 "), "{shown}");
+        assert!(shown.contains(&hash[..12]), "{shown}");
+        assert!(shown.contains("rolled back"), "{shown}");
+        drop(dir);
     }
 }

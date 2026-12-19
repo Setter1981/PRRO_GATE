@@ -391,9 +391,24 @@ fn update_block(
     ));
     b.push_str(&row("Стан останнього оновлення", &dash(&s.state)));
     b.push_str(&row("Чим завершилось", &dash(&s.state_result)));
+    if let Some(failed) = &s.failed_package {
+        b.push_str(&row("Сам не встановлюється знову", &esc(failed)));
+    }
     b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
     b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
     b.push_str("</dl>");
+    if s.failed_package.is_some() {
+        b.push_str(&format!(
+            "<form method=\"post\" action=\"/shliuz/onovlennia/povtor\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button type=\"submit\">Спробувати ще раз</button></form>\
+             <p class=\"small\">Цей пакет не пройшов перевірку перед встановленням або був \
+             відкочений після запуску, тож шлюз сам його більше не бере. Кнопка завантажує його \
+             ще раз — для однієї спроби; встановлюється він за тими самими правилами. Випуск з \
+             іншим пакетом береться як завжди.</p>",
+            esc(csrf)
+        ));
+    }
     if s.staged_version.is_some() {
         b.push_str(&format!(
             "<form method=\"post\" action=\"/shliuz/onovlennia\">\
@@ -435,6 +450,46 @@ pub(super) async fn install_update(
         crate::db::models::enums::Severity::Info,
         &serde_json::json!({
             "command": "update install", "via": "admin_ui",
+            "actor": super::AUDIT_ACTOR, "ok": answer.is_ok(),
+        }),
+    )
+    .await;
+    let body = format!(
+        "<h1>Шлюз</h1>{}",
+        update_block(&updates.status(), &sess.csrf, Some((tone, text)))
+    );
+    signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
+}
+
+/// `POST /shliuz/onovlennia/povtor` — "try once more": the check that takes once more a
+/// release whose package failed its pre-flight or was rolled back — the same
+/// `check --retry-failed` the command line runs (one attempt; the install that follows goes by
+/// the same rules).
+pub(super) async fn retry_failed_update(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let Some(updates) = st.updates().cloned() else {
+        return super::pages::not_found().await;
+    };
+    let answer = updates.check_retrying_failed().await;
+    let (tone, text) = match &answer {
+        Ok(line) => (Tone::Ok, line.as_str()),
+        Err(line) => (Tone::Warn, line.as_str()),
+    };
+    crate::update::audit(
+        &st.inner.main,
+        crate::operator_actions::OPERATOR_ACTION_EVENT,
+        crate::db::models::enums::Severity::Info,
+        &serde_json::json!({
+            "command": "update check --retry-failed", "via": "admin_ui",
             "actor": super::AUDIT_ACTOR, "ok": answer.is_ok(),
         }),
     )
