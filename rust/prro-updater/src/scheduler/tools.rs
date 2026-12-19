@@ -480,7 +480,6 @@ impl Scheduler for ToolScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::tests::{spec, VISTA_READBACK};
 
     #[test]
     fn tool_bytes_decode_in_every_form_a_tool_writes() {
@@ -598,6 +597,7 @@ mod tests {
         //! arguments and answers as the test sets it up. Nothing of Windows is needed.
 
         use super::*;
+        use crate::scheduler::tests::{spec, VISTA_READBACK};
 
         struct Stand {
             _dir: tempfile::TempDir,
