@@ -19,8 +19,10 @@ use sha2::{Digest, Sha256};
 /// is here; the private half is never in the repository, and the gateway never needs it — only
 /// the release tool (`examples/update_sign.rs`) signs with it, on the owner's machine.
 ///
-/// A key is ADDED by appending the line `update_sign -- keygen …` prints for a new pair. A key
-/// is RETIRED (rotation, or a compromised private half) by a release that lists the new key
+/// ANY ONE key listed here installs a gateway by itself, so this list stays the owner's key
+/// alone: the build server's key and the spare NEVER go here — they belong to the trust root,
+/// [`crate::RELEASE_ROOT_KEYS`] (design §9.5, §12.2). A key is RETIRED (rotation, or a
+/// compromised private half) by a release that lists the new key
 /// beside the old one, signed with the old one; once every gateway runs a build that knows the
 /// new key, a later release signed with the new key drops the old line. A gateway still on a
 /// build that lists a retired key keeps trusting it until it is updated.

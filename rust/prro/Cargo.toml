@@ -25,6 +25,12 @@ path = "src/lib.rs"
 name = "corpus_diff_runner"
 required-features = ["test-support"]
 
+# The self-update release tool. `test = true`: its own tests (throwaway keys in a temporary
+# folder, the rehearsal trust root — hence `--features test-support`) run with the gateway's.
+[[example]]
+name = "update_sign"
+test = true
+
 [features]
 # Default feature set — production / release builds use this; the
 # test-support seam is intentionally EXCLUDED so production callers
