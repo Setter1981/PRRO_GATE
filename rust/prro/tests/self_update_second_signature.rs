@@ -162,9 +162,7 @@ async fn the_status_names_what_the_second_signature_showed() {
         "{status:?}"
     );
     assert!(
-        status
-            .stdout
-            .contains(&"staged=0.2.0 (urgent)".to_string()),
+        status.stdout.contains(&"staged=0.2.0 (urgent)".to_string()),
         "{status:?}"
     );
 }

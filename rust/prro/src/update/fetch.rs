@@ -638,18 +638,23 @@ mod tests {
     /// byte over the cap — too large; anything else — could not be fetched (another status, a
     /// redirect, which is not followed, nothing listening).
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_second_signature_file_is_asked_beside_the_manifest_and_every_outcome_is_an_answer(
-    ) {
+    async fn the_second_file_is_asked_beside_the_manifest_and_every_outcome_is_an_answer() {
         assert_eq!(MAX_SECOND_SIGNATURE_BYTES, 65_536);
         let cap = usize::try_from(MAX_SECOND_SIGNATURE_BYTES).unwrap();
         let server = MockServer::start().await;
         for (dir, answer) in [
-            ("at-cap", ResponseTemplate::new(200).set_body_bytes(vec![b's'; cap])),
+            (
+                "at-cap",
+                ResponseTemplate::new(200).set_body_bytes(vec![b's'; cap]),
+            ),
             (
                 "over",
                 ResponseTemplate::new(200).set_body_bytes(vec![b's'; cap + 1]),
             ),
-            ("short", ResponseTemplate::new(200).set_body_string("ed25519 00\n")),
+            (
+                "short",
+                ResponseTemplate::new(200).set_body_string("ed25519 00\n"),
+            ),
             ("failing", ResponseTemplate::new(500)),
             (
                 "moved",

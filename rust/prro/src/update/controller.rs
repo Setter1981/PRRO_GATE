@@ -364,7 +364,8 @@ impl UpdateController {
         // the manifest is accepted by the rule above — never acted on. Whatever it finds, the
         // check goes on exactly as without it. (Release R+1, "required", refuses at this point
         // unless two distinct keys of the trust root verify.)
-        self.observe_second_signature(&url, &bytes, &sig, &release).await;
+        self.observe_second_signature(&url, &bytes, &sig, &release)
+            .await;
         let last = state::load(&self.layout.state_file()).ok().flatten();
         // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
         // to install is refused — an old release cannot be served again as if it were news.
@@ -2183,8 +2184,7 @@ mod tests {
                     }
                 };
                 c.attach(Arc::new(Fixed(snapshot.clone())), pool);
-                publish_with_second(&server, &keys, "0.2.0", b"package two", second.clone())
-                    .await;
+                publish_with_second(&server, &keys, "0.2.0", b"package two", second.clone()).await;
                 staged_as_before(&c, b"package two").await;
                 let last = c.status().last_result.unwrap_or_default();
                 assert!(!last.contains("sig2"), "{name}: {last}");

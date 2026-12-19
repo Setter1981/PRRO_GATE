@@ -50,9 +50,9 @@ impl SecondSignature {
     /// The result in words, as `status` prints it.
     pub fn in_words(&self) -> String {
         match self {
-            SecondSignature::Enough { keys, needed } => format!(
-                "enough: {keys} distinct keys of the trust root verify ({needed} needed)"
-            ),
+            SecondSignature::Enough { keys, needed } => {
+                format!("enough: {keys} distinct keys of the trust root verify ({needed} needed)")
+            }
             SecondSignature::NotEnough { keys, needed } => format!(
                 "not enough: {keys} distinct {} of the trust root {} ({needed} needed)",
                 if *keys == 1 { "key" } else { "keys" },

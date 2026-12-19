@@ -677,7 +677,11 @@ async fn the_update_block_names_what_the_second_signature_showed() {
     let (cookie, _) = sign_in(&st.router).await;
     let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
     ok_page(&r);
-    assert!(seen(&r).contains(&format!("{SECOND_SIGNATURE} —")), "{}", r.body);
+    assert!(
+        seen(&r).contains(&format!("{SECOND_SIGNATURE} —")),
+        "{}",
+        r.body
+    );
 
     let checked = st.updates.check().await;
     assert_eq!(
