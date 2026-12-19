@@ -118,9 +118,7 @@ pub struct MalformedSignature;
 pub fn parse_signature(text: &str) -> Result<[u8; 64], MalformedSignature> {
     let mut words = text.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("ed25519"), Some(hex), None) => {
-            from_hex::<64>(hex).ok_or(MalformedSignature)
-        }
+        (Some("ed25519"), Some(hex), None) => from_hex::<64>(hex).ok_or(MalformedSignature),
         _ => Err(MalformedSignature),
     }
 }
