@@ -25,6 +25,9 @@
 //!   actions (`status`, `check`, `install`), one implementation behind the command line and
 //!   the admin page.
 //! * [`restart`] — how the process hands over to the new program.
+//! * [`second_signature`] — the second signature file beside the manifest (design §12.2):
+//!   fetched once the manifest is accepted, checked against the trust root and REPORTED;
+//!   this build decides nothing by it (release R — "observed", not yet "required").
 
 pub mod apply;
 pub mod controller;
@@ -33,6 +36,7 @@ pub mod fetch;
 pub mod manifest;
 pub mod preflight;
 pub mod restart;
+pub mod second_signature;
 pub mod serve;
 pub mod state;
 
@@ -62,6 +66,9 @@ pub mod events {
     /// A check did not take again a package that failed its pre-flight or was rolled back
     /// (once per package per run of the service, not once per check).
     pub const NOT_RETRIED: &str = "UPDATE_NOT_RETRIED";
+    /// What the second signature file showed for an accepted release (once per release and
+    /// result per run of the service, not once per check). Reported only: nothing was refused.
+    pub const SECOND_SIGNATURE: &str = "UPDATE_SECOND_SIGNATURE";
 }
 
 /// Write one `audit_log` row of the self-update. Best-effort: an update step stands or falls

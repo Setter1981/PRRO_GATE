@@ -13,3 +13,4 @@ test-support	prro	prro	update::fetch::tests::no_download_without_free_space	fals
 test-support	prro	prro	update::fetch::tests::package_urls_resolve_beside_the_manifest	false
 test-support	prro	prro	update::fetch::tests::the_free_space_asked_for_is_the_rest_of_the_package_plus_64_mib	false
 test-support	prro	prro	update::fetch::tests::the_manifest_and_its_signature_are_fetched_from_the_configured_address_only	false
+test-support	prro	prro	update::fetch::tests::the_second_file_is_asked_beside_the_manifest_and_every_outcome_is_an_answer	false

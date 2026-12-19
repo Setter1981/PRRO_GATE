@@ -31,7 +31,8 @@ use tokio::sync::watch;
 use super::apply::{Layout, Staged};
 use super::decision::{decide, read_ledger, Decision, Snapshot};
 use super::fetch;
-use super::manifest::{verify_manifest, Refusal, Trust};
+use super::manifest::{verify_manifest, Refusal, Release, Trust, Version};
+use super::second_signature::{self, SecondSignature};
 use super::state;
 use super::{audit, events};
 use crate::config::UpdatesCfg;
@@ -96,6 +97,9 @@ pub struct Status {
     pub failed_package: Option<String>,
     pub last_check: Option<String>,
     pub last_result: Option<String>,
+    /// What the second signature file showed for the release the last check accepted
+    /// (`<version>: <result in words>`; design §12.2, release R — reported, decides nothing).
+    pub second_signature: Option<String>,
 }
 
 impl Status {
@@ -119,8 +123,17 @@ impl Status {
             format!("failed_package={}", or_dash(&self.failed_package)),
             format!("last_check={}", or_dash(&self.last_check)),
             format!("last_result={}", or_dash(&self.last_result)),
+            format!("second_signature={}", or_dash(&self.second_signature)),
         ]
     }
+}
+
+/// The second signature file's answer for one release (by its manifest's SHA-256).
+#[derive(Debug, Clone)]
+struct ObservedSecondSignature {
+    manifest_sha256: String,
+    version: Version,
+    result: SecondSignature,
 }
 
 /// The update controller (module docs).
@@ -146,6 +159,9 @@ pub struct UpdateController {
     /// The failed package (its SHA-256) whose refusal is audited already: one row, not one
     /// per check.
     not_retried_audited: Mutex<Option<String>>,
+    /// The second signature file's answer for the release the last check accepted
+    /// ([`UpdateController::observe_second_signature`]).
+    second_signature: Mutex<Option<ObservedSecondSignature>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -171,6 +187,7 @@ impl UpdateController {
             cancel: Arc::new(AtomicBool::new(false)),
             blocking: Arc::new(tokio::sync::Mutex::new(())),
             not_retried_audited: Mutex::new(None),
+            second_signature: Mutex::new(None),
         })
     }
 
@@ -272,6 +289,9 @@ impl UpdateController {
             state_result: st.and_then(|s| s.last_result),
             last_check: lock(&self.last_check).clone(),
             last_result: lock(&self.last_result).clone(),
+            second_signature: lock(&self.second_signature)
+                .as_ref()
+                .map(|o| format!("{}: {}", o.version, o.result.in_words())),
         }
     }
 
@@ -340,6 +360,12 @@ impl UpdateController {
                 return Err(format!("release refused: {refusal}"));
             }
         };
+        // Release R of the second signature (design §12.2): OBSERVED and reported here, once
+        // the manifest is accepted by the rule above — never acted on. Whatever it finds, the
+        // check goes on exactly as without it. (Release R+1, "required", refuses at this point
+        // unless two distinct keys of the trust root verify.)
+        self.observe_second_signature(&url, &bytes, &sig, &release)
+            .await;
         let last = state::load(&self.layout.state_file()).ok().flatten();
         // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
         // to install is refused — an old release cannot be served again as if it were news.
@@ -418,6 +444,81 @@ impl UpdateController {
         }
         self.set_staged(Some(Staged { release, package }));
         Ok(message)
+    }
+
+    /// The second signature of an accepted release (design §12.2, release R; module
+    /// [`second_signature`]): fetch `<manifest address>.sig2`, judge the line of `.sig` and the
+    /// lines of `.sig2` together against the trust root, keep the answer for `status`, and audit
+    /// it. Nothing it finds changes the check: there is nothing to return.
+    ///
+    /// Asked once per release per run of the service — a later check of the same manifest asks
+    /// again only after a failed fetch — and audited once per release and answer (a fetch that
+    /// keeps failing is one row, not one per check).
+    async fn observe_second_signature(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        sig: &str,
+        release: &Release,
+    ) {
+        let manifest_sha256 =
+            super::manifest::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let earlier = lock(&self.second_signature)
+            .clone()
+            .filter(|o| o.manifest_sha256 == manifest_sha256);
+        if earlier.as_ref().is_some_and(|o| !o.result.asked_again()) {
+            return;
+        }
+        let file = {
+            let url = url.to_string();
+            let running = self.blocking.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _running = running;
+                fetch::fetch_second_signature(&url)
+            })
+            .await
+            .unwrap_or_else(|e| fetch::SecondSignatureFile::Unfetchable(e.to_string()))
+        };
+        let result = second_signature::judge(self.trust.root(), bytes, sig, file);
+        let audited_already = earlier.is_some_and(|o| o.result.kind() == result.kind());
+        *lock(&self.second_signature) = Some(ObservedSecondSignature {
+            manifest_sha256: manifest_sha256.clone(),
+            version: release.version,
+            result: result.clone(),
+        });
+        if audited_already {
+            return;
+        }
+        tracing::info!(
+            target: "prro::update",
+            "second signature of {} (reported only; this build does not require it): {}",
+            release.version,
+            result.in_words()
+        );
+        let Some(pool) = self.audit_pool() else {
+            return;
+        };
+        let (keys, needed) = match &result {
+            SecondSignature::Enough { keys, needed }
+            | SecondSignature::NotEnough { keys, needed } => (Some(*keys), Some(*needed)),
+            _ => (None, None),
+        };
+        let severity = if matches!(result, SecondSignature::Enough { .. }) {
+            Severity::Info
+        } else {
+            Severity::Warning
+        };
+        audit(
+            &pool,
+            events::SECOND_SIGNATURE,
+            severity,
+            &serde_json::json!({
+                "version": release.version, "manifest_sha256": manifest_sha256,
+                "result": result.kind(), "keys": keys, "needed": needed,
+                "detail": result.in_words(), "required": false,
+            }),
+        )
+        .await;
     }
 
     /// The audit row of a refused failed package — written for the first refusal of that
@@ -835,6 +936,7 @@ pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status
         state_result: st.and_then(|s| s.last_result),
         last_check: None,
         last_result: Some("the service is not running".into()),
+        second_signature: None,
     }
 }
 
@@ -1779,5 +1881,434 @@ mod tests {
         assert!(shown.contains(&hash[..12]), "{shown}");
         assert!(shown.contains("rolled back"), "{shown}");
         drop(dir);
+    }
+
+    // ─── the second signature (design §12.2) — release R: OBSERVED and reported, never
+    // required. Each test name says what "required" (release R+1) will do in its case: the
+    // `_where_required_will_refuse` ones are where the decision flips; until then every
+    // release here is staged exactly as without the second file. ───
+
+    use crate::update::manifest::TrustRoot;
+    use wiremock::ResponseTemplate;
+
+    /// Three throwaway keys: A signs `.sig` (it is also the one key of the old rule), B and C
+    /// may sign `.sig2`; the rehearsal root is {A, B, C}, two needed.
+    struct Keys {
+        a: (Vec<u8>, [u8; 32]),
+        b: (Vec<u8>, [u8; 32]),
+        c: (Vec<u8>, [u8; 32]),
+    }
+
+    impl Keys {
+        fn new() -> Self {
+            let k = || crate::update::manifest::generate_key_pair().unwrap();
+            Self {
+                a: k(),
+                b: k(),
+                c: k(),
+            }
+        }
+
+        fn root(&self) -> TrustRoot {
+            TrustRoot::rehearsal(vec![self.a.1, self.b.1, self.c.1])
+        }
+    }
+
+    /// The bytes `publish` serves as the manifest of release `version` of the package `body`.
+    fn published_manifest(version: &str, body: &[u8]) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::write(&pkg, body).unwrap();
+        let manifest = crate::update::manifest::manifest_for_package(
+            &pkg,
+            &crate::update::manifest::ReleaseFacts {
+                version: version.parse().unwrap(),
+                urgency: Urgency::Urgent,
+                package_url: format!("pkg-{version}"),
+                target: "t".into(),
+                min_from_version: None,
+                notes: String::new(),
+                issued_at: "2026-12-11T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    /// `key`'s signature line over the manifest `publish` serves for `version` / `body`.
+    fn line_over(key: &[u8], version: &str, body: &[u8]) -> String {
+        crate::update::manifest::sign_manifest(key, &published_manifest(version, body)).unwrap()
+    }
+
+    /// Release `version` of `body` as `publish` serves it (`.sig` by A), and `.sig2`
+    /// answering `second` (`None`: not there — the source answers 404).
+    async fn publish_with_second(
+        server: &wiremock::MockServer,
+        keys: &Keys,
+        version: &str,
+        body: &[u8],
+        second: Option<ResponseTemplate>,
+    ) {
+        use wiremock::matchers::{method, path};
+        publish(server, &keys.a.0, version, body).await;
+        if let Some(answer) = second {
+            wiremock::Mock::given(method("GET"))
+                .and(path("/rel/manifest.json.sig2"))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
+    }
+
+    fn lines(text: &str) -> Option<ResponseTemplate> {
+        Some(ResponseTemplate::new(200).set_body_string(text))
+    }
+
+    /// [`sourced`] whose trust carries the rehearsal root of `keys` (A is the old rule's key).
+    async fn sourced_rooted(
+        server: &wiremock::MockServer,
+        keys: &Keys,
+    ) -> (tempfile::TempDir, Arc<UpdateController>, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![keys.a.1], "0.0.1".parse().unwrap(), "t").with_root(keys.root()),
+            dir.path().join("prro.toml"),
+        );
+        let pool = crate::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .unwrap();
+        c.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
+        (dir, c, pool)
+    }
+
+    async fn second_file_requests(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/rel/manifest.json.sig2")
+            .count()
+    }
+
+    /// The `UPDATE_SECOND_SIGNATURE` rows: (severity, payload), oldest first.
+    async fn second_signature_rows(pool: &sqlx::SqlitePool) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT severity, event_payload_json FROM audit_log \
+             WHERE entity_type = 'update' AND event_type = ? ORDER BY audit_id",
+        )
+        .bind(events::SECOND_SIGNATURE)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(severity, p)| (severity, serde_json::from_str(&p).unwrap()))
+            .collect()
+    }
+
+    const STAGED: &str = "0.2.0 (urgent) is downloaded, verified and staged";
+
+    /// Check, and see the release staged exactly as without a second file: the same answer,
+    /// the package in place.
+    async fn staged_as_before(c: &UpdateController, body: &[u8]) {
+        assert_eq!(c.check().await, Ok(STAGED.to_string()));
+        let staged = c.staged().expect("staged");
+        assert_eq!(staged.release.version.to_string(), "0.2.0");
+        assert_eq!(std::fs::read(&staged.package).unwrap(), body);
+        assert_eq!(c.status().last_result.as_deref(), Some(STAGED));
+    }
+
+    /// A in `.sig`, B in `.sig2`: staged as before, reported "enough" (and audited once, as
+    /// information). Required: accepted as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_root_keys_line_is_reported_enough_where_required_will_accept() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        staged_as_before(&c, b"package two").await;
+        let shown = "0.2.0: enough: 2 distinct keys of the trust root verify (2 needed)";
+        assert_eq!(c.status().second_signature.as_deref(), Some(shown));
+        assert!(
+            c.status()
+                .lines()
+                .contains(&format!("second_signature={shown}")),
+            "{:?}",
+            c.status().lines()
+        );
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (severity, payload) = &rows[0];
+        assert_eq!(severity, "INFO");
+        assert_eq!(payload["result"], "enough");
+        assert_eq!(payload["keys"], 2);
+        assert_eq!(payload["needed"], 2);
+        assert_eq!(payload["version"], "0.2.0");
+        assert_eq!(payload["required"], false);
+        let manifest = published_manifest("0.2.0", b"package two");
+        assert_eq!(
+            payload["manifest_sha256"],
+            crate::update::manifest::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(&manifest))
+        );
+        // B and C, with A's line elsewhere: still enough.
+        let c_line = line_over(&keys.c.0, "0.3.0", b"package three");
+        let b_line = line_over(&keys.b.0, "0.3.0", b"package three");
+        publish_with_second(
+            &server,
+            &keys,
+            "0.3.0",
+            b"package three",
+            lines(&(b_line + &c_line)),
+        )
+        .await;
+        assert!(c.check().await.unwrap().contains("staged"));
+        assert_eq!(
+            c.status().second_signature.as_deref(),
+            Some("0.3.0: enough: 3 distinct keys of the trust root verify (2 needed)")
+        );
+    }
+
+    /// No `.sig2` at the source: staged as before, reported "missing", audited as a warning.
+    /// Required: refused (`second signature missing`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_second_file_is_reported_missing_where_required_will_refuse() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
+        staged_as_before(&c, b"package two").await;
+        assert_eq!(
+            c.status().second_signature.as_deref(),
+            Some("0.2.0: missing: the update source has no second signature file (.sig2)")
+        );
+        assert_eq!(second_file_requests(&server).await, 1);
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "WARNING");
+        assert_eq!(rows[0].1["result"], "missing");
+        assert_eq!(rows[0].1["keys"], serde_json::Value::Null);
+    }
+
+    /// A malformed `.sig2` (a known algorithm's line that is not 128 hex digits; a file over
+    /// 64 KiB): staged as before, reported refused with the reason. Required: refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_second_file_is_reported_refused_where_required_will_refuse() {
+        for (second, says) in [
+            (
+                "ed25519 00\n".to_string(),
+                "0.2.0: second signature file refused: line 1 of the signature file: an \
+                 `ed25519` signature is 128 hex digits",
+            ),
+            (
+                format!("x {}\n", "00".repeat(40_000)),
+                "0.2.0: second signature file refused: larger than 65536 bytes",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let keys = Keys::new();
+            let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+            publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&second)).await;
+            staged_as_before(&c, b"package two").await;
+            assert_eq!(c.status().second_signature.as_deref(), Some(says));
+            let rows = second_signature_rows(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1["result"], "refused");
+        }
+    }
+
+    /// A again in `.sig2` (the same key twice), or a key outside the root: staged as before,
+    /// reported "not enough: 1". Required: refused (`not enough signatures`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_key_twice_is_reported_not_enough_1_where_required_will_refuse() {
+        let stranger = crate::update::manifest::generate_key_pair().unwrap();
+        for by in ["A again", "a stranger"] {
+            let server = wiremock::MockServer::start().await;
+            let keys = Keys::new();
+            let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+            let signer = if by == "A again" {
+                &keys.a.0
+            } else {
+                &stranger.0
+            };
+            let second = line_over(signer, "0.2.0", b"package two");
+            publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&second)).await;
+            staged_as_before(&c, b"package two").await;
+            assert_eq!(
+                c.status().second_signature.as_deref(),
+                Some("0.2.0: not enough: 1 distinct key of the trust root verifies (2 needed)"),
+                "{by}"
+            );
+            let rows = second_signature_rows(&pool).await;
+            assert_eq!(rows.len(), 1, "{by}: {rows:?}");
+            assert_eq!(rows[0].0, "WARNING", "{by}");
+            assert_eq!(rows[0].1["result"], "not_enough", "{by}");
+            assert_eq!(rows[0].1["keys"], 1, "{by}");
+        }
+    }
+
+    /// A source that FAILS (500) or HANGS on `.sig2`: the release is still staged with the
+    /// same answer, and installed — or declined — exactly as without the second file; the
+    /// check's own result never names the second file (it is not taken for a failure of the
+    /// update source). Required: refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_or_hanging_second_file_changes_nothing_where_required_will_refuse() {
+        for (name, second) in [
+            ("none", None),
+            ("failing", Some(ResponseTemplate::new(500))),
+            (
+                // Silent past the per-read timeout (`fetch::READ_TIMEOUT`, 5 s).
+                "hanging",
+                Some(
+                    ResponseTemplate::new(200)
+                        .set_body_string("ed25519 00\n")
+                        .set_delay(fetch::READ_TIMEOUT + Duration::from_secs(3)),
+                ),
+            ),
+        ] {
+            for quiet in [true, false] {
+                let server = wiremock::MockServer::start().await;
+                let keys = Keys::new();
+                let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+                let snapshot = if quiet {
+                    Snapshot::default()
+                } else {
+                    Snapshot {
+                        documents_in_flight: 1,
+                        ..Snapshot::default()
+                    }
+                };
+                c.attach(Arc::new(Fixed(snapshot.clone())), pool);
+                publish_with_second(&server, &keys, "0.2.0", b"package two", second.clone()).await;
+                staged_as_before(&c, b"package two").await;
+                let last = c.status().last_result.unwrap_or_default();
+                assert!(!last.contains("sig2"), "{name}: {last}");
+                let answer = c.install().await;
+                let allowed = decide(Urgency::Urgent, &snapshot) == Decision::InstallNow;
+                assert_eq!(answer.is_ok(), allowed, "{name} quiet={quiet}: {answer:?}");
+                assert_eq!(c.take_install_request().is_some(), allowed, "{name}");
+                let shown = c.status().second_signature.unwrap_or_default();
+                let expected = match name {
+                    "none" => "0.2.0: missing",
+                    _ => "0.2.0: second signature file could not be fetched: ",
+                };
+                assert!(shown.starts_with(expected), "{name}: {shown}");
+            }
+        }
+    }
+
+    /// The second file is asked ONCE per release per run of the service — a later check of
+    /// the same release asks nothing more and writes no second row — and asked again for the
+    /// next release.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_second_file_is_asked_and_audited_once_per_release() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        staged_as_before(&c, b"package two").await;
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(second_file_requests(&server).await, 1);
+        assert_eq!(second_signature_rows(&pool).await.len(), 1);
+
+        // The next release: asked again — its own answer replaces the last one.
+        publish_with_second(&server, &keys, "0.3.0", b"package three", None).await;
+        assert!(c.check().await.unwrap().contains("staged"));
+        assert_eq!(second_file_requests(&server).await, 1);
+        assert_eq!(
+            c.status().second_signature.as_deref(),
+            Some("0.3.0: missing: the update source has no second signature file (.sig2)")
+        );
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].1["version"], "0.3.0");
+    }
+
+    /// A fetch that failed is asked again at the next check (the network may come back); while
+    /// it keeps failing there is one row, not one per check; when it succeeds, a row for the new
+    /// answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_fetch_of_the_second_file_is_asked_again_and_audited_once_per_answer() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        publish_with_second(
+            &server,
+            &keys,
+            "0.2.0",
+            b"package two",
+            Some(ResponseTemplate::new(503)),
+        )
+        .await;
+        staged_as_before(&c, b"package two").await;
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(second_file_requests(&server).await, 2);
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1["result"], "unfetchable");
+
+        // The same release, now with its second file: asked a third time, a second row.
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(second_file_requests(&server).await, 1);
+        assert_eq!(
+            c.status().second_signature.as_deref(),
+            Some("0.2.0: enough: 2 distinct keys of the trust root verify (2 needed)")
+        );
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].1["result"], "enough");
+        // And then not again.
+        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert_eq!(second_file_requests(&server).await, 1);
+    }
+
+    /// The second file is asked only for a manifest ACCEPTED by today's rule: not for a
+    /// release that is not newer (up to date), not for one whose signature does not verify.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_not_accepted_by_todays_rule_is_never_asked_for_a_second_file() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        let b_line = line_over(&keys.b.0, "0.0.1", b"same version");
+        publish_with_second(&server, &keys, "0.0.1", b"same version", lines(&b_line)).await;
+        assert_eq!(c.check().await, Ok("up to date (0.0.1)".to_string()));
+        assert_eq!(second_file_requests(&server).await, 0);
+        // Signed by B alone (not the old rule's key): refused, as before.
+        publish(&server, &keys.b.0, "0.2.0", b"package two").await;
+        assert!(c.check().await.unwrap_err().contains("release refused"));
+        assert_eq!(second_file_requests(&server).await, 0);
+        assert_eq!(c.status().second_signature, None);
+        assert!(c
+            .status()
+            .lines()
+            .contains(&"second_signature=-".to_string()));
+    }
+
+    /// The production trust's root is the compiled-in one (key A alone, two needed): a release
+    /// it is shown can only be "not enough" — this build is not asked to accept by it.
+    #[test]
+    fn the_production_trust_observes_against_the_compiled_in_root() {
+        let root = Trust::production().root().clone();
+        assert_eq!(root, TrustRoot::production());
+        assert_eq!(root.threshold(), 2);
+        assert_eq!(
+            Trust::for_test(vec![], "0.0.1".parse().unwrap(), "t").root(),
+            &TrustRoot::production()
+        );
     }
 }

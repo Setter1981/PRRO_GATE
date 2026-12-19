@@ -85,6 +85,38 @@ pub fn fetch_manifest(manifest_url: &str) -> Result<(Vec<u8>, String), FetchErro
     Ok((manifest, sig))
 }
 
+/// Largest second signature file accepted: the signature file format's own cap, 64 KiB
+/// (design §15).
+pub const MAX_SECOND_SIGNATURE_BYTES: u64 = prro_release_trust::MAX_SIGNATURE_FILE_BYTES as u64;
+
+/// What the update source said when asked for the second signature file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondSignatureFile {
+    /// Its bytes (at most [`MAX_SECOND_SIGNATURE_BYTES`]).
+    Found(Vec<u8>),
+    /// The source has no such file (`404`).
+    Missing,
+    /// Longer than [`MAX_SECOND_SIGNATURE_BYTES`] (the rest was not read).
+    TooLarge,
+    /// It could not be fetched: why (no answer, a timeout, another status — the address
+    /// named without credentials).
+    Unfetchable(String),
+}
+
+/// The second signature file, `<manifest_url>.sig2` (design §12.2) — asked of the same
+/// source, with the same agent and the same discipline as the manifest and its `.sig`. Every
+/// outcome is an answer, never an error: this build only reports it.
+pub fn fetch_second_signature(manifest_url: &str) -> SecondSignatureFile {
+    use prro_release_trust::MaybeBody;
+    let url = format!("{manifest_url}.sig2");
+    match prro_release_trust::get_capped_if_present(&url, MAX_SECOND_SIGNATURE_BYTES) {
+        Ok(MaybeBody::Body(body)) => SecondSignatureFile::Found(body),
+        Ok(MaybeBody::NotFound) => SecondSignatureFile::Missing,
+        Ok(MaybeBody::LargerThanCap) => SecondSignatureFile::TooLarge,
+        Err(e) => SecondSignatureFile::Unfetchable(e.to_string()),
+    }
+}
+
 /// Where the package is: an absolute `http(s)://` address as it is, a bare name beside the
 /// manifest.
 pub fn package_url(manifest_url: &str, package_url: &str) -> String {
@@ -599,6 +631,85 @@ mod tests {
             &NOT_CANCELLED,
         );
         assert!(matches!(got, Err(FetchError::NoSpace { .. })), "{got:?}");
+    }
+
+    /// The second signature file is `<manifest address>.sig2`, asked of the same source. Every
+    /// outcome is an answer: its bytes up to the 64 KiB cap INCLUSIVE; `404` — missing; one
+    /// byte over the cap — too large; anything else — could not be fetched (another status, a
+    /// redirect, which is not followed, nothing listening).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_second_file_is_asked_beside_the_manifest_and_every_outcome_is_an_answer() {
+        assert_eq!(MAX_SECOND_SIGNATURE_BYTES, 65_536);
+        let cap = usize::try_from(MAX_SECOND_SIGNATURE_BYTES).unwrap();
+        let server = MockServer::start().await;
+        for (dir, answer) in [
+            (
+                "at-cap",
+                ResponseTemplate::new(200).set_body_bytes(vec![b's'; cap]),
+            ),
+            (
+                "over",
+                ResponseTemplate::new(200).set_body_bytes(vec![b's'; cap + 1]),
+            ),
+            (
+                "short",
+                ResponseTemplate::new(200).set_body_string("ed25519 00\n"),
+            ),
+            ("failing", ResponseTemplate::new(500)),
+            (
+                "moved",
+                ResponseTemplate::new(302).insert_header("Location", "http://evil.example/x"),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{dir}/manifest.json.sig2")))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        let ask = |dir: &str| {
+            let url = format!("{}/{dir}/manifest.json", server.uri());
+            tokio::task::spawn_blocking(move || fetch_second_signature(&url))
+        };
+        assert_eq!(
+            ask("at-cap").await.unwrap(),
+            SecondSignatureFile::Found(vec![b's'; cap])
+        );
+        assert_eq!(ask("over").await.unwrap(), SecondSignatureFile::TooLarge);
+        assert_eq!(
+            ask("short").await.unwrap(),
+            SecondSignatureFile::Found(b"ed25519 00\n".to_vec())
+        );
+        assert_eq!(ask("absent").await.unwrap(), SecondSignatureFile::Missing);
+        for (dir, says) in [("failing", "500"), ("moved", "302")] {
+            let got = ask(dir).await.unwrap();
+            assert!(
+                matches!(&got, SecondSignatureFile::Unfetchable(why)
+                    if why.contains(says) && why.contains(&format!("/{dir}/manifest.json.sig2"))),
+                "{dir}: {got:?}"
+            );
+        }
+        let nobody = tokio::task::spawn_blocking(|| {
+            fetch_second_signature("http://127.0.0.1:9/rel/manifest.json")
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&nobody, SecondSignatureFile::Unfetchable(_)),
+            "{nobody:?}"
+        );
+        // Asked exactly at `<manifest>.sig2`, nothing else.
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(
+            asked.iter().all(|p| p.ends_with("/manifest.json.sig2")),
+            "{asked:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

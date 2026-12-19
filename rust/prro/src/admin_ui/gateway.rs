@@ -396,6 +396,11 @@ fn update_block(
     }
     b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
     b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
+    // Design §12.2, release R: what the release's second signature showed — reported only.
+    b.push_str(&row(
+        "Другий підпис випуску (лише звіт)",
+        &dash(&s.second_signature),
+    ));
     b.push_str("</dl>");
     if s.failed_package.is_some() {
         b.push_str(&format!(

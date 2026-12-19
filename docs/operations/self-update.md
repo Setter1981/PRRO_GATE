@@ -37,7 +37,44 @@ cargo run -p prro --example update_sign -- sign --key <private key file> --packa
 ```
 
 Several public keys may be listed: any one of them may sign. A key is rotated by shipping a
-release that lists the new key beside the old one, signed with the old one.
+release that lists the new key beside the old one, signed with the old one. Because any one
+listed key installs a gateway by itself, `RELEASE_PUBLIC_KEYS` stays the owner's key alone:
+the build server's key and the spare never go there — they go into the trust root
+(`RELEASE_ROOT_KEYS`, `rust/prro-release-trust/src/root.rs`), by a reviewed change.
+
+### The second signature file (design §12.2) — observed, not yet required
+
+Beside `manifest.json.sig` a release may carry `manifest.json.sig2`: a signature file of one
+or more lines `<algorithm> <hex>` over the same exact bytes (at most 16 lines and 64 KiB; a
+final newline ends the last line, any other empty line refuses the file; a line of an unknown
+algorithm is ignored). Once a manifest is accepted by the rule above, the gateway also fetches
+`<manifest_url>.sig2`, takes the line of `.sig` and the lines of `.sig2` together and asks the
+trust root (keys and the threshold 2, compiled in) how many distinct keys of it verify. **This
+build only reports the answer** — `second_signature=` in `prro admin update status`, «Другий
+підпис випуску (лише звіт)» on the admin page, one `UPDATE_SECOND_SIGNATURE` audit row per
+release and answer per run of the service: `enough`, `not enough: N`, `missing`, `refused`
+(not a signature file) or `could not be fetched`. It never refuses, delays or fails a release,
+and it is not a failure of the update source. (The trust root holds only the owner's key
+today, so every answer is "not enough" until the build server's key and the spare are added.
+A later release requires two distinct keys and refuses otherwise.) A fetch that failed is
+asked again at the next check; any other answer stands for that release.
+
+The release tool, for the second signature:
+
+```text
+cargo run -p prro --example update_sign -- pubkey --key <key file>
+cargo run -p prro --example update_sign -- countersign --key <key file> \
+    --manifest <dir>/manifest.json --append <dir>/manifest.json.sig2
+cargo run -p prro --example update_sign -- verify --manifest <dir>/manifest.json \
+    --sig <dir>/manifest.json.sig --sig2 <dir>/manifest.json.sig2
+```
+
+`pubkey` prints a key file's public half as `keygen` did; `countersign` appends one line over
+the manifest's exact bytes and never writes the manifest; `verify` names (by the first 16 hex
+digits of each public key) which keys of the trust root verify and exits non-zero below two
+distinct keys. A test build takes a rehearsal root of throwaway keys from
+`PRRO_TEST_RELEASE_ROOT` (comma-separated 64-hex public keys) — the gateway's test build and
+the tool's read the same variable; it replaces the keys, never the threshold.
 
 **Refused** (logged, audited `UPDATE_REFUSED`, tried again at the next check): no key compiled
 in; a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that

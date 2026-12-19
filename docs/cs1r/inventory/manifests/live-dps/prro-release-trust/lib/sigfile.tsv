@@ -1,0 +1,13 @@
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::a_file_of_exactly_64_kib_is_read_one_byte_more_refuses_it	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::a_line_of_an_unknown_algorithm_is_ignored	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::a_line_that_is_not_two_words_refuses_the_file	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::a_line_verifies_what_its_key_signed_and_nothing_else	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::a_malformed_line_of_a_known_algorithm_refuses_the_file	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::an_empty_line_other_than_the_final_newline_refuses_the_file	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::bytes_that_are_not_text_refuse_the_file	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::several_lines_are_read_in_order	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::sixteen_lines_are_read_seventeen_refuse_the_file	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::the_algorithm_is_a_token_of_lower_case_letters_digits_and_dashes	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::the_hex_of_any_line_is_hex_of_even_length	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::todays_one_line_file_is_a_signature_file_of_one_line	false
+live-dps	prro-release-trust	prro-release-trust	sigfile::tests::white_space_around_the_words_and_capital_hex_are_allowed	false

@@ -69,7 +69,9 @@ impl ServeOptions {
 
 /// The release keys compiled in. TEST SEAM (`test-support` builds only — a compile error in
 /// an optimised build, `lib.rs`): `PRRO_TEST_RELEASE_PUBLIC_KEY` (64 hex) adds a key, so a
-/// test can drive the real binary's update loop.
+/// test can drive the real binary's update loop. The second signature's rehearsal root
+/// (`PRRO_TEST_RELEASE_ROOT`, the shared crate's seam — the release tool's test build reads the
+/// same one) rides with either: [`Trust::production`] took it.
 fn production_trust() -> Trust {
     #[cfg(feature = "test-support")]
     if let Some(key) = std::env::var("PRRO_TEST_RELEASE_PUBLIC_KEY")
@@ -77,7 +79,7 @@ fn production_trust() -> Trust {
         .and_then(|h| super::manifest::from_hex::<32>(h.trim()))
     {
         let t = Trust::production();
-        return Trust::for_test(vec![key], t.running(), t.target());
+        return Trust::for_test(vec![key], t.running(), t.target()).with_root(t.root().clone());
     }
     Trust::production()
 }

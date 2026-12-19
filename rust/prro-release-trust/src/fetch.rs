@@ -133,6 +133,46 @@ pub fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
     Ok(body)
 }
 
+/// The answer to a request for a file that may not be there ([`get_capped_if_present`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaybeBody {
+    /// The body (an answer `200`), at most the cap.
+    Body(Vec<u8>),
+    /// The source answered `404`: the file is not there.
+    NotFound,
+    /// The body is longer than the cap (only the cap and one byte more were read).
+    LargerThanCap,
+}
+
+/// The body of `url`, at most `cap` bytes, within [`MANIFEST_DEADLINE`] — the same agent and
+/// the same rules as [`get_capped`] — except that an answer `404` is "not there"
+/// ([`MaybeBody::NotFound`]) and a body over the cap is said to be so
+/// ([`MaybeBody::LargerThanCap`]) rather than failing the request. Any other failure (no
+/// answer, a timeout, another status, a redirect — never followed) is an error.
+pub fn get_capped_if_present(url: &str, cap: u64) -> Result<MaybeBody, FetchError> {
+    let http = |reason: String| http_error(url, &reason);
+    if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
+        return Err(http("only https:// addresses are asked".into()));
+    }
+    let deadline = std::time::Instant::now() + MANIFEST_DEADLINE;
+    let resp = match agent().get(url).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => return Ok(MaybeBody::NotFound),
+        Err(e) => return Err(http(e.to_string())),
+    };
+    if resp.status() != 200 {
+        return Err(http(format!(
+            "HTTP {} (redirects are not followed)",
+            resp.status()
+        )));
+    }
+    let body = read_capped(resp.into_reader(), cap, deadline).map_err(|e| http(e.to_string()))?;
+    if body.len() as u64 > cap {
+        return Ok(MaybeBody::LargerThanCap);
+    }
+    Ok(MaybeBody::Body(body))
+}
+
 fn io_err(path: &Path, e: impl std::fmt::Display) -> FetchError {
     FetchError::Io {
         path: path.to_path_buf(),
