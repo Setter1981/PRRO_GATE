@@ -47,6 +47,18 @@ later `issued_at` than the release it replaces); another `target`; a `version` n
 running one (no downgrade, no reinstall); a running version below `min_from_version`; a
 downloaded package whose size or SHA-256 differs.
 
+**Not tried again** (logged at every check, audited `UPDATE_NOT_RETRIED` once — at the first
+refusal of that package in a run of the service): a release whose package (by its SHA-256)
+**failed its pre-flight** here or **was rolled back** here. The state file remembers it
+(`failed_package`, below); the check refuses it BEFORE anything is downloaded — no download,
+no stop of the service, no backup — with one line that names the release, the package, what
+happened and when, and how to try it once more. A release with **another package** (a new
+version, or the same version rebuilt) is taken as usual, and the install that begins forgets
+the failed one. To give the same package **exactly one more attempt**:
+`prro admin update check --retry-failed` (or the admin page's «Спробувати ще раз»): it is
+downloaded and staged once more and installed by the same rules; if that attempt fails too,
+it is remembered again. The ordinary `check` never retries it.
+
 The source: a shipped build asks only `https://` addresses (plain `http://` only in a test
 build) and follows NO redirect; the manifest and its signature may take 30 s in all, the
 package one minute plus its size at 32 KiB/s (at most two hours) — a source that drips or
@@ -100,13 +112,19 @@ never forced. The operator cannot override it.
    the install takes the process lock and decides again over the ledger.
 2. **(b) backup** — both databases (`VACUUM INTO`, verified) into
    `<staging>/pre-update/pre-update-<version>-{main,secure}-….db`, after a free-space check.
+   **Pruned:** where an update has just become terminal (`not_installed`, `confirmed`,
+   `rolled_back`) only the newest **3** backups of each database are kept — never one the state
+   file names (the set a rollback would restore), whatever its age; while the state file cannot
+   be read nothing is removed. Only files named as these backups are touched. A prune that fails
+   is logged and changes nothing else.
 3. **(c) pre-flight** — the new program is copied beside the current one (`prro.new.exe`
    beside `prro.exe`; `prro.new` on Linux), ITS SHA-256 is checked against the manifest, and
    that very file runs `update-preflight` against COPIES of the backups, bounded by
    `preflight_timeout_secs`, with an environment cleared down to what it needs. If it cannot
    start, times out, fails, speaks another contract version, or says it is another version:
-   the package is discarded, the state says why, the service starts again on the old
-   program. **Nothing was swapped.**
+   the package is discarded, the state says why and remembers the package (`failed_package`),
+   the service starts again on the old program. **Nothing was swapped**, and the check does
+   not take this package again by itself ("Not tried again", above).
 4. **(d) swap** — state `swapping` is written first (a failed write stops the install here:
    the files never get ahead of the state file); the current program is kept as
    `<program>.previous` (Linux: a hard link, then an atomic rename over the current name;
@@ -127,9 +145,10 @@ never forced. The operator cannot override it.
    once). The start past the 3rd attempt **rolls back** (under the lock): the
    pre-update backups are restored as the databases (the live files are set aside as
    `<db>.before-restore-<stamp>`, never deleted), the previous program is renamed back (the
-   failed one kept as `<program>.failed`), state `rolled_back`, CRITICAL audit
-   `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed` ever
-   restores the old database.**
+   failed one kept as `<program>.failed`), state `rolled_back` with the package remembered
+   (`failed_package` — the old program's check does not take it again by itself), CRITICAL
+   audit `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed`
+   ever restores the old database.**
    **Last line of defence:** before restoring, the rollback compares, through columns every
    version has, the fiscal facts of the live databases with the backup's: per register the
    documents (number, state, tax-service number), the chain seed and the mode, the chain seed
@@ -149,7 +168,8 @@ never forced. The operator cannot override it.
 
 Every step is audited (`entity_type = 'update'`: `UPDATE_INSTALL_STARTED`, `UPDATE_BACKED_UP`,
 `UPDATE_PREFLIGHT_PASSED` / `UPDATE_PREFLIGHT_FAILED`, `UPDATE_ABORTED`, `UPDATE_SWAPPED`,
-`UPDATE_CONFIRMED`, `UPDATE_ROLLED_BACK`). Audit rows written after the backup live in the
+`UPDATE_CONFIRMED`, `UPDATE_ROLLED_BACK`; and `UPDATE_NOT_RETRIED` for a check that refused a
+failed package). Audit rows written after the backup live in the
 database that a rollback sets aside; the state file is the durable record.
 
 ### The state file
@@ -160,9 +180,14 @@ database that a rollback sets aside; the state file is the durable record.
 `confirmed`, `rolling_back`, `rolled_back`, `not_installed`, `rollback_refused`),
 `from_version`, `to_version`, `urgency`, `package`, `package_sha256`, `issued_at`,
 `backup_main`, `backup_secure`, `db_path`, `secure_db_path`, `attempts`, `db_restored`,
-`last_result`, `updated_at`. **An unreadable state file stops the start** (the program cannot
+`last_result`, `updated_at`; and, added after U1, `failed_package` — written only when there
+is one: `{package_sha256, version, why, detail, at}`, `why` being `preflight_failed` or
+`rolled_back`. It is set when a package fails its pre-flight or is rolled back, and cleared
+when the next install begins (another package, or the same one asked for once more). Every
+field of it is optional on reading and `why` is open text, so nothing in it can make the
+file unreadable. **An unreadable state file stops the start** (the program cannot
 know whether an update awaits confirmation): look at it, and either delete it (no update
-pending) or fix it.
+pending) or fix it. Deleting it also forgets a failed package.
 
 **FROZEN CROSS-VERSION CONTRACT (from U1 on, pinned by a golden-file test in
 `update::state`).** The file is written by one version and read by another (after a crash in
@@ -170,7 +195,10 @@ the middle of a rollback the OLD program finishes from a file the NEW one wrote)
 and phase name keeps its name and meaning; a later version may only ADD fields (an older
 reader ignores them and reads a higher `schema_version` as far as it knows it) and may add
 phases only for steps before `swapping`. A phase a program does not know, `schema_version`
-0, or a file that is not JSON stops the start (fail closed).
+0, or a file that is not JSON stops the start (fail closed). `failed_package` is such an added
+field: the U1 reader has no `deny_unknown_fields` and ignores it (pinned by a second golden
+file in `update::state`); a U1 program that rewrites the file drops it — which matters only
+when that program is the one consulting it, and a U1 program does not consult it.
 
 ### The pre-flight contract (FROZEN from U1 on)
 
@@ -225,10 +253,12 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 
 ## Operator surface
 
-* `prro admin update status | check | install --config <prro.toml>` — answered by the RUNNING
-  service through its control channel (`POST /v1/update`); with the service stopped only
-  `status` answers (from the state file). `install` exits `75` when the rules do not allow it
-  now, with the reason.
+* `prro admin update status | check [--retry-failed] | install --config <prro.toml>` —
+  answered by the RUNNING service through its control channel (`POST /v1/update`); with the
+  service stopped only `status` answers (from the state file). `install` exits `75` when the
+  rules do not allow it now, with the reason. `check` refuses a failed package (exit `69`, the
+  one line); `check --retry-failed` takes it once more ("Not tried again", above). `status`
+  prints `failed_package=` (the release, the package, what happened and when, or `-`).
 * `prro admin update resolve --retry | --confirm --config <prro.toml>` — the way out of a
   REFUSED rollback (audited CRITICAL `UPDATE_RESOLVED`): `--retry` tries the program in place
   again (state `awaiting_confirmation`, attempts reset; also allowed when the attempts of an
@@ -243,7 +273,9 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   place by the installer and then `--retry`; `--confirm` when the program in place is known to
   be good.
 * The admin page, "Шлюз" → "Оновлення програми": running version, staged version, state of the
-  last update, last result, and one button "Встановити зараз" — the same `install`.
+  last update, last result, and one button "Встановити зараз" — the same `install`. With a
+  failed package remembered: the row «Сам не встановлюється знову» and the button «Спробувати
+  ще раз» — the same `check --retry-failed`.
 
 ## Known limits of this slice
 
@@ -255,7 +287,13 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   program put back by hand is confirmed as if it were).
 * The staged release is held in memory: after a restart the next check downloads it again
   (the verified package already in the staging directory is reused, not re-downloaded).
-* Old pre-update backups and `<program>.previous` / `.failed` are not pruned.
+* Pre-update backups are pruned to the newest three of each database (step (b)).
+  `<program>.previous` / `.failed` do not grow (each is one file, replaced at the next swap /
+  rollback). Downloaded packages (`<staging>/prro-<version>.pkg`, one per version) are not
+  pruned in this slice.
+* A failed package is remembered only while a program that knows `failed_package` writes the
+  state file; and the refusal is audited once per package per run of the service (a restart
+  audits its first refusal again).
 * The whole service with the supervisor ON is driven in-process (`update::serve`): the
   operator's check and install through the control channel, the stop, the install and the
   hand-over. The confirmation with the supervisor on is covered by the pieces (the supervisor

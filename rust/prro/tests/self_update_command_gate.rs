@@ -412,3 +412,53 @@ fn a_stalled_update_source_does_not_hold_the_process_at_its_stop() {
     }
     let _ = checking.join();
 }
+
+/// `admin update check --retry-failed` is its own request (the one-attempt retry of a failed
+/// package), not the ordinary check: with the service stopped both are refused, each under its
+/// own name; and `status` names the remembered failed package from the state file.
+#[test]
+fn the_command_lines_retry_flag_is_its_own_request() {
+    let k = kit("", false);
+    let c = k.cfg.to_str().unwrap().to_string();
+    let plain = run(&k, &["admin", "update", "check", "--config", &c]);
+    assert_eq!(plain.status.code(), Some(69), "{}", text(&plain));
+    assert!(
+        text(&plain).contains("prro admin update check: the service is not running"),
+        "{}",
+        text(&plain)
+    );
+    let retry = run(
+        &k,
+        &["admin", "update", "check", "--retry-failed", "--config", &c],
+    );
+    assert_eq!(retry.status.code(), Some(69), "{}", text(&retry));
+    assert!(
+        text(&retry).contains("prro admin update check --retry-failed: the service is not running"),
+        "{}",
+        text(&retry)
+    );
+    set_state(&k, "rolled_back", 4);
+    let mut st: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(prro::update::state::state_file_for(&k.prro)).unwrap(),
+    )
+    .unwrap();
+    st["failed_package"] = serde_json::json!({
+        "package_sha256": "ab".repeat(32), "version": "0.2.0", "why": "rolled_back",
+        "detail": "0.2.0 did not come up in 3 starts", "at": "2026-12-19T10:00:00+00:00",
+    });
+    std::fs::write(
+        prro::update::state::state_file_for(&k.prro),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+    let s = run(&k, &["admin", "update", "status", "--config", &c]);
+    assert!(s.status.success(), "{}", text(&s));
+    assert!(
+        text(&s).contains(
+            "failed_package=0.2.0 (package SHA-256 abababababab…) was rolled back after it did \
+             not come up at 2026-12-19T10:00:00+00:00"
+        ),
+        "{}",
+        text(&s)
+    );
+}

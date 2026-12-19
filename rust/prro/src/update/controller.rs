@@ -143,6 +143,9 @@ pub struct UpdateController {
     cancel: Arc<AtomicBool>,
     /// Held by a blocking part of a check while it runs (the stop waits for it).
     blocking: Arc<tokio::sync::Mutex<()>>,
+    /// The failed package (its SHA-256) whose refusal is audited already: one row, not one
+    /// per check.
+    not_retried_audited: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -167,6 +170,7 @@ impl UpdateController {
             check_now: tokio::sync::Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             blocking: Arc::new(tokio::sync::Mutex::new(())),
+            not_retried_audited: Mutex::new(None),
         })
     }
 
@@ -261,7 +265,10 @@ impl UpdateController {
                 .as_ref()
                 .map(|s| s.release.urgency.as_str().to_string()),
             state: st.as_ref().map(|s| s.phase.as_str().to_string()),
-            failed_package: None,
+            failed_package: st
+                .as_ref()
+                .and_then(|s| s.failed_package.as_ref())
+                .map(state::FailedPackage::summary),
             state_result: st.and_then(|s| s.last_result),
             last_check: lock(&self.last_check).clone(),
             last_result: lock(&self.last_result).clone(),
@@ -293,7 +300,6 @@ impl UpdateController {
     }
 
     async fn check_inner(&self, retry_failed: bool) -> Result<String, String> {
-        let _ = retry_failed;
         if !self.cfg.enabled {
             return Err("updates are disabled ([updates] enabled = false)".into());
         }
@@ -334,13 +340,10 @@ impl UpdateController {
                 return Err(format!("release refused: {refusal}"));
             }
         };
+        let last = state::load(&self.layout.state_file()).ok().flatten();
         // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
         // to install is refused — an old release cannot be served again as if it were news.
-        if let Some(last) = state::load(&self.layout.state_file())
-            .ok()
-            .flatten()
-            .and_then(|s| s.issued_at)
-        {
+        if let Some(last) = last.as_ref().and_then(|s| s.issued_at.clone()) {
             if issued_before(&release.issued_at, &last) {
                 return Err(format!(
                     "release refused: issued at {}, before the last release taken ({last})",
@@ -355,6 +358,18 @@ impl UpdateController {
                     release.version,
                     release.urgency.as_str()
                 ));
+            }
+        }
+        // A package that failed its pre-flight or was rolled back is not taken again by
+        // itself — refused before anything is downloaded — unless the operator asked for one
+        // more attempt (module docs). A release with another package is not this one.
+        let failed = last.and_then(|s| s.failed_package).filter(|f| {
+            f.package_sha256 == super::manifest::to_hex(&release.package_sha256)
+        });
+        if let Some(failed) = &failed {
+            if !retry_failed {
+                self.audit_not_retried(failed).await;
+                return Err(not_retried(failed));
             }
         }
         let package_url = fetch::package_url(&url, &release.package_url);
@@ -377,11 +392,18 @@ impl UpdateController {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        let message = format!(
+        let mut message = format!(
             "{} ({}) is downloaded, verified and staged",
             release.version,
             release.urgency.as_str()
         );
+        if let Some(failed) = &failed {
+            message.push_str(&format!(
+                " — once more, as asked (it {} at {})",
+                failed.why_in_words(),
+                failed.at
+            ));
+        }
         if let Some(pool) = self.audit_pool() {
             audit(
                 &pool,
@@ -396,6 +418,31 @@ impl UpdateController {
         }
         self.set_staged(Some(Staged { release, package }));
         Ok(message)
+    }
+
+    /// The audit row of a refused failed package — written for the first refusal of that
+    /// package (per run of the service), not for every check.
+    async fn audit_not_retried(&self, failed: &state::FailedPackage) {
+        let Some(pool) = self.audit_pool() else {
+            return;
+        };
+        {
+            let mut audited = lock(&self.not_retried_audited);
+            if audited.as_deref() == Some(failed.package_sha256.as_str()) {
+                return;
+            }
+            *audited = Some(failed.package_sha256.clone());
+        }
+        audit(
+            &pool,
+            events::NOT_RETRIED,
+            Severity::Warning,
+            &serde_json::json!({
+                "version": failed.version, "package_sha256": failed.package_sha256,
+                "why": failed.why, "detail": failed.detail, "at": failed.at,
+            }),
+        )
+        .await;
     }
 
     /// What the rules say right now about the staged release (`None` — nothing staged).
@@ -546,6 +593,17 @@ impl UpdateController {
             }
         })
     }
+}
+
+/// The one-line answer of a check that does not take a failed package again: which release,
+/// why, and how to try it once more.
+fn not_retried(failed: &state::FailedPackage) -> String {
+    format!(
+        "release {}: not tried again by itself; to try it once more: `prro admin update check \
+         --retry-failed` (admin page «Шлюз»: «Спробувати ще раз»); a release with another \
+         package is taken as usual",
+        failed.summary()
+    )
 }
 
 /// Was `a` issued strictly before `b` (both RFC 3339)? An unreadable time counts as "before"
@@ -770,7 +828,10 @@ pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status
         staged_version: None,
         staged_urgency: None,
         state: st.as_ref().map(|s| s.phase.as_str().to_string()),
-        failed_package: None,
+        failed_package: st
+            .as_ref()
+            .and_then(|s| s.failed_package.as_ref())
+            .map(state::FailedPackage::summary),
         state_result: st.and_then(|s| s.last_result),
         last_check: None,
         last_result: Some("the service is not running".into()),

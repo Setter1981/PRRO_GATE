@@ -13,7 +13,8 @@
 //! * (c) **pre-flight**: the NEW program runs `update-preflight` as a child against COPIES of
 //!   the backups, bounded by a timeout ([`run_preflight_child`]). It cannot start, it times
 //!   out, it fails, or it reports another version → the package is discarded, the state says
-//!   why, and the caller serves again on the old program. Nothing was swapped;
+//!   why and remembers the package (`failed_package`: the check does not take it again by
+//!   itself), and the caller serves again on the old program. Nothing was swapped;
 //! * (d) swap: the new program is copied beside the current one as `<program>.new`, then the
 //!   current one is kept as `<program>.previous` (Unix: a hard link, the rename over it is
 //!   atomic; Windows: a rename — a running program can be renamed, not overwritten) and
@@ -27,8 +28,12 @@
 //! before the first request is served or the boot reconciliation runs. A start that fails
 //! before that rolls back ([`rollback`]): the pre-update backups are put back as the
 //! databases (the live files are set aside, never deleted), the previous program back by
-//! rename, state `rolled_back`, a CRITICAL audit row. Nothing after `confirmed` ever restores
-//! the old database.
+//! rename, state `rolled_back` (the package remembered as failed), a CRITICAL audit row.
+//! Nothing after `confirmed` ever restores the old database.
+//!
+//! Where an update has just become terminal (not installed, confirmed, rolled back) the
+//! pre-update backups beyond the newest [`KEEP_PRE_UPDATE_BACKUPS`] of each database are
+//! removed — never one the state file names ([`prune_pre_update_backups`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -263,7 +268,90 @@ async fn not_installed(
 /// just become terminal (not installed, confirmed, rolled back), never on a document's path.
 /// Best-effort: a failure is logged and changes nothing else.
 pub fn prune_pre_update_backups(layout: &Layout) {
-    let _ = layout;
+    let pruned = prune_backups_in(layout);
+    match pruned {
+        Ok(0) => {}
+        Ok(removed) => {
+            tracing::info!(target: "prro::update", removed, "old pre-update backups removed")
+        }
+        Err(e) => {
+            tracing::warn!(target: "prro::update", error = %e, "old pre-update backups were not pruned")
+        }
+    }
+}
+
+fn prune_backups_in(layout: &Layout) -> Result<usize, String> {
+    let st = match state::load(&layout.state_file()) {
+        Ok(st) => st,
+        // What it names is not known: nothing is removed.
+        Err(e) => return Err(format!("the state file: {e}")),
+    };
+    let named: Vec<std::ffi::OsString> = st
+        .iter()
+        .flat_map(|s| [&s.backup_main, &s.backup_secure])
+        .flatten()
+        .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+        .collect();
+    let dir = layout.backups_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    // Per database: (stamp, name), to be sorted newest first.
+    let mut main = Vec::new();
+    let mut secure = Vec::new();
+    for entry in entries {
+        let name = entry
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .file_name();
+        match name.to_str().and_then(pre_update_backup) {
+            Some(("main", stamp)) => main.push((stamp, name)),
+            Some((_, stamp)) => secure.push((stamp, name)),
+            None => {}
+        }
+    }
+    let mut removed = 0;
+    let mut failed = Vec::new();
+    for mut backups in [main, secure] {
+        // Newest first.
+        backups.sort();
+        backups.reverse();
+        for (_, name) in backups.into_iter().skip(KEEP_PRE_UPDATE_BACKUPS) {
+            if named.contains(&name) {
+                continue;
+            }
+            match std::fs::remove_file(dir.join(&name)) {
+                Ok(()) => removed += 1,
+                Err(e) => failed.push(format!("{}: {e}", name.to_string_lossy())),
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(removed)
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// A pre-update backup's name, as `install` gives it through `db::backup::snapshot`:
+/// `pre-update-<version>-<main|secure>-YYYYMMDD-HHMMSS-<8 hex>.db` → the database and the
+/// stamp (`YYYYMMDDHHMMSS`, ordered as text). `None` for any other name: a file that is not an
+/// install's backup is never touched.
+fn pre_update_backup(name: &str) -> Option<(&'static str, String)> {
+    let rest = name.strip_prefix("pre-update-")?.strip_suffix(".db")?;
+    let mut parts = rest.rsplitn(4, '-');
+    let (hex, time, date) = (parts.next()?, parts.next()?, parts.next()?);
+    let (version, kind) = parts.next()?.rsplit_once('-')?;
+    let kind = match kind {
+        "main" => "main",
+        "secure" => "secure",
+        _ => return None,
+    };
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let hex_ok = hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    (!version.is_empty() && digits(date, 8) && digits(time, 6) && hex_ok)
+        .then(|| (kind, format!("{date}{time}")))
 }
 
 fn file_size(p: &Path) -> u64 {
@@ -498,16 +586,27 @@ async fn install_locked(
     remove_db_copy(&copy_secure);
     match verdict {
         Err(reason) => {
-            // Discard the package: the next check downloads it again only if it changed.
+            // Discard the package and remember it (`failed_package`): the check does not take
+            // this package again by itself — not downloaded, not installed. A release with
+            // another package is taken as usual; this one again only when the operator asks
+            // for one more attempt (`check --retry-failed`).
             let _ = std::fs::remove_file(&staged.package);
             let _ = std::fs::remove_file(&incoming);
+            let reason = format!("the new program's pre-flight failed: {reason}");
+            st.failed_package = Some(FailedPackage {
+                package_sha256: super::manifest::to_hex(&release.package_sha256),
+                version: st.to_version.clone(),
+                why: failure::PREFLIGHT_FAILED.to_string(),
+                detail: reason.clone(),
+                at: chrono::Utc::now().to_rfc3339(),
+            });
             return not_installed(
                 layout,
                 main,
                 st,
                 events::PREFLIGHT_FAILED,
                 Severity::Error,
-                format!("the new program's pre-flight failed: {reason}"),
+                reason,
             )
             .await;
         }
@@ -1024,6 +1123,15 @@ pub async fn rollback(
     }
     st.phase = Phase::RolledBack;
     st.last_result = Some(format!("rolled back to {}: {reason}", st.from_version));
+    // Remember the package: the program put back does not take it again by itself. (There
+    // is none to remember without its hash — absent in no file U1 wrote.)
+    st.failed_package = st.package_sha256.clone().map(|package_sha256| FailedPackage {
+        package_sha256,
+        version: st.to_version.clone(),
+        why: failure::ROLLED_BACK.to_string(),
+        detail: reason.to_string(),
+        at: chrono::Utc::now().to_rfc3339(),
+    });
     state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
     if let Ok(pool) = crate::db::open_pool_no_migrate(&st.db_path).await {
         audit(
