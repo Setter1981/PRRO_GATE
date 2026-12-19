@@ -288,3 +288,157 @@ fn sigterm_stops_run_gracefully() {
         "{err}"
     );
 }
+
+#[test]
+fn serial_settings_are_refused_before_anything_starts() {
+    let spool = tempfile::tempdir().unwrap();
+    let dir = spool.path().to_str().unwrap();
+    let serial = ["--listen-serial", "COM11", "--device-serial", "COM1"];
+    for (args, expected) in [
+        (
+            [
+                &["run"][..],
+                &serial,
+                &["--device", "10.0.0.5:9100", "--spool", dir],
+            ]
+            .concat(),
+            "cannot be mixed",
+        ),
+        (
+            [
+                &["run"][..],
+                &serial,
+                &["--listen", "127.0.0.1:9104", "--spool", dir],
+            ]
+            .concat(),
+            "cannot be mixed",
+        ),
+        (
+            vec![
+                "run",
+                "--device",
+                "10.0.0.5:9100",
+                "--serial-rate",
+                "9600",
+                "--spool",
+                dir,
+            ],
+            "belong to the serial mode",
+        ),
+        (
+            vec!["run", "--listen-serial", "COM11", "--spool", dir],
+            "--device-serial COMy is required",
+        ),
+        (
+            vec![
+                "run",
+                "--listen-serial",
+                "COM3",
+                "--device-serial",
+                "com3",
+                "--spool",
+                dir,
+            ],
+            "talk to itself",
+        ),
+        (
+            vec![
+                "run",
+                "--listen-serial",
+                "COM11",
+                "--device-serial",
+                "COM0",
+                "--spool",
+                dir,
+            ],
+            "expected a COM port",
+        ),
+        (
+            [
+                &["run"][..],
+                &serial,
+                &["--serial-rate", "fast", "--spool", dir],
+            ]
+            .concat(),
+            "--serial-rate fast",
+        ),
+        (
+            [
+                &["service", "install"][..],
+                &serial,
+                &["--connect-timeout-ms", "9", "--spool", dir],
+            ]
+            .concat(),
+            "cannot be mixed",
+        ),
+    ] {
+        let output = tap_command(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&output).contains(expected),
+            "{args:?}: {expected:?} not in {}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_serial_mode_says_it_is_for_windows() {
+    let spool = tempfile::tempdir().unwrap();
+    let output = tap_command(&[
+        "run",
+        "--listen-serial",
+        "COM11",
+        "--device-serial",
+        "COM1",
+        "--spool",
+        spool.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("Windows only"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn status_shows_a_serial_tap_waiting_for_its_register_port() {
+    let spool = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let beat = serde_json::json!({
+        "schema_version": 1, "component": "maria304-tap", "version": "0.1.0", "pid": 1,
+        "started_at": now, "updated_at": now, "mode": "serial",
+        "listen": "COM11", "listening": "COM11", "device": "COM1", "spool": "x",
+        "connected": false, "current_conn": null,
+        "serial": {
+            "settings": "115200 8E2",
+            "client": {"port": "COM11", "open": true, "error": null, "lines": null, "outputs": null},
+            "device": {"port": "COM1", "open": false,
+                       "error": "COM1: Access is denied. (os error 5) - in use by another program",
+                       "lines": null, "outputs": null}
+        },
+        "counters": {"connections": 0, "stopped": 0, "port_open_failures": 12, "parity_errors": 3},
+        "last_errors": []
+    });
+    std::fs::write(
+        maria304_tap::heartbeat::path(spool.path()),
+        beat.to_string(),
+    )
+    .unwrap();
+    let output = tap_command(&["status", "--spool", spool.path().to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let text = stdout(&output);
+    for expected in [
+        "mode:          serial, 115200 8E2",
+        "ports:         COM11 open; COM1 NOT open: COM1: Access is denied",
+        "listen:        COM11 - COM11 open",
+        "3 parity",
+        "12 failed opens",
+    ] {
+        assert!(text.contains(expected), "{expected:?} not in:\n{text}");
+    }
+}

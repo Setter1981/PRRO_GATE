@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use maria304_tap::frames;
 use maria304_tap::heartbeat;
+use maria304_tap::serial::{self, LineSettings, Parity, SerialConfig, StopBits};
 use maria304_tap::stop::Stop;
 use maria304_tap::tap::{self, Config, Tap};
 use serde_json::Value;
@@ -19,18 +20,29 @@ use serde_json::Value;
 const USAGE: &str = "\
 usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N]
                         [--heartbeat-dir DIR]
+       maria304-tap run --listen-serial COMx --device-serial COMy --spool DIR [SERIAL LINE]
+                        [--heartbeat-dir DIR]
        maria304-tap status --spool DIR [--json]
        maria304-tap frames --spool FILE [--spool FILE ...] [--json]
        maria304-tap service install --device HOST:PORT --spool DIR [--listen IP:PORT]
                                     [--connect-timeout-ms N] [--heartbeat-dir DIR] [--name NAME]
+       maria304-tap service install --listen-serial COMx --device-serial COMy --spool DIR
+                                    [SERIAL LINE] [--heartbeat-dir DIR] [--name NAME]
        maria304-tap service uninstall [--name NAME]
        maria304-tap --version
+
+  SERIAL LINE: [--serial-rate N] [--serial-data-bits 5|6|7|8] [--serial-parity none|odd|even|mark|space]
+               [--serial-stop-bits 1|1.5|2]      default 115200, 8 data bits, even parity, 2 stop bits
 
   run      Listens on --listen (default 127.0.0.1:9104, loopback only). For each client (1C)
            opens one connection to the Maria-304 at --device and passes the bytes both ways
            unchanged; one client at a time. A copy of every read goes to
            DIR\\frames-YYYYMMDD.jsonl (the cashier's password hidden), the heartbeat to
            DIR\\maria304-tap.heartbeat.json. Ctrl+C stops it gracefully.
+           Serial mode (Windows): instead of --listen/--device, --listen-serial is the tap's end
+           of a virtual COM pair (com0com) whose other end the vendor's library uses, and
+           --device-serial the port the register is on. Bytes and control lines are relayed both
+           ways; both ports are kept open (retried every 2 s while one cannot be opened).
   status   Prints the heartbeat: alive or not, connected or not, counters, the last error.
            Exit 0 when the tap is alive, 3 when not (stopped, stale, never ran).
   frames   OFFLINE: reads spool files (in the order given) and prints one line per Maria
@@ -43,6 +55,8 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
            `+unknown` if built outside git) and the target it was built for.
 
   --connect-timeout-ms  how long the device may take to accept a connection (default 5000)
+  --listen-serial / --device-serial  the serial mode's two ports, COM1..COM255; not with
+                        --listen, --device or --connect-timeout-ms
   --heartbeat-dir       ALSO write the heartbeat to DIR\\maria304-tap.heartbeat.json: the
                         companions folder the gateway reads, e.g.
                         %ProgramData%\\PrroWebCheckTee\\companions (created if missing). The
@@ -73,6 +87,12 @@ struct Options {
     spool: Vec<PathBuf>,
     heartbeat_dir: Option<PathBuf>,
     connect_timeout_ms: Option<u64>,
+    listen_serial: Option<String>,
+    device_serial: Option<String>,
+    serial_rate: Option<u32>,
+    serial_data_bits: Option<u8>,
+    serial_parity: Option<Parity>,
+    serial_stop_bits: Option<StopBits>,
     name: Option<String>,
     json: bool,
 }
@@ -105,6 +125,45 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         format!("--connect-timeout-ms {text}: a number of milliseconds, 1..600000")
                     })?;
                 options.connect_timeout_ms = Some(ms);
+            }
+            "--listen-serial" => options.listen_serial = Some(value_of(&mut rest, arg)?.clone()),
+            "--device-serial" => options.device_serial = Some(value_of(&mut rest, arg)?.clone()),
+            "--serial-rate" => {
+                let text = value_of(&mut rest, arg)?;
+                let rate = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|rate| serial::RATES.contains(rate))
+                    .ok_or_else(|| {
+                        format!(
+                            "--serial-rate {text}: bits per second, {}..{} (e.g. 115200)",
+                            serial::RATES.start(),
+                            serial::RATES.end()
+                        )
+                    })?;
+                options.serial_rate = Some(rate);
+            }
+            "--serial-data-bits" => {
+                let text = value_of(&mut rest, arg)?;
+                let bits = text
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|bits| (5..=8).contains(bits))
+                    .ok_or_else(|| format!("--serial-data-bits {text}: 5, 6, 7 or 8"))?;
+                options.serial_data_bits = Some(bits);
+            }
+            "--serial-parity" => {
+                let text = value_of(&mut rest, arg)?;
+                options.serial_parity = Some(Parity::parse(text).ok_or_else(|| {
+                    format!("--serial-parity {text}: none, odd, even, mark or space")
+                })?);
+            }
+            "--serial-stop-bits" => {
+                let text = value_of(&mut rest, arg)?;
+                options.serial_stop_bits = Some(
+                    StopBits::parse(text)
+                        .ok_or_else(|| format!("--serial-stop-bits {text}: 1, 1.5 or 2"))?,
+                );
             }
             other => return Err(format!("unexpected argument {other}\n\n{USAGE}")),
         }
@@ -150,6 +209,31 @@ fn check_folder(flag: &str, dir: &Path) -> Result<(), String> {
 
 /// The tap's settings from the command line, checked.
 fn tap_config(options: &Options) -> Result<Config, String> {
+    let serial_ports = options.listen_serial.is_some() || options.device_serial.is_some();
+    let serial_line = options.serial_rate.is_some()
+        || options.serial_data_bits.is_some()
+        || options.serial_parity.is_some()
+        || options.serial_stop_bits.is_some();
+    let tcp = options.listen.is_some()
+        || options.device.is_some()
+        || options.connect_timeout_ms.is_some();
+    if serial_ports && tcp {
+        return Err(
+            "--listen-serial/--device-serial (the serial mode) cannot be mixed with --listen, \
+             --device or --connect-timeout-ms (the TCP mode): give one pair"
+                .to_owned(),
+        );
+    }
+    if serial_line && !serial_ports {
+        return Err(
+            "--serial-rate, --serial-data-bits, --serial-parity and --serial-stop-bits belong to \
+             the serial mode: give --listen-serial COMx and --device-serial COMy with them"
+                .to_owned(),
+        );
+    }
+    if serial_ports {
+        return serial_tap_config(options);
+    }
     let listen_text = options.listen.as_deref().unwrap_or(tap::DEFAULT_LISTEN);
     let listen: SocketAddr = listen_text
         .parse()
@@ -187,8 +271,61 @@ fn tap_config(options: &Options) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The serial mode's settings, checked.
+fn serial_tap_config(options: &Options) -> Result<Config, String> {
+    let listen_port = options.listen_serial.as_deref().ok_or_else(|| {
+        "--listen-serial COMx is required with --device-serial: the tap's end of the virtual pair"
+            .to_owned()
+    })?;
+    let device_port = options.device_serial.as_deref().ok_or_else(|| {
+        "--device-serial COMy is required with --listen-serial: the port the register is on"
+            .to_owned()
+    })?;
+    serial::check_port_name("--listen-serial", listen_port)?;
+    serial::check_port_name("--device-serial", device_port)?;
+    if serial::same_port(listen_port, device_port) {
+        return Err(format!(
+            "--device-serial {device_port} is the tap's own --listen-serial port: it would talk \
+             to itself"
+        ));
+    }
+    let defaults = LineSettings::default();
+    let settings = LineSettings {
+        rate: options.serial_rate.unwrap_or(defaults.rate),
+        data_bits: options.serial_data_bits.unwrap_or(defaults.data_bits),
+        parity: options.serial_parity.unwrap_or(defaults.parity),
+        stop_bits: options.serial_stop_bits.unwrap_or(defaults.stop_bits),
+    };
+    settings
+        .check()
+        .map_err(|e| format!("the serial line {}: {e}", settings.describe()))?;
+    let [spool] = options.spool.as_slice() else {
+        return Err(format!("exactly one --spool DIR is required\n\n{USAGE}"));
+    };
+    check_folder("--spool", spool)?;
+    if let Some(dir) = &options.heartbeat_dir {
+        check_folder("--heartbeat-dir", dir)?;
+    }
+    let mut config = Config::serial(
+        SerialConfig {
+            listen_port: listen_port.to_owned(),
+            device_port: device_port.to_owned(),
+            settings,
+        },
+        spool.clone(),
+    );
+    config.heartbeat_dir.clone_from(&options.heartbeat_dir);
+    Ok(config)
+}
+
 fn run_command(options: &Options) -> Result<ExitCode, String> {
     let config = tap_config(options)?;
+    if config.serial.is_some() && !cfg!(windows) {
+        return Err(
+            "the serial mode opens COM ports: Windows only (this build is for another system)"
+                .to_owned(),
+        );
+    }
     let mut err = std::io::stderr();
     let stop = Stop::new();
     let on_signal = stop.clone();
@@ -200,20 +337,42 @@ fn run_command(options: &Options) -> Result<ExitCode, String> {
     }
     let tap = Tap::start_with(config.clone(), stop.clone())
         .map_err(|e| format!("maria304-tap: cannot start: {e}"))?;
-    match tap.local_addr(Duration::from_secs(3)) {
-        Some(address) => {
-            let _ = writeln!(
-                err,
-                "maria304-tap: listening on {address} -> device {}; spool {}. Ctrl+C stops.",
-                config.device,
-                config.spool_dir.display()
-            );
+    if let Some(serial) = &config.serial {
+        let ports = tap.wait_ports(Duration::from_secs(3));
+        let _ = writeln!(
+            err,
+            "maria304-tap: serial {} <-> device {} ({}); spool {}. Ctrl+C stops.",
+            serial.listen_port,
+            serial.device_port,
+            serial.settings.describe(),
+            config.spool_dir.display()
+        );
+        for (name, port) in [
+            (&serial.listen_port, &ports.client),
+            (&serial.device_port, &ports.device),
+        ] {
+            let _ = match (&port.open, &port.error) {
+                (true, _) => writeln!(err, "maria304-tap: {name} open"),
+                (false, Some(error)) => writeln!(err, "maria304-tap: NOT open: {error}"),
+                (false, None) => writeln!(err, "maria304-tap: {name} not open yet (see `status`)"),
+            };
         }
-        None => {
-            let _ = writeln!(
-                err,
-                "maria304-tap: not listening yet (it keeps trying; see `status`)"
-            );
+    } else {
+        match tap.local_addr(Duration::from_secs(3)) {
+            Some(address) => {
+                let _ = writeln!(
+                    err,
+                    "maria304-tap: listening on {address} -> device {}; spool {}. Ctrl+C stops.",
+                    config.device,
+                    config.spool_dir.display()
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    err,
+                    "maria304-tap: not listening yet (it keeps trying; see `status`)"
+                );
+            }
         }
     }
     stop.wait();
@@ -303,6 +462,7 @@ fn summary(value: &Value) -> String {
         State::Stale(None) => "NOT RUNNING - the heartbeat has no valid time".to_owned(),
     };
     let listening = match value["listening"].as_str() {
+        Some(address) if value["mode"] == "serial" => format!("{address} open"),
         Some(address) => format!("listening on {address}"),
         None => "NOT listening (see the last error)".to_owned(),
     };
@@ -335,6 +495,7 @@ fn summary(value: &Value) -> String {
     format!(
         "maria304-tap {} (pid {}): {headline}\n\
          started:       {}\n\
+         {}\
          listen:        {} - {listening}\n\
          device:        {}\n\
          spool:         {}\n\
@@ -347,6 +508,7 @@ fn summary(value: &Value) -> String {
         text(&value["version"]),
         value["pid"],
         text(&value["started_at"]),
+        serial_summary(value),
         text(&value["listen"]),
         text(&value["device"]),
         text(&value["spool"]),
@@ -357,6 +519,68 @@ fn summary(value: &Value) -> String {
         count("bytes_d2c"),
         count("records_written"),
         count("records_dropped"),
+    )
+}
+
+/// The serial mode's lines of `status` (none in the TCP mode).
+fn serial_summary(value: &Value) -> String {
+    if value["mode"] != "serial" {
+        return String::new();
+    }
+    let serial = &value["serial"];
+    let count = |name: &str| value["counters"][name].as_u64().unwrap_or(0);
+    let on = |v: &Value| {
+        if v.as_bool() == Some(true) {
+            "on"
+        } else {
+            "off"
+        }
+    };
+    let port = |p: &Value| {
+        let name = p["port"].as_str().unwrap_or("?");
+        if p["open"].as_bool() == Some(true) {
+            format!("{name} open")
+        } else {
+            match p["error"].as_str() {
+                Some(error) => format!("{name} NOT open: {error}"),
+                None => format!("{name} NOT open"),
+            }
+        }
+    };
+    let lines = |p: &Value| {
+        let l = &p["lines"];
+        if l.is_null() {
+            "-".to_owned()
+        } else {
+            format!(
+                "CTS {} DSR {} DCD {}",
+                on(&l["cts"]),
+                on(&l["dsr"]),
+                on(&l["dcd"])
+            )
+        }
+    };
+    format!(
+        "mode:          serial, {}\n\
+         ports:         {}; {}\n\
+         lines:         1C's end (seen at {}): {}; device ({}): {}\n\
+         line errors:   {} breaks, {} parity, {} framing, {} overruns; {} line changes\n\
+         port trouble:  {} lost, {} failed opens, {} stale bytes thrown away\n",
+        serial["settings"].as_str().unwrap_or("?"),
+        port(&serial["client"]),
+        port(&serial["device"]),
+        serial["client"]["port"].as_str().unwrap_or("?"),
+        lines(&serial["client"]),
+        serial["device"]["port"].as_str().unwrap_or("?"),
+        lines(&serial["device"]),
+        count("breaks"),
+        count("parity_errors"),
+        count("framing_errors"),
+        count("overruns"),
+        count("line_changes"),
+        count("ports_lost"),
+        count("port_open_failures"),
+        count("bytes_discarded"),
     )
 }
 
@@ -412,25 +636,46 @@ fn service_arguments(
     spool: &Path,
     heartbeat_dir: Option<&Path>,
 ) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = [
-        "service",
-        "run",
-        "--name",
-        name,
-        "--listen",
-        config.listen.as_str(),
-        "--device",
-        config.device.as_str(),
-        "--spool",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    arguments.push(spool.as_os_str().to_os_string());
-    arguments.push(OsString::from("--connect-timeout-ms"));
-    arguments.push(OsString::from(
-        config.connect_timeout.as_millis().to_string(),
-    ));
+    let mut arguments: Vec<OsString> = ["service", "run", "--name", name]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    if let Some(serial) = &config.serial {
+        let settings = serial.settings;
+        for argument in [
+            "--listen-serial",
+            serial.listen_port.as_str(),
+            "--device-serial",
+            serial.device_port.as_str(),
+            "--serial-rate",
+            &settings.rate.to_string(),
+            "--serial-data-bits",
+            &settings.data_bits.to_string(),
+            "--serial-parity",
+            settings.parity.as_str(),
+            "--serial-stop-bits",
+            settings.stop_bits.as_str(),
+            "--spool",
+        ] {
+            arguments.push(OsString::from(argument));
+        }
+        arguments.push(spool.as_os_str().to_os_string());
+    } else {
+        for argument in [
+            "--listen",
+            config.listen.as_str(),
+            "--device",
+            config.device.as_str(),
+            "--spool",
+        ] {
+            arguments.push(OsString::from(argument));
+        }
+        arguments.push(spool.as_os_str().to_os_string());
+        arguments.push(OsString::from("--connect-timeout-ms"));
+        arguments.push(OsString::from(
+            config.connect_timeout.as_millis().to_string(),
+        ));
+    }
     if let Some(dir) = heartbeat_dir {
         arguments.push(OsString::from("--heartbeat-dir"));
         arguments.push(dir.as_os_str().to_os_string());
@@ -498,13 +743,28 @@ fn service_install(
     spool: &Path,
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("where is this program? {e}"))?;
-    let description = format!(
-        "Passes 1C's connection to the Maria-304 at {} unchanged and records it. Listen: {}. \
-         Spool: {}. To go back: put 1C's old connection string back, then remove this service.",
-        config.device,
-        config.listen,
-        spool.display()
-    );
+    let description = match &config.serial {
+        Some(serial) => format!(
+            "Relays the serial line between {} (the tap's end of the virtual pair the vendor's \
+             library uses) and the Maria-304 on {} ({}) unchanged and records it. Spool: {}. To \
+             go back: point the library at {} again, then remove this service (it holds {} \
+             open).",
+            serial.listen_port,
+            serial.device_port,
+            serial.settings.describe(),
+            spool.display(),
+            serial.device_port,
+            serial.device_port
+        ),
+        None => format!(
+            "Passes 1C's connection to the Maria-304 at {} unchanged and records it. Listen: {}. \
+             Spool: {}. To go back: put 1C's old connection string back, then remove this \
+             service.",
+            config.device,
+            config.listen,
+            spool.display()
+        ),
+    };
     maria304_tap::service_windows::install(name, &exe, arguments.to_vec(), &description)
 }
 
@@ -580,6 +840,9 @@ mod tests {
         assert_eq!(again.listen, tap::DEFAULT_LISTEN);
         assert_eq!(again.connect_timeout, Duration::from_millis(700));
 
+        // The TCP mode's service has no serial option.
+        assert!(!arguments.iter().any(|argument| argument.contains("serial")));
+
         // Without the option the service has none.
         let plain = service_arguments("PrroMaria304Tap", &config, spool, None);
         assert!(!plain.iter().any(|argument| argument == "--heartbeat-dir"));
@@ -588,5 +851,174 @@ mod tests {
         )
         .expect("a config");
         assert_eq!(again.heartbeat_dir, None);
+    }
+
+    #[test]
+    fn the_serial_mode_defaults_to_115200_8e2_and_the_service_keeps_every_setting() {
+        let config = tap_config(
+            &parse(&strings(&[
+                "--listen-serial",
+                "COM11",
+                "--device-serial",
+                "COM1",
+                "--spool",
+                "spool",
+            ]))
+            .expect("parses"),
+        )
+        .expect("a config");
+        let serial = config.serial.clone().expect("the serial mode");
+        assert_eq!(serial.listen_port, "COM11");
+        assert_eq!(serial.device_port, "COM1");
+        assert_eq!(serial.settings, LineSettings::default());
+        assert_eq!(serial.settings.describe(), "115200 8E2");
+        // The heartbeat's `listen` / `device` are the ports.
+        assert_eq!(config.listen, "COM11");
+        assert_eq!(config.device, "COM1");
+
+        let options = parse(&strings(&[
+            "--listen-serial",
+            "COM12",
+            "--device-serial",
+            "COM3",
+            "--serial-rate",
+            "9600",
+            "--serial-data-bits",
+            "7",
+            "--serial-parity",
+            "odd",
+            "--serial-stop-bits",
+            "1",
+            "--spool",
+            "spool",
+            "--heartbeat-dir",
+            "companions",
+        ]))
+        .expect("parses");
+        let config = tap_config(&options).expect("a config");
+        let spool = Path::new("/Program Data/Prro Maria304 Tap/spool");
+        let arguments: Vec<String> = service_arguments(
+            "PrroMaria304Tap",
+            &config,
+            spool,
+            Some(Path::new("/companions")),
+        )
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+        assert!(!arguments.iter().any(|a| a == "--listen" || a == "--device"));
+        let again = tap_config(&parse(&arguments[2..]).expect("parses")).expect("a config");
+        assert_eq!(again.serial, config.serial);
+        assert_eq!(again.spool_dir, spool);
+        assert_eq!(
+            again.heartbeat_dir.as_deref(),
+            Some(Path::new("/companions"))
+        );
+        assert_eq!(
+            again.serial.expect("serial").settings,
+            LineSettings {
+                rate: 9600,
+                data_bits: 7,
+                parity: Parity::Odd,
+                stop_bits: StopBits::One,
+            }
+        );
+    }
+
+    #[test]
+    fn mixing_the_modes_or_bad_ports_is_refused() {
+        let refused = |args: &[&str]| match parse(&strings(args)).and_then(|o| tap_config(&o)) {
+            Ok(_) => panic!("{args:?} was accepted"),
+            Err(e) => e,
+        };
+        for mixed in [
+            &[
+                "--listen-serial",
+                "COM11",
+                "--device-serial",
+                "COM1",
+                "--device",
+                "10.0.0.5:9100",
+                "--spool",
+                "s",
+            ][..],
+            &[
+                "--listen-serial",
+                "COM11",
+                "--device-serial",
+                "COM1",
+                "--listen",
+                "127.0.0.1:9104",
+                "--spool",
+                "s",
+            ],
+            &[
+                "--device-serial",
+                "COM1",
+                "--connect-timeout-ms",
+                "100",
+                "--spool",
+                "s",
+            ],
+        ] {
+            assert!(refused(mixed).contains("cannot be mixed"), "{mixed:?}");
+        }
+        assert!(refused(&[
+            "--device",
+            "10.0.0.5:9100",
+            "--serial-rate",
+            "9600",
+            "--spool",
+            "s"
+        ])
+        .contains("belong to the serial mode"));
+        assert!(refused(&["--listen-serial", "COM11", "--spool", "s"])
+            .contains("--device-serial COMy is required"));
+        assert!(refused(&["--device-serial", "COM1", "--spool", "s"])
+            .contains("--listen-serial COMx is required"));
+        assert!(refused(&[
+            "--listen-serial",
+            "COM1",
+            "--device-serial",
+            "com1",
+            "--spool",
+            "s"
+        ])
+        .contains("talk to itself"));
+        assert!(refused(&[
+            "--listen-serial",
+            "COM11",
+            "--device-serial",
+            "/dev/ttyS0",
+            "--spool",
+            "s"
+        ])
+        .contains("expected a COM port"));
+        assert!(refused(&[
+            "--listen-serial",
+            "COM11",
+            "--device-serial",
+            "COM1",
+            "--serial-parity",
+            "maybe",
+            "--spool",
+            "s"
+        ])
+        .contains("--serial-parity maybe"));
+        assert!(refused(&[
+            "--listen-serial",
+            "COM11",
+            "--device-serial",
+            "COM1",
+            "--serial-stop-bits",
+            "1.5",
+            "--spool",
+            "s"
+        ])
+        .contains("1.5 stop bits go with 5 data bits"));
+        assert!(
+            refused(&["--listen-serial", "COM11", "--device-serial", "COM1"])
+                .contains("exactly one --spool DIR")
+        );
     }
 }
