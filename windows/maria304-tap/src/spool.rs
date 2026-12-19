@@ -835,7 +835,7 @@ mod tests {
     fn two_reads_close_together_are_one_line_with_the_first_ts_and_the_last() {
         let lines = lines_of(vec![
             read(5, 17, Dir::C2d, at(0), &[0xFD]),
-            read(5, 18, Dir::C2d, at(7), &[b'U', b'P']),
+            read(5, 18, Dir::C2d, at(7), b"UP"),
         ]);
         assert_eq!(lines.len(), 1, "{lines:?}");
         let value = &parsed(&lines)[0];
@@ -862,7 +862,7 @@ mod tests {
             "{{\"v\":1,\"ts\":\"{}\",\"conn\":5,\"n\":17,\"dir\":\"c2d\",\"hex\":\"fd55\"}}\n",
             timestamp(at(0))
         );
-        assert_eq!(lines, [before.clone()]);
+        assert_eq!(lines, std::slice::from_ref(&before));
         assert_eq!(line(&read(5, 17, Dir::C2d, at(0), &[0xFD, b'U'])), before);
     }
 
