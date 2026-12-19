@@ -1,0 +1,3 @@
+live-dps	prro-updater	prro-updater	platform::tests::each_platform_has_its_own_unit_type_and_case_rule	false
+live-dps	prro-updater	prro-updater	platform::tests::the_state_and_configuration_folders_per_platform	false
+live-dps	prro-updater	prro-updater	platform::tests::this_build_knows_its_platform_and_target	false

@@ -1,0 +1,6 @@
+live-dps	prro-updater	prro-updater	json::tests::an_escaped_string_is_read_whole	false
+live-dps	prro-updater	prro-updater	json::tests::every_value_is_read_as_written_and_a_repeated_member_is_kept	false
+live-dps	prro-updater	prro-updater	json::tests::not_json_is_refused	false
+live-dps	prro-updater	prro-updater	json::tests::the_accessors_answer_only_for_their_own_kind	false
+live-dps	prro-updater	prro-updater	json::tests::the_first_duplicate_is_the_first_name_seen_twice	false
+live-dps	prro-updater	prro-updater	json::tests::the_reader_expects_a_json_value	false

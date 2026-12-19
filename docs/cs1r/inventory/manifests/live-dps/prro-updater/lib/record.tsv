@@ -1,0 +1,15 @@
+live-dps	prro-updater	prro-updater	record::tests::a_file_name_is_id_dot_instance_dot_json	false
+live-dps	prro-updater	prro-updater	record::tests::a_record_managed_elsewhere_needs_no_known_unit_type	false
+live-dps	prro-updater	prro-updater	record::tests::a_record_of_a_newer_schema_is_refused_unread	false
+live-dps	prro-updater	prro-updater	record::tests::a_record_round_trips_through_its_file	false
+live-dps	prro-updater	prro-updater	record::tests::a_root_must_exist_be_a_folder_and_not_be_a_link	false
+live-dps	prro-updater	prro-updater	record::tests::a_root_that_is_a_link_or_lies_under_one_is_refused	false
+live-dps	prro-updater	prro-updater	record::tests::a_schema_1_record_ignores_unknown_fields_and_requires_its_own	false
+live-dps	prro-updater	prro-updater	record::tests::every_field_of_a_record_is_checked	false
+live-dps	prro-updater	prro-updater	record::tests::folders_overlap_when_equal_or_one_inside_the_other	false
+live-dps	prro-updater	prro-updater	record::tests::forget_removes_the_record_of_an_id_and_instance_and_nothing_else	false
+live-dps	prro-updater	prro-updater	record::tests::loading_reads_json_files_in_name_order_and_applies_the_set_rules	false
+live-dps	prro-updater	prro-updater	record::tests::register_refuses_what_the_rules_refuse_and_writes_nothing	false
+live-dps	prro-updater	prro-updater	record::tests::register_refuses_while_another_record_cannot_be_read	false
+live-dps	prro-updater	prro-updater	record::tests::register_writes_one_record_and_replaces_its_own	false
+live-dps	prro-updater	prro-updater	record::tests::the_set_rules_refuse_every_record_involved	false

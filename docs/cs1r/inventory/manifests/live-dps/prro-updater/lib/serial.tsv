@@ -1,0 +1,8 @@
+live-dps	prro-updater	prro-updater	serial::tests::a_forced_jump_is_at_most_a_million_and_never_back	false
+live-dps	prro-updater	prro-updater	serial::tests::the_compiled_in_floor_alone	false
+live-dps	prro-updater	prro-updater	serial::tests::the_compiled_in_floor_is_looked_up_by_channel	false
+live-dps	prro-updater	prro-updater	serial::tests::the_higher_of_the_two_floors_rules	false
+live-dps	prro-updater	prro-updater	serial::tests::the_next_serial_is_exactly_one_above_the_last	false
+live-dps	prro-updater	prro-updater	serial::tests::the_release_tool_never_goes_near_the_top_of_the_range	false
+live-dps	prro-updater	prro-updater	serial::tests::the_serial_table_against_the_stored_floor	false
+live-dps	prro-updater	prro-updater	serial::tests::with_no_floor_every_serial_is_new	false
