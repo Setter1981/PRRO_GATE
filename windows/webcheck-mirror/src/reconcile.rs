@@ -16,7 +16,8 @@
 //! writes them into the call (the add-in hands `ClassFiscal` — and writes back — the XML of
 //! `Vk.XMLvkToCom`, `Vk.cs:339-394`): receipts by `operationtype` 0 / 1 (the two kinds WebCheck's
 //! Z counts, `Reports.cs` `Reprt1..3`), line `sum` per tax letter, `payment` `sum` per form id
-//! (named by WebCheck's own default forms, `CreateDB.cs:459-474`), service `SumIn` / `SumOut`,
+//! (named by WebCheck's own default forms, `CreateDB.cs:459-474`) less the change a sale paid
+//! above its total gave back from its cash payment ([`give_change`]), service `SumIn` / `SumOut`,
 //! cash handed out against a card. VAT and excise are in no recorded call: those lines say
 //! "немає в записі" and are not compared — the mirror never computes a tax WebCheck computed.
 //!
@@ -286,6 +287,26 @@ pub enum WebcheckZ {
     Recorded(String),
     /// Not in the recording, and why.
     NotRecorded(&'static str),
+}
+
+impl WebcheckZ {
+    /// Not in the recording only because 1C has not asked its status read after the Z (yet):
+    /// the one case a later look at a growing recording may change.
+    pub fn awaits_status_read(&self) -> bool {
+        *self == Self::NotRecorded(NO_STATUS_READ)
+    }
+}
+
+/// A short code for why WebCheck's Z is not in the recording (a [`WebcheckZ::NotRecorded`]
+/// reason): `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`.
+pub fn not_recorded_code(why: &str) -> &'static str {
+    match why {
+        NO_STATUS_READ => "NO_STATUS_READ",
+        VIA_ADD_IN => "VIA_ADD_IN",
+        NOT_A_REPORT => "NOT_A_REPORT",
+        REPORT_BETWEEN => "REPORT_BETWEEN",
+        _ => "OTHER",
+    }
 }
 
 /// The accepted `ReportZ` that closed a shift.
@@ -594,11 +615,50 @@ fn receipt_movement(check: roxmltree::Node<'_, '_>) -> Option<Movement> {
             Err(code) => return Some(Unreadable(code)),
         }
     }
+    if !returned {
+        if let Err(code) = give_change(&lines, &mut payments) {
+            return Some(Unreadable(code));
+        }
+    }
     Some(Movement::Receipt {
         returned,
         lines,
         payments,
     })
+}
+
+/// A sale paid above its lines' total: the excess is change, handed back in cash — not cash
+/// the form took and not cash left in the drawer. The mirror sends the gateway the payments as
+/// recorded; the gateway gives the excess back from ONE cash leg, the one with the largest sum
+/// (the earliest on a tie), and counts that leg net in its Z and its drawer
+/// (`rust/prro/src/runtime/ingress/convert.rs`, "Change — a SELL paid above what is owed";
+/// WebCheck writes the leg as handed over with the change beside it, `StringXML.cs:869-879`).
+/// The same here: that leg (WebCheck's form 1, its cash) loses the change. `Err(code)` when
+/// there is no cash leg to give it from, or it is smaller than the change — what WebCheck
+/// counted then is not guessed. An exact payment is left as it is.
+fn give_change(lines: &[(u32, i64)], payments: &mut Vec<(u32, i64)>) -> Result<(), &'static str> {
+    let owed: i128 = lines.iter().map(|(_, sum)| i128::from(*sum)).sum();
+    let paid: i128 = payments.iter().map(|(_, sum)| i128::from(*sum)).sum();
+    if paid <= owed {
+        return Ok(());
+    }
+    let change = i64::try_from(paid - owed).map_err(|_| "BAD_NUMBER")?;
+    let mut from: Option<usize> = None;
+    for (at, (id, sum)) in payments.iter().enumerate() {
+        if *id == 1 && from.is_none_or(|best| *sum > payments[best].1) {
+            from = Some(at);
+        }
+    }
+    match from {
+        Some(at) if change <= payments[at].1 => {
+            payments[at].1 -= change;
+            if payments[at].1 == 0 {
+                payments.remove(at);
+            }
+            Ok(())
+        }
+        _ => Err("CHANGE_WITHOUT_CASH"),
+    }
 }
 
 /// A recorded amount (hryvnias) in kopecks; the error is a code, never the value.
@@ -788,10 +848,31 @@ pub struct GatewayZ {
     pub opening_cash_mode: Option<String>,
 }
 
+/// Why the gateway's Z was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZReadError {
+    /// The gateway answered, and its answer gives no Z: asked again, it would say the same.
+    Refused(String),
+    /// No answer of the gateway's: not reached, timed out, not its JSON, or its own failure
+    /// (HTTP 5xx). Asked again later, it may answer.
+    Unanswered(String),
+}
+
 /// The gateway's read-only side, as the reconciliation sees it.
 pub trait GatewayReader {
     /// The Z report of the gateway's register `gateway_fn` printed under `number`.
     fn z_report(&mut self, gateway_fn: &str, number: &str) -> Result<GatewayZ, String>;
+
+    /// As [`Self::z_report`], telling a refusal from no answer at all; the error's text is the
+    /// same. By default every error is a refusal.
+    fn z_report_answered(
+        &mut self,
+        gateway_fn: &str,
+        number: &str,
+    ) -> Result<GatewayZ, ZReadError> {
+        self.z_report(gateway_fn, number)
+            .map_err(ZReadError::Refused)
+    }
 }
 
 /// The real gateway: `GET <base>/v1/print/<fn>?number=<number>`. Like the runner's
@@ -833,27 +914,42 @@ impl HttpReader {
 
 impl GatewayReader for HttpReader {
     fn z_report(&mut self, gateway_fn: &str, number: &str) -> Result<GatewayZ, String> {
+        self.z_report_answered(gateway_fn, number)
+            .map_err(|(ZReadError::Refused(e) | ZReadError::Unanswered(e))| e)
+    }
+
+    fn z_report_answered(
+        &mut self,
+        gateway_fn: &str,
+        number: &str,
+    ) -> Result<GatewayZ, ZReadError> {
+        use ZReadError::{Refused, Unanswered};
         let (status, text) = match self.agent.get(&self.url(gateway_fn, number)).call() {
             Ok(response) => (response.status(), response.into_string()),
             Err(ureq::Error::Status(status, response)) => (status, response.into_string()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(Unanswered(e.to_string())),
         };
         let body: Value = text
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .ok_or_else(|| format!("HTTP {status} без JSON"))?;
+            .ok_or_else(|| Unanswered(format!("HTTP {status} без JSON")))?;
         if status != 200 {
-            return Err(format!(
+            let text = format!(
                 "HTTP {status} {}",
                 code_text(body["error_code"].as_str(), "")
-            ));
+            );
+            return Err(if (500..=599).contains(&status) {
+                Unanswered(text)
+            } else {
+                Refused(text)
+            });
         }
         let figures = &body["z_report"];
         if !figures.is_object() {
-            return Err(
+            return Err(Refused(
                 "у відповіді немає z_report (шлюз, зібраний до 2026-12-15, його не віддає)"
                     .to_owned(),
-            );
+            ));
         }
         Ok(GatewayZ {
             report_xml: figures["report_xml"].as_str().map(str::to_owned),
@@ -1274,7 +1370,7 @@ fn date_of(ts: &str) -> &str {
 }
 
 /// A recorded time as printed (`2026-12-07 10:30:15`).
-fn when(ts: &str) -> String {
+pub(crate) fn when(ts: &str) -> String {
     match (ts.get(..10), ts.get(11..19)) {
         (Some(day), Some(time)) => format!("{day} {time}"),
         _ => ts.to_owned(),
@@ -1359,10 +1455,30 @@ pub fn reconcile(
             &mut out,
             &format!("Зміна {number}: {opened}, Z WebCheck {}", when(&z.ts)),
         );
-        match shift_comparison(shift, z, &journal, pair, gateway, &mut out) {
-            Ok(comparison) => render(&mut out, &comparison),
-            Err(reason) => {
-                push_line(&mut out, &format!("  Не звірено: {reason}"));
+        let check = check_shift(shift, z, &journal, pair, gateway);
+        match check.summed_because {
+            None => push_line(&mut out, "  WebCheck: за Z-звітом із запису"),
+            Some(why) => {
+                push_line(
+                    &mut out,
+                    "  WebCheck: за сумою чеків запису (Z у записі немає)",
+                );
+                push_line(&mut out, &format!("  Чому: {why}"));
+            }
+        }
+        if check.left_out > 0 {
+            push_line(
+                &mut out,
+                &format!(
+                    "  Не враховано викликів цієї каси з іншого процесу 1С: {}",
+                    check.left_out
+                ),
+            );
+        }
+        match &check.outcome {
+            Ok(comparison) => render(&mut out, comparison),
+            Err(not) => {
+                push_line(&mut out, &format!("  Не звірено: {}", not.reason));
                 push_line(&mut out, "  Підсумок: NOT COMPARED");
             }
         }
@@ -1370,52 +1486,99 @@ pub fn reconcile(
     Ok(out)
 }
 
-/// One closed shift's comparison. Says first, into `out`, where WebCheck's side comes from.
-fn shift_comparison(
+/// Why a closed shift is not compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotCompared {
+    /// As the report prints it after «Не звірено:».
+    pub reason: String,
+    /// The gateway did not answer the Z query at all ([`ZReadError::Unanswered`]): asked again
+    /// later, the shift may well be compared. Every other reason is in the data itself.
+    pub unanswered: bool,
+}
+
+/// One closed shift, compared — by the `reconcile` command and by the mirror itself
+/// (`auto_reconcile`), with the same code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShiftCheck {
+    /// `None`: WebCheck's side is its own Z from the recording. `Some(why)`: the Z is not in the
+    /// recording (why), so WebCheck's side is summed from the shift's recorded calls.
+    pub summed_because: Option<&'static str>,
+    /// Calls of the register from another 1C process, left out of the sum.
+    pub left_out: usize,
+    pub outcome: Result<Comparison, NotCompared>,
+}
+
+/// Compare one closed shift of WebCheck's (`shift`, closed by `z`) with the gateway's Z the
+/// mirror's journal names for that `ReportZ` (`journal`: [`journal_z_reports`]).
+pub fn check_shift(
     shift: &WebcheckShift,
     z: &ZCall,
     journal: &BTreeMap<(String, u32, u64), GatewayZRef>,
     pair: &Pair,
     gateway: &mut dyn GatewayReader,
-    out: &mut String,
-) -> Result<Comparison, String> {
+) -> ShiftCheck {
+    let summed_because = match &z.z {
+        WebcheckZ::Recorded(_) => None,
+        WebcheckZ::NotRecorded(why) => Some(*why),
+    };
+    let mut left_out = 0;
+    let outcome = compared(shift, z, journal, pair, gateway, &mut left_out);
+    ShiftCheck {
+        summed_because,
+        left_out,
+        outcome,
+    }
+}
+
+fn compared(
+    shift: &WebcheckShift,
+    z: &ZCall,
+    journal: &BTreeMap<(String, u32, u64), GatewayZRef>,
+    pair: &Pair,
+    gateway: &mut dyn GatewayReader,
+    left_out: &mut usize,
+) -> Result<Comparison, NotCompared> {
+    let because = |reason: String| NotCompared {
+        reason,
+        unanswered: false,
+    };
     let webcheck = match &z.z {
-        WebcheckZ::Recorded(xml) => {
-            push_line(out, "  WebCheck: за Z-звітом із запису");
-            parse_z(xml, Unit::Hryvnias)
-                .map_err(|e| format!("Z-звіт WebCheck у записі не читається ({e})"))?
-        }
-        WebcheckZ::NotRecorded(why) => {
-            push_line(out, "  WebCheck: за сумою чеків запису (Z у записі немає)");
-            push_line(out, &format!("  Чому: {why}"));
-            let (figures, left_out) = receipts_sum(shift, z)
-                .map_err(|code| format!("виклик WebCheck у записі не читається ({code})"))?;
-            if left_out > 0 {
-                push_line(
-                    out,
-                    &format!("  Не враховано викликів цієї каси з іншого процесу 1С: {left_out}"),
-                );
-            }
+        WebcheckZ::Recorded(xml) => parse_z(xml, Unit::Hryvnias)
+            .map_err(|e| because(format!("Z-звіт WebCheck у записі не читається ({e})")))?,
+        WebcheckZ::NotRecorded(_) => {
+            let (figures, others) = receipts_sum(shift, z).map_err(|code| {
+                because(format!("виклик WebCheck у записі не читається ({code})"))
+            })?;
+            *left_out = others;
             figures
         }
     };
     let number = match journal.get(&(z.ts.clone(), z.pid, z.n)) {
         None => {
-            return Err(
+            return Err(because(
                 "зеркало ще не надсилало цей Z шлюзу (у журналі зеркала його немає)".to_owned(),
-            )
+            ))
         }
-        Some(GatewayZRef::NotIssued(why)) => return Err(format!("шлюз цього Z не видав ({why})")),
+        Some(GatewayZRef::NotIssued(why)) => {
+            return Err(because(format!("шлюз цього Z не видав ({why})")))
+        }
         Some(GatewayZRef::Issued(number)) => number,
     };
     let answer = gateway
-        .z_report(&pair.gateway, number)
-        .map_err(|e| format!("шлюз не віддав свій Z: {e}"))?;
+        .z_report_answered(&pair.gateway, number)
+        .map_err(|e| match e {
+            ZReadError::Refused(e) => because(format!("шлюз не віддав свій Z: {e}")),
+            ZReadError::Unanswered(e) => NotCompared {
+                reason: format!("шлюз не віддав свій Z: {e}"),
+                unanswered: true,
+            },
+        })?;
     let xml = answer
         .report_xml
         .as_deref()
-        .ok_or_else(|| "у шлюзу не збережено XML цього Z".to_owned())?;
-    let ours = parse_z(xml, Unit::Kopecks).map_err(|e| format!("Z шлюзу не читається ({e})"))?;
+        .ok_or_else(|| because("у шлюзу не збережено XML цього Z".to_owned()))?;
+    let ours =
+        parse_z(xml, Unit::Kopecks).map_err(|e| because(format!("Z шлюзу не читається ({e})")))?;
     Ok(compare(
         &webcheck,
         &ours,
@@ -1469,7 +1632,7 @@ fn kopecks_text(value: i128) -> String {
     format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100)
 }
 
-fn cell_text(cell: &Cell) -> String {
+pub(crate) fn cell_text(cell: &Cell) -> String {
     match cell {
         Cell::Sum(v) => kopecks_text(i128::from(*v)),
         Cell::Count(v) => v.to_string(),
@@ -1479,7 +1642,7 @@ fn cell_text(cell: &Cell) -> String {
 }
 
 /// The difference column: the gateway's value minus WebCheck's.
-fn difference(line: &Line) -> String {
+pub(crate) fn difference(line: &Line) -> String {
     let signed = |d: i128, text: String| if d > 0 { format!("+{text}") } else { text };
     let sum = |cell: &Cell| match cell {
         Cell::Sum(v) => Some(i128::from(*v)),

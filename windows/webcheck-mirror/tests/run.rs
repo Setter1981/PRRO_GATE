@@ -1108,33 +1108,48 @@ fn the_heartbeat_counts_what_the_journal_says_what_was_posted_and_each_error_by_
             "gateway_5xx": 1,
             "spool_lines_pending": 0,
             "stopped": 0,
+            // The diverged sale by the gateway's code and by WebCheck's call.
+            "diverged.INTERNAL": 1,
+            "diverged_verb.FiscalReceipt": 1,
         })
     );
     assert_eq!(
         kinds_of(&heartbeat),
-        ["gateway_5xx", "spool_unreadable_line", "translation_gap"]
+        [
+            "gateway_5xx",
+            "diverged",
+            "spool_unreadable_line",
+            "translation_gap"
+        ]
     );
     let errors = heartbeat.errors();
     assert_eq!(
         errors[0].text,
         format!("HTTP 500 to SELL {}: INTERNAL: refused", key(2))
     );
+    assert_eq!(
+        errors[1].text,
+        format!(
+            "FiscalReceipt {}: WebCheck accepted; the gateway refused SELL (step 1 of 1): HTTP 500 INTERNAL: refused",
+            key(2)
+        )
+    );
     assert!(
-        errors[1]
+        errors[2]
             .text
             .starts_with("calls-20261207.jsonl:4: malformed spool line"),
         "{}",
-        errors[1].text
+        errors[2].text
     );
     assert!(
-        errors[2].text.starts_with(
+        errors[3].text.starts_with(
             "call 2026-12-07T10:30:15.1230000+02:00:4242:6 FiscalReceipt: XML_NOT_WELL_FORMED: "
         ),
         "{}",
-        errors[2].text
+        errors[3].text
     );
     // The file was written at each error, not only when asked.
-    assert_eq!(file["last_errors"].as_array().unwrap().len(), 3);
+    assert_eq!(file["last_errors"].as_array().unwrap().len(), 4);
 }
 
 #[test]

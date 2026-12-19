@@ -13,6 +13,7 @@ use std::time::Duration;
 use maria304_driver::protocol::CompBuilder;
 use maria304_driver::session::canonical::{Maps, PaymentTarget};
 use maria304_driver::wire::encode_frame;
+use maria304_mirror::heartbeat::{self, Heartbeat};
 use maria304_mirror::run::{
     self, load_state, Config, Counts, Gateway, HttpGateway, Reply, Retry, Runner, Stop,
 };
@@ -90,6 +91,10 @@ struct Tap {
     n: u64,
     crc: bool,
     clock: u32,
+    /// The cashier 1C logs in as.
+    cashier: String,
+    /// `Some`: the login's password as it was, NOT hidden (a tap that failed to hide it).
+    unhidden_password: Option<String>,
 }
 
 impl Tap {
@@ -100,6 +105,8 @@ impl Tap {
             n: 0,
             crc: false,
             clock: 0,
+            cashier: CASHIER_ON_DEVICE.to_owned(),
+            unhidden_password: None,
         }
     }
 
@@ -141,10 +148,17 @@ impl Tap {
         self.call("CSIN1", &["READY".to_owned()]);
         // The login as the tap records it: the 10 password bytes and the CRC after the frame
         // hidden.
-        let mut bytes = self.frame(&format!("UPAS1234567890{CASHIER_ON_DEVICE}"));
-        bytes[5..15].fill(b'*');
-        let end = bytes.len();
-        bytes[end - 2..].fill(b'*');
+        let password = self.unhidden_password.clone();
+        let mut bytes = self.frame(&format!(
+            "UPAS{}{}",
+            password.as_deref().unwrap_or("1234567890"),
+            self.cashier
+        ));
+        if password.is_none() {
+            bytes[5..15].fill(b'*');
+            let end = bytes.len();
+            bytes[end - 2..].fill(b'*');
+        }
         self.read("c2d", &bytes);
         for reply in ok() {
             let bytes = self.frame(&reply);
@@ -172,8 +186,13 @@ impl Tap {
     /// A one-line sale of `price` × `quantity`, cash; the device's close answer names check
     /// `check` and the sale sum `answered`. Three client frames: `PREP`, `FICD`, `COMP`.
     fn sale(&mut self, check: u64, price: u64, quantity: u64, answered: u64) {
+        self.sale_of("Хліб", check, price, quantity, answered);
+    }
+
+    /// [`Self::sale`] of the goods `goods`.
+    fn sale_of(&mut self, goods: &str, check: u64, price: u64, quantity: u64, answered: u64) {
         self.call("PREP1", &ok());
-        self.call(&format!("FICD{}", line("Хліб", price, quantity)), &ok());
+        self.call(&format!("FICD{}", line(goods, price, quantity)), &ok());
         let sum = price * quantity;
         self.call(
             &format!("COMP{}", comp(sum, 0, sum)),
@@ -417,11 +436,21 @@ impl Stand {
     }
 
     fn pass(&self, gateway: &mut Fake, files: &[PathBuf]) -> Result<Counts, Stop> {
-        let config = config();
+        self.pass_with(gateway, files, &config(), None)
+    }
+
+    /// A pass with `config`, reporting to `heartbeat` if given.
+    fn pass_with(
+        &self,
+        gateway: &mut Fake,
+        files: &[PathBuf],
+        config: &Config,
+        heartbeat: Option<&Heartbeat>,
+    ) -> Result<Counts, Stop> {
         let mut verified = BTreeSet::new();
         Runner {
             gateway,
-            config: &config,
+            config,
             retry: Retry {
                 attempts: 3,
                 pause: Duration::ZERO,
@@ -429,6 +458,7 @@ impl Stand {
             state_path: &self.state(),
             journal_path: &self.journal_path(),
             verified: &mut verified,
+            heartbeat,
         }
         .pass(files)
     }
@@ -1048,4 +1078,416 @@ fn the_command_line_refuses_what_it_cannot_send_safely() {
     let (code, err) = run(&["translate", "--pay-map", "20=CASH", "spool"]);
     assert_eq!(code, Some(2));
     assert!(err.contains("0..19"), "{err}");
+}
+
+// ── The heartbeat (`--heartbeat-dir`) ───────────────────────────────────
+
+/// The heartbeat file in `dir`, as JSON.
+fn beat(dir: &Path) -> Value {
+    let text = std::fs::read_to_string(dir.join("maria304-mirror.heartbeat.json"))
+        .expect("the heartbeat file");
+    serde_json::from_str(&text).expect("the heartbeat is JSON")
+}
+
+#[test]
+fn the_heartbeat_counts_what_the_run_did_and_says_why_each_divergence_diverged() {
+    let stand = Stand::new();
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut tap = Tap::new();
+    tap.connect(1); // CSIN1 0, UPAS 1
+    tap.sale(17, 2500, 1, 2500); // 2..4: match
+    tap.sale(18, 1000, 1, 1000); // 5..7: the gateway refuses
+    tap.sale(19, 2500, 1, 2400); // 8..10: the device's sum differs
+    tap.call("FIRN00010002", &ok()); // 11: not mirrored
+    tap.call("KASS", &ok()); // 12: ignored
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    gateway
+        .queued
+        .push((key(1, 7), refusal(422, "TAX_GROUP_NOT_ALLOWED")));
+    stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+
+    let counters = heartbeat.counters();
+    let expected = [
+        ("passes", 1),
+        ("match", 1),
+        ("diverged", 2),
+        ("unverified", 0),
+        ("not_mirrored", 1),
+        ("not_mirrored.PERIOD_REPORT", 1),
+        ("diverged.TAX_GROUP_NOT_ALLOWED", 1),
+        ("diverged.SUMS_DIFFER", 1),
+        ("operations_posted", 3),
+        ("commands_posted", 3),
+        ("retries", 0),
+        ("gateway_5xx", 0),
+        ("ignored", 3),
+        ("unreadable_lines", 0),
+        ("shift_opened", 0),
+        ("spool_lines_pending", 0),
+        ("state_writes_failed", 0),
+        ("journal_writes_failed", 0),
+        ("heartbeat_writes_failed", 0),
+        ("stopped", 0),
+    ];
+    for (name, value) in expected {
+        assert_eq!(counters.get(name), Some(&value), "{name}: {counters:?}");
+    }
+    assert_eq!(counters.len(), expected.len(), "{counters:?}");
+
+    let errors = heartbeat.errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().all(|e| e.kind == "diverged"));
+    let refused = &errors[0].text;
+    for part in [
+        key(1, 7).as_str(),
+        "receipt",
+        "device accepted, check 18, sale 1000, return 0 kop",
+        "gateway HTTP 422, refused, TAX_GROUP_NOT_ALLOWED: refused by the stand-in",
+    ] {
+        assert!(refused.contains(part), "{part:?} not in {refused}");
+    }
+    let differs = &errors[1].text;
+    for part in [
+        key(1, 10).as_str(),
+        "device accepted, check 19, sale 2400, return 0 kop",
+        "gateway HTTP 200, accepted, -: -, sale 2500, return 0 kop",
+    ] {
+        assert!(differs.contains(part), "{part:?} not in {differs}");
+    }
+
+    // The file: the companions' contract, the build's identity.
+    heartbeat.write().expect("written");
+    let file = beat(companions.path());
+    let fields: Vec<&str> = file
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for field in [
+        "schema_version",
+        "component",
+        "version",
+        "pid",
+        "started_at",
+        "updated_at",
+        "rss_bytes",
+        "host",
+        "counters",
+        "last_errors",
+    ] {
+        assert!(fields.contains(&field), "{field} not in {fields:?}");
+    }
+    assert_eq!(file["schema_version"], json!(1));
+    assert_eq!(file["component"], json!("maria304-mirror"));
+    assert_eq!(file["version"], json!(maria304_mirror::BUILD_IDENTITY));
+    assert_eq!(file["pid"], json!(std::process::id()));
+    assert_eq!(file["host"]["os_family"], json!(std::env::consts::OS));
+    assert_eq!(file["counters"]["diverged.SUMS_DIFFER"], json!(1));
+    assert_eq!(file["last_errors"][1]["kind"], json!("diverged"));
+    assert!(file["updated_at"]
+        .as_str()
+        .is_some_and(|t| t.len() == 20 && t.ends_with('Z')));
+    let leftovers: Vec<_> = std::fs::read_dir(companions.path())
+        .expect("the folder")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftovers, vec!["maria304-mirror.heartbeat.json".to_owned()]);
+}
+
+/// Recognisable invented values where a real day has tax numbers, cashier names, goods, card
+/// numbers and passwords — in the spool, the mappings AND the gateway's own message (a gateway
+/// may repeat what it was sent): none reaches the heartbeat; an amount in the gateway's message
+/// does (owner's rule for the test period).
+#[test]
+fn no_tax_number_cashier_goods_card_or_password_reaches_the_heartbeat() {
+    const NAME: &str = "Петренко Тестовий";
+    const TAX_NUMBER: &str = "3012345678";
+    const GOODS: &str = "Ковбаса Секретна";
+    const CARD: &str = "4111111111111111";
+    const PASSWORD: &str = "QzXwPaSs77";
+    let stand = Stand::new();
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut config = config();
+    config.cashiers = BTreeMap::from([(NAME.to_owned(), TAX_NUMBER.to_owned())]);
+    let mut tap = Tap::new();
+    tap.cashier = NAME.to_owned();
+    tap.unhidden_password = Some(PASSWORD.to_owned());
+    tap.connect(1);
+    tap.sale_of(GOODS, 17, 2500, 1, 2500); // 2..4: refused, the message repeats it all
+    tap.sale_of(GOODS, 18, 2500, 1, 2400); // 5..7: the sums differ
+    tap.close();
+    let mut other = Tap::new(); // a cashier not mapped
+    other.cashier = "Іваненко Прихований".to_owned();
+    other.clock = 100;
+    other.connect(2);
+    other.sale_of(GOODS, 19, 2500, 1, 2500);
+    other.close();
+    tap.lines.extend(other.lines);
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    gateway.queued.push((
+        key(1, 4),
+        Reply {
+            status: 422,
+            body: json!({"ok": false, "request_id": "r", "schema_version": "1.0",
+                "error_code": format!("{NAME} {TAX_NUMBER}"),
+                "error_message": format!(
+                    "cashier {NAME} ({TAX_NUMBER}) sold '{GOODS}' by card {CARD}: total 25.00 not allowed"
+                )}),
+        },
+    ));
+    stand
+        .pass_with(&mut gateway, &files, &config, Some(&heartbeat))
+        .expect("a pass");
+    assert_eq!(
+        gateway.posted[0]["cashier_id"],
+        json!(TAX_NUMBER),
+        "the gateway got the real values"
+    );
+
+    heartbeat.write().expect("written");
+    let raw = std::fs::read_to_string(companions.path().join("maria304-mirror.heartbeat.json"))
+        .expect("the file");
+    for forbidden in [
+        NAME,
+        "Петренко",
+        "Тестовий",
+        TAX_NUMBER,
+        GOODS,
+        "Ковбаса",
+        CARD,
+        PASSWORD,
+        "Іваненко",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "{forbidden:?} in the heartbeat: {raw}"
+        );
+    }
+    let file = beat(companions.path());
+    assert_eq!(file["counters"]["diverged"], json!(2));
+    assert_eq!(file["counters"]["diverged.other"], json!(1), "{raw}");
+    assert_eq!(file["counters"]["diverged.SUMS_DIFFER"], json!(1));
+    assert_eq!(
+        file["counters"]["not_mirrored.CASHIER_NOT_MAPPED"],
+        json!(1),
+        "{raw}"
+    );
+    let refused = file["last_errors"][0]["text"].as_str().expect("a text");
+    assert!(refused.contains("total 25.00 not allowed"), "{refused}");
+    assert!(
+        refused.contains("sold '***' by card ################"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn codes_are_counted_by_name_up_to_a_limit_then_as_other_and_the_file_stays_readable() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(dir.path()).expect("a heartbeat");
+    for i in 0..30 {
+        heartbeat.add_code("not_mirrored", &format!("CODE_{i:02}"));
+        heartbeat.add_code("diverged", &format!("GATEWAY_{i:02}"));
+    }
+    // A code seen before keeps its own name; a code that is not a plain code is `other`.
+    heartbeat.add_code("diverged", "GATEWAY_00");
+    heartbeat.add_code("diverged", "лапки \"і\" пробіли");
+    let counters = heartbeat.counters();
+    let named = |family: &str| {
+        counters
+            .keys()
+            .filter(|k| k.starts_with(&format!("{family}.")) && !k.ends_with(".other"))
+            .count()
+    };
+    assert_eq!(named("not_mirrored"), heartbeat::CODES_KEPT);
+    assert_eq!(named("diverged"), heartbeat::CODES_KEPT);
+    assert_eq!(counters["not_mirrored.other"], 10);
+    assert_eq!(counters["diverged.other"], 11);
+    assert_eq!(counters["diverged.GATEWAY_00"], 2);
+    // The gateway's reader keeps 64 names, the first in name order: all of them fit.
+    assert!(counters.len() <= 64, "{}", counters.len());
+    for name in heartbeat::counter::ALL {
+        assert!(counters.contains_key(name), "{name}");
+    }
+}
+
+#[test]
+fn the_backlog_is_the_spool_lines_not_dealt_with() {
+    let stand = Stand::new();
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut tap = Tap::new();
+    tap.connect(1); // reads 0..4: CSIN1, READY, UPAS, DONE, READY
+    tap.call("PREP1", &ok()); // reads 5..7
+    tap.call(&format!("FICD{}", line("Хліб", 2500, 1)), &ok()); // reads 8..10
+    let spool = stand.dir.path().join("spool");
+    std::fs::create_dir_all(&spool).expect("spool");
+    let path = spool.join(FILE);
+    std::fs::write(&path, tap.text()).expect("write");
+    let mut gateway = Fake::new();
+    stand
+        .pass_with(
+            &mut gateway,
+            std::slice::from_ref(&path),
+            &config(),
+            Some(&heartbeat),
+        )
+        .expect("a pass");
+    // The login is dealt with; the open receipt (PREP, FICD and their answers) waits.
+    assert_eq!(heartbeat.counters()["spool_lines_pending"], 6);
+
+    let comp_text = format!("COMP{}", comp(2500, 0, 2500));
+    tap.call(&comp_text, &close_answer(17, 2500, 0));
+    tap.close();
+    std::fs::write(&path, tap.text()).expect("write");
+    stand
+        .pass_with(
+            &mut gateway,
+            std::slice::from_ref(&path),
+            &config(),
+            Some(&heartbeat),
+        )
+        .expect("a pass");
+    let counters = heartbeat.counters();
+    assert_eq!(counters["spool_lines_pending"], 0);
+    assert_eq!((counters["match"], counters["passes"]), (1, 2));
+
+    // A closed connection whose last read is a frame cut short by its end: nothing is left
+    // there to deal with — it is not backlog for ever.
+    let mut cut = Tap::new();
+    cut.clock = 200;
+    cut.connect(2);
+    cut.read("c2d", &[0xFD, b'P', b'R']);
+    cut.close();
+    tap.lines.extend(cut.lines);
+    std::fs::write(&path, tap.text()).expect("write");
+    stand
+        .pass_with(&mut gateway, &[path], &config(), Some(&heartbeat))
+        .expect("a pass");
+    assert_eq!(heartbeat.counters()["spool_lines_pending"], 0);
+}
+
+#[test]
+fn a_run_stopped_by_the_gateway_says_so_and_what_is_left() {
+    let stand = Stand::new();
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(17, 2500, 1, 2500);
+    tap.sale(18, 1000, 1, 1000);
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    for _ in 0..3 {
+        gateway
+            .queued
+            .push((key(1, 7), refusal(202, "IN_PROGRESS")));
+    }
+    let stop = stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect_err("stopped");
+    assert!(matches!(stop, Stop::GatewayUnreachable { .. }), "{stop}");
+    let counters = heartbeat.counters();
+    assert_eq!(counters["commands_posted"], 4, "1 + 3 attempts");
+    assert_eq!(counters["retries"], 2);
+    assert_eq!(counters["operations_posted"], 1);
+    assert!(counters["spool_lines_pending"] > 0, "{counters:?}");
+    let errors = heartbeat.errors();
+    assert_eq!(
+        errors.last().map(|e| e.kind.as_str()),
+        Some("gateway_unreachable")
+    );
+    assert!(errors[0].text.contains(&key(1, 7)), "{errors:?}");
+
+    // The next run goes on there; nothing is left.
+    stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+    assert_eq!(heartbeat.counters()["spool_lines_pending"], 0);
+}
+
+/// An HTTP server that gives one JSON answer to each of `answers` requests, then ends.
+fn answering(answers: Vec<Value>) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        for answer in answers {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).expect("header") == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let text = answer.to_string();
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .expect("answer");
+        }
+    });
+    (base, server)
+}
+
+/// The program itself with `--heartbeat-dir`: a register its gateway does not call a test one
+/// stops the run before anything is sent — the heartbeat says why, and that it stopped.
+#[test]
+fn the_program_keeps_a_heartbeat_and_its_last_beat_says_it_stopped_and_why() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(17, 2500, 1, 2500);
+    tap.close();
+    stand.spool(&tap);
+    let (base, server) = answering(vec![
+        json!({"schema_version": "1.0", "fiscal_number": REGISTER, "fiscal_mode": "prod"}),
+    ]);
+    let companions = stand.dir.path().join("companions"); // made by the program
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_maria304-mirror"))
+        .args(["run", "--state"])
+        .arg(stand.state())
+        .arg("--journal")
+        .arg(stand.journal_path())
+        .args([
+            "--device-map",
+            &format!("{DEVICE}={REGISTER}"),
+            "--gateway-map",
+            &format!("{REGISTER}={base}"),
+            "--cashier-map",
+            &format!("{CASHIER_ON_DEVICE}={CASHIER}"),
+            "--tax-map",
+            "А=1",
+            "--heartbeat-dir",
+        ])
+        .arg(&companions)
+        .arg(stand.dir.path().join("spool"))
+        .output()
+        .expect("the binary runs");
+    server.join().expect("the server");
+    assert_eq!(output.status.code(), Some(2));
+    let file = beat(&companions);
+    assert_eq!(file["component"], json!("maria304-mirror"));
+    assert_eq!(file["version"], json!(maria304_mirror::BUILD_IDENTITY));
+    assert_eq!(file["counters"]["stopped"], json!(1));
+    assert_eq!(file["counters"]["passes"], json!(1));
+    assert_eq!(file["counters"]["commands_posted"], json!(0));
+    let last = &file["last_errors"][0];
+    assert_eq!(last["kind"], json!("not_test_register"), "{file}");
+    assert!(last["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("\"prod\"")));
+    assert!(stand.journal().is_empty());
 }

@@ -46,8 +46,9 @@
     <PropertyGroup Condition="'$(_PrroHead)' != ''">
       <_PrroHeadOk>$([System.Text.RegularExpressions.Regex]::IsMatch('$(_PrroHead)', '^[0-9a-f]{40,64}$'))</_PrroHeadOk>
     </PropertyGroup>
-    <!-- Untracked files are not counted (as `git describe --dirty`). Only the number of lines
-         is looked at, never their text. -->
+    <!-- Untracked files are not counted (as git describe with its "dirty" option does not count
+         them). Only the number of lines is looked at, never their text. An XML comment cannot
+         hold two hyphens in a row, so no command-line option is quoted in these comments. -->
     <Exec Condition="'$(_PrroHeadOk)' == 'True'"
           Command="git --no-optional-locks status --porcelain --untracked-files=no 2&gt;$(_PrroNull)"
           WorkingDirectory="$(MSBuildProjectDirectory)" EchoOff="true" IgnoreExitCode="true"

@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use maria304_driver::session::canonical::PaymentTarget;
 use maria304_driver::session::receipt::TaxGroup;
+use maria304_mirror::heartbeat::{self, Heartbeat};
 use maria304_mirror::run::{self, Config, HttpGateway, Retry, Runner};
 use maria304_mirror::spool;
 use serde_json::json;
 
 const USAGE: &str = "\
 usage: maria304-mirror translate [options] <spool folder | spool files...>
-       maria304-mirror run --state FILE --journal FILE [--follow] [options] <spool folder | spool files...>
+       maria304-mirror run --state FILE --journal FILE [--follow] [--heartbeat-dir DIR] [options]
+                           <spool folder | spool files...>
        maria304-mirror --version
 
   translate  Reads the tap's spool (frames-YYYYMMDD.jsonl) and prints what each operation 1C made
@@ -42,6 +44,11 @@ options:
                                two, - for none) -> the gateway's tax group number (repeatable)
   --summary                    translate only: print only the counts - no receipt content
   --follow                     run only: keep watching the folder, once a second
+  --heartbeat-dir DIR          run only: keep DIR\\maria304-mirror.heartbeat.json up to date (the
+                               companions folder the gateway reads, e.g.
+                               %ProgramData%\\PrroWebCheckTee\\companions; made if missing): alive,
+                               counts, the last errors - no receipt content, no cashier, no tax
+                               number
   --version                    which build this is (version+commit, `.dirty` if built from
                                changed sources, `+unknown` if built outside git) and its target
 ";
@@ -65,6 +72,7 @@ struct Options {
     follow: bool,
     state: Option<PathBuf>,
     journal: Option<PathBuf>,
+    heartbeat_dir: Option<PathBuf>,
     paths: Vec<String>,
 }
 
@@ -101,6 +109,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--follow" => options.follow = true,
             "--state" => options.state = Some(PathBuf::from(value()?)),
             "--journal" => options.journal = Some(PathBuf::from(value()?)),
+            "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value()?)),
             "--device-map" => {
                 let (device, register) = pair(arg, value()?)?;
                 options
@@ -223,17 +232,53 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
             ));
         }
     }
+    if options.paths.is_empty() {
+        return Err(missing("a spool folder or spool files"));
+    }
     let mut gateway = HttpGateway::new(options.gateways.clone(), Duration::from_secs(120));
+    let Some(dir) = options.heartbeat_dir.as_deref() else {
+        return run_loop(options, &mut gateway, state, journal, None, out);
+    };
+    let heartbeat =
+        Heartbeat::new(dir).map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?;
+    heartbeat.install_panic_hook();
+    // The first beat at once; a write that fails is counted and tried again — a heartbeat
+    // never stops the mirror.
+    let _ = heartbeat.write();
+    let ticker = heartbeat
+        .tick_every(heartbeat::EVERY)
+        .map_err(|e| format!("the heartbeat thread could not start: {e}"))?;
+    let result = run_loop(options, &mut gateway, state, journal, Some(&heartbeat), out);
+    drop(ticker);
+    // A run that ends by itself — one pass done, or stopped by an error (already recorded
+    // with its kind) — says so. A killed mirror just goes stale.
+    heartbeat.stop();
+    result
+}
+
+fn run_loop(
+    options: &Options,
+    gateway: &mut HttpGateway,
+    state: &Path,
+    journal: &Path,
+    heartbeat: Option<&Heartbeat>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let mut verified = BTreeSet::new();
     loop {
-        let files = files(&options.paths)?;
+        let files = files(&options.paths).inspect_err(|e| {
+            if let Some(heartbeat) = heartbeat {
+                heartbeat.error(heartbeat::kind::SPOOL_READ_FAILED, e);
+            }
+        })?;
         let counts = Runner {
-            gateway: &mut gateway,
+            gateway: &mut *gateway,
             config: &options.config,
             retry: Retry::default(),
             state_path: state,
             journal_path: journal,
             verified: &mut verified,
+            heartbeat,
         }
         .pass(&files)
         .map_err(|e| e.to_string())?;

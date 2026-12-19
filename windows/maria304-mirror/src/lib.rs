@@ -13,6 +13,7 @@ pub const BUILD_IDENTITY: &str = env!("PRRO_BUILD_IDENTITY");
 pub const BUILD_TARGET: &str = env!("PRRO_BUILD_TARGET");
 
 pub mod frames;
+pub mod heartbeat;
 pub mod ops;
 pub mod run;
 pub mod spool;
