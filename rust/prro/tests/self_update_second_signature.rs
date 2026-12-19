@@ -284,10 +284,14 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
     let mut sorted: Vec<(String, String)> = downloads
         .iter()
         .map(|(rel, line)| {
-            let form = ["fn download(", "prro_release_trust::download(", "fetch::download("]
-                .into_iter()
-                .find(|f| line.contains(f))
-                .unwrap_or_else(|| panic!("another download in {rel}: {line}"));
+            let form = [
+                "fn download(",
+                "prro_release_trust::download(",
+                "fetch::download(",
+            ]
+            .into_iter()
+            .find(|f| line.contains(f))
+            .unwrap_or_else(|| panic!("another download in {rel}: {line}"));
             (rel.clone(), form.to_string())
         })
         .collect();
@@ -295,7 +299,10 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
     assert_eq!(
         sorted,
         vec![
-            ("update/controller.rs".to_string(), "fetch::download(".to_string()),
+            (
+                "update/controller.rs".to_string(),
+                "fetch::download(".to_string()
+            ),
             ("update/fetch.rs".to_string(), "fn download(".to_string()),
             (
                 "update/fetch.rs".to_string(),
@@ -452,7 +459,10 @@ async fn a_release_that_keeps_waiting_is_one_problem_in_the_journal() {
         .filter(|r| r.kind == "UPDATE_SECOND_SIGNATURE")
         .collect();
     assert_eq!(waiting.len(), 1, "{rows:#?}");
-    assert_eq!(waiting[0].count, 1, "one problem, not one per check: {rows:#?}");
+    assert_eq!(
+        waiting[0].count, 1,
+        "one problem, not one per check: {rows:#?}"
+    );
     assert_eq!(waiting[0].source, "AUDIT");
     // Nothing was downloaded meanwhile.
     let asked: usize = server

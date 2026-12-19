@@ -230,9 +230,7 @@ impl Withheld {
     pub fn line(&self) -> String {
         match self {
             Withheld::NotNow(why) => why.clone(),
-            Withheld::SecondSignature { version, why } => {
-                waits_for_second_signature(*version, why)
-            }
+            Withheld::SecondSignature { version, why } => waits_for_second_signature(*version, why),
         }
     }
 
@@ -2366,7 +2364,10 @@ mod tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(staging.is_empty(), "in the staging folder: {staging:?}");
-        assert!(c.take_install_request().is_none(), "an install was asked for");
+        assert!(
+            c.take_install_request().is_none(),
+            "an install was asked for"
+        );
         let failed = state::load(&c.layout().state_file())
             .unwrap()
             .and_then(|s| s.failed_package);
@@ -2895,7 +2896,10 @@ mod tests {
                 "{name}"
             );
             let refused = answer(&c, UpdateRequest::Install).await;
-            assert_eq!(refused.exit_code, EXIT_SECOND_SIGNATURE, "{name}: {refused:?}");
+            assert_eq!(
+                refused.exit_code, EXIT_SECOND_SIGNATURE,
+                "{name}: {refused:?}"
+            );
             assert_eq!(
                 refused.stderr,
                 vec![format!("prro admin update install: {}", waiting(&why))],
@@ -2936,7 +2940,9 @@ mod tests {
         let after = state::load(&c.layout().state_file()).unwrap();
         assert_eq!(after, before);
         assert_eq!(
-            after.and_then(|s| s.failed_package).map(|f| f.package_sha256),
+            after
+                .and_then(|s| s.failed_package)
+                .map(|f| f.package_sha256),
             Some(hash)
         );
     }
@@ -2944,7 +2950,9 @@ mod tests {
     /// Run the loop over a release whose `.sig2` answers `first(keys)`: it waits; then the
     /// source's `.sig2` becomes B's line over the SAME manifest, and the next check of the same
     /// loop — no restart, no new version — downloads it and asks for its install.
-    async fn waits_then_is_installed_at_the_next_check(first: fn(&Keys) -> Option<ResponseTemplate>) {
+    async fn waits_then_is_installed_at_the_next_check(
+        first: fn(&Keys) -> Option<ResponseTemplate>,
+    ) {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
@@ -3144,7 +3152,10 @@ mod tests {
                          manifest; nothing was changed"
                     );
                     assert_eq!(cli.exit_code, EXIT_SECOND_SIGNATURE, "{answer_was:?}");
-                    assert_eq!(cli.stderr, vec![format!("prro admin update install: {line}")]);
+                    assert_eq!(
+                        cli.stderr,
+                        vec![format!("prro admin update install: {line}")]
+                    );
                     assert!(c.take_install_request().is_none(), "{answer_was:?}");
                     assert_eq!(
                         install_refused_rows(&pool).await,

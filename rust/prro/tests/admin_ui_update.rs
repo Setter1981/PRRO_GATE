@@ -1103,7 +1103,11 @@ async fn the_install_button_refuses_a_release_whose_second_signature_is_not_enou
     let body: &[u8] = b"package 9.4.2";
     let cases: Vec<(&str, Option<ResponseTemplate>, &str)> = vec![
         ("missing", None, "missing"),
-        ("the release key again", line_by(&pkcs8, body), "not enough: 1 of 2"),
+        (
+            "the release key again",
+            line_by(&pkcs8, body),
+            "not enough: 1 of 2",
+        ),
         ("a stranger", line_by(&stranger, body), "not enough: 1 of 2"),
         (
             "malformed",
@@ -1112,10 +1116,16 @@ async fn the_install_button_refuses_a_release_whose_second_signature_is_not_enou
         ),
         (
             "too large",
-            Some(ResponseTemplate::new(200).set_body_string(format!("x {}\n", "00".repeat(40_000)))),
+            Some(
+                ResponseTemplate::new(200).set_body_string(format!("x {}\n", "00".repeat(40_000))),
+            ),
             "refused: larger than 65536 bytes",
         ),
-        ("not fetched", Some(ResponseTemplate::new(500)), "not fetched: "),
+        (
+            "not fetched",
+            Some(ResponseTemplate::new(500)),
+            "not fetched: ",
+        ),
     ];
     for (name, second, expected) in cases {
         let server = wiremock::MockServer::start().await;
@@ -1141,7 +1151,10 @@ async fn the_install_button_refuses_a_release_whose_second_signature_is_not_enou
             "{name}: {}",
             r.body
         );
-        assert!(!r.body.contains(INSTALL_FORM), "{name}: a button to install");
+        assert!(
+            !r.body.contains(INSTALL_FORM),
+            "{name}: a button to install"
+        );
         let r = send(
             &st.router,
             post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),

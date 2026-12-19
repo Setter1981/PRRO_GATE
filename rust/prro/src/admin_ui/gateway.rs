@@ -410,10 +410,7 @@ fn update_block(
     b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
     b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
     // Design §12.2: what the release's second signature showed — required to install.
-    b.push_str(&row(
-        SECOND_SIGNATURE_ROW,
-        &dash(&s.second_signature),
-    ));
+    b.push_str(&row(SECOND_SIGNATURE_ROW, &dash(&s.second_signature)));
     // "Only by the button" (`update::auto_install`): after the rows above, which stay as they
     // were.
     b.push_str(&row(
