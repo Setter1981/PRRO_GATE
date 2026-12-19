@@ -823,10 +823,13 @@ mod tests {
         let (result, out) = site.status(&manifest);
         result.unwrap();
         assert_eq!(out.len(), 2, "{out:?}");
+        // The reason is printed quoted and escaped (a Windows path has backslashes): the
+        // expected beginning is escaped the same way, without its closing quote.
+        let quoted = format!("{:?}", format!("{}: ", stored.display()));
         assert!(
             out[1].starts_with(&format!(
-                "stored_floor=refused reason=\"{}: ",
-                stored.display()
+                "stored_floor=refused reason={}",
+                &quoted[..quoted.len() - 1]
             )),
             "{out:?}"
         );

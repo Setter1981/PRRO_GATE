@@ -690,7 +690,12 @@ pub(crate) mod tests {
                 "is not an absolute path",
             ),
             (
-                with(&r, |r| r.root = dir.join("..").join("x")),
+                // Built as text: on Windows `dir` is a verbatim path (`\\?\C:\…`), and joining
+                // `..` to one removes the last folder instead of keeping the `..`.
+                with(&r, |r| {
+                    let sep = std::path::MAIN_SEPARATOR;
+                    r.root = PathBuf::from(format!("{}{sep}..{sep}x", dir.display()));
+                }),
                 "has .. in it",
             ),
             (
