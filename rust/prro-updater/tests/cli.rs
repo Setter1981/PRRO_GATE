@@ -52,6 +52,8 @@ impl Pc {
             .arg(self.base.join("config.json"))
             .args(words)
             .env("PRRO_TEST_RELEASE_ROOT", self.root_value())
+            // Whatever a run reads of the platform's folders is this test's (Windows).
+            .env("ProgramData", self.base.join("program-data"))
             .output()
             .unwrap()
     }
@@ -167,6 +169,69 @@ fn a_usage_mistake_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("frobnicate"));
     assert!(out.stdout.is_empty());
+}
+
+/// `probe-mark` with a nonce that is not 32 lowercase hex digits: a usage error before
+/// anything is written (on every platform; the probe folder is not even looked at — and on
+/// Windows the program's `ProgramData` is this test's temporary folder all the same).
+#[test]
+fn probe_mark_refuses_a_nonce_that_could_name_another_file() {
+    let pc = Pc::new();
+    let program_data = pc.base.join("program-data");
+    for nonce in ["..\\..\\x", "0123456789abcdef0123456789abc/de", "ABC"] {
+        let out = Command::new(PROGRAM)
+            .args(["probe-mark", "--nonce", nonce])
+            .env("ProgramData", &program_data)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{nonce}");
+        assert!(out.stdout.is_empty());
+    }
+    assert!(!program_data.exists(), "nothing written");
+}
+
+/// Off Windows the scheduler probe says it is not supported yet: every line, exit 1, and
+/// nothing touched (it asks the scheduler before it makes any folder).
+#[cfg(not(windows))]
+#[test]
+fn the_scheduler_probe_is_not_supported_off_windows_yet() {
+    let out = Command::new(PROGRAM)
+        .args(["probe", "scheduler"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let keys: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.split('=').next().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "probe",
+            "platform",
+            "job",
+            "created",
+            "run_now",
+            "mark",
+            "read_back.action",
+            "read_back.account",
+            "read_back.triggers",
+            "read_back.enabled",
+            "read_back.protection",
+            "removed",
+            "result"
+        ],
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("result=NOT SUPPORTED on this platform yet\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        text(&out.stderr),
+        "the scheduler probe is not supported on this platform yet\n"
+    );
 }
 
 /// register → list → status (the program names itself by its own hash) → a refused kit →

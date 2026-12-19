@@ -196,3 +196,11 @@ prro/src/services/write_path/inline.rs:2084:8: delete ! in close_reissued
 prro/src/services/write_path/stage_send.rs:2033:36: replace match guard never_left_evidence with true in run_one_attempt
 prro/src/services/reconciliation/adopt.rs:937:42: replace match guard mode == "BLOCKED" with true in observe
 prro/src/services/reconciliation/adopt.rs:1008:22: replace match guard mode == "BLOCKED" with true in Local::evaluate
+prro-updater/src/scheduler/sddl.rs:19:9: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:15: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:22: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:30: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:40: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:50: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:60: replace | with ^
+prro-updater/src/scheduler/sddl.rs:19:74: replace | with ^

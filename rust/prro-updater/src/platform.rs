@@ -70,6 +70,15 @@ impl Os {
         }
     }
 
+    /// The platform's name in the probe's output: `windows`, `linux`, `macos`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Os::Windows => "windows",
+            Os::Linux => "linux",
+            Os::MacOs => "macos",
+        }
+    }
+
     /// Do two paths that differ only in case name the same folder? (Windows: yes; macOS: on
     /// its default volume format, yes; Linux: no.)
     pub fn case_insensitive_paths(self) -> bool {
@@ -137,6 +146,10 @@ mod tests {
         assert!(Os::Windows.case_insensitive_paths());
         assert!(Os::MacOs.case_insensitive_paths());
         assert!(!Os::Linux.case_insensitive_paths());
+        assert_eq!(
+            [Os::Windows.name(), Os::Linux.name(), Os::MacOs.name()],
+            ["windows", "linux", "macos"]
+        );
     }
 
     /// The build this test runs in is laid out as its own platform, and knows its target.
