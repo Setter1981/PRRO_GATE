@@ -99,6 +99,55 @@ fn calls_that_make_no_fiscal_document_are_ignored() {
     assert_eq!(session, Session::default());
 }
 
+/// The tee records 1C's calls through WebCheck's SERVER variant under their own verbs:
+/// `Server.<method>` for `WebCheckServer.ClassFiscal`, `AddIn.Server.Call` for the add-in
+/// `AddIn.vk_WebCheckServer` (whose method numbers are not known to be `vk_WebCheck`'s). The
+/// mirror does not translate them yet: each is ignored and the session is left as it was — in
+/// particular a server `StatusBarXML` naming a receipt must not complete a pair.
+#[test]
+fn calls_through_webchecks_server_entries_are_ignored_and_leave_the_session_as_it_was() {
+    let mut session = opened();
+    // A receipt of process 4242 waits for WebCheck's number of it.
+    session.receipt_mirrored(4242, "GW-1");
+    let before = session.clone();
+
+    let receipt = call(7, "Server.FiscalReceipt", &check(&format!("{BREAD}{CASH_12_50}")));
+    let mut status = call(8, "Server.StatusBarXML", PROD_FN);
+    status.ret = Some(format!(
+        "<OutputParameters><Parameters Err='0' FN='{PROD_FN}' CheckID='3040412345' Offline='0'/></OutputParameters>"
+    ));
+    let converted = check(&format!("{BREAD}{CASH_12_50}"));
+    let process_check = SpoolCall {
+        verb: "AddIn.Server.Call".to_owned(),
+        args: vec![
+            Some("14".to_owned()),
+            None,
+            Some("dev-1".to_owned()),
+            Some(String::new()),
+            Some(converted.clone()),
+        ],
+        out: Some(vec![
+            Some("dev-1".to_owned()),
+            Some(String::new()),
+            Some(converted),
+            Some(String::new()),
+            Some(String::new()),
+            Some("3040412345".to_owned()),
+        ]),
+        ..call(9, "AddIn.Server.Call", "")
+    };
+
+    for recorded in [&receipt, &status, &process_check] {
+        assert_eq!(
+            translate(recorded, &config(), &mut session),
+            Outcome::Ignored,
+            "{}",
+            recorded.verb
+        );
+    }
+    assert_eq!(session, before);
+}
+
 #[test]
 fn open_shift_becomes_shift_open_for_the_test_fiscal_number_and_the_named_cashier() {
     let mut session = Session::default();
