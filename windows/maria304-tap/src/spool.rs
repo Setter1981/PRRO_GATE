@@ -270,7 +270,7 @@ impl Run {
                 n: self.n,
                 dir: self.dir,
                 at: self.at,
-                last_at: self.at,
+                last_at: self.last_at,
                 reads: self.last_n - self.n + 1,
                 bytes: self.bytes,
             }

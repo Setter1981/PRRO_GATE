@@ -230,6 +230,25 @@ tell the coordinator (the never-waking stop test — the failure CI showed on Wi
 The Windows build compiles and links (`x86_64-pc-windows-gnu` from Linux: clippy of every
 target, release exe); it has not been run on Windows.
 
+Merged reads (2026-12-19), verified on Linux: the merger's rules one by one, deterministically
+(same connection and direction, the very next `n`, at most 20 ms after the run's last read —
+20 ms joins, 21 does not —, a read timed before the run's last one, local midnight, the
+4096-byte cap, an event writing the run out first, a run of one read written byte for byte as
+before); through the real writer, 10 000 one-byte reads written as a few lines that give the
+bytes back, every read in exactly one line; a run held back reaching the disk with no further
+record and no stop; a writer panic counting the run it held as a lost line; the password split
+over one-byte reads still hidden in the merged line; `frames` and the mirror reading a merged
+spool exactly as one line per read (the frames, the one hole, the times and numbers of the reads
+that completed them; the mirror also for a connection still open). Teeth checked, each mutation
+turning its tests red and the restore green: the 20 ms bound made exclusive; the `n` check, the
+direction check, the size cap removed; an event not writing the run out first (also the
+"`stop` comes last" checks of the `cli` and `forwarding` tests); the run not written when the
+queue goes quiet; `ts_last` taking the first read's time; a panic not counting the held run; in
+`frames` a merged line counted as one number (a false `gap 7`); in the mirror the same, an open
+connection cut by line index, a frame dated by a merged line's first read. Not verified: merging
+on the real COM port — the 20 ms gap is a choice made from the first run's 1–4 bytes a read, not
+a measurement of that port's pauses.
+
 **Not verified** — has never run:
 
 - against a real Maria-304 or through the vendor DLL: the DLL's timeouts, its reaction to an
