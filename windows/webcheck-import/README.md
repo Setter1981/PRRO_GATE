@@ -15,7 +15,14 @@ other). This package has its own `[workspace]`, is not a member of the gateway w
 prro-webcheck-import --gateway <prro.exe> --config <prro.toml> --fn <gateway register>
                      --webcheck-dir "<WebCheck folder>" --webcheck-fn <register in WebCheck>
                      [--only-inn <tax number>]... [--dry-run]
+prro-webcheck-import --version
 ```
+
+`--version` says which build this is and what it was built for:
+`prro-webcheck-import 0.1.0+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the
+first 8 hex digits of the commit, `.dirty` after it when the sources had uncommitted changes,
+`+unknown` when built without git or outside a checkout (`build.rs`; the format every site tool
+shares).
 
 **What it reads — nothing else.** ONE file: `<webcheck-dir>\DB\<webcheck-fn>.db`, opened
 read-only and immutable (no lock, no journal, nothing created beside it — WebCheck may stay

@@ -157,6 +157,56 @@ fn bad_settings_are_refused_before_anything_starts() {
     assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
 }
 
+/// What cmd hands over for `--spool "C:\ProgramData\PrroMaria304Tap\spool\" --listen …`: the
+/// backslash before the closing quote escapes it, so the folder ends in a quote (and the rest
+/// of the line joins it). Refused, with the reason — never a folder of that name.
+#[test]
+fn a_folder_cmd_left_a_quote_in_is_refused_with_the_reason() {
+    let spool = tempfile::tempdir().unwrap();
+    let dir = spool.path().to_str().unwrap();
+    let quoted = format!("{dir}\" --listen 127.0.0.1:9104");
+    for (flag, args) in [
+        (
+            "--spool",
+            vec!["run", "--device", "10.0.0.5:9100", "--spool", &quoted],
+        ),
+        (
+            "--heartbeat-dir",
+            vec![
+                "run",
+                "--device",
+                "10.0.0.5:9100",
+                "--spool",
+                dir,
+                "--heartbeat-dir",
+                &quoted,
+            ],
+        ),
+        (
+            "--heartbeat-dir",
+            vec![
+                "service",
+                "install",
+                "--device",
+                "10.0.0.5:9100",
+                "--spool",
+                dir,
+                "--heartbeat-dir",
+                &quoted,
+            ],
+        ),
+    ] {
+        let output = tap_command(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains(flag) && err.contains("leave that last backslash out"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}
+
 #[cfg(not(windows))]
 #[test]
 fn the_service_commands_say_they_are_for_windows() {

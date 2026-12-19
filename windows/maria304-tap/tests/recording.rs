@@ -333,6 +333,7 @@ fn the_heartbeat_says_what_the_tap_does() {
     let beat = heartbeat(spool.path()).unwrap();
     assert_eq!(beat["schema_version"], 1);
     assert_eq!(beat["component"], "maria304-tap");
+    assert_eq!(beat["version"], maria304_tap::BUILD_IDENTITY);
     assert_eq!(beat["pid"], std::process::id());
     assert_eq!(beat["listen"], "127.0.0.1:0");
     assert_eq!(beat["listening"], addr.to_string());
@@ -369,6 +370,12 @@ fn the_heartbeat_says_what_the_tap_does() {
     let written = beat["counters"]["records_written"].as_u64().unwrap();
     assert!(written >= 6);
     assert_eq!(written, spool_lines(spool.path()).len() as u64);
+    // The spool says which build recorded it.
+    let lines = spool_lines(spool.path());
+    assert_eq!(
+        events(&lines, "start")[0]["detail"]["version"],
+        maria304_tap::BUILD_IDENTITY
+    );
     // No temporary file is left behind.
     let leftovers: Vec<_> = std::fs::read_dir(spool.path())
         .unwrap()

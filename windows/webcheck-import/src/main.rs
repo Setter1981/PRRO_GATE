@@ -12,6 +12,7 @@ const USAGE: &str = "\
 usage: prro-webcheck-import --gateway <prro.exe> --config <prro.toml> --fn <gateway register>
                             --webcheck-dir <WebCheck folder> --webcheck-fn <register in WebCheck>
                             [--only-inn <tax number>]... [--dry-run]
+       prro-webcheck-import --version
 
   Registers the cashiers of ONE WebCheck register on a gateway register, with the key files
   and key passwords WebCheck holds - nobody types them. Reads only the OPERATORS table of
@@ -31,6 +32,8 @@ usage: prro-webcheck-import --gateway <prro.exe> --config <prro.toml> --fn <gate
   --webcheck-fn   the register's number in WebCheck
   --only-inn      only this cashier (tax number) of that register; repeatable. Without it: all.
   --dry-run       check everything, write nothing, print what would be done
+  --version       which build this is (version+commit, `.dirty` if built from changed
+                  sources, `+unknown` if built outside git) and the target it was built for
 
   Exit code: 0 - at least one cashier is (or, dry, would be) on the register; 65 - nobody
   could be imported; 64 / 65 / 66 - refused before anything was written; 69 - the gateway
@@ -97,6 +100,14 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--version" {
+        println!(
+            "prro-webcheck-import {} ({})",
+            prro_webcheck_import::BUILD_IDENTITY,
+            prro_webcheck_import::BUILD_TARGET
+        );
+        return ExitCode::SUCCESS;
+    }
     let options = match parse(&args) {
         Ok(options) => options,
         Err(message) if message.is_empty() => {

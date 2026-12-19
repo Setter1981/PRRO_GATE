@@ -117,6 +117,13 @@ Output: `windows/webcheck-tee/src/bin/Release/net461/PrroWebCheckTee.dll` (.NET 
 AnyCPU — the framework WebCheck itself targets), and the same sources for an old Windows in
 `…/net40/PrroWebCheckTee.dll` (see **Old Windows** below).
 
+**Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
+in the assembly's informational version — the DLL's *product version* in Explorer's file
+properties, and the heartbeat's `version`: `0.1.0+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.1.0+unknown` when built
+without git or outside a checkout (the build does not fail then). The format every site tool
+shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
+
 Tests (any OS):
 
 ```
@@ -255,6 +262,11 @@ Heartbeat (2026-12-11):
 - `status.ps1`'s heartbeat summary run in Windows PowerShell 5.1 (strict mode) on sample files.
 - **Not verified:** the heartbeat inside a real 1C process — the timer, `MainModule` and the
   registry read of the Windows version there; `File.Replace` racing a reader on Windows.
+
+Build identity (2026-12-18): **not built and not tested at all** — the build server has no .NET
+SDK. `BuildIdentity.targets`, the heartbeat's reading of the informational version and its test
+were written against the SDK's documented targets and the .NET 4.0 API, unrun. CI (`dotnet build`
+of both frameworks, the tests twice) is the first check; on a PC, the DLL's product version.
 
 **Not verified** — has never been run:
 

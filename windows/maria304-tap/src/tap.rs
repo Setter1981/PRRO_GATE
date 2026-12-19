@@ -69,6 +69,9 @@ pub struct Config {
     pub device: String,
     /// Spool files and the heartbeat go here.
     pub spool_dir: PathBuf,
+    /// A second folder the heartbeat is also written to (`--heartbeat-dir`: the companions
+    /// folder the gateway reads); `None`: only the spool folder's.
+    pub heartbeat_dir: Option<PathBuf>,
     pub connect_timeout: Duration,
     /// Test hooks; all off in the program.
     pub hooks: Hooks,
@@ -80,6 +83,7 @@ impl Config {
             listen: DEFAULT_LISTEN.to_owned(),
             device: device.into(),
             spool_dir: spool_dir.into(),
+            heartbeat_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             hooks: Hooks::default(),
         }
@@ -283,9 +287,14 @@ impl Tap {
             listen: config.listen.clone(),
             device: config.device.clone(),
             spool: config.spool_dir.display().to_string(),
+            heartbeat_copy: config
+                .heartbeat_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string()),
         };
         let ticker = Ticker::spawn(
             &config.spool_dir,
+            config.heartbeat_dir.as_deref(),
             identity,
             Arc::clone(&stats),
             config
@@ -297,7 +306,7 @@ impl Tap {
             0,
             "start",
             json!({
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_IDENTITY,
                 "pid": std::process::id(),
                 "listen": config.listen,
                 "device": config.device,

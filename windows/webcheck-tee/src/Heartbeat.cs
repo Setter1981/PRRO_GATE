@@ -411,8 +411,7 @@ namespace PrroWebCheckTee
             string version = null;
             try
             {
-                Version v = typeof(Heartbeat).Assembly.GetName().Version;
-                version = v.ToString(3);
+                version = BuildIdentity();
             }
             catch
             {
@@ -427,6 +426,27 @@ namespace PrroWebCheckTee
             identity = sb.ToString();
             Volatile.Write(ref _identity, identity);
             return identity;
+        }
+
+        /// <summary>
+        /// Which build this is: the assembly's informational version, which BuildIdentity.targets
+        /// sets to `version+commit` (`0.1.0+16706dfe`, `.dirty` after it, or `0.1.0+unknown` when
+        /// git could not say) — the format every site tool shares. At most 64 characters (what the
+        /// reader keeps). .NET 4.0 API only (`GetCustomAttributes(Type, bool)`).
+        /// </summary>
+        internal static string BuildIdentity()
+        {
+            System.Reflection.Assembly assembly = typeof(Heartbeat).Assembly;
+            object[] attributes = assembly.GetCustomAttributes(
+                typeof(System.Reflection.AssemblyInformationalVersionAttribute), false);
+            string identity = attributes.Length > 0
+                ? ((System.Reflection.AssemblyInformationalVersionAttribute)attributes[0]).InformationalVersion
+                : null;
+            if (string.IsNullOrEmpty(identity))
+            {
+                identity = assembly.GetName().Version.ToString(3) + "+unknown";
+            }
+            return identity.Length > 64 ? identity.Substring(0, 64) : identity;
         }
 
         private static int Pid()

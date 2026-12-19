@@ -1,0 +1,70 @@
+<Project>
+
+  <!-- Which build this is, in the assembly's informational version (the heartbeat's "version",
+       the DLL's product version):
+
+         $(Version)+<first 8 hex digits of git rev-parse HEAD>        e.g. 0.1.0+16706dfe
+         … .dirty after it when a tracked file differs from that commit (or git cannot say that
+         none does)                                                    0.1.0+16706dfe.dirty
+         $(Version)+unknown when git cannot say which commit: no git on the build PC, or the
+         sources are not a git checkout (the project file is not tracked by the repository
+         git finds)                                                    0.1.0+unknown
+
+       The format every site tool shares (windows/maria304-tap/build.rs and its identical copies
+       in windows/maria304-mirror and windows/webcheck-import). Keep them in step.
+
+       Builds without git: a command that cannot run only gives "unknown" — never a warning or
+       an error. Only exit codes and git's standard output are used (standard error goes to the
+       null device); git's output is never put inside a condition's text. -->
+
+  <PropertyGroup>
+    <!-- The SDK would append the full commit id itself (`+<40 hex>`): ours replaces it. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <_PrroNull Condition="'$(OS)' == 'Windows_NT'">nul</_PrroNull>
+    <_PrroNull Condition="'$(OS)' != 'Windows_NT'">/dev/null</_PrroNull>
+  </PropertyGroup>
+
+  <!-- Before GetAssemblyVersion, which fills InformationalVersion only when it is empty. -->
+  <Target Name="PrroBuildIdentity" BeforeTargets="GetAssemblyVersion">
+    <Exec Command="git --no-optional-locks ls-files --error-unmatch &quot;$(MSBuildProjectFile)&quot; 2&gt;$(_PrroNull)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" EchoOff="true" IgnoreExitCode="true"
+          ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low"
+          IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ExitCode" PropertyName="_PrroTrackedExit" />
+    </Exec>
+    <Exec Condition="'$(_PrroTrackedExit)' == '0'"
+          Command="git --no-optional-locks rev-parse HEAD 2&gt;$(_PrroNull)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" EchoOff="true" IgnoreExitCode="true"
+          ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low"
+          IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_PrroHeadOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="_PrroHeadExit" />
+    </Exec>
+    <PropertyGroup>
+      <_PrroHead Condition="'$(_PrroHeadExit)' == '0'">$(_PrroHeadOutput.Trim().ToLowerInvariant())</_PrroHead>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(_PrroHead)' != ''">
+      <_PrroHeadOk>$([System.Text.RegularExpressions.Regex]::IsMatch('$(_PrroHead)', '^[0-9a-f]{40,64}$'))</_PrroHeadOk>
+    </PropertyGroup>
+    <!-- Untracked files are not counted (as git describe with its "dirty" option does not count
+         them). Only the number of lines is looked at, never their text. An XML comment cannot
+         hold two hyphens in a row, so no command-line option is quoted in these comments. -->
+    <Exec Condition="'$(_PrroHeadOk)' == 'True'"
+          Command="git --no-optional-locks status --porcelain --untracked-files=no 2&gt;$(_PrroNull)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" EchoOff="true" IgnoreExitCode="true"
+          ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low"
+          IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_PrroStatusLine" />
+      <Output TaskParameter="ExitCode" PropertyName="_PrroStatusExit" />
+    </Exec>
+    <PropertyGroup>
+      <_PrroStatusLines>@(_PrroStatusLine->Count())</_PrroStatusLines>
+      <_PrroCommit>unknown</_PrroCommit>
+      <_PrroCommit Condition="'$(_PrroHeadOk)' == 'True'">$(_PrroHead.Substring(0, 8))</_PrroCommit>
+      <_PrroCommit Condition="'$(_PrroHeadOk)' == 'True' and ('$(_PrroStatusExit)' != '0' or '$(_PrroStatusLines)' != '0')">$(_PrroCommit).dirty</_PrroCommit>
+      <InformationalVersion>$(Version)+$(_PrroCommit)</InformationalVersion>
+    </PropertyGroup>
+    <Message Importance="normal" Text="$(MSBuildProjectName): build identity $(InformationalVersion)" />
+  </Target>
+
+</Project>
