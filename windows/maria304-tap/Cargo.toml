@@ -26,13 +26,25 @@ serde_json = "1"
 # (rust/prro/Cargo.toml). Compiled on Windows only.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+# The serial mode's real COM port (src/serial/windows.rs): the Win32 comm API. Not a new crate:
+# this very version is already in the build (windows-service, ctrlc and tempfile depend on it);
+# only the features of the calls used are added. Nothing it calls is newer than Windows Vista.
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Communication",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [lints.rust]
-# `deny`, not `forbid`: the service module allows it for the one unsafe block that
-# `define_windows_service!` expands to. Nothing else in the crate may use it.
+# `deny`, not `forbid`: two Windows-only modules allow it — the service module for the one
+# unsafe block that `define_windows_service!` expands to, and the serial port module for its
+# calls into the Win32 comm API. Nothing else in the crate may use it.
 unsafe_code = "deny"
 
 # Default clippy lints only, with `-D warnings` in CI (as windows/webcheck-mirror).

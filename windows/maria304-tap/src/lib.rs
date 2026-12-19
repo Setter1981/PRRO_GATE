@@ -16,9 +16,15 @@
 //!   and the CRC of either frame are written as `*` in the spool (only there: the device gets
 //!   them as they were).
 //!
-//! Modules: [`tap`] (listener, sessions, forwarding), [`spool`] (the record queue and the
-//! writer thread), [`redact`] (the password scanner), [`heartbeat`] (the status file),
-//! [`frames`] (the OFFLINE reader that turns a spool back into Maria frames), [`stop`].
+//! The register may also be on a COM port: then the vendor's library is pointed at one end of a
+//! pair of virtual ports and the tap relays between the other end and the real port, bytes and
+//! control lines, under the same rules ([`serial`]).
+//!
+//! Modules: [`tap`] (listener, sessions, forwarding), [`serial`] (the serial mode: the relay,
+//! the port behind a trait, the Windows port, an in-memory port for tests), [`spool`] (the
+//! record queue and the writer thread), [`redact`] (the password scanner), [`heartbeat`] (the
+//! status file), [`frames`] (the OFFLINE reader that turns a spool back into Maria frames),
+//! [`stop`].
 
 /// Which build this is: `<package version>+<commit>` (`0.1.0+16706dfe`), `.dirty` after it when
 /// the tree had changes, `<package version>+unknown` when git could not say (`build.rs`). In
@@ -30,6 +36,7 @@ pub const BUILD_TARGET: &str = env!("PRRO_BUILD_TARGET");
 pub mod frames;
 pub mod heartbeat;
 pub mod redact;
+pub mod serial;
 #[cfg(windows)]
 pub mod service_windows;
 pub mod spool;
