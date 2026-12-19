@@ -865,6 +865,35 @@ mod tests {
         assert!(sign_kit(&not_a_key, &manifest, &unended, &mut Vec::new()).is_err());
     }
 
+    /// Only a signature file that is ABSENT is started anew. One that is there and cannot be
+    /// read is an error and is left as it is: taking it for absent would append a line to a
+    /// file nobody looked at — past its sixteen lines, or onto something that is no signature
+    /// file at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_signature_file_that_cannot_be_read_is_not_taken_for_an_absent_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Release::new();
+        let a = key();
+        let ka = r.file("a.key", &a.pkcs8);
+        let (bytes, _) = r.write(&description(), None).unwrap();
+        let manifest = r.file("kit.json", &bytes);
+        // Write-only: it can be appended to and cannot be read.
+        let unreadable = r.file("kit.json.sig", b"hello world\n");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let why = sign_kit(&ka, &manifest, &unreadable, &mut Vec::new()).unwrap_err();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            why.starts_with(&format!("{}: ", unreadable.display())),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&unreadable).unwrap(), b"hello world\n");
+        // And the absent one is created with its one line.
+        let absent = r.path("absent.sig");
+        sign_kit(&ka, &manifest, &absent, &mut Vec::new()).unwrap();
+        assert_eq!(std::fs::read(&absent).unwrap(), signed_by(&[&a], &bytes));
+    }
+
     /// The verifier also refuses a manifest whose signatures are enough but an entry of which
     /// the update service would refuse, and a signature file that is not one.
     #[test]

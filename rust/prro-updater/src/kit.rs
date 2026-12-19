@@ -799,6 +799,8 @@ pub(crate) mod tests {
     /// looked at.
     #[test]
     fn a_manifest_of_exactly_256_kib_is_read_one_byte_more_is_refused() {
+        // The cap as a number, not as the constant asked about itself: 256 KiB (frozen, §15).
+        assert_eq!(MAX_KIT_BYTES, 262_144);
         let (a, b) = (key(), key());
         let root = TrustRoot::rehearsal(vec![a.public, b.public]);
         let mut text = serde_json::to_string(&a_manifest(vec![an_entry()])).unwrap();

@@ -545,6 +545,21 @@ pub(crate) mod tests {
         (t, p)
     }
 
+    /// Only a records folder that is ABSENT means "no records". One that is there and cannot
+    /// be listed — here a file in its place — is an error naming it: taking it for empty
+    /// would show a PC with installed programs as a PC with none, and let `register` write
+    /// beside records it never saw.
+    #[test]
+    fn a_missing_records_folder_is_no_records_an_unlistable_one_is_an_error() {
+        let (_t, state) = real_dir();
+        let dir = state.join(RECORDS_DIR);
+        assert_eq!(record_file_names(&dir), Ok(Vec::new()));
+        std::fs::write(&dir, b"not a folder").unwrap();
+        let why = record_file_names(&dir).unwrap_err();
+        assert!(why.starts_with(&format!("{}: ", dir.display())), "{why}");
+        assert!(read_record_files(&state).is_err());
+    }
+
     pub(crate) fn a_record(id: &str, root: &Path) -> Record {
         Record {
             id: id.into(),
