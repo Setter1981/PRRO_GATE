@@ -17,6 +17,12 @@
 //! ([`UpdateController::install_requested`]): the service then stops through its ordinary
 //! graceful stop and `main` runs [`super::apply::install`].
 //!
+//! "Only by the button" ([`super::auto_install`]): with the client's ban on, the loop still
+//! checks, downloads and stages, but never asks for the install itself — it reads the switch
+//! at every look before it would (`install_when_quiet`), so a change takes
+//! effect without a restart. The operator's `install` does not read it: the same rules as
+//! always, no override.
+//!
 //! Failures of a check (no network, a refused manifest, no space) are recorded and logged and
 //! retried at the next interval; they never touch fiscal work.
 
@@ -29,6 +35,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use super::apply::{Layout, Staged};
+use super::auto_install::{self, AutoInstall};
 use super::decision::{decide, read_ledger, Decision, Snapshot};
 use super::fetch;
 use super::manifest::{verify_manifest, Refusal, Release, Trust, Version};
@@ -100,13 +107,28 @@ pub struct Status {
     /// What the second signature file showed for the release the last check accepted
     /// (`<version>: <result in words>`; design §12.2, release R — reported, decides nothing).
     pub second_signature: Option<String>,
+    /// The automatic-install switch ([`super::auto_install`]); `None` — not read (no database
+    /// to read it from).
+    pub auto_install: Option<AutoInstall>,
 }
 
 impl Status {
+    /// The staged release (`<version> (<urgency>)`) when it waits for the operator: the ban on
+    /// automatic install is on and a release is staged. `None` otherwise.
+    pub fn waiting_for_operator(&self) -> Option<String> {
+        if self.auto_install != Some(AutoInstall::OnRequest) {
+            return None;
+        }
+        match (&self.staged_version, &self.staged_urgency) {
+            (Some(v), Some(u)) => Some(format!("{v} ({u})")),
+            _ => None,
+        }
+    }
+
     /// The lines `prro admin update status` prints.
     pub fn lines(&self) -> Vec<String> {
         let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-        vec![
+        let mut lines = vec![
             format!("running_version={}", self.running_version),
             format!("enabled={}", self.enabled),
             format!("release_key_compiled_in={}", self.trusted_keys),
@@ -124,7 +146,19 @@ impl Status {
             format!("last_check={}", or_dash(&self.last_check)),
             format!("last_result={}", or_dash(&self.last_result)),
             format!("second_signature={}", or_dash(&self.second_signature)),
-        ]
+        ];
+        // "Only by the button": after every line above, which stay as they were.
+        lines.push(format!(
+            "auto_install={}",
+            self.auto_install.map_or("-", AutoInstall::switch)
+        ));
+        if let Some(waiting) = self.waiting_for_operator() {
+            lines.push(format!(
+                "waiting_for_operator={waiting}: installed only on the operator's request \
+                 (prro admin update install, by the same rules)"
+            ));
+        }
+        lines
     }
 }
 
@@ -292,7 +326,16 @@ impl UpdateController {
             second_signature: lock(&self.second_signature)
                 .as_ref()
                 .map(|o| format!("{}: {}", o.version, o.result.in_words())),
+            auto_install: None,
         }
+    }
+
+    /// `status`, with the automatic-install switch read from `pool` (the database it lives in);
+    /// a failed read leaves it `None`.
+    pub async fn status_with_switch(&self, pool: &sqlx::SqlitePool) -> Status {
+        let mut status = self.status();
+        status.auto_install = auto_install::mode(pool).await.ok();
+        status
     }
 
     /// `check`: ask the source, verify, download, stage. `Ok` — what happened, in words. A
@@ -601,12 +644,36 @@ impl UpdateController {
         self.check_now.notify_one();
     }
 
+    /// May the LOOP ask for the install by itself ([`super::auto_install`])? `Err` — why not, in
+    /// words: the ban on automatic install is on (the staged release waits for the operator),
+    /// or the switch cannot be read (the safe side: not by itself — the operator still can).
+    async fn switch_allows(&self) -> Result<(), String> {
+        let Some(pool) = self.audit_pool() else {
+            return Err(
+                "the service is not serving; an update is installed by the running service".into(),
+            );
+        };
+        match auto_install::mode(&pool).await {
+            Ok(AutoInstall::Automatic) => Ok(()),
+            Ok(AutoInstall::OnRequest) => Err(WAITS_FOR_OPERATOR.into()),
+            Err(e) => Err(format!(
+                "not installed by itself: the automatic-install switch could not be read ({e})"
+            )),
+        }
+    }
+
     /// Wait (bounded by `quiet_wait_secs`) for the rules to allow the staged release, then
     /// ask for its install. A normal release over an open shift is not waited for: it is
-    /// looked at again at the next check.
+    /// looked at again at the next check. The automatic-install switch is read at EVERY look,
+    /// before the rules: with the ban on — also one switched on while this waits for a quiet
+    /// moment — nothing is asked for; the release waits for the operator.
     async fn install_when_quiet(&self, shutdown: &mut watch::Receiver<bool>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.cfg.quiet_wait_secs);
         loop {
+            if let Err(withheld) = self.switch_allows().await {
+                self.record(&withheld);
+                return;
+            }
             match self.evaluate().await {
                 Ok(Some((_, Decision::InstallNow))) => {
                     if let Err(e) = self.install().await {
@@ -696,6 +763,12 @@ impl UpdateController {
     }
 }
 
+/// What the loop records when the ban on automatic install keeps it from asking for the install
+/// of the staged release.
+pub const WAITS_FOR_OPERATOR: &str = "automatic install is off: the staged release waits for \
+     the operator — `prro admin update install` (or the admin page's button) installs it when \
+     the rules allow";
+
 /// The one-line answer of a check that does not take a failed package again: which release,
 /// why, and how to try it once more.
 fn not_retried(failed: &state::FailedPackage) -> String {
@@ -739,12 +812,16 @@ pub enum UpdateRequest {
     /// `check --retry-failed` ([`UpdateController::check_retrying_failed`]).
     CheckRetryFailed,
     Install,
+    /// `auto on` — the gateway installs a staged release by itself ([`super::auto_install`]).
+    AutoOn,
+    /// `auto off` — only on the operator's request.
+    AutoOff,
 }
 
 impl UpdateRequest {
     /// Parse a request body: exactly `{"command": "status" | "check" | "check-retry-failed"
-    /// | "install"}` — any other field is refused (serde ignores extra fields beside an
-    /// internally tagged unit variant, so it is checked here).
+    /// | "install" | "auto-on" | "auto-off"}` — any other field is refused (serde ignores
+    /// extra fields beside an internally tagged unit variant, so it is checked here).
     pub fn from_body(body: &[u8]) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_slice(body).ok()?;
         if value.as_object().map(serde_json::Map::len) != Some(1) {
@@ -759,8 +836,27 @@ impl UpdateRequest {
             UpdateRequest::Check => "update check",
             UpdateRequest::CheckRetryFailed => "update check --retry-failed",
             UpdateRequest::Install => "update install",
+            UpdateRequest::AutoOn => "update auto on",
+            UpdateRequest::AutoOff => "update auto off",
         }
     }
+}
+
+/// `auto on|off` in the service: [`auto_install::set`] on the service's own database (the one
+/// its loop reads), audited as the command line's.
+async fn answer_switch(
+    controller: &UpdateController,
+    to: AutoInstall,
+) -> Result<auto_install::Set, (i32, String)> {
+    let Some(pool) = controller.audit_pool() else {
+        return Err((
+            69,
+            "the service is not serving; nothing was changed".to_string(),
+        ));
+    };
+    auto_install::set(&pool, to, auto_install::VIA_CLI)
+        .await
+        .map_err(|e| (70, format!("database: {e}; nothing was changed")))
 }
 
 /// Run an operator's update command in the service — what the command line prints and its
@@ -781,7 +877,18 @@ pub async fn answer(
         stderr: vec![format!("prro admin {}: {line}", request.command())],
     };
     let report = match request {
-        UpdateRequest::Status => done(controller.status().lines()),
+        UpdateRequest::Status => match controller.audit_pool() {
+            Some(pool) => done(controller.status_with_switch(&pool).await.lines()),
+            None => done(controller.status().lines()),
+        },
+        UpdateRequest::AutoOn => match answer_switch(controller, AutoInstall::Automatic).await {
+            Ok(set) => done(vec![set.line()]),
+            Err((code, line)) => refused(code, line),
+        },
+        UpdateRequest::AutoOff => match answer_switch(controller, AutoInstall::OnRequest).await {
+            Ok(set) => done(vec![set.line()]),
+            Err((code, line)) => refused(code, line),
+        },
         UpdateRequest::Check => match controller.check().await {
             Ok(line) => done(vec![format!("UPDATE_CHECK OK {line}")]),
             Err(line) => refused(69, line),
@@ -811,8 +918,9 @@ pub async fn answer(
 }
 
 /// `prro admin update …`: through the running service's control channel; with the service
-/// stopped only `status` answers (from the state file) — an update is checked and installed
-/// by the running service.
+/// stopped only `status` (from the state file and the switch in the database) and `auto on|off`
+/// (on the database directly, [`auto_install::set_stopped`]) answer — an update is checked and
+/// installed by the running service.
 pub async fn run_command(
     config_path: &std::path::Path,
     request: UpdateRequest,
@@ -824,6 +932,14 @@ pub async fn run_command(
         exit_code: code,
         stdout: Vec::new(),
         stderr: vec![format!("prro admin {command}: {line}")],
+    };
+    let switch_report = |result: Result<auto_install::Set, String>| match result {
+        Ok(set) => ActionReport {
+            exit_code: 0,
+            stdout: vec![set.line()],
+            stderr: Vec::new(),
+        },
+        Err(e) => failed(70, format!("{e}; nothing was changed")),
     };
     let cfg = match std::fs::read_to_string(config_path)
         .map_err(|e| e.to_string())
@@ -842,13 +958,22 @@ pub async fn run_command(
         }
         Ok(_) => match request {
             UpdateRequest::Status => match Layout::for_running_program(&cfg) {
-                Ok(layout) => ActionReport {
-                    exit_code: 0,
-                    stdout: offline_status(&cfg, &layout).lines(),
-                    stderr: Vec::new(),
-                },
+                Ok(layout) => {
+                    let switch = auto_install::mode_of_stopped(&cfg.database.db_path).await;
+                    ActionReport {
+                        exit_code: 0,
+                        stdout: offline_status(&cfg, &layout, switch).lines(),
+                        stderr: Vec::new(),
+                    }
+                }
                 Err(e) => failed(70, format!("the program's own path: {e}")),
             },
+            UpdateRequest::AutoOn => {
+                switch_report(auto_install::set_stopped(&cfg, AutoInstall::Automatic).await)
+            }
+            UpdateRequest::AutoOff => {
+                switch_report(auto_install::set_stopped(&cfg, AutoInstall::OnRequest).await)
+            }
             _ => failed(
                 69,
                 "the service is not running: an update is checked and installed by the running \
@@ -914,8 +1039,13 @@ pub async fn run_resolve(
     }
 }
 
-/// `status` with the service stopped: the state file and the config, nothing else.
-pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status {
+/// `status` with the service stopped: the state file, the config, and the automatic-install
+/// switch as the caller read it from the database (`None` — not read).
+pub fn offline_status(
+    cfg: &crate::config::AppConfig,
+    layout: &Layout,
+    auto_install: Option<AutoInstall>,
+) -> Status {
     let st = state::load(&layout.state_file()).ok().flatten();
     Status {
         running_version: super::RUNNING_VERSION.to_string(),
@@ -937,6 +1067,7 @@ pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status
         last_check: None,
         last_result: Some("the service is not running".into()),
         second_signature: None,
+        auto_install,
     }
 }
 
@@ -1099,6 +1230,14 @@ mod tests {
     async fn attach(c: &UpdateController, s: Snapshot) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         c.attach(Arc::new(Fixed(s)), pool);
+    }
+
+    /// [`attach`] with the controller's own migrated database (`layout.db_path`) — what the loop
+    /// reads the automatic-install switch from. Returns the pool.
+    async fn attach_migrated(c: &UpdateController, s: Snapshot) -> sqlx::SqlitePool {
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(Arc::new(Fixed(s)), pool.clone());
+        pool
     }
 
     fn open_shift() -> Snapshot {
@@ -1274,7 +1413,9 @@ mod tests {
     #[tokio::test]
     async fn the_loop_waits_for_quiet_then_installs() {
         let (_dir, c) = controller(false);
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        // A migrated database: the loop reads the automatic-install switch from it (no row —
+        // automatic).
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
         c.attach(
             Arc::new(BusyFor(std::sync::atomic::AtomicUsize::new(2))),
             pool,
@@ -1357,7 +1498,7 @@ mod tests {
     async fn the_loop_asks_for_the_install_of_a_staged_release_once() {
         // Updates off: each check refuses at once, without the network.
         let (_dir, c) = controller(false);
-        attach(&c, Snapshot::default()).await;
+        attach_migrated(&c, Snapshot::default()).await;
         c.set_staged(Some(staged(Urgency::Urgent)));
         let (stop, rx) = watch::channel(false);
         c.check_soon();
@@ -1544,7 +1685,7 @@ mod tests {
             db_path: dir.path().join("m.db"),
             secure_db_path: dir.path().join("s.db"),
         };
-        let lines = offline_status(&cfg, &layout).lines();
+        let lines = offline_status(&cfg, &layout, None).lines();
         assert!(
             lines
                 .iter()
@@ -1874,7 +2015,7 @@ mod tests {
              secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
-        let shown = offline_status(&cfg, c.layout())
+        let shown = offline_status(&cfg, c.layout(), None)
             .failed_package
             .unwrap_or_default();
         assert!(shown.starts_with("0.2.0 "), "{shown}");
@@ -2297,6 +2438,567 @@ mod tests {
             .status()
             .lines()
             .contains(&"second_signature=-".to_string()));
+    }
+
+    // ─── "only by the button" (`auto_install`): with the client's ban on, the loop never
+    // installs; the operator's `install` keeps its rules. ───
+
+    /// Ban the loop's own install in `pool` (as the command line would).
+    async fn ban(pool: &sqlx::SqlitePool) {
+        let set = auto_install::set(pool, AutoInstall::OnRequest, auto_install::VIA_CLI)
+            .await
+            .unwrap();
+        assert!(
+            matches!(set, auto_install::Set::Changed { .. }),
+            "{set:?}"
+        );
+    }
+
+    /// Wait until the loop has looked at the staged release — it recorded either that it waits
+    /// for the operator or that it asked for the install — and return what it recorded.
+    async fn the_loops_look(c: &UpdateController) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let last = c.status().last_result.unwrap_or_default();
+            if last == WAITS_FOR_OPERATOR || last.starts_with("installing ") {
+                return last;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loop did not look: {last}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Run the loop over a staged release of `urgency`, the ban ON, the service's probe `probe`;
+    /// return what the loop recorded. Updates are off in the config: each check refuses at once,
+    /// without the network, and the loop goes on to the staged release.
+    async fn banned_loop(urgency: Urgency, probe: Arc<dyn QuietProbe>) -> String {
+        let (_dir, c) = controller(false);
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(probe, pool.clone());
+        ban(&pool).await;
+        c.set_staged(Some(staged(urgency)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let look = the_loops_look(&c).await;
+        let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
+        assert!(asked.is_err(), "{urgency:?}: the loop asked for the install");
+        assert!(c.take_install_request().is_none(), "{urgency:?}");
+        // Still staged, and shown as waiting for the operator.
+        let status = c.status_with_switch(&pool).await;
+        assert_eq!(status.staged_version.as_deref(), Some("9.0.0"));
+        assert_eq!(
+            status.waiting_for_operator(),
+            Some(format!("9.0.0 ({})", urgency.as_str()))
+        );
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+        look
+    }
+
+    /// The ban on: a NORMAL release, nothing in flight and no shift open (the rules would
+    /// install it now) — the loop does not ask for its install; it says it waits for the
+    /// operator.
+    #[tokio::test]
+    async fn with_the_ban_on_the_loop_never_installs_a_normal_release() {
+        let quiet = Snapshot::default();
+        assert_eq!(decide(Urgency::Normal, &quiet), Decision::InstallNow);
+        let look = banned_loop(Urgency::Normal, Arc::new(Fixed(quiet))).await;
+        assert_eq!(look, WAITS_FOR_OPERATOR);
+    }
+
+    /// The ban on: an URGENT release, a shift open, nothing in flight (the rules would install
+    /// it now) — not installed.
+    #[tokio::test]
+    async fn with_the_ban_on_the_loop_never_installs_an_urgent_release() {
+        let shift_open = open_shift();
+        assert_eq!(decide(Urgency::Urgent, &shift_open), Decision::InstallNow);
+        let look = banned_loop(Urgency::Urgent, Arc::new(Fixed(shift_open))).await;
+        assert_eq!(look, WAITS_FOR_OPERATOR);
+    }
+
+    /// The ban on: work in flight for the first looks, then a quiet moment (the loop without
+    /// the ban waits for it and installs — `the_loop_waits_for_quiet_then_installs`) — not
+    /// installed.
+    #[tokio::test]
+    async fn with_the_ban_on_the_loop_never_installs_at_a_quiet_moment() {
+        let look = banned_loop(
+            Urgency::Urgent,
+            Arc::new(BusyFor(std::sync::atomic::AtomicUsize::new(2))),
+        )
+        .await;
+        assert_eq!(look, WAITS_FOR_OPERATOR);
+    }
+
+    /// Busy until the test lets it be quiet; counts its looks.
+    struct BusyUntil {
+        busy: AtomicBool,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl QuietProbe for BusyUntil {
+        async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            Ok(Snapshot {
+                documents_in_flight: u64::from(self.busy.load(Ordering::SeqCst)),
+                ..Snapshot::default()
+            })
+        }
+    }
+
+    /// The switch is read when the loop is about to install, not once: the loop waits for a
+    /// quiet moment (no ban yet), the ban is switched ON meanwhile, then it becomes quiet —
+    /// nothing is installed.
+    #[tokio::test]
+    async fn a_ban_switched_on_while_the_loop_waits_for_quiet_holds() {
+        let (_dir, c) = controller(false);
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        let probe = Arc::new(BusyUntil {
+            busy: AtomicBool::new(true),
+            looks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        c.attach(probe.clone(), pool.clone());
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while probe.looks.load(Ordering::SeqCst) < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "the loop never looked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ban(&pool).await;
+        probe.busy.store(false, Ordering::SeqCst);
+        assert_eq!(the_loops_look(&c).await, WAITS_FOR_OPERATOR);
+        let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
+        assert!(asked.is_err(), "installed over the ban");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// A switch the loop cannot read withholds the loop's install (the safe side), and says why.
+    #[tokio::test]
+    async fn a_switch_that_cannot_be_read_withholds_the_loops_install() {
+        let (_dir, c) = controller(false);
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        sqlx::query("DROP TABLE gateway_meta")
+            .execute(&pool)
+            .await
+            .unwrap();
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let last = loop {
+            let last = c.status().last_result.unwrap_or_default();
+            if last.starts_with("not installed by itself") || last.starts_with("installing ") {
+                break last;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no look: {last}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            last.starts_with(
+                "not installed by itself: the automatic-install switch could not be read"
+            ),
+            "{last}"
+        );
+        assert!(c.take_install_request().is_none());
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The operator's `install` with the ban on goes through exactly the decision it always
+    /// did: allowed where the rules allow (installed), refused where they refuse (an open shift
+    /// for a normal release, anything in flight) — the same table as
+    /// `the_operators_install_uses_the_same_decision`, through `install` and the command line's
+    /// `answer` alike.
+    #[tokio::test]
+    async fn the_operators_install_with_the_ban_on_keeps_its_rules() {
+        let (_dir, c) = controller(true);
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        ban(&pool).await;
+        for urgency in [Urgency::Normal, Urgency::Urgent] {
+            for shift in [false, true] {
+                for (writes, docs, actions) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+                    let snapshot = Snapshot {
+                        write_paths_running: writes,
+                        documents_in_flight: docs,
+                        operator_actions_running: actions,
+                        unclosed_shifts: if shift {
+                            open_shift().unclosed_shifts
+                        } else {
+                            vec![]
+                        },
+                        ..Snapshot::default()
+                    };
+                    let allowed = decide(urgency, &snapshot) == Decision::InstallNow;
+                    c.attach(Arc::new(Fixed(snapshot.clone())), pool.clone());
+                    c.set_staged(Some(staged(urgency)));
+                    let answer_now = c.install().await;
+                    assert_eq!(
+                        answer_now.is_ok(),
+                        allowed,
+                        "{urgency:?} {snapshot:?}: {answer_now:?}"
+                    );
+                    assert_eq!(c.take_install_request().is_some(), allowed);
+                    let cli = answer(&c, UpdateRequest::Install).await;
+                    assert_eq!(
+                        cli.exit_code,
+                        if allowed { 0 } else { 75 },
+                        "{urgency:?} {snapshot:?}: {cli:?}"
+                    );
+                    assert_eq!(c.take_install_request().is_some(), allowed);
+                }
+            }
+        }
+        // The ban is still on: the operator's installs did not touch it.
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::OnRequest
+        );
+    }
+
+    /// Lifting the ban lets the loop install the release that waited, at its next look.
+    #[tokio::test]
+    async fn lifting_the_ban_lets_the_loop_install_the_waiting_release() {
+        let (_dir, c) = controller(false);
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        ban(&pool).await;
+        c.set_staged(Some(staged(Urgency::Normal)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        assert_eq!(the_loops_look(&c).await, WAITS_FOR_OPERATOR);
+        assert!(c.take_install_request().is_none());
+
+        let lifted = answer(&c, UpdateRequest::AutoOn).await;
+        assert_eq!(lifted.exit_code, 0, "{lifted:?}");
+        c.check_soon();
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("the waiting release is installed once the ban is lifted");
+        let asked = c.take_install_request().expect("asked for");
+        assert_eq!(asked.release.version.to_string(), "9.0.0");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The switch lives in the database: a new controller over the same database (a restart of
+    /// the gateway) finds the ban on, shows it, and its loop does not install.
+    #[tokio::test]
+    async fn the_ban_survives_a_restart() {
+        let (dir, first) = controller(false);
+        let pool = attach_migrated(&first, Snapshot::default()).await;
+        ban(&pool).await;
+        first.detach();
+        drop(first);
+        pool.close().await;
+
+        let restarted = UpdateController::new(
+            UpdatesCfg::default(),
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::production(),
+            dir.path().join("prro.toml"),
+        );
+        let pool = attach_migrated(&restarted, Snapshot::default()).await;
+        assert_eq!(
+            restarted.status_with_switch(&pool).await.auto_install,
+            Some(AutoInstall::OnRequest)
+        );
+        restarted.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        restarted.check_soon();
+        let looping = restarted.clone().spawn_loop(rx);
+        assert_eq!(the_loops_look(&restarted).await, WAITS_FOR_OPERATOR);
+        assert!(restarted.take_install_request().is_none());
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// No setting at all (a database that never saw the switch) is automatic: the status says
+    /// `on`, and the loop installs as it always did.
+    #[tokio::test]
+    async fn no_setting_is_automatic() {
+        let (_dir, c) = controller(false);
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        let status = c.status_with_switch(&pool).await;
+        assert_eq!(status.auto_install, Some(AutoInstall::Automatic));
+        assert!(status.lines().contains(&"auto_install=on".to_string()));
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        assert!(the_loops_look(&c).await.starts_with("installing 9.0.0"));
+        assert!(c.take_install_request().is_some());
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The `UPDATE_AUTO_INSTALL_SET` rows' payloads, oldest first.
+    async fn switch_rows(pool: &sqlx::SqlitePool) -> Vec<serde_json::Value> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT event_payload_json FROM audit_log \
+             WHERE entity_type = 'update' AND event_type = ? ORDER BY audit_id",
+        )
+        .bind(events::AUTO_INSTALL_SET)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    /// The command line in the service (`answer`, what the control channel runs): `auto off`
+    /// moves the switch and writes ONE audit row (entrance `cli`); the same again says so and
+    /// writes none; `auto on` moves it back. The request bodies are `{"command":"auto-on"}` /
+    /// `{"command":"auto-off"}`, nothing more.
+    #[tokio::test]
+    async fn the_command_lines_auto_moves_the_switch_in_the_service() {
+        let (_dir, c) = controller(true);
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        let off = answer(&c, UpdateRequest::AutoOff).await;
+        assert_eq!(off.exit_code, 0, "{off:?}");
+        assert_eq!(off.stdout.len(), 1, "{off:?}");
+        assert!(
+            off.stdout[0].starts_with("UPDATE_AUTO_INSTALL OK off (was on): "),
+            "{off:?}"
+        );
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::OnRequest
+        );
+        assert_eq!(
+            switch_rows(&pool).await,
+            vec![serde_json::json!({ "from": "on", "to": "off", "via": "cli" })]
+        );
+        let again = answer(&c, UpdateRequest::AutoOff).await;
+        assert_eq!(again.exit_code, 0, "{again:?}");
+        assert_eq!(
+            again.stdout,
+            vec!["UPDATE_AUTO_INSTALL OK already off: nothing changed".to_string()]
+        );
+        assert_eq!(switch_rows(&pool).await.len(), 1);
+        let status = answer(&c, UpdateRequest::Status).await;
+        assert!(
+            status.stdout.contains(&"auto_install=off".to_string()),
+            "{status:?}"
+        );
+        let on = answer(&c, UpdateRequest::AutoOn).await;
+        assert!(
+            on.stdout[0].starts_with("UPDATE_AUTO_INSTALL OK on (was off): "),
+            "{on:?}"
+        );
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::Automatic
+        );
+        assert_eq!(switch_rows(&pool).await.len(), 2);
+
+        for (request, body, command) in [
+            (UpdateRequest::AutoOn, r#"{"command":"auto-on"}"#, "update auto on"),
+            (
+                UpdateRequest::AutoOff,
+                r#"{"command":"auto-off"}"#,
+                "update auto off",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), body);
+            assert_eq!(UpdateRequest::from_body(body.as_bytes()), Some(request));
+            assert_eq!(request.command(), command);
+        }
+        assert_eq!(
+            UpdateRequest::from_body(br#"{"command":"auto-off","auto_install":true}"#),
+            None
+        );
+        // A service that is not serving (no database attached) changes nothing.
+        c.detach();
+        let detached = answer(&c, UpdateRequest::AutoOff).await;
+        assert_eq!(detached.exit_code, 69, "{detached:?}");
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::Automatic
+        );
+    }
+
+    /// The command line with the service STOPPED (`run_command`): `auto off` is set in the
+    /// database itself — the same implementation, the same audit row — and `status` reads it.
+    #[tokio::test]
+    async fn the_command_lines_auto_with_the_service_stopped_sets_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("prro.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = '{}'\n\
+                 secure_db_path = '{}'\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+                dir.path().join("m.db").display(),
+                dir.path().join("s.db").display()
+            ),
+        )
+        .unwrap();
+        // Never started: no database yet — `status` cannot read the switch, and says so.
+        let before = run_command(&config, UpdateRequest::Status).await;
+        assert_eq!(before.exit_code, 0, "{before:?}");
+        assert!(
+            before.stdout.contains(&"auto_install=-".to_string()),
+            "{before:?}"
+        );
+        let off = run_command(&config, UpdateRequest::AutoOff).await;
+        assert_eq!(off.exit_code, 0, "{off:?}");
+        assert!(
+            off.stdout[0].starts_with("UPDATE_AUTO_INSTALL OK off (was on): "),
+            "{off:?}"
+        );
+        let again = run_command(&config, UpdateRequest::AutoOff).await;
+        assert_eq!(
+            again.stdout,
+            vec!["UPDATE_AUTO_INSTALL OK already off: nothing changed".to_string()]
+        );
+        let status = run_command(&config, UpdateRequest::Status).await;
+        assert_eq!(status.exit_code, 0, "{status:?}");
+        assert!(
+            status.stdout.contains(&"auto_install=off".to_string()),
+            "{status:?}"
+        );
+        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::OnRequest
+        );
+        assert_eq!(
+            switch_rows(&pool).await,
+            vec![serde_json::json!({ "from": "on", "to": "off", "via": "cli" })]
+        );
+        pool.close().await;
+        let on = run_command(&config, UpdateRequest::AutoOn).await;
+        assert!(
+            on.stdout[0].starts_with("UPDATE_AUTO_INSTALL OK on (was off): "),
+            "{on:?}"
+        );
+        let status = run_command(&config, UpdateRequest::Status).await;
+        assert!(
+            status.stdout.contains(&"auto_install=on".to_string()),
+            "{status:?}"
+        );
+    }
+
+    /// A manifest cannot move the switch: a signed release whose manifest carries extra members
+    /// (`"auto_install": true`, `"install": "now"`) is staged as usual — and, the ban on, NOT
+    /// installed by the loop; the switch and its audit trail are as the operator left them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_cannot_switch_the_ban_off() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        ban(&pool).await;
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&published_manifest("0.2.0", b"package two")).unwrap();
+        manifest["auto_install"] = serde_json::json!(true);
+        manifest["install"] = serde_json::json!("now");
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = crate::update::manifest::sign_manifest(&pkcs8, &bytes).unwrap();
+        for (p, b) in [
+            ("/rel/manifest.json", bytes.clone()),
+            ("/rel/manifest.json.sig", sig.into_bytes()),
+            ("/rel/pkg-0.2.0", b"package two".to_vec()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b))
+                .mount(&server)
+                .await;
+        }
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        assert_eq!(the_loops_look(&c).await, WAITS_FOR_OPERATOR);
+        assert_eq!(c.staged().expect("staged").release.version.to_string(), "0.2.0");
+        let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
+        assert!(asked.is_err(), "a manifest switched the ban off");
+        assert_eq!(
+            auto_install::mode(&pool).await.unwrap(),
+            AutoInstall::OnRequest
+        );
+        assert_eq!(
+            crate::problems::store::meta_get(&pool, auto_install::META_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("off")
+        );
+        assert_eq!(switch_rows(&pool).await.len(), 1, "only the operator's own");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The status lines in both modes: the lines of before, in their order and wording, then
+    /// `auto_install=on|off`; with the ban on and a release staged, one more line saying it
+    /// waits for the operator. Unknown (not read): `auto_install=-`.
+    #[test]
+    fn the_status_lines_name_the_mode_and_what_waits() {
+        let (_dir, c) = controller(true);
+        let before = c.status().lines();
+        assert_eq!(before.len(), 12, "{before:?}");
+        assert_eq!(before[10], "second_signature=-");
+        assert_eq!(before[11], "auto_install=-");
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let base = c.status();
+        let with = |mode: Option<AutoInstall>| Status {
+            auto_install: mode,
+            ..base.clone()
+        };
+        let automatic = with(Some(AutoInstall::Automatic)).lines();
+        assert_eq!(automatic[..11], base.lines()[..11]);
+        assert_eq!(automatic[4], "staged=9.0.0 (urgent)");
+        assert_eq!(automatic[11..], ["auto_install=on".to_string()]);
+        assert_eq!(with(Some(AutoInstall::Automatic)).waiting_for_operator(), None);
+        let banned = with(Some(AutoInstall::OnRequest)).lines();
+        assert_eq!(banned[..11], base.lines()[..11]);
+        assert_eq!(
+            banned[11..],
+            [
+                "auto_install=off".to_string(),
+                "waiting_for_operator=9.0.0 (urgent): installed only on the operator's request \
+                 (prro admin update install, by the same rules)"
+                    .to_string()
+            ]
+        );
+        // The ban on, nothing staged: nothing waits.
+        c.set_staged(None);
+        let nothing = Status {
+            auto_install: Some(AutoInstall::OnRequest),
+            ..c.status()
+        };
+        assert_eq!(nothing.waiting_for_operator(), None);
+        assert_eq!(nothing.lines()[11..], ["auto_install=off".to_string()]);
+        // The stopped service's status names the mode it was given.
+        let cfg = crate::config::AppConfig::from_toml(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+             secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        for (mode, line) in [
+            (Some(AutoInstall::Automatic), "auto_install=on"),
+            (Some(AutoInstall::OnRequest), "auto_install=off"),
+            (None, "auto_install=-"),
+        ] {
+            let lines = offline_status(&cfg, c.layout(), mode).lines();
+            assert_eq!(lines.last().map(String::as_str), Some(line), "{lines:?}");
+        }
     }
 
     /// The production trust's root is the compiled-in one (key A alone, two needed): a release

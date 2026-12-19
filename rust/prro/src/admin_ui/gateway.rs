@@ -21,6 +21,7 @@ use crate::config::ListenerKind;
 use crate::db::models::enums::FiscalMode;
 use crate::db::repositories::fiscal_number_config;
 use crate::runtime::environment_guard;
+use crate::update::auto_install::{self, AutoInstall};
 
 /// Only the scheme and the host of an address — `https://cabinet.tax.gov.ua:9443`: no
 /// `user:password@` part, no path, no query.
@@ -357,14 +358,25 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
     body.push_str("</dl></div>");
 
     if let Some(updates) = st.updates() {
-        body.push_str(&update_block(&updates.status(), &sess.csrf, None));
+        let status = updates.status_with_switch(&st.inner.main).await;
+        body.push_str(&update_block(&status, &sess.csrf, None));
     }
 
     signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
 
-/// The self-update block: running version, staged version, state, last result, and the one
-/// button "install now" — the same action as `prro admin update install`.
+/// The automatic-install switch's row: which mode is on (`update::auto_install`).
+fn auto_install_value(mode: Option<AutoInstall>) -> String {
+    match mode {
+        Some(AutoInstall::Automatic) => badge("так — коли правила дозволяють", Tone::Ok),
+        Some(AutoInstall::OnRequest) => badge("ні — лише за командою оператора", Tone::Warn),
+        None => "—".to_string(),
+    }
+}
+
+/// The self-update block: running version, staged version, state, last result, the button
+/// "install now" — the same action as `prro admin update install` — and the switch "only by
+/// the button" — the same as `prro admin update auto on|off`.
 fn update_block(
     s: &crate::update::controller::Status,
     csrf: &str,
@@ -401,6 +413,22 @@ fn update_block(
         "Другий підпис випуску (лише звіт)",
         &dash(&s.second_signature),
     ));
+    // "Only by the button" (`update::auto_install`): after the rows above, which stay as they
+    // were.
+    b.push_str(&row(
+        "Встановлювати оновлення самостійно",
+        &auto_install_value(s.auto_install),
+    ));
+    if let Some(waiting) = s.waiting_for_operator() {
+        b.push_str(&row(
+            "Чекає на оператора",
+            &format!(
+                "<span class=\"mono\">{}</span> — шлюз сам її не встановить; «Встановити зараз» \
+                 встановлює за тими самими правилами",
+                esc(&waiting)
+            ),
+        ));
+    }
     b.push_str("</dl>");
     if s.failed_package.is_some() {
         b.push_str(&format!(
@@ -424,8 +452,85 @@ fn update_block(
             esc(csrf)
         ));
     }
+    let (to, button) = match s.auto_install {
+        Some(AutoInstall::OnRequest) => ("on", "Дозволити шлюзу встановлювати самостійно"),
+        _ => ("off", "Встановлювати лише за командою оператора"),
+    };
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"{AUTO_INSTALL_PATH}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <input type=\"hidden\" name=\"auto\" value=\"{to}\">\
+         <button type=\"submit\">{button}</button></form>\
+         <p class=\"small\">Заборона стосується лише самостійного встановлення: шлюз і далі сам \
+         перевіряє та завантажує оновлення і показує, що чекає. «Встановити зараз» (і команда \
+         <span class=\"mono\">prro admin update install</span>) встановлює за тими самими \
+         правилами, що й завжди.</p>",
+        esc(csrf)
+    ));
     b.push_str("</div>");
     b
+}
+
+/// Where the switch "only by the button" posts.
+pub const AUTO_INSTALL_PATH: &str = "/shliuz/onovlennia/avto";
+
+/// `POST /shliuz/onovlennia/avto` — the switch "only by the button": the same
+/// [`crate::update::auto_install::set`] as `prro admin update auto on|off` (audited with the
+/// admin page's actor; the position already in force changes nothing and says so).
+pub(super) async fn set_auto_install(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let Some(updates) = st.updates().cloned() else {
+        return super::pages::not_found().await;
+    };
+    let to = match form.get("auto").map(String::as_str) {
+        Some("on") => Some(AutoInstall::Automatic),
+        Some("off") => Some(AutoInstall::OnRequest),
+        _ => None,
+    };
+    let answer = match to {
+        None => (
+            Tone::Warn,
+            "Не збережено: форма не вказала, що обрати. Оновіть сторінку.".to_string(),
+        ),
+        Some(to) => {
+            match auto_install::set(&st.inner.main, to, super::AUDIT_ACTOR).await {
+                Ok(auto_install::Set::Changed {
+                    to: AutoInstall::Automatic,
+                    ..
+                }) => (
+                    Tone::Ok,
+                    "Збережено: шлюз сам встановлює оновлення, коли правила дозволяють."
+                        .to_string(),
+                ),
+                Ok(auto_install::Set::Changed { .. }) => (
+                    Tone::Ok,
+                    "Збережено: оновлення встановлюються лише за командою оператора. Шлюз і \
+                     далі сам перевіряє та завантажує їх."
+                        .to_string(),
+                ),
+                Ok(auto_install::Set::Unchanged(_)) => (
+                    Tone::Info,
+                    "Без змін: перемикач уже в цьому положенні.".to_string(),
+                ),
+                Err(e) => (Tone::Bad, format!("Не збережено: збій бази даних: {e}")),
+            }
+        }
+    };
+    let status = updates.status_with_switch(&st.inner.main).await;
+    let body = format!(
+        "<h1>Шлюз</h1>{}",
+        update_block(&status, &sess.csrf, Some((answer.0, &answer.1)))
+    );
+    signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
 
 /// `POST /shliuz/onovlennia` — "install now", through the service's update controller (the
@@ -459,9 +564,10 @@ pub(super) async fn install_update(
         }),
     )
     .await;
+    let status = updates.status_with_switch(&st.inner.main).await;
     let body = format!(
         "<h1>Шлюз</h1>{}",
-        update_block(&updates.status(), &sess.csrf, Some((tone, text)))
+        update_block(&status, &sess.csrf, Some((tone, text)))
     );
     signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
@@ -499,9 +605,10 @@ pub(super) async fn retry_failed_update(
         }),
     )
     .await;
+    let status = updates.status_with_switch(&st.inner.main).await;
     let body = format!(
         "<h1>Шлюз</h1>{}",
-        update_block(&updates.status(), &sess.csrf, Some((tone, text)))
+        update_block(&status, &sess.csrf, Some((tone, text)))
     );
     signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }

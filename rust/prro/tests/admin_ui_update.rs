@@ -23,6 +23,7 @@ use prro::services::time_budget::SystemClock;
 use prro::update::apply::{Layout, Staged};
 use prro::update::controller::{answer, QuietProbe, UpdateController, UpdateRequest};
 use prro::update::decision::{decide, Decision, Snapshot};
+use prro::update::auto_install::AutoInstall;
 use prro::update::state::{self, Phase, UpdateState, STATE_SCHEMA_VERSION};
 use prro::update::{Release, Trust, Urgency, Version, RUNNING_VERSION};
 use sqlx::SqlitePool;
@@ -652,6 +653,238 @@ async fn the_retry_button_takes_a_failed_package_once_more() {
     assert_eq!(rows[0]["command"], "update check --retry-failed");
     assert_eq!(rows[0]["via"], "admin_ui");
     assert_eq!(rows[0]["ok"], true);
+}
+
+// ─── "only by the button" (`update::auto_install`): the switch in the block ───
+
+const AUTO: &str = "/shliuz/onovlennia/avto";
+const AUTO_FORM: &str = "action=\"/shliuz/onovlennia/avto\"";
+const AUTO_ROW: &str = "Встановлювати оновлення самостійно";
+const WAITS: &str = "Чекає на оператора";
+
+/// The `UPDATE_AUTO_INSTALL_SET` rows: (actor, payload), oldest first.
+async fn switch_rows(main: &SqlitePool) -> Vec<(Option<String>, serde_json::Value)> {
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT actor, event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         AND event_type = ? ORDER BY audit_id",
+    )
+    .bind(prro::update::events::AUTO_INSTALL_SET)
+    .fetch_all(main)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(a, p)| (a, serde_json::from_str(&p).unwrap()))
+        .collect()
+}
+
+async fn switch_now(main: &SqlitePool) -> AutoInstall {
+    prro::update::auto_install::mode(main).await.unwrap()
+}
+
+/// The block names the mode and offers the switch with the session's form token. The switch
+/// (signed in, with the token) bans the loop's install — the command line's own
+/// `auto_install::set`, audited with the page's entrance; the same position again says so and
+/// writes no row; with a release staged the block says it waits for the operator; switched back
+/// it is automatic again. A form that names no position changes nothing.
+#[tokio::test]
+async fn the_auto_install_switch_shows_and_moves_the_mode() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let token = format!("name=\"csrf\" value=\"{}\"", esc(&csrf));
+
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains(&format!("{AUTO_ROW} так — коли правила дозволяють")),
+        "{text}"
+    );
+    assert!(!text.contains(WAITS), "{text}");
+    assert!(r.body.contains(AUTO_FORM), "{}", r.body);
+    assert!(r.body.contains("name=\"auto\" value=\"off\""), "{}", r.body);
+    assert!(r.body.contains(&token), "the switch carries the form token");
+    assert!(
+        text.contains("Встановлювати лише за командою оператора"),
+        "{text}"
+    );
+
+    // Off: saved, shown, audited once with the page's entrance.
+    let r = send(
+        &st.router,
+        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+    )
+    .await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains("Збережено: оновлення встановлюються лише за командою оператора"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{AUTO_ROW} ні — лише за командою оператора")),
+        "{text}"
+    );
+    assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
+    let rows = switch_rows(&st.main).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0.as_deref(), Some("admin_ui"));
+    assert_eq!(
+        rows[0].1,
+        serde_json::json!({ "from": "on", "to": "off", "via": "admin_ui" })
+    );
+
+    // The same again: says so, no second row.
+    let r = send(
+        &st.router,
+        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+    )
+    .await;
+    ok_page(&r);
+    assert!(
+        seen(&r).contains("Без змін: перемикач уже в цьому положенні."),
+        "{}",
+        r.body
+    );
+    assert_eq!(switch_rows(&st.main).await.len(), 1);
+
+    // A release staged: it waits for the operator; the switch now offers "on".
+    st.updates.set_staged(Some(staged(Urgency::Urgent)));
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains(&format!(
+            "{WAITS} 9.4.2 (urgent) — шлюз сам її не встановить"
+        )),
+        "{text}"
+    );
+    assert!(r.body.contains(INSTALL_FORM), "the button is still there");
+    assert!(r.body.contains("name=\"auto\" value=\"on\""), "{}", r.body);
+    assert!(
+        text.contains("Дозволити шлюзу встановлювати самостійно"),
+        "{text}"
+    );
+
+    // A form without a position: nothing moves.
+    for bad in [vec![("csrf", csrf.as_str())], vec![("csrf", csrf.as_str()), ("auto", "1")]] {
+        let r = send(&st.router, post(AUTO, Some(&cookie), &bad)).await;
+        ok_page(&r);
+        assert!(seen(&r).contains("Не збережено"), "{bad:?}: {}", r.body);
+    }
+    assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
+    assert_eq!(switch_rows(&st.main).await.len(), 1);
+
+    // Back on: automatic, nothing shown as waiting.
+    let r = send(
+        &st.router,
+        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "on")]),
+    )
+    .await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains("Збережено: шлюз сам встановлює оновлення, коли правила дозволяють."),
+        "{text}"
+    );
+    assert!(!text.contains(WAITS), "{text}");
+    assert_eq!(switch_now(&st.main).await, AutoInstall::Automatic);
+    let rows = switch_rows(&st.main).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        rows[1].1,
+        serde_json::json!({ "from": "off", "to": "on", "via": "admin_ui" })
+    );
+}
+
+/// The switch needs a session AND the form's token: without either nothing moves and no row is
+/// written; a service without its update controller has no switch at all.
+#[tokio::test]
+async fn the_auto_install_switch_needs_a_session_and_the_forms_token() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(
+        &st.router,
+        post(AUTO, None, &[("csrf", csrf.as_str()), ("auto", "off")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), Some("/login"));
+    for form in [
+        vec![("csrf", "forged-token"), ("auto", "off")],
+        vec![("auto", "off")],
+    ] {
+        let r = send(&st.router, post(AUTO, Some(&cookie), &form)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{form:?}: {}", r.body);
+    }
+    assert_eq!(switch_now(&st.main).await, AutoInstall::Automatic);
+    assert!(switch_rows(&st.main).await.is_empty());
+    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM gateway_meta WHERE key = ?")
+        .bind(prro::update::auto_install::META_KEY)
+        .fetch_optional(&st.main)
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+
+    let without = stand(false, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&without.router).await;
+    let r = send(&without.router, get("/shliuz", Some(&cookie))).await;
+    assert!(!r.body.contains(AUTO_FORM), "{}", r.body);
+    let r = send(
+        &without.router,
+        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert_eq!(switch_now(&without.main).await, AutoInstall::Automatic);
+}
+
+/// With the ban on, "install now" is the operator's request: it installs where the rules allow
+/// and is refused, with the command line's reason, where they refuse.
+#[tokio::test]
+async fn with_the_ban_on_the_install_button_keeps_its_rules() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(
+        &st.router,
+        post(AUTO, Some(&cookie), &[("csrf", csrf.as_str()), ("auto", "off")]),
+    )
+    .await;
+    ok_page(&r);
+    assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
+
+    let open_shift = Snapshot {
+        unclosed_shifts: vec![("4000000001".to_string(), "OPENED".to_string())],
+        ..Snapshot::default()
+    };
+    st.updates
+        .attach(Arc::new(Fixed(open_shift.clone())), st.main.clone());
+    st.updates.set_staged(Some(staged(Urgency::Normal)));
+    let reason = decide(Urgency::Normal, &open_shift)
+        .reason()
+        .expect("a normal release waits for the shift");
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    assert!(r.body.contains(&esc(&reason)), "{}", r.body);
+    assert!(st.updates.take_install_request().is_none());
+
+    st.updates
+        .attach(Arc::new(Fixed(Snapshot::default())), st.main.clone());
+    st.updates.set_staged(Some(staged(Urgency::Normal)));
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    assert!(seen(&r).contains("installing 9.4.2"), "{}", r.body);
+    assert!(st.updates.take_install_request().is_some());
+    assert_eq!(page_installs(&st.main).await, vec![false, true]);
+    // The ban is still on.
+    assert_eq!(switch_now(&st.main).await, AutoInstall::OnRequest);
 }
 
 const SECOND_SIGNATURE: &str = "Другий підпис випуску (лише звіт)";

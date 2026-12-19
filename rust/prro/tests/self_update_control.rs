@@ -164,6 +164,70 @@ async fn the_update_route_refuses_like_the_action_route() {
     assert_eq!(refused, 4);
 }
 
+/// `prro admin update auto on|off` through the channel: the service moves the switch in its
+/// own database (`update::auto_install`, audited with the command line's entrance), `status`
+/// names it, and the same position again changes nothing.
+#[tokio::test]
+async fn the_auto_install_switch_is_answered_by_the_service() {
+    use prro::update::auto_install::{self, AutoInstall};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, router) = stand(dir.path(), true).await;
+    let r = report(
+        &post(&router, Some(KEY), false, r#"{"command":"auto-off"}"#)
+            .await
+            .1,
+    );
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert!(
+        r.stdout[0].starts_with("UPDATE_AUTO_INSTALL OK off (was on): "),
+        "{r:?}"
+    );
+    assert_eq!(
+        auto_install::mode(app.db()).await.unwrap(),
+        AutoInstall::OnRequest
+    );
+    let r = report(
+        &post(&router, Some(KEY), false, r#"{"command":"status"}"#)
+            .await
+            .1,
+    );
+    assert!(r.stdout.iter().any(|l| l == "auto_install=off"), "{r:?}");
+    let r = report(
+        &post(&router, Some(KEY), false, r#"{"command":"auto-off"}"#)
+            .await
+            .1,
+    );
+    assert_eq!(
+        r.stdout,
+        vec!["UPDATE_AUTO_INSTALL OK already off: nothing changed".to_string()]
+    );
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT actor, event_payload_json FROM audit_log WHERE event_type = ?",
+    )
+    .bind(prro::update::events::AUTO_INSTALL_SET)
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0.as_deref(), Some("cli"));
+    // No field rides along with the switch.
+    assert_eq!(
+        post(
+            &router,
+            Some(KEY),
+            false,
+            r#"{"command":"auto-on","via":"manifest"}"#
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        auto_install::mode(app.db()).await.unwrap(),
+        AutoInstall::OnRequest
+    );
+}
+
 #[tokio::test]
 async fn a_service_without_its_controller_says_so() {
     let dir = tempfile::tempdir().unwrap();
