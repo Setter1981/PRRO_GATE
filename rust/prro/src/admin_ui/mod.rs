@@ -401,6 +401,10 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/", get(pages::overview))
         .route("/shliuz", get(gateway::page))
         .route("/shliuz/onovlennia", post(gateway::install_update))
+        .route(
+            "/shliuz/onovlennia/povtor",
+            post(gateway::retry_failed_update),
+        )
         .route("/problemy", get(problems::page))
         .route("/problemy/povidomyty", post(telemetry::user_report))
         .route("/shliuz/telemetriia", post(telemetry::post))

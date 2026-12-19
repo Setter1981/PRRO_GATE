@@ -2,5 +2,6 @@ live-dps	prro	prro	update::state::tests::a_newer_schema_with_more_fields_is_read
 live-dps	prro	prro	update::state::tests::a_state_file_that_cannot_be_read_is_an_error_not_an_absence	false
 live-dps	prro	prro	update::state::tests::an_unreadable_state_file_is_an_error_not_an_absence	false
 live-dps	prro	prro	update::state::tests::terminal_phases	false
+live-dps	prro	prro	update::state::tests::the_failed_package_field_keeps_the_contract	false
 live-dps	prro	prro	update::state::tests::the_state_file_contract_is_frozen	false
 live-dps	prro	prro	update::state::tests::written_atomically_and_read_back	false

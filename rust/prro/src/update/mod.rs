@@ -59,6 +59,9 @@ pub mod events {
     pub const ROLLBACK_REFUSED: &str = "UPDATE_ROLLBACK_REFUSED";
     pub const RESOLVED: &str = "UPDATE_RESOLVED";
     pub const SWAP_REPAIRED: &str = "UPDATE_SWAP_REPAIRED";
+    /// A check did not take again a package that failed its pre-flight or was rolled back
+    /// (once per package per run of the service, not once per check).
+    pub const NOT_RETRIED: &str = "UPDATE_NOT_RETRIED";
 }
 
 /// Write one `audit_log` row of the self-update. Best-effort: an update step stands or falls

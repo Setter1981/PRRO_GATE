@@ -137,10 +137,15 @@ enum UpdateCmd {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Ask the update source now; a newer signed release is downloaded and staged.
+    /// Ask the update source now; a newer signed release is downloaded and staged. A release
+    /// whose package failed its pre-flight or was rolled back is not taken again.
     Check {
         #[arg(long)]
         config: PathBuf,
+        /// Take once more — for one attempt — a release whose package failed its pre-flight or
+        /// was rolled back (without it such a release is not tried again).
+        #[arg(long)]
+        retry_failed: bool,
     },
     /// Install the staged release now, if the rules allow.
     Install {
@@ -1277,8 +1282,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     UpdateCmd::Status { config } => {
                         prro::update::controller::run_command(&config, UpdateRequest::Status).await
                     }
-                    UpdateCmd::Check { config } => {
-                        prro::update::controller::run_command(&config, UpdateRequest::Check).await
+                    UpdateCmd::Check {
+                        config,
+                        retry_failed,
+                    } => {
+                        let request = if retry_failed {
+                            UpdateRequest::CheckRetryFailed
+                        } else {
+                            UpdateRequest::Check
+                        };
+                        prro::update::controller::run_command(&config, request).await
                     }
                     UpdateCmd::Install { config } => {
                         prro::update::controller::run_command(&config, UpdateRequest::Install).await

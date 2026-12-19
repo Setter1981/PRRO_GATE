@@ -20,6 +20,12 @@
 //!   JSON stops the start — fail closed, the operator decides; the phases a previous program
 //!   needs to finish a rollback (`rolling_back`, `rolled_back`, `awaiting_confirmation`,
 //!   `rollback_refused`) are all known to every version from U1 on.
+//!
+//! **Added after U1:** `failed_package` ([`FailedPackage`]) — the package that failed its
+//! pre-flight or was rolled back, so the check does not take it again by itself. Written only
+//! when there is one (a file without it reads as "none", and a file of U1's shape is written
+//! back key for key); every field of it is optional on reading and `why` is open text, so no
+//! content of it can make the state file unreadable. A U1 reader ignores the whole key.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -117,6 +123,61 @@ pub struct UpdateState {
     pub last_result: Option<String>,
     /// When this state was written (UTC, RFC 3339).
     pub updated_at: String,
+    /// ADDED after U1 (module docs): the package this gateway does not install again by
+    /// itself. Set when a package fails its pre-flight or is rolled back; cleared when the
+    /// next install begins (a release with another package — or this one, asked for once more
+    /// by the operator). Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_package: Option<FailedPackage>,
+}
+
+/// Why a package is remembered as failed ([`FailedPackage::why`]). Open text, never a closed
+/// list: a word a later version adds must not make this version's state file unreadable.
+pub mod failure {
+    /// The new program failed its pre-flight; nothing was swapped.
+    pub const PREFLIGHT_FAILED: &str = "preflight_failed";
+    /// The new program was swapped in, did not confirm, and was rolled back.
+    pub const ROLLED_BACK: &str = "rolled_back";
+}
+
+/// A package that failed (state field `failed_package`). Every field defaults when missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FailedPackage {
+    /// The package's SHA-256 (hex, as `package_sha256`): what the check compares.
+    pub package_sha256: String,
+    /// The release it was.
+    pub version: String,
+    /// [`failure`]: `preflight_failed` or `rolled_back`.
+    pub why: String,
+    /// What happened, in words (the reason recorded then).
+    pub detail: String,
+    /// When (UTC, RFC 3339).
+    pub at: String,
+}
+
+impl FailedPackage {
+    /// `why` in words, for the operator.
+    pub fn why_in_words(&self) -> String {
+        match self.why.as_str() {
+            failure::PREFLIGHT_FAILED => "failed its pre-flight".to_string(),
+            failure::ROLLED_BACK => "was rolled back after it did not come up".to_string(),
+            other => format!("failed ({other})"),
+        }
+    }
+
+    /// One line: which release, which package, what happened and when.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} (package SHA-256 {}…) {} at {}",
+            self.version,
+            self.package_sha256
+                .get(..12)
+                .unwrap_or(&self.package_sha256),
+            self.why_in_words(),
+            self.at
+        )
+    }
 }
 
 /// While an update is in one of these phases, a COMMAND that would change the databases is
@@ -263,6 +324,7 @@ mod tests {
             db_restored: false,
             last_result: None,
             updated_at: String::new(),
+            failed_package: None,
         }
     }
 
@@ -383,6 +445,120 @@ mod tests {
             );
             assert_eq!(phase.as_str(), name);
         }
+        // A U1 file carries no failed package, and gets none written into it.
+        assert_eq!(st.failed_package, None);
+    }
+
+    /// GOLDEN FILE — a state file with the field added after U1, `failed_package`, frozen
+    /// like the U1 one: its name, its fields' names and meaning, and the two words of `why`.
+    const GOLDEN_FAILED_PACKAGE: &str = r#"{
+  "schema_version": 1,
+  "phase": "not_installed",
+  "from_version": "0.1.0",
+  "to_version": "0.2.0",
+  "urgency": "urgent",
+  "package": "/s/prro-0.2.0.pkg",
+  "package_sha256": "abababababababababababababababababababababababababababababababab",
+  "issued_at": "2026-12-11T18:00:00Z",
+  "backup_main": "/s/pre-update/main.db",
+  "backup_secure": "/s/pre-update/secure.db",
+  "db_path": "/d/main.db",
+  "secure_db_path": "/d/secure.db",
+  "attempts": 0,
+  "db_restored": false,
+  "last_result": "the new program's pre-flight failed: exit 3",
+  "updated_at": "2026-12-11T18:05:00+00:00",
+  "failed_package": {
+    "package_sha256": "abababababababababababababababababababababababababababababababab",
+    "version": "0.2.0",
+    "why": "preflight_failed",
+    "detail": "the new program's pre-flight failed: exit 3",
+    "at": "2026-12-11T18:05:00+00:00"
+  }
+}"#;
+
+    /// The U1 reader, as it shipped (commit 9414cec2: the same fields, and no
+    /// `deny_unknown_fields`) — the program a rollback may have to finish with.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct ReaderOfU1 {
+        schema_version: u32,
+        phase: Phase,
+        from_version: String,
+        to_version: String,
+        urgency: String,
+        package: Option<PathBuf>,
+        #[serde(default)]
+        package_sha256: Option<String>,
+        #[serde(default)]
+        issued_at: Option<String>,
+        backup_main: Option<PathBuf>,
+        backup_secure: Option<PathBuf>,
+        db_path: PathBuf,
+        secure_db_path: PathBuf,
+        attempts: u32,
+        db_restored: bool,
+        last_result: Option<String>,
+        updated_at: String,
+    }
+
+    /// The field added after U1 keeps the contract: this version reads it and writes it back
+    /// key for key; the U1 reader reads the same file (it ignores the key); a later version's
+    /// additions INSIDE it (a field, a new word for `why`) or a part of it missing never make
+    /// the file unreadable; and `why`'s two words are frozen.
+    #[test]
+    fn the_failed_package_field_keeps_the_contract() {
+        let st: UpdateState = serde_json::from_str(GOLDEN_FAILED_PACKAGE).unwrap();
+        let failed = st.failed_package.clone().expect("the failed package");
+        assert_eq!(failed.package_sha256, "ab".repeat(32));
+        assert_eq!(failed.version, "0.2.0");
+        assert_eq!(failed.why, failure::PREFLIGHT_FAILED);
+        assert_eq!(failed.at, "2026-12-11T18:05:00+00:00");
+        assert_eq!(
+            serde_json::to_value(&st).unwrap(),
+            serde_json::from_str::<serde_json::Value>(GOLDEN_FAILED_PACKAGE).unwrap()
+        );
+        assert_eq!(failure::PREFLIGHT_FAILED, "preflight_failed");
+        assert_eq!(failure::ROLLED_BACK, "rolled_back");
+
+        let old: ReaderOfU1 = serde_json::from_str(GOLDEN_FAILED_PACKAGE).unwrap();
+        assert_eq!(old.phase, Phase::NotInstalled);
+        assert_eq!(old.backup_main, Some("/s/pre-update/main.db".into()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_file_for(&dir.path().join("prro"));
+        let mut later = serde_json::from_str::<serde_json::Value>(GOLDEN_FAILED_PACKAGE).unwrap();
+        later["failed_package"]["a_later_field"] = serde_json::json!([1, 2]);
+        later["failed_package"]["why"] = serde_json::json!("a_reason_from_the_future");
+        std::fs::write(&path, later.to_string()).unwrap();
+        let read = load(&path).unwrap().unwrap().failed_package.unwrap();
+        assert_eq!(read.why, "a_reason_from_the_future");
+        assert_eq!(read.package_sha256, "ab".repeat(32));
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "schema_version": 1, "phase": "rolled_back", "from_version": "0.1.0",
+                "to_version": "0.2.0", "urgency": "urgent", "package": null,
+                "backup_main": null, "backup_secure": null, "db_path": "/d/m.db",
+                "secure_db_path": "/d/s.db", "attempts": 4, "db_restored": true,
+                "last_result": null, "updated_at": "",
+                "failed_package": {"package_sha256": "cd"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let partial = load(&path).unwrap().unwrap().failed_package.unwrap();
+        assert_eq!(partial.package_sha256, "cd");
+        assert_eq!(partial.why, "");
+        // An explicit `null` is no failed package, and is not written back.
+        let mut none = serde_json::from_str::<serde_json::Value>(GOLDEN_U1).unwrap();
+        none["failed_package"] = serde_json::Value::Null;
+        let st: UpdateState = serde_json::from_value(none).unwrap();
+        assert_eq!(st.failed_package, None);
+        assert_eq!(
+            serde_json::to_value(&st).unwrap(),
+            serde_json::from_str::<serde_json::Value>(GOLDEN_U1).unwrap()
+        );
     }
 
     #[test]

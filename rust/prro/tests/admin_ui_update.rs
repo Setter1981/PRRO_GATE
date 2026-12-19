@@ -140,6 +140,7 @@ fn state_file(updates: &UpdateController, phase: Phase, last_result: &str) {
             db_restored: false,
             last_result: Some(last_result.into()),
             updated_at: String::new(),
+            failed_package: None,
         },
     )
     .unwrap();
@@ -467,4 +468,188 @@ async fn a_failed_check_is_on_the_page_without_the_sources_credentials() {
         r.body
     );
     assert!(!r.body.contains(SOURCE_SECRET), "{}", r.body);
+}
+
+const RETRY: &str = "/shliuz/onovlennia/povtor";
+const RETRY_FORM: &str = "action=\"/shliuz/onovlennia/povtor\"";
+const NOT_AGAIN: &str = "Сам не встановлюється знову";
+
+/// Release 9.4.2 of the package `body`, signed with `pkcs8`, served under `/rel/`.
+async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], body: &[u8]) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("pkg");
+    std::fs::write(&pkg, body).unwrap();
+    let manifest = prro::update::manifest::manifest_for_package(
+        &pkg,
+        &prro::update::manifest::ReleaseFacts {
+            version: "9.4.2".parse().unwrap(),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            target: "t".into(),
+            min_from_version: None,
+            notes: String::new(),
+            issued_at: "2026-12-11T18:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let sig = prro::update::manifest::sign_manifest(pkcs8, &bytes).unwrap();
+    for (p, b) in [
+        ("/rel/manifest.json", bytes),
+        ("/rel/manifest.json.sig", sig.into_bytes()),
+        ("/rel/pkg", body.to_vec()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b))
+            .mount(server)
+            .await;
+    }
+}
+
+/// The state file after the package `body` of 9.4.2 failed its pre-flight. Its SHA-256 (hex).
+fn state_file_failed(updates: &UpdateController, body: &[u8]) -> String {
+    let hashed = updates.layout().staging_dir.with_file_name("hashed");
+    std::fs::write(&hashed, body).unwrap();
+    let hash =
+        prro::update::manifest::to_hex(&prro::update::manifest::sha256_file(&hashed).unwrap());
+    state::store(
+        &updates.layout().state_file(),
+        &UpdateState {
+            schema_version: STATE_SCHEMA_VERSION,
+            phase: Phase::NotInstalled,
+            from_version: "0.1.0".into(),
+            to_version: "9.4.2".into(),
+            urgency: "urgent".into(),
+            package: None,
+            package_sha256: Some(hash.clone()),
+            issued_at: Some("2026-12-11T18:00:00Z".into()),
+            backup_main: None,
+            backup_secure: None,
+            db_path: "m.db".into(),
+            secure_db_path: "s.db".into(),
+            attempts: 0,
+            db_restored: false,
+            last_result: Some("the new program's pre-flight failed: exit 3".into()),
+            updated_at: String::new(),
+            failed_package: Some(state::FailedPackage {
+                package_sha256: hash.clone(),
+                version: "9.4.2".into(),
+                why: state::failure::PREFLIGHT_FAILED.into(),
+                detail: "the new program's pre-flight failed: exit 3".into(),
+                at: "2026-12-19T10:00:00+00:00".into(),
+            }),
+        },
+    )
+    .unwrap();
+    hash
+}
+
+async fn package_requests(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/rel/pkg")
+        .count()
+}
+
+/// A release whose package failed: the block names it and offers «Спробувати ще раз» with
+/// the form's token (no such button without one). The button needs a session and the token;
+/// it asks the controller's `check --retry-failed` — the package the ordinary check refuses is
+/// downloaded once more and staged — and is audited as that command.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_retry_button_takes_a_failed_package_once_more() {
+    let server = wiremock::MockServer::start().await;
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    publish(&server, &pkcs8, b"package 9.4.2").await;
+    let st = stand_with(
+        true,
+        UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+            ..UpdatesCfg::default()
+        },
+        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+    )
+    .await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    assert!(!r.body.contains(RETRY_FORM), "no failed package: no retry");
+    assert!(!seen(&r).contains(NOT_AGAIN), "{}", r.body);
+
+    let hash = state_file_failed(&st.updates, b"package 9.4.2");
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains(&format!(
+            "{NOT_AGAIN} 9.4.2 (package SHA-256 {}…) failed its pre-flight",
+            &hash[..12]
+        )),
+        "{text}"
+    );
+    assert!(r.body.contains(RETRY_FORM), "{}", r.body);
+    assert!(
+        r.body
+            .contains(&format!("name=\"csrf\" value=\"{}\"", esc(&csrf))),
+        "the button carries the session's form token"
+    );
+    // The ordinary check refuses it, downloading nothing.
+    let refused = st.updates.check().await.unwrap_err();
+    assert!(refused.contains("not tried again"), "{refused}");
+    assert_eq!(package_requests(&server).await, 0);
+
+    // Not signed in, a forged token, none: nothing is checked.
+    let r = send(&st.router, post(RETRY, None, &[("csrf", csrf.as_str())])).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    for form in [vec![("csrf", "forged-token")], vec![]] {
+        let r = send(&st.router, post(RETRY, Some(&cookie), &form)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{form:?}: {}", r.body);
+    }
+    assert_eq!(package_requests(&server).await, 0);
+    assert!(st.updates.staged().is_none());
+
+    // The signed-in button with its token: downloaded once more and staged.
+    let r = send(
+        &st.router,
+        post(RETRY, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains("9.4.2 (urgent) is downloaded, verified and staged"),
+        "{text}"
+    );
+    assert_eq!(package_requests(&server).await, 1);
+    assert_eq!(
+        st.updates
+            .staged()
+            .expect("staged")
+            .release
+            .version
+            .to_string(),
+        "9.4.2"
+    );
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         AND event_type = ? ORDER BY audit_id",
+    )
+    .bind(prro::operator_actions::OPERATOR_ACTION_EVENT)
+    .fetch_all(&st.main)
+    .await
+    .unwrap();
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["command"], "update check --retry-failed");
+    assert_eq!(rows[0]["via"], "admin_ui");
+    assert_eq!(rows[0]["ok"], true);
 }

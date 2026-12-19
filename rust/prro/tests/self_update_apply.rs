@@ -1216,6 +1216,7 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
                 db_restored: false,
                 last_result: None,
                 updated_at: String::new(),
+                failed_package: None,
             },
         )
         .unwrap();
@@ -1738,4 +1739,504 @@ async fn failed_starts_roll_back_only_past_the_cap() {
     );
     assert_eq!(stand.phase(), Some(Phase::RolledBack));
     assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+}
+
+// ─── a package that failed is not taken again by itself; old backups are pruned ───
+
+/// How often the source was asked for `p`.
+async fn requests_for(server: &wiremock::MockServer, p: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == p)
+        .count()
+}
+
+/// The `update` audit rows of `event` in the database at `db`.
+async fn update_events(db: &Path, event: &str) -> usize {
+    let pool = prro::db::open_pool_no_migrate(db).await.unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE entity_type = 'update' AND event_type = ?",
+    )
+    .bind(event)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    n as usize
+}
+
+/// When a package was remembered as failed.
+fn when(f: &state::FailedPackage) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(&f.at).unwrap_or_else(|e| panic!("{f:?}: {e}"))
+}
+
+/// The files in a folder (none when it is missing).
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Defect: a release whose new program FAILED its pre-flight was taken again at every check —
+/// downloaded, the service stopped, both databases backed up, the pre-flight failed again.
+/// Now the next checks do not take it: no second download, no second stop, no second backup;
+/// the operator's explicit `check --retry-failed` gives it exactly one more attempt (downloaded,
+/// the service stops, backed up, pre-flighted), and when that fails too it is refused again.
+/// The whole service, supervisor on, through the control channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_preflight_is_not_tried_again_until_the_operator_asks() {
+    use prro::update::controller::UpdateRequest;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("var");
+    std::fs::create_dir_all(&data).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("prro");
+    write_exe(&exe, OLD_PROGRAM);
+    let version = prro::update::RUNNING_VERSION;
+    let package = dir.path().join("fails-its-preflight");
+    write_exe(
+        &package,
+        b"#!/bin/sh\n# a new program that fails its pre-flight\nexit 3\n",
+    );
+    let package_bytes = std::fs::read(&package).unwrap();
+    let package_hash = prro::update::manifest::to_hex(&sha256_file(&package).unwrap());
+
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let manifest = prro::update::manifest::manifest_for_package(
+        &package,
+        &prro::update::manifest::ReleaseFacts {
+            version: v(version),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            target: prro::update::BUILD_TARGET.into(),
+            min_from_version: None,
+            notes: String::new(),
+            issued_at: chrono::Utc::now().to_rfc3339(),
+        },
+    )
+    .unwrap();
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let signature = prro::update::manifest::sign_manifest(&pkcs8, &manifest_bytes).unwrap();
+    let server = MockServer::start().await;
+    for (p, body) in [
+        ("/rel/manifest.json", manifest_bytes.clone()),
+        ("/rel/manifest.json.sig", signature.into_bytes()),
+        ("/rel/pkg", package_bytes.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+    }
+    let db = data.join("main.db");
+    let config = dir.path().join("prro.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n\n\
+             [supervisor]\nenabled = true\n\n[supervisor.dps]\nendpoint = \"http://127.0.0.1:9\"\n\n\
+             [updates]\nenabled = true\nmanifest_url = \"{}/rel/manifest.json\"\nrestart = \"exit\"\n",
+            db.display(),
+            data.join("secure.db").display(),
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let layout = Layout::for_program(
+        &AppConfig::from_toml(&std::fs::read_to_string(&config).unwrap()).unwrap(),
+        exe.clone(),
+    );
+    let options = prro::update::serve::ServeOptions {
+        exe: exe.clone(),
+        trust: prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        start_lock_wait: Duration::from_secs(5),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn({
+        let config = config.clone();
+        async move {
+            prro::update::serve::serve_gateway(
+                &config,
+                async move {
+                    let _ = stopped.await;
+                },
+                options,
+            )
+            .await
+        }
+    });
+    let key_file = prro::runtime::control::key_file_path(&db);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !key_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the service did not come up"
+        );
+        assert!(!serving.is_finished(), "the service stopped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |request: UpdateRequest| {
+        let db = db.clone();
+        async move {
+            prro::runtime::control::call_update(&db, request)
+                .await
+                .unwrap()
+        }
+    };
+    // Waits until the install's pre-flight failure number `n` is recorded and the service
+    // serves again (its control channel answers).
+    let serving_again_after = |n: usize| {
+        let db = db.clone();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the service did not serve again after failed pre-flight {n}"
+                );
+                if update_events(&db, "UPDATE_PREFLIGHT_FAILED").await >= n {
+                    if let Ok(status) =
+                        prro::runtime::control::call_update(&db, UpdateRequest::Status).await
+                    {
+                        return status;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+
+    // The first attempt: downloaded, installed, its pre-flight fails, the service serves again.
+    let checked = call(UpdateRequest::Check).await;
+    assert_eq!(checked.exit_code, 0, "{checked:?}");
+    assert_eq!(requests_for(&server, "/rel/pkg").await, 1);
+    let installing = call(UpdateRequest::Install).await;
+    assert_eq!(installing.exit_code, 0, "{installing:?}");
+    let status = serving_again_after(1).await;
+    assert!(
+        status.stdout.iter().any(|l| l == "state=not_installed"),
+        "{status:?}"
+    );
+    assert!(
+        status
+            .stdout
+            .iter()
+            .any(|l| l.starts_with(&format!("failed_package={version} "))),
+        "{status:?}"
+    );
+    let first = state::load(&layout.state_file())
+        .unwrap()
+        .unwrap()
+        .failed_package
+        .expect("the failed package is remembered");
+    assert_eq!(first.package_sha256, package_hash);
+    assert_eq!(first.why, state::failure::PREFLIGHT_FAILED);
+    assert_eq!(
+        files_in(&layout.backups_dir()).len(),
+        2,
+        "one set of backups"
+    );
+    assert_eq!(update_events(&db, "UPDATE_INSTALL_STARTED").await, 1);
+
+    // The next checks: refused before anything is downloaded; one audit row, not one per check.
+    for _ in 0..2 {
+        let refused = call(UpdateRequest::Check).await;
+        assert_eq!(refused.exit_code, 69, "{refused:?}");
+        let line = refused.stderr.join("\n");
+        assert!(line.contains("not tried again"), "{line}");
+        assert!(line.contains("--retry-failed"), "{line}");
+    }
+    assert_eq!(
+        requests_for(&server, "/rel/pkg").await,
+        1,
+        "downloaded again"
+    );
+    assert_eq!(update_events(&db, "UPDATE_NOT_RETRIED").await, 1);
+    // Nothing to install: the service is not stopped, nothing is backed up.
+    let nothing = call(UpdateRequest::Install).await;
+    assert_eq!(nothing.exit_code, 75, "{nothing:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!serving.is_finished(), "the service stopped");
+    assert_eq!(update_events(&db, "UPDATE_INSTALL_STARTED").await, 1);
+    assert_eq!(files_in(&layout.backups_dir()).len(), 2, "backed up again");
+
+    // The operator asks for one more attempt: it is made in full, and fails again.
+    let retried = call(UpdateRequest::CheckRetryFailed).await;
+    assert_eq!(retried.exit_code, 0, "{retried:?}");
+    assert!(
+        retried.stdout.join("\n").contains("once more"),
+        "{retried:?}"
+    );
+    assert_eq!(requests_for(&server, "/rel/pkg").await, 2);
+    let installing = call(UpdateRequest::Install).await;
+    assert_eq!(installing.exit_code, 0, "{installing:?}");
+    serving_again_after(2).await;
+    assert_eq!(update_events(&db, "UPDATE_INSTALL_STARTED").await, 2);
+    assert_eq!(
+        files_in(&layout.backups_dir()).len(),
+        4,
+        "a second set of backups"
+    );
+    let again = state::load(&layout.state_file())
+        .unwrap()
+        .unwrap()
+        .failed_package
+        .expect("remembered again");
+    assert_eq!(again.package_sha256, package_hash);
+    assert!(when(&again) >= when(&first), "{again:?} / {first:?}");
+    // And refused again, as before.
+    let refused = call(UpdateRequest::Check).await;
+    assert_eq!(refused.exit_code, 69, "{refused:?}");
+    assert_eq!(
+        requests_for(&server, "/rel/pkg").await,
+        2,
+        "downloaded again"
+    );
+
+    stop.send(()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(60), serving)
+        .await
+        .expect("the service stops")
+        .unwrap();
+    assert_eq!(ended, Ok(prro::update::serve::AfterServe::Stopped));
+    assert_eq!(std::fs::read(&exe).unwrap(), OLD_PROGRAM);
+}
+
+/// Defect: a release that was rolled back at start was taken again (still newer than the
+/// program put back, its `issued_at` equal) — swap, failed starts, restore, over and over.
+/// Now the rollback remembers its package and the old program's check does not take it:
+/// nothing downloaded or staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_release_is_not_taken_again() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (stand, _) = swapped_stand().await;
+    // Backups of four earlier installs: the rollback that ends prunes them to three of each
+    // database — never the set it restored.
+    let backups = stand.layout.backups_dir();
+    for i in 1..=4 {
+        for kind in ["main", "secure"] {
+            std::fs::write(
+                backups.join(format!(
+                    "pre-update-0.0.{i}-{kind}-2025010{i}-000000-0a1b2c3d.db"
+                )),
+                "an earlier install's backup",
+            )
+            .unwrap();
+        }
+    }
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        assert_eq!(
+            start(&stand).await,
+            Ok(StartAction::ConfirmAfterBoot),
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::RolledBack);
+    let left = files_in(&backups);
+    assert_eq!(left.len(), 6, "{left:?}");
+    for named in [st.backup_main.clone(), st.backup_secure.clone()] {
+        let named = named.expect("the restored set");
+        assert!(named.exists(), "{} was removed", named.display());
+    }
+    let package_hash = prro::update::manifest::to_hex(&sha256_file(&gateway()).unwrap());
+    let failed = st
+        .failed_package
+        .clone()
+        .expect("the rolled-back package is remembered");
+    assert_eq!(failed.package_sha256, package_hash);
+    assert_eq!(failed.why, state::failure::ROLLED_BACK);
+    assert_eq!(failed.version, prro::update::RUNNING_VERSION);
+    // The old program starts as always, and its check is offered the same release again.
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let manifest = prro::update::manifest::manifest_for_package(
+        &gateway(),
+        &prro::update::manifest::ReleaseFacts {
+            version: v(prro::update::RUNNING_VERSION),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            target: prro::update::BUILD_TARGET.into(),
+            min_from_version: None,
+            notes: String::new(),
+            issued_at: st.issued_at.clone().expect("issued_at"),
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let sig = prro::update::manifest::sign_manifest(&pkcs8, &bytes).unwrap();
+    let server = MockServer::start().await;
+    for (p, body) in [
+        ("/rel/manifest.json", bytes),
+        ("/rel/manifest.json.sig", sig.into_bytes()),
+        ("/rel/pkg", b"never asked for".to_vec()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+    }
+    let controller = prro::update::controller::UpdateController::new(
+        prro::config::UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+            ..prro::config::UpdatesCfg::default()
+        },
+        stand.layout.clone(),
+        prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        stand.config.clone(),
+    );
+    let r = controller.check().await.unwrap_err();
+    assert!(r.contains("not tried again"), "{r}");
+    assert!(r.contains("rolled back"), "{r}");
+    assert_eq!(requests_for(&server, "/rel/pkg").await, 0);
+    assert!(controller.staged().is_none());
+}
+
+/// The memory's life: a pre-flight failure remembers the package (hash, release, why, when);
+/// a start keeps it; the same package once more (as the operator's retry installs it) is
+/// remembered again; an install of ANOTHER package forgets it as it begins, and that package,
+/// swapped in and confirmed, leaves nothing remembered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_package_is_remembered_until_another_package_is_installed() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let failed_package = || {
+        state::load(&stand.layout.state_file())
+            .unwrap()
+            .unwrap()
+            .failed_package
+    };
+    let fails = stand.stub("fails", "exit 3");
+    let staged = stand.stage(&fails, version, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(outcome, InstallOutcome::NotInstalled(_)),
+        "{outcome:?}"
+    );
+    let first = failed_package().expect("remembered");
+    assert_eq!(
+        first.package_sha256,
+        prro::update::manifest::to_hex(&staged.release.package_sha256)
+    );
+    assert_eq!(first.version, version);
+    assert_eq!(first.why, state::failure::PREFLIGHT_FAILED);
+    assert!(first.detail.contains("pre-flight failed"), "{first:?}");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&first.at).is_ok(),
+        "{first:?}"
+    );
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(failed_package(), Some(first.clone()), "a start keeps it");
+
+    let staged = stand.stage(&fails, version, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(outcome, InstallOutcome::NotInstalled(_)),
+        "{outcome:?}"
+    );
+    let again = failed_package().expect("remembered again");
+    assert_eq!(again.package_sha256, first.package_sha256);
+    assert!(when(&again) >= when(&first), "{again:?} / {first:?}");
+
+    // Another package: forgotten as its install begins…
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        version,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, version, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), Some(Step::Quiesced)),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Interrupted(Step::Quiesced));
+    assert_eq!(stand.phase(), Some(Phase::Quiescing));
+    assert_eq!(failed_package(), None, "the install that began forgot it");
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    // …and, installed in full and confirmed, nothing is remembered.
+    let staged = stand.stage(&good, version, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    assert_eq!(failed_package(), None);
+    assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
+    let app = stand.boot().await;
+    assert_eq!(apply::confirm(&stand.layout, app.db()).await, Ok(true));
+    close(app).await;
+    assert_eq!(stand.phase(), Some(Phase::Confirmed));
+    assert_eq!(failed_package(), None);
+}
+
+/// Defect: the pre-update backups were never pruned, beside the ledger. Now an install that
+/// ends prunes them to the newest three of each database, and the set the state file names
+/// stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_update_backups_are_pruned_when_an_update_ends() {
+    let stand = Stand::new().await;
+    let fails = stand.stub("fails", "exit 3");
+    for i in 0..5 {
+        // A backup's name carries its time to the second: installs in one second could not
+        // be told apart by age (the set the state names would then be kept beside three
+        // others). Installs are minutes apart in life; here more than a second.
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let staged = stand.stage(&fails, prro::update::RUNNING_VERSION, Urgency::Urgent);
+        let outcome = apply::install(
+            &stand.layout,
+            &staged,
+            &stand.options(Duration::from_secs(30), None),
+        )
+        .await;
+        assert!(
+            matches!(outcome, InstallOutcome::NotInstalled(_)),
+            "{outcome:?}"
+        );
+    }
+    let left = files_in(&stand.layout.backups_dir());
+    let of = |kind: &str| {
+        left.iter()
+            .filter(|n| n.contains(&format!("-{kind}-")))
+            .count()
+    };
+    assert_eq!((of("main"), of("secure")), (3, 3), "{left:?}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    for named in [st.backup_main.unwrap(), st.backup_secure.unwrap()] {
+        assert!(named.exists(), "{} was removed", named.display());
+    }
 }
