@@ -325,13 +325,13 @@ fn sqlite(step: &'static str) -> impl FnOnce(sqlx::Error) -> UndoError {
 ///
 /// The WAL: the commit lands in `<db>-wal`. A program that opens the SAME path sees it without
 /// a checkpoint — SQLite reads the `-wal` of a file it opens. But the database is the file
-/// plus its `-wal`, and the caller hands it over: a copy or rename of the file alone, or a last
-/// connection whose close does not merge the WAL (seen in this project: closing an sqlx pool is
-/// not a barrier for the files; two connections closing at once left the data only in `-wal`),
-/// would lose the undo. So after the commit the runner checkpoints with `TRUNCATE` — the main
-/// file then holds the result and `-wal` is empty — and says whether that completed
-/// ([`UndoOutcome::Reversed`]'s `wal_checkpointed`). The caller still moves the database only
-/// as file + `-wal` + `-shm`.
+/// plus its `-wal`, and the caller hands it over: a copy or rename of the file alone would lose
+/// the undo, and closing the last connection cannot be relied on to merge the WAL first (seen in
+/// this project: closing an sqlx pool is not a barrier for the files; two connections closing
+/// at once left the data only in `-wal`). So after the commit the runner checkpoints with
+/// `TRUNCATE` — the main file then holds the result and `-wal` is empty — and says whether that
+/// completed ([`UndoOutcome::Reversed`]'s `wal_checkpointed`). The caller still moves the
+/// database only as file + `-wal` + `-shm`.
 ///
 /// No network, no crypto.
 pub async fn undo_for_target(
