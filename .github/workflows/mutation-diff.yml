@@ -227,6 +227,17 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
+      # Disk headroom, the same step as the linux build / tests job (rust-prro.yml). On
+      # 2026-12-20 a leg's UNMUTATED baseline ran the runner out of disk ("Free space left:
+      # 22 MB"; two self-update tests then failed with `No space left on device`), which the
+      # gate reports as "cargo test failed in an unmutated tree" — a red leg that says nothing
+      # about the change. The runner image ships toolchains this job never uses; the two `df`
+      # lines make a later shortage visible in the log.
+      - name: Free runner disk (preinstalled toolchains this job does not use)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       # run.sh builds into `rust/target-mutants` (never the shared target dir), so cache THAT
       # directory's dependencies — otherwise every leg compiles the whole dependency tree
