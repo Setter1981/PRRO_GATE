@@ -1753,10 +1753,16 @@ mod tests {
         }
         std::fs::write(&main, b"").unwrap();
         let e = databases_present(&main, &secure).unwrap_err();
-        let at = |n: &str| e.find(&named(n)).unwrap_or_else(|| panic!("{n} not in {e}"));
+        let at = |n: &str| {
+            e.find(&named(n))
+                .unwrap_or_else(|| panic!("{n} not in {e}"))
+        };
         assert!(at("main.db.before-restore-1") < at("main.db.before-restore-1-wal"));
         assert!(at("main.db.before-restore-1-wal") < at("main.db.before-restore-2"));
-        assert!(!e.contains("secure.db.before-restore") && !e.contains("other.db"), "{e}");
+        assert!(
+            !e.contains("secure.db.before-restore") && !e.contains("other.db"),
+            "{e}"
+        );
         std::fs::write(&main, b"x").unwrap();
         assert_eq!(databases_present(&main, &secure), Ok(()));
         std::fs::remove_file(&secure).unwrap();
