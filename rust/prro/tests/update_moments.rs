@@ -543,6 +543,13 @@ async fn the_start_serves_and_installs_nothing_when_the_rules_or_the_checks_say_
                          VALUES (x'07070707070707070707070707070707', '4000000001', 'OPENED', \
                          'ONLINE', 0, 'c')",
                     )
+                    .await;
+                stand
+                    .exec(
+                        "UPDATE node_state SET shift_state = 'OPENED', \
+                         current_shift_id = x'07070707070707070707070707070707' \
+                         WHERE fiscal_number = '4000000001'",
+                    )
                     .await
             }
             "rolled back" => {

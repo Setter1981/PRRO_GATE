@@ -4843,21 +4843,20 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
         let (_dir, c, pool) = sourced(&server, public).await;
-        let since = || async {
-            crate::problems::store::meta_get(&pool, pending::SINCE_KEY)
-                .await
-                .unwrap()
-        };
-        assert_eq!(since().await, None);
+        assert_eq!(since_in(&pool).await, None);
         publish_normal(&server, &pkcs8, "0.2.0", b"package two").await;
         c.check().await.unwrap();
-        let first = since().await.expect("noted when staged");
+        let first = since_in(&pool).await.expect("noted when staged");
         publish_normal(&server, &pkcs8, "0.3.0", b"package three").await;
         c.check().await.unwrap();
-        assert_eq!(since().await.as_ref(), Some(&first), "a newer release inherits the wait");
+        assert_eq!(
+            since_in(&pool).await.as_ref(),
+            Some(&first),
+            "a newer release inherits the wait"
+        );
         publish_normal(&server, &pkcs8, "0.0.1", b"the running one").await;
         assert!(c.check().await.unwrap().starts_with("up to date"));
-        assert_eq!(since().await, None, "nothing newer: the wait ends");
+        assert_eq!(since_in(&pool).await, None, "nothing newer: the wait ends");
 
         // Installed: the new program's confirmation ends it.
         pending_since_is(&pool, chrono::Utc::now()).await;
@@ -4886,6 +4885,12 @@ mod tests {
         .unwrap();
         c.set_confirm_pending(true);
         c.confirm_if_pending(&pool).await.unwrap();
-        assert_eq!(since().await, None, "installed: the wait ends");
+        assert_eq!(since_in(&pool).await, None, "installed: the wait ends");
+    }
+
+    async fn since_in(pool: &sqlx::SqlitePool) -> Option<String> {
+        crate::problems::store::meta_get(pool, pending::SINCE_KEY)
+            .await
+            .unwrap()
     }
 }
