@@ -2103,6 +2103,78 @@ async fn a_report_answered_5xx_408_or_429_keeps_waiting_at_the_head() {
     }
 }
 
+/// The refusals are counted for the report at the head, not carried to the next one: a report
+/// refused twice that leaves the queue without being delivered or set aside (consent went down
+/// to 1 and it was a level-2 report) leaves its count with it — the next report, refused once,
+/// waits as any report refused once.
+#[tokio::test]
+async fn a_refusal_count_stays_with_its_report_and_the_next_head_starts_from_one() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (g, mut r) = looped(&s, 2).await;
+    let q = g.handle.queue_dir.clone();
+    let t0 = at(0, 0, 0);
+    r.tick_at(t0).await.unwrap();
+    r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1], "report 1 refused twice");
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(
+        queue::list(&q).is_empty(),
+        "the level-2 report left the queue"
+    );
+
+    let did = r.tick_at(t0 + Duration::seconds(900)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1, 2], "report 2 refused once");
+    assert_eq!(
+        did.set_aside, 0,
+        "report 2 is not set aside at its first refusal"
+    );
+    let queued: Vec<u64> = queue::list(&q).iter().map(|x| x.seq).collect();
+    assert_eq!(queued, [2], "still waiting");
+    assert!(queue::refused(&q).is_empty());
+    assert_eq!(
+        store::meta_get(&g.main, prro::telemetry::META_SET_ASIDE)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// After a refusal the next attempt waits its backoff — 60 s after the first, 120 s after the
+/// second — and only the third refusal sets the report aside.
+#[tokio::test]
+async fn a_refused_report_waits_its_backoff_and_the_backoff_doubles() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (_g, mut r) = looped(&s, 1).await;
+    let t0 = at(0, 0, 0);
+    let tries = || s.bodies("/v1/reports").len();
+    assert!(r.tick_at(t0).await.unwrap().send_failed);
+    assert_eq!(tries(), 1);
+    let did = r.tick_at(t0 + Duration::seconds(5)).await.unwrap();
+    assert_eq!(tries(), 1, "5 s after the first refusal: no attempt");
+    assert!(!did.send_failed);
+    assert!(
+        r.tick_at(t0 + Duration::seconds(60))
+            .await
+            .unwrap()
+            .send_failed
+    );
+    assert_eq!(tries(), 2, "60 s on: the second attempt");
+    let did = r.tick_at(t0 + Duration::seconds(121)).await.unwrap();
+    assert_eq!(
+        (tries(), did.set_aside),
+        (2, 0),
+        "61 s after the second refusal: no attempt — the backoff doubled to 120 s"
+    );
+    let did = r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
+    assert_eq!(
+        (tries(), did.set_aside),
+        (3, 1),
+        "120 s after the second: the third attempt, refused, sets it aside"
+    );
+}
+
 /// The reports set aside: the newest 20 kept; gone with the queue when consent is switched off,
 /// the level-2 ones gone when it goes below 2.
 #[test]
