@@ -2139,8 +2139,9 @@ async fn a_rolled_back_release_is_not_taken_again() {
 
 /// The memory's life: a pre-flight failure remembers the package (hash, release, why, when);
 /// a start keeps it; the same package once more (as the operator's retry installs it) is
-/// remembered again; an install of ANOTHER package forgets it as it begins, and that package,
-/// swapped in and confirmed, leaves nothing remembered.
+/// remembered again; an install of ANOTHER package keeps it until it begins replacing the
+/// program (review 2026-12-20: before, it forgot it as it began), and that package, swapped in
+/// and confirmed, leaves nothing remembered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     let stand = Stand::new().await;
@@ -2193,7 +2194,7 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     assert_eq!(again.package_sha256, first.package_sha256);
     assert!(when(&again) >= when(&first), "{again:?} / {first:?}");
 
-    // Another package: forgotten as its install begins…
+    // Another package: kept while its install has not begun replacing the program…
     let good = good_preflight_stub(
         stand.dir.path(),
         version,
@@ -2208,8 +2209,13 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     .await;
     assert_eq!(outcome, InstallOutcome::Interrupted(Step::Quiesced));
     assert_eq!(stand.phase(), Some(Phase::Quiescing));
-    assert_eq!(failed_package(), None, "the install that began forgot it");
+    assert_eq!(
+        failed_package(),
+        Some(again.clone()),
+        "an install that has not begun replacing the program keeps it"
+    );
     assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(failed_package(), Some(again.clone()), "a start keeps it");
     // …and, installed in full and confirmed, nothing is remembered.
     let staged = stand.stage(&good, version, Urgency::Urgent);
     let outcome = apply::install(
@@ -3155,4 +3161,109 @@ async fn a_new_program_that_cannot_be_placed_installs_nothing() {
     .await;
     assert!(staged.package.exists(), "the package is kept");
     assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+// ─── review 2026-12-20: "exactly one more attempt" ─────────────────────────
+
+/// The operator's one more attempt of a failed package, POSTPONED by the rules (a normal
+/// release waits for the shift that opened meanwhile): the attempt was not made, so the package
+/// stays remembered — before this fix the install forgot it as it began deciding, and the next
+/// ordinary check took the package by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_the_rules_postpone_keeps_the_failed_package_remembered() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let fails = stand.stub("fails", "exit 3");
+    let staged = stand.stage(&fails, version, Urgency::Normal);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r) if r.contains("pre-flight")),
+        "{outcome:?}"
+    );
+    let remembered = state::load(&stand.layout.state_file())
+        .unwrap()
+        .unwrap()
+        .failed_package
+        .expect("remembered");
+    stand.issue(&[SHIFT_OPEN]).await;
+    let staged = stand.stage(&fails, version, Urgency::Normal);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r) if r.contains("shift")),
+        "{outcome:?}"
+    );
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::NotInstalled);
+    assert_eq!(
+        st.failed_package,
+        Some(remembered),
+        "kept: no attempt was made"
+    );
+}
+
+/// The memory of a failed package is cleared exactly when the retried install begins
+/// replacing the program: not after its pre-flight passed, nor at a start after that; at the
+/// swap. (Here the swap is cut short; the start finds the old program in place — not
+/// installed — and nothing is remembered any more: the attempt was made.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_forgets_the_failed_package_only_as_it_begins_replacing_the_program() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let broken = stand.dir.path().join("preflight-fails");
+    std::fs::write(&broken, b"").unwrap();
+    let flaky = stand.stub(
+        "flaky",
+        &format!(
+            "if [ -f '{}' ]; then exit 3; fi\necho 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\
+             \"ok\":true,\"version\":\"{version}\",\"stage\":\"done\",\"error\":null,\
+             \"main_schema\":1,\"secure_schema\":1}}'",
+            broken.display()
+        ),
+    );
+    let failed_package = || {
+        state::load(&stand.layout.state_file())
+            .unwrap()
+            .unwrap()
+            .failed_package
+    };
+    let install = |step: Option<Step>| {
+        let staged = stand.stage(&flaky, version, Urgency::Urgent);
+        let options = stand.options(Duration::from_secs(30), step);
+        let layout = stand.layout.clone();
+        async move { apply::install(&layout, &staged, &options).await }
+    };
+    assert!(matches!(
+        install(None).await,
+        InstallOutcome::NotInstalled(_)
+    ));
+    let remembered = failed_package().expect("remembered");
+    // What made it fail is gone; the operator asks for one more attempt.
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(
+        install(Some(Step::PreflightPassed)).await,
+        InstallOutcome::Interrupted(Step::PreflightPassed)
+    );
+    assert_eq!(failed_package(), Some(remembered.clone()), "pre-flighted");
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(failed_package(), Some(remembered), "and after a start");
+    assert_eq!(
+        install(Some(Step::MovedCurrent)).await,
+        InstallOutcome::Interrupted(Step::MovedCurrent)
+    );
+    assert_eq!(stand.phase(), Some(Phase::Swapping));
+    assert_eq!(failed_package(), None, "the program began to be replaced");
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(stand.phase(), Some(Phase::NotInstalled));
+    assert_eq!(failed_package(), None);
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
 }

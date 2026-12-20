@@ -128,13 +128,18 @@ distinct keys. A test build takes a rehearsal root of throwaway keys from
 `PRRO_TEST_RELEASE_ROOT` (comma-separated 64-hex public keys) — the gateway's test build and
 the tool's read the same variable; it replaces the keys, never the threshold.
 
-**Refused** (logged, audited `UPDATE_REFUSED`, tried again at the next check): no key compiled
-in; a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that
+**Refused** (logged, audited `UPDATE_REFUSED` with the reason, tried again at the next check):
+a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that
 is not RFC 3339, or earlier than the `issued_at` of the last release this gateway went to
 install (a replayed old manifest — an EQUAL `issued_at` is accepted, so a hotfix must carry a
-later `issued_at` than the release it replaces); another `target`; a `version` not strictly newer than the
-running one (no downgrade, no reinstall); a running version below `min_from_version`; a
-downloaded package whose size or SHA-256 differs.
+later `issued_at` than the release it replaces); another `target`; a running version below
+`min_from_version`; a downloaded package whose SHA-256 differs (a longer one is read only up to
+the manifest's size, and so differs; a shorter one is a download that stopped — kept and
+resumed at the next check, not a refusal).
+
+**Not refusals of a release** (answered, not audited): no key compiled in — a build that never
+updates itself (`no release key is compiled into this program`, above); a `version` not
+strictly newer than the running one — `up to date` (no downgrade, no reinstall).
 
 **Not tried again** (logged at every check, audited `UPDATE_NOT_RETRIED` once — at the first
 refusal of that package in a run of the service): a release whose package (by its SHA-256)
@@ -142,11 +147,15 @@ refusal of that package in a run of the service): a release whose package (by it
 (`failed_package`, below); the check refuses it BEFORE anything is downloaded — no download,
 no stop of the service, no backup — with one line that names the release, the package, what
 happened and when, and how to try it once more. A release with **another package** (a new
-version, or the same version rebuilt) is taken as usual, and the install that begins forgets
-the failed one. To give the same package **exactly one more attempt**:
-`prro admin update check --retry-failed` (or the admin page's «Спробувати ще раз»): it is
-downloaded and staged once more and installed by the same rules; if that attempt fails too,
-it is remembered again. The ordinary `check` never retries it.
+version, or the same version rebuilt) is taken as usual, and the install that begins
+REPLACING the program (the swap) forgets the failed one. To give the same package **exactly
+one more attempt**: `prro admin update check --retry-failed` (or the admin page's «Спробувати
+ще раз»): it is downloaded and staged once more and installed by the same rules; if that
+attempt fails too, it is remembered again. The attempt is made only when its install begins
+replacing the program: an install the rules postpone (a normal release over a shift that
+opened meanwhile), or one that ends before the swap, keeps the package remembered — the
+staged release waits for a quiet moment while the service runs, but after a restart the
+ordinary check does not take the package by itself. The ordinary `check` never retries it.
 
 The source: a shipped build asks only `https://` addresses (plain `http://` only in a test
 build) and follows NO redirect; the manifest and its signature may take 30 s in all, the
@@ -193,6 +202,12 @@ answered by its offline re-issue (inbox row `PROCESSING`, document `ABORTED`); a
 action running. If it
 does not become quiet within `quiet_wait_secs`, the install is postponed to the next check —
 never forced. The operator cannot override it.
+
+An urgent release installs also while a register is offline with an open offline session and
+documents not yet delivered (`OFFLINE_LOCAL_ACK` is not in flight): they are in the database,
+the database is backed up, a rollback over new fiscal facts is refused, and the new program
+drains them when the link returns (pinned by
+`an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole`).
 
 ## The install
 
@@ -284,7 +299,8 @@ database that a rollback sets aside; the state file is the durable record.
 `last_result`, `updated_at`; and, added after U1, `failed_package` — written only when there
 is one: `{package_sha256, version, why, detail, at}`, `why` being `preflight_failed` or
 `rolled_back`. It is set when a package fails its pre-flight or is rolled back, and cleared
-when the next install begins (another package, or the same one asked for once more). Every
+when an install begins replacing the program — the swap — (another package, or the same one
+asked for once more); an install postponed or ended before the swap keeps it. Every
 field of it is optional on reading and `why` is open text, so nothing in it can make the
 file unreadable. **An unreadable state file stops the start** (the program cannot
 know whether an update awaits confirmation): look at it, and either delete it (no update

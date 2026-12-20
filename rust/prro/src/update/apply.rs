@@ -177,10 +177,14 @@ fn base_state(layout: &Layout, staged: &Staged, from: Version) -> UpdateState {
         db_restored: false,
         last_result: None,
         updated_at: String::new(),
-        // An install that begins forgets a failed package: this is another package — or the
-        // same one, asked for once more by the operator (`check --retry-failed`); should this
-        // attempt fail too, it is remembered again.
-        failed_package: None,
+        // A failed package stays remembered until an install begins REPLACING the program (the
+        // swap clears it): an install the rules postpone, or one that ends before the swap, has
+        // not given it its one more attempt (review 2026-12-20) — the ordinary check still does
+        // not take it by itself. Should the attempt fail, it is remembered again.
+        failed_package: state::load(&layout.state_file())
+            .ok()
+            .flatten()
+            .and_then(|s| s.failed_package),
     }
 }
 
@@ -648,6 +652,9 @@ async fn install_locked(
     // (d) The swap. From here on a state write that fails stops the install BEFORE the next
     // file operation (review S1): the files never get ahead of the state file.
     st.phase = Phase::Swapping;
+    // The program begins to be replaced: a failed package is forgotten — this is its one more
+    // attempt, or another package's install (a rollback remembers it again).
+    st.failed_package = None;
     if let Err(e) = state::store(&layout.state_file(), &st) {
         let _ = std::fs::remove_file(&incoming);
         return not_installed(
@@ -1115,8 +1122,9 @@ pub async fn confirm(layout: &Layout, pool: &SqlitePool) -> Result<bool, String>
 /// pre-update backup does not (more documents of a register, or a later number), the rollback
 /// is REFUSED — state `rollback_refused`, a CRITICAL audit row, and the program does not start
 /// until the operator decides. Restoring the backup over issued documents would break the
-/// chain with the tax service. (A live ledger that cannot be read at all — a start that failed
-/// on a damaged database — is rolled back: it is set aside, never deleted.)
+/// chain with the tax service. A live ledger whose facts cannot be read at all — a start that
+/// failed on a damaged database — is NOT rolled back either: a fact that cannot be compared
+/// refuses the rollback the same way (`rollback_refused`).
 pub async fn rollback(
     layout: &Layout,
     mut st: UpdateState,
