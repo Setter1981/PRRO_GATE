@@ -98,8 +98,9 @@ jobs:
           Add-Printer -Name $env:PRINT_SERVICE_TEST_HELD_PRINTER -DriverName $driver -PortName 'print-service-held-port'
           Get-Printer | Format-Table -AutoSize Name, DriverName, PortName, PrinterStatus | Out-String -Width 200 | Write-Host
           Get-PrinterPort | Where-Object { $_.Name -like 'print-service-*' } | Format-List * | Out-String -Width 200 | Write-Host
+      # --no-fail-fast: one run shows every failing test file, not only the first.
       - name: cargo test
-        run: cargo test -p print-contract -p print-service --locked
+        run: cargo test -p print-contract -p print-service --locked --no-fail-fast
       # What the Windows queues held when something failed (the service never removes a job).
       - name: Windows queues after a failure
         if: failure() && runner.os == 'Windows'

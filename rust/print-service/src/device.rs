@@ -167,7 +167,13 @@ impl EscposTcp {
                 format!("writing to {} failed: {e}", self.address),
             )
         };
-        stream.write_all(bytes).await.map_err(write_err)?;
+        // One write call is given at most the send buffer. Windows takes a single write whole,
+        // whatever its size, while the buffer has room — a job written in one call would be
+        // "printed" there with nobody reading it. Written in pieces, it waits for the printer
+        // on every system.
+        for piece in bytes.chunks(TCP_SEND_BUFFER as usize) {
+            stream.write_all(piece).await.map_err(write_err)?;
+        }
         stream.shutdown().await.map_err(write_err)?;
         Ok(())
     }
