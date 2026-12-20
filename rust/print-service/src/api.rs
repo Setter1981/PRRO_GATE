@@ -146,6 +146,7 @@ fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
     if items.is_empty() {
         return Err(bad(reason::BAD_REQUEST, "items is empty: nothing to print"));
     }
+    let mut parsed = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let kind = item
             .get("kind")
@@ -161,8 +162,9 @@ fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
                 ),
             ));
         }
-        serde_json::from_value::<Item>(item.clone())
+        let item = serde_json::from_value::<Item>(item.clone())
             .map_err(|e| bad_item(reason::BAD_ITEM, index, format!("{kind}: {e}")))?;
+        parsed.push(item);
     }
     match obj.get("printer") {
         Some(Value::String(_)) => {}
@@ -184,8 +186,12 @@ fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
             ))
         }
     }
-    let req: PrintRequest =
-        serde_json::from_value(value).map_err(|e| bad(reason::BAD_REQUEST, e.to_string()))?;
+    // The rest of the request; its items are the ones read one by one above.
+    let mut head = value;
+    head["items"] = Value::Array(Vec::new());
+    let mut req: PrintRequest =
+        serde_json::from_value(head).map_err(|e| bad(reason::BAD_REQUEST, e.to_string()))?;
+    req.items = parsed;
     if let Some(id) = &req.job_id {
         let n = id.chars().count();
         if n == 0 || n > MAX_JOB_ID_CHARS || id.chars().any(char::is_control) {
