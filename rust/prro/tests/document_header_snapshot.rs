@@ -31,8 +31,10 @@ use prro::services::reconciliation::runtime::RuntimeView;
 use prro::transports::dps::dto::CheckSignBlob;
 use serde_json::{json, Value};
 
-/// Another register of the same shop, with the same header as [`FN`].
-const OTHER: &str = "4000000056";
+/// Another register of the same shop, with the same header as [`FN`]. Its number sorts BEFORE
+/// [`FN`] and its snapshot is written first, so a lookup by the text alone finds ITS row
+/// whichever way SQLite walks the table: by rowid, or by the `(fn, payload_json)` index.
+const OTHER: &str = "4000000054";
 
 fn command(command_type: &str, idem: &str, reference: Value, payload: Value) -> CanonicalCommand {
     serde_json::from_value(json!({
