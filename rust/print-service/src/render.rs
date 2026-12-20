@@ -350,9 +350,6 @@ pub fn pair_lines(left: &str, right: &str, width: usize) -> Vec<String> {
             .map(|r| right_aligned(&r, width))
             .collect();
     }
-    if ll + 1 + rl <= width {
-        return vec![format!("{left}{}{right}", " ".repeat(width - ll - rl))];
-    }
     if rl + 2 > width {
         let mut out = wrap(left, width);
         out.extend(
@@ -362,6 +359,7 @@ pub fn pair_lines(left: &str, right: &str, width: usize) -> Vec<String> {
         );
         return out;
     }
+    // A left that fits comes back from `wrap` as it is: then this is the one-line case.
     let mut out = wrap(left, width);
     let mut last = out.pop().unwrap_or_default();
     if char_len(&last) + 1 + rl > width {
