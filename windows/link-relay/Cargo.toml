@@ -1,6 +1,6 @@
 [package]
 name = "link-relay"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Rehearsal tool: a TCP byte relay between the gateway and the tax service whose link faults (cut, lost answer, lost request, hold, delay) are switched by command"
 publish = false

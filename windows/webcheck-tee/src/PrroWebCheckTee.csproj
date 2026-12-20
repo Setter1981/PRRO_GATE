@@ -12,12 +12,12 @@
     <Nullable>disable</Nullable>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <!-- The informational version is this + the commit (../BuildIdentity.targets). -->
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <!-- Kept at 0.1.0.0 on purpose: the assembly identity is what COM registration (regasm)
          records, so it stays fixed and a newer DLL put over the old file by hand needs no
          re-registration. The numbers that move with each release are Version and FileVersion. -->
     <AssemblyVersion>0.1.0.0</AssemblyVersion>
-    <FileVersion>0.2.0.0</FileVersion>
+    <FileVersion>0.2.1.0</FileVersion>
     <Deterministic>true</Deterministic>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- AnyCPU: regasm registers it for whichever bitness 1С runs in. -->
@@ -41,7 +41,7 @@
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>
 
-  <!-- Which build this is: `0.2.0+<commit>` in the informational version (the heartbeat's
+  <!-- Which build this is: `0.2.1+<commit>` in the informational version (the heartbeat's
        "version"); builds without git too. -->
   <Import Project="../BuildIdentity.targets" />
 

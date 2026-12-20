@@ -334,12 +334,12 @@ cargo build --release      # target\release\prro-webcheck-mirror.exe on Windows
 ```
 
 **Which build is running.** `prro-webcheck-mirror --version` prints
-`prro-webcheck-mirror 0.2.0+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
+`prro-webcheck-mirror 0.2.1+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
 short hash of the git commit it was built from (`.dirty` appended when the package's files
 differed from that commit; `+unknown` when built without git or outside a checkout), and the
-target triple. The heartbeat's `version` carries the same `0.2.0+9ae4cc5e` — the field the
+target triple. The heartbeat's `version` carries the same `0.2.1+9ae4cc5e` — the field the
 gateway forwards to the collector as it is (cut at 64 characters) — and `host.target` the triple;
-the service's first log line ends with `; build 0.2.0+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
+the service's first log line ends with `; build 0.2.1+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
 build time by `build.rs` (plain std, no network; it asks `git` if there is one).
 
 ## Verified / not verified
