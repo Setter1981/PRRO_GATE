@@ -36,7 +36,9 @@
 //! The comparison with the reference program ([`companion_day`], one implementation for the
 //! pages and both reports): per installation and day, every companion run's growth that day —
 //! its last figures of the day less its last figures of an earlier day, or less zero when the
-//! run was not seen on an earlier day (a companion's counters start at zero when it starts).
+//! run was not seen on an earlier day (a companion's counters start at zero when it starts) —
+//! where a companion whose counters count since its installation (`counters_since: install`)
+//! is ONE run across its restarts, and a figure lower than before is a reset.
 
 use std::collections::BTreeMap;
 
@@ -148,7 +150,24 @@ pub fn day_words(day: &str) -> String {
 
 // ------------------------------------------------------------------ companions' day figures
 
-/// Keep a companion's day counters for `day` (the shops' day), per run (`pid@started_at`):
+/// The run key of a companion whose counters count since its installation (its heartbeat's
+/// `counters_since` is `install`): one row per day across its runs.
+pub const SINCE_INSTALL_RUN: &str = "install";
+
+/// The run a companion's counters belong to: since its installation — one run across its
+/// restarts ([`SINCE_INSTALL_RUN`]) — or since this start (`pid@started_at`).
+pub fn counters_run(c: &Companion) -> String {
+    if c.counters_since.as_deref() == Some(SINCE_INSTALL_RUN) {
+        return SINCE_INSTALL_RUN.to_string();
+    }
+    format!(
+        "{}@{}",
+        c.pid.map(|p| p.to_string()).unwrap_or_default(),
+        c.started_at.as_deref().unwrap_or("")
+    )
+}
+
+/// Keep a companion's day counters for `day` (the shops' day), per run ([`counters_run`]):
 /// the first figures of the day stay, the last are replaced.
 pub async fn companion_counters_seen(
     conn: &mut SqliteConnection,
@@ -165,16 +184,14 @@ pub async fn companion_counters_seen(
     if counters.is_empty() {
         return Ok(());
     }
-    let run = format!(
-        "{}@{}",
-        c.pid.map(|p| p.to_string()).unwrap_or_default(),
-        c.started_at.as_deref().unwrap_or("")
-    );
+    let run = counters_run(c);
     let json = serde_json::to_string(&counters).unwrap_or_default();
+    // `started_at`: the run's (the newest run's, for one since the installation).
     sqlx::query(
         "INSERT INTO companion_counter_days (install_id, component, run, day, started_at, \
          first_json, last_json) VALUES (?,?,?,?,?,?,?) \
-         ON CONFLICT(install_id, component, run, day) DO UPDATE SET last_json = excluded.last_json",
+         ON CONFLICT(install_id, component, run, day) DO UPDATE SET last_json = excluded.last_json, \
+         started_at = excluded.started_at",
     )
     .bind(install_id)
     .bind(truncate(&c.component, 64))
@@ -193,14 +210,24 @@ pub async fn companion_counters_seen(
 pub struct CompanionDay {
     pub component: String,
     pub counts: BTreeMap<String, u64>,
+    /// Its counters since the installation were found lower than before: reset (its kept
+    /// counters were lost) — counted from zero.
+    pub counters_reset: bool,
 }
 
-/// Each companion's work on `day`, summed over its runs: for every run seen that day, its last
-/// figures of the day less its last figures of the latest earlier day it was seen on — or less
-/// ZERO when it was not seen on an earlier day (its counters start at zero when it starts: a
-/// run seen only once, after it finished, still counts all it did). A gauge
-/// ([`GAUGES`]) is the newest run's last value. A restart is a new run counted from zero —
-/// what the old run counted after its last report is lost with it.
+/// Each companion's work on `day`, summed over its runs ([`counters_run`]): for every run seen
+/// that day, its last figures of the day less its last figures of the latest earlier day it was
+/// seen on — or less ZERO when it was not seen on an earlier day. ONE rule, two kinds of run:
+/// * since this start (`pid@started_at`, the companions of before): its counters start at zero
+///   when it starts, so a run seen only once, after it finished, still counts all it did; a
+///   restart is a new run counted from zero — what the old run counted after its last report
+///   is lost with it;
+/// * since the installation ([`SINCE_INSTALL_RUN`]: its counters survive restarts): one run
+///   across its restarts, so what a run did after its last report is counted with the next
+///   run's first report; a figure LOWER than the one before means the counters were reset — it
+///   is counted from zero, and the day says «лічильники скинуто» ([`CompanionDay::counters_reset`]).
+///
+/// A gauge ([`GAUGES`]) is the newest run's last value.
 pub async fn companion_day(
     conn: &mut SqliteConnection,
     install_id: &str,
@@ -231,11 +258,13 @@ pub async fn companion_day(
         .fetch_optional(&mut *conn)
         .await?;
         let base = before.as_deref().map(parse).unwrap_or_default();
+        let since_install = run == SINCE_INSTALL_RUN;
         let entry = out
             .entry(component.clone())
             .or_insert_with(|| CompanionDay {
                 component: component.clone(),
                 counts: BTreeMap::new(),
+                counters_reset: false,
             });
         for (k, v) in parse(&last) {
             if GAUGES.contains(&k.as_str()) {
@@ -248,7 +277,14 @@ pub async fn companion_day(
                 }
                 continue;
             }
-            let grown = v.saturating_sub(*base.get(&k).unwrap_or(&0));
+            let was = *base.get(&k).unwrap_or(&0);
+            let grown = if since_install && v < was {
+                // Counted since the installation, and lower than before: reset — from zero.
+                entry.counters_reset = true;
+                v
+            } else {
+                v.saturating_sub(was)
+            };
             *entry.counts.entry(k).or_default() += grown;
         }
     }
@@ -283,6 +319,8 @@ pub struct Comparison {
     pub calls_forwarded: Option<u64>,
     /// (companion, counter, figure) of every trouble counter above zero.
     pub trouble: Vec<(String, String, u64)>,
+    /// The companions whose counters since the installation were reset that day.
+    pub counters_reset: Vec<String>,
 }
 
 fn by_code(days: &[CompanionDay], prefix: &str) -> Vec<(String, u64)> {
@@ -331,6 +369,11 @@ pub fn comparison(days: &[CompanionDay]) -> Comparison {
         shifts_not_compared: sum("shifts_not_compared"),
         calls_forwarded: has("calls_forwarded").then(|| sum("calls_forwarded")),
         trouble,
+        counters_reset: days
+            .iter()
+            .filter(|c| c.counters_reset)
+            .map(|c| c.component.clone())
+            .collect(),
     }
 }
 
@@ -381,20 +424,100 @@ pub fn top_reasons(by: &[(String, u64)]) -> String {
 
 // ------------------------------------------------------------------ documents and codes
 
-/// The documents counted on `day`: (type, state, count), by type and state.
+/// The documents counted on `day` for the whole PC: (type, state, count), by type and state —
+/// its registers' rows and the PC's own (an older gateway's) summed.
 pub async fn day_docs(
     conn: &mut SqliteConnection,
     install_id: &str,
     day: &str,
 ) -> sqlx::Result<Vec<(String, String, i64)>> {
     sqlx::query_as(
-        "SELECT doc_type, state, count FROM daily_docs WHERE install_id = ? AND day = ? \
-         ORDER BY doc_type, state",
+        "SELECT doc_type, state, SUM(count) FROM daily_docs WHERE install_id = ? AND day = ? \
+         GROUP BY doc_type, state ORDER BY doc_type, state",
     )
     .bind(install_id)
     .bind(day)
     .fetch_all(&mut *conn)
     .await
+}
+
+/// The documents one register ended on `day` (a gateway that names the register):
+/// (type, state, count).
+pub async fn register_day_docs(
+    conn: &mut SqliteConnection,
+    install_id: &str,
+    register_key: &str,
+    day: &str,
+) -> sqlx::Result<Vec<(String, String, i64)>> {
+    sqlx::query_as(
+        "SELECT doc_type, state, count FROM daily_docs \
+         WHERE install_id = ? AND register_key = ? AND day = ? ORDER BY doc_type, state",
+    )
+    .bind(install_id)
+    .bind(register_key)
+    .bind(day)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// One register's offline codes on `day` (a gateway that sends them): (received, given again
+/// and already held, spent); `None` when nothing was reported for the day.
+pub async fn register_day_offline_codes(
+    conn: &mut SqliteConnection,
+    install_id: &str,
+    register_key: &str,
+    day: &str,
+) -> sqlx::Result<Option<(i64, i64, i64)>> {
+    sqlx::query_as(
+        "SELECT received, deduped, spent FROM daily_offline_codes \
+         WHERE install_id = ? AND register_key = ? AND day = ?",
+    )
+    .bind(install_id)
+    .bind(register_key)
+    .bind(day)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// `отримано 2000 (ще 10 повторно, вже були), витрачено 3` — `—` for none.
+pub fn offline_codes_words(codes: Option<(i64, i64, i64)>) -> String {
+    match codes {
+        None => "—".to_string(),
+        Some((received, deduped, spent)) => {
+            let again = if deduped > 0 {
+                format!(" (ще {deduped} повторно, вже були)")
+            } else {
+                String::new()
+            };
+            format!("отримано {received}{again}, витрачено {spent}")
+        }
+    }
+}
+
+/// `SELL 140 (з них REJECTED 1), RETURN 3` — documents by type, the states other than `ACK`
+/// named; `—` for none.
+pub fn docs_words(docs: &[(String, String, i64)]) -> String {
+    let mut by: BTreeMap<&str, (i64, Vec<String>)> = BTreeMap::new();
+    for (t, s, n) in docs {
+        let e = by.entry(t.as_str()).or_default();
+        e.0 += n;
+        if s != "ACK" {
+            e.1.push(format!("{s} {n}"));
+        }
+    }
+    if by.is_empty() {
+        return "—".to_string();
+    }
+    by.iter()
+        .map(|(t, (n, other))| {
+            if other.is_empty() {
+                format!("{t} {n}")
+            } else {
+                format!("{t} {n} (з них {})", other.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The refusals (`refusal`) or the tax service's error codes (`tax_service`) on `day`:
@@ -469,6 +592,9 @@ pub(crate) struct Pc {
     pub last_report: Option<DateTime<Utc>>,
     /// The newest report by seq (schema 6): rows older were not in it.
     pub latest_report_at: Option<String>,
+    /// Reports its gateway set aside since installed (refused for themselves three times), as
+    /// its newest report says; 0 from a gateway that does not count them.
+    pub reports_set_aside: u64,
 }
 
 impl Pc {
@@ -501,7 +627,7 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
         "SELECT i.install_id, i.label, i.current_version, i.current_build, i.build_target, \
          i.host_json, i.last_seen_at, i.health, i.health_reasons, i.clock_skew_ms, \
          i.pulse_clock_skew_ms, p.received_at, p.event, i.first_seen_at, i.last_report_at, \
-         i.latest_report_at \
+         i.latest_report_at, i.process_json \
          FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id",
     )
     .fetch_all(&mut *conn)
@@ -533,6 +659,12 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
                 first_seen: at(13),
                 last_report: at(14),
                 latest_report_at: r.get(15),
+                reports_set_aside: r
+                    .get::<Option<String>, _>(16)
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                    .and_then(|p| p.get("telemetry_set_aside").and_then(|v| v.as_u64()))
+                    .unwrap_or(0),
                 id,
             }
         })
@@ -1162,6 +1294,9 @@ fn companion_line(c: &CompanionDay) -> Option<String> {
                 .join(", ")
         ));
     }
+    if c.counters_reset {
+        parts.push("лічильники скинуто (рахуються від нуля)".to_string());
+    }
     (!parts.is_empty()).then(|| format!("  {}: {}", c.component, parts.join("; ")))
 }
 
@@ -1742,6 +1877,7 @@ mod tests {
         CompanionDay {
             component: component.into(),
             counts: counts.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            counters_reset: false,
         }
     }
 

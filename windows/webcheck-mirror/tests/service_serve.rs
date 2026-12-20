@@ -130,8 +130,14 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         *lines.last().unwrap(),
         "service PrroWebCheckMirror stopped (exit code 0)"
     );
+    // What the counters started from: the first start, so none kept yet.
+    assert!(
+        lines[1].starts_with("counters since installation: no ")
+            && lines[1].ends_with("webcheck-mirror.counters.json yet, they start from zero"),
+        "{text}"
+    );
     // A pass at once and another after the 3 s wait: tried again, not given up.
-    let failures = &lines[1..lines.len() - 1];
+    let failures = &lines[2..lines.len() - 1];
     assert_eq!(failures.len(), 2, "{text}");
     for failure in failures {
         assert!(

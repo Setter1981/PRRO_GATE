@@ -5,10 +5,18 @@
 //! the fiscal database takes no telemetry writes). Kept: at most `queue_max_reports` files and
 //! `queue_max_bytes` bytes — past either, the OLDEST is dropped and counted. `last-sent.json`
 //! holds the last report the collector accepted (the "Що надсилається" page shows it).
+//!
+//! A report the collector refused for itself ([`super::runner`]: answered 4xx three times) is
+//! SET ASIDE into [`REFUSED_DIR`] inside the queue folder — kept as it was, the newest
+//! [`REFUSED_KEPT`] of them, never sent again — so it no longer holds up the ones after it.
 
 use std::path::{Path, PathBuf};
 
 pub const LAST_SENT: &str = "last-sent.json";
+/// The folder (inside the queue folder) of the reports set aside.
+pub const REFUSED_DIR: &str = "refused";
+/// How many reports set aside are kept (the newest).
+pub const REFUSED_KEPT: usize = 20;
 
 /// A queued report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,9 +92,10 @@ pub fn push(
     Ok(dropped)
 }
 
-/// Remove queued reports: all (`None`), or those made at `level` or above.
+/// Remove queued reports — and reports set aside — : all (`None`), or those made at `level` or
+/// above.
 pub fn purge(dir: &Path, at_or_above: Option<u8>) {
-    for q in list(dir) {
+    for q in list(dir).into_iter().chain(refused(dir)) {
         if at_or_above.is_none_or(|l| q.level >= l) {
             let _ = std::fs::remove_file(&q.path);
         }
@@ -100,6 +109,28 @@ pub fn purge(dir: &Path, at_or_above: Option<u8>) {
             }
         }
     }
+}
+
+/// The reports set aside, oldest first.
+pub fn refused(dir: &Path) -> Vec<Queued> {
+    list(&dir.join(REFUSED_DIR))
+}
+
+/// Set a queued report aside: move it into [`REFUSED_DIR`] as it is, then keep only the newest
+/// [`REFUSED_KEPT`] there.
+pub fn set_aside(dir: &Path, item: &Queued) -> std::io::Result<()> {
+    let aside = dir.join(REFUSED_DIR);
+    std::fs::create_dir_all(&aside)?;
+    let name = item
+        .path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("a queued report without a name"))?;
+    std::fs::rename(&item.path, aside.join(name))?;
+    let kept = refused(dir);
+    for old in kept.iter().take(kept.len().saturating_sub(REFUSED_KEPT)) {
+        let _ = std::fs::remove_file(&old.path);
+    }
+    Ok(())
 }
 
 /// Mark a queued report delivered: it becomes `last-sent.json`.
