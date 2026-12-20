@@ -544,7 +544,10 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
         "vat_number",
         "test_mode",
     ] {
-        assert!(listed.contains(&field), "{field} is on the list: {listed:?}");
+        assert!(
+            listed.contains(&field),
+            "{field} is on the list: {listed:?}"
+        );
     }
     let expected_profile = RegisterProfile {
         org_name: "ТОВ «НОВА ВИГАДАНА НАЗВА»".into(),
