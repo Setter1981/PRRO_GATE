@@ -3072,8 +3072,7 @@ fn e50_d1(r: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
 
 /// The instant of `d` for a run at `r` (`None` for the END: dated when it is built).
 fn e50_at(d: E50Doc, r: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
-    d.at_min
-        .map(|m| e50_d1(r) + chrono::Duration::minutes(m))
+    d.at_min.map(|m| e50_d1(r) + chrono::Duration::minutes(m))
 }
 
 /// D1 under the harness's rule for a backdated document ([`backdate_checked`], E3b / E19b):
@@ -3100,9 +3099,8 @@ fn e50_d1_checked(
              {d1_ts} cannot be checked against it"
         )),
         Some(t) => {
-            let earliest = t
-                + chrono::Duration::hours(E50_HOURS_BACK)
-                + chrono::Duration::minutes(1);
+            let earliest =
+                t + chrono::Duration::hours(E50_HOURS_BACK) + chrono::Duration::minutes(1);
             Err(format!(
                 "D1 = R - 50 h = {d1_ts} (Kyiv) is not later than the server's last document's \
                  <TS> {last}: the harness's backdating rule refuses it. E50 can run from {} \
@@ -3284,10 +3282,7 @@ fn e50_answer(docs: &[u32], sent: &[E50Sent]) -> String {
     let accepted: Vec<u32> = docs
         .iter()
         .copied()
-        .filter(|n| {
-            sent.iter()
-                .any(|s| s.n == *n && s.sent == Sent::Accepted)
-        })
+        .filter(|n| sent.iter().any(|s| s.n == *n && s.sent == Sent::Accepted))
         .collect();
     if accepted.len() == docs.len() {
         return "accepted".into();
@@ -3303,7 +3298,11 @@ fn e50_answer(docs: &[u32], sent: &[E50Sent]) -> String {
             if accepted.is_empty() {
                 format!("{what} at #{}", s.n)
             } else {
-                format!("{what} at #{} (after {} accepted)", s.n, e50_list(&accepted))
+                format!(
+                    "{what} at #{} (after {} accepted)",
+                    s.n,
+                    e50_list(&accepted)
+                )
             }
         }
         _ => {
@@ -3339,10 +3338,7 @@ fn e50_span(from_ts: &str, to_ts: &str) -> Option<String> {
 /// The session's length by its documents' times: from the BEGIN's `<TS>` to the END's — or,
 /// without an accepted END, to the last document accepted.
 fn e50_session_length(sent: &[E50Sent]) -> String {
-    let Some(begin) = sent
-        .iter()
-        .find(|s| s.n == 1 && s.sent == Sent::Accepted)
-    else {
+    let Some(begin) = sent.iter().find(|s| s.n == 1 && s.sent == Sent::Accepted) else {
         return "no session: the BEGIN was not accepted".into();
     };
     let last = sent
@@ -9750,12 +9746,7 @@ async fn e50_body(run: &mut Run, rec: &mut E50Rec, pkg: &[E50PkgDoc]) -> Result<
 }
 
 /// The plan, the times and every branch's cleanup, logged before anything is sent.
-fn e50_note_plan(
-    run: &mut Run,
-    z1: u32,
-    r: chrono::DateTime<chrono::Utc>,
-    pkg: &[E50PkgDoc],
-) {
+fn e50_note_plan(run: &mut Run, z1: u32, r: chrono::DateTime<chrono::Utc>, pkg: &[E50PkgDoc]) {
     run.note(&[
         ("event", "E50_TIMES".into()),
         ("r_kyiv", kyiv_ts(r).0),
@@ -9890,10 +9881,7 @@ fn e50_finish(run: &mut Run, rec: &E50Rec, closed: bool, body_outcome: &str) -> 
             .into(),
         ),
         ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
-        (
-            "documents_sent",
-            format!("{}/{E50_DOC_CAP}", run.docs_sent),
-        ),
+        ("documents_sent", format!("{}/{E50_DOC_CAP}", run.docs_sent)),
     ];
     if !clean {
         let hint = if matches!(run.last_status, Some((true, _, _))) {
@@ -11937,10 +11925,7 @@ fn e50_plan_times_from_r() {
 fn e50_refuses_when_d1_is_not_after_the_servers_last_document() {
     let r = e50_r();
     // The server's last document a second before D1: D1 is allowed.
-    assert_eq!(
-        e50_d1_checked(r, Some("20261218095959")),
-        Ok(e50_d1(r))
-    );
+    assert_eq!(e50_d1_checked(r, Some("20261218095959")), Ok(e50_d1(r)));
     assert!(e50_d1_checked(r, Some("20261201000000")).is_ok());
     // At D1 or after it: refused, naming the earliest run (the last document + 50 h + 1 min).
     let e = e50_d1_checked(r, Some("20261218100000")).unwrap_err();
@@ -12228,7 +12213,9 @@ fn e50_verdict_wording() {
     // The END refused: every question answered, the session not closed by it.
     let v = verdict(Some((10, Sent::Refused)));
     assert!(v[..3].iter().all(|(_, a)| a == "accepted"), "{v:?}");
-    assert!(v[3].1.starts_with("not closed by the plan's END; 48 h 11 min"));
+    assert!(v[3]
+        .1
+        .starts_with("not closed by the plan's END; 48 h 11 min"));
     // The BEGIN refused: nothing reached, no session.
     let v = verdict(Some((1, Sent::Refused)));
     assert!(
@@ -12239,9 +12226,15 @@ fn e50_verdict_wording() {
     );
     assert_eq!(v[3].1, "no session: the BEGIN was not accepted");
     // Nothing sent, or the plan cut short without an answer (a cap).
-    assert_eq!(e50_answer(&[8, 9], &[]), "not reached (no document was sent)");
+    assert_eq!(
+        e50_answer(&[8, 9], &[]),
+        "not reached (no document was sent)"
+    );
     let two: Vec<E50Sent> = sent_until(None).into_iter().take(2).collect();
-    assert_eq!(e50_answer(&[8, 9], &two), "not reached (the plan stopped after #2)");
+    assert_eq!(
+        e50_answer(&[8, 9], &two),
+        "not reached (the plan stopped after #2)"
+    );
     // The STOPPED line's code and text, out of the harness's answer summary.
     assert_eq!(
         e50_code_text(&answer_summary(&Answer::Refused {
