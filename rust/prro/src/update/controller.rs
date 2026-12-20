@@ -846,8 +846,14 @@ impl UpdateController {
         if waited < chrono::Duration::days(threshold) {
             return staged;
         }
-        pending::report_waited(pool, &staged.release, since, waited, self.cfg.escalate_after_days)
-            .await;
+        pending::report_waited(
+            pool,
+            &staged.release,
+            since,
+            waited,
+            self.cfg.escalate_after_days,
+        )
+        .await;
         staged.release.urgency = Urgency::Urgent;
         staged
     }
@@ -4411,7 +4417,12 @@ mod tests {
     }
 
     /// A NORMAL release `version` of `body`, served under `/rel/` with its two signatures.
-    async fn publish_normal(server: &wiremock::MockServer, pkcs8: &[u8], version: &str, body: &[u8]) {
+    async fn publish_normal(
+        server: &wiremock::MockServer,
+        pkcs8: &[u8],
+        version: &str,
+        body: &[u8],
+    ) {
         use wiremock::matchers::{method, path};
         use wiremock::Mock;
         let (bytes, sig, sig2) = signed_release(pkcs8, version, Urgency::Normal, "t", body);
@@ -4493,11 +4504,17 @@ mod tests {
         crate::db::ledger_signal::pulse();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while c.status().last_check == before {
-            assert!(tokio::time::Instant::now() < deadline, "the pulse made no look");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pulse made no look"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let none = tokio::time::timeout(Duration::from_millis(500), c.install_requested()).await;
-        assert!(none.is_err(), "installed over another register's open shift");
+        assert!(
+            none.is_err(),
+            "installed over another register's open shift"
+        );
 
         // Every shift closed: the pulse installs it, the source not asked again.
         *lock(&probe.0) = Snapshot::default();
@@ -4505,7 +4522,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), c.install_requested())
             .await
             .expect("installed at once, not after the interval");
-        assert_eq!(manifest_requests(&server).await, asked, "a look, not a check");
+        assert_eq!(
+            manifest_requests(&server).await,
+            asked,
+            "a look, not a check"
+        );
         stop.send_replace(true);
         looping.await.unwrap().unwrap();
     }
@@ -4671,7 +4692,11 @@ mod tests {
         at.stage(&release_key().0, "0.3.0", Urgency::Urgent, "t");
         assert!(at.start().await);
         assert_eq!(
-            at.c.take_install_request().unwrap().release.version.to_string(),
+            at.c.take_install_request()
+                .unwrap()
+                .release
+                .version
+                .to_string(),
             "0.3.0"
         );
     }
@@ -4679,7 +4704,10 @@ mod tests {
     /// A package that failed its pre-flight or was rolled back is not tried again at the start.
     #[tokio::test]
     async fn a_failed_or_rolled_back_package_is_not_tried_at_the_start() {
-        for why in [state::failure::ROLLED_BACK, state::failure::PREFLIGHT_FAILED] {
+        for why in [
+            state::failure::ROLLED_BACK,
+            state::failure::PREFLIGHT_FAILED,
+        ] {
             let at = AtStart::new(enabled()).await;
             remember_failed(&at.c, &at.body, why);
             assert!(!at.start().await, "{why}");
@@ -4710,8 +4738,11 @@ mod tests {
         std::fs::remove_file(at.c.layout().staging_dir.join("prro-0.2.0.pkg")).unwrap();
         assert!(!at.start().await, "no package");
         let at = AtStart::new(enabled()).await;
-        std::fs::write(at.c.layout().staging_dir.join("prro-0.2.0.pkg"), b"the new progrAm")
-            .unwrap();
+        std::fs::write(
+            at.c.layout().staging_dir.join("prro-0.2.0.pkg"),
+            b"the new progrAm",
+        )
+        .unwrap();
         assert!(!at.start().await, "another package");
         assert!(at.c.take_install_request().is_none());
     }
@@ -4763,7 +4794,10 @@ mod tests {
     }
 
     /// A normal release over an open shift, pending since `days` ago (negative: in the future).
-    async fn waiting_for(days: i64, cfg: UpdatesCfg) -> (tempfile::TempDir, Arc<UpdateController>, sqlx::SqlitePool) {
+    async fn waiting_for(
+        days: i64,
+        cfg: UpdatesCfg,
+    ) -> (tempfile::TempDir, Arc<UpdateController>, sqlx::SqlitePool) {
         let dir = tempfile::tempdir().unwrap();
         let c = UpdateController::new(
             cfg,

@@ -153,14 +153,12 @@ where
     // `ledger_signal::marking` gives the body its own flag: a shift transition to `CLOSED`
     // inside it raises the flag, and "the ledger became quiet" is pulsed below — only once the
     // COMMIT succeeded, outside the transaction (a rolled-back body pulses nothing).
-    let (result, shift_closed) = crate::db::ledger_signal::marking(IN_WITH_IMMEDIATE.scope(
-        (),
-        async {
+    let (result, shift_closed) =
+        crate::db::ledger_signal::marking(IN_WITH_IMMEDIATE.scope((), async {
             let mut wt = WriteTxConn::new(&mut conn);
             f(&mut wt).await
-        },
-    ))
-    .await;
+        }))
+        .await;
     match result {
         Ok(r) => match sqlx::query("COMMIT").execute(&mut *conn).await {
             Ok(_) => {

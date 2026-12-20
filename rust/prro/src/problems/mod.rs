@@ -561,14 +561,30 @@ mod tests {
     fn a_release_that_waited_for_a_closed_shift_is_an_operator_matter_named_by_its_version() {
         assert_eq!(safe_code("V0_2_5"), Some("V0_2_5"));
         assert_eq!(
-            classify(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5"),
+            classify(
+                Source::Audit,
+                KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT,
+                "V0_2_5"
+            ),
             ProblemClass::OperatorAction
         );
-        let text = explain(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5");
+        let text = explain(
+            Source::Audit,
+            KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT,
+            "V0_2_5",
+        );
         assert!(text.contains("escalate_after_days"), "{text}");
         assert_ne!(
-            fingerprint(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5"),
-            fingerprint(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_6"),
+            fingerprint(
+                Source::Audit,
+                KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT,
+                "V0_2_5"
+            ),
+            fingerprint(
+                Source::Audit,
+                KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT,
+                "V0_2_6"
+            ),
             "one problem per release"
         );
     }
