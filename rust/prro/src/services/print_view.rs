@@ -1278,13 +1278,13 @@ impl<'a> Letters<'a> {
     /// letter.
     async fn of(&mut self, tx: i64) -> Result<String, PrintViewError> {
         if let Some(recorded) = &self.recorded {
-            if let Some(letter) = recorded
+            return recorded
                 .get(&tx)
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
-            {
-                return Ok(letter);
-            }
+                .ok_or(PrintViewError::NotPrintable(
+                    NotPrintable::TaxLetterUnknown { tx },
+                ));
         }
         if let Some(letter) = self.known.get(&tx) {
             return Ok(letter.clone());
