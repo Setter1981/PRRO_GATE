@@ -181,7 +181,6 @@ hyper-util = "0.1"
 
 # Crate cross-deps (will be wired in M2+)
 prro_crypto = { path = "../prro_crypto" }
-prro_escpos = { path = "../prro_escpos" }
 
 # The gateway as a Windows service (`prro service …`, `runtime/service/windows.rs`): the
 # service manager's API. Compiled on Windows only.
