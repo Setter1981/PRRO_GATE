@@ -92,7 +92,10 @@ async fn a_shift_closed_pulses_after_its_commit_and_other_moves_do_not() {
     let (_dir, pool) = pool().await;
     let mut quiet = prro::db::ledger_signal::subscribe();
     let id = shift_in(&pool, ShiftState::Closing).await;
-    assert!(!pulsed(&mut quiet).await, "opening and closing are not quiet");
+    assert!(
+        !pulsed(&mut quiet).await,
+        "opening and closing are not quiet"
+    );
 
     let reader = pool.clone();
     let woken = tokio::spawn(async move {
@@ -211,7 +214,10 @@ async fn the_plain_transition_and_the_senior_close_pulse_too() {
     };
     let refused = close("senior-unknown").await;
     assert!(
-        matches!(refused, SeniorCloseOutcome::RefusedCashierNotRegistered { .. }),
+        matches!(
+            refused,
+            SeniorCloseOutcome::RefusedCashierNotRegistered { .. }
+        ),
         "{refused:?}"
     );
     assert!(!pulsed(&mut quiet).await, "a refused senior close");
@@ -225,7 +231,10 @@ async fn the_plain_transition_and_the_senior_close_pulse_too() {
     .await
     .unwrap();
     let applied = close("senior-1").await;
-    assert!(matches!(applied, SeniorCloseOutcome::Applied), "{applied:?}");
+    assert!(
+        matches!(applied, SeniorCloseOutcome::Applied),
+        "{applied:?}"
+    );
     assert_eq!(state_of(&pool, senior).await, ShiftState::Closed);
     assert!(pulsed(&mut quiet).await, "the senior close");
 }

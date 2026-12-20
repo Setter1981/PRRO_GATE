@@ -250,7 +250,12 @@ impl Stand {
 }
 
 /// One exchange: the status code and the body; `None` — nothing accepted the connection.
-async fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> Option<(u16, serde_json::Value)> {
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Option<(u16, serde_json::Value)> {
     let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
@@ -357,7 +362,11 @@ async fn a_z_closing_the_shift_makes_the_loop_install_at_once() {
         assert_eq!(status, 200, "{body}");
         // A shift opened is no moment: nothing was asked for.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(controller.status().last_check.is_none(), "{:?}", controller.status());
+        assert!(
+            controller.status().last_check.is_none(),
+            "{:?}",
+            controller.status()
+        );
         let (status, body) = http(
             stand.addr(),
             "POST",
@@ -471,7 +480,10 @@ async fn start_and_watch(
     let mut stop_tx = Some(stop_tx);
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     while !serving.is_finished() {
-        assert!(std::time::Instant::now() < deadline, "the start never ended: {seen:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the start never ended: {seen:?}"
+        );
         let answer = http(stand.addr(), "GET", &format!("/v1/status/{FN}"), "")
             .await
             .map(|(status, body)| {
@@ -517,10 +529,8 @@ async fn a_staged_release_is_installed_at_the_start_before_the_first_request_is_
     assert_eq!(state.phase, Phase::AwaitingConfirmation);
     assert_eq!(state.to_version, "0.9.0");
     assert!(
-        seen.iter()
-            .flatten()
-            .all(|(status, code)| *status == 503
-                && (code == "GATEWAY_STARTING" || code == "GATEWAY_UPDATING")),
+        seen.iter().flatten().all(|(status, code)| *status == 503
+            && (code == "GATEWAY_STARTING" || code == "GATEWAY_UPDATING")),
         "never a real answer before the install: {seen:?}"
     );
 }
@@ -530,7 +540,12 @@ async fn a_staged_release_is_installed_at_the_start_before_the_first_request_is_
 /// signature only.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_serves_and_installs_nothing_when_the_rules_or_the_checks_say_no() {
-    for case in ["shift open", "rolled back", "only by the button", "one signature"] {
+    for case in [
+        "shift open",
+        "rolled back",
+        "only by the button",
+        "one signature",
+    ] {
         let stand = Stand::new(UPDATES).await;
         let package = good_preflight_stub(stand.dir.path(), "0.9.0");
         let trust = staged_on_disk(&stand, &package, case != "one signature");
@@ -586,13 +601,9 @@ async fn the_start_serves_and_installs_nothing_when_the_rules_or_the_checks_say_
                 )
                 .unwrap();
             }
-            "only by the button" => {
-                stand
-                    .exec(
-                        "INSERT INTO gateway_meta (key, value) VALUES ('update.auto_install', 'off')",
-                    )
-                    .await
-            }
+            "only by the button" => stand
+                .exec("INSERT INTO gateway_meta (key, value) VALUES ('update.auto_install', 'off')")
+                .await,
             _ => {}
         }
         let (ended, seen) = start_and_watch(&stand, trust, true).await;

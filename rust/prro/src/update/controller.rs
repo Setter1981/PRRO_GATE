@@ -4823,14 +4823,21 @@ mod tests {
     async fn a_normal_release_waiting_three_days_installs_as_an_urgent_one_reported_once() {
         let (_dir, c, pool) = waiting_for(2, enabled()).await;
         let (staged, decision) = c.evaluate().await.unwrap().unwrap();
-        assert!(matches!(decision, Decision::WaitForShiftsToClose(_)), "{decision:?}");
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
         assert_eq!(staged.release.urgency, Urgency::Normal);
         assert!(waited_rows(&pool).await.is_empty());
 
         let (_dir, c, pool) = waiting_for(4, enabled()).await;
         let (staged, decision) = c.evaluate().await.unwrap().unwrap();
         assert_eq!(decision, Decision::InstallNow);
-        assert_eq!(staged.release.urgency, Urgency::Urgent, "taken as an urgent one");
+        assert_eq!(
+            staged.release.urgency,
+            Urgency::Urgent,
+            "taken as an urgent one"
+        );
         assert!(c.install().await.is_ok());
         assert_eq!(
             c.take_install_request().unwrap().release.urgency,
@@ -4857,7 +4864,10 @@ mod tests {
             pool.clone(),
         );
         let (_, decision) = c.evaluate().await.unwrap().unwrap();
-        assert!(matches!(decision, Decision::WaitForQuiet(_)), "{decision:?}");
+        assert!(
+            matches!(decision, Decision::WaitForQuiet(_)),
+            "{decision:?}"
+        );
     }
 
     /// `escalate_after_days = 0`: never.
@@ -4872,7 +4882,10 @@ mod tests {
         )
         .await;
         let (_, decision) = c.evaluate().await.unwrap().unwrap();
-        assert!(matches!(decision, Decision::WaitForShiftsToClose(_)), "{decision:?}");
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
         assert!(waited_rows(&pool).await.is_empty());
     }
 
@@ -4883,7 +4896,10 @@ mod tests {
         let (_dir, c, pool) = waiting_for(-5, enabled()).await;
         let before = chrono::Utc::now();
         let (_, decision) = c.evaluate().await.unwrap().unwrap();
-        assert!(matches!(decision, Decision::WaitForShiftsToClose(_)), "{decision:?}");
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
         let stored = crate::problems::store::meta_get(&pool, pending::SINCE_KEY)
             .await
             .unwrap()
