@@ -196,12 +196,12 @@ pub async fn restore_one(
     }
     let mut set_aside = Vec::new();
     for (current, kept) in moves {
-        if current.exists() {
-            std::fs::rename(&current, &kept).map_err(|source| RestoreError::Io {
-                what: "setting aside",
-                path: current.clone(),
-                source,
-            })?;
+        let moved = move_aside(&current, &kept).map_err(|source| RestoreError::Io {
+            what: "setting aside",
+            path: current.clone(),
+            source,
+        })?;
+        if moved {
             set_aside.push(kept);
         }
     }
@@ -239,8 +239,67 @@ pub async fn restore_one(
     })
 }
 
+/// Rename `current` to `kept`. `Ok(true)` — moved; `Ok(false)` — there was nothing under the
+/// name `current`.
+///
+/// Not "look, then rename": a `-wal` / `-shm` companion can vanish between the look and the
+/// rename. Closing a pool is not a barrier for the database's files — a connection that was
+/// reading the live database a moment ago (the checks before a rollback) may still be closing
+/// in the background, and SQLite removes the companions when the last connection goes (seen
+/// 2026-12-20 on a loaded machine: the companion was there at the look and gone at the
+/// rename). Then its content is already in the main file, which is set aside whole — nothing
+/// is lost, and it is not a failure: a failure here would leave the live name empty with the
+/// snapshot not yet copied. So the rename itself is the look: "no such file" for a `current`
+/// that is indeed not there is "nothing to set aside"; any other failure is an error.
+fn move_aside(current: &Path, kept: &Path) -> std::io::Result<bool> {
+    match std::fs::rename(current, kept) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !current.exists() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_aside;
+
+    /// A companion that is not there (never was, or SQLite removed it between the caller's
+    /// look and the rename) is "nothing to set aside", not a failure.
+    #[test]
+    fn a_name_with_nothing_under_it_is_not_a_failure_to_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (current, kept) = (dir.path().join("main.db-wal"), dir.path().join("kept-wal"));
+        assert!(matches!(move_aside(&current, &kept), Ok(false)));
+        assert!(!kept.exists(), "nothing appears under the set-aside name");
+    }
+
+    #[test]
+    fn a_file_under_the_name_is_moved_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (current, kept) = (dir.path().join("main.db"), dir.path().join("kept"));
+        std::fs::write(&current, b"ledger").unwrap();
+        assert!(matches!(move_aside(&current, &kept), Ok(true)));
+        assert!(!current.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"ledger");
+    }
+
+    /// "No such file" is forgiven only when the file to move is really not there: a rename
+    /// that fails for the place it goes to (no such folder) reports the same kind of error and
+    /// stays a failure — the file was NOT set aside.
+    #[test]
+    fn a_file_that_is_there_and_could_not_be_moved_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("main.db");
+        std::fs::write(&current, b"ledger").unwrap();
+        let kept = dir.path().join("no-such-folder").join("kept");
+        let err = move_aside(&current, &kept).expect_err("the rename cannot succeed");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&current).unwrap(), b"ledger");
+    }
 }

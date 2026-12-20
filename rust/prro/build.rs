@@ -16,6 +16,12 @@ mod build_id;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=migrations");
+    // The secure database's chain, embedded the same way (it was not watched before: a file
+    // added there was not seen by an incremental build).
+    println!("cargo:rerun-if-changed=migrations_secure");
+    // The reverse scripts of both chains (`db::migrations_undo`), embedded the same way.
+    println!("cargo:rerun-if-changed=migrations-undo");
+    println!("cargo:rerun-if-changed=migrations_secure-undo");
     println!("cargo:rerun-if-changed=proto/fiscal_server.proto");
     // Self-update (`update::manifest`): a release manifest names the target triple its
     // package was built for; the running program compares it with its own.
