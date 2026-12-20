@@ -221,6 +221,16 @@ async fn the_plain_transition_and_the_senior_close_pulse_too() {
         "{refused:?}"
     );
     assert!(!pulsed(&mut quiet).await, "a refused senior close");
+    // A cashier the register knows: its certificate, then the cashier's binding to it.
+    sqlx::query(
+        "INSERT INTO operator_certs (ski_hex, fiscal_number, cert_fingerprint, cert_der, \
+         fetched_at, source) VALUES (?, ?, 'fp', x'00', '2026-12-20T00:00:00Z', 'manual')",
+    )
+    .bind("ab".repeat(32))
+    .bind(FN)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO cashier_certs (cashier_id, fiscal_number, primary_cert_ski_hex) VALUES (?, ?, ?)",
     )
