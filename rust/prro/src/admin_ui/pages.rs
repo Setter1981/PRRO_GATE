@@ -1765,6 +1765,7 @@ mod tests {
             offline_month_seconds_used: 0,
             offline_month_seconds_limit: OFFLINE_MONTH_MAX_SECONDS,
             attention: attention.iter().map(|a| a.to_string()).collect(),
+            pending_restart: None,
         }
     }
 

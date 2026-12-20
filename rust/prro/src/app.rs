@@ -212,6 +212,10 @@ struct Inner {
     /// The self-update controller of the serving process (`update::controller`), attached by
     /// `main` before the supervisor starts; unset for every other command and in tests.
     updates: std::sync::OnceLock<Arc<crate::update::controller::UpdateController>>,
+    /// Listener fronts bound by the process that runs this app and outlive it
+    /// (`runtime::ingress::fronts`): the supervisor serves through them instead of binding its
+    /// own listeners. Unset for every other caller — the supervisor binds as it always did.
+    listener_fronts: std::sync::OnceLock<Arc<crate::runtime::ingress::fronts::ListenerFronts>>,
 }
 
 impl App {
@@ -411,6 +415,7 @@ impl App {
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
                 updates: std::sync::OnceLock::new(),
+                listener_fronts: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -425,6 +430,22 @@ impl App {
     /// The attached self-update controller, if any.
     pub fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
         self.inner.updates.get()
+    }
+
+    /// Hand the supervisor listener fronts bound by the process that runs this app (once; a
+    /// second attach is ignored). The supervisor serves through them, and its stop waits until
+    /// no request can reach it any more ([`crate::runtime::ingress::fronts::ListenerFronts::
+    /// quiesced`]); it empties their slots when it returns.
+    pub fn attach_listener_fronts(
+        &self,
+        fronts: Arc<crate::runtime::ingress::fronts::ListenerFronts>,
+    ) {
+        let _ = self.inner.listener_fronts.set(fronts);
+    }
+
+    /// The attached listener fronts, if any.
+    pub fn listener_fronts(&self) -> Option<Arc<crate::runtime::ingress::fronts::ListenerFronts>> {
+        self.inner.listener_fronts.get().cloned()
     }
 
     /// The write paths an ingress request started and that run DETACHED from it

@@ -409,6 +409,25 @@ fn update_block(
     }
     b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
     b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
+    // The staged release waiting for its moment (what `GET /v1/status/:fn` shows as
+    // `pending_restart`): the version, since when, and what it waits for.
+    if let Some((version, since, waits_for)) = &s.waiting {
+        let why = match waits_for.as_str() {
+            crate::update::controller::WAITS_FOR_SHIFT => {
+                "відкрита зміна — звичайне оновлення встановлюється, коли всі зміни закриті"
+            }
+            crate::update::controller::WAITS_FOR_DOCUMENT => "документ у дорозі",
+            _ => "команда оператора",
+        };
+        b.push_str(&row(
+            WAITING_ROW,
+            &format!(
+                "<span class=\"mono\">{}</span> з <span class=\"mono\">{}</span> — {why}",
+                esc(version),
+                esc(since)
+            ),
+        ));
+    }
     // Design §12.2: what the release's second signature showed — required to install.
     b.push_str(&row(SECOND_SIGNATURE_ROW, &dash(&s.second_signature)));
     // "Only by the button" (`update::auto_install`): after the rows above, which stay as they
@@ -474,6 +493,9 @@ pub const AUTO_INSTALL_PATH: &str = "/shliuz/onovlennia/avto";
 
 /// The block's row of the second signature (design §12.2): required, not a report.
 pub const SECOND_SIGNATURE_ROW: &str = "Другий підпис випуску (потрібен для встановлення)";
+
+/// The block's row of a staged release waiting for its moment.
+pub const WAITING_ROW: &str = "Чекає на момент встановлення";
 
 /// What «Встановити зараз» answers when the release's second signature is not enough
 /// (`update::controller::Withheld::SecondSignature`).

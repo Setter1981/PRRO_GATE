@@ -29,8 +29,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use tokio::net::TcpListener;
-
 use crate::app::App;
 use crate::config::ListenerKind;
 use crate::db::models::enums::{Protocol, Severity};
@@ -42,6 +40,7 @@ use crate::runtime::bindings::{
 use crate::runtime::ingress::inline_binding::production_write_path_live;
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
+use crate::runtime::ingress::fronts::ListenerFronts;
 use crate::runtime::ingress::server::{self, IngressState};
 use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
 use crate::runtime::registry_reload::{self, Reloader};
@@ -490,7 +489,22 @@ where
     // (behaviourally pinned in `tests/a3_final_binding_flip.rs` — a revert to
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
     let write_path: Arc<dyn WritePathEntry> = production_write_path_live(app.clone(), live.clone());
-    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry, &live, start_set).await?;
+    // The listener fronts (`runtime::ingress::fronts`): the ones the process running this app
+    // bound — they outlive this round, and until it serves they answer what their owner put in
+    // force — or this round's own, bound here as the supervisor always bound its listeners
+    // (no refusal; stopped with the round).
+    let (fronts, own_fronts) = match app.listener_fronts() {
+        Some(fronts) => (fronts, false),
+        None => (
+            Arc::new(ListenerFronts::bind(&app.config().listeners, None, None).await?),
+            true,
+        ),
+    };
+    // Whatever way this function returns, the routers it puts in the fronts' slots — and the
+    // app they hold — are let go of.
+    let _release = ReleaseFronts(Arc::clone(&fronts));
+    let bound_ingress =
+        bind_rest_ingress(&app, &write_path, &registry, &live, start_set, &fronts).await?;
     // The local admin page (`[admin_ui] enabled = true`): bound with the ingress listeners,
     // before any task runs, so a non-loopback address or a failed bind is a start failure.
     let admin_ui_listener = crate::admin_ui::bind_if_enabled(&app.config().admin_ui)
@@ -695,7 +709,7 @@ where
             ),
         ));
     }
-    // Every listener is served through a front (`server::front`). A Ready one is activated
+    // Every listener is served through a front (`ingress::fronts`). A Ready one is activated
     // here, before it is served, so it answers exactly as the plain ingress router does; a
     // NotProvisioned one stays empty (`503 FN_NOT_PROVISIONED`). What activates an empty one
     // — its activator and the state it would serve with — is kept HERE, on the supervisor's
@@ -703,24 +717,16 @@ where
     // knows when the register has been brought up. The listener's router never holds it, so
     // no request can reach that state before the front is activated.
     let mut waiting: registry_reload::WaitingListeners = HashMap::new();
-    let mut fronts = Vec::with_capacity(bound_ingress.len());
-    for (listener, front, name) in bound_ingress {
-        let front_router = match front {
-            IngressFront::Ready(state) => {
-                let (activator, front_router) = server::front(state.listener_fn.clone());
-                activator.activate(*state);
-                front_router
-            }
+    for (activator, front) in bound_ingress {
+        match front {
+            IngressFront::Ready(state) => activator.activate(*state),
             IngressFront::NotProvisioned {
                 fiscal_number,
                 parked,
             } => {
-                let (activator, front_router) = server::front(fiscal_number.clone());
                 waiting.insert(fiscal_number, Box::new(move || activator.activate(*parked)));
-                front_router
             }
-        };
-        fronts.push((listener, front_router, name));
+        }
     }
     if let Some((publisher, reloader)) = reload {
         tasks.push(SupervisedTask::runs_until_shutdown(
@@ -738,14 +744,17 @@ where
     // Without a watch loop nothing brings a register up while the service runs: the empty
     // fronts stay empty for good (dropping an activator leaves its front as it is).
     drop(waiting);
-    for (listener, front_router, name) in fronts {
-        let handle = tokio::spawn(server::serve_front(
-            listener,
-            front_router,
-            shutdown_rx.clone(),
-        ));
-        tasks.push(SupervisedTask::graceful(name, handle));
-    }
+    // The core serves from here on: a refusal the fronts' owner put in force until now is
+    // lifted. The round's stop waits until no request can reach it and none it was handed is
+    // still being answered (`ListenerFronts::quiesced`) — under the one shared grace, as it
+    // waited for its own ingress servers (invariant #9). Own fronts start serving here, where
+    // the supervisor always spawned its ingress servers (fronts its owner bound serve already).
+    fronts.open();
+    fronts.serve();
+    tasks.push(SupervisedTask::graceful(
+        "ingress-fronts",
+        spawn_fronts_task(Arc::clone(&fronts), own_fronts, shutdown_rx.clone()),
+    ));
     // The operator actions that change the ledger (`operator_actions`): ONE runner, shared by
     // the admin page and the control channel — the service's app (its per-register write
     // lease) and the registry in force.
@@ -867,6 +876,47 @@ where
     result
 }
 
+/// Empties the fronts' slots when dropped: the routers this round put there hold its app.
+struct ReleaseFronts(Arc<ListenerFronts>);
+
+impl Drop for ReleaseFronts {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// The round's side of its listener fronts, a supervised task. Before the shutdown flip: it
+/// ends — a loop-death, audited — only if a listener's server ends unasked. At the flip: the
+/// round's own fronts stop serving (axum's graceful shutdown, as its ingress servers did); then
+/// it ends once no request can reach this round and none it was handed is still answered
+/// ([`ListenerFronts::quiesced`]) — joined under the one shared grace.
+fn spawn_fronts_task(
+    fronts: Arc<ListenerFronts>,
+    own: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = async {
+                while !*shutdown_rx.borrow_and_update() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+            () = fronts.died() => {
+                anyhow::bail!("an ingress listener stopped serving before the shutdown");
+            }
+        }
+        if own {
+            fronts.stop_servers();
+        }
+        fronts.quiesced().await;
+        Ok(())
+    })
+}
+
 /// What a bound `RestHttp` listener serves.
 enum IngressFront {
     /// The FN is registered and passed the D1 preflight — the real ingress router.
@@ -899,14 +949,17 @@ enum IngressFront {
 ///      unconfigured FN;
 ///   3. per-`RestHttp`-FN D1 frozen-slot preflight (cash baseline + kind drift) — for
 ///      REGISTERED FNs only, and still a boot failure;
-///   4. `driver_id` validation + `TcpListener::bind` (both still boot failures).
+///   4. `driver_id` validation + the listener's front (both still boot failures). The
+///      socket itself is bound by [`ListenerFronts::bind`] — by the caller, from the same
+///      config and with the same checks, or earlier by the process that runs this app.
 async fn bind_rest_ingress(
     app: &App,
     write_path: &Arc<dyn WritePathEntry>,
     registry: &BindingsRegistry,
     live: &RegistryHandle,
     start_set: Option<&std::collections::HashSet<String>>,
-) -> anyhow::Result<Vec<(TcpListener, IngressFront, String)>> {
+    fronts: &ListenerFronts,
+) -> anyhow::Result<Vec<(server::FrontActivator, IngressFront)>> {
     let listeners = app.config().listeners.clone();
 
     // (1) D2 loopback-only pilot — refuse a non-loopback RestHttp bind.
@@ -1000,36 +1053,21 @@ async fn bind_rest_ingress(
                 })?;
         }
 
-        // (5) validate driver_id + bind (bind error = boot failure).
+        // (5) validate driver_id + the listener's front (bound by `ListenerFronts::bind`, with
+        // SO_REUSEADDR as before; an error there is a boot failure too).
         let driver_id = DriverId::new(&l.driver_id).map_err(|e| {
             anyhow::anyhow!(
                 "RS-2 ingress listener (fn {}) invalid driver_id: {e}",
                 l.fiscal_number
             )
         })?;
-        let ip = l
-            .bind_ip()
-            .map_err(|e| anyhow::anyhow!("RS-2 ingress bind: {e}"))?;
-        // SO_REUSEADDR — the supervisor is fail-stop-and-restart by design, so a
-        // restart that races an ingress connection in TIME_WAIT must still be
-        // able to re-bind the loopback port instead of boot-looping on
-        // EADDRINUSE.  (tokio's `TcpListener::bind` does not set it.)
-        let addr = std::net::SocketAddr::new(ip, l.port);
-        let socket = if ip.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()
-        } else {
-            tokio::net::TcpSocket::new_v6()
-        }
-        .map_err(|e| anyhow::anyhow!("RS-2 ingress socket {addr}: {e}"))?;
-        socket
-            .set_reuseaddr(true)
-            .map_err(|e| anyhow::anyhow!("RS-2 ingress set_reuseaddr {addr}: {e}"))?;
-        socket
-            .bind(addr)
-            .map_err(|e| anyhow::anyhow!("RS-2 ingress bind {addr}: {e}"))?;
-        let listener = socket
-            .listen(1024)
-            .map_err(|e| anyhow::anyhow!("RS-2 ingress listen {addr}: {e}"))?;
+        let port = fronts.port_for(&l.fiscal_number).ok_or_else(|| {
+            anyhow::anyhow!(
+                "RS-2 ingress listener (fn {}, port {}): no bound front for it",
+                l.fiscal_number,
+                l.port
+            )
+        })?;
 
         let front = if provisioned {
             IngressFront::Ready(Box::new(IngressState {
@@ -1064,18 +1102,14 @@ async fn bind_rest_ingress(
                 }),
             }
         };
-        // Name keys the supervised-task / audit entity_id — include the bind IP
-        // so the same fn+port on `127.0.0.1` vs `::1` cannot collide.
-        let name = format!("ingress:rest:{}:{}:{}", l.fiscal_number, ip, l.port);
         tracing::info!(
             target: "prro::runtime::supervisor",
             fiscal_number = %l.fiscal_number,
-            bind_ip = %ip,
-            port = l.port,
+            listener = %port.name,
             provisioned,
-            "RS-2 ingress listener bound"
+            "RS-2 ingress listener ready"
         );
-        bound.push((listener, front, name));
+        bound.push((port.activator(), front));
     }
     Ok(bound)
 }

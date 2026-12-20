@@ -52,6 +52,7 @@ use super::state;
 use super::{audit, events};
 use crate::config::UpdatesCfg;
 use crate::db::models::enums::Severity;
+use crate::runtime::ingress::dto::PendingRestart;
 
 /// What is in flight, as the running service sees it.
 #[async_trait::async_trait]
@@ -121,6 +122,10 @@ pub struct Status {
     /// The automatic-install switch ([`super::auto_install`]); `None` — not read (no database
     /// to read it from).
     pub auto_install: Option<AutoInstall>,
+    /// The staged release waiting for its moment, as the loop last found it: `(version, since
+    /// — RFC 3339, what it waits for — `shift_open` / `document_in_progress` / `operator`)`.
+    /// `None` — nothing waits.
+    pub waiting: Option<(String, String, String)>,
 }
 
 impl Status {
@@ -270,7 +275,28 @@ pub struct UpdateController {
     /// The second signature file's answer for the release the last check accepted
     /// ([`UpdateController::observe_second_signature`]).
     second_signature: Mutex<Option<ObservedSecondSignature>>,
+    /// The staged release waiting for its moment, as the loop last found it.
+    waiting: Mutex<Option<Waiting>>,
+    /// Where the waiting release is published for the status route (the serving process's
+    /// listener fronts, `update::serve`); `None` — nowhere.
+    pending_restart: Mutex<Option<Arc<watch::Sender<Option<PendingRestart>>>>>,
 }
+
+/// A staged release waiting for its moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Waiting {
+    version: Version,
+    since: chrono::DateTime<chrono::Utc>,
+    /// `shift_open` / `document_in_progress` / `operator`.
+    waits_for: &'static str,
+}
+
+/// What a waiting release waits for, in the status route's words: a shift open on a register.
+pub const WAITS_FOR_SHIFT: &str = "shift_open";
+/// … a document on its way.
+pub const WAITS_FOR_DOCUMENT: &str = "document_in_progress";
+/// … the operator's request (automatic install is off, or its switch cannot be read).
+pub const WAITS_FOR_OPERATOR_REQUEST: &str = "operator";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -296,7 +322,44 @@ impl UpdateController {
             blocking: Arc::new(tokio::sync::Mutex::new(())),
             not_retried_audited: Mutex::new(None),
             second_signature: Mutex::new(None),
+            waiting: Mutex::new(None),
+            pending_restart: Mutex::new(None),
         })
+    }
+
+    /// Publish the waiting release to `notes` from now on (the serving process's listener
+    /// fronts show it in `GET /v1/status/:fn` as `pending_restart`).
+    pub fn publish_pending_restart_to(&self, notes: Arc<watch::Sender<Option<PendingRestart>>>) {
+        *lock(&self.pending_restart) = Some(notes);
+    }
+
+    /// The staged release `version` waits for `waits_for` (`None` — it does not wait: nothing
+    /// staged, or its install was asked for). "Since" is the first look that found this version
+    /// waiting, kept while it keeps waiting, whatever for.
+    fn note_waiting(&self, version: Option<Version>, waits_for: Option<&'static str>) {
+        let now = {
+            let mut waiting = lock(&self.waiting);
+            *waiting = match (version, waits_for) {
+                (Some(version), Some(waits_for)) => Some(Waiting {
+                    version,
+                    since: waiting
+                        .as_ref()
+                        .filter(|w| w.version == version)
+                        .map_or_else(chrono::Utc::now, |w| w.since),
+                    waits_for,
+                }),
+                _ => None,
+            };
+            waiting.clone()
+        };
+        if let Some(notes) = lock(&self.pending_restart).as_ref() {
+            notes.send_replace(now.map(|w| PendingRestart {
+                reason: "update".into(),
+                version: Some(w.version.to_string()),
+                since: w.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                waits_for: w.waits_for.into(),
+            }));
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -406,6 +469,13 @@ impl UpdateController {
                 .and_then(ObservedSecondSignature::waits)
                 .map(|(version, why)| waiting_for_second_signature(version, &why)),
             auto_install: None,
+            waiting: lock(&self.waiting).as_ref().map(|w| {
+                (
+                    w.version.to_string(),
+                    w.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    w.waits_for.to_string(),
+                )
+            }),
         }
     }
 
@@ -819,22 +889,29 @@ impl UpdateController {
     async fn install_when_quiet(&self, shutdown: &mut watch::Receiver<bool>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.cfg.quiet_wait_secs);
         loop {
+            let staged_version = self.staged().map(|s| s.release.version);
             if let Err(withheld) = self.switch_allows().await {
+                self.note_waiting(staged_version, Some(WAITS_FOR_OPERATOR_REQUEST));
                 self.record(&withheld);
                 return;
             }
             match self.evaluate().await {
                 Ok(Some((_, Decision::InstallNow))) => {
+                    // Asked for (the fronts refuse from now on), or refused for its second
+                    // signature: either way it no longer waits for a moment.
+                    self.note_waiting(None, None);
                     if let Err(e) = self.install().await {
                         self.record(&e.line());
                     }
                     return;
                 }
-                Ok(Some((_, d @ Decision::WaitForShiftsToClose(_)))) => {
+                Ok(Some((staged, d @ Decision::WaitForShiftsToClose(_)))) => {
+                    self.note_waiting(Some(staged.release.version), Some(WAITS_FOR_SHIFT));
                     self.record(&d.reason().unwrap_or_default());
                     return;
                 }
-                Ok(Some((_, d @ Decision::WaitForQuiet(_)))) => {
+                Ok(Some((staged, d @ Decision::WaitForQuiet(_)))) => {
+                    self.note_waiting(Some(staged.release.version), Some(WAITS_FOR_DOCUMENT));
                     if tokio::time::Instant::now() >= deadline {
                         self.record(&format!(
                             "postponed to the next check: {}",
@@ -843,7 +920,10 @@ impl UpdateController {
                         return;
                     }
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    self.note_waiting(None, None);
+                    return;
+                }
                 Err(e) => {
                     self.record(&e);
                     return;
@@ -906,6 +986,8 @@ impl UpdateController {
                 }
                 if self.staged().is_some() && self.install.borrow().is_none() {
                     self.install_when_quiet(&mut shutdown).await;
+                } else if self.staged().is_none() {
+                    self.note_waiting(None, None);
                 }
             }
         })
@@ -1220,6 +1302,7 @@ pub fn offline_status(
         second_signature: None,
         install_waits: None,
         auto_install,
+        waiting: None,
     }
 }
 
