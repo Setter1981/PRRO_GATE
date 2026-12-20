@@ -239,7 +239,11 @@ async fn ledger(pool: &SqlitePool, dps: &StubDpsChannel) -> Ledger {
             "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?",
         )
         .await,
-        next_lnd: scalar(pool, "SELECT next_lnd FROM node_state WHERE fiscal_number = ?").await,
+        next_lnd: scalar(
+            pool,
+            "SELECT next_lnd FROM node_state WHERE fiscal_number = ?",
+        )
+        .await,
         free_codes: scalar(
             pool,
             "SELECT COUNT(*) FROM offline_codes \
@@ -644,7 +648,10 @@ async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() 
         let again = through_the_ingress(&rig, cmd).await;
         answers.push((first, again));
     }
-    let refused_then_pending = ((503, SHIFT_24H.to_string()), (202, "IN_PROGRESS".to_string()));
+    let refused_then_pending = (
+        (503, SHIFT_24H.to_string()),
+        (202, "IN_PROGRESS".to_string()),
+    );
     assert_eq!(answers[0], refused_then_pending, "the service cash-in");
     assert_eq!(answers[1], refused_then_pending, "the sale");
     assert_eq!(
