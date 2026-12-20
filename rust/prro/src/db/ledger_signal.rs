@@ -48,9 +48,8 @@ impl LedgerQuiet {
 
 /// Listen from now on (pulses before this call are not seen).
 pub fn subscribe() -> LedgerQuiet {
-    let mut rx = sender().subscribe();
-    rx.borrow_and_update();
-    LedgerQuiet(rx)
+    // A fresh receiver has seen the value in force: only later pulses wake it.
+    LedgerQuiet(sender().subscribe())
 }
 
 /// Pulse: a shift reached `CLOSED` and its transaction is committed. Never blocks, never fails.
