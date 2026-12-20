@@ -260,7 +260,9 @@ fn add(total: &mut i64, value: i64) -> Result<(), PeriodReportError> {
 }
 
 /// What makes two tax rows the same row: the group and its rates
-/// (`tx, tx_short_form, txpr, dtpr, txal, txty`).
+/// (`tx, tx_short_form, txpr, dtpr, txal, txty`) — as each Z issued them, so a rate changed
+/// within the period is one row per rate, never summed under one (PRRO_GATE-y1j.7; a payment
+/// form renamed within it is likewise one row per `(type, name)`).
 type TaxKey = (i64, bool, String, String, i64, i64);
 
 type ZRow = (

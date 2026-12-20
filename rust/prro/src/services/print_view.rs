@@ -25,13 +25,20 @@
 //! the drain (the rule of the answer to the register software, `dto::receipt_identity`). Never
 //! our ordinal `offline_fiscal_no`.
 //!
-//! **Snapshotted vs today's settings.** Items, payments, totals and the tax rows come from the
-//! stored payload read by the SIGNER's own parse with the receipt's pinned tax snapshot
-//! ([`stored_check_for_print`]): the rates and tax sums are what was signed. The tax LETTER is
-//! not in the snapshot; it is read from the register's tax table by group number, which keeps
-//! every row ever created (a deleted group is only deactivated) and never changes a letter
-//! (only rates can be updated), so a reprint shows the original letter. Organisation, point
-//! and address are not snapshotted: a reprint shows today's.
+//! **The document's own data, not today's settings** (PRRO_GATE-y1j.7). The form of an issued
+//! document shows what was issued. A receipt's items, payments (the form's name — the signed
+//! `<M NM>` — and its class, `<M T>`), totals and tax rows come from the stored payload read by
+//! the SIGNER's own parse with the receipt's pinned tax snapshot ([`stored_check_for_print`]):
+//! the rates and tax sums are what was signed, whatever the tax table says today. A Z's figures
+//! and its tax / payment rows are its own stored body (what its `<TXS>` / `<M>` were built
+//! from); a service receipt's sum and a cash advance's sum and slip are their stored payload.
+//! The number, the time and the hash are the document's ledger row; a Z's closing cash is its
+//! shift's row, fixed once the shift is `CLOSED`. A value the document does NOT carry is read
+//! from the register's current settings only by THE list, [`FROM_CURRENT_SETTINGS`]: the header
+//! (name, point, address, tax numbers, mode) and the tax letter. The print settings (paper,
+//! card-slip block, footer, copy mark) are settings of the paper, not of the document: they
+//! stay current. The X report is no issued document — it is built live from today's settings
+//! ([`x_report_view`]); the period report sums its Z reports' own rows ([`period_report_view`]).
 //!
 //! **Change** (`РЕШТА`) is the stored `rm` of the cash leg it was given from (the signed
 //! `<M RM>`); that leg's line shows what was handed over (`<M SM>`).
@@ -104,6 +111,48 @@ pub fn levy_name(rate: &str) -> &'static str {
     }
 }
 
+/// THE list (PRRO_GATE-y1j.7; operator, 2026-12-20: an issued document is shown and printed with
+/// its own data): what the form of an ISSUED document shows that the document itself does not
+/// carry — the ONLY values such a form reads from the register's current settings. Everything
+/// else on it is the document's own (module doc); the print settings (paper, card-slip block,
+/// footer, copy mark) are the paper's and stay current by rule; the product line is the
+/// product's constant ([`PRODUCT_LINE`]). Read by [`register_print`] (the header) and `Letters`
+/// (the tax letter), nowhere else. The X report is not an issued document and reads today's
+/// settings throughout ([`x_report_view`]).
+///
+/// `(the field on the form, why it comes from the current settings)`.
+pub const FROM_CURRENT_SETTINGS: &[(&str, &str)] = &[
+    (
+        "org_name",
+        "row 1, the business's name: the signed bytes carry none (their `<DAT>` holds FN, TN, ZN \
+         and DI only). Keeping it per document needs storage that is not there yet — open \
+         (PRRO_GATE-y1j.7). No path of the product changes it after registration today \
+         (`fiscal_number_config::update_org_metadata` has no caller)",
+    ),
+    ("point_name", "row 2, the point's name: as row 1"),
+    ("address", "row 3, the point's address: as row 1"),
+    (
+        "vat_number",
+        "row 4, `ПН`: the signed `<DAT TN>` carries ONE number — the VAT number when set, else \
+         the tax number (`fiscal_number_config::header_tn`) — while the form prints both rows. \
+         No path of the product changes either after registration",
+    ),
+    ("tax_number", "row 5, `ІД`: as row 4"),
+    (
+        "test_mode",
+        "the test mark: the document does not say which tax service took it; a register's mode \
+         is fixed at registration (no path of the product changes it)",
+    ),
+    (
+        "tax letter",
+        "row 11 and the tax rows of a receipt and of a report: the signed `<TX>` / `<TXS>` carry \
+         the group's NUMBER, not its letter. The tax table keeps every group it ever had — \
+         removing one only deactivates it (`tax_groups::soft_delete`), `tax_groups::find` still \
+         finds it — and no path rewrites a letter, so the letter read is the one the group had \
+         when the document was issued",
+    ),
+];
+
 /// States that are never a receipt, whatever else the row carries — a guard on top of
 /// [`counted_in_turnover`].
 const NEVER_A_RECEIPT: &[&str] = &[
@@ -156,7 +205,8 @@ pub enum NotPrintable {
     /// An offline receipt / cash advance whose own hash is not held: the offline control
     /// number (row 32) and the link's `mac` cannot be printed.
     OfflineWithoutHash,
-    /// A tax group the register's tax table does not know: its letter (row 11) is not held.
+    /// A tax group the register's tax table has no row for: its letter (row 11) is not held.
+    /// A removed group is not one of these — removal only deactivates its row.
     TaxLetterUnknown { tx: i64 },
     /// A report tax row in the short form (a receipt signed without a tax snapshot): its rate
     /// is not held.
@@ -272,7 +322,8 @@ pub struct RegisterPrint {
 /// no cashier name (D5). Paper, card-slip block and footer from the register's print settings
 /// (`print_settings::get` — its defaults when none are stored: 58 mm, slip on (D6), no footer).
 /// THE one source of these settings for every printed form (the print block and the admin
-/// print page).
+/// print page). The register's data read here are exactly the header entries of
+/// [`FROM_CURRENT_SETTINGS`] (plus the fiscal number, the register the document belongs to).
 pub async fn register_print(
     main: &SqlitePool,
     fiscal_number: &str,
@@ -284,12 +335,14 @@ pub async fn register_print(
     let stored = print_settings::get(main, fiscal_number)
         .await
         .map_err(unreadable)?;
+    // The header: FROM_CURRENT_SETTINGS (the document does not carry it).
     let mut profile = RegisterProfile::new(cfg.fiscal_number, cfg.tax_number);
     profile.org_name = cfg.org_name.unwrap_or_default();
     profile.point_name = cfg.point_name.unwrap_or_default();
     profile.address = cfg.org_address.unwrap_or_default();
     profile.vat_number = cfg.vat_payer_inn;
     profile.test_mode = cfg.fiscal_mode == FiscalMode::Test;
+    // The product's constant, and the paper's settings (current by rule).
     profile.product_line = PRODUCT_LINE.to_string();
     profile.show_slip = stored.show_slip;
     profile.footer_lines = stored.footer_lines();
@@ -329,6 +382,13 @@ pub async fn document_view(
 /// The X report of the register's open shift at `now`: the shift's totals exactly as the Z
 /// would aggregate them (`convert::aggregate_z_payload`, the X answer's own source) and the
 /// cash on hand. No number: the gateway does not number X reports.
+///
+/// Not an issued document: built live, so the CURRENT settings are right here — the header is
+/// today's (a name or an address may change while the shift is open; the X shows the current
+/// one), and so are the letters. The tax table cannot change while the shift is open
+/// (`admin_w4_z0::refuse_tax_change_with_shift_not_closed`); the payment forms' guard is being
+/// added — the X's figures are its receipts' own rows (their stored `<M NM>`, their pinned
+/// rates) whatever the tables say.
 pub async fn x_report_view(
     main: &SqlitePool,
     secure: &SqlitePool,
@@ -377,7 +437,10 @@ pub async fn x_report_view(
 }
 
 /// The period report of the days `from ..= to` at `now`: `services::period_report` (the Z
-/// reports of the period, summed), laid out as the layout crate expects.
+/// reports of the period, summed), laid out as the layout crate expects. It sums what each Z
+/// issued — its stored rows: a tax group whose rate changed within the period is one row per
+/// rate (`period_report` keys a row by the group AND its rates), a payment form renamed within
+/// it one row per name (keyed by class and name) — never merged under one rate or one name.
 pub async fn period_report_view(
     main: &SqlitePool,
     secure: &SqlitePool,
@@ -1075,7 +1138,8 @@ fn z_ref(z: &PeriodZ) -> Result<ZRef, PrintViewError> {
 
 // ── tax letters ─────────────────────────────────────────────────────────────
 
-/// The register's tax letters by group number, read once per view.
+/// The register's tax letters by group number, read once per view — the "tax letter" entry of
+/// [`FROM_CURRENT_SETTINGS`]: the signed document names the group, not its letter.
 struct Letters<'a> {
     secure: &'a SqlitePool,
     fiscal_number: &'a str,
@@ -1092,7 +1156,9 @@ impl<'a> Letters<'a> {
     }
 
     /// The letter of group `tx`. `tax_groups::find` returns a deactivated ("deleted") group as
-    /// well, and nothing rewrites a letter, so an old receipt keeps its letter.
+    /// well, and nothing rewrites a letter, so an old receipt keeps its letter. Only a group the
+    /// table never held (no path of the product deletes a row) has none: refused, never printed
+    /// without its letter.
     async fn of(&mut self, tx: i64) -> Result<String, PrintViewError> {
         if let Some(letter) = self.known.get(&tx) {
             return Ok(letter.clone());
@@ -1279,6 +1345,45 @@ mod tests {
             })
             .to_string(),
             "not_issued: REJECTED"
+        );
+    }
+
+    /// Every field of the printed header is the document's own, the paper's, the product's — or
+    /// an entry of THE list, [`FROM_CURRENT_SETTINGS`]. Exhaustive: a field added to
+    /// `RegisterProfile` does not compile here until it is placed.
+    #[test]
+    fn every_header_field_is_the_documents_the_papers_or_on_the_list() {
+        let RegisterProfile {
+            org_name: _,      // the list
+            point_name: _,    // the list
+            address: _,       // the list
+            vat_number: _,    // the list
+            tax_number: _,    // the list
+            test_mode: _,     // the list
+            fiscal_number: _, // the document's own: `<DAT FN>`, the register it is found under
+            product_line: _,  // the product's constant, PRODUCT_LINE
+            footer_lines: _,  // the paper's (print settings)
+            show_slip: _,     // the paper's (print settings)
+            show_cashier: _,  // the paper's (D5: off)
+        } = RegisterProfile::new("4000000055", "12345678");
+        let listed: Vec<&str> = FROM_CURRENT_SETTINGS.iter().map(|(f, _)| *f).collect();
+        assert_eq!(
+            listed,
+            [
+                "org_name",
+                "point_name",
+                "address",
+                "vat_number",
+                "tax_number",
+                "test_mode",
+                "tax letter"
+            ]
+        );
+        assert!(
+            FROM_CURRENT_SETTINGS
+                .iter()
+                .all(|(_, why)| why.trim().len() > 10),
+            "every entry says why"
         );
     }
 
