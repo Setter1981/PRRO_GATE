@@ -1,2 +1,3 @@
 test-support	prro-collector	prro-collector	reports::tests::a_long_report_is_split_between_sections_under_the_limit_with_numbered_heads	false
+test-support	prro-collector	prro-collector	reports::tests::the_comparison_sums_the_mirrors_and_only_a_differing_result_is_a_mismatch	false
 test-support	prro-collector	prro-collector	reports::tests::words_for_durations_shares_and_states	false
