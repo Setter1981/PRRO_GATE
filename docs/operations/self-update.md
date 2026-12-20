@@ -278,6 +278,11 @@ taken, so **the program repeats the same request with the same `idempotency_key`
 `Retry-After` and gets what the first request would have got (never a second document). The
 two codes and this rule are in the ingress contract (`rust/prro-ingress-contract`).
 
+So "the port answers" no longer means "the gateway is up": whatever waits for the gateway after
+a start waits for an answer other than `503 GATEWAY_STARTING` (the serving tests' helpers do),
+and whatever asks "is the gateway running?" counts `GATEWAY_STARTING` / `GATEWAY_UPDATING` as
+running (the rehearsal kit's start, service install, add-register and status do).
+
 The order of an install's stop: the front switches to `GATEWAY_UPDATING` FIRST, then the core
 stops through its ordinary graceful stop; a request the core was already answering (a document
 on its way to the tax service) finishes with its real answer — the core's stop waits until no
