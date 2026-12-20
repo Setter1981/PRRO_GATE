@@ -1,0 +1,5 @@
+test-support	print-service	print-service::status	a_folder_printer_is_ready_when_the_folder_can_be_written	false
+test-support	print-service	print-service::status	a_fresh_look_tells_ready_unreachable_and_unknown	false
+test-support	print-service	print-service::status	the_list_shows_every_printer_with_its_capabilities_before_any_look	false
+test-support	print-service	print-service::status	the_status_of_an_unknown_printer_is_an_error_answer	false
+test-support	print-service	print-service::status	the_test_sheet_route_prints_the_sheet_in_the_printers_code_page	false

@@ -1,0 +1,4 @@
+live-dps	print-service	print-service	codepage::tests::names_parse_back	false
+live-dps	print-service	print-service	codepage::tests::russian_and_ascii_and_controls	false
+live-dps	print-service	print-service	codepage::tests::ukrainian_letters_sit_where_the_pages_put_them	false
+live-dps	print-service	print-service	codepage::tests::windows_1251_has_no_0x98	false
