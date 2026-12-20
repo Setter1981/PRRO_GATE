@@ -420,6 +420,23 @@ function Get-GatewayStatus($settings) {
     catch { return $null }
 }
 
+# Шлюз запущен, но ещё не обслуживает: запускается или ставит обновление (на любой запрос
+# отвечает 503 с кодом GATEWAY_STARTING / GATEWAY_UPDATING). Возвращает этот код или $null.
+function Get-GatewayNotYet($settings) {
+    $url = "http://127.0.0.1:$($settings.port)/v1/status/$($settings.fn_gateway)"
+    try { Invoke-RestMethod -Uri $url -TimeoutSec 3 | Out-Null; return $null }
+    catch {
+        if (($null -eq $_.Exception.Response) -or ([int]$_.Exception.Response.StatusCode -ne 503)) { return $null }
+        if ([string]$_.ErrorDetails.Message -match '"error_code"\s*:\s*"(GATEWAY_STARTING|GATEWAY_UPDATING)"') { return $Matches[1] }
+        return $null
+    }
+}
+
+# Работает ли наш шлюз на порту: обслуживает или ещё не обслуживает (выше).
+function Test-GatewayRunning($settings) {
+    return [bool]((Get-GatewayStatus $settings) -or (Get-GatewayNotYet $settings))
+}
+
 switch ($Action) {
 
     'GatewaySetup' {
@@ -660,7 +677,7 @@ switch ($Action) {
         # Кассу добавляют при остановленном шлюзе: команды заведения берут базу целиком.
         foreach ($r in @($mapping.registers)) {
             $probe = [pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway }
-            if (Get-GatewayStatus $probe) {
+            if (Test-GatewayRunning $probe) {
                 if (Get-GatewayService) {
                     Fail "Шлюз работает службой Windows ($ServiceName). Остановите службу (от администратора: net stop $ServiceName), запустите это ещё раз, затем net start $ServiceName."
                 }
@@ -766,7 +783,7 @@ switch ($Action) {
         if (Get-GatewayService) {
             Fail "Шлюз установлен службой Windows ($ServiceName) и запускается сам. Состояние - rehearsal-status.cmd; снять службу - gateway-service-off.cmd."
         }
-        if (Get-GatewayStatus $settings) { Fail "Шлюз уже работает на порту $($settings.port)." }
+        if (Test-GatewayRunning $settings) { Fail "Шлюз уже работает на порту $($settings.port)." }
         if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
         $log = Join-Path $GatewayDir 'serve.log'
         Write-Host "Шлюз работает (касса $($settings.fn_gateway), порт $($settings.port)). Журнал: $log"
@@ -786,7 +803,7 @@ switch ($Action) {
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
         if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
         if (Get-GatewayService) { Fail "Служба $ServiceName уже установлена. Состояние - rehearsal-status.cmd." }
-        if (Get-GatewayStatus $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
+        if (Test-GatewayRunning $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
         # Наш шлюз не работает (выше): занятый порт кассы держит другая программа.
         $busy = @(Get-BusyListenerPorts (Get-RigMapping $settings).registers)
         if ($busy.Count -gt 0) {
@@ -944,7 +961,13 @@ switch ($Action) {
         foreach ($line in @(Get-GatewayDirAccessLines $GatewayDir (Get-DirAccess $GatewayDir) (Get-GatewayDirAclSpec))) { Write-Host $line }
         foreach ($r in @((Get-RigMapping $settings).registers)) {
             Write-Host "Касса WebCheck $($r.webcheck) -> касса шлюза $($r.gateway) (тестовая), порт $($r.port)"
-            $status = Get-GatewayStatus ([pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway })
+            $probe = [pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway }
+            $status = Get-GatewayStatus $probe
+            $notYet = if ($status) { $null } else { Get-GatewayNotYet $probe }
+            if ($notYet) {
+                Write-Host ("  Шлюз: работает, но ещё не обслуживает - " + $(if ($notYet -eq 'GATEWAY_UPDATING') { 'ставит обновление' } else { 'запускается' }) + '. Повторите rehearsal-status.cmd через минуту.')
+                continue
+            }
             if (-not $status) {
                 Write-Host ("  Шлюз: не отвечает " + $(if ($service) { '(служба; смотрите журнал шлюза).' } else { '(gateway-start.cmd).' }))
                 continue

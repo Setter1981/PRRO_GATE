@@ -113,7 +113,8 @@ impl Serving {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// `GET http://127.0.0.1:{port}{path}` once the service answers there: (status, body).
+    /// `GET http://127.0.0.1:{port}{path}` once the service answers there: (status, body). The
+    /// ingress answers `503 GATEWAY_STARTING` until the service serves — not its answer yet.
     fn get(&mut self, port: u16, path: &str) -> (u16, String) {
         let url = format!("http://127.0.0.1:{port}{path}");
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -123,7 +124,12 @@ impl Serving {
             }
             match ureq::get(&url).timeout(Duration::from_secs(2)).call() {
                 Ok(r) => return (r.status(), r.into_string().unwrap()),
-                Err(ureq::Error::Status(code, r)) => return (code, r.into_string().unwrap()),
+                Err(ureq::Error::Status(code, r)) => {
+                    let body = r.into_string().unwrap();
+                    if !starting(code, &body) {
+                        return (code, body);
+                    }
+                }
                 Err(_) => {}
             }
             assert!(
@@ -165,6 +171,13 @@ impl Drop for Serving {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The ingress's answer while the service is still starting (`prro_ingress_contract`).
+fn starting(code: u16, body: &str) -> bool {
+    code == 503
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|v| v["error_code"] == prro_ingress_contract::GATEWAY_STARTING)
 }
 
 fn listening(port: u16) -> bool {
