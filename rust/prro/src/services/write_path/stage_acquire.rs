@@ -1148,7 +1148,19 @@ pub async fn run(
                 // from ingress through stage_acquire → INSERT PREPARED).
                 signed_by_cashier_id: command.signed_by_cashier_id.clone(),
             };
-            fd::insert_prepared_tx(tx, &new_doc).await?;
+            // [Step 8a] The header the document is issued under (migration 056,
+            //           PRRO_GATE-y1j.7): the register's settings read in THIS
+            //           transaction, its snapshot inserted or found, its id on the row
+            //           at INSERT — every kind of document, the lazy BEGIN's and the
+            //           never-left re-issue's sub-runs included.  Plain SQLite, no
+            //           network, no crypto (invariant #1).  A resumed document returned
+            //           above with its own id: nothing re-pins it.
+            let header_snapshot_id =
+                crate::db::repositories::document_header_snapshots::pin_for_new_document_tx(
+                    tx, &fn_id,
+                )
+                .await?;
+            fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;
 
             // [Step 8″] S1 — the excise stamp ledger, the RECORD, right after the PREPARED row
             //           (same transaction): the document's marks (SALE → SOLD, admitted over

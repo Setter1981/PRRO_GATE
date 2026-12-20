@@ -33,12 +33,15 @@
 //! and its tax / payment rows are its own stored body (what its `<TXS>` / `<M>` were built
 //! from); a service receipt's sum and a cash advance's sum and slip are their stored payload.
 //! The number, the time and the hash are the document's ledger row; a Z's closing cash is its
-//! shift's row, fixed once the shift is `CLOSED`. A value the document does NOT carry is read
-//! from the register's current settings only by THE list, [`FROM_CURRENT_SETTINGS`]: the header
-//! (name, point, address, tax numbers, mode) and the tax letter. The print settings (paper,
-//! card-slip block, footer, copy mark) are settings of the paper, not of the document: they
-//! stay current. The X report is no issued document — it is built live from today's settings
-//! ([`x_report_view`]); the period report sums its Z reports' own rows ([`period_report_view`]).
+//! shift's row, fixed once the shift is `CLOSED`. The header (name, point, address, tax numbers,
+//! mode) is the one the document was issued under — its header snapshot, migration 056
+//! ([`stored_document_print`]). A value the document does NOT carry is read from the register's
+//! current settings only by THE list, [`FROM_CURRENT_SETTINGS`]: the tax letter. The print
+//! settings (paper, card-slip block, footer, copy mark) are settings of the paper, not of the
+//! document: they stay current. The X report is no issued document — it is built live from
+//! today's settings ([`x_report_view`]); the period report sums its Z reports' own rows
+//! ([`period_report_view`]); both are printed now, about now, under today's header
+//! ([`register_print`]).
 //!
 //! **Change** (`РЕШТА`) is the stored `rm` of the cash leg it was given from (the signed
 //! `<M RM>`); that leg's line shows what was handed over (`<M SM>`).
@@ -70,6 +73,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::db::models::enums::{FiscalMode, ShiftState};
+use crate::db::repositories::document_header_snapshots::{self, DocumentHeader};
 use crate::db::repositories::fiscal_documents::counted_in_turnover;
 use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::{
@@ -114,44 +118,24 @@ pub fn levy_name(rate: &str) -> &'static str {
 /// THE list (PRRO_GATE-y1j.7; operator, 2026-12-20: an issued document is shown and printed with
 /// its own data): what the form of an ISSUED document shows that the document itself does not
 /// carry — the ONLY values such a form reads from the register's current settings. Everything
-/// else on it is the document's own (module doc); the print settings (paper, card-slip block,
-/// footer, copy mark) are the paper's and stay current by rule; the product line is the
-/// product's constant ([`PRODUCT_LINE`]). Read by [`register_print`] (the header) and `Letters`
-/// (the tax letter), nowhere else. The X report is not an issued document and reads today's
-/// settings throughout ([`x_report_view`]).
+/// else on it is the document's own (module doc) — the header included: the snapshot the
+/// document was minted with (migration 056, [`document_register_print`]); the print settings
+/// (paper, card-slip block, footer, copy mark) are the paper's and stay current by rule; the
+/// product line is the product's constant ([`PRODUCT_LINE`]). Read by `Letters` (the tax
+/// letter), nowhere else. The X report is not an issued document and reads today's settings
+/// throughout ([`x_report_view`]).
 ///
 /// `(the field on the form, why it comes from the current settings)`.
-pub const FROM_CURRENT_SETTINGS: &[(&str, &str)] = &[
-    (
-        "org_name",
-        "row 1, the business's name: the signed bytes carry none (their `<DAT>` holds FN, TN, ZN \
-         and DI only). Keeping it per document needs storage that is not there yet — open \
-         (PRRO_GATE-y1j.7). No path of the product changes it after registration today \
-         (`fiscal_number_config::update_org_metadata` has no caller)",
-    ),
-    ("point_name", "row 2, the point's name: as row 1"),
-    ("address", "row 3, the point's address: as row 1"),
-    (
-        "vat_number",
-        "row 4, `ПН`: the signed `<DAT TN>` carries ONE number — the VAT number when set, else \
-         the tax number (`fiscal_number_config::header_tn`) — while the form prints both rows. \
-         No path of the product changes either after registration",
-    ),
-    ("tax_number", "row 5, `ІД`: as row 4"),
-    (
-        "test_mode",
-        "the test mark: the document does not say which tax service took it; a register's mode \
-         is fixed at registration (no path of the product changes it)",
-    ),
-    (
-        "tax letter",
-        "row 11 and the tax rows of a receipt and of a report: the signed `<TX>` / `<TXS>` carry \
-         the group's NUMBER, not its letter. The tax table keeps every group it ever had — \
-         removing one only deactivates it (`tax_groups::soft_delete`), `tax_groups::find` still \
-         finds it — and no path rewrites a letter, so the letter read is the one the group had \
-         when the document was issued",
-    ),
-];
+pub const FROM_CURRENT_SETTINGS: &[(&str, &str)] = &[(
+    "tax letter",
+    "row 11 and the tax rows of a receipt and of a report: the signed `<TX>` / `<TXS>` carry \
+     the group's NUMBER, not its letter, and the header snapshot (migration 056) holds no \
+     letters — the tax table is in the secure database, which neither the main write \
+     transaction that mints a document nor a main-database migration (the backfill) can read. \
+     The tax table keeps every group it ever had — removing one only deactivates it \
+     (`tax_groups::soft_delete`), `tax_groups::find` still finds it — and no path rewrites a \
+     letter, so the letter read is the one the group had when the document was issued",
+)];
 
 /// States that are never a receipt, whatever else the row carries — a guard on top of
 /// [`counted_in_turnover`].
@@ -215,6 +199,15 @@ pub enum NotPrintable {
     /// the lines, so a stored one is not of this gateway's making and has no printed form.
     ReceiptLevelAdjustment,
 }
+
+/// The detail of the [`PrintViewError::Unreadable`] refusal of a stored document that names no
+/// header snapshot (`fiscal_documents.header_snapshot_id` NULL). Not a state the ledger reaches:
+/// the 056 backfill gave every older document one, both places that mint a row pin one, and a
+/// database restored from an older backup is migrated — backfill included — when it is opened.
+/// A row without one is a broken row: refused as unreadable (the reprint route answers it as an
+/// internal error and logs it), never printed under today's header instead.
+pub const HEADER_NOT_STORED: &str =
+    "the document names no header snapshot (fiscal_documents.header_snapshot_id is NULL)";
 
 /// Why no printable view was built. Never a partial view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,13 +310,12 @@ pub struct RegisterPrint {
     pub settings: PrintSettings,
 }
 
-/// The register's printing profile, from its stored settings. Organisation, point and address
-/// may be unset → empty (the layout skips an empty header line). Product line = [`PRODUCT_LINE`];
-/// no cashier name (D5). Paper, card-slip block and footer from the register's print settings
-/// (`print_settings::get` — its defaults when none are stored: 58 mm, slip on (D6), no footer).
-/// THE one source of these settings for every printed form (the print block and the admin
-/// print page). The register's data read here are exactly the header entries of
-/// [`FROM_CURRENT_SETTINGS`] (plus the fiscal number, the register the document belongs to).
+/// The register's printing profile under its CURRENT header — for the forms printed now, about
+/// now: the X report and the period report (a stored document is printed under its own header,
+/// [`document_register_print`]). Organisation, point and address may be unset → empty (the
+/// layout skips an empty header line). Product line = [`PRODUCT_LINE`]; no cashier name (D5).
+/// Paper, card-slip block and footer from the register's print settings (`print_settings::get`
+/// — its defaults when none are stored: 58 mm, slip on (D6), no footer).
 pub async fn register_print(
     main: &SqlitePool,
     fiscal_number: &str,
@@ -332,16 +324,58 @@ pub async fn register_print(
         .await
         .map_err(unreadable)?
         .ok_or(PrintViewError::NotFound(Missing::Register))?;
-    let stored = print_settings::get(main, fiscal_number)
+    let header = DocumentHeader {
+        org_name: cfg.org_name,
+        point_name: cfg.point_name,
+        address: cfg.org_address,
+        vat_number: cfg.vat_payer_inn,
+        tax_number: cfg.tax_number,
+        test_mode: cfg.fiscal_mode == FiscalMode::Test,
+    };
+    profile_with_header(main, cfg.fiscal_number, &header).await
+}
+
+/// The printing profile of a stored document `d` of `fiscal_number`: ITS header — the snapshot
+/// it was minted with (`fiscal_documents.header_snapshot_id`, migration 056), whatever the
+/// register's settings say today — and the register's print settings (the paper's, current by
+/// rule). No snapshot ([`HEADER_NOT_STORED`]), a snapshot of another register or one that cannot
+/// be read → [`PrintViewError::Unreadable`]: never today's header instead.
+pub async fn document_register_print(
+    main: &SqlitePool,
+    fiscal_number: &str,
+    d: &DocumentView,
+) -> Result<RegisterPrint, PrintViewError> {
+    let id = d
+        .header_snapshot_id
+        .ok_or_else(|| unreadable(HEADER_NOT_STORED))?;
+    let stored = document_header_snapshots::get(main, id)
         .await
         .map_err(unreadable)?;
-    // The header: FROM_CURRENT_SETTINGS (the document does not carry it).
-    let mut profile = RegisterProfile::new(cfg.fiscal_number, cfg.tax_number);
-    profile.org_name = cfg.org_name.unwrap_or_default();
-    profile.point_name = cfg.point_name.unwrap_or_default();
-    profile.address = cfg.org_address.unwrap_or_default();
-    profile.vat_number = cfg.vat_payer_inn;
-    profile.test_mode = cfg.fiscal_mode == FiscalMode::Test;
+    if stored.fiscal_number != fiscal_number {
+        return Err(unreadable(format!(
+            "the header snapshot {id} of a document of {fiscal_number} is register {}'s",
+            stored.fiscal_number
+        )));
+    }
+    profile_with_header(main, fiscal_number.to_string(), &stored.header).await
+}
+
+/// THE one mapping of a header to the printed profile, for every printed form (the print block
+/// and the admin print page): the header as given, the product's constant, the paper's settings.
+async fn profile_with_header(
+    main: &SqlitePool,
+    fiscal_number: String,
+    header: &DocumentHeader,
+) -> Result<RegisterPrint, PrintViewError> {
+    let stored = print_settings::get(main, &fiscal_number)
+        .await
+        .map_err(unreadable)?;
+    let mut profile = RegisterProfile::new(fiscal_number, header.tax_number.clone());
+    profile.org_name = header.org_name.clone().unwrap_or_default();
+    profile.point_name = header.point_name.clone().unwrap_or_default();
+    profile.address = header.address.clone().unwrap_or_default();
+    profile.vat_number = header.vat_number.clone();
+    profile.test_mode = header.test_mode;
     // The product's constant, and the paper's settings (current by rule).
     profile.product_line = PRODUCT_LINE.to_string();
     profile.show_slip = stored.show_slip;
@@ -363,6 +397,31 @@ pub async fn document_view(
     fiscal_number: &str,
     selector: &Selector,
 ) -> Result<Document, PrintViewError> {
+    let d = find_document(main, fiscal_number, selector).await?;
+    view_of(main, secure, fiscal_number, &d).await
+}
+
+/// A stored document's view and ITS printing profile ([`document_register_print`]) — what every
+/// printed form of a stored document lays out (`printable::view`: the print block and the admin
+/// print page).
+pub async fn stored_document_print(
+    main: &SqlitePool,
+    secure: &SqlitePool,
+    fiscal_number: &str,
+    selector: &Selector,
+) -> Result<(Document, RegisterPrint), PrintViewError> {
+    let d = find_document(main, fiscal_number, selector).await?;
+    let doc = view_of(main, secure, fiscal_number, &d).await?;
+    let rp = document_register_print(main, fiscal_number, &d).await?;
+    Ok((doc, rp))
+}
+
+/// The stored document `selector` names among `fiscal_number`'s.
+async fn find_document(
+    main: &SqlitePool,
+    fiscal_number: &str,
+    selector: &Selector,
+) -> Result<DocumentView, PrintViewError> {
     let found = match selector {
         Selector::Id(id) => register_views::document(main, fiscal_number, id).await,
         Selector::Number(n) => {
@@ -375,8 +434,7 @@ pub async fn document_view(
         Selector::LastZ => last_printable(main, fiscal_number, LAST_Z_SQL).await,
     }
     .map_err(unreadable)?;
-    let d = found.ok_or(PrintViewError::NotFound(Missing::Document))?;
-    view_of(main, secure, fiscal_number, &d).await
+    found.ok_or(PrintViewError::NotFound(Missing::Document))
 }
 
 /// The X report of the register's open shift at `now`: the shift's totals exactly as the Z
@@ -1350,16 +1408,18 @@ mod tests {
 
     /// Every field of the printed header is the document's own, the paper's, the product's — or
     /// an entry of THE list, [`FROM_CURRENT_SETTINGS`]. Exhaustive: a field added to
-    /// `RegisterProfile` does not compile here until it is placed.
+    /// `RegisterProfile` does not compile here until it is placed. Since migration 056 the
+    /// header rows are the document's own (its header snapshot); the list holds the tax letter
+    /// alone.
     #[test]
     fn every_header_field_is_the_documents_the_papers_or_on_the_list() {
         let RegisterProfile {
-            org_name: _,      // the list
-            point_name: _,    // the list
-            address: _,       // the list
-            vat_number: _,    // the list
-            tax_number: _,    // the list
-            test_mode: _,     // the list
+            org_name: _,      // the document's own: its header snapshot
+            point_name: _,    // the document's own: its header snapshot
+            address: _,       // the document's own: its header snapshot
+            vat_number: _,    // the document's own: its header snapshot
+            tax_number: _,    // the document's own: its header snapshot
+            test_mode: _,     // the document's own: its header snapshot
             fiscal_number: _, // the document's own: `<DAT FN>`, the register it is found under
             product_line: _,  // the product's constant, PRODUCT_LINE
             footer_lines: _,  // the paper's (print settings)
@@ -1367,18 +1427,7 @@ mod tests {
             show_cashier: _,  // the paper's (D5: off)
         } = RegisterProfile::new("4000000055", "12345678");
         let listed: Vec<&str> = FROM_CURRENT_SETTINGS.iter().map(|(f, _)| *f).collect();
-        assert_eq!(
-            listed,
-            [
-                "org_name",
-                "point_name",
-                "address",
-                "vat_number",
-                "tax_number",
-                "test_mode",
-                "tax letter"
-            ]
-        );
+        assert_eq!(listed, ["tax letter"]);
         assert!(
             FROM_CURRENT_SETTINGS
                 .iter()
@@ -1425,6 +1474,7 @@ mod tests {
             signed_by_cashier_id: None,
             unsigned_xml_sha256: hash,
             z_report_number: None,
+            header_snapshot_id: None,
         }
     }
 

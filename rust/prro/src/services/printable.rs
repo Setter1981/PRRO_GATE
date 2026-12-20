@@ -201,9 +201,12 @@ pub async fn build(
     block(&doc, &rp, width).map_err(PrintBlockError::Layout)
 }
 
-/// The document view of `source` and the register's printing profile (its stored print
-/// settings included) — what [`build`] lays out. The admin print page (`admin_ui::print`) takes
-/// the same pair and lays it out through [`block`] with its own per-call choices (paper, copy).
+/// The document view of `source` and the printing profile it is laid out with (the register's
+/// stored print settings included) — what [`build`] lays out. A stored document comes with ITS
+/// header (the snapshot it was issued under, `print_view::stored_document_print`); an X / period
+/// report, printed now, with today's (`print_view::register_print`). The admin print page
+/// (`admin_ui::print`) takes the same pair and lays it out through [`block`] with its own
+/// per-call choices (paper, copy).
 pub async fn view(
     main: &SqlitePool,
     secure: &SqlitePool,
@@ -213,7 +216,9 @@ pub async fn view(
 ) -> Result<(Document, RegisterPrint), PrintBlockError> {
     let doc = match source {
         PrintSource::Stored(selector) => {
-            print_view::document_view(main, secure, fiscal_number, selector).await
+            return print_view::stored_document_print(main, secure, fiscal_number, selector)
+                .await
+                .map_err(PrintBlockError::View);
         }
         PrintSource::XReport => print_view::x_report_view(main, secure, fiscal_number, now).await,
         PrintSource::Period { from, to } => {
