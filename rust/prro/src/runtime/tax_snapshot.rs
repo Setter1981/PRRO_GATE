@@ -107,10 +107,7 @@ pub async fn load_for_fn_driver_with_letters(
             fn_id: fn_id.to_string(),
             source,
         })?;
-    let letters: TaxLetters = every
-        .iter()
-        .map(|g| (g.tx_num, g.letter.clone()))
-        .collect();
+    let letters: TaxLetters = every.iter().map(|g| (g.tx_num, g.letter.clone())).collect();
     let raw: Vec<_> = every.into_iter().filter(|g| g.is_active).collect();
 
     // External mid-review CRIT-1 — load active driver_tax_mapping

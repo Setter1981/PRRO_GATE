@@ -1601,8 +1601,16 @@ mod tests {
         let pool = tax_table().await;
         let recorded = BTreeMap::from([(1, "Л".to_string()), (5, " ГБ ".to_string())]);
         let mut letters = Letters::recorded(&pool, "4000000055", Some(recorded));
-        assert_eq!(letters.of(1).await, Ok("Л".to_string()), "not the table's А");
-        assert_eq!(letters.of(5).await, Ok("ГБ".to_string()), "trimmed as the table's");
+        assert_eq!(
+            letters.of(1).await,
+            Ok("Л".to_string()),
+            "not the table's А"
+        );
+        assert_eq!(
+            letters.of(5).await,
+            Ok("ГБ".to_string()),
+            "trimmed as the table's"
+        );
         assert_eq!(
             letters.of(7).await,
             Err(PrintViewError::NotPrintable(
