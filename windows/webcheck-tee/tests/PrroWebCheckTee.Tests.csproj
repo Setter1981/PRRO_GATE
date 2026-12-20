@@ -14,7 +14,7 @@
          DLL has them — src/Net40Compat.cs in place of the two .NET 4.5 APIs. Still on .NET 8. -->
     <DefineConstants Condition="'$(TeeNet40)' == 'true'">$(DefineConstants);NET40</DefineConstants>
     <!-- As the DLL's: the heartbeat reads the version of the assembly it is compiled into. -->
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -27,7 +27,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 
-  <!-- The same build identity as the DLL (`0.2.0+<commit>`). -->
+  <!-- The same build identity as the DLL (`0.2.1+<commit>`). -->
   <Import Project="../BuildIdentity.targets" />
 
 </Project>
