@@ -1155,6 +1155,7 @@ fn the_heartbeat_counts_what_the_run_did_and_says_why_each_divergence_diverged()
         ("commands_posted", 3),
         ("retries", 0),
         ("gateway_5xx", 0),
+        ("gateway_busy_waits", 0),
         ("ignored", 3),
         ("unreadable_lines", 0),
         ("shift_opened", 0),
