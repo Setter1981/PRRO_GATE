@@ -2,6 +2,7 @@ live-dps	print-service	print-service::refusals	a_body_that_is_not_the_contract_i
 live-dps	print-service	print-service::refusals	a_character_outside_the_code_page_is_refused_naming_item_and_character	false
 live-dps	print-service	print-service::refusals	a_full_queue_is_refused_and_a_repeat_of_an_accepted_job_is_not	false
 live-dps	print-service	print-service::refusals	a_qr_on_a_printer_without_qr_is_refused	false
+live-dps	print-service	print-service::refusals	a_windows_printer_cannot_be_described_in_a_request	false
 live-dps	print-service	print-service::refusals	a_wrong_schema_version_is_refused	false
 live-dps	print-service	print-service::refusals	an_inline_printer_is_refused_while_the_switch_is_off	false
 live-dps	print-service	print-service::refusals	an_inline_printer_prints_when_the_switch_is_on	false

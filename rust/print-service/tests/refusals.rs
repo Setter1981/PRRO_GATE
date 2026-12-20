@@ -153,6 +153,34 @@ async fn an_inline_printer_prints_when_the_switch_is_on() {
 }
 
 #[tokio::test]
+async fn a_windows_printer_cannot_be_described_in_a_request() {
+    let svc = Service::start("allow_inline_printer = true\n").await;
+    for method in ["windows_raw", "windows_driver"] {
+        let body = json!({
+            "schema_version": 1,
+            "printer": {"method": method, "address": "127.0.0.1:9", "base": "80mm"},
+            "mode": "wait",
+            "wait_ms": 2000,
+            "items": [text("x")]
+        });
+        let (code, a) = svc.print(body).await;
+        assert_eq!(code, 400, "{method}: {a}");
+        assert_eq!(a["outcome"], "refused", "{method}: {a}");
+        assert_eq!(a["reason_code"], "bad_printer", "{method}: {a}");
+        assert!(
+            a["reason_text"]
+                .as_str()
+                .unwrap()
+                .contains("only method \"escpos_tcp\""),
+            "{method}: {a}"
+        );
+    }
+    // Nothing was set up for them.
+    let (_, v) = svc.get("/v1/printers").await;
+    assert_eq!(v["printers"], json!([]), "{v}");
+}
+
+#[tokio::test]
 async fn a_wrong_schema_version_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let svc = Service::start(&file("front", dir.path(), "")).await;

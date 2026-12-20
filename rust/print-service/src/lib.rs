@@ -8,8 +8,14 @@
 //!
 //! Modules: [`config`] (the settings file), [`caps`] and [`codepage`] (what a printer can do),
 //! [`render`] (layout and ESC/POS bytes), [`device`] (the output seam: `escpos_tcp`, `file`),
-//! [`printers`] (queues and workers), [`api`] (the routes). Operator's guide:
-//! `docs/operations/print-service.md`.
+//! [`spooler`] (`windows_raw`: the Windows print queue, everything but the Windows calls),
+//! `winspool` (the Windows calls; Windows only), [`printers`] (queues and workers), [`api`] (the
+//! routes). Operator's guide: `docs/operations/print-service.md`.
+//!
+//! The output methods differ by operating system and are compiled per platform; the core
+//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool`.
+
+#![deny(unsafe_code)]
 
 pub mod api;
 pub mod caps;
@@ -18,7 +24,11 @@ pub mod config;
 pub mod device;
 pub mod printers;
 pub mod render;
+pub mod spooler;
 pub mod time;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod winspool;
 
 use std::future::Future;
 

@@ -1,8 +1,9 @@
 //! The output seam: one trait for a device — print these bytes; look whether it can be reached.
 //!
 //! The service's core (queues, modes, routes) talks to a [`Device`] only and does not know which
-//! one it is. Two are here: [`EscposTcp`] (a network printer, ESC/POS bytes over TCP) and
-//! [`FileDir`] (one file per job in a folder). The Windows print system will be the third.
+//! one it is. Here: [`EscposTcp`] (a network printer, ESC/POS bytes over TCP), [`FileDir`] (one
+//! file per job in a folder) and [`Unavailable`] (a method this build does not have). The
+//! Windows print queue (`windows_raw`) is [`crate::spooler::WindowsRaw`].
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use print_contract::reason;
+use print_contract::{reason, Outcome};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpSocket;
 
@@ -41,15 +42,69 @@ impl std::fmt::Display for DeviceError {
     }
 }
 
+/// What a device did with a job's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handover {
+    /// The device took them (a network printer: every byte written; a folder: the file is there).
+    Taken,
+    /// A print queue of the system took the whole job; the number is the queue's own job number,
+    /// for [`Device::follow`].
+    Queued(u32),
+}
+
 /// A printer as the core sees it.
 pub trait Device: Send + Sync + 'static {
     /// Send one job's bytes. Returns when the device took all of them, or failed. Bounded by
-    /// the device's own write timeout.
-    fn print<'a>(&'a self, bytes: &'a [u8]) -> DeviceFuture<'a, Result<(), DeviceError>>;
+    /// the device's own write timeout. `job_id` names the job where the device shows names (the
+    /// document name in a print queue); it is never printed.
+    fn print<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>>;
 
     /// A fresh look: can the device be reached now? The caller bounds the wait; a look that does
     /// not finish in time means "unknown".
     fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>>;
+
+    /// `wait` mode, after [`Handover::Queued`]: follow the job in the print queue for at most
+    /// `wait` and say what the caller is answered — `printed` or `accepted_not_finished`, with
+    /// the reason text. Only a device that answers [`Handover::Queued`] is asked; the others keep
+    /// this default.
+    fn follow(
+        &self,
+        queue_job: u32,
+        wait: Duration,
+    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
+        let _ = (queue_job, wait);
+        Box::pin(async { (Outcome::Printed, None) })
+    }
+}
+
+/// A printer whose method this build does not have. The settings refuse such a printer at start;
+/// this is only what a printer built some other way gets: every job and look fails, saying why.
+pub struct Unavailable {
+    why: String,
+}
+
+impl Unavailable {
+    pub fn new(why: impl Into<String>) -> Unavailable {
+        Unavailable { why: why.into() }
+    }
+}
+
+impl Device for Unavailable {
+    fn print<'a>(
+        &'a self,
+        _job_id: &'a str,
+        _bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
+    }
+
+    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+        Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
+    }
 }
 
 /// The send buffer of a connection to a printer. Small on purpose: `printed` means the printer's
@@ -112,17 +167,27 @@ impl EscposTcp {
                 format!("writing to {} failed: {e}", self.address),
             )
         };
-        stream.write_all(bytes).await.map_err(write_err)?;
+        // One write call is given at most the send buffer. Windows takes a single write whole,
+        // whatever its size, while the buffer has room — a job written in one call would be
+        // "printed" there with nobody reading it. Written in pieces, it waits for the printer
+        // on every system.
+        for piece in bytes.chunks(TCP_SEND_BUFFER as usize) {
+            stream.write_all(piece).await.map_err(write_err)?;
+        }
         stream.shutdown().await.map_err(write_err)?;
         Ok(())
     }
 }
 
 impl Device for EscposTcp {
-    fn print<'a>(&'a self, bytes: &'a [u8]) -> DeviceFuture<'a, Result<(), DeviceError>> {
+    fn print<'a>(
+        &'a self,
+        _job_id: &'a str,
+        bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         Box::pin(async move {
             match tokio::time::timeout(self.write_timeout, self.send(bytes)).await {
-                Ok(result) => result,
+                Ok(result) => result.map(|()| Handover::Taken),
                 Err(_) => Err(DeviceError::new(
                     reason::DEVICE_TIMEOUT,
                     format!(
@@ -211,12 +276,16 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Device for FileDir {
-    fn print<'a>(&'a self, bytes: &'a [u8]) -> DeviceFuture<'a, Result<(), DeviceError>> {
+    fn print<'a>(
+        &'a self,
+        _job_id: &'a str,
+        bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         let dir = self.dir.clone();
         let name = self.next_name();
         let bytes = bytes.to_vec();
         let what = format!("writing a job into {}", self.dir.display());
-        Box::pin(blocking(self.write_timeout, what, move || {
+        let write = blocking(self.write_timeout, what, move || {
             use std::io::Write;
             let part = dir.join(format!(".{name}.part"));
             let done = dir.join(format!("{name}.prn"));
@@ -234,7 +303,8 @@ impl Device for FileDir {
                 let _ = std::fs::remove_file(&part);
                 file_error(&dir, &e)
             })
-        }))
+        });
+        Box::pin(async move { write.await.map(|()| Handover::Taken) })
     }
 
     fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
