@@ -132,6 +132,17 @@ Going back to an older binary after a migration has run: it refuses the newer da
   offline codes the tax service gave that were stored (`received`), those it gave again that
   the register already held (`deduped`) and those a document used (`spent`), summed over the
   day's reports; shown in «Каси за день». Additive; empty until a gateway sends them.
+- `0011_report_numbers_back` — `installations.last_report_period_to` (the end of the newest
+  accepted report's period; filled at the migration from that report's raw body where it is
+  still kept, else NULL until the next report) and `report_seq_resets`. A gateway's report
+  number lives in its database, so a restore of that database (an hourly backup, the
+  self-update's rollback) takes the number back; such reports used to be dropped as repeats,
+  silently, from then on. Now a report numbered not above the last accepted one whose period
+  ends LATER is accepted, the numbering starts again from it, the PC's timeline shows «номери
+  звітів пішли назад (з N на M)» and ONE alert is raised (`report_numbers_back`). A true
+  repeat (the same number, a period that is not later) is still dropped. An installation
+  whose last period end is not known (NULL) is treated as before until its next accepted
+  report.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go

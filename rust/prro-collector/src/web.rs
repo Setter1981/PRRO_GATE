@@ -826,8 +826,12 @@ async fn installation_body(
            UNION ALL SELECT received_at, 'падіння', location || ' ' || version FROM crash_events WHERE install_id = ? \
            UNION ALL SELECT received_at, 'повідомлення', COALESCE(text, '(текст — лише на рівні 2)') FROM user_reports WHERE install_id = ? \
            UNION ALL SELECT created_at, 'сповіщення', text FROM alerts_log WHERE instr(dedup_key, ?) > 0 \
+           UNION ALL SELECT received_at, 'номери звітів пішли назад', \
+             'з ' || from_seq || ' на ' || to_seq || ' — базу шлюзу відновлено з копії?' \
+             FROM report_seq_resets WHERE install_id = ? \
          ) ORDER BY at DESC LIMIT 100",
     )
+    .bind(id)
     .bind(id)
     .bind(id)
     .bind(id)

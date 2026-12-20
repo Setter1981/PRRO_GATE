@@ -388,3 +388,132 @@ async fn reports_set_aside_by_the_gateway_are_shown_on_its_row() {
     assert_eq!(page.matches("відкладено звітів").count(), 1, "{page}");
     assert!(page.contains("відкладено звітів: 2"));
 }
+
+/// A report numbered `seq` whose period ends at `to` (14 Dec, UTC), one SELL ACK in it.
+fn numbered(seq: u64, to: &str) -> c::Report {
+    let mut r = report(ID, seq, "0.2.2");
+    r.period.to = format!("2026-12-14T{to}:00Z");
+    r.sent_at = r.period.to.clone();
+    r.counters.documents = vec![doc(Some(1), "ACK", 1)];
+    r
+}
+
+/// The PC's day of documents so far.
+async fn acks(h: &H) -> i64 {
+    h.count("SELECT COALESCE(SUM(count), 0) FROM daily_docs")
+        .await
+}
+
+/// After the gateway's database is restored its report numbers go back: a report numbered not
+/// above the last accepted one whose period ends LATER is accepted (an event on the PC's page,
+/// ONE alert) and the numbering starts again from it — the next numbers, accepted before the
+/// restore, are new again; a true repeat (the same number and period) is still dropped, and so
+/// is an old report that comes again.
+#[tokio::test]
+async fn report_numbers_that_go_back_with_a_later_period_are_accepted_and_alerted_once() {
+    let h = harness("").await;
+    for (seq, to) in [(1, "06:00"), (2, "06:15"), (3, "06:30")] {
+        assert_eq!(h.report(&numbered(seq, to)).await.status, StatusCode::OK);
+    }
+    assert_eq!(acks(&h).await, 3);
+    assert_eq!(h.report(&numbered(3, "06:30")).await.status, StatusCode::OK);
+    assert_eq!(acks(&h).await, 3, "a true repeat is dropped");
+
+    // The database restored to before report 2: its next report is 2 again, a later period.
+    assert_eq!(h.report(&numbered(2, "07:00")).await.status, StatusCode::OK);
+    assert_eq!(acks(&h).await, 4, "accepted");
+    assert_eq!(
+        h.count("SELECT last_report_seq FROM installations").await,
+        2
+    );
+    assert_eq!(h.alerts_of("report_numbers_back").await, 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM report_seq_resets").await, 1);
+    for (seq, to) in [(3, "07:15"), (4, "07:30")] {
+        assert_eq!(h.report(&numbered(seq, to)).await.status, StatusCode::OK);
+    }
+    assert_eq!(acks(&h).await, 6, "3 again (a new one now) and 4");
+    assert_eq!(h.alerts_of("report_numbers_back").await, 1, "one alert");
+    assert_eq!(h.count("SELECT COUNT(*) FROM report_seq_resets").await, 1);
+    assert_eq!(h.report(&numbered(4, "07:30")).await.status, StatusCode::OK);
+    assert_eq!(h.report(&numbered(1, "06:00")).await.status, StatusCode::OK);
+    assert_eq!(
+        acks(&h).await,
+        6,
+        "a repeat, and an old report again: dropped"
+    );
+    assert_eq!(
+        h.count("SELECT last_report_seq FROM installations").await,
+        4
+    );
+
+    let (cookie, _) = h.login().await;
+    let page = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    assert!(page.contains("номери звітів пішли назад"), "{page}");
+    assert!(page.contains("з 3 на 2"), "{page}");
+}
+
+/// How an arriving report stands, rule by rule.
+#[test]
+fn an_arrival_is_new_late_a_restore_or_a_repeat_by_its_number_and_its_period() {
+    use prro_collector::store::{arrival, Arrival::*};
+    let (t1, t2) = ("2026-12-14T06:00:00Z", "2026-12-14T07:00:00Z");
+    assert_eq!(arrival(1, t1, None, None, false), New, "the first");
+    assert_eq!(
+        arrival(5, t1, Some(4), Some(t2), true),
+        New,
+        "above the last"
+    );
+    assert_eq!(
+        arrival(4, t1, Some(4), Some(t1), true),
+        Repeat,
+        "the same period"
+    );
+    assert_eq!(
+        arrival(3, t1, Some(4), Some(t2), true),
+        Repeat,
+        "an earlier period"
+    );
+    assert_eq!(
+        arrival(3, t1, Some(4), Some(t2), false),
+        Late,
+        "never seen, earlier"
+    );
+    assert_eq!(arrival(3, t2, Some(4), Some(t1), true), NumbersWentBack);
+    assert_eq!(
+        arrival(4, t2, Some(4), Some(t1), true),
+        NumbersWentBack,
+        "the same number"
+    );
+    assert_eq!(
+        arrival(3, t2, Some(4), None, true),
+        Repeat,
+        "the last period unknown: as before"
+    );
+}
+
+/// Schema 8 → 11: an installation's last period end is filled from its newest raw report where
+/// it is kept (else NULL), and the events' table is there, empty.
+#[tokio::test]
+async fn a_database_of_schema_8_learns_the_last_period_end_from_the_raw_report() {
+    let body = serde_json::to_string(&numbered(40, "06:30")).unwrap();
+    let (_dir, pool) = upgraded_from(
+        8,
+        &[format!(
+            "INSERT INTO reports_raw (install_id, seq, received_at, sent_at, schema_version, \
+             consent_level, wire_bytes, body) VALUES ('{ID}', 40, '2026-12-17T08:00:00Z', \
+             '2026-12-14T06:30:00Z', 1, 1, 10, CAST('{}' AS BLOB))",
+            body.replace('\'', "''")
+        )],
+    )
+    .await;
+    let to: Option<String> = sqlx::query_scalar("SELECT last_report_period_to FROM installations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(to.as_deref(), Some("2026-12-14T06:30:00Z"));
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_seq_resets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+}

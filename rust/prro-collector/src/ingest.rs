@@ -4,8 +4,11 @@
 //! per-address rate (429) → free-disk guard (503) → declared size (413) → body read with a cap
 //! and a timeout (413 / 408) → gunzip with a cap (413 / 415 / 400) → JSON + schema (400) →
 //! under the write lock: database cap (evict raw / cases, else 503) → key + secret (401) →
-//! already seen (200, nothing written) → the installation's daily quota (429) → one
-//! transaction. The answer to a gateway is only ever the configured [`Advice`].
+//! a repeat (200, nothing written — a report numbered not above the last accepted one whose
+//! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
+//! the installation's daily quota (429) → one transaction. The answer to a gateway is only
+//! ever the configured [`Advice`]. A refused report is logged with its reason, its number and
+//! the install id's first 8 characters.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -254,13 +257,25 @@ async fn handle(
         .await
         .map_err(internal)?
         .ok_or(Refuse::Unauthorized)?;
+    let mut arrival = store::Arrival::New;
     if let Parsed::Report(r) = &parsed {
-        if identity == crate::auth::Identity::Known
-            && store::report_seen(&mut tx, &install_id, r.seq)
+        if identity == crate::auth::Identity::Known {
+            let (last_seq, last_period_to) = store::last_report(&mut tx, &install_id)
                 .await
-                .map_err(internal)?
-        {
-            return Ok(()); // a repeat: delivered before, nothing to write
+                .map_err(internal)?;
+            let seen = store::report_seen(&mut tx, &install_id, r.seq)
+                .await
+                .map_err(internal)?;
+            arrival = store::arrival(
+                r.seq,
+                &r.period.to,
+                last_seq,
+                last_period_to.as_deref(),
+                seen,
+            );
+            if arrival == store::Arrival::Repeat {
+                return Ok(()); // a repeat: delivered before, nothing to write
+            }
         }
     }
     if !take_daily_quota(
@@ -282,9 +297,11 @@ async fn handle(
         Parsed::Pulse(p) => store::apply_pulse(&mut tx, p, now)
             .await
             .map_err(internal)?,
-        Parsed::Report(r) => store::apply_report(&mut tx, st, r, &json, wire.len(), now)
-            .await
-            .map_err(internal)?,
+        Parsed::Report(r) => {
+            store::apply_arrived_report(&mut tx, st, r, &json, wire.len(), now, arrival)
+                .await
+                .map_err(internal)?
+        }
     }
     tx.commit().await.map_err(internal)?;
     Ok(())

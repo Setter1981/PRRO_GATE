@@ -31,6 +31,7 @@ const TABLES: &[(&str, &[&str], bool)] = &[
     ("companion_counter_days", &[], true),
     ("midnight_snapshots", &[], false),
     ("midnight_shifts", &[], true),
+    ("report_seq_resets", &[], true),
 ];
 
 fn cell(row: &SqliteRow, i: usize) -> Value {

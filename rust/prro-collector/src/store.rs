@@ -211,6 +211,62 @@ async fn version_seen(
     Ok(())
 }
 
+/// How an arriving report stands to the ones accepted before, by its number and its period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    /// Above the last accepted number: the newest report.
+    New,
+    /// Not above it and never accepted, its period not later: a late one (it only counts).
+    Late,
+    /// Not above it, but its period ends LATER than the last accepted report's: the gateway's
+    /// numbering went back — its database was restored (a backup; the self-update's rollback).
+    /// Accepted, and the numbering starts again from it.
+    NumbersWentBack,
+    /// Accepted before — the same number, a period that is not later: nothing to write.
+    Repeat,
+}
+
+/// [`Arrival`] of a report numbered `seq` whose period ends at `period_to`, after the last
+/// accepted report numbered `last_seq` whose period ended at `last_period_to` (`None` — not
+/// known), `seen` — a report of this number was accepted before.
+pub fn arrival(
+    seq: u64,
+    period_to: &str,
+    last_seq: Option<i64>,
+    last_period_to: Option<&str>,
+    seen: bool,
+) -> Arrival {
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    if last_seq.is_none_or(|last| seq > last) {
+        return Arrival::New;
+    }
+    let later = match (parse_ts(period_to), last_period_to.and_then(parse_ts)) {
+        (Some(this), Some(last)) => this > last,
+        _ => false,
+    };
+    if later {
+        Arrival::NumbersWentBack
+    } else if seen {
+        Arrival::Repeat
+    } else {
+        Arrival::Late
+    }
+}
+
+/// The last accepted report's number and the end of its period.
+pub async fn last_report(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> sqlx::Result<(Option<i64>, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT last_report_seq, last_report_period_to FROM installations WHERE install_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or((None, None)))
+}
+
 /// Whether this (install, seq) was accepted before (idempotency).
 pub async fn report_seen(conn: &mut SqliteConnection, id: &str, seq: u64) -> sqlx::Result<bool> {
     Ok(
@@ -235,21 +291,40 @@ pub async fn apply_report(
     wire_bytes: usize,
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
+    apply_arrived_report(conn, st, r, raw_json, wire_bytes, now, Arrival::New).await
+}
+
+/// Write an accepted report that arrived as `arrival` ([`arrival`]; a `Repeat` is never
+/// written). After [`Arrival::NumbersWentBack`] the numbering starts again from this report:
+/// it is the newest, the installation gets an event and ONE alert, and a later report of a
+/// number accepted before the restore is a new one (its receipt is replaced).
+pub async fn apply_arrived_report(
+    conn: &mut SqliteConnection,
+    st: &AppState,
+    r: &Report,
+    raw_json: &[u8],
+    wire_bytes: usize,
+    now: DateTime<Utc>,
+    arrival: Arrival,
+) -> sqlx::Result<()> {
     let id = r.install_id.as_str();
     let now_s = ts(now);
     let tz = st.tz();
+    let went_back = arrival == Arrival::NumbersWentBack;
     // Counters go to the shops' day the period ended on (the client's clock, unless
     // implausible) — schema 1–8 rows stored before this rule keep their UTC day.
     let day = client_local_day(&r.period.to, now, tz);
-    sqlx::query("INSERT INTO report_receipts (install_id, seq, received_at) VALUES (?, ?, ?)")
-        .bind(id)
-        .bind(r.seq as i64)
-        .bind(&now_s)
-        .execute(&mut *conn)
-        .await?;
     sqlx::query(
-        "INSERT INTO reports_raw (install_id, seq, received_at, sent_at, schema_version, \
-         consent_level, wire_bytes, body) VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO report_receipts (install_id, seq, received_at) VALUES (?, ?, ?)",
+    )
+    .bind(id)
+    .bind(r.seq as i64)
+    .bind(&now_s)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO reports_raw (install_id, seq, received_at, sent_at, \
+         schema_version, consent_level, wire_bytes, body) VALUES (?,?,?,?,?,?,?,?)",
     )
     .bind(id)
     .bind(r.seq as i64)
@@ -273,20 +348,28 @@ pub async fn apply_report(
     let prev_health: String = prev.get(1);
     let pulse_clock: Option<i64> = prev.get(2);
     let seq = r.seq as i64;
-    let latest = prev_seq.is_none_or(|p| seq > p);
+    let latest = went_back || prev_seq.is_none_or(|p| seq > p);
     let missing = match prev_seq {
-        Some(p) if seq > p + 1 => seq - p - 1,
+        Some(p) if !went_back && seq > p + 1 => seq - p - 1,
         _ => 0,
     };
     let version = truncate(&r.gateway.version, 64);
+    // The newest report's number and the end of its period (a report numbered lower whose
+    // period ends later is the sign of a restored database — `arrival`). After the numbers
+    // went back, the numbering starts again from this report.
     sqlx::query(
         "UPDATE installations SET last_seen_at = ?, last_report_at = ?, \
-         last_report_seq = MAX(COALESCE(last_report_seq, 0), ?), \
+         last_report_seq = CASE WHEN ? THEN ? ELSE MAX(COALESCE(last_report_seq, 0), ?) END, \
+         last_report_period_to = CASE WHEN ? THEN ? ELSE last_report_period_to END, \
          reports_missing = reports_missing + ? WHERE install_id = ?",
     )
     .bind(&now_s)
     .bind(&now_s)
+    .bind(went_back)
     .bind(seq)
+    .bind(seq)
+    .bind(latest)
+    .bind(truncate(&r.period.to, 64))
     .bind(missing)
     .bind(id)
     .execute(&mut *conn)
@@ -316,6 +399,38 @@ pub async fn apply_report(
     }
     // The PC's name for this report's alerts — after its host data (a host name) is stored.
     let name = install_name(conn, id).await;
+    if went_back {
+        let from = prev_seq.unwrap_or(0);
+        sqlx::query(
+            "INSERT INTO report_seq_resets (install_id, received_at, from_seq, to_seq, \
+             period_to) VALUES (?,?,?,?,?)",
+        )
+        .bind(id)
+        .bind(&now_s)
+        .bind(from)
+        .bind(seq)
+        .bind(truncate(&r.period.to, 64))
+        .execute(&mut *conn)
+        .await?;
+        let text = format!(
+            "[номери звітів] {name}: номери звітів пішли назад (з {from} на {seq}) — базу \
+             шлюзу відновлено з копії? Звіти знову приймаються."
+        );
+        alerts::enqueue(
+            conn,
+            now,
+            "report_numbers_back",
+            &format!("seq_back:{id}:{from}"),
+            &text,
+        )
+        .await?;
+        tracing::warn!(
+            install = crate::names::short_id(id),
+            from,
+            to = seq,
+            "report numbers went back (a database restore?); accepted"
+        );
+    }
     if latest {
         let mut healths = Vec::new();
         for reg in &r.registers {
