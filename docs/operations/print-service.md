@@ -11,9 +11,15 @@ It is a general product: it knows nothing about receipts, registers or taxes. Th
 is described for programmers in the `print-contract` crate (`rust/print-contract/src/lib.rs`);
 this page is for the person who installs and sets it up.
 
-**This version (P1)** prints to network printers that take ESC/POS commands over TCP (almost
-every receipt printer with a network socket, usually port 9100), and can write each job into a
-folder instead (for tests). Printing through the Windows print system comes in the next version.
+**This version (P2)** prints to network printers that take ESC/POS commands over TCP (almost
+every receipt printer with a network socket, usually port 9100), to printers of the Windows
+print system — the service's own ESC/POS commands go through the printer's Windows print queue
+as they are (`windows_raw`) — and can write each job into a folder instead (for tests). A
+Windows printer whose driver draws the page (`windows_driver`) comes in a later version.
+
+One program, one set of settings, one way to call it: only the **method** of a printer differs,
+and the methods differ by operating system. A method this build does not have is refused at
+start, naming it (`windows_raw` works only on Windows).
 
 ## How it works
 
@@ -45,7 +51,12 @@ print-service --config /etc/print-service/settings.toml
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
 exits. The log goes to the standard error output, one line per job (printer, job id, outcome,
-bytes, milliseconds — never the job's text).
+bytes, milliseconds; for a Windows printer also the Windows queue's job number — never the
+job's text).
+
+A call into Windows that never returns (a print spooler that hangs) cannot be cancelled: it
+keeps one thread until Windows returns. The exit does not wait for such a call longer than a
+second.
 
 A wrong settings file stops the start with a message that names the entry, for example:
 
@@ -53,8 +64,24 @@ A wrong settings file stops the start with a message that names the entry, for e
 Error: the settings are refused
 
 Caused by:
-    printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file)
+    printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw)
 ```
+
+### As a Windows service — not in this version
+
+The program runs as a console program on Windows too. Running it under the Windows service
+manager comes later; what is known now:
+
+- A service runs as `LocalSystem` (or another service account), not as the person at the
+  computer. It sees the computer's **local** printers only — a printer the person connected for
+  themselves (`\\server\printer`, a per-user network connection) is not visible to it. Add such
+  a printer as a local printer of the computer (for example a local printer on a Standard
+  TCP/IP port), and `GET /v1/system/printers` of the running service shows what it can see.
+- The default printer of the service account is not the person's default printer.
+- The stop: the service's control handler, on "stop", completes the `shutdown` future that
+  `print_service::serve(settings, listener, shutdown)` already takes (for example by sending on a
+  one-shot channel), reports "stop pending" with a wait hint of at least `stop_grace_ms` +
+  `max_wait_ms`, and reports "stopped" when `serve` returns. Nothing else of the service changes.
 
 ## Settings
 
@@ -104,14 +131,27 @@ base = "80mm"
 
 (The addresses above are documentation examples, not real devices.)
 
+On Windows, a printer of the Windows print system, named by its **Windows printer name** (as the
+Windows printer list — or `GET /v1/system/printers` below — shows it):
+
+```toml
+[[printer]]
+name = "front"
+method = "windows_raw"
+printer = "POS-80"
+base = "80mm"
+code_page = "cp1251"
+```
+
 ### A printer
 
 | key | what | |
 |---|---|---|
 | `name` | how requests name it: letters, digits, `-`, `_`, `.` | required, unique |
-| `method` | `escpos_tcp` (a network printer) or `file` (a folder). `windows` is refused: next version | required |
-| `address` | `host:port` of the printer (`escpos_tcp`) | required for `escpos_tcp` |
-| `dir` | the folder (`file`): each job becomes one `.prn` file with exactly the printer's bytes | required for `file` |
+| `method` | `escpos_tcp` (a network printer), `windows_raw` (a Windows printer, Windows only) or `file` (a folder). `windows_driver` is refused: a later version | required |
+| `address` | `host:port` of the printer (`escpos_tcp` only) | required for `escpos_tcp` |
+| `printer` | the Windows printer's name (`windows_raw` only); not empty | required for `windows_raw` |
+| `dir` | the folder (`file` only): each job becomes one `.prn` file with exactly the printer's bytes | required for `file` |
 | `base` | `58mm` or `80mm` paper | required |
 | `chars_per_line` | characters on a line (16–128) | from the base |
 | `code_page` | `cp866`, `cp1125` or `cp1251` | from the base |
@@ -119,6 +159,14 @@ base = "80mm"
 | `cut` | `none`, `partial` or `full` | from the base |
 | `qr` | `native` (the printer draws QR codes) or `none` | `native` |
 | `drawer` | a cash drawer is connected to the printer | `false` |
+
+A key of another method is refused, naming the entry (`address` with `windows_raw`, `printer`
+with `escpos_tcp`, …). A `windows_raw` printer has the same capabilities as any other: the
+service sends it the same ESC/POS bytes, so `code_page`, `code_page_number`, `cut`, `qr` and
+`drawer` are the printer's own, as for a network printer, and the test sheet works unchanged.
+For that, the Windows printer must pass the bytes on as they are: its driver is the printer
+maker's ESC/POS driver or Windows' own "Generic / Text Only" — a driver that refuses data type
+`RAW` (some newer class drivers) fails the job `device_connect` with the Windows error.
 
 What the bases give:
 
@@ -202,9 +250,37 @@ on its last line), `rule` (a full line of one character, `-` by default), `qr` (
 optional `size` 1–16), `feed` (`lines`), `cut`, `drawer`. An unknown kind is refused, never
 skipped.
 
-`printed` means the printer **took the bytes** (the connection was made and every byte was
-written). It does not mean the paper came out: this version does not ask the printer about
-paper-out or an open cover.
+`printed` means the printer **took the bytes**. It does not mean the paper came out: this
+version does not ask the printer itself about paper-out or an open cover. By method:
+
+- `escpos_tcp` — the connection was made and every byte was written;
+- `file` — the job's file was written whole;
+- `windows_raw` — the **Windows print queue took the whole job** (Windows accepted the end of
+  the document). The Windows queue tells little about a printer's failure, so this is what is
+  known when the job is handed over; the printer itself may not have it yet. With
+  `"mode": "wait"` the service then **watches the job in the Windows queue** until the wait runs
+  out: the job left the queue (or the queue marks it printed / sent to the printer) →
+  `printed`; it is still there at the end → `accepted_not_finished`, with the queue's own words
+  in `reason_text` when it shows any, for example:
+
+  ```json
+  {"schema_version": 1, "outcome": "accepted_not_finished", "job_id": "order-1042",
+   "reason_text": "still in the Windows queue: error, offline (\"Printer offline\")"}
+  ```
+
+  What the queue says never makes a job `failed` — drivers report such flags unreliably — and
+  **the service never removes or cancels a job in the Windows queue**: an `accepted_not_finished`
+  job stays there and Windows prints it when it can (a person sees it in the printer's queue
+  under its `job_id`, which is the document name the service gives it — never its text). With
+  `"mode": "queue"` the service does not look at the Windows queue at all.
+
+  A Windows printer's failure names the Windows call and carries the Windows error number and
+  its text, in `reason_text` and in the printer's `last_error`, for example
+  `Windows printer "POS-80": OpenPrinterW failed (Windows error 1801): The printer name is
+  invalid.` (`device_connect`). A job the Windows queue did not take within `write_timeout_ms`
+  is `failed` / `device_timeout`; if the queue had already begun taking it, it may still print
+  later — look at the Windows queue before sending it again. While such a call has not returned,
+  the next job of that printer fails at once (`device_timeout`) and is not sent.
 
 The reason codes (`reason_code`): `bad_request`, `bad_schema_version`, `unknown_printer`,
 `inline_printer_off`, `bad_printer`, `unknown_item`, `bad_item`, `char_not_in_code_page`,
@@ -231,10 +307,35 @@ the jobs not finished yet, the one being printed included. Times are UTC.
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
 
 Looks at the printer now — for a network printer: can a connection be made within the time; for
-a folder: can it be written — and answers the same object as one entry of the list. `ready`,
-`unreachable`, or `unknown` when the look did not finish in time. Some printers take only one
-connection at a time: a look while such a printer is printing may say `unknown` or
-`unreachable`.
+a folder: can it be written; for a Windows printer: what Windows says of it — and answers the
+same object as one entry of the list. `ready`, `unreachable`, or `unknown` when the look did not
+finish in time. Some printers take only one connection at a time: a look while such a printer
+is printing may say `unknown` or `unreachable`.
+
+A Windows printer is `unreachable` when Windows has no printer of that name, the print spooler
+does not answer, or the printer's status shows one of: paused, error, being deleted, paper jam,
+paper out, manual feed, paper problem, offline, output bin full, not available, no toner, cannot
+print the page, user intervention, out of memory, door open, server unknown, server offline —
+or the printer is set to "Use Printer Offline". `last_error` says which. Every other status
+(busy, printing, processing, waiting, warming up, power save, toner low, …) is `ready`. These
+words come from the driver; a driver may not report them at all.
+
+### The system's printers — `GET /v1/system/printers?wait_ms=5000`
+
+The printers the operating system knows — for a setup page ("choose the printer"): each with
+its name (what goes into `printer = "…"`), its driver, its port and whether it is the default
+printer (of the user the service runs as):
+
+```json
+{"schema_version": 1, "supported": true, "printers": [
+  {"name": "POS-80", "driver": "Generic / Text Only", "port": "IP_192.0.2.10", "default": true}
+]}
+```
+
+On Windows: the computer's local printers and the printer connections of the user the service
+runs as. On a build without such a list: `{"schema_version": 1, "supported": false,
+"printers": []}`. A list that did not come within the wait is answered `device_timeout`
+(HTTP 504), a print spooler that does not answer `device_connect` (HTTP 502).
 
 ### Test sheet — `POST /v1/printers/{name}/test?wait_ms=5000`
 
@@ -245,8 +346,8 @@ QR code if the printer has QR, and a cut. Answers like a print job.
 
 ## What it does not do (yet)
 
-- No printing through the Windows print system, and it does not run as a Windows service — the
-  next version.
+- No Windows printing where the driver draws the page (`windows_driver`), no Linux device files
+  or CUPS, no COM ports, and it does not run as a Windows service yet.
 - Listens on this computer only.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.

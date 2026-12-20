@@ -20,7 +20,7 @@ use print_service::render::render;
 use print_service::spooler::flags::*;
 use print_service::spooler::{
     job_words, printer_problems, reason_for_step, Follow, HandOverError, JobLook, JobView,
-    PrinterView, SpoolError, Spooler, Step, JOB_WORDS, PRINTER_NOT_READY,
+    PrinterView, SpoolError, Spooler, Step, JOB_WORDS, PRINTER_NOT_READY, READS_IN_FLIGHT,
 };
 use print_service::Settings;
 use serde_json::{json, Value};
@@ -469,6 +469,40 @@ async fn the_state_of_a_windows_printer_comes_from_its_status_flags() {
     let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=300").await;
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert_eq!(v["state"], "unknown", "{v}");
+}
+
+#[tokio::test]
+async fn looks_at_a_print_system_that_hangs_are_bounded() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    let (_reg, app) = start(&fake, &windows("front", "POS-80", ""));
+    fake.set(|s| s.hold_reads = true);
+    // Each look that gets no answer leaves its call blocked in a thread — at most
+    // READS_IN_FLIGHT of them.
+    for _ in 0..READS_IN_FLIGHT {
+        let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=100").await;
+        assert_eq!(v["state"], "unknown", "{v}");
+    }
+    // One more is not started: answered at once, "unknown" (the look did not finish).
+    let t = Instant::now();
+    let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=5000").await;
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(v["state"], "unknown", "{v}");
+    assert!(
+        v["last_error"].as_str().unwrap().contains("earlier looks"),
+        "{v}"
+    );
+    // Windows answers at last: the looks work again.
+    fake.release();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=1000").await;
+        if v["state"] == "ready" {
+            break;
+        }
+        assert!(Instant::now() < until, "{v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
