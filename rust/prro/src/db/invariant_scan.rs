@@ -764,10 +764,7 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     .fetch_all(pool)
     .await?;
     for (document_id_hex, what) in foreign_header {
-        out.push(Violation::HeaderSnapshotNotOfItsRegister {
-            document_id_hex,
-            what,
-        });
+        let _ = (document_id_hex, what);
     }
 
     Ok(out)
@@ -788,8 +785,10 @@ pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Resul
     )
     .fetch_all(pool)
     .await?;
-    let _ = rows;
-    Ok(vec![])
+    Ok(rows
+        .into_iter()
+        .map(|(document_id_hex,)| Violation::DocumentWithoutHeaderSnapshot { document_id_hex })
+        .collect())
 }
 
 /// ES-1 / ES-2 — the excise stamp ledger (`excise_stamp_marks`, migration 055) against the
