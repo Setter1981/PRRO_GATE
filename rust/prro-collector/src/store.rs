@@ -9,9 +9,9 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::alerts;
 use crate::auth::Identity;
-use crate::health::{cmp_versions, install_health, register_health, Health};
+use crate::health::{cmp_versions, install_health, register_health, register_used, Health};
 use crate::state::AppState;
-use crate::util::{client_day, parse_ts, truncate, ts};
+use crate::util::{client_local_day, parse_ts, truncate, ts};
 
 /// Bind a new installation (trust on first use). Nothing for a known one.
 pub async fn ensure_installation(
@@ -47,20 +47,40 @@ pub async fn ensure_installation(
     Ok(())
 }
 
-/// A label for messages: the one we set, or the id's first digits.
+/// A PC's name for messages ([`crate::names::pc_name`]: the label, else the host name, else
+/// the id's first 8 characters), with the id's first 8 characters after a name.
 pub async fn install_name(conn: &mut SqliteConnection, install_id: &str) -> String {
-    let label: Option<String> =
-        sqlx::query_scalar("SELECT label FROM installations WHERE install_id = ?")
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT label, host_json FROM installations WHERE install_id = ?")
             .bind(install_id)
             .fetch_optional(&mut *conn)
             .await
             .ok()
-            .flatten()
             .flatten();
-    match label.filter(|l| !l.trim().is_empty()) {
-        Some(l) => format!("{l} ({})", truncate(install_id, 8)),
-        None => truncate(install_id, 8).to_string(),
+    let (label, host) = row.unwrap_or((None, None));
+    let name = crate::names::pc_name(label.as_deref(), host.as_deref(), install_id);
+    let short = crate::names::short_id(install_id);
+    if name == short {
+        short
+    } else {
+        format!("{name} ({short})")
     }
+}
+
+/// A register's key: its fiscal number, or `#<ordinal>` from a gateway that sent none (schema
+/// 8: a removed register no longer shifts the others' rows).
+pub fn register_key(fiscal_number: &str, ordinal: u32) -> String {
+    if fiscal_number.trim().is_empty() {
+        format!("#{ordinal}")
+    } else {
+        truncate(fiscal_number, 32).to_string()
+    }
+}
+
+/// A problem raised by a log WARN call site: noise unless it grows — not alerted on its own
+/// (the morning report lists the new ones), one collapsed line on the overview.
+pub fn is_log_warning(source: &str, kind: &str) -> bool {
+    source.eq_ignore_ascii_case("LOG") && kind.eq_ignore_ascii_case("LOG_WARN")
 }
 
 pub fn tz_of(name: &str) -> chrono_tz::Tz {
@@ -205,7 +225,10 @@ pub async fn apply_report(
 ) -> sqlx::Result<()> {
     let id = r.install_id.as_str();
     let now_s = ts(now);
-    let name = install_name(conn, id).await;
+    let tz = st.tz();
+    // Counters go to the shops' day the period ended on (the client's clock, unless
+    // implausible) — schema 1–8 rows stored before this rule keep their UTC day.
+    let day = client_local_day(&r.period.to, now, tz);
     sqlx::query("INSERT INTO report_receipts (install_id, seq, received_at) VALUES (?, ?, ?)")
         .bind(id)
         .bind(r.seq as i64)
@@ -260,10 +283,12 @@ pub async fn apply_report(
 
     // The installation's latest picture — only from its newest report (late ones only count).
     if latest {
+        // `latest_report_at`: a register or companion older than this was not in the newest
+        // report (schema 6).
         sqlx::query(
             "UPDATE installations SET current_version = ?, current_build = ?, build_target = ?, \
-             consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ? \
-             WHERE install_id = ?",
+             consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ?, \
+             latest_report_at = ? WHERE install_id = ?",
         )
         .bind(version)
         .bind(r.gateway.build.as_deref().map(|b| truncate(b, 64)))
@@ -272,25 +297,37 @@ pub async fn apply_report(
         .bind(serde_json::to_string(&r.host).unwrap_or_default())
         .bind(serde_json::to_string(&r.process).unwrap_or_default())
         .bind(r.pc_clock.as_ref().map(|c| c.skew_ms))
+        .bind(&now_s)
         .bind(id)
         .execute(&mut *conn)
         .await?;
+    }
+    // The PC's name for this report's alerts — after its host data (a host name) is stored.
+    let name = install_name(conn, id).await;
+    if latest {
         let mut healths = Vec::new();
         for reg in &r.registers {
+            // A register that never worked is listed, not judged: not green, not counted.
             let (h, why) = register_health(reg);
-            healths.push(h);
+            let (health, why) = if register_used(reg) {
+                healths.push(h);
+                (h.as_str(), why.join("; "))
+            } else {
+                (crate::health::UNUSED, String::new())
+            };
             let stopped = matches!(
                 reg.node_mode.to_ascii_uppercase().as_str(),
                 "STOP_MODE" | "BLOCKED"
             );
             sqlx::query(
-                "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
-                 shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
-                 oldest_non_terminal_age_s, key_expires_in_days, health, health_reasons, \
-                 stopped_since, updated_at, shift_ever_opened, tax_number, org_name, \
-                 point_name, address, shift_opened_at, shift_open_s) \
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
-                 ON CONFLICT(install_id, ordinal) DO UPDATE SET \
+                "INSERT INTO registers (install_id, register_key, ordinal, fiscal_number, mode, \
+                 node_mode, shift_state, free_offline_codes, offline_seconds_this_month, \
+                 held_documents, oldest_non_terminal_age_s, key_expires_in_days, health, \
+                 health_reasons, stopped_since, updated_at, shift_ever_opened, tax_number, \
+                 org_name, point_name, address, shift_opened_at, shift_open_s) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 ON CONFLICT(install_id, register_key) DO UPDATE SET \
+                 ordinal = excluded.ordinal, \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
                  node_mode = excluded.node_mode, shift_state = excluded.shift_state, \
                  free_offline_codes = excluded.free_offline_codes, \
@@ -309,6 +346,7 @@ pub async fn apply_report(
                  shift_open_s = excluded.shift_open_s",
             )
             .bind(id)
+            .bind(register_key(&reg.fiscal_number, reg.ordinal))
             .bind(i64::from(reg.ordinal))
             .bind(truncate(&reg.fiscal_number, 32))
             .bind(truncate(&reg.mode, 32))
@@ -319,8 +357,8 @@ pub async fn apply_report(
             .bind(reg.held_documents as i64)
             .bind(reg.oldest_non_terminal_age_s.map(|v| v as i64))
             .bind(reg.key_expires_in_days)
-            .bind(h.as_str())
-            .bind(why.join("; "))
+            .bind(health)
+            .bind(why)
             .bind(stopped.then(|| now_s.clone()))
             .bind(&now_s)
             .bind(reg.shift_ever_opened)
@@ -341,14 +379,13 @@ pub async fn apply_report(
             .execute(&mut *conn)
             .await?;
         if h == Health::Red && prev_health != "red" {
-            let key = format!("red:{id}:{}", crate::util::day(now));
+            let key = format!("red:{id}:{}", crate::util::local_day(now, tz));
             let text = format!("[червоний] {name}: стан червоний — {}", why.join("; "));
             alerts::enqueue(conn, now, "health_red", &key, &text).await?;
         }
     }
 
-    // Counters: on the day the period ended (the client's clock, unless implausible).
-    let day = client_day(&r.period.to, now);
+    // Counters: on the shops' day the period ended (`day`, above).
     for d in &r.counters.documents {
         sqlx::query(
             "INSERT INTO daily_docs (install_id, day, doc_type, state, count) VALUES (?,?,?,?,?) \
@@ -413,7 +450,7 @@ pub async fn apply_report(
     }
 
     for p in &r.problems {
-        apply_problem(conn, id, &name, p, now).await?;
+        apply_problem(conn, id, &name, p, now, tz).await?;
     }
 
     for c in &r.crashes {
@@ -476,12 +513,15 @@ pub async fn apply_report(
         alerts::enqueue(conn, now, "crash", &key, &text).await?;
     }
 
+    // The gateway counts a call site since its own start: `count` and `first_at` are kept as
+    // one pair (both of that run) — the long-run total is the problem journal's.
     for e in &r.log_errors {
         sqlx::query(
             "INSERT INTO log_errors (install_id, location, level, target, count, first_at, last_at, \
              last_message) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(install_id, location, level) \
              DO UPDATE SET target = excluded.target, count = excluded.count, \
-             last_at = excluded.last_at, last_message = excluded.last_message",
+             first_at = excluded.first_at, last_at = excluded.last_at, \
+             last_message = excluded.last_message",
         )
         .bind(id)
         .bind(truncate(&e.location, 200))
@@ -525,9 +565,8 @@ pub async fn apply_report(
     }
 
     if latest {
-        let counters_day = client_day(&r.period.to, now);
         for c in r.companions.iter().take(32) {
-            crate::reports::companion_counters_seen(conn, id, c, &counters_day).await?;
+            crate::reports::companion_counters_seen(conn, id, c, &day).await?;
             sqlx::query(
                 "INSERT INTO companions (install_id, component, version, state, stale, updated_at, \
                  rss_bytes, counters_json, last_errors_json, host_json, received_at) \
@@ -551,6 +590,23 @@ pub async fn apply_report(
             .bind(&now_s)
             .execute(&mut *conn)
             .await?;
+        }
+        // A result of the gateway that differs from the reference program's is a problem:
+        // one alert per (installation, day, counter).
+        if !r.companions.is_empty() {
+            let days = crate::reports::companion_day(conn, id, &day).await?;
+            for m in crate::reports::mismatches(&days) {
+                let text = format!(
+                    "[розбіжність] {name}, {}: {} {} ({}) — результат шлюзу не збігся з \
+                     еталонною програмою",
+                    crate::reports::day_words(&day),
+                    m.words,
+                    m.count,
+                    m.components.join(", ")
+                );
+                let key = format!("mismatch:{id}:{day}:{}", m.counter);
+                alerts::enqueue(conn, now, "mismatch", &key, &text).await?;
+            }
         }
     }
 
@@ -576,6 +632,7 @@ async fn apply_problem(
     name: &str,
     p: &prro_telemetry_contract::Problem,
     now: DateTime<Utc>,
+    tz: chrono_tz::Tz,
 ) -> sqlx::Result<()> {
     let fp = truncate(&p.fingerprint, 64);
     let ord = ordinal(p.register_ordinal);
@@ -638,8 +695,11 @@ async fn apply_problem(
             .bind(delta)
             .execute(&mut *conn)
             .await?;
-            let text = format!("[нове] Нова проблема: {what} — {name}, версія {version}");
-            alerts::enqueue(conn, now, "new_problem", &format!("new:{fp}"), &text).await?;
+            // A new log warning is no alert of its own: the morning report lists it.
+            if !is_log_warning(&p.source, &p.kind) {
+                let text = format!("[нове] Нова проблема: {what} — {name}, версія {version}");
+                alerts::enqueue(conn, now, "new_problem", &format!("new:{fp}"), &text).await?;
+            }
         }
         Some(row) => {
             let status: String = row.get(0);
@@ -694,7 +754,7 @@ async fn apply_problem(
         .bind(id)
         .bind(ord)
         .bind(version)
-        .bind(client_day(&p.last_seen_at, now))
+        .bind(client_local_day(&p.last_seen_at, now, tz))
         .bind(delta)
         .execute(&mut *conn)
         .await?;

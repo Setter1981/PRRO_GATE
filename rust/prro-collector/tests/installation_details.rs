@@ -330,6 +330,197 @@ async fn a_database_of_the_first_schema_is_upgraded_in_place_and_keeps_its_rows(
     );
 }
 
+/// A collector that has run on schema 5 (`main` before slice 1) is upgraded in place at start
+/// to schemas 6–8: its installations keep everything and get no "newest report" mark yet (all
+/// rows count as current until the next report); its registers are keyed by fiscal number —
+/// two rows of one register whose ordinal had shifted become its newest one, a register
+/// without a number keeps its own key; its alerts keep their state, the ones the old rule had
+/// given up ('unsent') wait again; the next report updates each register in its own row.
+#[tokio::test]
+async fn a_database_of_schema_5_is_upgraded_in_place_keeping_its_registers_and_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("collector.sqlite");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations = Cow::Owned(old.migrations[..5].to_vec());
+        old.run(&pool).await.unwrap();
+        let reg = |ordinal: i64, fiscal: &str, state: &str, at: &str| {
+            format!(
+                "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
+                 shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
+                 updated_at, health, shift_ever_opened, point_name) VALUES ('{ID}', {ordinal}, \
+                 '{fiscal}', 'test', 'ONLINE', '{state}', 5, 0, 0, '{at}', 'green', 1, 'Кава')"
+            )
+        };
+        for sql in [
+            "INSERT INTO enrollment_keys (id, key_sha256, key_prefix, label, created_at) \
+             VALUES (1, 'k', 'pek_', 'shop', '2026-12-10T08:00:00Z')"
+                .to_string(),
+            format!(
+                "INSERT INTO installations (install_id, secret_sha256, enrollment_key_id, \
+                 first_seen_at, last_seen_at, last_report_at, current_version, label, health) \
+                 VALUES ('{ID}', 's', 1, '2026-12-10T08:00:00Z', '2026-12-17T08:00:00Z', \
+                 '2026-12-17T08:00:00Z', '0.1.0', 'Кава-ПК', 'yellow')"
+            ),
+            reg(1, "4000000001", "CLOSED", "2026-12-17T08:00:00Z"),
+            // 4000000002 was removed: 4000000003 moved from 3 to 2; its old row stayed at 3.
+            reg(2, "4000000003", "OPENED", "2026-12-17T08:00:00Z"),
+            reg(3, "4000000003", "CLOSED", "2026-12-16T08:00:00Z"),
+            reg(4, "", "CLOSED", "2026-12-17T08:00:00Z"),
+            "INSERT INTO alerts_log (created_at, kind, dedup_key, text, status, next_attempt_at) \
+             VALUES ('2026-12-17T07:00:00Z', 'digest', 'digest:2026-12-17', 'm', 'unsent', \
+             '2026-12-17T07:00:00Z'), ('2026-12-17T08:00:00Z', 'new_problem', 'new:1', 'p', \
+             'sent', '2026-12-17T08:00:00Z'), ('2026-12-17T09:00:00Z', 'crash', 'crash:1', 'c', \
+             'pending', '2026-12-17T09:00:00Z')"
+                .to_string(),
+            format!(
+                "INSERT INTO companions (install_id, component, version, state, stale, \
+                 updated_at, counters_json, last_errors_json, host_json, received_at) VALUES \
+                 ('{ID}', 'webcheck-mirror', '0.1.0', 'alive', 0, '2026-12-17T08:00:00Z', \
+                 '{{\"match\":3}}', '[]', '{{}}', '2026-12-17T08:00:00Z')"
+            ),
+        ] {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+    }
+    let pool = prro_collector::state::open_db(&path).await.unwrap();
+    let regs: Vec<(String, i64, String, String)> = sqlx::query_as(
+        "SELECT register_key, ordinal, fiscal_number, shift_state FROM registers \
+         ORDER BY register_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        regs,
+        [
+            ("#4".to_string(), 4, String::new(), "CLOSED".to_string()),
+            (
+                "4000000001".to_string(),
+                1,
+                "4000000001".to_string(),
+                "CLOSED".to_string()
+            ),
+            (
+                "4000000003".to_string(),
+                2,
+                "4000000003".to_string(),
+                "OPENED".to_string()
+            ),
+        ]
+    );
+    let names: (Option<String>, Option<String>, Option<String>, String) = sqlx::query_as(
+        "SELECT label, latest_report_at, reports_stalled_since, health FROM installations",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        names,
+        (Some("Кава-ПК".into()), None, None, "yellow".to_string())
+    );
+    let alerts: Vec<(String, String)> =
+        sqlx::query_as("SELECT dedup_key, status FROM alerts_log ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alerts,
+        [
+            ("digest:2026-12-17".to_string(), "pending".to_string()),
+            ("new:1".to_string(), "sent".to_string()),
+            ("crash:1".to_string(), "pending".to_string()),
+        ]
+    );
+    for (status, ok) in [("expired", true), ("unsent", false)] {
+        let r = sqlx::query(
+            "INSERT INTO alerts_log (created_at, kind, dedup_key, text, status, next_attempt_at) \
+             VALUES ('t', 'k', ?, 'x', ?, 't')",
+        )
+        .bind(format!("check:{status}"))
+        .bind(status)
+        .execute(&pool)
+        .await;
+        assert_eq!(r.is_ok(), ok, "{status}");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM companions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // The next report: each register in its own row (by fiscal number), the mark set.
+    let mut cfg = prro_collector::config::Config::parse("").unwrap();
+    cfg.database = path.clone();
+    let clock = prro_collector::state::TestClock::new(t("2026-12-18T08:00:00Z"));
+    let st = prro_collector::state::build(
+        cfg,
+        pool.clone(),
+        path.clone(),
+        clock,
+        prro_collector::state::DiskProbe::Fixed(std::sync::Arc::new(
+            std::sync::atomic::AtomicU64::new(100 * GIB),
+        )),
+    );
+    let mut r = report(ID, 1, "0.1.0");
+    r.registers = vec![
+        register(1, "4000000001", "ONLINE"),
+        register(2, "4000000003", "ONLINE"),
+    ];
+    let json = serde_json::to_vec(&r).unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    prro_collector::store::apply_report(&mut tx, &st, &r, &json, json.len(), st.now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let regs: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT register_key, ordinal, updated_at FROM registers ORDER BY register_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        regs,
+        [
+            ("#4".to_string(), 4, "2026-12-17T08:00:00Z".to_string()),
+            (
+                "4000000001".to_string(),
+                1,
+                "2026-12-18T08:00:00Z".to_string()
+            ),
+            (
+                "4000000003".to_string(),
+                2,
+                "2026-12-18T08:00:00Z".to_string()
+            ),
+        ]
+    );
+    let latest: Option<String> = sqlx::query_scalar("SELECT latest_report_at FROM installations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(latest.as_deref(), Some("2026-12-18T08:00:00Z"));
+    // A delete still cascades into the rebuilt registers.
+    assert!(prro_collector::store::delete_installation(&pool, ID)
+        .await
+        .unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM registers")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
 async fn clock_and_health(h: &H) -> (Option<i64>, String, String) {
     sqlx::query_as(
         "SELECT pulse_clock_skew_ms, health, health_reasons FROM installations \
@@ -426,8 +617,9 @@ async fn install_health(h: &H) -> (String, String) {
 }
 
 /// Registers that never opened a shift have no offline codes yet: that is no reason, and the
-/// installation stays green. The same report from an older gateway (which does not say) is
-/// yellow as before; a register that has worked and has no codes is yellow.
+/// installation stays green — they are "not used" (not judged, not green, not counted). The
+/// same report from an older gateway (which does not say) is yellow as before; a register that
+/// has worked and has no codes is yellow.
 #[tokio::test]
 async fn a_register_that_never_worked_is_not_yellow_for_having_no_offline_codes() {
     let h = harness("").await;
@@ -445,7 +637,7 @@ async fn a_register_that_never_worked_is_not_yellow_for_having_no_offline_codes(
     for (ordinal, health, why, worked) in register_rows(&h).await {
         assert_eq!(
             (health.as_str(), why.as_str(), worked),
-            ("green", "", Some(0)),
+            ("unused", "", Some(0)),
             "register {ordinal}"
         );
     }
@@ -481,7 +673,7 @@ async fn a_register_that_never_worked_is_not_yellow_for_having_no_offline_codes(
     let rows = register_rows(&h).await;
     assert_eq!(
         (rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3),
-        ("green", "", Some(0))
+        ("unused", "", Some(0))
     );
     assert_eq!(
         (rows[1].1.as_str(), rows[1].2.as_str(), rows[1].3),

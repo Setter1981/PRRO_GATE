@@ -2,7 +2,9 @@
 //! persists is alerted once). A separate loop sends the pending ones to Telegram, grouped into
 //! one message, within an hourly message budget; a failure is logged (without the address,
 //! which carries the bot token) and retried with backoff. Ingestion only inserts rows — it
-//! never waits on Telegram.
+//! never waits on Telegram. While Telegram is not configured a row stays pending; once it is,
+//! the rows older than a day are marked `expired` and counted in one line, the rest are sent.
+//! Every row, with its delivery state, is on the page «Сповіщення» (`/alerts`).
 
 use std::time::Duration;
 
@@ -113,18 +115,48 @@ fn next_message(rows: &[(i64, String, String, i64)]) -> Option<(Vec<(i64, i64)>,
     ))
 }
 
+/// A row not delivered this long after it was raised is no longer sent: it is marked
+/// `expired` (readable on the page «Сповіщення») and counted in ONE line.
+pub const EXPIRE_AFTER_HOURS: i64 = 24;
+
+/// Mark the pending rows older than [`EXPIRE_AFTER_HOURS`] `expired` and, when there were any,
+/// record ONE line saying how many — instead of a flood of stale alerts. `n` — how many.
+pub async fn expire_old(conn: &mut SqliteConnection, now: DateTime<Utc>) -> sqlx::Result<u64> {
+    let n = sqlx::query(
+        "UPDATE alerts_log SET status = 'expired' WHERE status = 'pending' AND created_at < ?",
+    )
+    .bind(ts(now - chrono::Duration::hours(EXPIRE_AFTER_HOURS)))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        let text = format!(
+            "[колектор] Не доставлено сповіщень: {n} — Telegram був вимкнений або недоступний \
+             понад {EXPIRE_AFTER_HOURS} год; їх видно на сторінці «Сповіщення» колектора."
+        );
+        enqueue(conn, now, "expired", &format!("expired:{}", ts(now)), &text).await?;
+        tracing::warn!(expired = n, "alerts not delivered in time marked expired");
+    }
+    Ok(n)
+}
+
 /// Send what is due while the hourly message budget lasts: the pending alerts grouped into
 /// messages, each pending report part as a message of its own. Quiet hours do not hold
 /// anything back here (they only keep the silence alert from being raised). Returns how many
 /// rows were delivered; a failed send ends the round (its rows back off).
+///
+/// Without Telegram nothing changes: the rows stay pending. Once it can send, the rows older
+/// than [`EXPIRE_AFTER_HOURS`] are expired first ([`expire_old`]: one line), the rest are sent.
 pub async fn flush(st: &AppState) -> anyhow::Result<usize> {
     let tg = &st.cfg.telegram;
     if !tg.enabled() {
-        let _w = st.write_lock.lock().await;
-        sqlx::query("UPDATE alerts_log SET status = 'unsent' WHERE status = 'pending'")
-            .execute(&st.pool)
-            .await?;
         return Ok(0);
+    }
+    {
+        let _w = st.write_lock.lock().await;
+        let mut tx = st.pool.begin().await?;
+        expire_old(&mut tx, st.now()).await?;
+        tx.commit().await?;
     }
     let mut delivered = 0;
     loop {

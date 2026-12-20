@@ -19,6 +19,63 @@ use crate::state::AppState;
 use crate::store::{install_name, tz_of};
 use crate::util::{parse_ts, ts};
 
+/// How a PC is linked, by its newest pulse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    NoPulses,
+    StoppedNormally,
+    OnAir,
+    Silent,
+}
+
+/// The link from the newest pulse's arrival and event: no pulse yet; its last one was
+/// `stopping`; a pulse within `silent_after`; else silent.
+pub fn link_of(
+    pulse_at: Option<DateTime<Utc>>,
+    event: Option<&str>,
+    now: DateTime<Utc>,
+    silent_after: Duration,
+) -> Link {
+    match (pulse_at, event) {
+        (None, _) => Link::NoPulses,
+        (Some(_), Some("stopping")) => Link::StoppedNormally,
+        (Some(t), _) if now - t < silent_after => Link::OnAir,
+        _ => Link::Silent,
+    }
+}
+
+/// Reports stalled: the PC is on air (its pulses arrive) and its newest report — or, before
+/// any report, its enrollment — is older than `limit`.
+pub fn reports_stalled(
+    link: Link,
+    last_report: Option<DateTime<Utc>>,
+    first_seen: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    limit: Duration,
+) -> bool {
+    link == Link::OnAir && last_report.or(first_seen).is_some_and(|t| now - t > limit)
+}
+
+/// Whether the newest report still tells the PC's state: on air — it is at most `limit` old;
+/// stopped normally — it was at most `limit` old when the gateway stopped (nothing changes
+/// while the gateway is down); silent or never pulsed — no.
+pub fn report_tells_state(
+    link: Link,
+    pulse_at: Option<DateTime<Utc>>,
+    last_report: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    limit: Duration,
+) -> bool {
+    let Some(report) = last_report else {
+        return false;
+    };
+    match (link, pulse_at) {
+        (Link::OnAir, _) => now - report <= limit,
+        (Link::StoppedNormally, Some(stopped)) => stopped - report <= limit,
+        _ => false,
+    }
+}
+
 /// `HH:MM` → minutes after midnight.
 pub fn parse_hm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
@@ -67,6 +124,7 @@ pub async fn tick(st: &AppState) -> anyhow::Result<()> {
         let now = st.now();
         let mut tx = st.pool.begin().await?;
         silence(&mut tx, st, now).await?;
+        stalled_reports(&mut tx, st, now).await?;
         stopped_registers(&mut tx, st, now).await?;
         quota(&mut tx, st, now, used, free).await?;
         crate::reports::due(&mut tx, st, now).await?;
@@ -173,6 +231,96 @@ async fn silence(
     Ok(())
 }
 
+/// Reports stalled while the pulses keep coming ([`reports_stalled`]): one alert when the
+/// episode begins (keyed by the time of the newest report then), one line when a report is
+/// fresh again. A PC that goes silent meanwhile stays in the episode (its silence is alerted
+/// on its own).
+async fn stalled_reports(
+    conn: &mut SqliteConnection,
+    st: &AppState,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let rows = sqlx::query(
+        "SELECT i.install_id, i.last_report_at, i.first_seen_at, i.reports_stalled_since, \
+         p.received_at, p.event FROM installations i \
+         JOIN pulse_last p ON p.install_id = i.install_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let silent_after = Duration::minutes(st.cfg.silence.silent_after_minutes);
+    let limit = st.stalled_limit();
+    let tz = st.tz();
+    let local = |t: DateTime<Utc>| t.with_timezone(&tz).format("%d.%m %H:%M").to_string();
+    for row in rows {
+        let id: String = row.get(0);
+        let last_report: Option<String> = row.get(1);
+        let first_seen: String = row.get(2);
+        let since: Option<String> = row.get(3);
+        let pulse_at = parse_ts(&row.get::<String, _>(4));
+        let event: Option<String> = row.get(5);
+        let link = link_of(pulse_at, event.as_deref(), now, silent_after);
+        let last = last_report.as_deref().and_then(parse_ts);
+        let stalled = reports_stalled(link, last, parse_ts(&first_seen), now, limit);
+        let fresh = last.is_some_and(|t| now - t <= limit);
+        match since {
+            None if stalled => {
+                let mark = last_report.clone().unwrap_or_else(|| first_seen.clone());
+                sqlx::query(
+                    "UPDATE installations SET reports_stalled_since = ? WHERE install_id = ?",
+                )
+                .bind(&mark)
+                .bind(&id)
+                .execute(&mut *conn)
+                .await?;
+                let name = install_name(conn, &id).await;
+                let text = match last {
+                    Some(t) => format!(
+                        "[звіти не надходять] {name}: пульс є, а останній звіт {} ({} тому)",
+                        local(t),
+                        crate::reports::duration_words((now - t).num_seconds())
+                    ),
+                    None => format!(
+                        "[звіти не надходять] {name}: пульс є, а звіту не було жодного (на \
+                         зв'язку з {})",
+                        parse_ts(&first_seen).map(local).unwrap_or(first_seen)
+                    ),
+                };
+                enqueue(
+                    conn,
+                    now,
+                    "reports_stalled",
+                    &format!("stalled:{id}:{mark}"),
+                    &text,
+                )
+                .await?;
+            }
+            Some(mark) if fresh => {
+                sqlx::query(
+                    "UPDATE installations SET reports_stalled_since = NULL WHERE install_id = ?",
+                )
+                .bind(&id)
+                .execute(&mut *conn)
+                .await?;
+                let name = install_name(conn, &id).await;
+                let text = format!(
+                    "[звіти відновились] {name}: звіти знову надходять (не надходили після {})",
+                    parse_ts(&mark).map(local).unwrap_or_else(|| mark.clone())
+                );
+                enqueue(
+                    conn,
+                    now,
+                    "reports_resumed",
+                    &format!("resumed:{id}:{mark}"),
+                    &text,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn weekday_uk(d: chrono::Weekday) -> &'static str {
     use chrono::Weekday::*;
     match d {
@@ -192,9 +340,13 @@ async fn stopped_registers(
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     let n = st.cfg.alerts.stopped_register_minutes;
+    // Only registers of the newest report: one the gateway no longer has is no news.
     let rows = sqlx::query(
-        "SELECT install_id, ordinal, fiscal_number, node_mode, stopped_since, point_name, \
-         address FROM registers WHERE stopped_since IS NOT NULL AND stopped_since <= ?",
+        "SELECT r.install_id, r.ordinal, r.fiscal_number, r.node_mode, r.stopped_since, \
+         r.point_name, r.address FROM registers r \
+         JOIN installations i ON i.install_id = r.install_id \
+         WHERE r.stopped_since IS NOT NULL AND r.stopped_since <= ? \
+         AND (i.latest_report_at IS NULL OR r.updated_at >= i.latest_report_at)",
     )
     .bind(ts(now - Duration::minutes(n)))
     .fetch_all(&mut *conn)
