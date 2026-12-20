@@ -764,7 +764,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     .fetch_all(pool)
     .await?;
     for (document_id_hex, what) in foreign_header {
-        let _ = (document_id_hex, what);
+        out.push(Violation::HeaderSnapshotNotOfItsRegister {
+            document_id_hex,
+            what,
+        });
     }
 
     Ok(out)
