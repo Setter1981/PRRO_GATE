@@ -13,9 +13,14 @@
 
   Works in a fresh temporary folder; talks to nothing but 127.0.0.1 (the release files are
   served by a tiny HTTP server inside this script). No tax service, no cashier key, no fiscal
-  document. The release is signed with a key generated here; the gateway trusts it only
-  because both builds are TEST builds (feature test-support: PRRO_TEST_RELEASE_PUBLIC_KEY).
-  A shipped build has no such switch.
+  document. The release is signed with two keys generated here (the first signs, the second
+  countersigns into manifest.json.sig2); the gateway trusts them only because both builds are
+  TEST builds (feature test-support: PRRO_TEST_RELEASE_PUBLIC_KEY for the first key,
+  PRRO_TEST_RELEASE_ROOT for the two-key trust root). A shipped build has no such switch.
+
+  The second signature is REQUIRED: before the second file is published the running gateway
+  must answer that the release waits (nothing downloaded), and take it at the next check once
+  the file is there - with no restart in between.
 
   NOT covered (known gap): the ROLLBACK under a service - a new program that passes the
   pre-flight but then fails to start, so the start counts attempts and puts the old program
@@ -84,6 +89,7 @@ $url = "http://127.0.0.1:$Port/v1/status/$FiscalNumber"
 $text = [IO.File]::ReadAllText($ExampleConfig)
 if ($text -notmatch 'port = 8080') { throw "the example config no longer has 'port = 8080' - update this script" }
 if ($text -notmatch [regex]::Escape('endpoint = "https://dps.example.invalid:9443"')) { throw "the example config no longer has the placeholder DPS endpoint - update this script" }
+if ($text -notmatch [regex]::Escape('db_path = "var/prro.sqlite3"')) { throw "the example config no longer has db_path = var/prro.sqlite3 - update this script (the staging folder is looked for beside it)" }
 if ($text -match '(?m)^\[updates\]') { throw "the example config now has an [updates] section - update this script" }
 $text = $text.Replace('endpoint = "https://dps.example.invalid:9443"', 'endpoint = "http://127.0.0.1:9"').Replace('port = 8080', "port = $Port")
 $restart = 'respawn'
@@ -155,11 +161,23 @@ function Get-Logs {
 }
 
 # A release: sign $Package as $Version and put manifest + signature + package where the HTTP
-# server serves them.
-function Publish-Release([string]$Package, [string]$Version, [string]$KeyFile) {
+# server serves them. The second signature file of an earlier release is removed (it is over
+# another manifest); with $SecondKeyFile the new manifest is countersigned at once, without it
+# the release is left waiting for Add-SecondSignature.
+function Publish-Release([string]$Package, [string]$Version, [string]$KeyFile, [string]$SecondKeyFile = '') {
     Copy-Item -LiteralPath $Package -Destination (Join-Path $rel 'pkg.exe') -Force
-    return Invoke-Tool $SignExe @('sign', '--key', $KeyFile, '--package', (Join-Path $rel 'pkg.exe'), '--version', $Version,
+    Remove-Item -LiteralPath (Join-Path $rel 'manifest.json.sig2') -Force -ErrorAction SilentlyContinue
+    $signed = Invoke-Tool $SignExe @('sign', '--key', $KeyFile, '--package', (Join-Path $rel 'pkg.exe'), '--version', $Version,
         '--urgency', 'urgent', '--target', $Target, '--out-dir', $rel, '--url', 'pkg.exe')
+    if (($signed.Code -ne 0) -or ($SecondKeyFile -eq '')) { return $signed }
+    return Add-SecondSignature $SecondKeyFile
+}
+
+# The second signature of the release being served: one more line, by another key, over the
+# same manifest, in manifest.json.sig2.
+function Add-SecondSignature([string]$SecondKeyFile) {
+    return Invoke-Tool $SignExe @('countersign', '--key', $SecondKeyFile, '--manifest', (Join-Path $rel 'manifest.json'),
+        '--append', (Join-Path $rel 'manifest.json.sig2'))
 }
 
 $httpJob = $null
@@ -206,6 +224,14 @@ try {
     if ($r.Text -match 'public key:\s*([0-9a-fA-F]{64})') { $publicKey = $Matches[1] }
     Check 'the release tool makes a key pair' (($r.Code -eq 0) -and ($publicKey.Length -eq 64)) "exit=$($r.Code) $($r.Text)"
     $env:PRRO_TEST_RELEASE_PUBLIC_KEY = $publicKey
+    # The second key, and the two-key trust root the second signature is judged against.
+    $secondKeyFile = Join-Path $work 'release-key-2.pk8'
+    $r = Invoke-Tool $SignExe @('keygen', '--out', $secondKeyFile)
+    $secondPublicKey = ''
+    if ($r.Text -match 'public key:\s*([0-9a-fA-F]{64})') { $secondPublicKey = $Matches[1] }
+    Check 'the release tool makes a second, different key pair' (($r.Code -eq 0) -and ($secondPublicKey.Length -eq 64) -and ($secondPublicKey -ne $publicKey)) "exit=$($r.Code) $($r.Text)"
+    $trustRoot = "$publicKey,$secondPublicKey"
+    $env:PRRO_TEST_RELEASE_ROOT = $trustRoot
 
     $oldVersion = Get-RunningVersion
     Check "the old build runs (version $oldVersion)" ($oldVersion -match '^\d+\.\d+\.\d+$')
@@ -229,7 +255,7 @@ try {
         $serviceInstalled = ($r.Code -eq 0)
         # The service's own environment: the test release key (removed with the service).
         New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name 'Environment' -PropertyType MultiString `
-            -Value @("PRRO_TEST_RELEASE_PUBLIC_KEY=$publicKey") -Force | Out-Null
+            -Value @("PRRO_TEST_RELEASE_PUBLIC_KEY=$publicKey", "PRRO_TEST_RELEASE_ROOT=$trustRoot") -Force | Out-Null
         Start-Service -Name $serviceName
     } else {
         $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
@@ -239,11 +265,31 @@ try {
     Check 'the old version serves' ($null -ne $status) (Get-Logs)
     $pidsBefore = @(Get-GatewayProcesses | ForEach-Object { $_.ProcessId })
 
+    # --- one signature is not enough: the release waits, nothing is taken ---------------------
+    $staging = Join-Path $work 'var\updates'   # the default: beside the database (db_path = var/…)
+    $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
+    Check 'with one signature the check answers that the release waits' (($r.Code -ne 0) -and ($r.Text -match 'waits for the second signature \(missing\)')) "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'status', '--config', 'prro.toml')
+    Check 'update status says the install waits for the second signature' ($r.Text -match "install=$([regex]::Escape($NewVersion)) waits for the second signature") "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
+    Check 'update install is refused while the release waits (exit 77)' ($r.Code -eq 77) "exit=$($r.Code) $($r.Text)"
+    $taken = @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue)
+    Check 'nothing of the waiting release was downloaded' ($taken.Count -eq 0) ($taken | ForEach-Object { $_.FullName } | Out-String)
+    Check "prro.exe is still version $oldVersion while the release waits" ((Get-RunningVersion) -eq $oldVersion)
+    Check 'the service serves while the release waits' ($null -ne (Get-Status))
+
+    # --- the second signature is published; the SAME running gateway takes the release --------
+    $r = Add-SecondSignature $secondKeyFile
+    Check 'the release tool adds the second signature' (($r.Code -eq 0) -and (Test-Path (Join-Path $rel 'manifest.json.sig2'))) "exit=$($r.Code) $($r.Text)"
+
     # --- check, then install ----------------------------------------------------------------
     $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
     Check 'update check exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'status', '--config', 'prro.toml')
     Check "update status names the staged version $NewVersion" (($r.Code -eq 0) -and ($r.Text -match [regex]::Escape($NewVersion))) "exit=$($r.Code) $($r.Text)"
+    # Also what makes "nothing was downloaded" above a real check: this IS the folder.
+    $taken = @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue)
+    Check 'with two signatures the package is downloaded into the staging folder' ($taken.Count -ge 1) "folder=$staging"
     Check 'the service still serves after the check' ($null -ne (Get-Status))
 
     $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
@@ -276,7 +322,7 @@ try {
     # non-zero, and the install must leave the running version in place and serve again.
     Start-Sleep -Seconds 2   # a later issued_at than the release just installed
     $badVersion = '9.9.9'
-    $r = Publish-Release $SignExe $badVersion $keyFile
+    $r = Publish-Release $SignExe $badVersion $keyFile $secondKeyFile
     Check "the release tool signs a bad package as $badVersion" ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
     Check 'update check takes the bad release (it is signed and newer)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
@@ -315,6 +361,7 @@ finally {
     }
     if ($null -ne $httpJob) { Stop-Job -Job $httpJob -ErrorAction SilentlyContinue; Remove-Job -Job $httpJob -Force -ErrorAction SilentlyContinue }
     Remove-Item Env:\PRRO_TEST_RELEASE_PUBLIC_KEY -ErrorAction SilentlyContinue
+    Remove-Item Env:\PRRO_TEST_RELEASE_ROOT -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     if ($Keep) { Write-Host "working folder kept: $work" }
     else { try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
