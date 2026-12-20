@@ -1,0 +1,321 @@
+//! The service's settings: a TOML file (path by `--config`), checked whole at start.
+//!
+//! Anything wrong — an unknown key, two printers with one name, an unknown method, a value out
+//! of range, a listen address that is not on this computer — refuses the start with a text that
+//! names the entry. Nothing is guessed.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use print_contract::{Base, Cut, Method, Qr};
+use serde::Deserialize;
+
+use crate::caps::{Capabilities, Overrides};
+
+/// The default listen address: the local computer only, port 9120.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:9120";
+
+/// Where a printer's bytes go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// `host:port` of a network ESC/POS printer.
+    Tcp(String),
+    /// A folder (method `file`).
+    Dir(PathBuf),
+}
+
+/// One `[[printer]]` entry, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterSettings {
+    pub name: String,
+    pub method: Method,
+    pub target: Target,
+    pub caps: Capabilities,
+}
+
+/// The settings, checked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub listen: SocketAddr,
+    /// The longest a request may wait (`max_wait_ms`).
+    pub max_wait: Duration,
+    /// Jobs a printer's queue holds besides the one being printed (`queue_len`).
+    pub queue_len: usize,
+    /// How long a device may take to take one job (`write_timeout_ms`).
+    pub write_timeout: Duration,
+    /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
+    pub stop_grace: Duration,
+    pub allow_inline_printer: bool,
+    pub log_level: tracing::Level,
+    pub printers: Vec<PrinterSettings>,
+}
+
+/// A refused start, with the reason in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsError(pub String);
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+fn err(text: impl Into<String>) -> SettingsError {
+    SettingsError(text.into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    #[serde(default = "default_listen")]
+    listen: String,
+    #[serde(default = "default_max_wait_ms")]
+    max_wait_ms: u64,
+    #[serde(default = "default_queue_len")]
+    queue_len: usize,
+    #[serde(default = "default_write_timeout_ms")]
+    write_timeout_ms: u64,
+    #[serde(default = "default_stop_grace_ms")]
+    stop_grace_ms: u64,
+    #[serde(default)]
+    allow_inline_printer: bool,
+    #[serde(default = "default_log_level")]
+    log_level: String,
+    #[serde(default)]
+    printer: Vec<toml::Value>,
+}
+
+fn default_listen() -> String {
+    DEFAULT_LISTEN.to_string()
+}
+fn default_max_wait_ms() -> u64 {
+    10_000
+}
+fn default_queue_len() -> usize {
+    50
+}
+fn default_write_timeout_ms() -> u64 {
+    5_000
+}
+fn default_stop_grace_ms() -> u64 {
+    5_000
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrinter {
+    name: String,
+    method: String,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    dir: Option<PathBuf>,
+    base: Base,
+    #[serde(default)]
+    chars_per_line: Option<u16>,
+    #[serde(default)]
+    code_page: Option<String>,
+    #[serde(default)]
+    code_page_number: Option<u8>,
+    #[serde(default)]
+    cut: Option<Cut>,
+    #[serde(default)]
+    qr: Option<Qr>,
+    #[serde(default)]
+    drawer: Option<bool>,
+}
+
+/// Bounds of the numeric settings.
+const MS_RANGE: std::ops::RangeInclusive<u64> = 1..=600_000;
+const QUEUE_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
+const NAME_MAX: usize = 64;
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Settings, SettingsError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| err(format!("cannot read settings {}: {e}", path.display())))?;
+        Settings::from_toml(&text)
+    }
+
+    pub fn from_toml(text: &str) -> Result<Settings, SettingsError> {
+        let raw: RawSettings =
+            toml::from_str(text).map_err(|e| err(format!("settings: {}", e.to_string().trim())))?;
+
+        let listen: SocketAddr = raw.listen.parse().map_err(|_| {
+            err(format!(
+                "listen = {:?} is not an IP address with a port (for example {DEFAULT_LISTEN})",
+                raw.listen
+            ))
+        })?;
+        if !listen.ip().is_loopback() {
+            return Err(err(format!(
+                "listen = {:?} is not a loopback address: this version serves the local \
+                 computer only (127.0.0.1 or [::1])",
+                raw.listen
+            )));
+        }
+        for (key, v) in [
+            ("max_wait_ms", raw.max_wait_ms),
+            ("write_timeout_ms", raw.write_timeout_ms),
+        ] {
+            if !MS_RANGE.contains(&v) {
+                return Err(err(format!("{key} = {v} is outside 1..=600000")));
+            }
+        }
+        if raw.stop_grace_ms > *MS_RANGE.end() {
+            return Err(err(format!(
+                "stop_grace_ms = {} is outside 0..=600000",
+                raw.stop_grace_ms
+            )));
+        }
+        if !QUEUE_RANGE.contains(&raw.queue_len) {
+            return Err(err(format!(
+                "queue_len = {} is outside 1..=10000",
+                raw.queue_len
+            )));
+        }
+        let log_level = tracing::Level::from_str(&raw.log_level).map_err(|_| {
+            err(format!(
+                "log_level = {:?} is not one of error, warn, info, debug, trace",
+                raw.log_level
+            ))
+        })?;
+
+        let mut printers: Vec<PrinterSettings> = Vec::new();
+        for (i, value) in raw.printer.into_iter().enumerate() {
+            let entry = entry_label(i, &value);
+            let p = printer(value).map_err(|e| err(format!("{entry}: {e}")))?;
+            if let Some(j) = printers
+                .iter()
+                .position(|q| q.name.eq_ignore_ascii_case(&p.name))
+            {
+                return Err(err(format!(
+                    "{entry}: two printers named {:?} (entries #{} and #{})",
+                    p.name,
+                    j + 1,
+                    i + 1
+                )));
+            }
+            printers.push(p);
+        }
+        if printers.is_empty() && !raw.allow_inline_printer {
+            return Err(err(
+                "no [[printer]] entries and allow_inline_printer = false: nothing to print to",
+            ));
+        }
+
+        Ok(Settings {
+            listen,
+            max_wait: Duration::from_millis(raw.max_wait_ms),
+            queue_len: raw.queue_len,
+            write_timeout: Duration::from_millis(raw.write_timeout_ms),
+            stop_grace: Duration::from_millis(raw.stop_grace_ms),
+            allow_inline_printer: raw.allow_inline_printer,
+            log_level,
+            printers,
+        })
+    }
+}
+
+/// `printer #2 ("kitchen")` — how messages name an entry.
+fn entry_label(i: usize, value: &toml::Value) -> String {
+    match value.get("name").and_then(toml::Value::as_str) {
+        Some(name) => format!("printer #{} ({name:?})", i + 1),
+        None => format!("printer #{}", i + 1),
+    }
+}
+
+/// A printer's name is used in URLs: letters, digits, `-`, `_`, `.`; 1 to 64 characters.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `host:port` with a port from 1 to 65535.
+pub fn valid_address(address: &str) -> bool {
+    match address.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.is_empty()
+                && !host.chars().any(char::is_whitespace)
+                && port.parse::<u16>().is_ok_and(|p| p != 0)
+        }
+        None => false,
+    }
+}
+
+/// The method by its settings name; `Err` says why it is refused.
+pub fn method(name: &str) -> Result<Method, String> {
+    match name {
+        "escpos_tcp" => Ok(Method::EscposTcp),
+        "file" => Ok(Method::File),
+        "windows" => Err(
+            "method \"windows\" is not in this version (it comes with the next one); use \
+             escpos_tcp"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "unknown method {other:?} (known: escpos_tcp, file)"
+        )),
+    }
+}
+
+fn printer(value: toml::Value) -> Result<PrinterSettings, String> {
+    let raw: RawPrinter = value
+        .try_into()
+        .map_err(|e: toml::de::Error| e.to_string().trim().to_string())?;
+    if !valid_name(&raw.name) {
+        return Err(format!(
+            "name {:?}: use 1 to {NAME_MAX} letters, digits, '-', '_' or '.'",
+            raw.name
+        ));
+    }
+    let method = method(&raw.method)?;
+    let target = match method {
+        Method::EscposTcp => {
+            if raw.dir.is_some() {
+                return Err("dir is for method \"file\"".into());
+            }
+            let address = raw
+                .address
+                .ok_or("method \"escpos_tcp\" needs address = \"host:port\"")?;
+            if !valid_address(&address) {
+                return Err(format!(
+                    "address {address:?} is not host:port (for example \"192.0.2.10:9100\")"
+                ));
+            }
+            Target::Tcp(address)
+        }
+        Method::File => {
+            if raw.address.is_some() {
+                return Err("address is for method \"escpos_tcp\"".into());
+            }
+            Target::Dir(raw.dir.ok_or("method \"file\" needs dir = \"<folder>\"")?)
+        }
+        Method::Windows => unreachable!("refused by method()"),
+    };
+    let overrides = Overrides {
+        chars_per_line: raw.chars_per_line,
+        code_page: raw.code_page,
+        code_page_number: raw.code_page_number,
+        cut: raw.cut,
+        qr: raw.qr,
+        drawer: raw.drawer,
+    };
+    let caps = Capabilities::build(raw.base, &overrides)?;
+    Ok(PrinterSettings {
+        name: raw.name,
+        method,
+        target,
+        caps,
+    })
+}

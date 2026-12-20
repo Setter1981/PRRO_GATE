@@ -44,6 +44,11 @@ members = [
     # The update service (slice K2: look, touch no program): kit manifests, local records,
     # `status`. Depends on prro-release-trust, never on `prro`.
     "prro-updater",
+    # The print service (slice P1): a general product — many printers, a queue each, neutral
+    # print elements over local HTTP + JSON, ESC/POS over TCP. Its JSON contract is its own
+    # crate (serde types only). Neither depends on `prro`, `prro-print` or `prro_escpos`.
+    "print-contract",
+    "print-service",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]
