@@ -23,6 +23,14 @@
 //! effect without a restart. The operator's `install` does not read it: the same rules as
 //! always, no override.
 //!
+//! The second signature (design §12.2) is REQUIRED ([`super::second_signature`]): a check
+//! takes the manifest and its `.sig` by the old rule first, then `.sig2` and the trust root,
+//! and only on [`second_signature::may_install`]'s yes anything about the package — so a
+//! release that waits for its second signature is never downloaded, staged or installed, is not
+//! remembered as failed, and is looked at again at the next check. The loop's and the
+//! operator's `install` ask the same decision of the staged release (and, nothing staged, say
+//! that the release the last check saw waits for it — exit [`EXIT_SECOND_SIGNATURE`]).
+//!
 //! Failures of a check (no network, a refused manifest, no space) are recorded and logged and
 //! retried at the next interval; they never touch fiscal work.
 
@@ -105,8 +113,11 @@ pub struct Status {
     pub last_check: Option<String>,
     pub last_result: Option<String>,
     /// What the second signature file showed for the release the last check accepted
-    /// (`<version>: <result in words>`; design §12.2, release R — reported, decides nothing).
+    /// (`<version>: <result in words>`; design §12.2).
     pub second_signature: Option<String>,
+    /// What follows from it when it is not enough: `<version> waits for the second signature
+    /// (<why>)` — not downloaded, not installed. `None` — enough, or nothing seen.
+    pub install_waits: Option<String>,
     /// The automatic-install switch ([`super::auto_install`]); `None` — not read (no database
     /// to read it from).
     pub auto_install: Option<AutoInstall>,
@@ -147,6 +158,10 @@ impl Status {
             format!("last_result={}", or_dash(&self.last_result)),
             format!("second_signature={}", or_dash(&self.second_signature)),
         ];
+        // What follows from the second signature, only when the release waits for it.
+        if let Some(waits) = &self.install_waits {
+            lines.push(format!("install={waits}"));
+        }
         // "Only by the button": after every line above, which stay as they were.
         lines.push(format!(
             "auto_install={}",
@@ -168,6 +183,65 @@ struct ObservedSecondSignature {
     manifest_sha256: String,
     version: Version,
     result: SecondSignature,
+}
+
+impl ObservedSecondSignature {
+    /// The release and what it waits for, when the answer does not let it be installed.
+    fn waits(&self) -> Option<(Version, String)> {
+        second_signature::may_install(&self.result)
+            .err()
+            .map(|why| (self.version, why))
+    }
+}
+
+/// The exit code of the operator's `install` refused because the release's second signature is
+/// not enough (EX_NOPERM) — not "not now" (`75`): the release as it stands is never installed.
+pub const EXIT_SECOND_SIGNATURE: i32 = 77;
+
+/// `<version> waits for the second signature (<why>)` — the status line's `install=` value.
+pub fn waiting_for_second_signature(version: Version, why: &str) -> String {
+    format!("{version} waits for the second signature ({why})")
+}
+
+/// What the check and the operator's `install` answer for a release that waits for its second
+/// signature: the release, what the second file showed, and that nothing was changed.
+pub fn waits_for_second_signature(version: Version, why: &str) -> String {
+    format!(
+        "release {}: it is downloaded and installed only when {} distinct keys of the trust \
+         root sign its manifest; nothing was changed",
+        waiting_for_second_signature(version, why),
+        prro_release_trust::RELEASE_ROOT_THRESHOLD
+    )
+}
+
+/// Why `install` asked for nothing. Nothing was changed either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Withheld {
+    /// Not now: nothing is staged, the service is not serving, or the rules ([`decide`]) do
+    /// not allow it yet — why, in words.
+    NotNow(String),
+    /// The release's second signature is not enough ([`second_signature::may_install`]): it is
+    /// not installed as it stands. `why` — what it waits for.
+    SecondSignature { version: Version, why: String },
+}
+
+impl Withheld {
+    /// The refusal in words (the command line's line, the loop's record).
+    pub fn line(&self) -> String {
+        match self {
+            Withheld::NotNow(why) => why.clone(),
+            Withheld::SecondSignature { version, why } => waits_for_second_signature(*version, why),
+        }
+    }
+
+    /// The command line's exit code: `75` not now, [`EXIT_SECOND_SIGNATURE`] for the second
+    /// signature.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Withheld::NotNow(_) => 75,
+            Withheld::SecondSignature { .. } => EXIT_SECOND_SIGNATURE,
+        }
+    }
 }
 
 /// The update controller (module docs).
@@ -302,6 +376,7 @@ impl UpdateController {
     pub fn status(&self) -> Status {
         let st = state::load(&self.layout.state_file()).ok().flatten();
         let staged = self.staged();
+        let observed = lock(&self.second_signature).clone();
         Status {
             running_version: super::RUNNING_VERSION.to_string(),
             enabled: self.cfg.enabled,
@@ -323,9 +398,13 @@ impl UpdateController {
             state_result: st.and_then(|s| s.last_result),
             last_check: lock(&self.last_check).clone(),
             last_result: lock(&self.last_result).clone(),
-            second_signature: lock(&self.second_signature)
+            second_signature: observed
                 .as_ref()
                 .map(|o| format!("{}: {}", o.version, o.result.in_words())),
+            install_waits: observed
+                .as_ref()
+                .and_then(ObservedSecondSignature::waits)
+                .map(|(version, why)| waiting_for_second_signature(version, &why)),
             auto_install: None,
         }
     }
@@ -403,12 +482,6 @@ impl UpdateController {
                 return Err(format!("release refused: {refusal}"));
             }
         };
-        // Release R of the second signature (design §12.2): OBSERVED and reported here, once
-        // the manifest is accepted by the rule above — never acted on. Whatever it finds, the
-        // check goes on exactly as without it. (Release R+1, "required", refuses at this point
-        // unless two distinct keys of the trust root verify.)
-        self.observe_second_signature(&url, &bytes, &sig, &release)
-            .await;
         let last = state::load(&self.layout.state_file()).ok().flatten();
         // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
         // to install is refused — an old release cannot be served again as if it were news.
@@ -419,6 +492,16 @@ impl UpdateController {
                     release.issued_at
                 ));
             }
+        }
+        // The second signature (design §12.2) — REQUIRED: only a manifest the rules above
+        // accept is shown to the trust root, and nothing about the package (staged, failed,
+        // downloaded) is looked at before the one decision says yes. A release that waits is
+        // not downloaded and not remembered as failed; the next check asks its `.sig2` again.
+        let second = self
+            .observe_second_signature(&url, &bytes, &sig, &release)
+            .await;
+        if let Err(why) = second_signature::may_install(&second) {
+            return Err(waits_for_second_signature(release.version, &why));
         }
         if let Some(staged) = self.staged() {
             if staged.release == release && staged.package.exists() {
@@ -485,32 +568,38 @@ impl UpdateController {
             )
             .await;
         }
-        self.set_staged(Some(Staged { release, package }));
+        self.set_staged(Some(Staged {
+            release,
+            package,
+            second_signature: second,
+        }));
         Ok(message)
     }
 
-    /// The second signature of an accepted release (design §12.2, release R; module
+    /// The second signature of an accepted release (design §12.2; module
     /// [`second_signature`]): fetch `<manifest address>.sig2`, judge the line of `.sig` and the
-    /// lines of `.sig2` together against the trust root, keep the answer for `status`, and audit
-    /// it. Nothing it finds changes the check: there is nothing to return.
+    /// lines of `.sig2` together against the trust root over exactly `bytes`, keep the answer
+    /// for `status`, audit it, and return it — the check decides by it.
     ///
-    /// Asked once per release per run of the service — a later check of the same manifest asks
-    /// again only after a failed fetch — and audited once per release and answer (a fetch that
-    /// keeps failing is one row, not one per check).
+    /// Asked again at every check until the answer is "enough" (an earlier "missing" is never
+    /// kept for a later check: the second file may be published or fixed meanwhile); "enough"
+    /// stands for that manifest for the run of the service. Audited once per release and answer
+    /// (a release that keeps waiting is one row, not one per check — what the problem journal
+    /// takes it from).
     async fn observe_second_signature(
         &self,
         url: &str,
         bytes: &[u8],
         sig: &str,
         release: &Release,
-    ) {
+    ) -> SecondSignature {
         let manifest_sha256 =
             super::manifest::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
         let earlier = lock(&self.second_signature)
             .clone()
             .filter(|o| o.manifest_sha256 == manifest_sha256);
-        if earlier.as_ref().is_some_and(|o| !o.result.asked_again()) {
-            return;
+        if let Some(stands) = earlier.as_ref().filter(|o| !o.result.asked_again()) {
+            return stands.result.clone();
         }
         let file = {
             let url = url.to_string();
@@ -530,16 +619,16 @@ impl UpdateController {
             result: result.clone(),
         });
         if audited_already {
-            return;
+            return result;
         }
         tracing::info!(
             target: "prro::update",
-            "second signature of {} (reported only; this build does not require it): {}",
+            "second signature of {} (required to install): {}",
             release.version,
             result.in_words()
         );
         let Some(pool) = self.audit_pool() else {
-            return;
+            return result;
         };
         let (keys, needed) = match &result {
             SecondSignature::Enough { keys, needed }
@@ -558,10 +647,11 @@ impl UpdateController {
             &serde_json::json!({
                 "version": release.version, "manifest_sha256": manifest_sha256,
                 "result": result.kind(), "keys": keys, "needed": needed,
-                "detail": result.in_words(), "required": false,
+                "detail": result.in_words(), "required": true,
             }),
         )
         .await;
+        result
     }
 
     /// The audit row of a refused failed package — written for the first refusal of that
@@ -605,11 +695,28 @@ impl UpdateController {
         Ok(Some((staged, decision)))
     }
 
-    /// `install`: now, if the rules allow (module docs). `Ok` — the install was asked for.
-    pub async fn install(&self) -> Result<String, String> {
-        match self.evaluate().await? {
-            None => Err("nothing is staged: run `check` first".into()),
-            Some((staged, Decision::InstallNow)) => {
+    /// `install`: now, if the staged release's second signature is enough
+    /// ([`second_signature::may_install`] — asked first, before the rules) and the rules allow
+    /// (module docs). `Ok` — the install was asked for. Nothing staged: the release the last
+    /// check saw, if it waits for its second signature, is named as such.
+    pub async fn install(&self) -> Result<String, Withheld> {
+        let Some((staged, decision)) = self.evaluate().await.map_err(Withheld::NotNow)? else {
+            let waiting = lock(&self.second_signature)
+                .as_ref()
+                .and_then(ObservedSecondSignature::waits);
+            return Err(match waiting {
+                Some((version, why)) => Withheld::SecondSignature { version, why },
+                None => Withheld::NotNow("nothing is staged: run `check` first".into()),
+            });
+        };
+        if let Err(why) = second_signature::may_install(&staged.second_signature) {
+            return Err(Withheld::SecondSignature {
+                version: staged.release.version,
+                why,
+            });
+        }
+        match decision {
+            Decision::InstallNow => {
                 let version = staged.release.version;
                 self.install.send_replace(Some(staged));
                 let line = format!(
@@ -618,10 +725,32 @@ impl UpdateController {
                 self.record(&line);
                 Ok(line)
             }
-            Some((_, decision)) => Err(decision
-                .reason()
-                .unwrap_or_else(|| "not allowed now".into())),
+            decision => Err(Withheld::NotNow(
+                decision
+                    .reason()
+                    .unwrap_or_else(|| "not allowed now".into()),
+            )),
         }
+    }
+
+    /// `install` as the operator asks for it — the command line (`answer`) and the admin page's
+    /// button, one implementation: [`Self::install`]; a refusal for the second signature leaves
+    /// an audit row of its own (`UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE`, with the entrance
+    /// `via`).
+    pub async fn install_by_operator(&self, via: &str) -> Result<String, Withheld> {
+        let answer = self.install().await;
+        if let Err(Withheld::SecondSignature { version, why }) = &answer {
+            if let Some(pool) = self.audit_pool() {
+                audit(
+                    &pool,
+                    events::INSTALL_REFUSED_SECOND_SIGNATURE,
+                    Severity::Warning,
+                    &serde_json::json!({ "version": version, "why": why, "via": via }),
+                )
+                .await;
+            }
+        }
+        answer
     }
 
     /// Resolves once an install has been asked for (the service's stop condition).
@@ -677,7 +806,7 @@ impl UpdateController {
             match self.evaluate().await {
                 Ok(Some((_, Decision::InstallNow))) => {
                     if let Err(e) = self.install().await {
-                        self.record(&e);
+                        self.record(&e.line());
                     }
                     return;
                 }
@@ -860,7 +989,8 @@ async fn answer_switch(
 }
 
 /// Run an operator's update command in the service — what the command line prints and its
-/// exit code (`0` done, `75` not now — the rules do not allow it yet, `69` unavailable).
+/// exit code (`0` done, `75` not now — the rules do not allow it yet, `69` unavailable;
+/// `install`: [`EXIT_SECOND_SIGNATURE`] — the release's second signature is not enough).
 pub async fn answer(
     controller: &UpdateController,
     request: UpdateRequest,
@@ -897,9 +1027,10 @@ pub async fn answer(
             Ok(line) => done(vec![format!("UPDATE_CHECK OK {line}")]),
             Err(line) => refused(69, line),
         },
-        UpdateRequest::Install => match controller.install().await {
+        UpdateRequest::Install => match controller.install_by_operator(auto_install::VIA_CLI).await
+        {
             Ok(line) => done(vec![format!("UPDATE_INSTALL OK {line}")]),
-            Err(line) => refused(75, line),
+            Err(withheld) => refused(withheld.exit_code(), withheld.line()),
         },
     };
     if let Some(pool) = controller.audit_pool() {
@@ -1067,6 +1198,7 @@ pub fn offline_status(
         last_check: None,
         last_result: Some("the service is not running".into()),
         second_signature: None,
+        install_waits: None,
         auto_install,
     }
 }
@@ -1124,6 +1256,7 @@ mod tests {
                 target: "t".into(),
             },
             package: "/nonexistent".into(),
+            second_signature: SecondSignature::Enough { keys: 2, needed: 2 },
         }
     }
 
@@ -1299,14 +1432,45 @@ mod tests {
         c.set_staged(Some(staged(Urgency::Urgent)));
         c.detach();
         let r = c.install().await;
-        assert!(r.as_ref().unwrap_err().contains("not serving"), "{r:?}");
+        assert!(
+            r.as_ref().unwrap_err().line().contains("not serving"),
+            "{r:?}"
+        );
         assert!(c.take_install_request().is_none());
     }
 
-    /// A release `version` of the package `body`, signed with `pkcs8`, served under `/rel/`.
+    /// The second key: every [`publish`] countersigns with it (`.sig2`), and every [`rooted`]
+    /// trust holds it in its rehearsal root beside the release key.
+    fn second_key() -> &'static (Vec<u8>, [u8; 32]) {
+        static KEY: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| crate::update::manifest::generate_key_pair().unwrap())
+    }
+
+    /// A test trust: `public` is the old rule's one key, and the rehearsal root is `public` and
+    /// [`second_key`] — what a release [`publish`] serves needs to be installed.
+    fn rooted(public: [u8; 32]) -> Trust {
+        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t")
+            .with_root(TrustRoot::rehearsal(vec![public, second_key().1]))
+    }
+
+    /// A release `version` of the package `body`, signed with `pkcs8`, countersigned with
+    /// [`second_key`] (`.sig2`), served under `/rel/`.
     async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], version: &str, body: &[u8]) {
+        let second = line_over(&second_key().0, version, body);
+        publish_signed(server, pkcs8, version, body, lines(&second)).await;
+    }
+
+    /// [`publish`] with `.sig2` answering `second` (`None`: not there — the source answers
+    /// 404).
+    async fn publish_signed(
+        server: &wiremock::MockServer,
+        pkcs8: &[u8],
+        version: &str,
+        body: &[u8],
+        second: Option<ResponseTemplate>,
+    ) {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
+        use wiremock::Mock;
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path().join("pkg");
         std::fs::write(&pkg, body).unwrap();
@@ -1342,6 +1506,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
             .mount(server)
             .await;
+        if let Some(answer) = second {
+            Mock::given(method("GET"))
+                .and(path("/rel/manifest.json.sig2"))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
     }
 
     /// A newer release replaces the staged one: the check downloads and stages it. The staged
@@ -1363,7 +1534,7 @@ mod tests {
                 db_path: dir.path().join("m.db"),
                 secure_db_path: dir.path().join("s.db"),
             },
-            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            rooted(public),
             dir.path().join("prro.toml"),
         );
         publish(&server, &pkcs8, "0.2.0", b"package two").await;
@@ -1525,9 +1696,19 @@ mod tests {
     #[tokio::test]
     async fn install_without_a_staged_release_or_a_serving_service_is_refused() {
         let (_dir, c) = controller(true);
-        assert!(c.install().await.unwrap_err().contains("nothing is staged"));
+        assert!(c
+            .install()
+            .await
+            .unwrap_err()
+            .line()
+            .contains("nothing is staged"));
         c.set_staged(Some(staged(Urgency::Urgent)));
-        assert!(c.install().await.unwrap_err().contains("not serving"));
+        assert!(c
+            .install()
+            .await
+            .unwrap_err()
+            .line()
+            .contains("not serving"));
         assert!(c.take_install_request().is_none());
     }
 
@@ -1724,7 +1905,8 @@ mod tests {
     // ─── a package that failed is not taken again by itself ───
 
     /// A controller over the source `server`, its files in a folder of its own, attached to a
-    /// quiet service whose audit rows go to a migrated database.
+    /// quiet service whose audit rows go to a migrated database; its trust is [`rooted`] (a
+    /// release [`publish`] serves has its two signatures).
     async fn sourced(
         server: &wiremock::MockServer,
         public: [u8; 32],
@@ -1742,7 +1924,7 @@ mod tests {
                 db_path: dir.path().join("m.db"),
                 secure_db_path: dir.path().join("s.db"),
             },
-            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            rooted(public),
             dir.path().join("prro.toml"),
         );
         let pool = crate::db::open_pool(&dir.path().join("m.db"))
@@ -2024,10 +2206,11 @@ mod tests {
         drop(dir);
     }
 
-    // ─── the second signature (design §12.2) — release R: OBSERVED and reported, never
-    // required. Each test name says what "required" (release R+1) will do in its case: the
-    // `_where_required_will_refuse` ones are where the decision flips; until then every
-    // release here is staged exactly as without the second file. ───
+    // ─── the second signature (design §12.2) — REQUIRED: a release is downloaded, staged and
+    // installed only when two distinct keys of the trust root sign it; anything else waits —
+    // nothing downloaded, nothing staged, nothing remembered as failed — and is asked again at
+    // the next check. (The `_where_required_will_refuse` names were given when this was only
+    // observed; "required" is this build.) ───
 
     use crate::update::manifest::TrustRoot;
     use wiremock::ResponseTemplate;
@@ -2090,15 +2273,7 @@ mod tests {
         body: &[u8],
         second: Option<ResponseTemplate>,
     ) {
-        use wiremock::matchers::{method, path};
-        publish(server, &keys.a.0, version, body).await;
-        if let Some(answer) = second {
-            wiremock::Mock::given(method("GET"))
-                .and(path("/rel/manifest.json.sig2"))
-                .respond_with(answer)
-                .mount(server)
-                .await;
-        }
+        publish_signed(server, &keys.a.0, version, body, second).await;
     }
 
     fn lines(text: &str) -> Option<ResponseTemplate> {
@@ -2170,6 +2345,54 @@ mod tests {
         assert_eq!(c.status().last_result.as_deref(), Some(STAGED));
     }
 
+    /// The check's answer for release 0.2.0 waiting for its second signature, `why` being what
+    /// it waits for.
+    fn waiting(why: &str) -> String {
+        format!(
+            "release 0.2.0 waits for the second signature ({why}): it is downloaded and installed \
+             only when 2 distinct keys of the trust root sign its manifest; nothing was changed"
+        )
+    }
+
+    /// Nothing of release 0.2.0 was taken: the source was never asked for its package,
+    /// nothing is staged and no package is in the staging folder, no install was asked for
+    /// (the service is not stopped), and nothing is remembered as failed.
+    async fn nothing_taken(c: &UpdateController, server: &wiremock::MockServer) {
+        assert_eq!(package_requests(server, "0.2.0").await, 0, "the package");
+        assert!(c.staged().is_none(), "staged");
+        let staging: Vec<_> = std::fs::read_dir(&c.layout().staging_dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(staging.is_empty(), "in the staging folder: {staging:?}");
+        assert!(
+            c.take_install_request().is_none(),
+            "an install was asked for"
+        );
+        let failed = state::load(&c.layout().state_file())
+            .unwrap()
+            .and_then(|s| s.failed_package);
+        assert_eq!(failed, None, "remembered as failed");
+    }
+
+    /// Check, and see release 0.2.0 WAIT for its second signature: the check refuses with
+    /// what it waits for (returned), the status says it, and nothing was taken.
+    async fn waits(c: &UpdateController, server: &wiremock::MockServer) -> String {
+        let r = c.check().await.expect_err("waits");
+        let why = r
+            .strip_prefix("release 0.2.0 waits for the second signature (")
+            .and_then(|rest| rest.rsplit_once("): it is downloaded"))
+            .map(|(why, _)| why.to_string())
+            .unwrap_or_else(|| panic!("not the waiting answer: {r}"));
+        assert_eq!(r, waiting(&why));
+        assert_eq!(c.status().last_result, Some(r));
+        assert_eq!(
+            c.status().install_waits,
+            Some(format!("0.2.0 waits for the second signature ({why})"))
+        );
+        nothing_taken(c, server).await;
+        why
+    }
+
     /// A in `.sig`, B in `.sig2`: staged as before, reported "enough" (and audited once, as
     /// information). Required: accepted as well.
     #[tokio::test(flavor = "multi_thread")]
@@ -2197,7 +2420,14 @@ mod tests {
         assert_eq!(payload["keys"], 2);
         assert_eq!(payload["needed"], 2);
         assert_eq!(payload["version"], "0.2.0");
-        assert_eq!(payload["required"], false);
+        assert_eq!(payload["required"], true);
+        // Enough: nothing waits.
+        assert_eq!(c.status().install_waits, None);
+        assert!(
+            !c.status().lines().iter().any(|l| l.starts_with("install=")),
+            "{:?}",
+            c.status().lines()
+        );
         let manifest = published_manifest("0.2.0", b"package two");
         assert_eq!(
             payload["manifest_sha256"],
@@ -2221,18 +2451,25 @@ mod tests {
         );
     }
 
-    /// No `.sig2` at the source: staged as before, reported "missing", audited as a warning.
-    /// Required: refused (`second signature missing`).
+    /// No `.sig2` at the source: reported "missing", audited as a warning — and refused: the
+    /// release waits (nothing downloaded, staged or remembered as failed).
     #[tokio::test(flavor = "multi_thread")]
     async fn no_second_file_is_reported_missing_where_required_will_refuse() {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
         publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
-        staged_as_before(&c, b"package two").await;
+        assert_eq!(waits(&c, &server).await, "missing");
         assert_eq!(
             c.status().second_signature.as_deref(),
             Some("0.2.0: missing: the update source has no second signature file (.sig2)")
+        );
+        assert!(
+            c.status()
+                .lines()
+                .contains(&"install=0.2.0 waits for the second signature (missing)".to_string()),
+            "{:?}",
+            c.status().lines()
         );
         assert_eq!(second_file_requests(&server).await, 1);
         let rows = second_signature_rows(&pool).await;
@@ -2240,28 +2477,31 @@ mod tests {
         assert_eq!(rows[0].0, "WARNING");
         assert_eq!(rows[0].1["result"], "missing");
         assert_eq!(rows[0].1["keys"], serde_json::Value::Null);
+        assert_eq!(rows[0].1["required"], true);
     }
 
     /// A malformed `.sig2` (a known algorithm's line that is not 128 hex digits; a file over
-    /// 64 KiB): staged as before, reported refused with the reason. Required: refused.
+    /// 64 KiB): reported refused with the reason — and the release waits.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_malformed_second_file_is_reported_refused_where_required_will_refuse() {
-        for (second, says) in [
+        for (second, says, why) in [
             (
                 "ed25519 00\n".to_string(),
                 "0.2.0: second signature file refused: line 1 of the signature file: an \
                  `ed25519` signature is 128 hex digits",
+                "refused: line 1 of the signature file: an `ed25519` signature is 128 hex digits",
             ),
             (
                 format!("x {}\n", "00".repeat(40_000)),
                 "0.2.0: second signature file refused: larger than 65536 bytes",
+                "refused: larger than 65536 bytes",
             ),
         ] {
             let server = wiremock::MockServer::start().await;
             let keys = Keys::new();
             let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
             publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&second)).await;
-            staged_as_before(&c, b"package two").await;
+            assert_eq!(waits(&c, &server).await, why);
             assert_eq!(c.status().second_signature.as_deref(), Some(says));
             let rows = second_signature_rows(&pool).await;
             assert_eq!(rows.len(), 1, "{rows:?}");
@@ -2269,8 +2509,8 @@ mod tests {
         }
     }
 
-    /// A again in `.sig2` (the same key twice), or a key outside the root: staged as before,
-    /// reported "not enough: 1". Required: refused (`not enough signatures`).
+    /// A again in `.sig2` (the same key twice), or a key outside the root: reported "not
+    /// enough: 1" — and the release waits (`not enough: 1 of 2`).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_same_key_twice_is_reported_not_enough_1_where_required_will_refuse() {
         let stranger = crate::update::manifest::generate_key_pair().unwrap();
@@ -2285,11 +2525,19 @@ mod tests {
             };
             let second = line_over(signer, "0.2.0", b"package two");
             publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&second)).await;
-            staged_as_before(&c, b"package two").await;
+            assert_eq!(waits(&c, &server).await, "not enough: 1 of 2", "{by}");
             assert_eq!(
                 c.status().second_signature.as_deref(),
                 Some("0.2.0: not enough: 1 distinct key of the trust root verifies (2 needed)"),
                 "{by}"
+            );
+            assert!(
+                c.status().lines().contains(
+                    &"install=0.2.0 waits for the second signature (not enough: 1 of 2)"
+                        .to_string()
+                ),
+                "{by}: {:?}",
+                c.status().lines()
             );
             let rows = second_signature_rows(&pool).await;
             assert_eq!(rows.len(), 1, "{by}: {rows:?}");
@@ -2299,10 +2547,10 @@ mod tests {
         }
     }
 
-    /// A source that FAILS (500) or HANGS on `.sig2`: the release is still staged with the
-    /// same answer, and installed — or declined — exactly as without the second file; the
-    /// check's own result never names the second file (it is not taken for a failure of the
-    /// update source). Required: refused.
+    /// A source with no `.sig2`, one that FAILS (500) on it or HANGS: the release waits —
+    /// nothing downloaded, nothing staged, no install asked for whether the service is quiet or
+    /// not, nothing remembered as failed; the operator's `install` says it waits for the second
+    /// signature.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failing_or_hanging_second_file_changes_nothing_where_required_will_refuse() {
         for (name, second) in [
@@ -2332,13 +2580,22 @@ mod tests {
                 };
                 c.attach(Arc::new(Fixed(snapshot.clone())), pool);
                 publish_with_second(&server, &keys, "0.2.0", b"package two", second.clone()).await;
-                staged_as_before(&c, b"package two").await;
-                let last = c.status().last_result.unwrap_or_default();
-                assert!(!last.contains("sig2"), "{name}: {last}");
+                let why = waits(&c, &server).await;
+                match name {
+                    "none" => assert_eq!(why, "missing"),
+                    _ => assert!(why.starts_with("not fetched: "), "{name}: {why}"),
+                }
                 let answer = c.install().await;
-                let allowed = decide(Urgency::Urgent, &snapshot) == Decision::InstallNow;
-                assert_eq!(answer.is_ok(), allowed, "{name} quiet={quiet}: {answer:?}");
-                assert_eq!(c.take_install_request().is_some(), allowed, "{name}");
+                assert_eq!(
+                    answer,
+                    Err(Withheld::SecondSignature {
+                        version: "0.2.0".parse().unwrap(),
+                        why: why.clone()
+                    }),
+                    "{name} quiet={quiet}"
+                );
+                assert_eq!(answer.unwrap_err().exit_code(), EXIT_SECOND_SIGNATURE);
+                nothing_taken(&c, &server).await;
                 let shown = c.status().second_signature.unwrap_or_default();
                 let expected = match name {
                     "none" => "0.2.0: missing",
@@ -2349,11 +2606,13 @@ mod tests {
         }
     }
 
-    /// The second file is asked ONCE per release per run of the service — a later check of
-    /// the same release asks nothing more and writes no second row — and asked again for the
-    /// next release.
+    /// A release whose second signature is enough: its second file is asked ONCE per run of
+    /// the service — a later check of the same release asks nothing more and writes no second
+    /// row ("enough" is a fact about those bytes) — and asked again for the next release. (A
+    /// release that WAITS is asked at every check: `a_waiting_release_is_asked_again_at_every_
+    /// check_and_audited_once`.)
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_second_file_is_asked_and_audited_once_per_release() {
+    async fn the_second_file_of_a_release_with_enough_signatures_is_asked_and_audited_once() {
         let server = wiremock::MockServer::start().await;
         let keys = Keys::new();
         let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
@@ -2366,16 +2625,36 @@ mod tests {
         assert_eq!(second_signature_rows(&pool).await.len(), 1);
 
         // The next release: asked again — its own answer replaces the last one.
-        publish_with_second(&server, &keys, "0.3.0", b"package three", None).await;
+        let c_line = line_over(&keys.c.0, "0.3.0", b"package three");
+        publish_with_second(&server, &keys, "0.3.0", b"package three", lines(&c_line)).await;
         assert!(c.check().await.unwrap().contains("staged"));
+        assert!(c.check().await.unwrap().contains("is staged"));
         assert_eq!(second_file_requests(&server).await, 1);
         assert_eq!(
             c.status().second_signature.as_deref(),
-            Some("0.3.0: missing: the update source has no second signature file (.sig2)")
+            Some("0.3.0: enough: 2 distinct keys of the trust root verify (2 needed)")
         );
         let rows = second_signature_rows(&pool).await;
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[1].1["version"], "0.3.0");
+    }
+
+    /// A release that WAITS for its second signature is asked for it again at EVERY check — an
+    /// earlier answer is never kept — yet audited once per answer (the row the problem journal
+    /// takes it from is not one per check), and never downloaded meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_release_is_asked_again_at_every_check_and_audited_once() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
+        for n in 1..=3 {
+            assert_eq!(waits(&c, &server).await, "missing");
+            assert_eq!(second_file_requests(&server).await, n);
+        }
+        let rows = second_signature_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1["result"], "missing");
     }
 
     /// A fetch that failed is asked again at the next check (the network may come back); while
@@ -2394,17 +2673,18 @@ mod tests {
             Some(ResponseTemplate::new(503)),
         )
         .await;
-        staged_as_before(&c, b"package two").await;
-        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        assert!(waits(&c, &server).await.starts_with("not fetched: "));
+        assert!(waits(&c, &server).await.starts_with("not fetched: "));
         assert_eq!(second_file_requests(&server).await, 2);
         let rows = second_signature_rows(&pool).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].1["result"], "unfetchable");
 
-        // The same release, now with its second file: asked a third time, a second row.
+        // The same release, now with its second file: asked a third time — installed now — a
+        // second row.
         let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
         publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
-        assert_eq!(c.check().await, Ok("0.2.0 (urgent) is staged".to_string()));
+        staged_as_before(&c, b"package two").await;
         assert_eq!(second_file_requests(&server).await, 1);
         assert_eq!(
             c.status().second_signature.as_deref(),
@@ -2438,6 +2718,519 @@ mod tests {
             .status()
             .lines()
             .contains(&"second_signature=-".to_string()));
+    }
+
+    /// The `UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE` rows' payloads, oldest first.
+    async fn install_refused_rows(pool: &sqlx::SqlitePool) -> Vec<serde_json::Value> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT event_payload_json FROM audit_log \
+             WHERE entity_type = 'update' AND event_type = ? ORDER BY audit_id",
+        )
+        .bind(events::INSTALL_REFUSED_SECOND_SIGNATURE)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    /// Wait until the loop's check has recorded a result that starts with `prefix`; return it.
+    async fn the_loops_check(c: &UpdateController, prefix: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let last = c.status().last_result.unwrap_or_default();
+            if last.starts_with(prefix) {
+                return last;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loop did not check: {last}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `.sig` by A and `.sig2` by B — or by C: two distinct keys of the root. Installed by each
+    /// path: the loop by itself, and the operator's `check` + `install` (the command line's
+    /// `answer`; the admin page's button is the same `install_by_operator` —
+    /// `tests/admin_ui_update.rs`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_keys_of_the_root_are_installed_by_the_loop_and_by_the_operator() {
+        let keys = Keys::new();
+        for second in [&keys.b.0, &keys.c.0] {
+            // The loop.
+            let server = wiremock::MockServer::start().await;
+            let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+            let line = line_over(second, "0.2.0", b"package two");
+            publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&line)).await;
+            let (stop, rx) = watch::channel(false);
+            c.check_soon();
+            let looping = c.clone().spawn_loop(rx);
+            tokio::time::timeout(Duration::from_secs(20), c.install_requested())
+                .await
+                .expect("the loop installs it");
+            let asked = c.take_install_request().expect("asked for");
+            assert_eq!(asked.release.version.to_string(), "0.2.0");
+            assert_eq!(std::fs::read(&asked.package).unwrap(), b"package two");
+            assert_eq!(
+                asked.second_signature,
+                SecondSignature::Enough { keys: 2, needed: 2 }
+            );
+            assert_eq!(package_requests(&server, "0.2.0").await, 1);
+            stop.send_replace(true);
+            looping.await.unwrap().unwrap();
+
+            // The operator's command line.
+            let server = wiremock::MockServer::start().await;
+            let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+            publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&line)).await;
+            let checked = answer(&c, UpdateRequest::Check).await;
+            assert_eq!(
+                checked.stdout,
+                vec![format!("UPDATE_CHECK OK {STAGED}")],
+                "{checked:?}"
+            );
+            let installed = answer(&c, UpdateRequest::Install).await;
+            assert_eq!(installed.exit_code, 0, "{installed:?}");
+            assert!(
+                installed.stdout[0].starts_with("UPDATE_INSTALL OK installing 0.2.0"),
+                "{installed:?}"
+            );
+            assert_eq!(
+                c.take_install_request()
+                    .expect("asked for")
+                    .release
+                    .version
+                    .to_string(),
+                "0.2.0"
+            );
+            assert!(install_refused_rows(&pool).await.is_empty());
+        }
+    }
+
+    /// `.sig2` missing, by A again (the same key twice), by a key outside the root, malformed,
+    /// too large, or not fetched (500): the release is installed by NO path — the loop asks for
+    /// nothing, the operator's `check` refuses (69) and `install` refuses (77, an audit row of
+    /// its own) — and on each: the package never asked of the source, nothing staged, the
+    /// service never asked to stop, nothing remembered as failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_signature_that_is_not_enough_installs_nothing_on_any_path() {
+        let keys = Keys::new();
+        let stranger = crate::update::manifest::generate_key_pair().unwrap();
+        let cases: Vec<(&str, Option<ResponseTemplate>, &str)> = vec![
+            ("missing", None, "missing"),
+            (
+                "A again",
+                lines(&line_over(&keys.a.0, "0.2.0", b"package two")),
+                "not enough: 1 of 2",
+            ),
+            (
+                "a stranger",
+                lines(&line_over(&stranger.0, "0.2.0", b"package two")),
+                "not enough: 1 of 2",
+            ),
+            (
+                "malformed",
+                lines("ed25519 00\n"),
+                "refused: line 1 of the signature file: an `ed25519` signature is 128 hex digits",
+            ),
+            (
+                "too large",
+                lines(&format!("x {}\n", "00".repeat(40_000))),
+                "refused: larger than 65536 bytes",
+            ),
+            (
+                "not fetched",
+                Some(ResponseTemplate::new(500)),
+                "not fetched: ",
+            ),
+        ];
+        let matches = |why: &str, expected: &str| {
+            if expected.ends_with(": ") {
+                why.starts_with(expected)
+            } else {
+                why == expected
+            }
+        };
+        for (name, second, expected) in cases {
+            // The loop: it checks, and asks for nothing.
+            let server = wiremock::MockServer::start().await;
+            let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+            publish_with_second(&server, &keys, "0.2.0", b"package two", second.clone()).await;
+            let (stop, rx) = watch::channel(false);
+            c.check_soon();
+            let looping = c.clone().spawn_loop(rx);
+            let last = the_loops_check(&c, "release 0.2.0 waits for the second signature").await;
+            let asked =
+                tokio::time::timeout(Duration::from_millis(500), c.install_requested()).await;
+            assert!(asked.is_err(), "{name}: the loop asked for an install");
+            stop.send_replace(true);
+            looping.await.unwrap().unwrap();
+            let why = c.status().install_waits.unwrap_or_default();
+            let why = why
+                .strip_prefix("0.2.0 waits for the second signature (")
+                .and_then(|w| w.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("{name}: {why}"))
+                .to_string();
+            assert!(matches(&why, expected), "{name}: {why}");
+            assert_eq!(last, waiting(&why), "{name}");
+            nothing_taken(&c, &server).await;
+
+            // The operator's command line: `check`, then `install`.
+            let server = wiremock::MockServer::start().await;
+            let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+            publish_with_second(&server, &keys, "0.2.0", b"package two", second).await;
+            let checked = answer(&c, UpdateRequest::Check).await;
+            assert_eq!(checked.exit_code, 69, "{name}: {checked:?}");
+            let shown = c.status().install_waits.unwrap_or_default();
+            let why = shown
+                .strip_prefix("0.2.0 waits for the second signature (")
+                .and_then(|w| w.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("{name}: {shown}"))
+                .to_string();
+            assert!(matches(&why, expected), "{name}: {why}");
+            assert_eq!(
+                checked.stderr,
+                vec![format!("prro admin update check: {}", waiting(&why))],
+                "{name}"
+            );
+            let refused = answer(&c, UpdateRequest::Install).await;
+            assert_eq!(
+                refused.exit_code, EXIT_SECOND_SIGNATURE,
+                "{name}: {refused:?}"
+            );
+            assert_eq!(
+                refused.stderr,
+                vec![format!("prro admin update install: {}", waiting(&why))],
+                "{name}"
+            );
+            nothing_taken(&c, &server).await;
+            assert_eq!(
+                install_refused_rows(&pool).await,
+                vec![serde_json::json!({ "version": "0.2.0", "why": why, "via": "cli" })],
+                "{name}"
+            );
+        }
+    }
+
+    /// The operator's `check --retry-failed` (the admin page's «Спробувати ще раз» is the same
+    /// call) does not take a release that waits for its second signature either: the package is
+    /// not asked of the source, nothing is staged, and the failed package it remembers is left
+    /// as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operators_retry_does_not_take_a_release_that_waits() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
+        let hash = remember_failed(&c, b"package two", state::failure::PREFLIGHT_FAILED);
+        let before = state::load(&c.layout().state_file()).unwrap();
+        let retried = answer(&c, UpdateRequest::CheckRetryFailed).await;
+        assert_eq!(retried.exit_code, 69, "{retried:?}");
+        assert_eq!(
+            retried.stderr,
+            vec![format!(
+                "prro admin update check --retry-failed: {}",
+                waiting("missing")
+            )]
+        );
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+        assert!(c.staged().is_none());
+        let after = state::load(&c.layout().state_file()).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            after
+                .and_then(|s| s.failed_package)
+                .map(|f| f.package_sha256),
+            Some(hash)
+        );
+    }
+
+    /// Run the loop over a release whose `.sig2` answers `first(keys)`: it waits; then the
+    /// source's `.sig2` becomes B's line over the SAME manifest, and the next check of the same
+    /// loop — no restart, no new version — downloads it and asks for its install.
+    async fn waits_then_is_installed_at_the_next_check(
+        first: fn(&Keys) -> Option<ResponseTemplate>,
+    ) {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        publish_with_second(&server, &keys, "0.2.0", b"package two", first(&keys)).await;
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        the_loops_check(&c, "release 0.2.0 waits for the second signature").await;
+        let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
+        assert!(asked.is_err(), "installed while it waited");
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        c.check_soon();
+        tokio::time::timeout(Duration::from_secs(20), c.install_requested())
+            .await
+            .expect("installed at the next check");
+        let asked = c.take_install_request().expect("asked for");
+        assert_eq!(std::fs::read(&asked.package).unwrap(), b"package two");
+        assert_eq!(package_requests(&server, "0.2.0").await, 1);
+        assert_eq!(c.status().install_waits, None);
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// Missing → the second file is published → the next check installs, with no restart in
+    /// between (an earlier "missing" is never kept for a later check).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_file_published_later_is_installed_at_the_next_check() {
+        waits_then_is_installed_at_the_next_check(|_| None).await;
+    }
+
+    /// Not enough (A again) → the second file is replaced by a good one → the next check
+    /// installs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_file_replaced_by_a_good_one_is_installed_at_the_next_check() {
+        waits_then_is_installed_at_the_next_check(|k| {
+            lines(&line_over(&k.a.0, "0.2.0", b"package two"))
+        })
+        .await;
+    }
+
+    /// "Only by the button" ON: the loop checks but downloads nothing without the second
+    /// signature, and the operator's `install` refuses it (77); with the second signature the
+    /// loop downloads and stages it — and still does not install it — and the operator's
+    /// `install` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_ban_on_the_operator_installs_only_with_the_second_signature() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, pool) = sourced_rooted(&server, &keys).await;
+        ban(&pool).await;
+        publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        the_loops_check(&c, "release 0.2.0 waits for the second signature").await;
+        let refused = answer(&c, UpdateRequest::Install).await;
+        assert_eq!(refused.exit_code, EXIT_SECOND_SIGNATURE, "{refused:?}");
+        nothing_taken(&c, &server).await;
+
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        c.check_soon();
+        assert_eq!(the_loops_look(&c).await, WAITS_FOR_OPERATOR);
+        assert!(c.staged().is_some(), "downloaded and staged");
+        let asked = tokio::time::timeout(Duration::from_millis(300), c.install_requested()).await;
+        assert!(asked.is_err(), "the loop installed over the ban");
+        let installed = answer(&c, UpdateRequest::Install).await;
+        assert_eq!(installed.exit_code, 0, "{installed:?}");
+        assert!(c.take_install_request().is_some());
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// A manifest the old rule refuses — `.sig` by B, not by the old rule's key A — is refused
+    /// as before, whatever `.sig2` says (here B and C: two keys of the root): the second file
+    /// is not asked, nothing is downloaded, and nothing is said to wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_the_old_rule_refuses_is_refused_whatever_the_second_file_says() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        let both = line_over(&keys.b.0, "0.2.0", b"package two")
+            + &line_over(&keys.c.0, "0.2.0", b"package two");
+        publish_signed(&server, &keys.b.0, "0.2.0", b"package two", lines(&both)).await;
+        assert_eq!(
+            c.check().await,
+            Err(
+                "release refused: the manifest's signature does not verify with any release key"
+                    .to_string()
+            )
+        );
+        assert_eq!(second_file_requests(&server).await, 0);
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+        assert!(c.staged().is_none());
+        assert_eq!(c.status().second_signature, None);
+        assert_eq!(c.status().install_waits, None);
+        assert_eq!(
+            c.install().await,
+            Err(Withheld::NotNow(
+                "nothing is staged: run `check` first".into()
+            ))
+        );
+    }
+
+    /// A replayed manifest (issued before the last release this gateway went to install) is
+    /// refused by the old rules before its second file is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replayed_manifest_is_refused_before_its_second_file_is_asked() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        remember_failed(&c, b"another package", state::failure::PREFLIGHT_FAILED);
+        let mut st = state::load(&c.layout().state_file()).unwrap().unwrap();
+        st.issued_at = Some("2026-12-12T00:00:00Z".into());
+        state::store(&c.layout().state_file(), &st).unwrap();
+        let r = c.check().await.unwrap_err();
+        assert!(
+            r.starts_with("release refused: issued at 2026-12-11T00:00:00Z, before"),
+            "{r}"
+        );
+        assert_eq!(second_file_requests(&server).await, 0);
+        assert_eq!(package_requests(&server, "0.2.0").await, 0);
+    }
+
+    /// The PRODUCTION root (no seam) and throwaway keys: A in `.sig` (the old rule's key in this
+    /// test trust), B and C in `.sig2` — none of them is a key of the compiled-in root, so it
+    /// is never installed: "not enough: 0 of 2", nothing downloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_production_root_never_installs_a_release_of_throwaway_keys() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let dir = tempfile::tempdir().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![keys.a.1], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        assert_eq!(c.trust().root(), &TrustRoot::production());
+        let pool = attach_migrated(&c, Snapshot::default()).await;
+        let both = line_over(&keys.b.0, "0.2.0", b"package two")
+            + &line_over(&keys.c.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&both)).await;
+        assert_eq!(waits(&c, &server).await, "not enough: 0 of 2");
+        let refused = answer(&c, UpdateRequest::Install).await;
+        assert_eq!(refused.exit_code, EXIT_SECOND_SIGNATURE, "{refused:?}");
+        nothing_taken(&c, &server).await;
+        assert_eq!(install_refused_rows(&pool).await.len(), 1);
+    }
+
+    /// A staged release whose second signature is not enough (only the test seam can stage
+    /// one: the check never does) is not installed — by the operator's `install` (77, the
+    /// command line's words) nor by the loop — whatever the rules say; "enough" is.
+    #[tokio::test]
+    async fn a_staged_release_is_installed_only_when_its_second_signature_is_enough() {
+        for (answer_was, waits) in [
+            (
+                SecondSignature::NotEnough { keys: 1, needed: 2 },
+                Some("not enough: 1 of 2"),
+            ),
+            (SecondSignature::Missing, Some("missing")),
+            (
+                SecondSignature::Refused("the signature file is empty".into()),
+                Some("refused: the signature file is empty"),
+            ),
+            (
+                SecondSignature::Unfetchable("timed out".into()),
+                Some("not fetched: timed out"),
+            ),
+            (SecondSignature::Enough { keys: 2, needed: 2 }, None),
+        ] {
+            let (_dir, c) = controller(true);
+            let pool = attach_migrated(&c, Snapshot::default()).await;
+            let mut held = staged(Urgency::Urgent);
+            held.second_signature = answer_was.clone();
+            c.set_staged(Some(held.clone()));
+            let cli = answer(&c, UpdateRequest::Install).await;
+            match waits {
+                Some(why) => {
+                    let line = format!(
+                        "release 9.0.0 waits for the second signature ({why}): it is downloaded \
+                         and installed only when 2 distinct keys of the trust root sign its \
+                         manifest; nothing was changed"
+                    );
+                    assert_eq!(cli.exit_code, EXIT_SECOND_SIGNATURE, "{answer_was:?}");
+                    assert_eq!(
+                        cli.stderr,
+                        vec![format!("prro admin update install: {line}")]
+                    );
+                    assert!(c.take_install_request().is_none(), "{answer_was:?}");
+                    assert_eq!(
+                        install_refused_rows(&pool).await,
+                        vec![serde_json::json!({ "version": "9.0.0", "why": why, "via": "cli" })]
+                    );
+                    // The loop: it looks, refuses, and records why.
+                    let (stop, rx) = watch::channel(false);
+                    c.check_soon();
+                    let looping = c.clone().spawn_loop(rx);
+                    assert_eq!(the_loops_check(&c, "release 9.0.0").await, line);
+                    let asked =
+                        tokio::time::timeout(Duration::from_millis(300), c.install_requested())
+                            .await;
+                    assert!(asked.is_err(), "{answer_was:?}: the loop installed it");
+                    stop.send_replace(true);
+                    looping.await.unwrap().unwrap();
+                }
+                None => {
+                    assert_eq!(cli.exit_code, 0, "{cli:?}");
+                    assert_eq!(c.take_install_request(), Some(held));
+                    assert!(install_refused_rows(&pool).await.is_empty());
+                }
+            }
+        }
+    }
+
+    /// The status lines and the refusals, exactly: after a check that found no `.sig2`, the
+    /// `install=` line follows `second_signature=`; the operator's `install` says the release
+    /// waits (77, distinct from "nothing staged", 75); and once enough, no `install=` line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_status_and_the_refusals_say_what_the_release_waits_for() {
+        let server = wiremock::MockServer::start().await;
+        let keys = Keys::new();
+        let (_dir, c, _pool) = sourced_rooted(&server, &keys).await;
+        let nothing = answer(&c, UpdateRequest::Install).await;
+        assert_eq!(nothing.exit_code, 75, "{nothing:?}");
+        assert_eq!(
+            nothing.stderr,
+            vec!["prro admin update install: nothing is staged: run `check` first".to_string()]
+        );
+        publish_with_second(&server, &keys, "0.2.0", b"package two", None).await;
+        answer(&c, UpdateRequest::Check).await;
+        let status = answer(&c, UpdateRequest::Status).await.stdout;
+        let at = status
+            .iter()
+            .position(|l| l.starts_with("second_signature="))
+            .expect("second_signature=");
+        assert_eq!(
+            status[at..at + 2],
+            [
+                "second_signature=0.2.0: missing: the update source has no second signature \
+                 file (.sig2)"
+                    .to_string(),
+                "install=0.2.0 waits for the second signature (missing)".to_string(),
+            ]
+        );
+        let refused = answer(&c, UpdateRequest::Install).await;
+        assert_eq!(refused.exit_code, 77);
+        assert_eq!(
+            refused.stderr,
+            vec![
+                "prro admin update install: release 0.2.0 waits for the second signature \
+                 (missing): it is downloaded and installed only when 2 distinct keys of the \
+                 trust root sign its manifest; nothing was changed"
+                    .to_string()
+            ]
+        );
+        let b_line = line_over(&keys.b.0, "0.2.0", b"package two");
+        publish_with_second(&server, &keys, "0.2.0", b"package two", lines(&b_line)).await;
+        answer(&c, UpdateRequest::Check).await;
+        let status = answer(&c, UpdateRequest::Status).await.stdout;
+        assert!(
+            !status.iter().any(|l| l.starts_with("install=")),
+            "{status:?}"
+        );
     }
 
     // ─── "only by the button" (`auto_install`): with the client's ban on, the loop never
@@ -2920,9 +3713,11 @@ mod tests {
         manifest["install"] = serde_json::json!("now");
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let sig = crate::update::manifest::sign_manifest(&pkcs8, &bytes).unwrap();
+        let sig2 = crate::update::manifest::sign_manifest(&second_key().0, &bytes).unwrap();
         for (p, b) in [
             ("/rel/manifest.json", bytes.clone()),
             ("/rel/manifest.json.sig", sig.into_bytes()),
+            ("/rel/manifest.json.sig2", sig2.into_bytes()),
             ("/rel/pkg-0.2.0", b"package two".to_vec()),
         ] {
             Mock::given(method("GET"))
@@ -3016,8 +3811,8 @@ mod tests {
         }
     }
 
-    /// The production trust's root is the compiled-in one (keys A, B and C, two needed). This
-    /// build observes against it and reports — it is not asked to accept by it.
+    /// The production trust's root is the compiled-in one (keys A, B and C, two needed): the
+    /// root this build judges the second signature by — and requires.
     #[test]
     fn the_production_trust_observes_against_the_compiled_in_root() {
         let root = Trust::production().root().clone();

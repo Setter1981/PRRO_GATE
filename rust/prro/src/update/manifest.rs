@@ -39,8 +39,8 @@ pub use prro_release_trust::{
     from_hex, generate_key_pair, public_key_of, sha256_file, sign_manifest, signature_verifies,
     to_hex, Version, RELEASE_PUBLIC_KEYS,
 };
-// The trust root of the second signature (design §12.2): observed by this build, never asked to
-// accept anything ([`super::second_signature`]).
+// The trust root of the second signature (design §12.2): required beside the rule below
+// ([`super::second_signature`]).
 pub use prro_release_trust::TrustRoot;
 use prro_release_trust::{parse_signature, MalformedSignature, PackageRefusal};
 
@@ -155,8 +155,9 @@ impl From<PackageRefusal> for Refusal {
 }
 
 /// What a manifest is checked against: the release keys, the running version and target —
-/// and the trust root the second signature is OBSERVED against (design §12.2, release R: it
-/// is reported, it decides nothing; the acceptance is `keys`, "any one suffices", as before).
+/// and the trust root the second signature is judged against (design §12.2). Both are required:
+/// `keys` ("any one suffices", as before) accepts the manifest, and only then the root, two
+/// distinct keys of it, lets the release be installed ([`super::second_signature::may_install`]).
 ///
 /// Production code gets it only from [`Trust::production`]; a test build may inject its own
 /// key and pretend another running version ([`Trust::for_test`], `test-support` only).
@@ -204,7 +205,7 @@ impl Trust {
         self
     }
 
-    /// The trust root the second signature is observed against.
+    /// The trust root the second signature is judged against.
     pub fn root(&self) -> &TrustRoot {
         &self.root
     }

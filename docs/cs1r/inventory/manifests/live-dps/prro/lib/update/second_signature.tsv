@@ -1,6 +1,8 @@
 live-dps	prro	prro	update::second_signature::tests::a_in_the_first_file_and_b_in_the_second_are_enough	false
 live-dps	prro	prro	update::second_signature::tests::a_missing_large_malformed_or_unfetchable_file_is_said_as_it_is	false
 live-dps	prro	prro	update::second_signature::tests::each_answer_in_words	false
+live-dps	prro	prro	update::second_signature::tests::only_enough_may_be_installed	false
 live-dps	prro	prro	update::second_signature::tests::the_production_root_says_not_enough	false
 live-dps	prro	prro	update::second_signature::tests::the_same_key_twice_a_stranger_or_an_unknown_algorithm_leave_one	false
+live-dps	prro	prro	update::second_signature::tests::the_shipped_build_cannot_switch_the_rehearsal_root_on	false
 live-dps	prro	prro	update::second_signature::tests::two_root_keys_in_the_second_file_are_enough_whatever_the_first	false
