@@ -1626,8 +1626,7 @@ fn a_retry_after_is_taken_within_one_and_sixty_seconds() {
 }
 
 #[test]
-fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again()
-{
+fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again() {
     let stand = Stand::new();
     let files = one_sale(&stand, true);
     let companions = tempfile::tempdir().expect("a folder");
@@ -1703,7 +1702,11 @@ fn another_503_or_a_busy_code_under_another_status_is_the_gateways_answer_as_bef
         assert_eq!(counts.diverged, 1, "{case}");
         let journal = stand.journal();
         assert_eq!(journal[0]["result"], json!("diverged"), "{case}");
-        assert_eq!(journal[0]["steps"][0]["http"], json!(answer.status), "{case}");
+        assert_eq!(
+            journal[0]["steps"][0]["http"],
+            json!(answer.status),
+            "{case}"
+        );
         assert_eq!(
             journal[0]["steps"][0]["error_code"], answer.body["error_code"],
             "{case}"
@@ -1732,9 +1735,7 @@ fn a_status_query_answered_come_back_is_asked_again_and_the_register_still_check
     let stand = Stand::new();
     let files = one_sale(&stand, false);
     let mut gateway = Fake::new();
-    gateway.status_queued = (0..100)
-        .map(|_| come_back(UPDATING, Some("60")))
-        .collect();
+    gateway.status_queued = (0..100).map(|_| come_back(UPDATING, Some("60"))).collect();
     let stop = stand.pass(&mut gateway, &files).expect_err("stopped");
     match &stop {
         Stop::GatewayUnreachable { what, reason } => {
@@ -1780,7 +1781,8 @@ fn the_http_gateway_reads_the_retry_after_of_an_answer() {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).expect("body");
-            let text = json!({"ok": false, "error_code": code, "error_message": "busy"}).to_string();
+            let text =
+                json!({"ok": false, "error_code": code, "error_message": "busy"}).to_string();
             let mut stream = reader.into_inner();
             write!(
                 stream,

@@ -641,10 +641,7 @@ impl<G: Gateway> Runner<'_, G> {
                 "payload": {"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": out_kopecks}},
             })
         };
-        let Some(asked) = self.send(
-            &command("X_REPORT", format!("{key}:x"), 0),
-            stop_requested,
-        )?
+        let Some(asked) = self.send(&command("X_REPORT", format!("{key}:x"), 0), stop_requested)?
         else {
             return Ok(None);
         };

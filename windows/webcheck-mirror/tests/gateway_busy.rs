@@ -232,7 +232,11 @@ fn updating_twice_then_an_answer_is_one_command_sent_three_times_under_the_same_
     assert_eq!(counters.get("gateway_busy_waits"), Some(&2), "{counters:?}");
     assert_eq!(counters.get("commands_posted"), Some(&4), "{counters:?}");
     for not_counted in ["gateway_5xx", "diverged", "retries"] {
-        assert_eq!(counters.get(not_counted), None, "{not_counted}: {counters:?}");
+        assert_eq!(
+            counters.get(not_counted),
+            None,
+            "{not_counted}: {counters:?}"
+        );
     }
     assert!(heartbeat.errors().is_empty(), "{:?}", heartbeat.errors());
 }
@@ -271,8 +275,7 @@ fn a_retry_after_is_taken_within_one_and_sixty_seconds() {
 }
 
 #[test]
-fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again()
-{
+fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again() {
     let rig = Rig::new();
     let beat_dir = tempfile::tempdir().unwrap();
     let heartbeat = Heartbeat::new(beat_dir.path()).unwrap();
@@ -404,7 +407,10 @@ fn a_stop_of_the_service_while_waiting_ends_the_wait_at_once_and_leaves_the_line
 #[test]
 fn the_real_wait_sleeps_the_whole_pause_or_ends_as_soon_as_a_stop_is_asked_for() {
     let started = Instant::now();
-    assert!(run::sleep_unless_stopped(Duration::from_millis(150), &|| false));
+    assert!(run::sleep_unless_stopped(
+        Duration::from_millis(150),
+        &|| false
+    ));
     assert!(started.elapsed() >= Duration::from_millis(150));
 
     let started = Instant::now();
