@@ -22,11 +22,22 @@
   must answer that the release waits (nothing downloaded), and take it at the next check once
   the file is there - with no restart in between.
 
-  NOT covered (known gap): the ROLLBACK under a service - a new program that passes the
-  pre-flight but then fails to start, so the start counts attempts and puts the old program
-  and database back; and the 300-second deadline of the start-again helper (`prro service
-  start-again` giving up when the service never reaches "stopped"). Only the good update and
-  a package that fails the pre-flight are run here.
+  The bad cases, as a console process and under the service manager:
+  * the ROLLBACK - a new program that passes the pre-flight but does not come up (the test
+    builds' seam: while the file PRRO_TEST_START_FAILS_FLAG names exists, a start that awaits
+    confirmation fails as a start that cannot boot does). Each failed start is one attempt and
+    hands over to itself again; the start past the third puts the databases and the old
+    program back (two renames on Windows) and the old version serves again - as a service,
+    started by the start-again helper. The package is then remembered as failed and the next
+    check does not take it; `check --retry-failed` takes it once more and, the flag file gone,
+    it comes up;
+  * a pre-flight that HANGS (update_sleeper.exe signed as a release; the gateway installed
+    before it read a short preflight_timeout_secs at its start) - killed, nothing changed;
+  * a package that fails the pre-flight - nothing changed.
+
+  NOT covered (known gap): the 300-second deadline of the start-again helper (`prro service
+  start-again` giving up when the service never reaches "stopped"), and a start that cannot
+  start the helper at all.
 
 .PARAMETER OldExe
   The gateway build that runs first (version N), built with --features test-support.
@@ -36,6 +47,10 @@
 
 .PARAMETER SignExe
   The release tool (examples/update_sign), built for Windows.
+
+.PARAMETER SleeperExe
+  A program that only sleeps (examples/update_sleeper), built for Windows: the package whose
+  pre-flight hangs.
 
 .PARAMETER ExampleConfig
   Path to rust/prro/etc/prro.example.toml.
@@ -58,6 +73,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OldExe,
     [Parameter(Mandatory = $true)][string]$NewExe,
     [Parameter(Mandatory = $true)][string]$SignExe,
+    [Parameter(Mandatory = $true)][string]$SleeperExe,
     [Parameter(Mandatory = $true)][string]$ExampleConfig,
     [string]$NewVersion = '0.2.2',
     [string]$Target = 'x86_64-pc-windows-gnu',
@@ -73,8 +89,10 @@ Set-StrictMode -Version Latest
 $OldExe = (Resolve-Path -LiteralPath $OldExe).Path
 $NewExe = (Resolve-Path -LiteralPath $NewExe).Path
 $SignExe = (Resolve-Path -LiteralPath $SignExe).Path
+$SleeperExe = (Resolve-Path -LiteralPath $SleeperExe).Path
 $ExampleConfig = (Resolve-Path -LiteralPath $ExampleConfig).Path
 $FiscalNumber = '4000000001'   # the example config's listener
+$HangTimeoutSecs = 20          # the pre-flight timeout of the program that meets the hanging package
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('prro-update-smoke-' + [Guid]::NewGuid().ToString('N'))
 $bin = Join-Path $work 'bin'
@@ -84,6 +102,7 @@ $exe = Join-Path $bin 'prro.exe'
 Copy-Item -LiteralPath $OldExe -Destination $exe
 $config = Join-Path $work 'prro.toml'
 $stateFile = "$exe.update-state.json"
+$startFailsFlag = Join-Path $work 'start-fails.flag'
 $url = "http://127.0.0.1:$Port/v1/status/$FiscalNumber"
 
 $text = [IO.File]::ReadAllText($ExampleConfig)
@@ -95,6 +114,7 @@ $text = $text.Replace('endpoint = "https://dps.example.invalid:9443"', 'endpoint
 $restart = 'respawn'
 $text += "`n[updates]`nenabled = true`nmanifest_url = `"http://127.0.0.1:$HttpPort/rel/manifest.json`"`ncheck_interval_secs = 3600`nrestart = `"$restart`"`n"
 [IO.File]::WriteAllText($config, $text)
+$configText = $text   # rewritten later with a short pre-flight timeout (each start reads it)
 
 $failures = 0
 function Check([string]$what, [bool]$ok, [string]$detail = '') {
@@ -134,6 +154,24 @@ function Get-Phase {
 function Get-StateText {
     if (Test-Path -LiteralPath $stateFile) { return [IO.File]::ReadAllText($stateFile) }
     return '(no state file)'
+}
+function Get-State {
+    if (-not (Test-Path -LiteralPath $stateFile)) { return $null }
+    try { return ([IO.File]::ReadAllText($stateFile) | ConvertFrom-Json) } catch { return $null }
+}
+function Get-Sha256([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return "(no $Path)" }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+# Waits (up to 3 min) until the state file says $Phase for the release $Version and the
+# register answers again.
+function Wait-Settled([string]$Phase, [string]$Version) {
+    for ($i = 0; $i -lt 360; $i++) {
+        Start-Sleep -Milliseconds 500
+        $s = Get-State
+        if (($null -ne $s) -and ($s.phase -eq $Phase) -and ($s.to_version -eq $Version) -and ($null -ne (Get-Status))) { return $true }
+    }
+    return $false
 }
 function Get-GatewayProcesses {
     return @(Get-CimInstance Win32_Process -Filter "Name='prro.exe'" | Where-Object { $_.ExecutablePath -eq $exe })
@@ -232,6 +270,8 @@ try {
     Check 'the release tool makes a second, different key pair' (($r.Code -eq 0) -and ($secondPublicKey.Length -eq 64) -and ($secondPublicKey -ne $publicKey)) "exit=$($r.Code) $($r.Text)"
     $trustRoot = "$publicKey,$secondPublicKey"
     $env:PRRO_TEST_RELEASE_ROOT = $trustRoot
+    # The test builds' seam for a start that does not come up: inert until the file exists.
+    $env:PRRO_TEST_START_FAILS_FLAG = $startFailsFlag
 
     $oldVersion = Get-RunningVersion
     Check "the old build runs (version $oldVersion)" ($oldVersion -match '^\d+\.\d+\.\d+$')
@@ -255,7 +295,7 @@ try {
         $serviceInstalled = ($r.Code -eq 0)
         # The service's own environment: the test release key (removed with the service).
         New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name 'Environment' -PropertyType MultiString `
-            -Value @("PRRO_TEST_RELEASE_PUBLIC_KEY=$publicKey", "PRRO_TEST_RELEASE_ROOT=$trustRoot") -Force | Out-Null
+            -Value @("PRRO_TEST_RELEASE_PUBLIC_KEY=$publicKey", "PRRO_TEST_RELEASE_ROOT=$trustRoot", "PRRO_TEST_START_FAILS_FLAG=$startFailsFlag") -Force | Out-Null
         Start-Service -Name $serviceName
     } else {
         $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
@@ -282,7 +322,10 @@ try {
     $r = Add-SecondSignature $secondKeyFile
     Check 'the release tool adds the second signature' (($r.Code -eq 0) -and (Test-Path (Join-Path $rel 'manifest.json.sig2'))) "exit=$($r.Code) $($r.Text)"
 
-    # --- check, then install ----------------------------------------------------------------
+    # --- check, then install - a new program that passes the pre-flight, does NOT come up ------
+    # The flag file switches the test builds' seam on: every start of the new program fails as
+    # a start that cannot boot does, after its attempt is counted.
+    New-Item -ItemType File -Force -Path $startFailsFlag | Out-Null
     $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
     Check 'update check exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'status', '--config', 'prro.toml')
@@ -292,6 +335,41 @@ try {
     Check 'with two signatures the package is downloaded into the staging folder' ($taken.Count -ge 1) "folder=$staging"
     Check 'the service still serves after the check' ($null -ne (Get-Status))
 
+    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
+    Check 'update install is accepted (its new program will not come up)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    # Three failed starts, each handing over to itself; the fourth rolls back and the old
+    # version starts again.
+    $rolledBack = Wait-Settled 'rolled_back' $NewVersion
+    Check 'the new program that did not come up is rolled back and the old version serves again' $rolledBack ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
+    Check 'prro.exe is the old program again, byte for byte' ((Get-Sha256 $exe) -eq (Get-Sha256 $OldExe)) "prro.exe=$(Get-Sha256 $exe) old=$(Get-Sha256 $OldExe)"
+    Check 'the program that failed is kept beside it as prro.exe.failed' ((Get-Sha256 "$exe.failed") -eq (Get-Sha256 $NewExe)) "failed=$(Get-Sha256 "$exe.failed") new=$(Get-Sha256 $NewExe)"
+    Check 'no prro.exe.previous is left (it was renamed back)' (-not (Test-Path -LiteralPath "$exe.previous"))
+    Check 'no half-installed file is left after the rollback' (-not (Test-Path -LiteralPath (Join-Path $bin 'prro.new.exe')))
+    Check "prro.exe reports version $oldVersion again" ((Get-RunningVersion) -eq $oldVersion)
+    $setAside = @(Get-ChildItem -LiteralPath (Join-Path $work 'var') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.before-restore-*' })
+    Check 'the live databases the rollback replaced are set aside, not deleted' ($setAside.Count -ge 2) (($setAside | ForEach-Object { $_.Name }) -join ', ')
+    $status = Get-Status
+    Check 'the old version answers for the same register after the rollback' (($null -ne $status) -and ($status.fiscal_number -eq $FiscalNumber))
+    if ($Service) {
+        Check 'the service is reported as running after the rollback' ((Get-Service -Name $serviceName).Status -eq 'Running')
+    }
+    $s = Get-State
+    $failed = $null
+    if (($null -ne $s) -and ($null -ne $s.PSObject.Properties['failed_package'])) { $failed = $s.failed_package }
+    Check 'the package is remembered as rolled back' (($null -ne $failed) -and ($failed.why -eq 'rolled_back') -and ($failed.version -eq $NewVersion)) (Get-StateText)
+    $r = Invoke-Prro @('admin', 'update', 'status', '--config', 'prro.toml')
+    Check 'update status names the failed package' ($r.Text -match "failed_package=$([regex]::Escape($NewVersion)) ") "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
+    Check 'the next check does not take the rolled-back release (exit 69)' (($r.Code -eq 69) -and ($r.Text -match 'not tried again')) "exit=$($r.Code) $($r.Text)"
+    Check "prro.exe is still version $oldVersion after that check" ((Get-RunningVersion) -eq $oldVersion)
+
+    # --- the operator asks for one more attempt; the new program now comes up ----------------
+    Remove-Item -LiteralPath $startFailsFlag -Force
+    # The program installed now reads a short pre-flight timeout at its start (the running one
+    # keeps its own) - for the package whose pre-flight hangs, below.
+    [IO.File]::WriteAllText($config, $configText + "preflight_timeout_secs = $HangTimeoutSecs`n")
+    $r = Invoke-Prro @('admin', 'update', 'check', '--retry-failed', '--config', 'prro.toml')
+    Check 'update check --retry-failed takes the release once more' (($r.Code -eq 0) -and ($r.Text -match 'once more')) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
     Check 'update install is accepted' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
 
@@ -317,10 +395,33 @@ try {
     $r = Invoke-Prro @('admin', 'update', 'status', '--config', 'prro.toml')
     Check 'update status answers on the new version' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
 
+    # --- a package whose pre-flight HANGS: killed at its timeout, nothing changed --------------
+    # update_sleeper.exe only sleeps. The program now serving read preflight_timeout_secs =
+    # $HangTimeoutSecs at its start: it must kill the pre-flight then and serve again.
+    Start-Sleep -Seconds 2   # a later issued_at than the release just installed
+    $hangVersion = '9.9.8'
+    $r = Publish-Release $SleeperExe $hangVersion $keyFile $secondKeyFile
+    Check "the release tool signs a sleeping package as $hangVersion" ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
+    Check 'update check takes the sleeping release (it is signed and newer)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
+    Check 'update install is accepted for the sleeping release' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    $settled = Wait-Settled 'not_installed' $hangVersion
+    Check 'after a pre-flight that hangs the service serves again' $settled ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
+    $s = Get-State
+    Check "the hanging pre-flight is killed at its timeout ($HangTimeoutSecs s) and recorded" (($null -ne $s) -and ([string]$s.last_result -match 'did not finish within')) (Get-StateText)
+    Check "prro.exe is still version $NewVersion after the hang" ((Get-RunningVersion) -eq $NewVersion)
+    Check 'no half-installed file is left after the hang' (-not (Test-Path -LiteralPath (Join-Path $bin 'prro.new.exe')))
+    $sleeping = @(Get-CimInstance Win32_Process -Filter "Name='prro.new.exe'" -ErrorAction SilentlyContinue)
+    Check 'the hanging pre-flight is not left running' ($sleeping.Count -eq 0) (($sleeping | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join ', ')
+    if ($Service) {
+        Check 'the service is still reported as running after the hang' ((Get-Service -Name $serviceName).Status -eq 'Running')
+    }
+
     # --- a package that fails the pre-flight changes nothing ----------------------------------
     # The release tool itself is a valid program that knows no `update-preflight`: it exits
     # non-zero, and the install must leave the running version in place and serve again.
-    Start-Sleep -Seconds 2   # a later issued_at than the release just installed
+    Start-Sleep -Seconds 2   # a later issued_at than the release just tried
     $badVersion = '9.9.9'
     $r = Publish-Release $SignExe $badVersion $keyFile $secondKeyFile
     Check "the release tool signs a bad package as $badVersion" ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
@@ -328,12 +429,8 @@ try {
     Check 'update check takes the bad release (it is signed and newer)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
     Check 'update install is accepted for the bad release' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
-    $settled = $false
-    for ($i = 0; $i -lt 360 -and -not $settled; $i++) {
-        Start-Sleep -Milliseconds 500
-        $phase = Get-Phase
-        if (($phase -ne 'confirmed') -and ($phase -notmatch 'installing|swapping|awaiting') -and ($null -ne (Get-Status))) { $settled = $true }
-    }
+    # The state file must name THIS release (the hang above left `not_installed` already).
+    $settled = Wait-Settled 'not_installed' $badVersion
     Check 'after a failed pre-flight the service serves again' $settled ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
     Check 'the failed pre-flight is recorded as not installed' ((Get-Phase) -eq 'not_installed') (Get-StateText)
     $nowVersion = Get-RunningVersion
@@ -362,6 +459,7 @@ finally {
     if ($null -ne $httpJob) { Stop-Job -Job $httpJob -ErrorAction SilentlyContinue; Remove-Job -Job $httpJob -Force -ErrorAction SilentlyContinue }
     Remove-Item Env:\PRRO_TEST_RELEASE_PUBLIC_KEY -ErrorAction SilentlyContinue
     Remove-Item Env:\PRRO_TEST_RELEASE_ROOT -ErrorAction SilentlyContinue
+    Remove-Item Env:\PRRO_TEST_START_FAILS_FLAG -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     if ($Keep) { Write-Host "working folder kept: $work" }
     else { try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { } }

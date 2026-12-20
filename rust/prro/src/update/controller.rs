@@ -470,15 +470,7 @@ impl UpdateController {
                 return Ok(format!("up to date ({running})"));
             }
             Err(refusal) => {
-                if let Some(pool) = self.audit_pool() {
-                    audit(
-                        &pool,
-                        events::REFUSED,
-                        Severity::Warning,
-                        &serde_json::json!({ "reason": refusal.to_string() }),
-                    )
-                    .await;
-                }
+                self.audit_refused(&refusal.to_string()).await;
                 return Err(format!("release refused: {refusal}"));
             }
         };
@@ -487,10 +479,12 @@ impl UpdateController {
         // to install is refused — an old release cannot be served again as if it were news.
         if let Some(last) = last.as_ref().and_then(|s| s.issued_at.clone()) {
             if issued_before(&release.issued_at, &last) {
-                return Err(format!(
-                    "release refused: issued at {}, before the last release taken ({last})",
+                let why = format!(
+                    "issued at {}, before the last release taken ({last})",
                     release.issued_at
-                ));
+                );
+                self.audit_refused(&why).await;
+                return Err(format!("release refused: {why}"));
             }
         }
         // The second signature (design §12.2) — REQUIRED: only a manifest the rules above
@@ -542,8 +536,20 @@ impl UpdateController {
             )
         })
         .await
-        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+        let package = match package {
+            Ok(package) => package,
+            // The package is not the one the signed manifest names: a refusal of the release
+            // (no network, no room, a stop: not one — retried at the next check).
+            Err(
+                e
+                @ fetch::FetchError::Refused(Refusal::SizeMismatch { .. } | Refusal::HashMismatch),
+            ) => {
+                self.audit_refused(&e.to_string()).await;
+                return Err(format!("release refused: {e}"));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let mut message = format!(
             "{} ({}) is downloaded, verified and staged",
             release.version,
@@ -652,6 +658,20 @@ impl UpdateController {
         )
         .await;
         result
+    }
+
+    /// The audit row of a refused release (`UPDATE_REFUSED`, WARNING): a manifest the trust
+    /// check refuses, a replayed one, a package whose size or SHA-256 is not the manifest's.
+    async fn audit_refused(&self, reason: &str) {
+        if let Some(pool) = self.audit_pool() {
+            audit(
+                &pool,
+                events::REFUSED,
+                Severity::Warning,
+                &serde_json::json!({ "reason": reason }),
+            )
+            .await;
+        }
     }
 
     /// The audit row of a refused failed package — written for the first refusal of that
@@ -3822,5 +3842,145 @@ mod tests {
             Trust::for_test(vec![], "0.0.1".parse().unwrap(), "t").root(),
             &TrustRoot::production()
         );
+    }
+
+    // ─── review 2026-12-20: every refusal of a release is audited ───
+
+    /// The reasons of the `UPDATE_REFUSED` rows, in order.
+    async fn refused_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.reason') FROM audit_log \
+             WHERE event_type = ? ORDER BY audit_id",
+        )
+        .bind(events::REFUSED)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// [`publish`], except that the source serves `served` as the package of a manifest made
+    /// for `body` (a package that is not the manifest's), or nothing (`None`: 404).
+    async fn publish_serving(
+        server: &wiremock::MockServer,
+        pkcs8: &[u8],
+        body: &[u8],
+        served: Option<&[u8]>,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::Mock;
+        let bytes = published_manifest("0.2.0", body);
+        let sig = crate::update::manifest::sign_manifest(pkcs8, &bytes).unwrap();
+        let second = line_over(&second_key().0, "0.2.0", body);
+        server.reset().await;
+        for (p, answer) in [
+            (
+                "/rel/manifest.json",
+                ResponseTemplate::new(200).set_body_bytes(bytes),
+            ),
+            (
+                "/rel/manifest.json.sig",
+                ResponseTemplate::new(200).set_body_string(sig),
+            ),
+            (
+                "/rel/manifest.json.sig2",
+                ResponseTemplate::new(200).set_body_string(second),
+            ),
+            (
+                "/rel/pkg-0.2.0",
+                match served {
+                    Some(b) => ResponseTemplate::new(200).set_body_bytes(b.to_vec()),
+                    None => ResponseTemplate::new(404),
+                },
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// A REPLAYED manifest (issued before the last release this gateway went to install) and a
+    /// downloaded package whose size or SHA-256 is not the manifest's are refusals of the
+    /// release: refused, nothing staged, one `UPDATE_REFUSED` row each, with the reason. A
+    /// package the source does not give (here 404) is not a refusal of the release — no row,
+    /// tried again at the next check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replay_and_a_package_that_is_not_the_manifests_are_audited_refused() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.2.0", b"package two").await;
+        remember_failed(&c, b"another package", state::failure::PREFLIGHT_FAILED);
+        let mut st = state::load(&c.layout().state_file()).unwrap().unwrap();
+        st.issued_at = Some("2026-12-12T00:00:00Z".into());
+        state::store(&c.layout().state_file(), &st).unwrap();
+        let r = c.check().await.unwrap_err();
+        assert!(r.starts_with("release refused: issued at"), "{r}");
+        let rows = refused_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].contains("issued at 2026-12-11T00:00:00Z, before the last release taken"),
+            "{rows:?}"
+        );
+        std::fs::remove_file(c.layout().state_file()).unwrap();
+        // The same length, other bytes; and longer (the download takes the manifest's size —
+        // the rest is never read — so it differs as well).
+        for served in [&b"package 2wo"[..], &b"PACKAGE TWO, and more"[..]] {
+            publish_serving(&server, &pkcs8, b"package two", Some(served)).await;
+            let r = c.check().await.unwrap_err();
+            assert!(
+                r.starts_with("release refused: ") && r.contains("SHA-256 differs"),
+                "{r}"
+            );
+            assert!(c.staged().is_none());
+            let rows = refused_rows(&pool).await;
+            assert!(
+                rows.last().is_some_and(|w| w.contains("SHA-256 differs")),
+                "{rows:?}"
+            );
+        }
+        assert_eq!(refused_rows(&pool).await.len(), 3);
+        // Shorter (a download that stopped: resumed at the next check) or not there at all.
+        for served in [Some(&b"package"[..]), None] {
+            publish_serving(&server, &pkcs8, b"package two", served).await;
+            let r = c.check().await.unwrap_err();
+            assert!(!r.starts_with("release refused"), "{r}");
+        }
+        assert_eq!(
+            refused_rows(&pool).await.len(),
+            3,
+            "not refusals of the release"
+        );
+    }
+
+    /// What the document no longer calls a refusal: a build with no release key compiled in
+    /// (it never updates itself) and a release not newer than the running one ("up to date")
+    /// leave no `UPDATE_REFUSED` row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_key_and_up_to_date_are_not_refusals_of_a_release() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        publish(&server, &pkcs8, "0.0.1", b"the running version").await;
+        assert_eq!(c.check().await, Ok("up to date (0.0.1)".to_string()));
+        let keyless = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+                ..UpdatesCfg::default()
+            },
+            c.layout().clone(),
+            Trust::for_test(vec![], "0.0.1".parse().unwrap(), "t"),
+            c.layout().exe.with_file_name("prro.toml"),
+        );
+        keyless.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
+        assert!(keyless
+            .check()
+            .await
+            .unwrap_err()
+            .contains("no release key"));
+        assert_eq!(refused_rows(&pool).await, Vec::<String>::new());
     }
 }

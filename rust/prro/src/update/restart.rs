@@ -76,6 +76,104 @@ pub fn start_service_again_later(program: &Path, service_name: &str) -> std::io:
     Ok(())
 }
 
+/// How the Windows service ends (`prro service run`, `main.rs`) after serving returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceEnd {
+    /// Report "stopped" with this exit code: `0` — stopped as asked, or handed over to the
+    /// helper that starts the service again; any other — a failure that needs somebody to look
+    /// (the service stays stopped).
+    Stopped(u32),
+    /// End the process WITHOUT reporting "stopped": the service manager takes that as a
+    /// failure, and the restart actions `prro service install` sets (after 60 s, 60 s, then
+    /// 300 s) start the program in place again. The service manager never restarts a service
+    /// that REPORTED "stopped", whatever its exit code (review 2026-12-20).
+    RestartByServiceManager,
+}
+
+/// How the Windows service ends — decided apart from the service manager, so every platform
+/// tests it. `start_helper` starts the helper that starts the service again
+/// ([`start_service_again_later`] on Windows), for a hand-over.
+///
+/// * a hand-over — the helper; when it cannot be started, the service manager's restart;
+/// * a start that found the database busy ([`super::serve::EXIT_DATABASE_BUSY`], 75: a
+///   start awaiting the confirmation of an update, nothing changed — "start me again") — the
+///   service manager's restart: reported as "stopped" it would leave the register down;
+/// * any other failure — reported, the service stays stopped.
+pub fn service_end(
+    served: &Result<super::serve::AfterServe, super::serve::ServeFailure>,
+    start_helper: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> ServiceEnd {
+    match served {
+        Ok(super::serve::AfterServe::Stopped) => ServiceEnd::Stopped(0),
+        Ok(super::serve::AfterServe::HandOver { program, .. }) => match start_helper(program) {
+            Ok(()) => {
+                tracing::info!("another program is in place; the service starts again");
+                ServiceEnd::Stopped(0)
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not start the helper that starts the service again; the service manager starts it again");
+                ServiceEnd::RestartByServiceManager
+            }
+        },
+        Err((code, message)) if *code == super::serve::EXIT_DATABASE_BUSY => {
+            tracing::error!(error = %message, "the gateway did not start; the service manager starts it again");
+            ServiceEnd::RestartByServiceManager
+        }
+        Err((code, message)) => {
+            tracing::error!(error = %message, "the gateway stopped with an error");
+            ServiceEnd::Stopped(u32::try_from(*code).unwrap_or(1).max(1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_end_tests {
+    use super::*;
+    use crate::update::serve::{AfterServe, EXIT_DATABASE_BUSY};
+
+    fn hand_over() -> Result<AfterServe, crate::update::serve::ServeFailure> {
+        Ok(AfterServe::HandOver {
+            mode: RestartMode::Respawn,
+            program: "prro.exe".into(),
+        })
+    }
+
+    /// Every way serving ends, as the Windows service ends it: a stop as asked and a hand-over
+    /// whose helper started report "stopped" (0); a hand-over whose helper could not be started
+    /// and a start that found the database busy end WITHOUT reporting it (the service manager
+    /// starts the service again); any other failure reports its code (at least 1) and stays.
+    #[test]
+    fn the_service_ends_so_that_a_start_meant_to_come_back_does() {
+        let never = |_: &Path| -> std::io::Result<()> { panic!("no helper for this end") };
+        assert_eq!(
+            service_end(&Ok(AfterServe::Stopped), never),
+            ServiceEnd::Stopped(0)
+        );
+        let mut asked = None;
+        let end = service_end(&hand_over(), |p| {
+            asked = Some(p.to_path_buf());
+            Ok(())
+        });
+        assert_eq!(end, ServiceEnd::Stopped(0));
+        assert_eq!(asked.as_deref(), Some(Path::new("prro.exe")));
+        assert_eq!(
+            service_end(&hand_over(), |_| Err(std::io::Error::other("refused"))),
+            ServiceEnd::RestartByServiceManager
+        );
+        assert_eq!(
+            service_end(&Err((EXIT_DATABASE_BUSY, "busy".into())), never),
+            ServiceEnd::RestartByServiceManager
+        );
+        for (code, reported) in [(70, 70), (65, 65), (0, 1), (-3, 1)] {
+            assert_eq!(
+                service_end(&Err((code, "failed".into())), never),
+                ServiceEnd::Stopped(reported),
+                "{code}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
