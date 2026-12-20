@@ -370,7 +370,7 @@ fn filled(
 ///
 /// # Safety
 /// The call that filled `buf` was asked for exactly a `T` (its level) and succeeded.
-unsafe fn first<T>(call: &'static str, buf: &[u64]) -> Result<&T, SpoolError> {
+unsafe fn first<'b, T>(call: &'static str, buf: &'b [u64]) -> Result<&'b T, SpoolError> {
     if buf.len() * size_of::<u64>() < size_of::<T>() {
         return Err(SpoolError::new(
             call,
