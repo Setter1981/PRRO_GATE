@@ -266,7 +266,9 @@ impl Answer {
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
         let body = match (raw.find('{'), raw.rfind('}')) {
-            (Some(a), Some(b)) if a <= b => serde_json::from_str(&raw[a..=b]).unwrap_or(Value::Null),
+            (Some(a), Some(b)) if a <= b => {
+                serde_json::from_str(&raw[a..=b]).unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         };
         let code = match body.get("error_code").and_then(Value::as_str) {
@@ -591,10 +593,7 @@ async fn refused_twice_and_the_key_is_free(
         .await
         .expect("the inbox reaper sweeps");
     assert_eq!(reaped.no_doc_terminalised, 0, "{reaped:?}");
-    assert_eq!(
-        reg.audit_rows("INBOX_REAPER_NO_DOC_TERMINALISED").await,
-        0
-    );
+    assert_eq!(reg.audit_rows("INBOX_REAPER_NO_DOC_TERMINALISED").await, 0);
     assert_eq!(reg.releases(code).await, 2, "one Info row per refusal");
 }
 
@@ -635,7 +634,11 @@ async fn a_begin_pending_refusal_frees_the_key_and_the_sale_is_issued_once_codes
         BEGIN_PENDING,
     )
     .await;
-    assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 0, "no BEGIN minted");
+    assert_eq!(
+        reg.docs("OFFLINE_SESSION_BEGIN").await,
+        0,
+        "no BEGIN minted"
+    );
     reg.seed_codes("BEGIN", 5).await;
     served_once_then_replayed(&reg, &sale_body("idem-begin"), "SELL").await;
     assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 1);
@@ -685,16 +688,18 @@ async fn an_unreachable_service_refusal_frees_the_key_and_the_sale_goes_once_it_
 /// Online, the shift opened 25 h ago: `503 SHIFT_DURATION_LIMIT_EXCEEDED`, twice; after the Z
 /// and a new shift the same key is the sale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shift_limit_refusal_frees_the_key_and_the_sale_is_issued_after_the_z_and_a_new_shift()
-{
+async fn a_shift_limit_refusal_frees_the_key_and_the_sale_is_issued_after_the_z_and_a_new_shift() {
     let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
     reg.anchor_shift_open(&hours_ago(25)).await;
-    refused_twice_and_the_key_is_free(&reg, &sale_body("idem-24"), "idem-24", 503, SHIFT_24H)
-        .await;
+    refused_twice_and_the_key_is_free(&reg, &sale_body("idem-24"), "idem-24", 503, SHIFT_24H).await;
     let z = reg.post(&command_body("Z_REPORT", "idem-24-z")).await;
     assert_eq!(z.status_and_code(), (200, "OK"), "the Z: {z:?}");
     let open = reg.post(&command_body("SHIFT_OPEN", "idem-24-open")).await;
-    assert_eq!(open.status_and_code(), (200, "OK"), "the new shift: {open:?}");
+    assert_eq!(
+        open.status_and_code(),
+        (200, "OK"),
+        "the new shift: {open:?}"
+    );
     served_once_then_replayed(&reg, &sale_body("idem-24"), "SELL").await;
     reg.stop().await;
 }
@@ -830,7 +835,11 @@ async fn one_key_twice_at_once_the_first_refused_leaves_nothing_and_the_key_free
     );
     assert_eq!(reg.rows_of_key("idem-at-once").await, 0, "no row left");
     assert_eq!(reg.docs("SELL").await, 0, "no document");
-    assert_eq!(reg.releases(UNREACHABLE).await, 1, "one release: the first's");
+    assert_eq!(
+        reg.releases(UNREACHABLE).await,
+        1,
+        "one release: the first's"
+    );
     let third = reg.post(&body).await;
     assert_eq!(third.status_and_code(), (503, UNREACHABLE), "{third:?}");
     reg.probe.set(true);
@@ -860,7 +869,11 @@ async fn a_client_that_hangs_up_before_the_refusal_leaves_no_new_row() {
         1,
         "the refusal of the request whose client left released its row"
     );
-    assert_eq!(reg.rows_of_key("idem-hung-up").await, 0, "no NEW row is left");
+    assert_eq!(
+        reg.rows_of_key("idem-hung-up").await,
+        0,
+        "no NEW row is left"
+    );
     let again = reg.post(&body).await;
     assert_eq!(again.status_and_code(), (503, UNREACHABLE), "{again:?}");
     reg.stop().await;
@@ -881,7 +894,11 @@ async fn a_refusal_that_terminalised_its_row_keeps_it() {
         vec!["REJECTED".to_string()]
     );
     let again = reg.post(&sale_body("idem-no-shift")).await;
-    assert_eq!(again.status_and_code(), (422, "INBOX_REJECTED"), "{again:?}");
+    assert_eq!(
+        again.status_and_code(),
+        (422, "INBOX_REJECTED"),
+        "{again:?}"
+    );
     assert_eq!(
         reg.statuses_of_key("idem-no-shift").await,
         vec!["REJECTED".to_string()]
@@ -1021,11 +1038,10 @@ async fn a_failed_release_is_recorded_and_leaves_the_row_new() {
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].0, "WARNING");
     assert!(failed[0].1.contains("DPS_UNREACHABLE"), "{}", failed[0].1);
-    let released: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
-            .bind(RELEASED)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let released: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
+        .bind(RELEASED)
+        .fetch_one(pool)
+        .await
+        .unwrap();
     assert_eq!(released, 0);
 }

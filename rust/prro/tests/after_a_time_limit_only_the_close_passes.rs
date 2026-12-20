@@ -670,10 +670,7 @@ async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() 
         let again = through_the_ingress(&rig, cmd).await;
         answers.push((first, again));
     }
-    let refused_twice = (
-        (503, SHIFT_24H.to_string()),
-        (503, SHIFT_24H.to_string()),
-    );
+    let refused_twice = ((503, SHIFT_24H.to_string()), (503, SHIFT_24H.to_string()));
     assert_eq!(answers[0], refused_twice, "the service cash-in");
     assert_eq!(answers[1], refused_twice, "the sale");
     assert_eq!(
