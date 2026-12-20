@@ -394,8 +394,7 @@ async fn document_letters<'a>(
         Some(id) => stored_header(main, fiscal_number, id).await?.letters,
         None => None,
     };
-    let _ = recorded;
-    Ok(Letters::recorded(secure, fiscal_number, None))
+    Ok(Letters::recorded(secure, fiscal_number, recorded))
 }
 
 /// THE one mapping of a header to the printed profile, for every printed form (the print block
@@ -1279,13 +1278,13 @@ impl<'a> Letters<'a> {
     /// letter.
     async fn of(&mut self, tx: i64) -> Result<String, PrintViewError> {
         if let Some(recorded) = &self.recorded {
-            return recorded
+            if let Some(letter) = recorded
                 .get(&tx)
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
-                .ok_or(PrintViewError::NotPrintable(
-                    NotPrintable::TaxLetterUnknown { tx },
-                ));
+            {
+                return Ok(letter);
+            }
         }
         if let Some(letter) = self.known.get(&tx) {
             return Ok(letter.clone());
