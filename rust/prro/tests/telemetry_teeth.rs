@@ -2016,6 +2016,49 @@ async fn the_offline_codes_received_and_spent_are_counted_per_register_and_perio
     );
 }
 
+/// A register has its line when ANY of the three counts is not zero — each alone is enough.
+/// Only codes given again (nothing stored, nothing spent) and only codes stored: both lines are
+/// there. (Only codes spent is the second report of the test above.)
+#[tokio::test]
+async fn one_offline_code_count_alone_gives_the_register_its_line() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    for (fiscal_number, payload) in [
+        (FN1, r#"{"inserted":0,"deduped":4}"#),
+        (FN2, r#"{"inserted":9,"deduped":0}"#),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+             event_payload_json, created_at) \
+             VALUES ('node_state', ?, 'OFFLINE_CODES_RECEIVED', 'INFO', ?, '2026-12-09 01:00:00')",
+        )
+        .bind(fiscal_number)
+        .bind(payload)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let built = build_at(&g, 1, at(2, 0, 0)).await;
+    assert_eq!(
+        built.report.counters.offline_codes,
+        [
+            prro_telemetry_contract::OfflineCodes {
+                register_ordinal: 1,
+                received: 0,
+                deduped: 4,
+                spent: 0,
+            },
+            prro_telemetry_contract::OfflineCodes {
+                register_ordinal: 2,
+                received: 9,
+                deduped: 0,
+                spent: 0,
+            },
+        ]
+    );
+}
+
 // ── a report the collector refuses does not hold up the queue ───────────────────────────────
 
 /// The `seq` of every report the stub took, in order (a stored-gzip body carries its JSON as
