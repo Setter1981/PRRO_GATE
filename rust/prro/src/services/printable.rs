@@ -216,9 +216,7 @@ pub async fn view(
 ) -> Result<(Document, RegisterPrint), PrintBlockError> {
     let doc = match source {
         PrintSource::Stored(selector) => {
-            return print_view::stored_document_print(main, secure, fiscal_number, selector)
-                .await
-                .map_err(PrintBlockError::View);
+            print_view::document_view(main, secure, fiscal_number, selector).await
         }
         PrintSource::XReport => print_view::x_report_view(main, secure, fiscal_number, now).await,
         PrintSource::Period { from, to } => {
