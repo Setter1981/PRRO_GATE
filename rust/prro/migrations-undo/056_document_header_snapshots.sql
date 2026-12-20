@@ -6,5 +6,4 @@
 -- document was issued under (a program without 056 prints today's header, as before it).
 
 DROP INDEX idx_fiscal_documents_header_snapshot_id;
-ALTER TABLE fiscal_documents DROP COLUMN header_snapshot_id;
 DROP TABLE document_header_snapshots;
