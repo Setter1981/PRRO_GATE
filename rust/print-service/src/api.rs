@@ -12,12 +12,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use print_contract::{
     reason, ErrorAnswer, InlinePrinter, Item, JobAnswer, Mode, Outcome, PrintRequest, PrinterList,
-    PrinterRef, SkippedItem, ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
+    PrinterRef, SkippedItem, SystemPrinterList, ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::device::Handover;
 use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry};
 use crate::render::{self, Refusal};
 
@@ -27,6 +28,7 @@ pub fn router(reg: Arc<Registry>) -> Router {
         .route("/v1/printers", get(list))
         .route("/v1/printers/:name/status", get(status))
         .route("/v1/printers/:name/test", post(test_sheet))
+        .route("/v1/system/printers", get(system_printers))
         .with_state(reg)
 }
 
@@ -229,17 +231,29 @@ async fn follow(
     let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>) {
         match s {
             JobStatus::Pending => (Outcome::Queued, None),
-            JobStatus::Printed => (Outcome::Printed, None),
+            JobStatus::Printed(_) => (Outcome::Printed, None),
             JobStatus::Failed(e) => (Outcome::Failed, Some((e.code.to_string(), e.text.clone()))),
         }
     };
+    // A wait-mode answer about a job in a print queue of the system: what the queue shows.
+    let mut queue_text = None;
     let (outcome, failure) = match mode {
         Mode::Queue if !duplicate => (Outcome::Queued, None),
         Mode::Queue => now(&status.borrow()),
-        Mode::Wait => match wait_final(&mut status, wait).await {
-            Some(s) => now(&s),
-            None => (Outcome::AcceptedNotFinished, None),
-        },
+        Mode::Wait => {
+            let deadline = tokio::time::Instant::now() + wait;
+            match wait_final(&mut status, wait).await {
+                Some(JobStatus::Printed(Handover::Queued(queue_job))) => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let (outcome, text) = printer.follow(queue_job, left).await;
+                    tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job, outcome = ?outcome, "followed in the print queue");
+                    queue_text = text;
+                    (outcome, None)
+                }
+                Some(s) => now(&s),
+                None => (Outcome::AcceptedNotFinished, None),
+            }
+        }
     };
     if duplicate {
         tracing::info!(
@@ -255,6 +269,9 @@ async fn follow(
     if let Some((code, text)) = failure {
         a.reason_code = Some(code);
         a.reason_text = Some(text);
+    }
+    if queue_text.is_some() {
+        a.reason_text = queue_text;
     }
     a.skipped = skipped;
     a.duplicate = duplicate;
@@ -373,6 +390,37 @@ async fn status(
     };
     let wait = clamp_wait(&reg, wait_ms);
     Json(printer.look(wait).await).into_response()
+}
+
+async fn system_printers(
+    State(reg): State<Arc<Registry>>,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Response {
+    let wait_ms = match query {
+        Ok(Query(q)) => q.wait_ms,
+        Err(e) => {
+            return error_response(StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())
+        }
+    };
+    let wait = clamp_wait(&reg, wait_ms);
+    let (supported, printers) = match reg.system_printers(wait).await {
+        Ok(None) => (false, Vec::new()),
+        Ok(Some(list)) => (true, list),
+        Err(e) => {
+            let status = if e.code == reason::DEVICE_TIMEOUT {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return error_response(status, e.code, e.text);
+        }
+    };
+    Json(SystemPrinterList {
+        schema_version: SCHEMA_VERSION,
+        supported,
+        printers,
+    })
+    .into_response()
 }
 
 async fn test_sheet(

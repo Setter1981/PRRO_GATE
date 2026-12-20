@@ -394,11 +394,7 @@ pub fn test_sheet(name: &str, method: Method, caps: &Capabilities) -> Vec<Item> 
         size: Size::Normal,
     };
     let rule = |c: &str| Item::Rule { ch: c.to_string() };
-    let method = match method {
-        Method::EscposTcp => "escpos_tcp",
-        Method::File => "file",
-        Method::Windows => "windows",
-    };
+    let method = method.name();
     let base = match caps.base {
         print_contract::Base::Mm58 => "58mm",
         print_contract::Base::Mm80 => "80mm",

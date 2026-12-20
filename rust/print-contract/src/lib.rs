@@ -24,9 +24,18 @@
 //! width in characters, code page (its name and its number for the printer), cut, QR natively or
 //! not, cash drawer. See [`Capabilities`] and the status answer.
 //!
+//! How the service reaches a printer is its **method** ([`Method`]): `escpos_tcp` (a network
+//! printer), `file` (a folder, for tests), `windows_raw` (a printer of the Windows print system,
+//! by its Windows name: the same ESC/POS bytes go through its print queue as they are). The
+//! caller never sees the difference: the same job, the same answers. A method the service's build
+//! does not have is refused when the service starts (`windows_raw` works only on Windows);
+//! `windows_driver` (the printer's Windows driver draws the page) is named here and not in this
+//! version.
+//!
 //! A printer may also be described right in the request ([`PrinterRef::Inline`]) — only when the
 //! service's settings allow it (`allow_inline_printer = true`, off by default); otherwise such a
-//! request is refused with [`reason::INLINE_PRINTER_OFF`].
+//! request is refused with [`reason::INLINE_PRINTER_OFF`]. Only an `escpos_tcp` printer can be
+//! described that way.
 //!
 //! ## Routes
 //!
@@ -36,10 +45,11 @@
 //! | `GET /v1/printers` | every printer's last known state: [`PrinterList`] |
 //! | `GET /v1/printers/{name}/status?wait_ms=N` | a fresh look at one printer: [`PrinterStatus`] |
 //! | `POST /v1/printers/{name}/test?wait_ms=N` | prints the test sheet: [`JobAnswer`] |
+//! | `GET /v1/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
 //!
-//! An error that is not about a job (unknown printer on the status route, a malformed query)
-//! is answered with [`ErrorAnswer`]. The HTTP status is only a coarse mirror of the answer; always
-//! read the JSON body:
+//! An error that is not about a job (unknown printer on the status route, a malformed query, a
+//! system printer list that could not be read) is answered with [`ErrorAnswer`]. The HTTP status
+//! is only a coarse mirror of the answer; always read the JSON body:
 //!
 //! | answer | HTTP |
 //! |---|---|
@@ -50,6 +60,19 @@
 //! | `refused`: `inline_printer_off` | 403 |
 //! | `refused`: `queue_full`, `stopping` | 503 |
 //! | `refused`: any other reason | 400 |
+//! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` | 404 / 400 |
+//! | [`ErrorAnswer`] of the system printer list: `device_connect` / `device_timeout` | 502 / 504 |
+//!
+//! ## The system's printers — for a setup page
+//!
+//! `GET /v1/system/printers` lists the printers the operating system knows (on Windows: its local
+//! printers and the printer connections of the user the service runs as), so that a setup page
+//! can offer "choose the printer" for a `windows_raw` entry: each with its `name` (what goes into
+//! the settings' `printer = "…"`), its `driver`, its `port` and whether it is the system's
+//! `default`. On a build without such a list the answer is `{"supported": false, "printers": []}`.
+//! The wait is bounded like every route (`?wait_ms=`, clamped to the service's maximum); a list
+//! that did not come in time is an [`ErrorAnswer`] `device_timeout`, a print system that did not
+//! answer one `device_connect`.
 //!
 //! ## Waiting: the kind of the request decides it
 //!
@@ -61,11 +84,31 @@
 //!   maximum (`max_wait_ms`, 10 000 by default); without `wait_ms` the maximum is used.
 //! * The status route and the test sheet take `?wait_ms=` the same way. Every wait is bounded.
 //!
-//! `printed` means the device **took the bytes** (for a network printer: the connection was
-//! made and every byte was written). It does not mean the paper came out: the service does not
-//! query paper-out or cover-open in this version.
+//! `printed` means the device **took the bytes**. It does not mean the paper came out: the
+//! service does not query paper-out or cover-open of the printer itself. By method:
 //!
-//! A `failed` job is **not** retried by the service. To print again, send a new request.
+//! * `escpos_tcp` — the connection was made and every byte was written;
+//! * `file` — the job's file was written whole;
+//! * `windows_raw` — the Windows print queue took the whole job (the spooler accepted the end of
+//!   the document: `EndDocPrinter` succeeded). The Windows queue says little about a printer's
+//!   failure, so this is what is known when the job is handed over; the printer itself may not
+//!   have it yet. In `wait` mode the service then **watches the job in the Windows queue** until
+//!   the wait runs out: the job left the queue (or the queue marks it printed / sent to the
+//!   printer) → `printed`; it is still there at the end → `accepted_not_finished`, with the
+//!   queue's own words in `reason_text` when it shows any (for example `error`, `offline`,
+//!   `paper out`, `user intervention`, and the driver's status text). What the queue says never
+//!   makes a job `failed` (drivers report such flags unreliably), and the service **never removes
+//!   or cancels a job in the Windows queue**: one that is `accepted_not_finished` stays there and
+//!   Windows prints it when it can. A job the queue was deleting when it left (someone cancelled
+//!   it) is `accepted_not_finished` too, with that said in `reason_text`. In `queue` mode, and for
+//!   a repeated `job_id` in `queue` mode, `printed` is the hand-over itself. The document name the
+//!   Windows queue shows is the job's `job_id` (never its text), so a person looking at the queue
+//!   can tell jobs apart.
+//!
+//! A `failed` job is **not** retried by the service. To print again, send a new request. For
+//! `windows_raw`, a `device_timeout` means the service stopped waiting for the Windows queue; if
+//! the queue had already begun taking the job, it may still take and print it later — look at the
+//! Windows queue before sending the job again.
 //!
 //! ## Job ids — against a network retry only
 //!
@@ -130,9 +173,12 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
-//! | `device_connect` | failed | could not reach the device (connection refused, folder missing) |
-//! | `device_write` | failed | the device took part of the job and then failed |
+//! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, the Windows print spooler does not answer, a Windows queue that would not start the document) |
+//! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
+//!
+//! For `windows_raw` the `reason_text` of a failure (and the printer's `last_error`) names the
+//! Windows call that failed and carries the Windows error number and its text.
 //!
 //! ## Example
 //!
@@ -287,8 +333,23 @@ pub enum Method {
     EscposTcp,
     /// The bytes are written as one file per job into a folder (for tests and diagnostics).
     File,
-    /// The Windows print system — not in this version.
-    Windows,
+    /// A printer of the Windows print system, by its Windows name: the service's ESC/POS bytes
+    /// go through its print queue as they are (data type `RAW`). Windows only.
+    WindowsRaw,
+    /// A printer of the Windows print system whose driver draws the page — not in this version.
+    WindowsDriver,
+}
+
+impl Method {
+    /// The method as it is written in JSON and in the service's settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::EscposTcp => "escpos_tcp",
+            Method::File => "file",
+            Method::WindowsRaw => "windows_raw",
+            Method::WindowsDriver => "windows_driver",
+        }
+    }
 }
 
 /// The paper the printer's base is for.
@@ -504,6 +565,30 @@ pub struct PrinterStatus {
 pub struct PrinterList {
     pub schema_version: u32,
     pub printers: Vec<PrinterStatus>,
+}
+
+/// `GET /v1/system/printers`: the printers the operating system knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPrinterList {
+    pub schema_version: u32,
+    /// `false` on a build that has no such list (then `printers` is empty).
+    pub supported: bool,
+    pub printers: Vec<SystemPrinter>,
+}
+
+/// One printer the operating system knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPrinter {
+    /// The printer's name, as the settings' `printer = "…"` of a `windows_raw` entry names it.
+    pub name: String,
+    /// Its driver's name.
+    pub driver: String,
+    /// Its port's name.
+    pub port: String,
+    /// Whether it is the system's default printer (for the user the service runs as).
+    pub default: bool,
 }
 
 /// An error that is not about a job (for example an unknown printer on the status route).

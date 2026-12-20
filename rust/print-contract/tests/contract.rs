@@ -2,9 +2,66 @@
 
 use print_contract::{
     reason, Align, Base, Item, JobAnswer, Method, Mode, Outcome, PrintRequest, PrinterRef, Size,
-    SkippedItem, ITEM_KINDS, SCHEMA_VERSION,
+    SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS, SCHEMA_VERSION,
 };
 use serde_json::json;
+
+#[test]
+fn the_methods_are_escpos_tcp_file_windows_raw_and_windows_driver() {
+    let all = [
+        Method::EscposTcp,
+        Method::File,
+        Method::WindowsRaw,
+        Method::WindowsDriver,
+    ];
+    let names: Vec<&str> = all.iter().map(|m| m.name()).collect();
+    assert_eq!(
+        names,
+        ["escpos_tcp", "file", "windows_raw", "windows_driver"]
+    );
+    for m in all {
+        assert_eq!(serde_json::to_value(m).unwrap(), json!(m.name()));
+        assert_eq!(serde_json::from_value::<Method>(json!(m.name())).unwrap(), m);
+    }
+    // The unreleased single "windows" of the first version is gone: two ways, two names.
+    assert!(serde_json::from_value::<Method>(json!("windows")).is_err());
+}
+
+#[test]
+fn the_system_printer_list_has_its_printers_or_says_it_is_not_supported() {
+    let list: SystemPrinterList = serde_json::from_value(json!({
+        "schema_version": 1,
+        "supported": true,
+        "printers": [
+            {"name": "POS-80", "driver": "Generic / Text Only", "port": "IP_192.0.2.10", "default": true}
+        ]
+    }))
+    .unwrap();
+    assert!(list.supported);
+    assert_eq!(
+        list.printers,
+        vec![SystemPrinter {
+            name: "POS-80".into(),
+            driver: "Generic / Text Only".into(),
+            port: "IP_192.0.2.10".into(),
+            default: true,
+        }]
+    );
+    let none = SystemPrinterList {
+        schema_version: SCHEMA_VERSION,
+        supported: false,
+        printers: vec![],
+    };
+    assert_eq!(
+        serde_json::to_value(&none).unwrap(),
+        json!({"schema_version": 1, "supported": false, "printers": []})
+    );
+    let err = serde_json::from_value::<SystemPrinter>(
+        json!({"name": "a", "driver": "b", "port": "c", "default": false, "shared": true}),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown field"), "{err}");
+}
 
 #[test]
 fn the_documented_request_parses() {

@@ -1,8 +1,11 @@
 //! The service's settings: a TOML file (path by `--config`), checked whole at start.
 //!
 //! Anything wrong — an unknown key, two printers with one name, an unknown method, a value out
-//! of range, a listen address that is not on this computer — refuses the start with a text that
-//! names the entry. Nothing is guessed.
+//! of range, a listen address that is not on this computer, a method this build does not have —
+//! refuses the start with a text that names the entry. Nothing is guessed.
+//!
+//! An entry is checked whole first (its keys, its capabilities), then whether this build has its
+//! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -24,6 +27,36 @@ pub enum Target {
     Tcp(String),
     /// A folder (method `file`).
     Dir(PathBuf),
+    /// The name of a Windows printer (method `windows_raw`).
+    WindowsPrinter(String),
+}
+
+/// The operating system a build is for, as far as the output methods care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    /// Any other, by Rust's name for it (`linux`, `macos`, …).
+    Other(&'static str),
+}
+
+impl Platform {
+    /// The platform this build is for.
+    pub const THIS: Platform = if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Other(std::env::consts::OS)
+    };
+}
+
+/// Whether a build for `platform` has the output method; `Err` says why not, naming the method
+/// and the platform.
+pub fn method_available(method: Method, platform: Platform) -> Result<(), String> {
+    match (method, platform) {
+        (Method::WindowsRaw, Platform::Other(os)) => Err(format!(
+            "method \"windows_raw\" works only on Windows (this build is for {os})"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// One `[[printer]]` entry, checked.
@@ -117,6 +150,8 @@ struct RawPrinter {
     address: Option<String>,
     #[serde(default)]
     dir: Option<PathBuf>,
+    #[serde(default)]
+    printer: Option<String>,
     base: Base,
     #[serde(default)]
     chars_per_line: Option<u16>,
@@ -144,7 +179,13 @@ impl Settings {
         Settings::from_toml(&text)
     }
 
+    /// The settings for this build ([`Platform::THIS`]).
     pub fn from_toml(text: &str) -> Result<Settings, SettingsError> {
+        Settings::from_toml_on(text, Platform::THIS)
+    }
+
+    /// The settings as a build for `platform` checks them.
+    pub fn from_toml_on(text: &str, platform: Platform) -> Result<Settings, SettingsError> {
         let raw: RawSettings =
             toml::from_str(text).map_err(|e| err(format!("settings: {}", e.to_string().trim())))?;
 
@@ -191,7 +232,7 @@ impl Settings {
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
             let entry = entry_label(i, &value);
-            let p = printer(value).map_err(|e| err(format!("{entry}: {e}")))?;
+            let p = printer(value, platform).map_err(|e| err(format!("{entry}: {e}")))?;
             if let Some(j) = printers
                 .iter()
                 .position(|q| q.name.eq_ignore_ascii_case(&p.name))
@@ -258,18 +299,44 @@ pub fn method(name: &str) -> Result<Method, String> {
     match name {
         "escpos_tcp" => Ok(Method::EscposTcp),
         "file" => Ok(Method::File),
-        "windows" => Err(
-            "method \"windows\" is not in this version (it comes with the next one); use \
-             escpos_tcp"
+        "windows_raw" => Ok(Method::WindowsRaw),
+        "windows_driver" => Err(
+            "method \"windows_driver\" (the printer's Windows driver draws the page) is not in \
+             this version; use windows_raw (the service's own printer commands through the \
+             Windows print queue)"
                 .to_string(),
         ),
         other => Err(format!(
-            "unknown method {other:?} (known: escpos_tcp, file)"
+            "unknown method {other:?} (known: escpos_tcp, file, windows_raw)"
         )),
     }
 }
 
-fn printer(value: toml::Value) -> Result<PrinterSettings, String> {
+/// A Windows printer's name as the settings give it: not empty, no control characters (a NUL
+/// would cut the name short on its way to Windows).
+pub fn valid_windows_printer(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(format!(
+            "printer = {name:?} is empty: give the Windows printer's name (as the system's \
+             printer list shows it, for example \"POS-80\")"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "printer = {name:?} has a control character: give the Windows printer's name"
+        ));
+    }
+    Ok(())
+}
+
+/// The keys that belong to one method only, with the method they belong to.
+const METHOD_KEYS: [(&str, Method); 3] = [
+    ("address", Method::EscposTcp),
+    ("dir", Method::File),
+    ("printer", Method::WindowsRaw),
+];
+
+fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, String> {
     let raw: RawPrinter = value
         .try_into()
         .map_err(|e: toml::de::Error| e.to_string().trim().to_string())?;
@@ -280,11 +347,22 @@ fn printer(value: toml::Value) -> Result<PrinterSettings, String> {
         ));
     }
     let method = method(&raw.method)?;
+    let given = [
+        raw.address.is_some(),
+        raw.dir.is_some(),
+        raw.printer.is_some(),
+    ];
+    for ((key, owner), given) in METHOD_KEYS.into_iter().zip(given) {
+        if given && owner != method {
+            return Err(format!(
+                "{key} is for method \"{}\", not \"{}\"",
+                owner.name(),
+                method.name()
+            ));
+        }
+    }
     let target = match method {
         Method::EscposTcp => {
-            if raw.dir.is_some() {
-                return Err("dir is for method \"file\"".into());
-            }
             let address = raw
                 .address
                 .ok_or("method \"escpos_tcp\" needs address = \"host:port\"")?;
@@ -295,13 +373,15 @@ fn printer(value: toml::Value) -> Result<PrinterSettings, String> {
             }
             Target::Tcp(address)
         }
-        Method::File => {
-            if raw.address.is_some() {
-                return Err("address is for method \"escpos_tcp\"".into());
-            }
-            Target::Dir(raw.dir.ok_or("method \"file\" needs dir = \"<folder>\"")?)
+        Method::File => Target::Dir(raw.dir.ok_or("method \"file\" needs dir = \"<folder>\"")?),
+        Method::WindowsRaw => {
+            let name = raw.printer.ok_or(
+                "method \"windows_raw\" needs printer = \"<the Windows printer's name>\"",
+            )?;
+            valid_windows_printer(&name)?;
+            Target::WindowsPrinter(name)
         }
-        Method::Windows => unreachable!("refused by method()"),
+        Method::WindowsDriver => unreachable!("refused by method()"),
     };
     let overrides = Overrides {
         chars_per_line: raw.chars_per_line,
@@ -312,6 +392,8 @@ fn printer(value: toml::Value) -> Result<PrinterSettings, String> {
         drawer: raw.drawer,
     };
     let caps = Capabilities::build(raw.base, &overrides)?;
+    // Last: the entry itself is right; does this build have its method?
+    method_available(method, platform)?;
     Ok(PrinterSettings {
         name: raw.name,
         method,

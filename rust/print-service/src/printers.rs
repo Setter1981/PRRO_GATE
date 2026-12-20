@@ -12,14 +12,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use print_contract::{reason, InlinePrinter, Method, PrinterStatus, State, SCHEMA_VERSION};
+use print_contract::{
+    reason, InlinePrinter, Method, Outcome, PrinterStatus, State, SystemPrinter, SCHEMA_VERSION,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, PrinterSettings, Settings, Target};
-use crate::device::{Device, DeviceError, EscposTcp, FileDir};
+use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, Unavailable};
 use crate::render::Refusal;
+use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::time::rfc3339;
 
 /// How many of a printer's last accepted jobs a repeated `job_id` is looked for in.
@@ -33,8 +36,8 @@ pub const MAX_INLINE_PRINTERS: usize = 32;
 pub enum JobStatus {
     /// In the queue, or being sent.
     Pending,
-    /// The device took the bytes.
-    Printed,
+    /// The device took the bytes (a print queue of the system: it took the whole job).
+    Printed(Handover),
     /// The device failed; not retried.
     Failed(DeviceError),
 }
@@ -169,7 +172,13 @@ impl Printer {
             match result {
                 Ok(Ok(())) => inner.state = State::Ready,
                 Ok(Err(e)) => {
-                    inner.state = State::Unreachable;
+                    // The device's own bound ran out (or an earlier look is still blocked):
+                    // the look did not finish, which is "unknown", not "unreachable".
+                    inner.state = if e.code == reason::DEVICE_TIMEOUT {
+                        State::Unknown
+                    } else {
+                        State::Unreachable
+                    };
                     inner.last_error = Some(e.to_string());
                     inner.last_error_at = Some(SystemTime::now());
                 }
@@ -179,12 +188,18 @@ impl Printer {
         self.status()
     }
 
-    fn finish(&self, job: Job, result: Result<(), DeviceError>, ms: u64) {
+    /// `wait` mode, after the job went into a print queue of the system: follow it there for at
+    /// most `wait` (see [`Device::follow`]).
+    pub async fn follow(&self, queue_job: u32, wait: Duration) -> (Outcome, Option<String>) {
+        self.device.follow(queue_job, wait).await
+    }
+
+    fn finish(&self, job: Job, result: Result<Handover, DeviceError>, ms: u64) {
         let now = SystemTime::now();
         {
             let mut inner = self.inner.lock().expect("printer state");
             match &result {
-                Ok(()) => {
+                Ok(_) => {
                     inner.state = State::Ready;
                     inner.last_printed_at = Some(now);
                 }
@@ -202,9 +217,14 @@ impl Printer {
         self.pending.fetch_sub(1, Ordering::SeqCst);
         let bytes = job.bytes.len();
         match result {
-            Ok(()) => {
+            Ok(Handover::Taken) => {
                 tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", bytes, ms, "job");
-                job.status.send_replace(JobStatus::Printed);
+                job.status.send_replace(JobStatus::Printed(Handover::Taken));
+            }
+            Ok(Handover::Queued(queue_job)) => {
+                tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", queue_job, bytes, ms, "job");
+                job.status
+                    .send_replace(JobStatus::Printed(Handover::Queued(queue_job)));
             }
             Err(e) => {
                 tracing::warn!(printer = %self.name, job_id = %job.id, outcome = "failed", reason = e.code, bytes, ms, "job");
@@ -228,7 +248,7 @@ async fn worker(p: Arc<Printer>, mut rx: mpsc::Receiver<Job>, mut stop: watch::R
             },
         };
         let started = Instant::now();
-        let result = p.device.print(&job.bytes).await;
+        let result = p.device.print(&job.id, &job.bytes).await;
         p.finish(job, result, started.elapsed().as_millis() as u64);
     }
     rx.close();
@@ -263,12 +283,20 @@ pub struct Registry {
     stopping: AtomicBool,
     stop_started: Mutex<Option<tokio::time::Instant>>,
     job_seq: AtomicU64,
+    /// The print system of this build (`windows_raw` printers and the system printer list).
+    spooler: Option<Arc<dyn Spooler>>,
+    system_reads: Arc<InFlight>,
 }
 
 impl Registry {
-    /// Build the printers of the settings and start their workers. Must run inside the Tokio
-    /// runtime.
+    /// Build the printers of the settings and start their workers, with this build's print
+    /// system ([`crate::spooler::system`]). Must run inside the Tokio runtime.
     pub fn start(settings: &Settings) -> Arc<Registry> {
+        Registry::start_with(settings, crate::spooler::system())
+    }
+
+    /// [`Registry::start`] with the given print system (`None`: a build without one).
+    pub fn start_with(settings: &Settings, spooler: Option<Arc<dyn Spooler>>) -> Arc<Registry> {
         let limits = Limits {
             max_wait: settings.max_wait,
             queue_len: settings.queue_len,
@@ -282,7 +310,7 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let (p, handle) = spawn_printer(ps, &limits, &stop_tx);
+                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, spooler.as_ref());
                 workers.push(handle);
                 p
             })
@@ -296,7 +324,23 @@ impl Registry {
             stopping: AtomicBool::new(false),
             stop_started: Mutex::new(None),
             job_seq: AtomicU64::new(0),
+            spooler,
+            system_reads: InFlight::new(READS_IN_FLIGHT),
         })
+    }
+
+    /// The printers the operating system knows, within `wait`; `Ok(None)` on a build without a
+    /// print system.
+    pub async fn system_printers(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<Vec<SystemPrinter>>, DeviceError> {
+        match &self.spooler {
+            None => Ok(None),
+            Some(s) => crate::spooler::system_printers(s, &self.system_reads, wait)
+                .await
+                .map(Some),
+        }
     }
 
     /// A printer by name (settings first, then the ones requests described).
@@ -358,7 +402,7 @@ impl Registry {
             target: Target::Tcp(d.address.clone()),
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx);
+        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None);
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -414,10 +458,22 @@ fn spawn_printer(
     ps: &PrinterSettings,
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
+    spooler: Option<&Arc<dyn Spooler>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
         Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
         Target::Dir(dir) => Arc::new(FileDir::new(dir.clone(), limits.write_timeout)),
+        Target::WindowsPrinter(name) => match spooler {
+            Some(s) => Arc::new(WindowsRaw::new(
+                name.clone(),
+                s.clone(),
+                limits.write_timeout,
+            )),
+            None => Arc::new(Unavailable::new(format!(
+                "method \"windows_raw\" works only on Windows: this build cannot reach the \
+                 Windows printer {name:?}"
+            ))),
+        },
     };
     let (tx, rx) = mpsc::channel(limits.queue_len);
     let p = Arc::new(Printer {
