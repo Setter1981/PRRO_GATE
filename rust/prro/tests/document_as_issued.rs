@@ -721,6 +721,14 @@ fn pay_rows(section: &ReportSection) -> Vec<(PayClass, String, i64)> {
         .collect()
 }
 
+/// The document view `printable::view` builds for `source`.
+async fn view_of(s: &Stand, source: PrintSource) -> Document {
+    printable::view(s.db(), s.app.db_secure(), FN, &source, at())
+        .await
+        .unwrap_or_else(|e| panic!("{source:?}: {e}"))
+        .0
+}
+
 async fn business_day(s: &Stand, id: [u8; 16]) -> NaiveDate {
     let ts: String =
         sqlx::query_scalar("SELECT business_ts FROM fiscal_documents WHERE document_id = ?")
@@ -741,16 +749,10 @@ async fn business_day(s: &Stand, id: [u8; 16]) -> NaiveDate {
 async fn the_period_report_across_the_change_keeps_each_rate_and_form_name_as_issued() {
     let s = stand_with(false).await;
     let t = across_the_change(&s).await;
-    let view = |source: PrintSource| async move {
-        printable::view(s.db(), s.app.db_secure(), FN, &source, at())
-            .await
-            .unwrap_or_else(|e| panic!("{source:?}: {e}"))
-            .0
-    };
-    let z1 = view(PrintSource::Stored(Selector::Id(t.z1))).await;
-    let z2 = view(PrintSource::Stored(Selector::Id(t.z2))).await;
+    let z1 = view_of(&s, PrintSource::Stored(Selector::Id(t.z1))).await;
+    let z2 = view_of(&s, PrintSource::Stored(Selector::Id(t.z2))).await;
     let (from, to) = (business_day(&s, t.z1).await, business_day(&s, t.z2).await);
-    let period = view(PrintSource::Period { from, to }).await;
+    let period = view_of(&s, PrintSource::Period { from, to }).await;
     let Document::PeriodReport { report, .. } = &period else {
         panic!("a period report: {period:?}")
     };
