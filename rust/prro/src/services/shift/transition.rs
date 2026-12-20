@@ -553,7 +553,13 @@ pub async fn apply_detached_shift_transition(
             to = to.as_str(),
         ));
     }
-    register_shift_tx(tx, fiscal_number, shift_id, "apply_detached_shift_transition").await?;
+    register_shift_tx(
+        tx,
+        fiscal_number,
+        shift_id,
+        "apply_detached_shift_transition",
+    )
+    .await?;
     if is_current_shift_tx(tx, fiscal_number, shift_id).await? {
         return Err(anyhow::anyhow!(
             "apply_detached_shift_transition({fiscal_number}): shift {shift_hex} is the \

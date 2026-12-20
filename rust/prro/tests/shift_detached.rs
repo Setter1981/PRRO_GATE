@@ -216,11 +216,10 @@ async fn snapshot(pool: &SqlitePool) -> Vec<String> {
             .map(|c| format!("quote(\"{c}\")"))
             .collect::<Vec<_>>()
             .join(" || '|' || ");
-        let mut rows: Vec<String> =
-            sqlx::query_scalar(&format!("SELECT {quoted} FROM \"{name}\""))
-                .fetch_all(pool)
-                .await
-                .unwrap();
+        let mut rows: Vec<String> = sqlx::query_scalar(&format!("SELECT {quoted} FROM \"{name}\""))
+            .fetch_all(pool)
+            .await
+            .unwrap();
         rows.sort();
         out.extend(rows.into_iter().map(|r| format!("{name} | {r}")));
     }
@@ -443,7 +442,9 @@ async fn seed_cash_sale(pool: &SqlitePool, shift: ShiftId, lnd: i64, kop: i64) {
     .bind(FN)
     .bind(DbShiftId(shift))
     .bind(lnd)
-    .bind(format!(r#"{{"payments":[{{"type_code":"0","sum_kop":{kop}}}]}}"#))
+    .bind(format!(
+        r#"{{"payments":[{{"type_code":"0","sum_kop":{kop}}}]}}"#
+    ))
     .bind(vec![0u8; 32])
     .execute(pool)
     .await
@@ -611,15 +612,32 @@ async fn assert_refused<T: std::fmt::Debug>(
     let err = result.expect_err("refused");
     let text = format!("{err:#}");
     assert!(text.contains(needle), "expected {needle:?} in: {text}");
-    assert_eq!(world(pool).await, before, "a refusal writes nothing: {text}");
+    assert_eq!(
+        world(pool).await,
+        before,
+        "a refusal writes nothing: {text}"
+    );
 }
 
 /// A register whose current shift `closing` is closing in the offline drain.
 async fn register_closing_in_drain() -> (tempfile::TempDir, SqlitePool, ShiftId) {
     let (dir, _path, pool) = fresh(&[FN, OTHER_FN]).await;
     let closing = ShiftId::new();
-    seed_shift(&pool, FN, closing, ShiftState::ClosingLocalPendingDrain, 1_000).await;
-    seed_node_state(&pool, FN, ShiftState::ClosingLocalPendingDrain, Some(closing)).await;
+    seed_shift(
+        &pool,
+        FN,
+        closing,
+        ShiftState::ClosingLocalPendingDrain,
+        1_000,
+    )
+    .await;
+    seed_node_state(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        Some(closing),
+    )
+    .await;
     (dir, pool, closing)
 }
 
@@ -654,7 +672,11 @@ async fn the_detaching_open_makes_the_new_shift_current_and_detaches_the_old() {
         projection(&pool, FN).await,
         ("CREATED".to_string(), Some(new.as_bytes().to_vec()))
     );
-    assert_eq!(shift_row(&pool, closing).await, old_row, "the old row is not written");
+    assert_eq!(
+        shift_row(&pool, closing).await,
+        old_row,
+        "the old row is not written"
+    );
     assert_eq!(detached(&pool, FN).await, vec![closing]);
 
     let audit: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
@@ -664,7 +686,8 @@ async fn the_detaching_open_makes_the_new_shift_current_and_detaches_the_old() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    let hex = |id: ShiftId| -> String { id.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    let hex =
+        |id: ShiftId| -> String { id.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
     assert_eq!(audit.len(), 1, "{audit:?}");
     let (entity_type, entity_id, severity, actor, payload) = &audit[0];
     assert_eq!(
@@ -760,8 +783,21 @@ async fn the_detaching_open_is_refused_for_a_shift_that_is_not_the_current_one()
 async fn the_detaching_open_is_refused_for_another_registers_shift() {
     let (_dir, pool, _closing) = register_closing_in_drain().await;
     let foreign = ShiftId::new();
-    seed_shift(&pool, OTHER_FN, foreign, ShiftState::ClosingLocalPendingDrain, 0).await;
-    seed_node_state(&pool, OTHER_FN, ShiftState::ClosingLocalPendingDrain, Some(foreign)).await;
+    seed_shift(
+        &pool,
+        OTHER_FN,
+        foreign,
+        ShiftState::ClosingLocalPendingDrain,
+        0,
+    )
+    .await;
+    seed_node_state(
+        &pool,
+        OTHER_FN,
+        ShiftState::ClosingLocalPendingDrain,
+        Some(foreign),
+    )
+    .await;
     let before = world(&pool).await;
     assert_refused(
         &pool,
@@ -918,10 +954,7 @@ async fn detached_edge_14_and_the_release_back_move_the_row_only() {
 async fn every_detached_function_refuses_the_current_shift() {
     let (_dir, pool, closing) = register_closing_in_drain().await;
     let before = world(&pool).await;
-    for to in [
-        ShiftState::Closed,
-        ShiftState::RequiresManualReconciliation,
-    ] {
+    for to in [ShiftState::Closed, ShiftState::RequiresManualReconciliation] {
         assert_refused(
             &pool,
             &before,
@@ -1137,7 +1170,12 @@ async fn drive(
 #[tokio::test]
 async fn invariant_scan_on_a_ledger_with_a_detached_shift_today() {
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("scan.db").display().to_string().replace('\\', "/");
+    let db = dir
+        .path()
+        .join("scan.db")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     let toml = format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
          secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\n\
@@ -1240,7 +1278,11 @@ async fn invariant_scan_on_a_ledger_with_a_detached_shift_today() {
 
     let at_the_offline_z = prro::db::invariant_scan::scan(app.db()).await.unwrap();
     eprintln!("TRACE scan at the offline Z: {at_the_offline_z:?}");
-    assert_eq!(at_the_offline_z, vec![], "the write path's own ledger is clean");
+    assert_eq!(
+        at_the_offline_z,
+        vec![],
+        "the write path's own ledger is clean"
+    );
 
     let new = ShiftId::new();
     with_immediate(app.db(), move |tx| {

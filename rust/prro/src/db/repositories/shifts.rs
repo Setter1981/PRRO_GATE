@@ -199,7 +199,14 @@ pub async fn release_detached_from_manual_reconciliation_tx(
 }
 
 /// The columns of a [`ShiftRow`], in its order, as a runtime-bound query decodes them.
-type ShiftRowColumns = (DbShiftId, String, Option<i64>, DbShiftState, i64, DbCashierId);
+type ShiftRowColumns = (
+    DbShiftId,
+    String,
+    Option<i64>,
+    DbShiftState,
+    i64,
+    DbCashierId,
+);
 
 /// The register's DETACHED shifts (design "a new shift during a long outage", slice 1): its rows
 /// in `CLOSING_LOCAL_PENDING_DRAIN` or `REQUIRES_MANUAL_RECONCILIATION` whose id is not
