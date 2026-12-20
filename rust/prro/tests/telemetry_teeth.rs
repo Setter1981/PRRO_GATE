@@ -1890,6 +1890,45 @@ async fn consent_on_before_the_process_started_counts_from_the_start() {
     );
 }
 
+/// A gateway of before forgot nothing when consent was switched off: its last period end stays
+/// in a database whose consent is off. Switching consent on forgets it, so the first period is
+/// not booked from that old end.
+#[tokio::test]
+async fn switching_consent_on_forgets_a_period_end_an_older_gateway_left() {
+    let g = gateway(Some("http://127.0.0.1:9"), "", at(0, 0, 0)).await;
+    let q = g.handle.queue_dir.clone();
+    for (key, value) in [
+        (prro::telemetry::META_PERIOD_FROM, "2026-11-01T00:00:00Z"),
+        (prro::telemetry::META_CONSENT_ON_AT, "2026-11-01T00:00:00Z"),
+    ] {
+        store::meta_set(&g.main, key, value).await.unwrap();
+    }
+    assert_eq!(consent::level(&g.main).await.unwrap(), 0);
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    for key in [
+        prro::telemetry::META_PERIOD_FROM,
+        prro::telemetry::META_CONSENT_ON_AT,
+    ] {
+        assert_eq!(store::meta_get(&g.main, key).await.unwrap(), None, "{key}");
+    }
+    // From 1 to 2 (the same episode): nothing is forgotten.
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        "2026-12-09T01:00:00Z",
+    )
+    .await
+    .unwrap();
+    consent::set_level(&g.main, 2, true, &q, "t").await.unwrap();
+    assert_eq!(
+        store::meta_get(&g.main, prro::telemetry::META_PERIOD_FROM)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2026-12-09T01:00:00Z")
+    );
+}
+
 // ── the offline codes: received and spent, per register and period ──────────────────────────
 
 /// A register's offline codes in the period: those the tax service gave that were stored, those

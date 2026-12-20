@@ -680,6 +680,24 @@ mod tests {
                 "{package}"
             );
         }
+        // A path that begins at the registry; one without a package folder is not a
+        // dependency's path; neither is one whose `registry/src/` is part of a longer name.
+        assert_eq!(
+            dependency_relative("registry/src/i-1/serde-1.0.200/src/de.rs:7")
+                .as_deref(),
+            Some("serde/src/de.rs:7")
+        );
+        for not_a_dependency in [
+            "/c/registry/src/i-1//src/x.rs:1",
+            "/c/registry/src/i-1/serde-1.0.200/",
+            "/c/myregistry/src/i-1/serde-1.0.200/src/de.rs:7",
+        ] {
+            assert_eq!(
+                dependency_relative(not_a_dependency),
+                None,
+                "{not_a_dependency}"
+            );
+        }
         for ours in [
             "prro/src/telemetry/crash.rs:88",
             "prro/src/runtime/registry_reload.rs:150",
