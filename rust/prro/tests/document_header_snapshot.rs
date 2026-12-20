@@ -538,3 +538,457 @@ async fn a_document_keeps_the_tax_letters_it_was_issued_under() {
         )))
     );
 }
+
+// ── the never-left re-issue (`inline::reissue_never_left`) ──────────────────────
+
+/// An ONLINE sale whose send provably never left — `NoResponse{LocalHandshakeFailure}`, minted
+/// by a REAL gRPC channel to a relay that accepts TCP and closes it, the connection probe forced
+/// to pass so the failure hits the send itself: the original goes `SENDING → ABORTED`, the
+/// register goes offline, and the same request is re-issued offline under its derived request id
+/// (`fiscal_documents::reissue_request_id`), the lazy offline-session BEGIN minted on the way.
+/// The rig is the one of the never-left tests of `tests/auto_offline_entry.rs`, rebuilt here
+/// (that file is not touched); the write path is the real `InlineWritePath`.
+mod never_left {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use prro::app::App;
+    use prro::config::AppConfig;
+    use prro::db::invariant_scan::{documents_without_header_snapshot, scan};
+    use prro::db::models::enums::{DocState, FiscalMode, NodeMode, Protocol, ShiftState};
+    use prro::db::models::ids::RequestId;
+    use prro::db::repositories::ingress_inbox::{
+        self as inbox, InboxInsertOutcome, InboxRow, NewInboxEntry,
+    };
+    use prro::db::repositories::{
+        document_header_snapshots, fiscal_documents, fiscal_number_config as fn_cfg,
+        operators as ops_repo,
+    };
+    use prro::runtime::bindings::BindingsRegistry;
+    use prro::runtime::coding::Coding;
+    use prro::runtime::ingress::convert::convert_to_signer_payload;
+    use prro::runtime::ingress::dto::CanonicalCommand;
+    use prro::runtime::ingress::inline_binding::InlineWritePath;
+    use prro::runtime::ingress::replay::{resolve_replay, ReplayResolution};
+    use prro::runtime::ingress::seam::WritePathEntry;
+    use prro::services::offline_sync::auto_entry::DpsReachability;
+    use prro::services::print_view::Selector;
+    use prro::services::printable::{self, PrintSource};
+    use prro::services::time_budget::FixedClock;
+    use prro::transports::dps::channel::DpsChannel;
+    use prro::transports::dps::dto::{
+        CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+    };
+    use prro::transports::dps::{DpsError, GrpcDpsChannel, RawSendObservation};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use sqlx::SqlitePool;
+
+    use crate::common::{ack, StubDpsChannel};
+    use crate::console_stand::FixtureLoader;
+
+    const FN: &str = "4000000058";
+    const CASHIER: &str = "1111111111";
+    const DRIVER: &str = "drv-test";
+    /// The business time of the requests; the write path's clock is half an hour later.
+    const OPEN_TS: &str = "2026-07-07T12:00:00Z";
+    const CLOCK: &str = "2026-07-07T12:30:00Z";
+    const TOTAL_KOP: i64 = 15000;
+
+    /// The connection probe, forced to pass: the failure hits the send itself.
+    struct Up;
+
+    #[async_trait]
+    impl DpsReachability for Up {
+        async fn reachable(&self, _timeout: Duration) -> bool {
+            true
+        }
+    }
+
+    /// The shift opens through the stub; once `cut`, every send goes through `wire`.
+    struct Link {
+        stub: Arc<StubDpsChannel>,
+        wire: GrpcDpsChannel,
+        cut: AtomicBool,
+    }
+
+    impl Link {
+        fn is_cut(&self) -> bool {
+            self.cut.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl DpsChannel for Link {
+        async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            if self.is_cut() {
+                self.wire.send_chk(e).await
+            } else {
+                self.stub.send_chk(e).await
+            }
+        }
+        async fn send_chk_observed(
+            &self,
+            e: CheckEnvelope,
+        ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+            if self.is_cut() {
+                self.wire.send_chk_observed(e).await
+            } else {
+                self.stub.send_chk_observed(e).await
+            }
+        }
+        async fn last_chk(&self, s: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+            self.stub.last_chk(s).await
+        }
+        async fn ping(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            self.stub.ping(e).await
+        }
+        async fn status_rro(&self, s: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+            self.stub.status_rro(s).await
+        }
+        async fn info_rro(&self, s: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+            self.stub.info_rro(s).await
+        }
+        async fn ask_offline_codes(
+            &self,
+            e: CheckEnvelope,
+        ) -> Result<OfflineCodesResponse, DpsError> {
+            self.stub.ask_offline_codes(e).await
+        }
+    }
+
+    /// A relay that accepts every TCP connection and closes it at once: not one byte of a
+    /// request is written.
+    async fn accept_and_close_relay() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        app: App,
+        wp: Arc<dyn WritePathEntry>,
+        link: Arc<Link>,
+    }
+
+    /// A booted register with the default tax table, its shift opened online through the stub,
+    /// offline codes in its pool; the link not cut yet.
+    async fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("never_left.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = AppConfig::from_toml(&format!(
+            r#"
+app_name = "prro"
+version = "0.1.0"
+
+[database]
+db_path = "{db}"
+secure_db_path = "{db}_secure"
+
+[admin_ui]
+enabled = false
+listen = "127.0.0.1:8445"
+"#
+        ))
+        .expect("config");
+        let app = App::boot(cfg).await.expect("boot");
+        fn_cfg::insert(
+            app.db(),
+            &fn_cfg::NewFnConfig {
+                fiscal_number: FN.into(),
+                tax_number: "12345678".into(),
+                vat_payer_inn: None,
+                fiscal_mode: FiscalMode::Test,
+                org_name: Some("ТОВ «ВИГАДАНА КРАМНИЦЯ»".into()),
+                point_name: Some("Магазин «Приклад»".into()),
+                org_address: Some("м. Умовне, вул. Вигадана, буд. 1".into()),
+                tsp_enabled: false,
+                offline_enabled: true,
+                national_check_enabled: false,
+                min_offline_codes: 0,
+                max_offline_codes: 0,
+            },
+        )
+        .await
+        .expect("register");
+        prro::runtime::bootstrap::bootstrap_fn_defaults(app.db_secure(), FN)
+            .await
+            .expect("default tax groups and payment forms");
+        ops_repo::insert(
+            app.db_secure(),
+            &ops_repo::NewOperator {
+                operator_id: CASHIER.into(),
+                fiscal_number: FN.into(),
+                name: "Олена Основна".into(),
+                key_path: "/keys/cashier.jks".into(),
+                key_pass_enc: Coding::encode(b"secret").expect("encode"),
+            },
+        )
+        .await
+        .expect("cashier");
+        sqlx::query(
+            "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+             next_lnd, backend_profile_id, transport_profile_id) \
+             VALUES (?, ?, ?, NULL, 1, 'b', 't')",
+        )
+        .bind(FN)
+        .bind(NodeMode::Online.as_str())
+        .bind(ShiftState::Closed.as_str())
+        .execute(app.db())
+        .await
+        .expect("node_state");
+
+        let relay = accept_and_close_relay().await;
+        let stub = Arc::new(
+            StubDpsChannel::with_queue(vec![Ok(ack("DPS-SFN-OPEN"))]).with_last_chk_queue(vec![
+                Ok(CheckAck {
+                    id: "DPS-SFN-OPEN".into(),
+                    id_sign: vec![],
+                    data_sign: vec![0xDE; 64],
+                }),
+            ]),
+        );
+        let link = Arc::new(Link {
+            stub,
+            wire: GrpcDpsChannel::connect_lazy(&format!("https://{relay}"), Duration::from_secs(5))
+                .expect("the wire"),
+            cut: AtomicBool::new(false),
+        });
+        let registry =
+            BindingsRegistry::build_from_db(app.db_secure(), app.db(), link.clone(), &FixtureLoader)
+                .await
+                .expect("registry");
+        let wp: Arc<dyn WritePathEntry> = Arc::new(
+            InlineWritePath::new_with_clock(
+                app.clone(),
+                Arc::new(registry),
+                Arc::new(FixedClock::from_rfc3339(CLOCK)),
+            )
+            .with_reachability(Arc::new(Up)),
+        );
+        let opened = wp
+            .fiscalize(&insert(app.db(), entry("SHIFT_OPEN", r#"{"opening_sum_kop":0}"#, "idem-hs-OPEN", None)).await)
+            .await
+            .expect("online SHIFT_OPEN");
+        assert_eq!(opened.document_state, DocState::Ack);
+        let codes: Vec<String> = (0..5).map(|i| format!("HS-CODE-{i}")).collect();
+        prro::admin::seed_dps_offline_codes(app.db(), FN, &codes)
+            .await
+            .expect("offline codes");
+        Rig {
+            _dir: dir,
+            app,
+            wp,
+            link,
+        }
+    }
+
+    fn entry(op: &str, payload: &str, idem: &str, total: Option<i64>) -> NewInboxEntry {
+        NewInboxEntry {
+            request_id: *RequestId::new().as_bytes(),
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: op.into(),
+            idempotency_key: idem.into(),
+            payload_json: payload.into(),
+            payload_sha256_canonical: Sha256::digest(payload.as_bytes()).into(),
+            correlation_id: None,
+            signed_by_cashier_id: Some(CASHIER.into()),
+            driver_id: Some(DRIVER.into()),
+            business_ts: Some(OPEN_TS.into()),
+            total_sum_kop: total,
+        }
+    }
+
+    async fn insert(pool: &SqlitePool, e: NewInboxEntry) -> InboxRow {
+        match inbox::insert(pool, &e).await.unwrap() {
+            InboxInsertOutcome::Created(row) => row,
+            other => panic!("expected a fresh inbox row, got {other:?}"),
+        }
+    }
+
+    async fn count(pool: &SqlitePool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn print(r: &Rig, id: [u8; 16]) -> printable::PrintBlock {
+        printable::build(
+            r.app.db(),
+            r.app.db_secure(),
+            FN,
+            &PrintSource::Stored(Selector::Id(id)),
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the re-issue prints: {e}"))
+    }
+
+    type Row = (String, String, Vec<u8>, Vec<u8>, Option<i64>);
+
+    /// `(doc_type, state, request_id, document_id, header_snapshot_id)` of every document of
+    /// the register, by local number.
+    async fn documents(pool: &SqlitePool) -> Vec<Row> {
+        sqlx::query_as(
+            "SELECT doc_type, state, request_id, document_id, header_snapshot_id \
+             FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+        )
+        .bind(FN)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reissue_of_a_send_that_never_left_keeps_its_header_and_letters() {
+        let r = rig().await;
+        let pool = r.app.db();
+        let secure = r.app.db_secure();
+        // The sale as the ingress converts it: one line in group 1 (А, VAT 20 %), cash.
+        let cmd: CanonicalCommand = serde_json::from_value(json!({
+            "schema_version": "1.0",
+            "fiscal_number": FN,
+            "command_type": "SELL",
+            "idempotency_key": "idem-hs-1",
+            "cashier_id": CASHIER,
+            "department": null,
+            "return_check_number": null,
+            "payload": {
+                "direction": "SALE",
+                "goods": [{"name": "Хліб житній", "quantity_milli": 1000,
+                           "price_kopecks": TOTAL_KOP, "tax_group_1": 1, "tax_group_2": 0,
+                           "article_code": 101}],
+                "payments": [{"type": "CASH", "amount_kopecks": TOTAL_KOP}],
+                "totals": {"sale_kopecks": TOTAL_KOP, "return_kopecks": 0},
+            }
+        }))
+        .expect("the command parses");
+        let converted = convert_to_signer_payload(&cmd, FN, pool, secure)
+            .await
+            .expect("converted");
+        let sale_entry = || entry("SELL", &converted.payload_json, "idem-hs-1", Some(TOTAL_KOP));
+        let sale = insert(pool, sale_entry()).await;
+
+        // The send never leaves: aborted, and the same request issued offline.
+        r.link.cut.store(true, Ordering::SeqCst);
+        let outcome = r.wp.fiscalize(&sale).await.expect("re-issued offline");
+        assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+        let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+
+        // 1. Every document row the run left behind names a header of its own register, and
+        //    the ones stage_acquire minted carry the register's letters.
+        let docs = documents(pool).await;
+        let shape: Vec<(&str, &str)> = docs
+            .iter()
+            .map(|(t, s, ..)| (t.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("SHIFT_OPEN", "ACK"),
+                ("SELL", "ABORTED"),
+                ("OFFLINE_SESSION_BEGIN", "OFFLINE_LOCAL_ACK"),
+                ("SELL", "OFFLINE_LOCAL_ACK"),
+            ],
+            "{docs:?}"
+        );
+        assert_eq!(docs[1].2, sale.request_id.to_vec(), "the original");
+        assert_eq!(docs[3].2, derived.to_vec(), "the re-issue, under the derived id");
+        assert_eq!(
+            documents_without_header_snapshot(pool).await.unwrap(),
+            vec![]
+        );
+        assert_eq!(scan(pool).await.unwrap(), vec![]);
+        for (doc_type, state, _, _, header) in &docs {
+            let id = header.unwrap_or_else(|| panic!("{doc_type} {state}: no header"));
+            let stored = document_header_snapshots::get(pool, id)
+                .await
+                .expect("the header row");
+            assert_eq!(stored.fiscal_number, FN, "{doc_type} {state}");
+            assert_eq!(
+                stored.header.org_name.as_deref(),
+                Some("ТОВ «ВИГАДАНА КРАМНИЦЯ»"),
+                "{doc_type} {state}"
+            );
+            assert_eq!(
+                stored
+                    .header
+                    .letters
+                    .as_ref()
+                    .and_then(|l| l.get(&1))
+                    .map(String::as_str),
+                Some("А"),
+                "{doc_type} {state}: the letters recorded"
+            );
+        }
+
+        // 2. The shop's header and the letter of the sale's group changed: the re-issue
+        //    reprints as issued.
+        let reissue: [u8; 16] = docs[3].3.clone().try_into().expect("a 16-byte id");
+        let before = print(&r, reissue).await;
+        assert!(
+            before.issued_offline
+                && before.lines.iter().any(|l| l.contains("ТОВ «ВИГАДАНА КРАМНИЦЯ»"))
+                && before.lines.iter().any(|l| l.contains("ПДВ А=20.00%")),
+            "{:#?}",
+            before.lines
+        );
+        fn_cfg::update_org_metadata(
+            pool,
+            FN,
+            Some("ТОВ «НОВА ВИГАДАНА НАЗВА»"),
+            Some("Кіоск «Інший»"),
+            Some("м. Умовне, вул. Нова, буд. 2"),
+        )
+        .await
+        .expect("the shop's data");
+        sqlx::query("UPDATE tax_groups SET letter = 'Л' WHERE fn = ? AND tx_num = 1")
+            .bind(FN)
+            .execute(secure)
+            .await
+            .expect("the letter changed by hand");
+        assert_eq!(print(&r, reissue).await, before, "the re-issue as issued");
+
+        // 3. A replay of the ORIGINAL request answers the re-issue, minting nothing.
+        let (documents_before, snapshots_before) = (
+            count(pool, "fiscal_documents").await,
+            count(pool, "document_header_snapshots").await,
+        );
+        let replayed = match inbox::insert(pool, &sale_entry()).await.unwrap() {
+            InboxInsertOutcome::Replay(row) => resolve_replay(&row, pool).await.unwrap(),
+            other => panic!("expected a replay, got {other:?}"),
+        };
+        match replayed {
+            ReplayResolution::Completed(answer) => {
+                assert!(answer.issued_offline, "{answer:?}");
+                assert_eq!(
+                    printable::document_id_from_hex(&answer.document_id),
+                    Some(reissue),
+                    "the answer is the re-issue"
+                );
+            }
+            other => panic!("the replay must answer the re-issue, got {other:?}"),
+        }
+        assert_eq!(count(pool, "fiscal_documents").await, documents_before);
+        assert_eq!(
+            count(pool, "document_header_snapshots").await,
+            snapshots_before
+        );
+    }
+}
