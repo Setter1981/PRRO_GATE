@@ -11,9 +11,10 @@
 //!   - for each limit (24 h online and offline, 36 h and 168 h offline): a service cash-in, a
 //!     service cash-out, the cash advance to a card (and, as before, a sale and a return) are
 //!     refused with THAT limit's code — row-less, before anything is minted: no document, no
-//!     local number, no offline code, no session BEGIN, nothing sent; the inbox row is left NEW,
-//!     a retryable refusal, and the same request sent again through the ingress is answered as a
-//!     sale's is (idempotency unchanged);
+//!     local number, no offline code, no session BEGIN, nothing sent; the refusal created
+//!     nothing, so it frees the request's key (its inbox row released, PRRO_GATE-91d), and the
+//!     same request sent again through the ingress is refused again with the same code, as a
+//!     sale's is;
 //!   - the Z is accepted past each limit — offline it is the session's first document, so its
 //!     lazy BEGIN passes the same gate; a SHIFT_CLOSE is accepted past 24 h;
 //!   - SHIFT_OPEN keeps its own rules: after the Z of a shift opened 24 h ago (the clock the gate
@@ -259,12 +260,27 @@ async fn ledger(pool: &SqlitePool, dps: &StubDpsChannel) -> Ledger {
     }
 }
 
-async fn inbox_status(pool: &SqlitePool, request_id: &[u8; 16]) -> String {
-    sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE request_id = ?")
+/// How many inbox rows `request_id` has (0 once a refusal released it).
+async fn inbox_rows(pool: &SqlitePool, request_id: &[u8; 16]) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox WHERE request_id = ?")
         .bind(request_id.as_slice())
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+/// The Info rows that record the release of `request_id`'s inbox row with the refusal `code`.
+async fn releases_of(pool: &SqlitePool, request_id: &[u8; 16], code: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'INGRESS_NEW_ROW_RELEASED' \
+         AND severity = 'INFO' AND entity_id = lower(hex(?)) \
+         AND json_extract(event_payload_json, '$.code') = ?",
+    )
+    .bind(request_id.as_slice())
+    .bind(code)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn docs_of_request(pool: &SqlitePool, request_id: &[u8; 16]) -> i64 {
@@ -415,8 +431,9 @@ const NOT_THE_CLOSE: &[(&str, &str, Option<i64>)] = &[
 ];
 
 /// Every document of [`NOT_THE_CLOSE`] is refused with `code`, row-less: no document (for it or
-/// a lazy BEGIN), no local number, no offline code, no session, nothing sent; the inbox row stays
-/// NEW (a retryable refusal, not terminalised — as a sale's).
+/// a lazy BEGIN), no local number, no offline code, no session, nothing sent; the refusal created
+/// nothing, so its inbox row is released, once, with an Info row naming the code (a retryable
+/// refusal, not terminalised — as a sale's; PRRO_GATE-91d).
 async fn every_document_but_the_close_is_refused(rig: &Rig, code: &str, tag: &str) {
     for (op, payload, total) in NOT_THE_CLOSE {
         let before = ledger(rig.app.db(), &rig.dps).await;
@@ -435,9 +452,13 @@ async fn every_document_but_the_close_is_refused(rig: &Rig, code: &str, tag: &st
         );
         assert_eq!(docs_of_request(rig.app.db(), &request_id).await, 0, "{op}");
         assert_eq!(
-            inbox_status(rig.app.db(), &request_id).await,
-            "NEW",
-            "{op}: a retryable refusal, the inbox row not terminalised"
+            (
+                inbox_rows(rig.app.db(), &request_id).await,
+                releases_of(rig.app.db(), &request_id, code).await
+            ),
+            (0, 1),
+            "{op}: a retryable refusal frees its key — (the request's inbox rows, the Info rows \
+             of its release)"
         );
     }
 }
@@ -614,10 +635,11 @@ async fn through_the_ingress(rig: &Rig, cmd: &CanonicalCommand) -> (u16, String)
     }
 }
 
-/// Idempotency unchanged — a service cash-in past 24 h is answered exactly as a sale is: through
-/// the ingress, 503 with the limit's code; the SAME request (the same idempotency key) sent again
-/// is answered from its inbox row (`202 IN_PROGRESS` — a retryable refusal leaves the row `NEW`,
-/// the inbox reaper ends it later), never attempted a second time; nothing is ever minted.
+/// A service cash-in past 24 h is answered exactly as a sale is: through the ingress, 503 with
+/// the limit's code; the refusal created nothing, so it freed the request's key
+/// (PRRO_GATE-91d) and the SAME request (the same idempotency key) sent again is a first request
+/// — refused again with the same 503 while the limit stands, never `202 IN_PROGRESS`; nothing is
+/// ever minted and no inbox row is left behind.
 #[tokio::test]
 async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() {
     let rig = opened_shift("", CLOCK_PAST_24H, &["DPS-OPEN"]).await;
@@ -648,17 +670,26 @@ async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() 
         let again = through_the_ingress(&rig, cmd).await;
         answers.push((first, again));
     }
-    let refused_then_pending = (
+    let refused_twice = (
         (503, SHIFT_24H.to_string()),
-        (202, "IN_PROGRESS".to_string()),
+        (503, SHIFT_24H.to_string()),
     );
-    assert_eq!(answers[0], refused_then_pending, "the service cash-in");
-    assert_eq!(answers[1], refused_then_pending, "the sale");
+    assert_eq!(answers[0], refused_twice, "the service cash-in");
+    assert_eq!(answers[1], refused_twice, "the sale");
     assert_eq!(
         ledger(rig.app.db(), &rig.dps).await,
         before,
         "nothing minted, numbered, drawn or sent"
     );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? \
+         AND idempotency_key IN ('idem-oz-24-IN-twice', 'idem-oz-24-SELL-twice')",
+    )
+    .bind(FN)
+    .fetch_one(rig.app.db())
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "no inbox row is left behind by the refusals");
 }
 
 // ─── 36 h ─────────────────────────────────────────────────────────────────────

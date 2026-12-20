@@ -11,10 +11,13 @@
 //!
 //! It owns NOTHING beyond the wiring: the inbox-terminalise obligation, the
 //! lease CAS, and the fail-safe replay semantics all live in `inline::run`
-//! (audited in the A2.4 Phase-1 arm-table).
+//! (audited in the A2.4 Phase-1 arm-table). The one thing it adds is WHERE the
+//! release of a refused request's still-`NEW` row runs (PRRO_GATE-91d): at the end
+//! of the detached task, for every refusal (`fiscalize_attached`).
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::app::App;
 use crate::db::repositories::ingress_inbox::InboxRow;
@@ -177,18 +180,48 @@ impl WritePathEntry for InlineWritePath {
 }
 
 impl InlineWritePath {
-    /// The write path itself, run by [`WritePathEntry::fiscalize`] in a detached task.
+    /// The write path itself, run by [`WritePathEntry::fiscalize`] in a detached task — and the
+    /// ONE place a refusal that created nothing frees the request's key
+    /// ([`inline::release_refused_request`], PRRO_GATE-91d): every `Err` of the request, the
+    /// binding's own before [`inline::run`] included, releases the inbox row if it is still `NEW`
+    /// (guarded; a terminalised or leased row is kept), so the same request sent again is a first
+    /// request. Inside the detached task, so a client who hung up leaves no `NEW` row behind
+    /// either. A cancelled task (the runtime shutting down) or a panic never gets here: the boot
+    /// reaper keeps that case. The release runs under the register's write lease, taken FIRST
+    /// and held across the whole request.
     async fn fiscalize_attached(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
+        // ONE registry for the whole request: the signer, the channel and the address all
+        // come from the registry in force when the request arrived, even if another one is
+        // published while it runs (or while it waits for the lease below).
+        let registry = self.registry.current();
+        // Establish the per-FN single-writer lease and hold it across the ENTIRE fiscalize
+        // and the release of a refusal (invariant #2; the A4 forward contract on
+        // `acquire_fn_gate`). The gate is a `tokio::sync::Mutex`, held OUTSIDE every
+        // `with_immediate` write-tx (invariant #1). `inline::run` establishes the inbox lease
+        // (NEW→PROCESSING) and owns the inbox-terminalise obligation + the fail-safe replay
+        // semantics (audited in the A2.4 Phase-1 arm-table).
+        let gate = self.app.acquire_fn_gate(&row.fiscal_number).await;
+        let outcome = self.fiscalize_leased(row, &registry, &gate).await;
+        if let Err(refusal) = &outcome {
+            inline::release_refused_request(self.app.db(), row, refusal).await;
+        }
+        outcome
+    }
+
+    /// [`Self::fiscalize_attached`]'s request over `registry`, under the register's write
+    /// lease `gate`.
+    async fn fiscalize_leased(
+        &self,
+        row: &InboxRow,
+        registry: &BindingsRegistry,
+        gate: &OwnedMutexGuard<()>,
+    ) -> Result<FiscalOutcome, FiscalError> {
         let fn_id = row.fiscal_number.as_str();
         // Resolve the per-FN binding (DPS channel + signing context) from the
         // boot-built registry.  A registered RestHttp listener exists ONLY for
         // an FN present in the registry (`bind_rest_ingress` cross-checks
         // `fiscal_number_config`), so a miss here is a structural boot/registry
         // breach → 500 (defensive; unreachable on a healthy boot).
-        // ONE registry for the whole request: the signer, the channel and the address all
-        // come from the registry in force when the request arrived, even if another one is
-        // published while it runs.
-        let registry = self.registry.current();
         let binding = registry.get(fn_id).ok_or(FiscalError::Internal {
             request_id: row.request_id,
             code: codes::MISSING_PROFILE_BINDING,
@@ -202,13 +235,6 @@ impl InlineWritePath {
                 // → a signing-setup breach, distinct from a missing binding.
                 code: codes::SIGN_INTERNAL,
             })?;
-        // Establish the per-FN single-writer lease and hold it across the ENTIRE
-        // fiscalize (invariant #2; the A4 forward contract on `acquire_fn_gate`).
-        // The gate is a `tokio::sync::Mutex`, held OUTSIDE every `with_immediate`
-        // write-tx (invariant #1).  `inline::run` establishes the inbox lease
-        // (NEW→PROCESSING) and owns the inbox-terminalise obligation + the
-        // fail-safe replay semantics (audited in the A2.4 Phase-1 arm-table).
-        let gate = self.app.acquire_fn_gate(fn_id).await;
         // T3 (RULING 3.3/3.6) — the time-budget policy: the injected clock +
         // the per-budget enforcement toggles from config. Read fresh per call so
         // a config hot-reload (future) takes effect without a rebind.
@@ -219,7 +245,7 @@ impl InlineWritePath {
             self.app.config().offline.enforcement_toggles(),
         )
         .with_lifted_limits(self.app.config().offline.lifted_limits());
-        let own_probe = self.endpoint_probe(&registry, fn_id);
+        let own_probe = self.endpoint_probe(registry, fn_id);
         let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
             Some(injected) => Some(injected),
             None => own_probe
@@ -301,7 +327,7 @@ impl InlineWritePath {
             binding.dps.as_ref(),
             sign_ctx,
             &fn_sign,
-            &gate,
+            gate,
             row,
             budget_gate,
         )
