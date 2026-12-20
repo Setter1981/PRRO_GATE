@@ -426,8 +426,16 @@ function Get-GatewayNotYet($settings) {
     $url = "http://127.0.0.1:$($settings.port)/v1/status/$($settings.fn_gateway)"
     try { Invoke-RestMethod -Uri $url -TimeoutSec 3 | Out-Null; return $null }
     catch {
-        if (($null -eq $_.Exception.Response) -or ([int]$_.Exception.Response.StatusCode -ne 503)) { return $null }
-        if ([string]$_.ErrorDetails.Message -match '"error_code"\s*:\s*"(GATEWAY_STARTING|GATEWAY_UPDATING)"') { return $Matches[1] }
+        # У ошибки без ответа сервера (никто не слушает, порт держит чужая программа) в
+        # PowerShell 7 свойства Response нет вовсе, а строгий режим чтение такого свойства
+        # превращает в ошибку: сначала спросить, есть ли оно.
+        $failure = $_
+        $response = $null
+        if ($failure.Exception.PSObject.Properties['Response']) { $response = $failure.Exception.Response }
+        if (($null -eq $response) -or ([int]$response.StatusCode -ne 503)) { return $null }
+        $body = ''
+        if ($failure.ErrorDetails -and $failure.ErrorDetails.Message) { $body = [string]$failure.ErrorDetails.Message }
+        if ($body -match '"error_code"\s*:\s*"(GATEWAY_STARTING|GATEWAY_UPDATING)"') { return $Matches[1] }
         return $null
     }
 }
