@@ -182,6 +182,9 @@ async fn the_plain_transition_and_the_senior_close_pulse_too() {
     .unwrap();
     assert!(moved);
     assert!(!pulsed(&mut quiet).await, "transition(.., Closing)");
+    // (One shift open at a time per register: this one is closed before the next.)
+    move_shift(&pool, other, ShiftState::Closing, ShiftState::Closed).await;
+    assert!(pulsed(&mut quiet).await);
 
     // The senior cashier's close of an OPENED shift: refused for a cashier the register does
     // not know (nothing closed, no pulse), applied for one it knows (a pulse).
