@@ -26,7 +26,7 @@ use crate::services::time_budget::{
 /// An offline session passed 36 h while that limit is lifted. Entity: the session
 /// (`offline_session`, its id in hex) — one row per session.
 pub const EVENT_SESSION_36H_PASSED: &str = "OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED";
-/// A register's offline time this calendar month (UTC) passed 168 h while that limit is lifted.
+/// A register's offline time this calendar month (Kyiv) passed 168 h while that limit is lifted.
 /// Entity: the register (`fn`); the month in the payload (`"month": "YYYY-MM"`) — one row per
 /// register and month.
 pub const EVENT_MONTH_168H_PASSED: &str = "OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED";
@@ -74,9 +74,12 @@ pub fn doctor_line(
     }
 }
 
-/// The "YYYY-MM" (UTC) of the calendar month the 168 h budget counts at `now`.
+/// The "YYYY-MM" of the calendar month the 168 h budget counts at `now` — the Kyiv calendar
+/// month, as `time_budget` counts it.
 pub fn month_key(now: DateTime<Utc>) -> String {
-    now.format("%Y-%m").to_string()
+    now.with_timezone(&chrono_tz::Europe::Kiev)
+        .format("%Y-%m")
+        .to_string()
 }
 
 /// Write the once-per-crossing audit row for every lifted limit `budgets` shows passed: the
@@ -225,13 +228,23 @@ mod tests {
     fn hours_and_month_are_read_as_a_person_reads_them() {
         assert_eq!(tenths_of_hours(36 * 3600 + 1799), 36.4);
         assert_eq!(tenths_of_hours(-5), 0.0);
+        // Re-based 2026-12-20: the month is the Kyiv calendar month — its last second of
+        // December is 21:59:59 UTC (winter time); 22:00 UTC is already January there.
         assert_eq!(
             month_key(
-                DateTime::parse_from_rfc3339("2026-12-31T23:59:59Z")
+                DateTime::parse_from_rfc3339("2026-12-31T21:59:59Z")
                     .unwrap()
                     .with_timezone(&Utc)
             ),
             "2026-12"
+        );
+        assert_eq!(
+            month_key(
+                DateTime::parse_from_rfc3339("2026-12-31T22:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            ),
+            "2027-01"
         );
     }
 }

@@ -1319,7 +1319,8 @@ async fn run_staged(
 
     // T2 (RULING 3.5) — offline code CLOSE-RESERVE gate.  BEFORE the lazy-BEGIN
     // mint AND before stage_acquire mints any row/lnd, refuse an ORDINARY offline
-    // op (SELL/RETURN) when granting its code would starve the codes the shift
+    // op (every document that takes a code inside the shift — SELL/RETURN/service
+    // cash/EPZ …) when granting its code would starve the codes the shift
     // needs to CLOSE offline (the lazy BEGIN, if not yet issued, + the offline Z).
     // A row-less, pool-less, fail-closed 503 (mirrors ensure_offline_session_begin
     // below).  Close-path ops (offline Z / BEGIN / END) bypass by doc-type — they
@@ -2292,15 +2293,39 @@ async fn cashier_shift_open_elsewhere(
     .map_err(|e| internal("other registers' shifts", &e))
 }
 
+/// T2 (RULING 3.5) — is an offline document of `doc_type` inside an open shift held to the
+/// shift's close reserve?
+///
+/// Every document minted while the register works offline takes an offline code at signing —
+/// `stage_sign::resolve_offline_dps_code` draws one for any offline-origin document, whatever its
+/// type (a sale, a return, service cash in / out, the cash advance to a card, …) — so every one
+/// of them could spend the code the Z needs. Held: all of them, EXCEPT the documents that end
+/// the shift or carry the session, which draw the reserve itself (`ZReport`, `ShiftClose`,
+/// `OfflineSessionBegin`, `OfflineSessionEnd` — the lazy BEGIN's own sub-drive re-enters
+/// `run_staged` as `OfflineSessionBegin`), and `ShiftOpen`, left out on purpose (opening a shift
+/// during a long outage is a separate change; for a `Closed` shift the gate would not look
+/// anyway). A doc type added later is held by default — the safe side.
+fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
+    !matches!(
+        doc_type,
+        DocType::ZReport
+            | DocType::ShiftClose
+            | DocType::OfflineSessionBegin
+            | DocType::OfflineSessionEnd
+            | DocType::ShiftOpen
+    )
+}
+
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
 ///
-/// Refuses an ORDINARY offline op (SELL / RETURN) fail-closed PRE-MINT when
-/// granting its pool code would leave fewer free codes than the shift needs to
-/// be CLOSED offline.  The dynamic legal reserve (per contract):
+/// Refuses an ORDINARY offline op ([`held_to_offline_close_reserve`]: every document that takes
+/// an offline code inside the shift — SELL / RETURN / SERVICE_IN / SERVICE_OUT /
+/// CASH_ADVANCE_EPZ …) fail-closed PRE-MINT when granting its pool code would leave fewer free
+/// codes than the shift needs to be CLOSED offline.  The dynamic legal reserve (per contract):
 ///
 /// ```text
 ///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
-///   admit an ordinary offline SELL/RETURN  ⟺  free_codes >= 1 + reserve
+///   admit an ordinary offline document  ⟺  free_codes >= 1 + reserve
 /// ```
 ///
 /// The `1 +` is the op's OWN code.  The BEGIN term is complementary across the
@@ -2312,10 +2337,11 @@ async fn cashier_shift_open_elsewhere(
 /// REFUSE; pool=3 + BEGIN-missing + Z-needed → `3 >= 3` → ADMIT.
 ///
 /// SCOPE (bypass = fall through to the normal flow, admit):
-///   - doc-type: gate ONLY `Sell` / `Return`.  Close-path ops
+///   - doc-type: [`held_to_offline_close_reserve`].  Close-path ops
 ///     (`ZReport` / `ShiftClose` / `OfflineSessionBegin` / `OfflineSessionEnd`)
 ///     always draw the reserve → excluded.  The lazy-BEGIN sub-drive re-enters
 ///     `run_staged` with `doc_type == OfflineSessionBegin`, so it is excluded too.
+///     `ShiftOpen` is excluded (not this gate's case).
 ///   - node mode: only `Offline` / `GoingOffline`.  Online ops are never gated
 ///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
 ///   - shift: only `Opened` / `OpenedLocalPendingDrain` (a shift that still owes
@@ -2341,8 +2367,9 @@ async fn enforce_offline_close_reserve(
     row: &InboxRow,
     doc_type: DocType,
 ) -> Result<(), FiscalError> {
-    // Doc-type filter: ordinary business ops only.  Everything else bypasses.
-    if !matches!(doc_type, DocType::Sell | DocType::Return) {
+    // Doc-type filter: every document that takes an offline code inside the shift, but those
+    // that close it or carry the session (and SHIFT_OPEN).  Everything else bypasses.
+    if !held_to_offline_close_reserve(doc_type) {
         return Ok(());
     }
     let request_id = row.request_id;
