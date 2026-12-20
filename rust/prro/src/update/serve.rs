@@ -84,6 +84,16 @@ fn production_trust() -> Trust {
     Trust::production()
 }
 
+/// TEST SEAM (`test-support` builds only — a compile error in an optimised build, `lib.rs`;
+/// for the Windows smoke's rollback, `scripts/windows/update-smoke.ps1`): while the file that
+/// `PRRO_TEST_START_FAILS_FLAG` names exists, a start that awaits the confirmation of an
+/// update fails after its attempt is counted and before the core starts — as a start that
+/// cannot boot does (one attempt; the start past the cap rolls back). Read once, at the start.
+#[cfg(feature = "test-support")]
+fn test_start_fails() -> bool {
+    std::env::var_os("PRRO_TEST_START_FAILS_FLAG").is_some_and(|f| Path::new(&f).exists())
+}
+
 /// Resolves once the watch says "stop".
 async fn stop_seen(rx: &mut tokio::sync::watch::Receiver<bool>) {
     while !*rx.borrow_and_update() {
@@ -165,6 +175,11 @@ where
         return Ok(hand_over);
     }
     let mut confirm_pending = start == StartAction::ConfirmAfterBoot;
+    #[cfg(feature = "test-support")]
+    if confirm_pending && test_start_fails() {
+        tracing::error!(target: "prro::update", "test seam: this start fails before it confirms; it is tried again");
+        return Ok(hand_over);
+    }
     let mut lock = Some(lock);
 
     // The stop, seen by every serving round (an install that changed nothing serves again).
@@ -281,5 +296,39 @@ where
         if *stop_rx.borrow() {
             return Ok(AfterServe::Stopped);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A shipped build cannot make a start fail by the test seam: the seam's read of its
+    /// variable and its one call sit inside `test-support` gates, and that feature is a
+    /// compile error in an optimised build (`lib.rs`, pinned beside the rehearsal root's seam
+    /// in `second_signature`). A source pin: no test of a debug build can watch the compile
+    /// error fire.
+    #[test]
+    fn the_shipped_build_cannot_fail_a_start_by_the_test_seam() {
+        let file = include_str!("serve.rs");
+        // The program's code: everything before this test module.
+        let serve = &file[..file.find("#[cfg(test)]\nmod tests").expect("this module")];
+        let read = "std::env::var_os(\"PRRO_TEST_START_FAILS_FLAG\")";
+        assert_eq!(serve.matches(read).count(), 1, "the variable is read once");
+        for needle in [read, "if confirm_pending && test_start_fails() {"] {
+            let at = serve
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} is gone"));
+            let gate = serve[..at]
+                .rfind("#[cfg(feature = \"test-support\")]")
+                .unwrap_or_else(|| panic!("{needle} is not gated"));
+            assert!(
+                !serve[gate..at].contains("\n}\n"),
+                "{needle}: outside the gate"
+            );
+        }
+        assert_eq!(
+            serve.matches("test_start_fails()").count(),
+            2,
+            "defined once, called once"
+        );
     }
 }

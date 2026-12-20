@@ -413,7 +413,10 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   hand-over. The confirmation with the supervisor on is covered by the pieces (the supervisor
   calls `confirm_if_pending` before the boot reconciliation) and, with the supervisor off, by
   a real-process test.
-* `test-support` (which can inject a release key) is a compile error in an optimised build.
+* `test-support` (which can inject a release key) is a compile error in an optimised build. So
+  is its seam for the Windows smoke's rollback: while the file `PRRO_TEST_START_FAILS_FLAG`
+  names exists, a start awaiting confirmation fails as one attempt (`update::serve`; a source
+  pin shows a shipped build has no such read).
 
 ## Not in this slice
 

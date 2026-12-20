@@ -2798,3 +2798,113 @@ async fn a_rollback_puts_back_the_schema_and_the_migrations_of_the_backup() {
         "migrate found nothing to do"
     );
 }
+
+// ─── review 2026-12-20: the test seam of the Windows smoke's rollback ──────
+
+/// `command` run to its end, but for `within` at most: `None` — it was still running then
+/// (and is killed).
+fn exit_within(
+    mut command: std::process::Command,
+    within: Duration,
+) -> Option<std::process::Output> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + within;
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(child.wait_with_output().unwrap())
+}
+
+/// The seam `scripts/windows/update-smoke.ps1` uses to make a new program pass its pre-flight
+/// and then not come up (`update::serve`, test builds only): while the file
+/// `PRRO_TEST_START_FAILS_FLAG` names exists, each start of the new program is ONE failed
+/// attempt — it exits for a restart, nothing is rolled back, the program stays; the start past
+/// the cap rolls back. With the variable set and the file gone, the new program confirms. The
+/// real program, as the smoke runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_test_seam_fails_a_pending_start_only_while_its_flag_file_is_there() {
+    let (stand, ledger_before) = swapped_stand().await;
+    let flag = stand.dir.path().join("start-fails.flag");
+    let command = || {
+        let mut c = std::process::Command::new(&stand.layout.exe);
+        c.args(["serve", "--config"])
+            .arg(&stand.config)
+            .env("RUST_LOG", "error")
+            .env("PRRO_TEST_START_FAILS_FLAG", &flag);
+        c
+    };
+    std::fs::write(&flag, b"").unwrap();
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        let out = exit_within(command(), Duration::from_secs(60))
+            .unwrap_or_else(|| panic!("attempt {attempt}: the start did not end — it served"));
+        assert_eq!(
+            out.status.code(),
+            Some(prro::update::restart::EXIT_CODE_RESTART),
+            "attempt {attempt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (Phase::AwaitingConfirmation, attempt)
+        );
+        assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
+    }
+    // The file gone (the variable still set): the next start confirms — here it is the last
+    // one before the cap, so take a fresh count first.
+    set_phase(&stand, Phase::AwaitingConfirmation, false, 0);
+    std::fs::remove_file(&flag).unwrap();
+    let mut child = command()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while stand.phase() != Some(Phase::Confirmed) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not confirmed (state {:?})",
+            stand.phase()
+        );
+        assert!(child.try_wait().unwrap().is_none(), "the program stopped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(stand.ledger().await, ledger_before);
+    // And with the file there, the start past the cap rolls back (a second stand).
+    let (stand, ledger_before) = swapped_stand().await;
+    let flag = stand.dir.path().join("start-fails.flag");
+    std::fs::write(&flag, b"").unwrap();
+    set_phase(
+        &stand,
+        Phase::AwaitingConfirmation,
+        false,
+        apply::MAX_START_ATTEMPTS,
+    );
+    let mut past_the_cap = std::process::Command::new(&stand.layout.exe);
+    past_the_cap
+        .args(["serve", "--config"])
+        .arg(&stand.config)
+        .env("RUST_LOG", "error")
+        .env("PRRO_TEST_START_FAILS_FLAG", &flag);
+    let out = exit_within(past_the_cap, Duration::from_secs(60)).expect("the start ended");
+    assert_eq!(
+        out.status.code(),
+        Some(prro::update::restart::EXIT_CODE_RESTART),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stand.phase(), Some(Phase::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
+}
