@@ -224,7 +224,11 @@ async fn every_document_names_a_header_of_its_own_register() {
     go_offline_with_codes(&s).await;
     answer(&s, &command("SELL", "sale-off", Value::Null, apples_cash())).await;
     link_returns_and_drain(&s).await;
-    answer(&s, &command("Z_REPORT", "z", Value::Null, totals_only(0, 0))).await;
+    answer(
+        &s,
+        &command("Z_REPORT", "z", Value::Null, totals_only(0, 0)),
+    )
+    .await;
 
     let docs = headers_of_documents(&s).await;
     let kinds: std::collections::BTreeSet<&str> = docs.iter().map(|(t, _)| t.as_str()).collect();
@@ -304,13 +308,12 @@ async fn a_document_without_its_own_header_is_refused_and_seen() {
     )
     .await;
     let sale = id_of(&answer(&s, &command("SELL", "sale", Value::Null, apples_cash())).await);
-    let own: i64 = sqlx::query_scalar(
-        "SELECT header_snapshot_id FROM fiscal_documents WHERE document_id = ?",
-    )
-    .bind(&sale[..])
-    .fetch_one(s.db())
-    .await
-    .unwrap();
+    let own: i64 =
+        sqlx::query_scalar("SELECT header_snapshot_id FROM fiscal_documents WHERE document_id = ?")
+            .bind(&sale[..])
+            .fetch_one(s.db())
+            .await
+            .unwrap();
     let issued = print(&s, sale).await.expect("the sale prints");
     let sale_hex: String = sale.iter().map(|b| format!("{b:02x}")).collect();
 

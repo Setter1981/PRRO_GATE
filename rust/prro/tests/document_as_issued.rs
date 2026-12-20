@@ -599,7 +599,9 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
         &command("SHIFT_OPEN", "open-after", Value::Null, totals_only(0, 0)),
     )
     .await;
-    let opened_after = forms(&s, id_of(&open)).await.expect("the new shift's opening");
+    let opened_after = forms(&s, id_of(&open))
+        .await
+        .expect("the new shift's opening");
     let x = printable::build(
         s.db(),
         s.app.db_secure(),

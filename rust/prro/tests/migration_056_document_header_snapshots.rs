@@ -204,7 +204,10 @@ async fn assert_backfilled(pool: &SqlitePool) {
         .await
         .unwrap();
     assert_eq!(rows, 2, "none for the register without documents");
-    assert_eq!(documents_without_header_snapshot(pool).await.unwrap(), vec![]);
+    assert_eq!(
+        documents_without_header_snapshot(pool).await.unwrap(),
+        vec![]
+    );
     assert!(
         !scan(pool)
             .await
@@ -226,7 +229,11 @@ async fn the_backfill_gives_every_document_its_registers_header_and_keeps_update
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(updated, vec!["2026-12-20 10:00:01"; 3], "updated_at untouched");
+    assert_eq!(
+        updated,
+        vec!["2026-12-20 10:00:01"; 3],
+        "updated_at untouched"
+    );
     // The trigger is back: an update stamps `updated_at`.
     sqlx::query("UPDATE fiscal_documents SET consecutive_holds = 1 WHERE fiscal_number = ?")
         .bind(FN_PROD)
@@ -284,21 +291,29 @@ async fn a_second_row_with_the_same_content_is_harmless() {
     .await
     .expect("the document after it");
     assert_eq!(again, pinned, "the same text, the same row");
-    sqlx::query("UPDATE fiscal_documents SET header_snapshot_id = ? WHERE lnd = 2 AND fiscal_number = ?")
-        .bind(pinned)
-        .bind(FN_TEST)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET header_snapshot_id = ? WHERE lnd = 2 AND fiscal_number = ?",
+    )
+    .bind(pinned)
+    .bind(FN_TEST)
+    .execute(&pool)
+    .await
+    .unwrap();
     let p = pointers(&pool).await;
     assert_ne!(p[0].1, p[1].1, "two rows of one register");
-    assert_eq!(header_of(&pool, p[0].1).await, header_of(&pool, p[1].1).await);
+    assert_eq!(
+        header_of(&pool, p[0].1).await,
+        header_of(&pool, p[1].1).await
+    );
     assert_backfilled_but_two_rows(&pool).await;
     pool.close().await;
 }
 
 async fn assert_backfilled_but_two_rows(pool: &SqlitePool) {
-    assert_eq!(documents_without_header_snapshot(pool).await.unwrap(), vec![]);
+    assert_eq!(
+        documents_without_header_snapshot(pool).await.unwrap(),
+        vec![]
+    );
     assert!(
         !scan(pool)
             .await
@@ -322,7 +337,11 @@ async fn reverse_gives_the_055_ledger_back_and_forward_again_works() {
     old.close().await;
 
     let pool = prro::db::open_pool(&path).await.expect("056 applies");
-    assert_eq!(document_rows(&pool).await, rows_055, "056 rewrote no old column");
+    assert_eq!(
+        document_rows(&pool).await,
+        rows_055,
+        "056 rewrote no old column"
+    );
     pool.close().await;
 
     let set = UndoSet::embedded();
@@ -345,7 +364,11 @@ async fn reverse_gives_the_055_ledger_back_and_forward_again_works() {
     let back = raw_pool(&path).await;
     assert_eq!(objects(&back).await, objects_055, "the 055 objects");
     assert_eq!(columns_of_documents(&back).await, columns_055);
-    assert_eq!(document_rows(&back).await, rows_055, "every document, byte for byte");
+    assert_eq!(
+        document_rows(&back).await,
+        rows_055,
+        "every document, byte for byte"
+    );
     back.close().await;
 
     let pool = prro::db::open_pool(&path).await.expect("forward again");
