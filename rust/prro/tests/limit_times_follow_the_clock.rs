@@ -8,11 +8,12 @@
 //! Each test injects a fixed clock far from the wall clock and reads the stamp back: it is RED
 //! the moment its site reads `Utc::now()` again.
 //!
-//! The sites: the session's `opened_at` (the operator's go-offline, the automatic entry, the
-//! session service), `closed_at` (the drain's finalize, the session service), `aborted_at` (the
-//! session service; the shift release's is pinned by the fuzzer's
+//! The sites: the session's `opened_at` (the operator's go-offline, the session service),
+//! `closed_at` (the drain's finalize, the session service), `aborted_at` (the session service;
+//! the shift release's is pinned by the fuzzer's
 //! `slice3_the_release_aborts_the_session_at_the_gate_clocks_now`), the END's `business_ts` (the
-//! drain), and the BEGIN's fallback `business_ts` (`inline.rs` unit test).
+//! drain), and the BEGIN's fallback `business_ts` (`inline.rs` unit test). The automatic entry's
+//! `opened_at` stays on the wall clock (see `admin::go_offline_as`).
 
 mod admin_ui_common;
 mod common;
@@ -29,9 +30,9 @@ use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::production_write_path_with_clock;
 use prro::runtime::ingress::seam::WritePathEntry;
 use prro::services::offline_session::OfflineSessionService;
-use prro::services::offline_sync::{auto_entry, backlog_drain, return_online_probe};
+use prro::services::offline_sync::{backlog_drain, return_online_probe};
 use prro::services::reconciliation::runtime::RuntimeView;
-use prro::services::time_budget::{Clock, EnforcementToggles, FixedClock};
+use prro::services::time_budget::{Clock, FixedClock};
 use prro::transports::dps::dto::CheckSignBlob;
 use serde_json::{json, Value};
 
@@ -248,30 +249,6 @@ async fn the_drain_closes_an_empty_session_at_its_clocks_now() {
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0].0, "CLOSED", "{sessions:?}");
     assert_eq!(sessions[0].2.as_deref(), Some(written(AT_DRAIN).as_str()));
-}
-
-/// The automatic entry into offline stamps `opened_at` from the clock it is handed (the write
-/// path's gate clock).
-#[tokio::test]
-async fn the_automatic_entry_stamps_opened_at_from_its_clock() {
-    let s = stand_with(false).await;
-    let _wp = opened_with_codes(&s, AT_OFFLINE).await;
-    let outcome = auto_entry::enter(
-        s.db(),
-        &FixedClock::from_rfc3339(AT_OFFLINE),
-        EnforcementToggles::default(),
-        FN,
-        auto_entry::Trigger::SendNeverLeft,
-    )
-    .await
-    .expect("the entry decides");
-    assert!(
-        matches!(outcome, auto_entry::Outcome::Entered { .. }),
-        "fixture: the register went offline, got {outcome:?}"
-    );
-    let sessions = session_times(&s).await;
-    assert_eq!(sessions.len(), 1, "{sessions:?}");
-    assert_eq!(sessions[0].1, written(AT_OFFLINE));
 }
 
 /// The session service stamps `opened_at`, `closed_at` and `aborted_at` from its clock.

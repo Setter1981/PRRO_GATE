@@ -1298,25 +1298,22 @@ pub async fn go_offline(
     fiscal_number: &str,
     reason: &str,
 ) -> Result<GoOfflineOutcome, AdminError> {
-    crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
-        .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_offline_inner(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE", None).await
+    go_offline_as(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE").await
 }
 
 /// [`go_offline`] for a caller that is not the operator: the same gate and the same
 /// machinery, recorded under `audit_event` instead of `ADMIN_GO_OFFLINE` (the automatic
-/// entry on an outage, `services::offline_sync::auto_entry`). The session's `opened_at` is
-/// `clock`'s now — the clock the caller judges the offline time limits by.
+/// entry on an outage, `services::offline_sync::auto_entry`). The session's `opened_at` is the
+/// wall clock, like the App's drain that later closes it (`App::drain_offline_backlog_*`).
 pub(crate) async fn go_offline_as(
     pool: &SqlitePool,
     fiscal_number: &str,
     reason: &str,
     audit_event: &'static str,
-    clock: &dyn crate::services::time_budget::Clock,
 ) -> Result<GoOfflineOutcome, AdminError> {
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_offline_inner_at(pool, clock, fiscal_number, reason, audit_event, None).await
+    go_offline_inner(pool, fiscal_number, reason, audit_event, None).await
 }
 
 /// [`go_offline`] with `actor` in the actor column of its `ADMIN_GO_OFFLINE` row (`None` — the
