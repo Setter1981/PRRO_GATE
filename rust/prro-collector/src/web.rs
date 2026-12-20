@@ -2,6 +2,7 @@
 //! repeated failures, a CSRF token on every POST, and every value escaped (plus a CSP that
 //! forbids scripts altogether, as a second wall).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -35,6 +36,7 @@ pub fn routes(base: &str) -> Router<Shared> {
         .route(&p("/problem/:fp"), get(problem).post(problem_save))
         .route(&p("/crashes"), get(crashes))
         .route(&p("/versions"), get(versions))
+        .route(&p("/alerts"), get(alerts_page))
         .route(&p("/search"), get(search))
         .route(&p("/login"), get(login_page).post(login))
         .route(&p("/logout"), post(logout));
@@ -98,12 +100,12 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-fn opt(s: &Option<String>) -> String {
+pub(crate) fn opt(s: &Option<String>) -> String {
     s.as_deref().map(esc).unwrap_or_else(|| "—".into())
 }
 
 /// A stored UTC time shown in the configured zone.
-fn when(st: &AppState, s: &Option<String>) -> String {
+pub(crate) fn when(st: &AppState, s: &Option<String>) -> String {
     match s.as_deref().and_then(parse_ts) {
         Some(t) => t
             .with_timezone(&tz_of(&st.cfg.alerts.time_zone))
@@ -113,18 +115,19 @@ fn when(st: &AppState, s: &Option<String>) -> String {
     }
 }
 
-fn badge(health: &str) -> String {
+pub(crate) fn badge(health: &str) -> String {
     let (class, text) = match health {
         "green" => ("g", "добре"),
         "yellow" => ("y", "увага"),
         "red" => ("r", "погано"),
+        crate::health::UNUSED => ("n", "не використовувалась"),
         _ => ("n", "невідомо"),
     };
     format!("<span class=\"b {class}\">{text}</span>")
 }
 
 /// Cells are HTML already (escaped by the caller).
-fn table(head: &[&str], rows: &[Vec<String>]) -> String {
+pub(crate) fn table(head: &[&str], rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return "<p class=\"m\">немає даних</p>".into();
     }
@@ -144,7 +147,7 @@ fn table(head: &[&str], rows: &[Vec<String>]) -> String {
     o
 }
 
-fn link(st: &AppState, path: &str, text: &str) -> String {
+pub(crate) fn link(st: &AppState, path: &str, text: &str) -> String {
     format!(
         "<a href=\"{}{}\">{}</a>",
         esc(&st.cfg.base_path),
@@ -154,7 +157,7 @@ fn link(st: &AppState, path: &str, text: &str) -> String {
 }
 
 /// Path segments carry ids and fingerprints only; percent-encode anything else.
-fn seg(s: &str) -> String {
+pub(crate) fn seg(s: &str) -> String {
     s.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
@@ -178,8 +181,9 @@ fn page(st: &AppState, title: &str, csrf: Option<&str>, body: &str) -> Response 
     let b = esc(&st.cfg.base_path);
     let nav = match csrf {
         Some(token) => format!(
-            "<a href=\"{b}/\">Установки</a><a href=\"{b}/problems\">Проблеми</a>\
+            "<a href=\"{b}/\">Огляд</a><a href=\"{b}/problems\">Проблеми</a>\
              <a href=\"{b}/crashes\">Падіння</a><a href=\"{b}/versions\">Версії</a>\
+             <a href=\"{b}/alerts\">Сповіщення</a>\
              <form class=\"i\" method=\"get\" action=\"{b}/search\"><input name=\"q\" placeholder=\"ФН або id установки\"></form>\
              <form class=\"i\" method=\"post\" action=\"{b}/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <button>Вийти</button></form>",
@@ -416,83 +420,20 @@ fn n(row: &SqliteRow, i: usize) -> i64 {
     row.try_get::<Option<i64>, _>(i).ok().flatten().unwrap_or(0)
 }
 
-fn link_state(st: &AppState, received: &Option<String>, event: &Option<String>) -> String {
-    let now = st.now();
-    match (received.as_deref().and_then(parse_ts), event.as_deref()) {
-        (None, _) => "<span class=\"b n\">пульсів не було</span>".into(),
-        (Some(_), Some("stopping")) => "<span class=\"b n\">зупинено штатно</span>".into(),
-        (Some(t), _) if now - t < Duration::minutes(st.cfg.silence.silent_after_minutes) => {
-            "<span class=\"b g\">на зв'язку</span>".into()
-        }
-        _ => "<span class=\"b r\">мовчить</span>".into(),
-    }
-}
-
 async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let csrf = match session(&st, &headers) {
         Ok(c) => c,
         Err(r) => return *r,
     };
-    let since = crate::util::day(st.now() - Duration::days(30));
-    let rows = match sqlx::query(
-        "SELECT i.install_id, i.label, i.last_seen_at, i.current_version, i.health, \
-         i.health_reasons, p.received_at, p.event, \
-         (SELECT COUNT(DISTINCT o.fingerprint) FROM problem_occurrences o \
-          JOIN problems pr ON pr.fingerprint = o.fingerprint WHERE o.install_id = i.install_id \
-          AND o.day >= ? AND (pr.status IN ('new', 'known') OR pr.regressed_at IS NOT NULL)), \
-         (SELECT COUNT(*) FROM registers r WHERE r.install_id = i.install_id), \
-         i.current_build, i.build_target \
-         FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id \
-         ORDER BY COALESCE(NULLIF(i.label, ''), i.install_id)",
-    )
-    .bind(&since)
-    .fetch_all(&st.pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return server_error(e),
-    };
-    let rows: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            let id = s(r, 0).unwrap_or_default();
-            vec![
-                link(
-                    &st,
-                    &format!("/install/{}", seg(&id)),
-                    s(r, 1).as_deref().unwrap_or(&id),
-                ),
-                esc(&id),
-                when(&st, &s(r, 2)),
-                link_state(&st, &s(r, 6), &s(r, 7)),
-                opt(&s(r, 3)),
-                build_cell(&s(r, 10), &s(r, 11)),
-                format!("{} {}", badge(&s(r, 4).unwrap_or_default()), opt(&s(r, 5))),
-                n(r, 9).to_string(),
-                n(r, 8).to_string(),
-            ]
-        })
-        .collect();
-    let body = table(
-        &[
-            "Установка",
-            "Id",
-            "Остання активність",
-            "Зв'язок",
-            "Версія",
-            "Збірка",
-            "Стан",
-            "Кас",
-            "Відкритих проблем",
-        ],
-        &rows,
-    );
-    page(&st, "Установки", Some(&csrf), &body)
+    match crate::overview::body(&st).await {
+        Ok(body) => page(&st, "Огляд", Some(&csrf), &body),
+        Err(e) => server_error(e),
+    }
 }
 
 /// The exact build and, under it, the target it was built for (`—` for a gateway that does
 /// not name them).
-fn build_cell(build: &Option<String>, target: &Option<String>) -> String {
+pub(crate) fn build_cell(build: &Option<String>, target: &Option<String>) -> String {
     match target {
         Some(t) => format!("{}<br><span class=\"m\">{}</span>", opt(build), esc(t)),
         None => opt(build),
@@ -563,7 +504,7 @@ async fn installation_body(
         "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
          health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
          host_json, process_json, last_report_at, current_build, build_target, \
-         pulse_clock_skew_ms FROM installations WHERE install_id = ?",
+         pulse_clock_skew_ms, latest_report_at FROM installations WHERE install_id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -572,10 +513,19 @@ async fn installation_body(
         return Ok(None);
     };
     let label = s(&i, 0);
+    let latest = s(&i, 18);
     let title = format!(
-        "Установка {}",
-        label.clone().unwrap_or_else(|| id.to_string())
+        "ПК {}",
+        crate::names::pc_name(label.as_deref(), s(&i, 12).as_deref(), id)
     );
+    // A health from a report older than the limit is shown as of that report.
+    let as_of = match s(&i, 14).as_deref().and_then(parse_ts) {
+        Some(t) if st.now() - t > st.stalled_limit() => {
+            format!("станом на {}: ", when(st, &s(&i, 14)))
+        }
+        Some(_) => String::new(),
+        None => "звітів не було: ".into(),
+    };
     let mut b = String::new();
     b.push_str(&table(
         &[
@@ -600,7 +550,7 @@ async fn installation_body(
             opt(&s(&i, 15)),
             n(&i, 4).to_string(),
             format!(
-                "{} {}",
+                "{as_of}{} {}",
                 badge(&s(&i, 5).unwrap_or_default()),
                 opt(&s(&i, 6))
             ),
@@ -670,6 +620,24 @@ async fn installation_body(
                 (Some(o), None) => format!("{} (з {})", opt(&s(r, 4)), when(st, &Some(o))),
                 _ => opt(&s(r, 4)),
             };
+            // Not in the newest report: not shown with its old state.
+            let updated = s(r, 13).unwrap_or_default();
+            if latest.as_deref().is_some_and(|l| updated.as_str() < l) {
+                let mut row = vec![
+                    n(r, 0).to_string(),
+                    opt(&s(r, 1)),
+                    opt(&business),
+                    opt(&shop),
+                ];
+                row.extend(std::iter::repeat_n("—".to_string(), 9));
+                row.push(format!(
+                    "<span class=\"b n\">не в останньому звіті</span> (востаннє {})",
+                    when(st, &s(r, 13))
+                ));
+                row.push("—".into());
+                row.push(when(st, &s(r, 13)));
+                return row;
+            }
             vec![
                 n(r, 0).to_string(),
                 opt(&s(r, 1)),
@@ -824,9 +792,42 @@ async fn installation_body(
     b.push_str("<h2>Хронологія</h2>");
     b.push_str(&table(&["Коли", "Що", "Деталі"], &rows));
 
+    // The comparison with the reference program, today and yesterday (the overview's figures).
+    let today = st.local_day(st.now());
+    let mut cmp_rows = Vec::new();
+    {
+        let mut conn = st.pool.acquire().await?;
+        for (d, words) in [
+            (today.clone(), "сьогодні"),
+            (crate::util::day_before(&today).unwrap_or_default(), "учора"),
+        ] {
+            let days = crate::reports::companion_day(&mut conn, id, &d).await?;
+            let k = crate::reports::comparison(&days);
+            if k == crate::reports::Comparison::default() {
+                continue;
+            }
+            let mut row = vec![format!("{words}, {}", esc(&crate::reports::day_words(&d)))];
+            row.extend(crate::overview::comparison_cells(&k));
+            cmp_rows.push(row);
+        }
+    }
+    b.push_str("<h2>Порівняння з еталонною програмою</h2>");
+    b.push_str(&table(
+        &[
+            "День",
+            "Збіглося",
+            "Розбіжностей",
+            "Не віддзеркалено",
+            "Зміни: однакові / різні / не порівняно",
+            "Передано викликів",
+            "Негаразди супутніх",
+        ],
+        &cmp_rows,
+    ));
+
     let comps = sqlx::query(
-        "SELECT component, version, state, updated_at, rss_bytes, counters_json, last_errors_json \
-         FROM companions WHERE install_id = ? ORDER BY component",
+        "SELECT component, version, state, updated_at, rss_bytes, counters_json, \
+         last_errors_json, received_at FROM companions WHERE install_id = ? ORDER BY component",
     )
     .bind(id)
     .fetch_all(&st.pool)
@@ -834,10 +835,23 @@ async fn installation_body(
     let rows: Vec<Vec<String>> = comps
         .iter()
         .map(|r| {
+            let component = s(r, 0).unwrap_or_default();
+            let received = s(r, 7).unwrap_or_default();
+            let state = if latest.as_deref().is_some_and(|l| received.as_str() < l) {
+                format!(
+                    "<span class=\"b n\">не в останньому звіті</span> (востаннє {})",
+                    when(st, &s(r, 7))
+                )
+            } else {
+                esc(crate::reports::companion_state_words(
+                    &component,
+                    &s(r, 2).unwrap_or_default(),
+                ))
+            };
             vec![
-                opt(&s(r, 0)),
+                esc(&component),
                 opt(&s(r, 1)),
-                opt(&s(r, 2)),
+                state,
                 when(st, &s(r, 3)),
                 (n(r, 4) >> 20).to_string(),
                 format!("<pre>{}</pre>", opt(&s(r, 5))),
@@ -853,15 +867,21 @@ async fn installation_body(
             "Стан",
             "Оновлено",
             "Пам'ять, МіБ",
-            "Лічильники",
+            "Лічильники процесу (від його запуску)",
             "Помилки",
         ],
         &rows,
     ));
 
+    // The gateway counts a call site since its own start (`count`, `first_at`: one run); the
+    // long-run total is the problem journal's occurrences of the same call site.
     let logs = sqlx::query(
-        "SELECT level, location, target, count, last_at, last_message FROM log_errors \
-         WHERE install_id = ? ORDER BY last_at DESC LIMIT 50",
+        "SELECT l.level, l.location, l.target, l.count, l.first_at, l.last_at, l.last_message, \
+         (SELECT COALESCE(SUM(o.count), 0) FROM problem_occurrences o \
+          JOIN problems p ON p.fingerprint = o.fingerprint \
+          WHERE o.install_id = l.install_id AND p.source = 'LOG' AND p.code = l.location \
+          AND p.kind = 'LOG_' || l.level) \
+         FROM log_errors l WHERE l.install_id = ? ORDER BY l.last_at DESC LIMIT 50",
     )
     .bind(id)
     .fetch_all(&st.pool)
@@ -874,8 +894,10 @@ async fn installation_body(
                 opt(&s(r, 1)),
                 opt(&s(r, 2)),
                 n(r, 3).to_string(),
-                opt(&s(r, 4)),
-                opt(&s(r, 5)),
+                when(st, &s(r, 4)),
+                when(st, &s(r, 5)),
+                n(r, 7).to_string(),
+                opt(&s(r, 6)),
             ]
         })
         .collect();
@@ -885,8 +907,10 @@ async fn installation_body(
             "Рівень",
             "Місце",
             "Ціль",
-            "Разів",
+            "Разів від запуску шлюзу",
+            "Вперше від запуску шлюзу",
             "Востаннє",
+            "Разів усього (журнал проблем)",
             "Повідомлення",
         ],
         &rows,
@@ -1007,7 +1031,7 @@ async fn problems(
         Err(r) => return *r,
     };
     let status = q.status.filter(|s| STATUSES.contains(&s.as_str()));
-    let since = crate::util::day(st.now() - Duration::days(7));
+    let since = st.local_day(st.now() - Duration::days(7));
     let rows = sqlx::query(
         "SELECT p.fingerprint, p.class, p.source, p.kind, p.code, p.status, p.fixed_in_version, \
          p.regressed_version, p.first_seen_at, p.last_seen_at, p.first_seen_version, p.total_count, \
@@ -1015,7 +1039,9 @@ async fn problems(
          (SELECT GROUP_CONCAT(DISTINCT o.version) FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint), \
          (SELECT COALESCE(SUM(o.count), 0) FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint AND o.day >= ?), \
          (SELECT COALESCE(SUM(d.count), 0) FROM daily_docs d WHERE d.day >= ? AND d.install_id IN \
-            (SELECT o.install_id FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint)) \
+            (SELECT o.install_id FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint)), \
+         (SELECT GROUP_CONCAT(DISTINCT o.install_id) FROM problem_occurrences o \
+            WHERE o.fingerprint = p.fingerprint) \
          FROM problems p WHERE (? IS NULL OR p.status = ?) ORDER BY p.last_seen_at DESC LIMIT 500",
     )
     .bind(&since)
@@ -1024,9 +1050,9 @@ async fn problems(
     .bind(&status)
     .fetch_all(&st.pool)
     .await;
-    let rows = match rows {
-        Ok(r) => r,
-        Err(e) => return server_error(e),
+    let (rows, names) = match (rows, pc_names(&st).await) {
+        (Ok(r), Ok(n)) => (r, n),
+        (Err(e), _) | (_, Err(e)) => return server_error(e),
     };
     let rows: Vec<Vec<String>> = rows
         .iter()
@@ -1045,12 +1071,29 @@ async fn problems(
             if let Some(v) = s(r, 7) {
                 status.push_str(&format!(" <span class=\"b r\">регресія {}</span>", esc(&v)));
             }
+            let pcs: Vec<String> = s(r, 16)
+                .unwrap_or_default()
+                .split(',')
+                .filter(|i| !i.is_empty())
+                .map(|i| {
+                    let name = names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| crate::names::short_id(i));
+                    link(&st, &format!("/install/{}", seg(i)), &name)
+                })
+                .collect();
             vec![
                 link(&st, &format!("/problem/{}", seg(&fp)), &fp),
                 opt(&s(r, 1)),
                 format!("{}/{}/{}", opt(&s(r, 2)), opt(&s(r, 3)), opt(&s(r, 4))),
                 status,
                 n(r, 12).to_string(),
+                if pcs.is_empty() {
+                    "—".into()
+                } else {
+                    pcs.join(", ")
+                },
                 opt(&s(r, 13)),
                 rate,
                 n(r, 11).to_string(),
@@ -1072,6 +1115,7 @@ async fn problems(
             "Джерело/вид/код",
             "Статус",
             "Установок",
+            "ПК",
             "Версії",
             "На 1000 док. (7 дн)",
             "Разів усього",
@@ -1156,8 +1200,9 @@ async fn problem_body(st: &AppState, fp: &str, csrf: &str) -> sqlx::Result<Optio
         esc(s(&p, 6).as_deref().unwrap_or("")),
     ));
     let occ = sqlx::query(
-        "SELECT o.install_id, i.label, o.register_ordinal, o.version, o.day, o.count \
-         FROM problem_occurrences o LEFT JOIN installations i ON i.install_id = o.install_id \
+        "SELECT o.install_id, i.label, o.register_ordinal, o.version, o.day, o.count, \
+         i.host_json FROM problem_occurrences o \
+         LEFT JOIN installations i ON i.install_id = o.install_id \
          WHERE o.fingerprint = ? ORDER BY o.day DESC, o.count DESC LIMIT 300",
     )
     .bind(fp)
@@ -1172,7 +1217,7 @@ async fn problem_body(st: &AppState, fp: &str, csrf: &str) -> sqlx::Result<Optio
                 link(
                     st,
                     &format!("/install/{}", seg(&id)),
-                    s(r, 1).as_deref().unwrap_or(&id),
+                    &crate::names::pc_name(s(r, 1).as_deref(), s(r, 6).as_deref(), &id),
                 ),
                 if ord < 0 {
                     "—".into()
@@ -1186,10 +1231,7 @@ async fn problem_body(st: &AppState, fp: &str, csrf: &str) -> sqlx::Result<Optio
         })
         .collect();
     b.push_str("<h2>Випадки</h2>");
-    b.push_str(&table(
-        &["Установка", "Каса", "Версія", "День", "Разів"],
-        &rows,
-    ));
+    b.push_str(&table(&["ПК", "Каса", "Версія", "День", "Разів"], &rows));
     let cases = sqlx::query(
         "SELECT received_at, install_id, register_ordinal, fiscal_number, local_number, body \
          FROM cases WHERE problem_fingerprint = ? ORDER BY received_at DESC LIMIT 20",
@@ -1201,16 +1243,25 @@ async fn problem_body(st: &AppState, fp: &str, csrf: &str) -> sqlx::Result<Optio
     if cases.is_empty() {
         b.push_str("<p class=\"m\">немає</p>");
     }
+    let names = if cases.is_empty() {
+        Default::default()
+    } else {
+        pc_names(st).await?
+    };
     for c in &cases {
         let body = s(c, 5).unwrap_or_default();
         let pretty = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| serde_json::to_string_pretty(&v).ok())
             .unwrap_or(body);
+        let id = s(c, 1).unwrap_or_default();
         b.push_str(&format!(
-            "<h3>{} · установка {} · каса {} · ФН {} · ЛНД {}</h3><pre>{}</pre>",
+            "<h3>{} · ПК {} · каса {} · ФН {} · ЛНД {}</h3><pre>{}</pre>",
             when(st, &s(c, 0)),
-            opt(&s(c, 1)),
+            esc(&names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| crate::names::short_id(&id))),
             n(c, 2),
             opt(&s(c, 3)),
             n(c, 4),
@@ -1367,6 +1418,98 @@ async fn versions(State(st): State<Shared>, headers: HeaderMap) -> Response {
     page(&st, "Версії", Some(&csrf), &body)
 }
 
+/// Every installation's name ([`crate::names::pc_name`]), by id.
+async fn pc_names(st: &AppState) -> sqlx::Result<BTreeMap<String, String>> {
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT install_id, label, host_json FROM installations")
+            .fetch_all(&st.pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, label, host)| {
+            let name = crate::names::pc_name(label.as_deref(), host.as_deref(), &id);
+            (id, name)
+        })
+        .collect())
+}
+
+/// «Сповіщення»: the alert log, newest first, with each row's delivery state, and the stored
+/// morning and evening reports — what Telegram got, or would have got.
+async fn alerts_page(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let reports = [crate::reports::MORNING_KIND, crate::reports::EVENING_KIND];
+    let log = sqlx::query(
+        "SELECT created_at, kind, status, sent_at, attempts, last_error, text FROM alerts_log \
+         WHERE kind NOT IN (?, ?) ORDER BY created_at DESC, id DESC LIMIT 300",
+    )
+    .bind(reports[0])
+    .bind(reports[1])
+    .fetch_all(&st.pool)
+    .await;
+    let texts = sqlx::query(
+        "SELECT created_at, kind, status, sent_at, text FROM alerts_log \
+         WHERE kind IN (?, ?) ORDER BY created_at DESC, id ASC LIMIT 40",
+    )
+    .bind(reports[0])
+    .bind(reports[1])
+    .fetch_all(&st.pool)
+    .await;
+    let (log, texts) = match (log, texts) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return server_error(e),
+    };
+    let delivery = |status: &str, sent: &Option<String>| match status {
+        "sent" => format!("<span class=\"b g\">надіслано</span> {}", when(&st, sent)),
+        "expired" => "<span class=\"b r\">не доставлено (прострочено)</span>".to_string(),
+        _ => "<span class=\"b y\">очікує</span>".to_string(),
+    };
+    let mut body = String::new();
+    if !st.cfg.telegram.enabled() {
+        body.push_str(
+            "<p class=\"err\">Telegram не налаштовано: сповіщення чекають тут; коли його \
+             налаштують, ті, що молодші за добу, буде надіслано, а старші — позначено \
+             простроченими одним рядком.</p>",
+        );
+    }
+    body.push_str("<h2>Журнал сповіщень</h2>");
+    body.push_str(&table(
+        &["Коли", "Вид", "Доставка", "Спроб", "Помилка", "Текст"],
+        &log.iter()
+            .map(|r| {
+                vec![
+                    when(&st, &s(r, 0)),
+                    opt(&s(r, 1)),
+                    delivery(&s(r, 2).unwrap_or_default(), &s(r, 3)),
+                    n(r, 4).to_string(),
+                    opt(&s(r, 5)),
+                    opt(&s(r, 6)),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    ));
+    body.push_str("<h2>Ранкові та вечірні зведення</h2>");
+    if texts.is_empty() {
+        body.push_str("<p class=\"m\">немає</p>");
+    }
+    for r in &texts {
+        let kind = if s(r, 1).as_deref() == Some(crate::reports::MORNING_KIND) {
+            "ранкове"
+        } else {
+            "вечірнє"
+        };
+        body.push_str(&format!(
+            "<h3>{} · {kind} · {}</h3><pre>{}</pre>",
+            when(&st, &s(r, 0)),
+            delivery(&s(r, 2).unwrap_or_default(), &s(r, 3)),
+            opt(&s(r, 4))
+        ));
+    }
+    page(&st, "Сповіщення", Some(&csrf), &body)
+}
+
 #[derive(Deserialize)]
 struct SearchQ {
     #[serde(default)]
@@ -1388,7 +1531,7 @@ async fn search(
     } else {
         match sqlx::query(
             "SELECT DISTINCT i.install_id, i.label, r.ordinal, r.fiscal_number, r.tax_number, \
-             r.org_name, r.point_name, r.address, c.name FROM installations i \
+             r.org_name, r.point_name, r.address, c.name, i.host_json FROM installations i \
              LEFT JOIN registers r ON r.install_id = i.install_id \
              LEFT JOIN chains c ON c.tax_number = r.tax_number \
              WHERE r.fiscal_number = ? OR r.tax_number = ? OR i.install_id LIKE ? || '%' \
@@ -1417,7 +1560,7 @@ async fn search(
                 link(
                     &st,
                     &format!("/install/{}", seg(&id)),
-                    s(r, 1).as_deref().unwrap_or(&id),
+                    &crate::names::pc_name(s(r, 1).as_deref(), s(r, 9).as_deref(), &id),
                 ),
                 esc(&id),
                 r.try_get::<Option<i64>, _>(2)

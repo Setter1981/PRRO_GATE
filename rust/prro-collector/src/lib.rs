@@ -16,6 +16,7 @@ pub mod ingest;
 pub mod limits;
 pub mod logfile;
 pub mod names;
+pub mod overview;
 pub mod reports;
 pub mod retention;
 pub mod silence;
