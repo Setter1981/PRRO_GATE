@@ -21,7 +21,7 @@ Every migration of a chain that is NOT in that chain's 0.2.1 set (its floor) nee
 reverse script here OR an entry in the chain's IRREVERSIBLE list with the reason — never
 both, never neither. The test `migrations_undo::the_gate_passes_on_the_embedded_set` (both
 chains) fails otherwise. A floor is a SET: a new migration that takes an unused number below
-the highest (049, 051, 053, … in the main chain) is above the floor too.
+the highest (049, 051, … in the main chain; 053 was the first) is above the floor too.
 
 ## The file
 
