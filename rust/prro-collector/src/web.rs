@@ -719,6 +719,8 @@ async fn installation_body(
             let key = s(r, 23).unwrap_or_default();
             for (d, words) in &day_list {
                 let docs = crate::reports::register_day_docs(&mut conn, id, &key, d).await?;
+                let codes =
+                    crate::reports::register_day_offline_codes(&mut conn, id, &key, d).await?;
                 reg_day_rows.push(vec![
                     esc(&crate::names::register_title(
                         s(r, 17).as_deref(),
@@ -728,13 +730,19 @@ async fn installation_body(
                     )),
                     format!("{words}, {}", esc(&crate::reports::day_words(d))),
                     esc(&crate::reports::docs_words(&docs)),
+                    esc(&crate::reports::offline_codes_words(codes)),
                 ]);
             }
         }
     }
     b.push_str("<h2>Каси за день</h2>");
     b.push_str(&table(
-        &["Каса", "День", "Документи у фінальному стані"],
+        &[
+            "Каса",
+            "День",
+            "Документи у фінальному стані",
+            "Офлайн-коди",
+        ],
         &reg_day_rows,
     ));
 

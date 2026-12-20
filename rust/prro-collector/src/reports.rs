@@ -417,6 +417,40 @@ pub async fn register_day_docs(
     .await
 }
 
+/// One register's offline codes on `day` (a gateway that sends them): (received, given again
+/// and already held, spent); `None` when nothing was reported for the day.
+pub async fn register_day_offline_codes(
+    conn: &mut SqliteConnection,
+    install_id: &str,
+    register_key: &str,
+    day: &str,
+) -> sqlx::Result<Option<(i64, i64, i64)>> {
+    sqlx::query_as(
+        "SELECT received, deduped, spent FROM daily_offline_codes \
+         WHERE install_id = ? AND register_key = ? AND day = ?",
+    )
+    .bind(install_id)
+    .bind(register_key)
+    .bind(day)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// `отримано 2000 (ще 10 повторно, вже були), витрачено 3` — `—` for none.
+pub fn offline_codes_words(codes: Option<(i64, i64, i64)>) -> String {
+    match codes {
+        None => "—".to_string(),
+        Some((received, deduped, spent)) => {
+            let again = if deduped > 0 {
+                format!(" (ще {deduped} повторно, вже були)")
+            } else {
+                String::new()
+            };
+            format!("отримано {received}{again}, витрачено {spent}")
+        }
+    }
+}
+
 /// `SELL 140 (з них REJECTED 1), RETURN 3` — documents by type, the states other than `ACK`
 /// named; `—` for none.
 pub fn docs_words(docs: &[(String, String, i64)]) -> String {

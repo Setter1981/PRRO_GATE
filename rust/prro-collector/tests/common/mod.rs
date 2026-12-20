@@ -381,6 +381,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
                 upper_bounds_ms: vec![100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000],
                 counts: vec![0, 12, 60, 50, 10, 4, 2, 1, 0, 1, 0, 0],
             }),
+            // A gateway from before the offline codes per register.
+            offline_codes: vec![],
         },
         problems: vec![problem("a1b2c3d4e5f60718", version, 1)],
         crashes: vec![],

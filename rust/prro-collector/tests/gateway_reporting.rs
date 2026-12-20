@@ -228,3 +228,72 @@ async fn a_database_of_schema_8_keeps_its_day_rows_as_the_pcs_own() {
         .unwrap();
     assert_eq!(pc[0], ("SELL".to_string(), "ACK".to_string(), 10));
 }
+
+/// A register's offline codes are kept per register and day, summed over the day's reports,
+/// and the register's day shows them; a report without them (an older gateway) changes nothing.
+#[tokio::test]
+async fn offline_codes_are_kept_per_register_and_day_and_shown_in_its_block() {
+    let h = harness("").await;
+    let codes = |o: u32, received: u64, deduped: u64, spent: u64| c::OfflineCodes {
+        register_ordinal: o,
+        received,
+        deduped,
+        spent,
+    };
+    let mut r = report(ID, 1, "0.2.2");
+    r.counters.offline_codes = vec![codes(1, 2000, 0, 3), codes(2, 0, 0, 1)];
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    let mut r = report(ID, 2, "0.2.2");
+    r.counters.offline_codes = vec![codes(1, 0, 10, 2)];
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(
+        h.report(&report(ID, 3, "0.2.1")).await.status,
+        StatusCode::OK
+    );
+    let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT register_key, day, received, deduped, spent FROM daily_offline_codes \
+         ORDER BY register_key",
+    )
+    .fetch_all(&h.st.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("4000162280".into(), "2026-12-14".into(), 2000, 10, 5),
+            ("4000162281".into(), "2026-12-14".into(), 0, 0, 1)
+        ]
+    );
+    let (cookie, _) = h.login().await;
+    let page = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    let day = page.split("<h2>Каси за день</h2>").nth(1).unwrap();
+    assert!(
+        day.contains("отримано 2000 (ще 10 повторно, вже були), витрачено 5"),
+        "{day}"
+    );
+    assert!(day.contains("отримано 0, витрачено 1"), "{day}");
+}
+
+/// Schema 8 → 10: the offline codes' table is there, empty, and the rows kept before stay.
+#[tokio::test]
+async fn a_database_of_schema_8_gets_an_empty_offline_codes_table() {
+    let (_dir, pool) = upgraded_from(
+        8,
+        &[format!(
+            "INSERT INTO daily_codes (install_id, day, kind, register_ordinal, code, count) \
+             VALUES ('{ID}', '2026-12-14', 'refusal', 1, 'NO_OPEN_SHIFT', 2)"
+        )],
+    )
+    .await;
+    let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM daily_offline_codes")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        count("SELECT SUM(count) FROM daily_codes").await.unwrap(),
+        2
+    );
+}

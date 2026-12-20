@@ -265,6 +265,25 @@ pub struct Counters {
     pub tax_service_errors: Vec<CodeCount>,
     /// Wire round trip of accepted online sales in the period.
     pub online_sale_latency_ms: Option<Histogram>,
+    /// The offline codes of each register in the period (registers with any). Absent from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_codes: Vec<OfflineCodes>,
+}
+
+/// One register's offline codes in a report's period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineCodes {
+    pub register_ordinal: u32,
+    /// Codes the tax service gave that were stored (new ones).
+    #[serde(default)]
+    pub received: u64,
+    /// Codes it gave again that the register already held (not stored twice).
+    #[serde(default)]
+    pub deduped: u64,
+    /// Codes a document used.
+    #[serde(default)]
+    pub spent: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -649,6 +668,43 @@ mod tests {
         let read: OldRegister =
             serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!((read.ordinal, read.held_documents), (1, 0));
+    }
+
+    /// The offline codes per register are additive: an older sender's counters read without
+    /// them and a report without any sends no key; the reader of before reads a newer one.
+    #[test]
+    fn the_offline_codes_per_register_are_additive_both_ways() {
+        let old: Counters = serde_json::from_str(r#"{"documents":[],"refusals":[]}"#).unwrap();
+        assert!(old.offline_codes.is_empty());
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("offline_codes"));
+        let new = Counters {
+            offline_codes: vec![OfflineCodes {
+                register_ordinal: 2,
+                received: 2000,
+                deduped: 10,
+                spent: 3,
+            }],
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Counters>(&text).unwrap(), new);
+        let partial: OfflineCodes =
+            serde_json::from_str(r#"{"register_ordinal":1,"spent":4}"#).unwrap();
+        assert_eq!(
+            (partial.received, partial.deduped, partial.spent),
+            (0, 0, 4)
+        );
+
+        /// `Counters` before the offline codes.
+        #[derive(Deserialize)]
+        struct OldCounters {
+            #[serde(default)]
+            documents: Vec<DocCount>,
+        }
+        let read: OldCounters = serde_json::from_str(&text).unwrap();
+        assert!(read.documents.is_empty());
     }
 
     #[test]

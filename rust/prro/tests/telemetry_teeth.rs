@@ -1889,3 +1889,90 @@ async fn consent_on_before_the_process_started_counts_from_the_start() {
         "switched on at 01:00 in a run before, this one started at 05:00"
     );
 }
+
+// ── the offline codes: received and spent, per register and period ──────────────────────────
+
+/// A register's offline codes in the period: those the tax service gave that were stored, those
+/// it gave again that the register already held, and those a document used — each in the period
+/// it happened in, per register; a register with none has no line; an audit row that does not
+/// read as JSON counts nothing and fails nothing.
+#[tokio::test]
+async fn the_offline_codes_received_and_spent_are_counted_per_register_and_period() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    for (payload, created_at) in [
+        (r#"{"inserted":2000,"deduped":0}"#, "2026-12-09 01:00:00"),
+        (r#"{"inserted":0,"deduped":10}"#, "2026-12-09 01:30:00"),
+        ("not json", "2026-12-09 01:40:00"),
+        (r#"{"inserted":500,"deduped":7}"#, "2026-12-08 22:00:00"),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+             event_payload_json, created_at) \
+             VALUES ('node_state', ?, 'OFFLINE_CODES_RECEIVED', 'INFO', ?, ?)",
+        )
+        .bind(FN1)
+        .bind(payload)
+        .bind(created_at)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let code = |lnd: i64, consumed_at: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO offline_codes (fiscal_number, code_lnd, consumed_at) VALUES (?, ?, ?)",
+        )
+        .bind(FN1)
+        .bind(lnd)
+        .bind(consumed_at)
+        .execute(&g.main)
+    };
+    for (lnd, consumed_at) in [
+        (1, Some("2026-12-08 23:00:00")),
+        (2, Some("2026-12-09 01:10:00")),
+        (3, Some("2026-12-09 01:20:00")),
+        (4, Some("2026-12-09 01:50:00")),
+        (5, None),
+        (6, None),
+    ] {
+        code(lnd, consumed_at).await.unwrap();
+    }
+    let first = build_at(&g, 1, at(2, 0, 0)).await;
+    assert_eq!(
+        first.report.counters.offline_codes,
+        [prro_telemetry_contract::OfflineCodes {
+            register_ordinal: 1,
+            received: 2000,
+            deduped: 10,
+            spent: 3,
+        }],
+        "the period's own, register 1 only"
+    );
+
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        &rfc3339(at(2, 0, 0)),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_codes (fiscal_number, code_lnd, consumed_at) \
+         VALUES (?, 7, '2026-12-09 03:00:00')",
+    )
+    .bind(FN2)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let second = build_at(&g, 1, at(4, 0, 0)).await;
+    assert_eq!(
+        second.report.counters.offline_codes,
+        [prro_telemetry_contract::OfflineCodes {
+            register_ordinal: 2,
+            received: 0,
+            deduped: 0,
+            spent: 1,
+        }]
+    );
+}

@@ -424,6 +424,22 @@ pub async fn apply_report(
         .execute(&mut *conn)
         .await?;
     }
+    for o in r.counters.offline_codes.iter().take(256) {
+        sqlx::query(
+            "INSERT INTO daily_offline_codes (install_id, day, register_key, received, deduped, \
+             spent) VALUES (?,?,?,?,?,?) ON CONFLICT(install_id, day, register_key) DO UPDATE SET \
+             received = received + excluded.received, deduped = deduped + excluded.deduped, \
+             spent = spent + excluded.spent",
+        )
+        .bind(id)
+        .bind(&day)
+        .bind(report_register_key(r, o.register_ordinal))
+        .bind(o.received.min(i64::MAX as u64) as i64)
+        .bind(o.deduped.min(i64::MAX as u64) as i64)
+        .bind(o.spent.min(i64::MAX as u64) as i64)
+        .execute(&mut *conn)
+        .await?;
+    }
     for (kind, list) in [
         ("refusal", &r.counters.refusals),
         ("tax_service", &r.counters.tax_service_errors),

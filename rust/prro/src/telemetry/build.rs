@@ -172,6 +172,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .map(|(n, (f, _))| (f.clone(), u32::try_from(n + 1).unwrap_or(u32::MAX)))
         .collect();
     let mut registers = Vec::new();
+    let mut offline_codes = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
         let node: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT mode, shift_state, current_month_offline_seconds FROM node_state \
@@ -205,6 +206,44 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .bind(fiscal_number)
         .fetch_one(pool)
         .await?;
+        // Its offline codes in the period: received from the tax service — the counts of the
+        // code requests' audit rows (stored new; given again and already held) — and spent
+        // (a document used them). A row that does not read as JSON counts nothing.
+        let (received, deduped): (i64, i64) = sqlx::query_as(
+            "SELECT \
+               COALESCE(SUM(CASE WHEN json_valid(event_payload_json) \
+                 THEN CAST(json_extract(event_payload_json, '$.inserted') AS INTEGER) END), 0), \
+               COALESCE(SUM(CASE WHEN json_valid(event_payload_json) \
+                 THEN CAST(json_extract(event_payload_json, '$.deduped') AS INTEGER) END), 0) \
+             FROM audit_log WHERE entity_type = 'node_state' AND entity_id = ? \
+               AND event_type = ? \
+               AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)",
+        )
+        .bind(fiscal_number)
+        .bind(crate::services::offline_sync::offline_code_replenish::EVENT_CODES_RECEIVED)
+        .bind(&period_from)
+        .bind(&to)
+        .fetch_one(pool)
+        .await?;
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \
+             AND consumed_at IS NOT NULL \
+             AND julianday(consumed_at) >= julianday(?) AND julianday(consumed_at) < julianday(?)",
+        )
+        .bind(fiscal_number)
+        .bind(&period_from)
+        .bind(&to)
+        .fetch_one(pool)
+        .await?;
+        let codes = c::OfflineCodes {
+            register_ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
+            received: u64::try_from(received).unwrap_or(0),
+            deduped: u64::try_from(deduped).unwrap_or(0),
+            spent: u64::try_from(spent).unwrap_or(0),
+        };
+        if codes.received + codes.deduped + codes.spent > 0 {
+            offline_codes.push(codes);
+        }
         // How many of its documents are not in a final state now (in flight, or resting
         // offline until the drain): the period counts below hold final documents only.
         let not_final: i64 = sqlx::query_scalar(&format!(
@@ -349,6 +388,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             })
             .collect(),
         online_sale_latency_ms: histogram,
+        offline_codes,
     };
 
     // The journal rows changed since the last report.

@@ -128,6 +128,10 @@ Going back to an older binary after a migration has run: it refuses the newer da
   («Каси за день»). Every row from before, and every row of an older gateway, is the PC's own
   (`register_key = ''`); the overview's day block sums both. `registers.not_final_documents`:
   the register's documents not in a final state at its report (NULL from an older gateway).
+- `0010_offline_codes_by_register` — `daily_offline_codes`: per register and shops' day, the
+  offline codes the tax service gave that were stored (`received`), those it gave again that
+  the register already held (`deduped`) and those a document used (`spent`), summed over the
+  day's reports; shown in «Каси за день». Additive; empty until a gateway sends them.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
