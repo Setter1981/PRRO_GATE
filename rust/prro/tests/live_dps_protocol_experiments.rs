@@ -40,8 +40,8 @@
 //! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODE` | E2, one of the two | an UNUSED offline code the register already holds |
 //! | `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST` | E2, one of the two | `1` = no code given: E2 first requests ONE code (T=112, `SIZE='1'`) |
 //! | `PRRO_LIVE_EXPERIMENT_Z_SUM_KOP` / `_Z_SELL_COUNT` | cleanup only | totals of the shift being closed |
-//! | `PRRO_LIVE_EXPERIMENT_KEY2_PATH` / `_KEY2_PASS` | E9 only | the second cashier's key (password never logged) |
-//! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6 | unused offline codes, comma-separated (E3a/E4/E6: or the code request) |
+//! | `PRRO_LIVE_EXPERIMENT_KEY2_PATH` / `_KEY2_PASS` | E9, E9b, E11, E40, E50 | the second cashier's key (password never logged) |
+//! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6, E50 | unused offline codes, comma-separated (E3a/E4/E6: or the code request; E50: nine, never the code request) |
 //! | `PRRO_LIVE_EXPERIMENT_CODE_COUNT` | no | codes per request, 1..=10, default 6 |
 //! | `PRRO_LIVE_EXPERIMENT_BACKDATE_TS` | E3b only | Kyiv `YYYYMMDDHHMMSS`, after the server's last document, ≥60 s ago |
 //! | `PRRO_LIVE_EXPERIMENT_SHIFT_SALES` | E3b only | 1.00 UAH sales already in the open shift (E3a's LEFT line) |
@@ -2953,6 +2953,455 @@ fn e48_held_by_answers(sent: &[E48Sent]) -> usize {
     sent.iter().take_while(|s| s.sent == Sent::Accepted).count()
 }
 
+// ─── E50 pure helpers: days apart, another cashier, three shifts, ONE offline session ──
+
+/// What one of E50's documents is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum E50Kind {
+    Begin,
+    Open,
+    Sale,
+    Z,
+    End,
+}
+
+/// One document of E50's plan (the brief's table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct E50Doc {
+    /// Its number in the plan, 1..=10.
+    n: u32,
+    kind: E50Kind,
+    /// The shift it belongs to (0: the session's BEGIN and END).
+    shift: u32,
+    /// Its `<TS>` in minutes after D1; `None` = the END, dated when it is built (now).
+    at_min: Option<i64>,
+    signer: Signer,
+}
+
+const fn e50_doc(n: u32, kind: E50Kind, shift: u32, at_min: Option<i64>, signer: Signer) -> E50Doc {
+    E50Doc {
+        n,
+        kind,
+        shift,
+        at_min,
+        signer,
+    }
+}
+
+/// D1 = R − 50 h (R = the moment of the run).
+const E50_HOURS_BACK: i64 = 50;
+
+/// The plan: everything of days 1–3 offline, dated from D1, built and signed at the run.
+const E50_DOCS: [E50Doc; 10] = [
+    e50_doc(1, E50Kind::Begin, 0, Some(0), Signer::Key1),
+    e50_doc(2, E50Kind::Open, 1, Some(1), Signer::Key1),
+    e50_doc(3, E50Kind::Sale, 1, Some(2), Signer::Key1),
+    e50_doc(4, E50Kind::Z, 1, Some(23 * 60 + 50), Signer::Key1),
+    e50_doc(5, E50Kind::Open, 2, Some(24 * 60 + 10), Signer::Key2),
+    e50_doc(6, E50Kind::Sale, 2, Some(24 * 60 + 11), Signer::Key2),
+    e50_doc(7, E50Kind::Z, 2, Some(48 * 60), Signer::Key2),
+    e50_doc(8, E50Kind::Open, 3, Some(48 * 60 + 10), Signer::Key1),
+    e50_doc(9, E50Kind::Sale, 3, Some(48 * 60 + 11), Signer::Key1),
+    e50_doc(10, E50Kind::End, 0, None, Signer::Key1),
+];
+
+/// Offline codes: one for every document but the END (online-shaped, as the drain mints it).
+const E50_CODES: usize = 9;
+/// After an unclear answer: one `lastChk` — is that document the server's tip?
+const E50_UNCLEAR_RPCS: u32 = 1;
+/// Preflight, the ten documents, the read after an unclear answer, and the closing helper's
+/// worst case ([`Run::close`]: `statusRro`, `lastChk` + END, ≤3 `lastChk`, Z, `statusRro`,
+/// `lastChk`).  No code request: see [`e50_codes_checked`].
+const E50_CAP: u32 = PREFLIGHT_RPCS + E50_DOCS.len() as u32 + E50_UNCLEAR_RPCS + OFFLINE_CLOSING;
+/// The ten documents, and the closing helper's END and Z.
+const E50_DOC_CAP: u32 = E50_DOCS.len() as u32 + 2;
+
+/// The three questions E50 asks, each with the plan documents its answer rests on.
+const E50_QUESTIONS: [(&str, &[u32]); 3] = [
+    ("day_apart", &[4, 5, 7, 8]),
+    ("another_cashier", &[5, 6, 7]),
+    ("three_shifts", &[8, 9]),
+];
+
+fn signer_name(s: Signer) -> &'static str {
+    match s {
+        Signer::Key1 => "key 1",
+        Signer::Key2 => "key 2",
+    }
+}
+
+impl E50Doc {
+    fn label(self) -> String {
+        let what = match self.kind {
+            E50Kind::Begin => "offline BEGIN".to_string(),
+            E50Kind::Open => format!("offline SHIFT_OPEN {}", self.shift),
+            E50Kind::Sale => format!("offline sale S{}", self.shift),
+            E50Kind::Z => format!("offline Z of shift {}", self.shift),
+            E50Kind::End => "END".to_string(),
+        };
+        format!("#{} {what} ({})", self.n, signer_name(self.signer))
+    }
+
+    /// Local number: the BEGIN = the server's last + 1; then per shift (the protocol's rule,
+    /// as E6 / E48): the shift open 0, its sale 1, its Z 2; the END after S3 is 2.
+    fn di(self, server_last_di: u32) -> u32 {
+        match self.kind {
+            E50Kind::Begin => server_last_di + 1,
+            E50Kind::Open => 0,
+            E50Kind::Sale => 1,
+            E50Kind::Z | E50Kind::End => 2,
+        }
+    }
+
+    /// What the production builder builds; the Z of shift `s` is NO = `z1` + s − 1 with its
+    /// one 1.00 cash sale.
+    fn doc_kind(self, z1: u32) -> DocKind {
+        match self.kind {
+            E50Kind::Begin => DocKind::Begin,
+            E50Kind::Open => DocKind::ShiftOpen,
+            E50Kind::Sale => DocKind::Sale,
+            E50Kind::Z => sales_z(z1 + self.shift - 1, 1),
+            E50Kind::End => DocKind::End,
+        }
+    }
+}
+
+fn e50_d1(r: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    r - chrono::Duration::hours(E50_HOURS_BACK)
+}
+
+/// The instant of `d` for a run at `r` (`None` for the END: dated when it is built).
+fn e50_at(d: E50Doc, r: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+    d.at_min
+        .map(|m| e50_d1(r) + chrono::Duration::minutes(m))
+}
+
+/// D1 under the harness's rule for a backdated document ([`backdate_checked`], E3b / E19b):
+/// its `<TS>` later than the server's last document's and at least 60 s before `r`.  A
+/// refusal names the earliest moment E50 can run.
+fn e50_d1_checked(
+    r: chrono::DateTime<chrono::Utc>,
+    server_last_ts: Option<&str>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let d1 = e50_d1(r);
+    let d1_ts = kyiv_ts(d1).0;
+    if parse_kyiv_ts(&d1_ts).is_none() {
+        return Err(format!(
+            "D1 = R - 50 h = {d1_ts} falls into a Kyiv clock change; run an hour later"
+        ));
+    }
+    if backdate_checked(Some(&d1_ts), server_last_ts, r).is_ok() {
+        return Ok(d1);
+    }
+    let last = server_last_ts.unwrap_or_default();
+    match server_last_ts.and_then(parse_kyiv_ts) {
+        None => Err(format!(
+            "the server's last document has no readable <TS> ({last:?}); D1 = R - 50 h = \
+             {d1_ts} cannot be checked against it"
+        )),
+        Some(t) => {
+            let earliest = t
+                + chrono::Duration::hours(E50_HOURS_BACK)
+                + chrono::Duration::minutes(1);
+            Err(format!(
+                "D1 = R - 50 h = {d1_ts} (Kyiv) is not later than the server's last document's \
+                 <TS> {last}: the harness's backdating rule refuses it. E50 can run from {} \
+                 (Kyiv) on - the server's last document + 50 h + 1 min - with no document sent \
+                 on this register before then",
+                kyiv_ts(earliest).0
+            ))
+        }
+    }
+}
+
+/// E50's nine codes, from `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` only.  The code request is NOT
+/// used: it is a document the server then holds as its last one, dated now, and the BEGIN
+/// (dated D1 = R − 50 h) would be dated before it — the harness's backdating rule
+/// ([`backdate_checked`]) refuses a document not later than the server's last.
+fn e50_codes_checked(
+    codes: Option<&str>,
+    allow_request: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if codes.is_some() {
+        return codes_checked(codes, E50_CODES);
+    }
+    let why = "E50 does not use the code request: the request is a document the server then \
+               holds as its last, dated now, and the BEGIN dated R - 50 h would be dated before \
+               it, which the harness's backdating rule refuses";
+    if allow_request == Some("1") {
+        Err(format!(
+            "{ENV_ALLOW_CODE_REQUEST}=1 is not enough here - {why}; give {E50_CODES} unused \
+             codes in {ENV_OFFLINE_CODES} (taken by a separate request at least 50 h before the \
+             run)"
+        ))
+    } else {
+        Err(format!(
+            "{E50_CODES} unused offline codes are needed in {ENV_OFFLINE_CODES} \
+             (comma-separated); {why}"
+        ))
+    }
+}
+
+/// One offline document of E50's package, built locally (unsigned).
+#[derive(Debug, Clone)]
+struct E50PkgDoc {
+    doc: E50Doc,
+    kind: DocKind,
+    di: u32,
+    /// Its `<TS>` (Kyiv `YYYYMMDDHHMMSS`) and the same digits as the envelope `date_time`.
+    ts: String,
+    dt: i64,
+    code: String,
+    prev: [u8; 32],
+    xml: Vec<u8>,
+    hash: [u8; 32],
+}
+
+/// E50's offline documents 1–9 through the production builders, for a run at `r`: each dated
+/// D1 + its minutes, `<MAC ID='code n'>` = H(the previous unsigned XML) — the first from
+/// `tip` — numbered by [`E50Doc::di`], the Zs NO `z1`, `z1` + 1.  The END is not in it (it is
+/// dated when it is built).  Refuses fewer than nine codes, and times that do not increase.
+fn e50_package(
+    fiscal_number: &str,
+    tn: &str,
+    r: chrono::DateTime<chrono::Utc>,
+    tip: [u8; 32],
+    server_last_di: u32,
+    z1: u32,
+    codes: &[String],
+) -> Result<Vec<E50PkgDoc>, String> {
+    if codes.len() < E50_CODES {
+        return Err(format!(
+            "{} offline code(s), {E50_CODES} needed",
+            codes.len()
+        ));
+    }
+    let mut prev = tip;
+    let mut last_dt: Option<i64> = None;
+    let mut out = Vec::new();
+    for doc in E50_DOCS {
+        let Some(at) = e50_at(doc, r) else {
+            continue;
+        };
+        let (ts, dt) = kyiv_ts(at);
+        if last_dt.is_some_and(|l| dt <= l) {
+            return Err(format!(
+                "{}: its Kyiv time {ts} is not after the document before it (a clock change \
+                 inside the 50 h?); nothing built",
+                doc.label()
+            ));
+        }
+        let code = codes[doc.n as usize - 1].clone();
+        let kind = doc.doc_kind(z1);
+        let di = doc.di(server_last_di);
+        let xml = doc_xml(
+            &kind,
+            fiscal_number,
+            tn,
+            &ts,
+            Some(&prev),
+            di,
+            Some(code.as_str()),
+        )?;
+        let hash = sha256(&xml);
+        out.push(E50PkgDoc {
+            doc,
+            kind,
+            di,
+            ts,
+            dt,
+            code,
+            prev,
+            xml,
+            hash,
+        });
+        prev = hash;
+        last_dt = Some(dt);
+    }
+    Ok(out)
+}
+
+/// The shift open — (shift, its sales) — when the server holds the first `held` documents.
+fn e50_open_shift(held: usize) -> Option<(u32, u32)> {
+    let docs = &E50_DOCS[..held.min(E50_DOCS.len())];
+    let last = docs
+        .iter()
+        .rev()
+        .find(|d| matches!(d.kind, E50Kind::Open | E50Kind::Z))?;
+    (last.kind == E50Kind::Open).then(|| {
+        let sales = docs
+            .iter()
+            .filter(|d| d.kind == E50Kind::Sale && d.shift == last.shift)
+            .count() as u32;
+        (last.shift, sales)
+    })
+}
+
+/// Online unless the BEGIN is held without the END.
+fn e50_online(held: usize) -> bool {
+    held == 0 || held >= E50_DOCS.len()
+}
+
+/// What the closing helper ([`Run::close`]) sends when the server holds the first `held`
+/// documents and reports the state they imply: an END from the server's tip when offline, a
+/// Z (key 1) when a shift is open — its number `z1` + the Zs held, its sales.
+fn e50_cleanup(held: usize, z1: u32) -> String {
+    let z = e50_open_shift(held).map(|(shift, sales)| {
+        format!(
+            "Z of shift {shift} NO={} ({sales} sale(s), {sales}.00 cash) by key 1",
+            z1 + shift - 1
+        )
+    });
+    match (!e50_online(held), z) {
+        (true, Some(z)) => format!("END from the server's tip, then {z}"),
+        (true, None) => "END from the server's tip only (no shift open)".into(),
+        (false, Some(z)) => z,
+        (false, None) => "nothing to send (no shift open, online)".into(),
+    }
+}
+
+/// One plan document sent, and what became of it.
+#[derive(Debug, Clone)]
+struct E50Sent {
+    n: u32,
+    hash: [u8; 32],
+    ts: String,
+    sent: Sent,
+    /// [`answer_summary`] of the answer.
+    answer: String,
+}
+
+fn e50_list(ns: &[u32]) -> String {
+    ns.iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// One question's answer in words, from the plan documents sent (in order; the plan stops at
+/// the first one not accepted).
+fn e50_answer(docs: &[u32], sent: &[E50Sent]) -> String {
+    let accepted: Vec<u32> = docs
+        .iter()
+        .copied()
+        .filter(|n| {
+            sent.iter()
+                .any(|s| s.n == *n && s.sent == Sent::Accepted)
+        })
+        .collect();
+    if accepted.len() == docs.len() {
+        return "accepted".into();
+    }
+    let stop = sent.iter().find(|s| s.sent != Sent::Accepted);
+    match stop {
+        Some(s) if docs.contains(&s.n) => {
+            let what = if s.sent == Sent::Refused {
+                "refused"
+            } else {
+                "no clear answer"
+            };
+            if accepted.is_empty() {
+                format!("{what} at #{}", s.n)
+            } else {
+                format!("{what} at #{} (after {} accepted)", s.n, e50_list(&accepted))
+            }
+        }
+        _ => {
+            let at = match (stop, sent.last()) {
+                (Some(s), _) => format!("the plan stopped at #{}", s.n),
+                (None, Some(s)) => format!("the plan stopped after #{}", s.n),
+                (None, None) => "no document was sent".into(),
+            };
+            if accepted.is_empty() {
+                format!("not reached ({at})")
+            } else {
+                let missing: Vec<u32> = docs
+                    .iter()
+                    .copied()
+                    .filter(|n| !accepted.contains(n))
+                    .collect();
+                format!(
+                    "partly: {} accepted, {} not reached ({at})",
+                    e50_list(&accepted),
+                    e50_list(&missing)
+                )
+            }
+        }
+    }
+}
+
+/// Hours and minutes from one Kyiv `<TS>` to another.
+fn e50_span(from_ts: &str, to_ts: &str) -> Option<String> {
+    let m = (parse_kyiv_ts(to_ts)? - parse_kyiv_ts(from_ts)?).num_minutes();
+    Some(format!("{} h {:02} min", m / 60, m % 60))
+}
+
+/// The session's length by its documents' times: from the BEGIN's `<TS>` to the END's — or,
+/// without an accepted END, to the last document accepted.
+fn e50_session_length(sent: &[E50Sent]) -> String {
+    let Some(begin) = sent
+        .iter()
+        .find(|s| s.n == 1 && s.sent == Sent::Accepted)
+    else {
+        return "no session: the BEGIN was not accepted".into();
+    };
+    let last = sent
+        .iter()
+        .rev()
+        .find(|s| s.sent == Sent::Accepted)
+        .unwrap_or(begin);
+    let span = e50_span(&begin.ts, &last.ts).unwrap_or_else(|| "unreadable times".into());
+    if last.n == E50_DOCS.len() as u32 {
+        format!(
+            "{span} by the documents' times (BEGIN {} -> END {})",
+            begin.ts, last.ts
+        )
+    } else {
+        format!(
+            "not closed by the plan's END; {span} by the documents' times (BEGIN {} -> #{} {})",
+            begin.ts, last.n, last.ts
+        )
+    }
+}
+
+/// The verdict's answers: the three questions, and the session's length.
+fn e50_verdict(sent: &[E50Sent]) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = E50_QUESTIONS
+        .iter()
+        .map(|(q, docs)| (*q, e50_answer(docs, sent)))
+        .collect();
+    v.push(("session_length", e50_session_length(sent)));
+    v
+}
+
+/// The server's code and text out of an [`answer_summary`] (`REFUSED(code: text)`,
+/// `OTHER(error)`); `-` where there is no code.
+fn e50_code_text(summary: &str) -> (String, String) {
+    let inner = |p: &str| summary.strip_prefix(p).and_then(|s| s.strip_suffix(')'));
+    if let Some((code, text)) = inner("REFUSED(").and_then(|s| s.split_once(": ")) {
+        return (code.to_string(), text.to_string());
+    }
+    if let Some(e) = inner("OTHER(") {
+        return ("-".into(), e.to_string());
+    }
+    ("-".into(), summary.to_string())
+}
+
+/// Which document the server's tip is: one of the plan's, the tip before the run, or neither
+/// (the closing helper's own END / Z, or another).
+fn e50_tip_is(tip: Option<[u8; 32]>, preflight_tip: Option<[u8; 32]>, sent: &[E50Sent]) -> String {
+    let Some(t) = tip else {
+        return "unreadable".into();
+    };
+    if let Some(s) = sent.iter().rev().find(|s| s.hash == t) {
+        return E50_DOCS[s.n as usize - 1].label();
+    }
+    if preflight_tip == Some(t) {
+        return "the server's tip before the run".into();
+    }
+    "not one of the plan's documents (the closing's END / Z, or another)".into()
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -3133,6 +3582,12 @@ struct Run {
     raw_channel: Option<tonic::transport::Channel>,
     /// E45: a code request's log line carries the count and a few samples, never the list.
     codes_sample_only: bool,
+    /// The last `statusRro` answered: (shift open, online, documents sent before it) — E50's
+    /// final line.  Set by [`Run::status`]; nothing reads it to decide what is sent.
+    last_status: Option<(bool, bool, u32)>,
+    /// The last `lastChk` answered: id, tip, the fields read — E50's final line.  Set by
+    /// [`Run::last`]; nothing reads it to decide what is sent.
+    last_read: Option<(String, Option<[u8; 32]>, DocSummary)>,
 }
 
 impl Run {
@@ -3214,6 +3669,8 @@ impl Run {
             last_answer: String::new(),
             raw_channel: None,
             codes_sample_only: false,
+            last_status: None,
+            last_read: None,
         })
     }
 
@@ -3298,6 +3755,7 @@ impl Run {
         let r = self.channel()?.status_rro(&sign).await;
         match &r {
             Ok(s) => {
+                self.last_status = Some((s.open_shift, s.online, self.docs_sent));
                 let is_key2 = self
                     .ski2
                     .as_deref()
@@ -3359,6 +3817,7 @@ impl Run {
                 let tip = content.as_deref().map(sha256);
                 let summary = content.as_deref().map(parse_doc_summary);
                 let s = summary.clone().unwrap_or_default();
+                self.last_read = Some((ack.id.clone(), tip, s.clone()));
                 self.note(&[
                     ("event", "LASTCHK".into()),
                     ("label", label.into()),
@@ -9115,6 +9574,451 @@ async fn live_e48_offline_z_then_offline_shift_open() {
     assert!(matches!(body, Ok(Ok(()))), "E48: body {body_outcome}");
 }
 
+// ─── E50 — a day's gap, another cashier, three shifts in ONE offline session ─
+
+/// What E50 recorded, for its STOPPED, VERDICT and FINAL lines.
+#[derive(Default)]
+struct E50Rec {
+    /// The Z number of shift 1 (the preflight's); shift 2 and 3 take + 1 and + 2.
+    z1: u32,
+    preflight_tip: Option<[u8; 32]>,
+    /// Every plan document sent, in order.
+    sent: Vec<E50Sent>,
+    /// The `E50_STOPPED` line in short, for the verdict.
+    stopped: Option<String>,
+}
+
+/// Send one plan document (exactly one `sendChkV2`, through [`Run::send_doc`]) and record it.
+/// An accepted Z closes its shift for the closing helper: its Z is then the next shift's
+/// (number + 1, only that shift's sales).  After an unclear answer, ONE `lastChk`: whether
+/// the document is the server's tip decides the same bookkeeping.  The first document not
+/// accepted is logged as `E50_STOPPED` with the server's code and text.
+async fn e50_send(
+    run: &mut Run,
+    rec: &mut E50Rec,
+    doc: E50Doc,
+    ts: &str,
+    b: &Built,
+) -> Result<Sent, String> {
+    let sent = match run.send_doc(&format!("E50 {}", doc.label()), b).await {
+        Ok(s) => s,
+        Err(e) => {
+            run.note(&[
+                ("event", "E50_STOPPED".into()),
+                ("at", doc.n.to_string()),
+                ("doc", doc.label()),
+                ("code", "-".into()),
+                ("text", format!("not sent: {e}")),
+            ]);
+            rec.stopped = Some(format!("at=#{} {}: not sent: {e}", doc.n, doc.label()));
+            return Err(e);
+        }
+    };
+    rec.sent.push(E50Sent {
+        n: doc.n,
+        hash: b.unsigned_sha,
+        ts: ts.to_string(),
+        sent,
+        answer: run.last_answer.clone(),
+    });
+    let held = match sent {
+        Sent::Accepted => Some(true),
+        Sent::Refused => Some(false),
+        Sent::Unknown => run
+            .last(&format!("E50 after the unclear answer to #{}", doc.n))
+            .await
+            .ok()
+            .and_then(|l| l.tip)
+            .map(|t| t == b.unsigned_sha),
+    };
+    if sent == Sent::Unknown && held == Some(true) {
+        // The server holds it: book it as accepted (the chain, and a sale for the Z).
+        run.expected_tip = Some(b.unsigned_sha);
+        run.last_accepted_di = Some(b.di);
+        if let Some(s) = run
+            .sales
+            .iter_mut()
+            .find(|s| s.unsigned_sha == b.unsigned_sha)
+        {
+            s.ids.insert("held per the tip".into());
+        }
+    }
+    if held == Some(true) && doc.kind == E50Kind::Z {
+        run.z_number += 1;
+        run.sales.clear();
+    }
+    if sent != Sent::Accepted {
+        let (code, text) = e50_code_text(&run.last_answer);
+        let held_per_tip = match (sent, held) {
+            (Sent::Refused, _) => "-",
+            (_, Some(true)) => "yes (it is the server's tip)",
+            (_, Some(false)) => "no (the server's tip is another document)",
+            (_, None) => "unknown (the tip cannot be read)",
+        };
+        run.note(&[
+            ("event", "E50_STOPPED".into()),
+            ("at", doc.n.to_string()),
+            ("doc", doc.label()),
+            (
+                "answer",
+                if sent == Sent::Refused {
+                    "REFUSED"
+                } else {
+                    "NO_CLEAR_ANSWER"
+                }
+                .into(),
+            ),
+            ("code", code),
+            ("text", text),
+            ("held_per_tip", held_per_tip.into()),
+            (
+                "detail",
+                "nothing further of the plan is sent; the closing helper leaves the register \
+                 clean"
+                    .into(),
+            ),
+        ]);
+        rec.stopped = Some(format!(
+            "at=#{} {}: {}",
+            doc.n,
+            doc.label(),
+            run.last_answer
+        ));
+    }
+    Ok(sent)
+}
+
+async fn e50_body(run: &mut Run, rec: &mut E50Rec, pkg: &[E50PkgDoc]) -> Result<(), String> {
+    // Everything of days 1-3 signed first, each by its own key, before anything is sent — as
+    // a drain finds the documents of an outage.
+    let mut built = Vec::new();
+    for d in pkg {
+        let (kind, wire_local_number, check_type) = wire_shape(&d.kind, d.di);
+        run.signer = d.doc.signer;
+        let b = run
+            .sign(
+                kind,
+                d.xml.clone(),
+                d.di,
+                wire_local_number,
+                Some(d.prev),
+                check_type,
+                Some(d.code.clone()),
+                Some(d.code.clone()),
+                d.dt,
+            )
+            .await;
+        run.signer = Signer::Key1;
+        let b = b?;
+        run.note(&[
+            ("event", "E50_SIGNED".into()),
+            ("doc", d.doc.label()),
+            ("ts", d.ts.clone()),
+            ("di", d.di.to_string()),
+            ("wire_local_number", wire_local_number.to_string()),
+            ("code", d.code.clone()),
+            ("signer_ski", b.signer_ski.clone()),
+            ("prev", hex_lower(&d.prev)),
+            ("unsigned_sha256", hex_lower(&d.hash)),
+        ]);
+        built.push(b);
+    }
+    // Delivered in order; the first one not accepted stops the plan.
+    for (d, b) in pkg.iter().zip(&built) {
+        if d.doc.kind == E50Kind::Open {
+            run.shift_open_sent = true;
+        }
+        match e50_send(run, rec, d.doc, &d.ts, b).await? {
+            Sent::Accepted => {}
+            Sent::Refused => return Ok(()),
+            Sent::Unknown => {
+                return Err(format!(
+                    "{}: no clear answer; nothing further sent",
+                    d.doc.label()
+                ))
+            }
+        }
+    }
+    // 10. The END, as the drain mints it: online-shaped (bare `<MAC>` = H(S3), no code),
+    //     dated now, key 1.
+    let end = run.next_doc(DocKind::End, None).await?;
+    let ts = end.envelope.date_time.to_string();
+    match e50_send(run, rec, E50_DOCS[E50_DOCS.len() - 1], &ts, &end).await? {
+        Sent::Unknown => Err("END: no clear answer".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The plan, the times and every branch's cleanup, logged before anything is sent.
+fn e50_note_plan(
+    run: &mut Run,
+    z1: u32,
+    r: chrono::DateTime<chrono::Utc>,
+    pkg: &[E50PkgDoc],
+) {
+    run.note(&[
+        ("event", "E50_TIMES".into()),
+        ("r_kyiv", kyiv_ts(r).0),
+        ("d1_kyiv", kyiv_ts(e50_d1(r)).0),
+        (
+            "server_last_ts",
+            run.server_last_ts.clone().unwrap_or_default(),
+        ),
+        (
+            "z_numbers",
+            format!(
+                "shift 1 NO={z1}, shift 2 NO={}, shift 3 NO={}",
+                z1 + 1,
+                z1 + 2
+            ),
+        ),
+        ("key1_ski", run.ski1.clone()),
+        ("key2_ski", run.ski2.clone().unwrap_or_default()),
+    ]);
+    for d in pkg {
+        let from = if d.doc.n == 1 {
+            "the server's tip".to_string()
+        } else {
+            format!("H(#{})", d.doc.n - 1)
+        };
+        run.note(&[
+            ("event", "E50_PLAN".into()),
+            ("n", d.doc.n.to_string()),
+            ("doc", d.doc.label()),
+            ("ts", d.ts.clone()),
+            ("di", d.di.to_string()),
+            ("code", d.code.clone()),
+            ("chained_from", from),
+        ]);
+    }
+    let end = E50_DOCS[E50_DOCS.len() - 1];
+    run.note(&[
+        ("event", "E50_PLAN".into()),
+        ("n", end.n.to_string()),
+        ("doc", end.label()),
+        ("ts", "now (built after #9 is accepted)".into()),
+        ("di", end.di(0).to_string()),
+        ("code", "- (bare <MAC>, no id_offline)".into()),
+        ("chained_from", "H(#9)".into()),
+    ]);
+    run.note(&[
+        ("event", "E50_PLAN".into()),
+        ("n", "closing".into()),
+        (
+            "doc",
+            "statusRro; lastChk + END from the server's tip if OFFLINE; <=3 lastChk; Z of the \
+             shift open (key 1); statusRro; lastChk"
+                .into(),
+        ),
+        ("ts", "now".into()),
+    ]);
+    for held in 0..=E50_DOCS.len() {
+        let branch = match E50_DOCS.get(held) {
+            Some(d) => format!("refused at {}", d.label()),
+            None => "all accepted".into(),
+        };
+        run.note(&[
+            ("event", "E50_BRANCH".into()),
+            ("branch", branch),
+            ("cleanup", e50_cleanup(held, z1)),
+        ]);
+    }
+    run.note(&[
+        ("event", "E50_BUDGET".into()),
+        ("messages", E50_CAP.to_string()),
+        ("documents", E50_DOC_CAP.to_string()),
+    ]);
+}
+
+/// E50's VERDICT and its last line — what the server reports; returns whether the register
+/// is left clean (no shift open, online, per the last `statusRro`).
+fn e50_finish(run: &mut Run, rec: &E50Rec, closed: bool, body_outcome: &str) -> bool {
+    let z1 = rec.z1;
+    let mut v: Vec<(&str, String)> = vec![("event", "E50_VERDICT".into())];
+    v.extend(e50_verdict(&rec.sent));
+    v.extend([
+        ("stopped", rec.stopped.clone().unwrap_or_else(|| "-".into())),
+        (
+            "z_numbers",
+            format!(
+                "shift 1 NO={z1}, shift 2 NO={}, shift 3 NO={}",
+                z1 + 1,
+                z1 + 2
+            ),
+        ),
+        ("key1_ski", run.ski1.clone()),
+        ("key2_ski", run.ski2.clone().unwrap_or_default()),
+        (
+            "steps",
+            rec.sent
+                .iter()
+                .map(|s| format!("#{}: {}", s.n, s.answer))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ),
+        ("body", body_outcome.into()),
+    ]);
+    run.note(&v);
+    let clean = closed && matches!(run.last_status, Some((false, true, _)));
+    let (shift, online, after) = match run.last_status {
+        Some((open, online, at)) => (
+            if open { "OPEN" } else { "CLOSED" },
+            if online { "online" } else { "OFFLINE" },
+            run.docs_sent.saturating_sub(at).to_string(),
+        ),
+        None => ("UNKNOWN", "unknown", "-".into()),
+    };
+    let (id, tip, s) = run.last_read.clone().unwrap_or_default();
+    let mut f: Vec<(&str, String)> = vec![
+        ("event", "E50_FINAL".into()),
+        ("shift", shift.into()),
+        ("online", online.into()),
+        ("documents_after_that_status", after),
+        ("last_doc", s.kind()),
+        ("last_di", s.di.map(|d| d.to_string()).unwrap_or_default()),
+        ("last_ts", s.ts.clone().unwrap_or_default()),
+        ("last_id", id),
+        ("tip", hex_opt(tip)),
+        ("tip_is", e50_tip_is(tip, rec.preflight_tip, &rec.sent)),
+        (
+            "register",
+            if clean {
+                "CLEAN: no shift open, online"
+            } else {
+                "NOT CLEAN"
+            }
+            .into(),
+        ),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        (
+            "documents_sent",
+            format!("{}/{E50_DOC_CAP}", run.docs_sent),
+        ),
+    ];
+    if !clean {
+        let hint = if matches!(run.last_status, Some((true, _, _))) {
+            let (sum, count) = run.z_totals(tip);
+            format!(
+                "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={sum} \
+                 {ENV_Z_SELL_COUNT}={count} (it sends an END first if the server reports an \
+                 offline session)",
+                run.z_number
+            )
+        } else {
+            "no shift open per the last statusRro; an open offline session needs an END by hand \
+             (live_close_leftover_shift refuses without an open shift)"
+                .into()
+        };
+        f.push(("close_by_hand", hint));
+    }
+    run.note(&f);
+    clean
+}
+
+/// **E50 — a multi-day outage as a drain delivers it: a day's gap, another cashier, three
+/// shifts in ONE offline session.**  Authorised by the operator on 2026-12-20, for the test
+/// server only.
+///
+/// Why: E48 showed the server takes an offline Z and the next shift's offline open in one
+/// session — but all of its offline documents carried the same second, one cashier, two
+/// shifts.  Before the gateway lets a register open the next shift on day 2 of an outage,
+/// this asks the server about what a real multi-day outage delivers.
+///
+/// Keys: key 1 (`PRRO_LIVE_DPS_JKS_PATH`/`_PASS`) and key 2 (`PRRO_LIVE_EXPERIMENT_KEY2_PATH`/
+/// `_PASS`, another cashier: a different subject key id, refused before any message
+/// otherwise).  Codes: NINE unused ones in `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` — never the
+/// code request ([`e50_codes_checked`]: the request is a document dated now that the server
+/// holds as its last, and the BEGIN dated R − 50 h would be dated before it, which the
+/// harness's backdating rule refuses).  Shift 1's Z number: `PRRO_LIVE_EXPERIMENT_Z_NO`, else
+/// the server's last Z + 1 (preflight; the variable is required when the server's last
+/// document is not a Z — e.g. the request that gave the codes).
+///
+/// R = the moment after the preflight; D1 = R − 50 h; it must be later than the server's last
+/// document's `<TS>` ([`e50_d1_checked`] — the refusal names the earliest moment to run).
+/// Every document of days 1–3 is OFFLINE (`<MAC ID='code n'>` = H(the one before), the first
+/// from the server's tip; `id_offline` = the code; envelope `date_time` = its own `<TS>`),
+/// built and signed at the run before anything is sent, then delivered in order:
+///
+/// | # | document | `<TS>` | DI | signer |
+/// |---|---|---|---|---|
+/// | 1 | BEGIN | D1 | server's last + 1 | key 1 |
+/// | 2 | SHIFT_OPEN 1 | D1 + 1 min | 0 | key 1 |
+/// | 3 | sale S1 1.00 cash | D1 + 2 min | 1 | key 1 |
+/// | 4 | Z of shift 1, NO = z, 1 sale | D1 + 23 h 50 min | 2 | key 1 |
+/// | 5 | SHIFT_OPEN 2 | D1 + 24 h 10 min | 0 | key 2 |
+/// | 6 | sale S2 | D1 + 24 h 11 min | 1 | key 2 |
+/// | 7 | Z of shift 2, NO = z + 1, 1 sale | D1 + 48 h | 2 | key 2 |
+/// | 8 | SHIFT_OPEN 3 | D1 + 48 h 10 min | 0 | key 1 |
+/// | 9 | sale S3 | D1 + 48 h 11 min | 1 | key 1 |
+/// | 10 | END (bare `<MAC>`, no code) | now | 2 | key 1 |
+///
+/// Then the closing helper ([`Run::close`]): `statusRro`; [`lastChk` + END from the
+/// server's tip if OFFLINE]; ≤3 `lastChk`; Z of the shift open (key 1 — E9b: any registered
+/// signer may close another cashier's shift; all accepted: shift 3, NO = z + 2, 1 sale);
+/// `statusRro`, `lastChk`.  The first document refused or not clearly answered stops the
+/// plan (`E50_STOPPED`, the server's code and text; after an unclear answer one `lastChk`
+/// says whether the server holds it), and the closing helper leaves the register clean.
+/// Messages: cap 22 (2 + 10 + 1 + 9); documents: cap 12.  The plan, the times and every
+/// branch's cleanup are logged before anything is sent (`E50_TIMES`, `E50_PLAN`,
+/// `E50_BRANCH`); at the end `E50_VERDICT` (the three questions, the session's length by its
+/// documents' times) and `E50_FINAL` (what the server reports).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e50_three_shifts_two_cashiers_days_apart() {
+    let Some(mut run) = Run::arm("live_e50_three_shifts_two_cashiers_days_apart") else {
+        return;
+    };
+    let codes = e50_codes_checked(
+        env(ENV_OFFLINE_CODES).as_deref(),
+        env(ENV_ALLOW_CODE_REQUEST).as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    run.load_key2();
+    run.doc_cap = Some(E50_DOC_CAP);
+    run.connect(E50_CAP).await;
+    run.preflight(false, false).await;
+    let refuse = |run: &mut Run, why: String| -> ! {
+        run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+        panic!("E50 REFUSED (nothing fiscal sent; the register stays as it was): {why}")
+    };
+    let r = chrono::Utc::now();
+    if let Err(why) = e50_d1_checked(r, run.server_last_ts.as_deref()) {
+        refuse(&mut run, why);
+    }
+    let (Some(tip), Some(k)) = (run.expected_tip, run.server_last_di) else {
+        refuse(
+            &mut run,
+            "the server's tip or last DI is unknown after the preflight".into(),
+        )
+    };
+    let pkg = match e50_package(&run.fiscal_number, &run.tn, r, tip, k, run.z_number, &codes) {
+        Ok(p) => p,
+        Err(why) => refuse(&mut run, why),
+    };
+    let mut rec = E50Rec {
+        z1: run.z_number,
+        preflight_tip: run.expected_tip,
+        ..E50Rec::default()
+    };
+    e50_note_plan(&mut run, rec.z1, r, &pkg);
+    let body = AssertUnwindSafe(e50_body(&mut run, &mut rec, &pkg))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    let closed = run.close().await;
+    let clean = e50_finish(&mut run, &rec, closed, &body_outcome);
+    assert!(
+        clean,
+        "E50: the register is NOT left clean — see the E50_FINAL line; body {body_outcome}"
+    );
+    assert!(matches!(body, Ok(Ok(()))), "E50: body {body_outcome}");
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -10947,4 +11851,419 @@ fn e48_tip_names_what_the_server_holds() {
             (true, true),
         ]
     );
+}
+
+/// E50's run moment in the tests: 2026-12-20 12:00:00 Kyiv (winter, UTC+2) = 10:00:00 UTC;
+/// D1 = 2026-12-18 10:00:00 Kyiv.
+fn e50_r() -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    chrono::Utc
+        .with_ymd_and_hms(2026, 12, 20, 10, 0, 0)
+        .unwrap()
+}
+
+#[test]
+fn e50_plan_times_from_r() {
+    let r = e50_r();
+    assert_eq!(kyiv_ts(r).0, "20261220120000");
+    assert_eq!(kyiv_ts(e50_d1(r)).0, "20261218100000", "D1 = R - 50 h");
+    let ts: Vec<String> = E50_DOCS
+        .iter()
+        .filter_map(|d| e50_at(*d, r))
+        .map(|t| kyiv_ts(t).0)
+        .collect();
+    assert_eq!(
+        ts,
+        [
+            "20261218100000", // 1 BEGIN: D1
+            "20261218100100", // 2 SHIFT_OPEN 1: + 1 min
+            "20261218100200", // 3 S1: + 2 min
+            "20261219095000", // 4 Z of shift 1: + 23 h 50 min
+            "20261219101000", // 5 SHIFT_OPEN 2: + 24 h 10 min
+            "20261219101100", // 6 S2: + 24 h 11 min
+            "20261220100000", // 7 Z of shift 2: + 48 h
+            "20261220101000", // 8 SHIFT_OPEN 3: + 48 h 10 min
+            "20261220101100", // 9 S3: + 48 h 11 min
+        ]
+    );
+    assert_eq!(
+        e50_at(E50_DOCS[9], r),
+        None,
+        "the END is dated when it is built"
+    );
+    // The last offline document is 1 h 49 min before the run; nothing is in the future.
+    assert_eq!(
+        r - e50_at(E50_DOCS[8], r).unwrap(),
+        chrono::Duration::minutes(109)
+    );
+    // The session by its documents' times: D1 to an END built at R is 50 h.
+    assert_eq!(
+        e50_span("20261218100000", "20261220120000").as_deref(),
+        Some("50 h 00 min")
+    );
+    assert_eq!(
+        e50_span("20261218100000", "20261219095000").as_deref(),
+        Some("23 h 50 min")
+    );
+    assert_eq!(e50_span("2026121810", "20261219095000"), None);
+    // The brief's table: kinds, shifts, signers (key 2 for the whole of shift 2), numbers.
+    assert_eq!(
+        E50_DOCS.iter().map(|d| d.n).collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        E50_DOCS
+            .iter()
+            .map(|d| (d.kind, d.shift, d.signer))
+            .collect::<Vec<_>>(),
+        [
+            (E50Kind::Begin, 0, Signer::Key1),
+            (E50Kind::Open, 1, Signer::Key1),
+            (E50Kind::Sale, 1, Signer::Key1),
+            (E50Kind::Z, 1, Signer::Key1),
+            (E50Kind::Open, 2, Signer::Key2),
+            (E50Kind::Sale, 2, Signer::Key2),
+            (E50Kind::Z, 2, Signer::Key2),
+            (E50Kind::Open, 3, Signer::Key1),
+            (E50Kind::Sale, 3, Signer::Key1),
+            (E50Kind::End, 0, Signer::Key1),
+        ]
+    );
+    assert_eq!(E50_DOCS[4].label(), "#5 offline SHIFT_OPEN 2 (key 2)");
+    assert_eq!(E50_DOCS[9].label(), "#10 END (key 1)");
+}
+
+#[test]
+fn e50_refuses_when_d1_is_not_after_the_servers_last_document() {
+    let r = e50_r();
+    // The server's last document a second before D1: D1 is allowed.
+    assert_eq!(
+        e50_d1_checked(r, Some("20261218095959")),
+        Ok(e50_d1(r))
+    );
+    assert!(e50_d1_checked(r, Some("20261201000000")).is_ok());
+    // At D1 or after it: refused, naming the earliest run (the last document + 50 h + 1 min).
+    let e = e50_d1_checked(r, Some("20261218100000")).unwrap_err();
+    assert!(
+        e.contains("D1 = R - 50 h = 20261218100000")
+            && e.contains("20261220120100")
+            && e.contains("backdating rule"),
+        "{e}"
+    );
+    let e = e50_d1_checked(r, Some("20261220110000")).unwrap_err();
+    assert!(e.contains("20261222130100"), "{e}");
+    // A last document without a readable time: refused.
+    assert!(e50_d1_checked(r, None)
+        .unwrap_err()
+        .contains("no readable <TS>"));
+    assert!(e50_d1_checked(r, Some("2026121809")).is_err());
+    // The harness's own rule for a backdated document, nothing looser.
+    for last in [
+        "20261218095959",
+        "20261218100000",
+        "20261218100001",
+        "20261220115959",
+        "20261201000000",
+    ] {
+        assert_eq!(
+            e50_d1_checked(r, Some(last)).is_ok(),
+            backdate_checked(Some("20261218100000"), Some(last), r).is_ok(),
+            "{last}"
+        );
+    }
+}
+
+#[test]
+fn e50_codes_only_from_the_environment() {
+    let nine = "c1,c2,c3,c4,c5,c6,c7,c8,c9";
+    assert_eq!(e50_codes_checked(Some(nine), None).unwrap().len(), 9);
+    // Given codes are used even with the request switch on; the request is never made.
+    assert_eq!(e50_codes_checked(Some(nine), Some("1")).unwrap()[8], "c9");
+    assert!(e50_codes_checked(Some("c1,c2,c3,c4,c5,c6,c7,c8"), None).is_err());
+    let e = e50_codes_checked(None, Some("1")).unwrap_err();
+    assert!(
+        e.contains(ENV_OFFLINE_CODES) && e.contains("does not use the code request"),
+        "{e}"
+    );
+    let e = e50_codes_checked(None, None).unwrap_err();
+    assert!(e.contains(ENV_OFFLINE_CODES) && e.contains('9'), "{e}");
+    // Why: a code request dated at the run, held as the server's last document, is later
+    // than D1 — the backdating rule then refuses the BEGIN.
+    let r = e50_r();
+    let request_ts = kyiv_ts(r - chrono::Duration::seconds(30)).0;
+    assert!(e50_d1_checked(r, Some(&request_ts)).is_err());
+}
+
+#[test]
+fn e50_package_numbers_chain_codes_and_signers() {
+    let r = e50_r();
+    let tip = sha256(b"the server's tip");
+    let codes: Vec<String> = (1..=9).map(|i| format!("c-{i}")).collect();
+    let pkg = e50_package(R_FN, R_TN, r, tip, 7, 9, &codes).unwrap();
+    assert_eq!(
+        pkg.iter().map(|d| d.doc.n).collect::<Vec<_>>(),
+        (1..=9).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        pkg.iter()
+            .map(|d| parse_doc_summary(&d.xml).kind())
+            .collect::<Vec<_>>(),
+        [
+            "OFFLINE_BEGIN",
+            "SHIFT_OPEN",
+            "SALE",
+            "Z(NO=9)",
+            "SHIFT_OPEN",
+            "SALE",
+            "Z(NO=10)",
+            "SHIFT_OPEN",
+            "SALE"
+        ]
+    );
+    assert_eq!(
+        pkg.iter().map(|d| d.di).collect::<Vec<_>>(),
+        [8, 0, 1, 2, 0, 1, 2, 0, 1]
+    );
+    // Each chained from the one before (the first from the tip), its own code in the signed
+    // bytes, its own time in <TS> and as the envelope's date_time.
+    let mut prev = tip;
+    for (i, d) in pkg.iter().enumerate() {
+        assert_eq!(d.prev, prev, "{}", d.doc.label());
+        assert_eq!(d.hash, sha256(&d.xml));
+        assert_eq!(d.code, codes[i]);
+        assert_eq!(d.dt.to_string(), d.ts);
+        assert_eq!(Some(d.ts.clone()), e50_at(d.doc, r).map(|t| kyiv_ts(t).0));
+        let s = parse_doc_summary(&d.xml);
+        assert_eq!(s.mac_id.as_deref(), Some(codes[i].as_str()));
+        assert_eq!(s.ts.as_deref(), Some(d.ts.as_str()));
+        assert_eq!(s.di, Some(d.di));
+        assert_eq!(s.fiscal_number.as_deref(), Some(R_FN));
+        let text = prro::xml::cp1251::decode(&d.xml).unwrap();
+        assert!(text.contains(&format!(
+            "<MAC ID='{}'>{}</MAC>",
+            codes[i],
+            hex_lower(&prev)
+        )));
+        prev = d.hash;
+    }
+    // Who signs: key 2 for the whole of shift 2.
+    assert_eq!(
+        pkg.iter().map(|d| d.doc.signer).collect::<Vec<_>>(),
+        [
+            Signer::Key1,
+            Signer::Key1,
+            Signer::Key1,
+            Signer::Key1,
+            Signer::Key2,
+            Signer::Key2,
+            Signer::Key2,
+            Signer::Key1,
+            Signer::Key1
+        ]
+    );
+    // On the wire as production sends them.
+    assert_eq!(
+        pkg.iter()
+            .map(|d| wire_shape(&d.kind, d.di))
+            .collect::<Vec<_>>(),
+        [
+            ("OFFLINE_BEGIN", 8, DpsCheckType::ServiceChk),
+            ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk),
+            ("SALE", 1, DpsCheckType::Chk),
+            ("Z_REPORT", 2, DpsCheckType::ZReport),
+            ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk),
+            ("SALE", 1, DpsCheckType::Chk),
+            ("Z_REPORT", 2, DpsCheckType::ZReport),
+            ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk),
+            ("SALE", 1, DpsCheckType::Chk),
+        ]
+    );
+    // Each Z: its own shift's one 1.00 cash sale.
+    assert_eq!(pkg[3].kind, sales_z(9, 1));
+    assert_eq!(pkg[6].kind, sales_z(10, 1));
+    assert_eq!(
+        sales_z(10, 1),
+        DocKind::ZFull {
+            z_no: 10,
+            cash_in: 100,
+            cash_out: 0,
+            service_in: 0,
+            sells: 1,
+            returns: 0
+        }
+    );
+    // The END: no code, after S3 (DI 2), key 1.
+    let end = E50_DOCS[9];
+    assert_eq!(
+        (end.kind, end.di(7), end.signer, end.at_min),
+        (E50Kind::End, 2, Signer::Key1, None)
+    );
+    // Fewer than nine codes: nothing is built.
+    assert!(e50_package(R_FN, R_TN, r, tip, 7, 9, &codes[..8]).is_err());
+}
+
+#[test]
+fn e50_cap_and_the_cleanup_at_each_refusal() {
+    // Preflight 2 + ten documents + one read after an unclear answer + the closing helper's
+    // worst case (statusRro, lastChk + END, 3 settle reads, Z, statusRro, lastChk).
+    assert_eq!(E50_CAP, 22);
+    assert_eq!(E50_CAP, PREFLIGHT_RPCS + 10 + 1 + CLOSING_RPCS + END_RPCS);
+    assert_eq!(CLOSING_RPCS + END_RPCS, 9);
+    assert_eq!(E50_DOC_CAP, 12, "ten documents + the closing END and Z");
+    // What the server should hold, document by document: (the shift open and its sales,
+    // online).
+    assert_eq!(
+        (0..=10)
+            .map(|h| (e50_open_shift(h), e50_online(h)))
+            .collect::<Vec<_>>(),
+        [
+            (None, true),
+            (None, false),
+            (Some((1, 0)), false),
+            (Some((1, 1)), false),
+            (None, false),
+            (Some((2, 0)), false),
+            (Some((2, 1)), false),
+            (None, false),
+            (Some((3, 0)), false),
+            (Some((3, 1)), false),
+            (Some((3, 1)), true),
+        ]
+    );
+    let c = |held| e50_cleanup(held, 9);
+    assert_eq!(c(0), "nothing to send (no shift open, online)");
+    assert_eq!(c(1), "END from the server's tip only (no shift open)");
+    assert_eq!(
+        c(2),
+        "END from the server's tip, then Z of shift 1 NO=9 (0 sale(s), 0.00 cash) by key 1"
+    );
+    assert_eq!(
+        c(3),
+        "END from the server's tip, then Z of shift 1 NO=9 (1 sale(s), 1.00 cash) by key 1"
+    );
+    assert_eq!(c(4), "END from the server's tip only (no shift open)");
+    assert_eq!(
+        c(6),
+        "END from the server's tip, then Z of shift 2 NO=10 (1 sale(s), 1.00 cash) by key 1"
+    );
+    assert_eq!(c(7), "END from the server's tip only (no shift open)");
+    assert_eq!(
+        c(9),
+        "END from the server's tip, then Z of shift 3 NO=11 (1 sale(s), 1.00 cash) by key 1"
+    );
+    assert_eq!(c(10), "Z of shift 3 NO=11 (1 sale(s), 1.00 cash) by key 1");
+    // The body's bookkeeping (the Z number + 1 for every Z held) gives the number the
+    // cleanup names for the shift open.
+    for held in 0..=10 {
+        if let Some((shift, _)) = e50_open_shift(held) {
+            let zs = E50_DOCS[..held]
+                .iter()
+                .filter(|d| d.kind == E50Kind::Z)
+                .count() as u32;
+            assert_eq!(9 + zs, 9 + shift - 1, "held {held}");
+        }
+    }
+}
+
+#[test]
+fn e50_verdict_wording() {
+    let r = e50_r();
+    let ts = |n: u32| match e50_at(E50_DOCS[n as usize - 1], r) {
+        Some(t) => kyiv_ts(t).0,
+        None => "20261220120005".to_string(),
+    };
+    let sent_until = |stop: Option<(u32, Sent)>| -> Vec<E50Sent> {
+        let last = stop.map(|(n, _)| n).unwrap_or(10);
+        (1..=last)
+            .map(|n| E50Sent {
+                n,
+                hash: [n as u8; 32],
+                ts: ts(n),
+                sent: match stop {
+                    Some((s, how)) if s == n => how,
+                    _ => Sent::Accepted,
+                },
+                answer: String::new(),
+            })
+            .collect()
+    };
+    let verdict = |stop| e50_verdict(&sent_until(stop));
+    let all = verdict(None);
+    assert_eq!(
+        all,
+        [
+            ("day_apart", "accepted".to_string()),
+            ("another_cashier", "accepted".to_string()),
+            ("three_shifts", "accepted".to_string()),
+            (
+                "session_length",
+                "50 h 00 min by the documents' times (BEGIN 20261218100000 -> END \
+                 20261220120005)"
+                    .to_string()
+            ),
+        ]
+    );
+    // The other cashier's shift open refused: two questions stop there.
+    let v = verdict(Some((5, Sent::Refused)));
+    assert_eq!(v[0].1, "refused at #5 (after #4 accepted)");
+    assert_eq!(v[1].1, "refused at #5");
+    assert_eq!(v[2].1, "not reached (the plan stopped at #5)");
+    assert_eq!(
+        v[3].1,
+        "not closed by the plan's END; 23 h 50 min by the documents' times (BEGIN \
+         20261218100000 -> #4 20261219095000)"
+    );
+    // S2 refused: the day's gap half answered.
+    let v = verdict(Some((6, Sent::Refused)));
+    assert_eq!(
+        v[0].1,
+        "partly: #4,#5 accepted, #7,#8 not reached (the plan stopped at #6)"
+    );
+    assert_eq!(v[1].1, "refused at #6 (after #5 accepted)");
+    // No clear answer to the third shift's open.
+    let v = verdict(Some((8, Sent::Unknown)));
+    assert_eq!(v[0].1, "no clear answer at #8 (after #4,#5,#7 accepted)");
+    assert_eq!(v[1].1, "accepted");
+    assert_eq!(v[2].1, "no clear answer at #8");
+    // The END refused: every question answered, the session not closed by it.
+    let v = verdict(Some((10, Sent::Refused)));
+    assert!(v[..3].iter().all(|(_, a)| a == "accepted"), "{v:?}");
+    assert!(v[3].1.starts_with("not closed by the plan's END; 48 h 11 min"));
+    // The BEGIN refused: nothing reached, no session.
+    let v = verdict(Some((1, Sent::Refused)));
+    assert!(
+        v[..3]
+            .iter()
+            .all(|(_, a)| a == "not reached (the plan stopped at #1)"),
+        "{v:?}"
+    );
+    assert_eq!(v[3].1, "no session: the BEGIN was not accepted");
+    // Nothing sent, or the plan cut short without an answer (a cap).
+    assert_eq!(e50_answer(&[8, 9], &[]), "not reached (no document was sent)");
+    let two: Vec<E50Sent> = sent_until(None).into_iter().take(2).collect();
+    assert_eq!(e50_answer(&[8, 9], &two), "not reached (the plan stopped after #2)");
+    // The STOPPED line's code and text, out of the harness's answer summary.
+    assert_eq!(
+        e50_code_text(&answer_summary(&Answer::Refused {
+            code: -3,
+            message: "bad time: too old".into()
+        })),
+        ("-3".to_string(), "bad time: too old".to_string())
+    );
+    assert_eq!(
+        e50_code_text(&answer_summary(&Answer::Other("Timeout".into()))),
+        ("-".to_string(), "Timeout".to_string())
+    );
+    // Which document the server's tip is.
+    let sent = sent_until(Some((6, Sent::Refused)));
+    assert_eq!(
+        e50_tip_is(Some([5; 32]), Some([0xee; 32]), &sent),
+        "#5 offline SHIFT_OPEN 2 (key 2)"
+    );
+    assert_eq!(
+        e50_tip_is(Some([0xee; 32]), Some([0xee; 32]), &sent),
+        "the server's tip before the run"
+    );
+    assert!(e50_tip_is(Some([0xab; 32]), None, &sent).starts_with("not one of the plan's"));
+    assert_eq!(e50_tip_is(None, None, &sent), "unreadable");
 }
