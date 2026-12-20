@@ -1,4 +1,5 @@
 live-dps	prro-collector	prro-collector	names::tests::a_chain_leads_its_businesses_and_the_rest_come_under_no_chain	false
+live-dps	prro-collector	prro-collector	names::tests::a_pc_is_its_label_else_its_host_name_else_the_ids_first_8_characters	false
 live-dps	prro-collector	prro-collector	names::tests::a_register_is_written_shop_address_number_with_each_fallback	false
 live-dps	prro-collector	prro-collector	names::tests::long_names_are_cut_with_an_ellipsis_and_stay_on_one_line	false
 live-dps	prro-collector	prro-collector	names::tests::registers_group_business_shop_register_and_quiet_ones_are_counted	false

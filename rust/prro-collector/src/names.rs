@@ -57,6 +57,29 @@ pub fn shop_title(point_name: Option<&str>, address: Option<&str>) -> Option<Str
     }
 }
 
+/// An installation id's first 8 characters — the last resort of [`pc_name`].
+pub fn short_id(install_id: &str) -> String {
+    install_id.chars().take(8).collect()
+}
+
+/// How a PC (an installation) is named everywhere — pages, reports, alerts: the label set on
+/// the collector, else the host name the gateway sent (`host_json.hostname`, level 2), else
+/// the id's first 8 characters. Never the bare 32-digit id.
+pub fn pc_name(label: Option<&str>, host_json: Option<&str>, install_id: &str) -> String {
+    label
+        .and_then(|l| one_line(l, NAME_CHARS))
+        .or_else(|| {
+            host_json
+                .and_then(|h| serde_json::from_str::<serde_json::Value>(h).ok())
+                .and_then(|v| {
+                    v.get("hostname")
+                        .and_then(|h| h.as_str())
+                        .and_then(|h| one_line(h, NAME_CHARS))
+                })
+        })
+        .unwrap_or_else(|| short_id(install_id))
+}
+
 /// `каса <fiscal number>`, or `каса №<ordinal>` from a gateway that sent no number.
 pub fn register_short(fiscal_number: Option<&str>, ordinal: i64) -> String {
     match fiscal_number.map(str::trim).filter(|f| !f.is_empty()) {
@@ -257,6 +280,23 @@ mod tests {
         assert_eq!(t(None, None, Some("4000000004"), 2), "каса 4000000004");
         assert_eq!(t(None, None, Some("  "), 6), "каса №6");
         assert_eq!(t(None, None, None, 6), "каса №6");
+    }
+
+    #[test]
+    fn a_pc_is_its_label_else_its_host_name_else_the_ids_first_8_characters() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let host = r#"{"os_family":"windows","hostname":"KASA-2"}"#;
+        assert_eq!(pc_name(Some("Кава-ПК"), Some(host), id), "Кава-ПК");
+        assert_eq!(pc_name(Some("  "), Some(host), id), "KASA-2");
+        assert_eq!(pc_name(None, Some(host), id), "KASA-2");
+        for no_name in [
+            None,
+            Some(r#"{"hostname":null}"#),
+            Some(r#"{"hostname":" "}"#),
+            Some("not json"),
+        ] {
+            assert_eq!(pc_name(None, no_name, id), "01234567", "{no_name:?}");
+        }
     }
 
     #[test]

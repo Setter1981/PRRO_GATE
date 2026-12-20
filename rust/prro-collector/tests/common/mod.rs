@@ -276,7 +276,9 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         offline_seconds_this_month: 3_600,
         held_documents: 0,
         oldest_non_terminal_age_s: None,
-        key_expires_in_days: None,
+        // The gateway reads the cashiers' key end dates: without one a register that has
+        // worked is «немає даних» (yellow); tests about that set `None` themselves.
+        key_expires_in_days: Some(200),
         shift_ever_opened: None,
         shift_opened_at: None,
         shift_open_s: None,

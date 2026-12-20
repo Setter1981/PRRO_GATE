@@ -133,7 +133,17 @@ pub struct SilenceCfg {
     pub default_quiet_from: String,
     pub default_quiet_to: String,
     pub monitor_interval_seconds: u64,
+    /// A PC whose pulses arrive but whose newest report is older than this is "reports
+    /// stalled" (yellow; one alert when it begins, one line when it ends); a PC's health from
+    /// a report older than this is shown "as of" that report; the midnight snapshot takes a
+    /// shift state this old as unknown. Default: the larger of 3 report intervals (the
+    /// gateway's default, [`GATEWAY_REPORT_INTERVAL_MINUTES`]) and 2 hours.
+    pub reports_stalled_after_minutes: i64,
 }
+
+/// The gateway's default report interval (`[telemetry] interval_seconds`, 900 s — the
+/// contract's "every 15 min").
+pub const GATEWAY_REPORT_INTERVAL_MINUTES: i64 = 15;
 
 impl Default for SilenceCfg {
     fn default() -> Self {
@@ -145,6 +155,7 @@ impl Default for SilenceCfg {
             default_quiet_from: "22:00".into(),
             default_quiet_to: "07:00".into(),
             monitor_interval_seconds: 60,
+            reports_stalled_after_minutes: (3 * GATEWAY_REPORT_INTERVAL_MINUTES).max(120),
         }
     }
 }
@@ -166,8 +177,10 @@ pub struct AlertsCfg {
     pub evening_report_hour: u32,
     /// Send the evening report.
     pub evening_report: bool,
-    /// The reports' days and hours, the midnight of the open-shift snapshot, and the times
-    /// shown on the pages.
+    /// The shops' time zone: the day every daily figure belongs to (documents, codes, the
+    /// companions' counters, problem occurrences — rows stored before this rule keep their UTC
+    /// day), the reports' days and hours, the midnight of the open-shift snapshot, and the
+    /// times shown on the pages.
     pub time_zone: String,
 }
 
@@ -309,6 +322,10 @@ impl Config {
         anyhow::ensure!(
             self.limits.max_report_inflated_bytes >= self.limits.max_report_wire_bytes,
             "config: max_report_inflated_bytes below max_report_wire_bytes"
+        );
+        anyhow::ensure!(
+            self.silence.reports_stalled_after_minutes >= 1,
+            "config: reports_stalled_after_minutes at least 1"
         );
         Ok(())
     }

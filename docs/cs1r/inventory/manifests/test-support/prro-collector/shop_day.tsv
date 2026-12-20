@@ -1,0 +1,5 @@
+test-support	prro-collector	prro-collector::shop_day	a_document_belongs_to_the_shops_day_at_23_30_and_00_30_in_winter_and_in_summer	false
+test-support	prro-collector	prro-collector::shop_day	a_mismatch_makes_the_pc_red_and_is_alerted_once_per_day_and_counter	false
+test-support	prro-collector	prro-collector::shop_day	a_run_across_midnight_gives_each_shops_day_its_own_work	false
+test-support	prro-collector	prro-collector::shop_day	a_run_first_seen_after_it_finished_counts_in_full_and_the_days_runs_add_up	false
+test-support	prro-collector	prro-collector::shop_day	the_evening_counts_today_so_far_and_the_morning_the_closed_previous_day	false

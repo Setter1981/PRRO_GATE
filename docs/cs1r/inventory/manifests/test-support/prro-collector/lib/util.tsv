@@ -1,1 +1,2 @@
+test-support	prro-collector	prro-collector	util::tests::the_shops_day_is_the_local_one_in_winter_and_in_summer	false
 test-support	prro-collector	prro-collector	util::tests::times_round_trip_and_client_days_fall_back	false

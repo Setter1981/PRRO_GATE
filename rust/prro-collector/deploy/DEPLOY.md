@@ -107,6 +107,29 @@ Going back to an older binary after a migration has run: it refuses the newer da
   `chains` (tax number → chain, set by hand); `companion_counter_days` (the companions' shown
   counters per UTC day and run, for the evening report's day figures); `midnight_snapshots` and
   `midnight_shifts` (who had a shift open at 00:00). All additive.
+- `0006_report_freshness` — on `installations`: `latest_report_at` (when the newest report by
+  seq arrived: a register or companion older than it was not in that report and is shown «не в
+  останньому звіті (востаннє …)»; NULL until the next report — until then every stored row
+  counts as current) and `reports_stalled_since` (the "reports stalled" episode of the
+  monitor). Additive.
+- `0007_alerts_expired` — `alerts_log` rebuilt (every row kept) with the states `pending`,
+  `sent`, `expired`. The rows the old rule had flipped to `unsent` while Telegram was not
+  configured become `pending` again: at the first round with a token, the ones older than 24 h
+  are marked `expired` and counted in ONE message, the younger ones are sent.
+- `0008_register_key` — `registers` rebuilt (rows copied) under the key `register_key`: the
+  fiscal number, or `#<ordinal>` for a gateway that sent none. An ordinal shifts when a register
+  is removed on the gateway; by ordinal, the next register took over the removed one's row. Two
+  old rows of one installation with the same fiscal number (a register whose ordinal had
+  shifted) become one — the newest is kept. Problem occurrences and codes still name a
+  register by the ordinal reported at the time.
+
+What the first start after 0006–0008 shows on the existing data: every daily row stays under
+the day it was stored with (the UTC day — there is no data migration; from now on new rows go
+to the shops' day, `[alerts] time_zone`), so the overview's "today / yesterday" of the upgrade
+day may mix a UTC-dated morning with local-dated rows; the companions' rows stored before keep
+their UTC day too. A register whose gateway never opened a shift on it is shown "never used"
+from its next report on (the stored health is replaced then). A PC whose last report is older
+than `reports_stalled_after_minutes` shows its health «станом на …» at once.
 
 ## 6. Daily reports and names
 
@@ -117,8 +140,13 @@ switched off with `morning_report = false` / `evening_report = false`. Quiet hou
 them back (quiet hours only keep the silence alert from being raised). A report longer than one
 Telegram message goes in numbered parts, each a message of its own. At the first monitor tick in
 the hour after 00:00 (`time_zone`) the collector records which registers had a shift open by
-their last report (a silent PC's registers as unknown); the morning report and the installation
-page show it.
+their last report — as unknown when that report no longer tells the state: the PC is silent, or
+on air with a report older than `reports_stalled_after_minutes`, or it stopped normally that
+long after its last report; registers missing from the newest report are left out. The morning
+report and the installation page show it.
+
+A PC is named everywhere by its label (below), else by the host name its gateway sends (level 2
+only), else by the first 8 characters of its id.
 
 ```sh
 prro-collector set-label --config /etc/prro-collector/collector.toml --install-id <id> --label "Кава-ПК 1"
@@ -126,3 +154,45 @@ prro-collector set-label --config … --install-id <id> --clear
 prro-collector set-chain --config … --tax-number 12345678 --name "Кавова мережа"
 prro-collector set-chain --config … --tax-number 12345678 --clear
 ```
+
+## 7. The overview and the days
+
+Every daily figure belongs to the SHOPS' day, `[alerts] time_zone` (default `Europe/Kyiv`):
+a document counted at 00:30 Kyiv is the new day's, though in UTC it is still the old one. Rows
+stored by a collector before this rule keep their UTC day (no data migration). The evening
+report counts today so far («сьогодні до 21:00»); the morning report gives the CLOSED previous
+day per PC.
+
+The overview, top to bottom:
+
+1. **Status strip** — PCs on air / silent / stopped normally / never pulsed; PCs whose reports
+   stalled; undelivered alerts (pending, and expired in the last 7 days), linked to
+   «Сповіщення».
+2. **PCs** — name; pulse age; last-report age («звіти не надходять» when the pulses arrive and
+   the newest report is older than `[silence] reports_stalled_after_minutes`, default 120 =
+   the larger of 3 × the gateway's 15-minute report interval and 2 h; one alert when it begins,
+   one line when it ends); build and target; each companion (state — the WebCheck recorder
+   inside the cashier's program reads «програму каси закрито» while that program is closed, no
+   fault — build, heartbeat age; «не в останньому звіті» when the newest report no longer has
+   it); the PC clock; health — «станом на …» when its report is older than the same limit,
+   red when the reference comparison shows a mismatch today or yesterday.
+3. **Today and yesterday** per PC — documents by type in a final state (ACK, REJECTED,
+   CANCELLED, ABORTED), how many not, refusals and the tax service's error codes by code.
+4. **Comparison with the reference program** — per PC, today and yesterday: matched, diverged
+   (with the codes), not mirrored (with the codes), shifts equal / differ / not compared, the
+   recorder's forwarded calls, the companions' trouble counters above zero. A day's figure is
+   the sum over the companion's runs of (its last figures that day − its last figures of an
+   earlier day, or − 0 when the run was not seen before). `diverged` or `shifts_differ` above
+   zero makes the PC red and raises ONE alert per (PC, day, counter).
+5. **Registers needing attention** — yellow and red registers (a register that has worked
+   without a key end date or with an unknown state is yellow «немає даних»); registers missing
+   from their PC's newest report; one line for the registers that never worked (not green, not
+   counted); a fiscal number reported by two installations, in red.
+6. **Problems needing action** — new or regressed problems that are not log warnings, with the
+   PC names and register ordinals; log warnings as one line with a count (a new log warning
+   raises no alert of its own — the morning report lists it); crashes of the last 24 hours.
+
+«Сповіщення» (`/alerts`): every alert, newest first, with its delivery state (очікує /
+надіслано / прострочено), and the stored morning and evening reports. Without `[telegram]`
+alerts wait there; once a token is set, the ones younger than 24 h are sent and the older ones
+are marked expired, reported in one message.

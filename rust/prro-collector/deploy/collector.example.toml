@@ -55,6 +55,11 @@ default_time_zone = "Europe/Kyiv"       # for new installations (changeable on e
 default_quiet_from = "22:00"            # silence is not alerted inside quiet hours
 default_quiet_to = "07:00"
 monitor_interval_seconds = 60
+# Pulses arrive but the newest report is older than this → "reports stalled" (yellow, one alert
+# when it begins, one line when it ends); a health older than this is shown "as of" its report;
+# the midnight snapshot takes a shift state this old as unknown. Default: the larger of 3 report
+# intervals (the gateway's default, 15 min) and 2 hours.
+reports_stalled_after_minutes = 120
 
 [alerts]
 stopped_register_minutes = 15           # a register in STOP_MODE / BLOCKED longer than this
@@ -64,8 +69,9 @@ digest_hour = 9                         # the morning report («ранкове �
 morning_report = true                   # false: no morning report
 evening_report_hour = 21                # the evening report («вечірнє зведення»), local hour
 evening_report = true                   # false: no evening report
-time_zone = "Europe/Kyiv"               # the reports' hours, the midnight open-shift snapshot,
-                                        # and the times shown on the pages
+time_zone = "Europe/Kyiv"               # the shops' zone: the day of every daily figure, the
+                                        # reports' hours, the midnight open-shift snapshot, and
+                                        # the times shown on the pages
 
 [telegram]
 # A bot made with @BotFather, added to a group chat. Both lines live ONLY in this file on the

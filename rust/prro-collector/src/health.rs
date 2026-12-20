@@ -74,6 +74,44 @@ fn secs_uk(ms: u64) -> String {
     }
 }
 
+/// The stored health of a register that never opened a shift on its gateway: listed, never
+/// used — not judged, not green, not counted in its installation's health.
+pub const UNUSED: &str = "unused";
+
+/// Whether the register has worked: a shift was opened on it, or its gateway does not say
+/// (an older sender — judged as before).
+pub fn register_used(r: &Register) -> bool {
+    r.shift_ever_opened != Some(false)
+}
+
+/// The node modes the gateway reports; any other value is "no data".
+const NODE_MODES: [&str; 7] = [
+    "ONLINE",
+    "GOING_OFFLINE",
+    "OFFLINE",
+    "GOING_ONLINE",
+    "BLOCKED",
+    "STOP_MODE",
+    "CRYPTO_DEGRADED",
+];
+
+/// The shift states the gateway reports; any other value (`UNKNOWN`: no node state) is "no
+/// data".
+const SHIFT_STATES: [&str; 9] = [
+    "CREATED",
+    "OPENING",
+    "OPENED_LOCAL_PENDING_DRAIN",
+    "OPENED",
+    "CLOSING_LOCAL_PENDING_DRAIN",
+    "CLOSING",
+    "CLOSED",
+    "REQUIRES_MANUAL_RECONCILIATION",
+    "ERROR",
+];
+
+/// What is wrong with a register. Green is earned: on a register that has worked
+/// ([`register_used`]), a state that is not known and a key without an end date are yellow
+/// «немає даних».
 pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     let mode = r.node_mode.to_ascii_uppercase();
@@ -116,7 +154,25 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     }
     // A register gets its offline codes once it works (a shift opened): before that, few codes
     // say nothing. A gateway that does not say whether it worked is judged as before.
-    let worked = r.shift_ever_opened != Some(false);
+    let worked = register_used(r);
+    if worked {
+        let none = |s: &str| if s.trim().is_empty() { "—" } else { s }.to_string();
+        if !NODE_MODES.contains(&mode.as_str()) {
+            h.add(
+                Health::Yellow,
+                format!("немає даних: стан вузла {}", none(&r.node_mode)),
+            );
+        }
+        if !SHIFT_STATES.contains(&r.shift_state.trim().to_ascii_uppercase().as_str()) {
+            h.add(
+                Health::Yellow,
+                format!("немає даних: стан зміни {}", none(&r.shift_state)),
+            );
+        }
+        if r.key_expires_in_days.is_none() {
+            h.add(Health::Yellow, "немає даних: строк дії ключа".into());
+        }
+    }
     if r.free_offline_codes == 0 && mode == "OFFLINE" {
         h.add(Health::Red, "офлайн без вільних кодів".into());
     } else if r.free_offline_codes < 10 && worked {
@@ -279,7 +335,9 @@ mod tests {
             offline_seconds_this_month: 0,
             held_documents: 0,
             oldest_non_terminal_age_s: None,
-            key_expires_in_days: None,
+            // A key end date known (without one a register that has worked is «немає даних»:
+            // see the next test).
+            key_expires_in_days: Some(100),
             shift_ever_opened: worked,
             shift_opened_at: None,
             shift_open_s: None,
@@ -320,6 +378,67 @@ mod tests {
                 "{why:?}"
             );
         }
+    }
+
+    /// Green is earned: on a register that has worked, an unknown node or shift state and a key
+    /// without an end date are «немає даних» (yellow); a register that never worked is not
+    /// judged on them (its gateway does not count it as used).
+    #[test]
+    fn a_register_that_has_worked_without_a_known_state_or_key_date_is_yellow_no_data() {
+        let reg = |node: &str, shift: &str, key: Option<i64>, worked: Option<bool>| Register {
+            ordinal: 1,
+            fiscal_number: "4000000001".into(),
+            mode: "test".into(),
+            node_mode: node.into(),
+            shift_state: shift.into(),
+            free_offline_codes: 100,
+            offline_seconds_this_month: 0,
+            held_documents: 0,
+            oldest_non_terminal_age_s: None,
+            key_expires_in_days: key,
+            shift_ever_opened: worked,
+            shift_opened_at: None,
+            shift_open_s: None,
+            tax_number: None,
+            org_name: None,
+            point_name: None,
+            address: None,
+        };
+        let yellow = |why: &[&str]| {
+            (
+                Health::Yellow,
+                why.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        for worked in [Some(true), None] {
+            assert_eq!(
+                register_health(&reg("ONLINE", "CLOSED", Some(30), worked)),
+                (Health::Green, vec![]),
+                "{worked:?}"
+            );
+            assert_eq!(
+                register_health(&reg("ONLINE", "OPENED", None, worked)),
+                yellow(&["немає даних: строк дії ключа"])
+            );
+            assert_eq!(
+                register_health(&reg("UNKNOWN", "UNKNOWN", Some(30), worked)),
+                yellow(&[
+                    "немає даних: стан вузла UNKNOWN",
+                    "немає даних: стан зміни UNKNOWN"
+                ])
+            );
+            assert_eq!(
+                register_health(&reg("", "", Some(30), worked)),
+                yellow(&["немає даних: стан вузла —", "немає даних: стан зміни —"])
+            );
+        }
+        assert!(register_used(&reg("ONLINE", "CLOSED", None, None)));
+        assert!(!register_used(&reg("ONLINE", "CLOSED", None, Some(false))));
+        assert_eq!(
+            register_health(&reg("UNKNOWN", "UNKNOWN", None, Some(false))),
+            (Health::Green, vec![]),
+            "not judged on data it cannot have yet (stored as unused)"
+        );
     }
 
     #[test]

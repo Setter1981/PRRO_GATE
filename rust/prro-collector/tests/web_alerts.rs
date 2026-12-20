@@ -250,6 +250,7 @@ async fn script_planted_in_every_text_field_is_escaped_on_every_page() {
         format!("/problem/{enc}"),
         "/crashes".into(),
         "/versions".into(),
+        "/alerts".into(),
         "/search?q=%3Cscript%3E".into(),
         format!("/search?q={A}"),
     ] {
@@ -456,6 +457,143 @@ async fn telegram_is_rate_limited_and_retried_with_backoff() {
     h.clock.advance(Duration::minutes(61));
     assert_eq!(prro_collector::alerts::flush(&h.st).await.unwrap(), 1);
     assert_eq!(tg.texts.lock().unwrap().len(), 2);
+}
+
+/// Without Telegram an alert is not given up: it waits. When a token appears, the alerts
+/// younger than a day are sent and the older ones are marked expired and counted in ONE line —
+/// no flood; every one, with its delivery state, is on the page «Сповіщення».
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alerts_wait_while_telegram_is_off_then_the_young_are_sent_and_the_old_expire_in_one_line()
+{
+    let h = harness("").await; // no token
+    h.clock.set(t("2026-12-13T02:00:00Z"));
+    let mut r = report(A, 1, "0.1.0");
+    r.problems = (0..50u64)
+        .map(|i| c::Problem {
+            code: format!("OLD-{i}"),
+            ..problem(&format!("{i:016x}"), "0.1.0", 1)
+        })
+        .collect();
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(prro_collector::alerts::flush(&h.st).await.unwrap(), 0);
+    h.clock.set(t("2026-12-14T07:00:00Z"));
+    let mut r = report(A, 2, "0.1.0");
+    r.problems = vec![c::Problem {
+        code: "YOUNG".into(),
+        ..problem("00000000000young", "0.1.0", 1)
+    }];
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(prro_collector::alerts::flush(&h.st).await.unwrap(), 0);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM alerts_log WHERE status = 'pending'")
+            .await,
+        51,
+        "they wait"
+    );
+    let (cookie, _) = h.login().await;
+    let page = h.get("/", Some(&cookie)).await.body;
+    assert!(
+        page.contains(
+            "<a href=\"/alerts\"><span class=\"b y\">51</span></a> (очікують 51, прострочено за 7 \
+             днів 0)"
+        ),
+        "{page}"
+    );
+
+    // A token appears (the collector restarted with it), at 10:00 Kyiv on the 14th.
+    h.clock.set(t("2026-12-14T08:00:00Z"));
+    let tg = telegram_stub(0).await;
+    let mut cfg = prro_collector::config::Config::parse(&tg_config(&tg.base, "")).unwrap();
+    cfg.database = h.st.cfg.database.clone();
+    let on = prro_collector::state::build(
+        cfg,
+        h.st.pool.clone(),
+        h.st.db_path.clone(),
+        h.clock.clone(),
+        prro_collector::state::DiskProbe::Fixed(h.free.clone()),
+    );
+    assert_eq!(
+        prro_collector::alerts::flush(&on).await.unwrap(),
+        2,
+        "the young alert and the one line"
+    );
+    let sent = tg.texts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one message: {sent:?}");
+    assert!(sent[0].contains("DPS/REJECT/YOUNG"), "{}", sent[0]);
+    assert!(
+        sent[0].contains("Не доставлено сповіщень: 50 — Telegram був вимкнений або недоступний"),
+        "{}",
+        sent[0]
+    );
+    assert!(!sent[0].contains("OLD-"), "an old one sent: {}", sent[0]);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM alerts_log WHERE status = 'expired'")
+            .await,
+        50
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM alerts_log WHERE status = 'pending'")
+            .await,
+        0
+    );
+    assert_eq!(prro_collector::alerts::flush(&on).await.unwrap(), 0);
+    assert_eq!(tg.texts.lock().unwrap().len(), 1, "nothing more");
+    // Each on the page, with its delivery state.
+    let alerts = h.get("/alerts", Some(&cookie)).await.body;
+    assert_eq!(
+        alerts
+            .matches("<span class=\"b r\">не доставлено (прострочено)</span>")
+            .count(),
+        50
+    );
+    assert_eq!(
+        alerts
+            .matches("<span class=\"b g\">надіслано</span> 14.12.2026 10:00")
+            .count(),
+        2
+    );
+    assert!(alerts.contains("DPS/REJECT/OLD-49"));
+    let page = h.get("/", Some(&cookie)).await.body;
+    assert!(
+        page.contains(
+            "<a href=\"/alerts\"><span class=\"b y\">50</span></a> (очікують 0, прострочено за 7 \
+             днів 50)"
+        ),
+        "{page}"
+    );
+}
+
+/// The page «Сповіщення» keeps the morning and evening reports as they were (or would have
+/// been) sent.
+#[tokio::test]
+async fn the_alerts_page_keeps_the_morning_and_evening_texts() {
+    let h = harness("").await;
+    h.report(&report(A, 1, "0.1.0")).await;
+    h.clock.set(t("2026-12-14T19:00:00Z")); // 21:00 Kyiv: both are due
+    tick(&h.st).await.unwrap();
+    let (cookie, _) = h.login().await;
+    let page = h.get("/alerts", Some(&cookie)).await.body;
+    let reports = page
+        .split("<h2>Ранкові та вечірні зведення</h2>")
+        .nth(1)
+        .unwrap();
+    for needle in [
+        "· ранкове · <span class=\"b y\">очікує</span></h3><pre>PRRO: ранкове зведення 14.12.2026 21:00",
+        "· вечірнє · <span class=\"b y\">очікує</span></h3><pre>PRRO: вечірнє зведення за 14.12.2026, сьогодні до 21:00",
+    ] {
+        assert!(reports.contains(needle), "{needle:?} in {reports}");
+    }
+    let log = page
+        .split("<h2>Журнал сповіщень</h2>")
+        .nth(1)
+        .unwrap()
+        .split("<h2>")
+        .next()
+        .unwrap();
+    assert!(
+        log.contains("new_problem") && !log.contains("PRRO: ранкове"),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

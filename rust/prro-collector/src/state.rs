@@ -102,6 +102,21 @@ impl AppState {
     pub fn now(&self) -> DateTime<Utc> {
         self.clock.now()
     }
+
+    /// The shops' time zone (`[alerts] time_zone`): the day every daily figure belongs to.
+    pub fn tz(&self) -> chrono_tz::Tz {
+        crate::store::tz_of(&self.cfg.alerts.time_zone)
+    }
+
+    /// The shops' day of `t` (`YYYY-MM-DD`).
+    pub fn local_day(&self, t: DateTime<Utc>) -> String {
+        crate::util::local_day(t, self.tz())
+    }
+
+    /// The reports-stalled limit ([`crate::config::SilenceCfg::reports_stalled_after_minutes`]).
+    pub fn stalled_limit(&self) -> chrono::Duration {
+        chrono::Duration::minutes(self.cfg.silence.reports_stalled_after_minutes.max(1))
+    }
 }
 
 /// Open (creating) the database and apply the migrations.
