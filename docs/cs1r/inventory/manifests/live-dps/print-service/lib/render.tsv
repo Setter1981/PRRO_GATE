@@ -1,0 +1,3 @@
+live-dps	print-service	print-service	render::tests::ruler_is_the_full_width	false
+live-dps	print-service	print-service	render::tests::text_lines_break_at_newline	false
+live-dps	print-service	print-service	render::tests::wrap_keeps_fitting_text_and_cuts_long_words	false

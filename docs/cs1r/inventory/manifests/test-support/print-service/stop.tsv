@@ -1,0 +1,3 @@
+test-support	print-service	print-service::stop	a_stop_finishes_the_job_in_hand_drops_the_queue_and_accepts_nothing_new	false
+test-support	print-service	print-service::stop	a_stop_is_bounded_when_the_job_in_hand_does_not_finish	false
+test-support	print-service	print-service::stop	once_the_stop_began_a_request_is_refused_stopping	false
