@@ -471,7 +471,8 @@ fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
     }
     // SAFETY: EnumPrintersW level 2 wrote `count` PRINTER_INFO_2W at the start of `buf`; the
     // length is checked above and `u64`s are aligned for them.
-    let infos = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PRINTER_INFO_2W>(), count) };
+    let infos =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PRINTER_INFO_2W>(), count) };
     let list = infos
         .iter()
         .map(|info| {

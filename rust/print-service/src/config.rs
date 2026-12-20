@@ -375,9 +375,9 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
         }
         Method::File => Target::Dir(raw.dir.ok_or("method \"file\" needs dir = \"<folder>\"")?),
         Method::WindowsRaw => {
-            let name = raw.printer.ok_or(
-                "method \"windows_raw\" needs printer = \"<the Windows printer's name>\"",
-            )?;
+            let name = raw
+                .printer
+                .ok_or("method \"windows_raw\" needs printer = \"<the Windows printer's name>\"")?;
             valid_windows_printer(&name)?;
             Target::WindowsPrinter(name)
         }

@@ -52,7 +52,11 @@ fn a_windows_raw_printer_is_named_by_its_windows_name_and_has_the_usual_capabili
     let tcp = Settings::from_toml(&tcp).unwrap();
     assert_eq!(p.caps, tcp.printers[0].caps);
     assert_eq!(
-        (p.caps.chars_per_line, p.caps.code_page, p.caps.code_page_number),
+        (
+            p.caps.chars_per_line,
+            p.caps.code_page,
+            p.caps.code_page_number
+        ),
         (48, CodePage::Cp1251, 46)
     );
 }

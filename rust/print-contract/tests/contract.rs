@@ -21,7 +21,10 @@ fn the_methods_are_escpos_tcp_file_windows_raw_and_windows_driver() {
     );
     for m in all {
         assert_eq!(serde_json::to_value(m).unwrap(), json!(m.name()));
-        assert_eq!(serde_json::from_value::<Method>(json!(m.name())).unwrap(), m);
+        assert_eq!(
+            serde_json::from_value::<Method>(json!(m.name())).unwrap(),
+            m
+        );
     }
     // The unreleased single "windows" of the first version is gone: two ways, two names.
     assert!(serde_json::from_value::<Method>(json!("windows")).is_err());

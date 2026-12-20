@@ -276,10 +276,8 @@ async fn a_job_goes_into_the_queue_as_its_bytes_under_its_job_id_and_wait_follow
 async fn a_job_still_in_the_queue_is_accepted_not_finished_with_the_queues_words_never_failed() {
     let fake = Fake::new();
     let _release = ReleaseAtEnd(fake.clone());
-    let stuck = JOB_STATUS_ERROR
-        | JOB_STATUS_OFFLINE
-        | JOB_STATUS_PAPEROUT
-        | JOB_STATUS_USER_INTERVENTION;
+    let stuck =
+        JOB_STATUS_ERROR | JOB_STATUS_OFFLINE | JOB_STATUS_PAPEROUT | JOB_STATUS_USER_INTERVENTION;
     fake.set(|s| s.then = Some(job_view(stuck, "Printer offline")));
     let (_reg, app) = start(&fake, &windows("front", "POS-80", ""));
     let mut body = job("wait", "order-8", text("x"));
@@ -354,7 +352,11 @@ async fn a_failed_call_names_the_windows_error_and_its_step_decides_the_reason()
     fake.set(|s| {
         s.fail_next = Some(HandOverError::Failed {
             step: Step::Write,
-            error: SpoolError::new("WritePrinter", 1784, "The supplied user buffer is not valid."),
+            error: SpoolError::new(
+                "WritePrinter",
+                1784,
+                "The supplied user buffer is not valid.",
+            ),
             written: 3,
         })
     });
@@ -362,7 +364,10 @@ async fn a_failed_call_names_the_windows_error_and_its_step_decides_the_reason()
     assert_eq!(code, 502, "{a}");
     assert_eq!(a["reason_code"], "device_write");
     let t = a["reason_text"].as_str().unwrap();
-    assert!(t.contains("WritePrinter failed (Windows error 1784)"), "{t}");
+    assert!(
+        t.contains("WritePrinter failed (Windows error 1784)"),
+        "{t}"
+    );
     assert!(t.contains("3 of "), "{t}");
 
     // Not retried; the next job goes on.
@@ -377,10 +382,7 @@ async fn a_spooler_that_hangs_times_the_job_out_the_worker_goes_on_and_nothing_s
     let fake = Fake::new();
     let _release = ReleaseAtEnd(fake.clone());
     fake.set(|s| s.hold_hand_over = true);
-    let toml = format!(
-        "write_timeout_ms = 300\n{}",
-        windows("front", "POS-80", "")
-    );
+    let toml = format!("write_timeout_ms = 300\n{}", windows("front", "POS-80", ""));
     let (_reg, app) = start(&fake, &toml);
     let t = Instant::now();
     let (code, a) = print(&app, &job("wait", "hung", text("x"))).await;
@@ -414,7 +416,11 @@ async fn a_spooler_that_hangs_times_the_job_out_the_worker_goes_on_and_nothing_s
     };
     assert_eq!(a["outcome"], "printed", "{a}");
     let documents: Vec<String> = fake.get(|s| s.handed.iter().map(|h| h.1.clone()).collect());
-    assert_eq!(documents, [format!("after-{n}")], "the abandoned job was handed over");
+    assert_eq!(
+        documents,
+        [format!("after-{n}")],
+        "the abandoned job was handed over"
+    );
 }
 
 #[tokio::test]
@@ -459,7 +465,10 @@ async fn the_state_of_a_windows_printer_comes_from_its_status_flags() {
     let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=2000").await;
     assert_eq!(v["state"], "unreachable", "{v}");
     assert!(
-        v["last_error"].as_str().unwrap().contains("Windows error 1801"),
+        v["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("Windows error 1801"),
         "{v}"
     );
 
@@ -537,7 +546,10 @@ async fn the_system_printer_list_comes_from_the_print_system_within_the_wait() {
     assert_eq!(code, 502, "{v}");
     assert_eq!(v["reason_code"], "device_connect");
     assert!(
-        v["reason_text"].as_str().unwrap().contains("Windows error 1722"),
+        v["reason_text"]
+            .as_str()
+            .unwrap()
+            .contains("Windows error 1722"),
         "{v}"
     );
 
@@ -602,7 +614,11 @@ fn printer_status_flags_to_ready_or_not() {
             0,
             &["paper jam", "offline"],
         ),
-        (0, PRINTER_ATTRIBUTE_WORK_OFFLINE, &["set to use the printer offline"]),
+        (
+            0,
+            PRINTER_ATTRIBUTE_WORK_OFFLINE,
+            &["set to use the printer offline"],
+        ),
         // Ready: these do not.
         (PRINTER_STATUS_BUSY, 0, &[]),
         (PRINTER_STATUS_PRINTING, 0, &[]),
@@ -701,7 +717,11 @@ fn what_the_queue_shows_of_a_job_to_the_answer() {
     assert_eq!(answer(vec![there(0, "")]), (AcceptedNotFinished, None));
     // The last look is what is told.
     assert_eq!(
-        answer(vec![there(JOB_STATUS_ERROR, ""), there(JOB_STATUS_PRINTING, "")]).1,
+        answer(vec![
+            there(JOB_STATUS_ERROR, ""),
+            there(JOB_STATUS_PRINTING, "")
+        ])
+        .1,
         Some("still in the Windows queue: printing".into())
     );
     // The queue could not be read → accepted_not_finished, saying so.

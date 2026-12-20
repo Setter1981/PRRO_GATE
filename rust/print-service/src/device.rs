@@ -71,7 +71,11 @@ pub trait Device: Send + Sync + 'static {
     /// `wait` and say what the caller is answered — `printed` or `accepted_not_finished`, with
     /// the reason text. Only a device that answers [`Handover::Queued`] is asked; the others keep
     /// this default.
-    fn follow(&self, queue_job: u32, wait: Duration) -> DeviceFuture<'_, (Outcome, Option<String>)> {
+    fn follow(
+        &self,
+        queue_job: u32,
+        wait: Duration,
+    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
         let _ = (queue_job, wait);
         Box::pin(async { (Outcome::Printed, None) })
     }

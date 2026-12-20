@@ -592,7 +592,10 @@ impl WindowsRaw {
             Err(Stopped::Panicked(e)) => {
                 return Err(DeviceError::new(
                     reason::DEVICE_CONNECT,
-                    format!("looking at the Windows printer {:?} failed: {e}", self.printer),
+                    format!(
+                        "looking at the Windows printer {:?} failed: {e}",
+                        self.printer
+                    ),
                 ))
             }
         };
@@ -615,14 +618,18 @@ impl WindowsRaw {
 
     async fn read_job(&self, queue_job: u32, bound: Duration) -> JobLook {
         let Some(token) = self.reading.enter() else {
-            return JobLook::NotRead("earlier reads of the queue have not been answered yet".into());
+            return JobLook::NotRead(
+                "earlier reads of the queue have not been answered yet".into(),
+            );
         };
         let (s, name) = (self.spooler.clone(), self.printer.clone());
         match off_runtime(token, bound, move || s.job(&name, queue_job)).await {
             Ok(Ok(None)) => JobLook::Gone,
             Ok(Ok(Some(job))) => JobLook::There(job),
             Ok(Err(e)) => JobLook::NotRead(e.to_string()),
-            Err(Stopped::TimedOut) => JobLook::NotRead("the print system did not answer in time".into()),
+            Err(Stopped::TimedOut) => {
+                JobLook::NotRead("the print system did not answer in time".into())
+            }
             Err(Stopped::Panicked(e)) => JobLook::NotRead(e),
         }
     }
@@ -661,7 +668,11 @@ impl Device for WindowsRaw {
         Box::pin(self.look_now())
     }
 
-    fn follow(&self, queue_job: u32, wait: Duration) -> DeviceFuture<'_, (Outcome, Option<String>)> {
+    fn follow(
+        &self,
+        queue_job: u32,
+        wait: Duration,
+    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
         Box::pin(self.follow_job(queue_job, wait))
     }
 }
