@@ -65,15 +65,13 @@ fn golden_bytes_58mm_cp1125_without_cutter_and_drawer() {
     want.extend(hex("1B 61 00 1B 21 00 95 AB F7 A1"));
     want.extend([0x20; 23]);
     want.extend(b"25.00\n");
-    want.extend(hex(
-        "1B 61 01 \
+    want.extend(hex("1B 61 01 \
          1D 28 6B 04 00 31 41 32 00 \
          1D 28 6B 03 00 31 43 05 \
          1D 28 6B 03 00 31 45 31 \
          1D 28 6B 04 00 31 50 30 31 \
          1D 28 6B 03 00 31 51 30 \
-         1B 61 00",
-    ));
+         1B 61 00"));
     want.extend(hex("1B 64 02"));
     assert_eq!(r.bytes, want);
     assert_eq!(
@@ -111,15 +109,13 @@ fn golden_bytes_80mm_cp1251_with_cutter_and_drawer() {
     want.extend(hex("1B 61 00 1B 21 00 D5 EB B3 E1"));
     want.extend([0x20; 39]);
     want.extend(b"25.00\n");
-    want.extend(hex(
-        "1B 61 01 \
+    want.extend(hex("1B 61 01 \
          1D 28 6B 04 00 31 41 32 00 \
          1D 28 6B 03 00 31 43 06 \
          1D 28 6B 03 00 31 45 31 \
          1D 28 6B 04 00 31 50 30 31 \
          1D 28 6B 03 00 31 51 30 \
-         1B 61 00",
-    ));
+         1B 61 00"));
     want.extend(hex("1B 64 02"));
     want.extend(hex("1D 56 42 00"));
     want.extend(hex("1B 70 00 50 00"));
@@ -148,15 +144,9 @@ fn pair_fits_on_one_line_at_both_widths() {
     assert_eq!(pair_lines("Bread", "25.00", 48), vec![want48]);
     // Exactly the width: one space between.
     let left = "abcdefghijklmnopqrstuvwxyz";
-    assert_eq!(
-        pair_lines(left, "25.00", 32),
-        vec![format!("{left} 25.00")]
-    );
+    assert_eq!(pair_lines(left, "25.00", 32), vec![format!("{left} 25.00")]);
     let left = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop"; // 42
-    assert_eq!(
-        pair_lines(left, "25.00", 48),
-        vec![format!("{left} 25.00")]
-    );
+    assert_eq!(pair_lines(left, "25.00", 48), vec![format!("{left} 25.00")]);
     // Cyrillic counts in characters, not bytes.
     let line = &pair_lines("Хліб житній", "25.00", 32)[0];
     assert_eq!(line.chars().count(), 32);
@@ -175,7 +165,10 @@ fn pair_wraps_the_left_and_keeps_the_right_on_the_last_line() {
     // The same pair fits at 48.
     assert_eq!(
         pair_lines("Milk chocolate with hazelnuts 90 g", "25.00", 48),
-        vec![format!("Milk chocolate with hazelnuts 90 g{}25.00", " ".repeat(9))]
+        vec![format!(
+            "Milk chocolate with hazelnuts 90 g{}25.00",
+            " ".repeat(9)
+        )]
     );
     // The left fits the line alone but not with the right: its last line is wrapped narrower.
     let left = "Dark chocolate with hazelnuts and almonds 100 g";
@@ -206,7 +199,10 @@ fn a_right_part_too_long_to_share_a_line_goes_on_its_own() {
 
 #[test]
 fn double_width_text_wraps_at_half_the_line() {
-    assert_eq!(text_lines("abcd efgh ijkl mnop", 16), vec!["abcd efgh ijkl", "mnop"]);
+    assert_eq!(
+        text_lines("abcd efgh ijkl mnop", 16),
+        vec!["abcd efgh ijkl", "mnop"]
+    );
     let c = caps(Base::Mm58, Overrides::default());
     let item = Item::Text {
         text: "abcd efgh ijkl mnop".into(),
@@ -321,7 +317,10 @@ fn the_test_sheet_has_the_ruler_and_the_ukrainian_letters_in_the_printers_code_p
         &r.bytes,
         &hex("80 81 82 83 84 85 F2 86 87 88 F4 89")
     ));
-    assert!(contains(&r.bytes, b"not in cp866: U+0490 U+0406 U+0491 U+0456"));
+    assert!(contains(
+        &r.bytes,
+        b"not in cp866: U+0490 U+0406 U+0491 U+0456"
+    ));
     assert!(!contains(&r.bytes, &hex("1D 28 6B")));
     assert!(contains(&r.bytes, &hex("1D 56 42 00")));
     assert!(r.skipped.is_empty());

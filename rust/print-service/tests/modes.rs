@@ -101,7 +101,10 @@ async fn wait_answers_accepted_not_finished_when_the_wait_runs_out_and_the_job_p
 #[tokio::test]
 async fn queue_answers_queued_at_once_even_while_the_printer_is_busy() {
     let stub = StubPrinter::paused().await;
-    let toml = format!("write_timeout_ms = 30000\n{}", tcp("front", &stub.address(), ""));
+    let toml = format!(
+        "write_timeout_ms = 30000\n{}",
+        tcp("front", &stub.address(), "")
+    );
     let svc = Service::start(&toml).await;
     let (_, a) = svc.print(job("front", "queue", big_items(400_000))).await;
     assert_eq!(a["outcome"], "queued");
@@ -162,7 +165,10 @@ async fn a_hung_printer_does_not_hold_up_another() {
 #[tokio::test]
 async fn a_failed_job_is_not_retried_and_the_worker_goes_on() {
     let stub = StubPrinter::paused().await;
-    let toml = format!("write_timeout_ms = 300\n{}", tcp("front", &stub.address(), ""));
+    let toml = format!(
+        "write_timeout_ms = 300\n{}",
+        tcp("front", &stub.address(), "")
+    );
     let svc = Service::start(&toml).await;
     let (code, a) = svc.print(job("front", "wait", big_items(400_000))).await;
     assert_eq!(code, 502);

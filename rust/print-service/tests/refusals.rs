@@ -32,13 +32,19 @@ async fn an_unknown_item_kind_is_refused_by_name_and_index() {
     assert_eq!(code, 400);
     assert_eq!(a["reason_code"], "unknown_item");
     assert_eq!(a["item_index"], 1);
-    assert!(a["reason_text"].as_str().unwrap().contains("\"barcode\""), "{a}");
+    assert!(
+        a["reason_text"].as_str().unwrap().contains("\"barcode\""),
+        "{a}"
+    );
     // An item with an unknown field is refused too, never half-understood.
     let items = json!([text("x"), {"kind": "text", "text": "y", "underline": true}]);
     let (_, a) = svc.print(job("front", "queue", items)).await;
     assert_eq!(a["reason_code"], "bad_item");
     assert_eq!(a["item_index"], 1);
-    assert!(a["reason_text"].as_str().unwrap().contains("underline"), "{a}");
+    assert!(
+        a["reason_text"].as_str().unwrap().contains("underline"),
+        "{a}"
+    );
 }
 
 #[tokio::test]
@@ -89,7 +95,9 @@ async fn a_full_queue_is_refused_and_a_repeat_of_an_accepted_job_is_not() {
     second["job_id"] = json!("second");
     let (_, a) = svc.print(second.clone()).await;
     assert_eq!(a["outcome"], "queued");
-    let (code, a) = svc.print(job("front", "queue", json!([text("third")]))).await;
+    let (code, a) = svc
+        .print(job("front", "queue", json!([text("third")])))
+        .await;
     assert_eq!(code, 503);
     assert_eq!(a["reason_code"], "queue_full");
     let (code, a) = svc.print(second).await;

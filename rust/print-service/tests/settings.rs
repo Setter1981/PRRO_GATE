@@ -85,7 +85,10 @@ fn the_documented_example_is_accepted() {
     assert_eq!((front.chars_per_line, front.code_page_number), (48, 46));
     assert!(front.drawer);
     let kitchen = &s.printers[1].caps;
-    assert_eq!((kitchen.code_page, kitchen.code_page_number), (CodePage::Cp1125, 44));
+    assert_eq!(
+        (kitchen.code_page, kitchen.code_page_number),
+        (CodePage::Cp1125, 44)
+    );
     assert_eq!(kitchen.qr, Qr::None);
     assert_eq!(
         s.printers[2].target,
@@ -143,8 +146,14 @@ fn unknown_keys_are_refused_naming_the_entry() {
 #[test]
 fn incomplete_or_bad_entries_are_refused() {
     let cases = [
-        (ONE_PRINTER.replace("address = \"192.0.2.10:9100\"\n", ""), "needs address"),
-        (ONE_PRINTER.replace("192.0.2.10:9100", "192.0.2.10"), "not host:port"),
+        (
+            ONE_PRINTER.replace("address = \"192.0.2.10:9100\"\n", ""),
+            "needs address",
+        ),
+        (
+            ONE_PRINTER.replace("192.0.2.10:9100", "192.0.2.10"),
+            "not host:port",
+        ),
         (
             ONE_PRINTER.replace("method = \"escpos_tcp\"", "method = \"file\""),
             "address is for method",
@@ -160,7 +169,10 @@ fn incomplete_or_bad_entries_are_refused() {
         (ONE_PRINTER.replace("\"front\"", "\"front desk\""), "name"),
         (format!("queue_len = 0\n{ONE_PRINTER}"), "queue_len"),
         (format!("max_wait_ms = 0\n{ONE_PRINTER}"), "max_wait_ms"),
-        ("log_level = \"loud\"\n".to_string() + ONE_PRINTER, "log_level"),
+        (
+            "log_level = \"loud\"\n".to_string() + ONE_PRINTER,
+            "log_level",
+        ),
         (String::new(), "nothing to print to"),
     ];
     for (toml, want) in cases {
