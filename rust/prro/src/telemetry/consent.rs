@@ -67,6 +67,13 @@ pub async fn set_level(
     } else if new < 2 {
         super::queue::purge(queue_dir, Some(2));
     }
+    if before != new && (before == 0 || new == 0) {
+        // Switched on or off: the next consent episode's first period starts when the loop
+        // sees it on (or at the process's start), not at the last report of the one before.
+        for key in [super::META_PERIOD_FROM, super::META_CONSENT_ON_AT] {
+            store::meta_delete(pool, key).await.map_err(db)?;
+        }
+    }
     if before != new {
         let payload = serde_json::json!({ "from": before, "to": new }).to_string();
         audit_log::append(

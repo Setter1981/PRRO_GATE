@@ -77,6 +77,18 @@ pub fn register_key(fiscal_number: &str, ordinal: u32) -> String {
     }
 }
 
+/// The key of the register a report names by `ordinal`: its fiscal number from the report's own
+/// register list, else `#<ordinal>` (as [`register_key`] for a register sent without one).
+pub fn report_register_key(r: &Report, ordinal: u32) -> String {
+    let fiscal = r
+        .registers
+        .iter()
+        .find(|g| g.ordinal == ordinal)
+        .map(|g| g.fiscal_number.as_str())
+        .unwrap_or("");
+    register_key(fiscal, ordinal)
+}
+
 /// A problem raised by a log WARN call site: noise unless it grows — not alerted on its own
 /// (the morning report lists the new ones), one collapsed line on the overview.
 pub fn is_log_warning(source: &str, kind: &str) -> bool {
@@ -324,8 +336,9 @@ pub async fn apply_report(
                  node_mode, shift_state, free_offline_codes, offline_seconds_this_month, \
                  held_documents, oldest_non_terminal_age_s, key_expires_in_days, health, \
                  health_reasons, stopped_since, updated_at, shift_ever_opened, tax_number, \
-                 org_name, point_name, address, shift_opened_at, shift_open_s) \
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 org_name, point_name, address, shift_opened_at, shift_open_s, \
+                 not_final_documents) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, register_key) DO UPDATE SET \
                  ordinal = excluded.ordinal, \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
@@ -343,7 +356,8 @@ pub async fn apply_report(
                  tax_number = excluded.tax_number, org_name = excluded.org_name, \
                  point_name = excluded.point_name, address = excluded.address, \
                  shift_opened_at = excluded.shift_opened_at, \
-                 shift_open_s = excluded.shift_open_s",
+                 shift_open_s = excluded.shift_open_s, \
+                 not_final_documents = excluded.not_final_documents",
             )
             .bind(id)
             .bind(register_key(&reg.fiscal_number, reg.ordinal))
@@ -368,6 +382,10 @@ pub async fn apply_report(
             .bind(reg.address.as_deref().map(|t| truncate(t, 400)))
             .bind(reg.shift_opened_at.as_deref().map(|t| truncate(t, 64)))
             .bind(reg.shift_open_s.map(|s| s.min(i64::MAX as u64) as i64))
+            .bind(
+                reg.not_final_documents
+                    .map(|n| n.min(i64::MAX as u64) as i64),
+            )
             .execute(&mut *conn)
             .await?;
         }
@@ -385,14 +403,21 @@ pub async fn apply_report(
         }
     }
 
-    // Counters: on the shops' day the period ended (`day`, above).
+    // Counters: on the shops' day the period ended (`day`, above). A register named by its
+    // ordinal in this report is kept under its key ([`report_register_key`]); none — the PC.
     for d in &r.counters.documents {
         sqlx::query(
-            "INSERT INTO daily_docs (install_id, day, doc_type, state, count) VALUES (?,?,?,?,?) \
-             ON CONFLICT(install_id, day, doc_type, state) DO UPDATE SET count = count + excluded.count",
+            "INSERT INTO daily_docs (install_id, day, register_key, doc_type, state, count) \
+             VALUES (?,?,?,?,?,?) ON CONFLICT(install_id, day, register_key, doc_type, state) \
+             DO UPDATE SET count = count + excluded.count",
         )
         .bind(id)
         .bind(&day)
+        .bind(
+            d.register_ordinal
+                .map(|o| report_register_key(r, o))
+                .unwrap_or_default(),
+        )
         .bind(truncate(&d.doc_type, 64))
         .bind(truncate(&d.state, 64))
         .bind(d.count as i64)

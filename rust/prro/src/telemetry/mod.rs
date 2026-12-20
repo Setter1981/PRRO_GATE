@@ -59,6 +59,10 @@ pub const META_SEQ: &str = "telemetry.seq";
 pub const META_DROPPED: &str = "telemetry.dropped";
 pub const META_PROBLEMS_REV: &str = "telemetry.problems_rev";
 pub const META_PERIOD_FROM: &str = "telemetry.period_from";
+/// When the loop first saw consent on in this consent episode (RFC 3339): the first report's
+/// period starts there. Both it and [`META_PERIOD_FROM`] are cleared when consent is switched
+/// on or off ([`consent::set_level`]).
+pub const META_CONSENT_ON_AT: &str = "telemetry.consent_on_at";
 pub const META_STARTS: &str = "telemetry.starts";
 
 /// What the admin page and the loop share: the settings, the queue folder, the wake signal.

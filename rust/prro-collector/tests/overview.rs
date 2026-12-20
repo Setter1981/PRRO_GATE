@@ -104,6 +104,7 @@ async fn seed(h: &H) {
     let mut r = report_now(h, A, 1);
     r.registers = vec![reg(1, "4000000001", "CLOSED", true)];
     r.counters.documents = vec![c::DocCount {
+        register_ordinal: None,
         doc_type: "SELL".into(),
         state: "ACK".into(),
         count: 7,
@@ -137,6 +138,7 @@ async fn seed(h: &H) {
         reg(4, "4000000004", "CLOSED", false),
     ];
     let doc = |s: &str, n: u64| c::DocCount {
+        register_ordinal: None,
         doc_type: "SELL".into(),
         state: s.into(),
         count: n,

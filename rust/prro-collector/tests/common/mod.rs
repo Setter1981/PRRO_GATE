@@ -276,6 +276,8 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         offline_seconds_this_month: 3_600,
         held_documents: 0,
         oldest_non_terminal_age_s: None,
+        // A gateway from before the not-final count; tests that need one set it.
+        not_final_documents: None,
         // The gateway reads the cashiers' key end dates: without one a register that has
         // worked is «немає даних» (yellow); tests about that set `None` themselves.
         key_expires_in_days: Some(200),
@@ -292,7 +294,9 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
 /// A typical level-1 report of a shop with two registers.
 pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
     let at = "2026-12-14T07:45:00Z".to_string();
+    // For the whole PC, as a gateway from before the registers' counts.
     let doc = |t: &str, s: &str, n: u64| c::DocCount {
+        register_ordinal: None,
         doc_type: t.into(),
         state: s.into(),
         count: n,

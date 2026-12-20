@@ -1717,3 +1717,175 @@ async fn a_register_line_carries_the_business_and_the_shop_as_the_receipt_header
     assert_eq!(other.org_name, None);
     assert_eq!(build::header_text(" \t\r\n "), None);
 }
+
+// ── the period's documents: each once, in a final state, per register ───────────────────────
+
+/// The final states are the sinks of the document state machine, derived from its edges: every
+/// other state is one the journal watches as in flight, or the offline rest.
+#[test]
+fn the_final_states_are_the_sinks_of_the_document_state_machine() {
+    use prro::db::models::enums::DocState as S;
+    let finals = build::final_states();
+    assert_eq!(
+        finals,
+        [
+            S::Ack,
+            S::Rejected,
+            S::Cancelled,
+            S::RequiresManualReconciliation,
+            S::Aborted
+        ]
+    );
+    let mut not_final: Vec<&str> = S::ALL
+        .iter()
+        .filter(|s| !finals.contains(s))
+        .map(|s| s.as_str())
+        .collect();
+    let mut in_flight_or_resting = prro::problems::journal::NON_TERMINAL_STATES.to_vec();
+    in_flight_or_resting.push("OFFLINE_LOCAL_ACK");
+    not_final.sort_unstable();
+    in_flight_or_resting.sort_unstable();
+    assert_eq!(not_final, in_flight_or_resting);
+}
+
+/// An offline receipt is counted once, as ACK, in the period it drained in — not as
+/// OFFLINE_LOCAL_ACK before; a document in flight is in no period's count, only in its
+/// register's current not-final figure; each count names its register.
+#[tokio::test]
+async fn the_period_counts_each_document_once_in_its_final_state_by_register() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    doc(&g, FN1, 1, "ACK", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN1, 2, "REJECTED", "{}", "2026-12-09 01:00:00").await;
+    let offline = doc(&g, FN1, 3, "OFFLINE_LOCAL_ACK", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN1, 4, "SENDING", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN2, 1, "ACK", "{}", "2026-12-09 01:30:00").await;
+    doc(&g, FN2, 2, "ACK", "{}", "2026-12-08 23:00:00").await;
+    let counted = |b: &Built| -> Vec<(Option<u32>, String, String, u64)> {
+        b.report
+            .counters
+            .documents
+            .iter()
+            .map(|d| {
+                (
+                    d.register_ordinal,
+                    d.doc_type.clone(),
+                    d.state.clone(),
+                    d.count,
+                )
+            })
+            .collect()
+    };
+    let first = build_at(&g, 1, at(2, 0, 0)).await;
+    let line = |o: u32, s: &str| (Some(o), "SELL".to_string(), s.to_string(), 1u64);
+    assert_eq!(
+        counted(&first),
+        [line(1, "ACK"), line(1, "REJECTED"), line(2, "ACK")],
+        "final ones only, by register; the ACK of the day before is another period's"
+    );
+    let not_final = |b: &Built| -> Vec<Option<u64>> {
+        b.report
+            .registers
+            .iter()
+            .map(|r| r.not_final_documents)
+            .collect()
+    };
+    assert_eq!(
+        not_final(&first),
+        [Some(2), Some(0)],
+        "the offline one and the one sending"
+    );
+
+    // The next period: the offline receipt has drained to ACK.
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        &rfc3339(at(2, 0, 0)),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM fiscal_documents WHERE document_id = ?")
+        .bind(&offline)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    doc(&g, FN1, 3, "ACK", "{}", "2026-12-09 03:00:00").await;
+    let second = build_at(&g, 1, at(4, 0, 0)).await;
+    assert_eq!(
+        counted(&second),
+        [line(1, "ACK")],
+        "once, as ACK, when it drained"
+    );
+    assert_eq!(not_final(&second), [Some(1), Some(0)]);
+}
+
+fn sent_period(g: &Gw) -> (String, String) {
+    let body = queue::last_sent(&g.handle.queue_dir).expect("a report was delivered");
+    let r: prro_telemetry_contract::Report = serde_json::from_slice(&body).unwrap();
+    (r.period.from, r.period.to)
+}
+
+/// The first report after consent is switched on starts when it was switched on (as the loop
+/// saw it), not at the process's start — and, switched off and on again, not at the last
+/// report of the episode before: nothing of the time it was off is booked to one day.
+#[tokio::test]
+async fn the_first_period_after_consent_starts_when_consent_was_switched_on() {
+    let s = stub().await;
+    let g = gateway(Some(&s.url), "", at(0, 0, 0)).await;
+    let q = g.handle.queue_dir.clone();
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    assert!(
+        !r.tick_at(at(1, 0, 0)).await.unwrap().queued,
+        "consent off: nothing"
+    );
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(r.tick_at(at(2, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g),
+        (rfc3339(at(2, 0, 0)), rfc3339(at(2, 0, 0))),
+        "from when it was seen on, not from the process's start at 00:00"
+    );
+    consent::set_level(&g.main, 0, true, &q, "t").await.unwrap();
+    r.tick_at(at(3, 0, 0)).await.unwrap();
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(r.tick_at(at(5, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(5, 0, 0)),
+        "a new episode: not from the last report at 02:00"
+    );
+}
+
+/// Consent that was on before the process started counts from the process's start; a moment
+/// of switching on kept from a run before is earlier than this start, and the start wins.
+#[tokio::test]
+async fn consent_on_before_the_process_started_counts_from_the_start() {
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    assert!(r.tick_at(at(3, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(0, 0, 0)),
+        "the process's start"
+    );
+
+    let g = gateway(Some(&s.url), "", at(5, 0, 0)).await;
+    consent::set_level(&g.main, 1, true, &g.handle.queue_dir, "t")
+        .await
+        .unwrap();
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_CONSENT_ON_AT,
+        &rfc3339(at(1, 0, 0)),
+    )
+    .await
+    .unwrap();
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    assert!(r.tick_at(at(6, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(5, 0, 0)),
+        "switched on at 01:00 in a run before, this one started at 05:00"
+    );
+}

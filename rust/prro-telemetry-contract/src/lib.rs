@@ -207,6 +207,11 @@ pub struct Register {
     pub offline_seconds_this_month: u64,
     pub held_documents: u64,
     pub oldest_non_terminal_age_s: Option<u64>,
+    /// How many of the register's documents are not in a final state at report time — in
+    /// flight, or resting offline (`OFFLINE_LOCAL_ACK`) until the drain. The period counts
+    /// ([`Counters::documents`]) hold final documents only. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_final_documents: Option<u64>,
     /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
     /// that cannot read it.
     pub key_expires_in_days: Option<i64>,
@@ -245,7 +250,11 @@ pub struct Register {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Counters {
-    /// Documents that reached a state in the period, by type × state.
+    /// The documents that reached a FINAL state in the period (the sinks of the document state
+    /// machine: `ACK`, `REJECTED`, `CANCELLED`, `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED`),
+    /// by register × type × state — each document once, in the period it ended in. Older
+    /// senders: every document whose state changed in the period, by type × its state then,
+    /// for the whole PC (no `register_ordinal`).
     #[serde(default)]
     pub documents: Vec<DocCount>,
     /// Refusals answered to the client in the period, by register and code.
@@ -260,6 +269,9 @@ pub struct Counters {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocCount {
+    /// The register ([`Register::ordinal`]). Absent: the whole PC (an older sender).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_ordinal: Option<u32>,
     pub doc_type: String,
     pub state: String,
     pub count: u64,
@@ -583,6 +595,60 @@ mod tests {
         assert_eq!(named.tax_number.as_deref(), Some("12345678"));
         assert_eq!(named.point_name.as_deref(), Some("Кава на розі"));
         assert_eq!(named.address.as_deref(), Some("вул. Тиха, 1"));
+    }
+
+    /// The period's documents by register and the register's not-final count are additive: an
+    /// older sender's lines read without them (the per-PC meaning), a line without them sends
+    /// no key, and the reader of before — these structs as they were — reads a newer line.
+    #[test]
+    fn documents_by_register_and_the_not_final_count_are_additive_both_ways() {
+        let old: DocCount =
+            serde_json::from_str(r#"{"doc_type":"SELL","state":"ACK","count":3}"#).unwrap();
+        assert_eq!(old.register_ordinal, None, "an older sender: the whole PC");
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("register_ordinal"));
+        let new = DocCount {
+            register_ordinal: Some(2),
+            ..old.clone()
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<DocCount>(&text).unwrap(), new);
+
+        /// `DocCount` before the register was added.
+        #[derive(Deserialize)]
+        struct OldDocCount {
+            doc_type: String,
+            state: String,
+            count: u64,
+        }
+        let read: OldDocCount = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.doc_type.as_str(), read.state.as_str(), read.count),
+            ("SELL", "ACK", 3)
+        );
+
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!(old.not_final_documents, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("not_final_documents"));
+        let new: Register =
+            serde_json::from_str(&format!("{reg},\"not_final_documents\":7}}")).unwrap();
+        assert_eq!(new.not_final_documents, Some(7));
+
+        /// `Register` before the not-final count (its required fields).
+        #[derive(Deserialize)]
+        struct OldRegister {
+            ordinal: u32,
+            held_documents: u64,
+        }
+        let read: OldRegister =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!((read.ordinal, read.held_documents), (1, 0));
     }
 
     #[test]

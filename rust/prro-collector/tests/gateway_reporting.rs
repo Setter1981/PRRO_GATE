@@ -1,11 +1,59 @@
 //! What the gateway and the mirror report, as the collector keeps and shows it: a problem's
-//! class from the newest gateway that raised it.
+//! class from the newest gateway that raised it; the documents a register ended in a day, and
+//! its documents not in a final state.
 
 mod common;
+
+use std::borrow::Cow;
 
 use axum::http::StatusCode;
 use common::*;
 use prro_telemetry_contract as c;
+
+/// A collector database at schema `n` (the first `n` migrations), with `rows` written into it,
+/// then opened by this collector (the rest applied in place).
+async fn upgraded_from(n: usize, rows: &[String]) -> (tempfile::TempDir, sqlx::SqlitePool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("collector.sqlite");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations = Cow::Owned(old.migrations[..n].to_vec());
+        old.run(&pool).await.unwrap();
+        for sql in [
+            "INSERT INTO enrollment_keys (id, key_sha256, key_prefix, label, created_at) \
+             VALUES (1, 'k', 'pek_', 'shop', '2026-12-10T08:00:00Z')"
+                .to_string(),
+            format!(
+                "INSERT INTO installations (install_id, secret_sha256, enrollment_key_id, \
+                 first_seen_at, last_seen_at, last_report_at, last_report_seq, current_version) \
+                 VALUES ('{ID}', 's', 1, '2026-12-10T08:00:00Z', '2026-12-17T08:00:00Z', \
+                 '2026-12-17T08:00:00Z', 40, '0.2.1')"
+            ),
+        ]
+        .iter()
+        .chain(rows)
+        {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+    }
+    let pool = prro_collector::state::open_db(&path).await.unwrap();
+    (dir, pool)
+}
+
+fn doc(register_ordinal: Option<u32>, state: &str, count: u64) -> c::DocCount {
+    c::DocCount {
+        register_ordinal,
+        doc_type: "SELL".into(),
+        state: state.into(),
+        count,
+    }
+}
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const ID2: &str = "fedcba9876543210fedcba9876543210";
@@ -49,4 +97,134 @@ async fn a_problem_takes_the_class_of_the_newest_gateway_that_raised_it() {
             r.seq
         );
     }
+}
+
+async fn day_rows(h: &H, id: &str) -> Vec<(String, String, i64)> {
+    sqlx::query_as(
+        "SELECT register_key, state, count FROM daily_docs WHERE install_id = ? \
+         ORDER BY register_key, state",
+    )
+    .bind(id)
+    .fetch_all(&h.st.pool)
+    .await
+    .unwrap()
+}
+
+/// A gateway that names the register: its documents are kept per register (by the register's
+/// key, its fiscal number) and the register's own day shows them, its not-final figure beside;
+/// the PC's day sums its registers' rows — and an older gateway's rows stay the PC's own.
+#[tokio::test]
+async fn documents_by_register_are_kept_per_register_and_summed_for_the_pc() {
+    let h = harness("").await;
+    let mut r = report(ID, 1, "0.2.2");
+    r.counters.documents = vec![
+        doc(Some(1), "ACK", 5),
+        doc(Some(2), "ACK", 2),
+        doc(Some(2), "REJECTED", 1),
+    ];
+    r.registers[1].not_final_documents = Some(3);
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    let mut old = report(ID2, 1, "0.2.1");
+    old.counters.documents = vec![doc(None, "ACK", 4)];
+    assert_eq!(h.report(&old).await.status, StatusCode::OK);
+
+    let s = |k: &str, st: &str, n: i64| (k.to_string(), st.to_string(), n);
+    assert_eq!(
+        day_rows(&h, ID).await,
+        [
+            s("4000162280", "ACK", 5),
+            s("4000162281", "ACK", 2),
+            s("4000162281", "REJECTED", 1)
+        ]
+    );
+    assert_eq!(day_rows(&h, ID2).await, [s("", "ACK", 4)], "the PC's own");
+    let mut conn = h.st.pool.acquire().await.unwrap();
+    let pc = prro_collector::reports::day_docs(&mut conn, ID, "2026-12-14")
+        .await
+        .unwrap();
+    assert_eq!(
+        pc,
+        [
+            ("SELL".to_string(), "ACK".to_string(), 7),
+            ("SELL".to_string(), "REJECTED".to_string(), 1)
+        ],
+        "the PC's day: its registers summed"
+    );
+    drop(conn);
+
+    let (cookie, _) = h.login().await;
+    let page = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    let day = page
+        .split("<h2>Каси за день</h2>")
+        .nth(1)
+        .expect("the registers' day block");
+    assert!(day.contains("SELL 5<"), "{day}");
+    assert!(day.contains("SELL 3 (з них REJECTED 1)"), "{day}");
+    assert!(
+        page.contains("<span class=\"b y\">3</span>"),
+        "the register's documents not in a final state"
+    );
+}
+
+/// A collector database of schema 8 (`main` before this change) is upgraded in place: its day
+/// rows stay, as the PC's own (no register); its registers get no not-final figure until the
+/// next report; a register's row stored beside them is summed with them for the PC's day.
+#[tokio::test]
+async fn a_database_of_schema_8_keeps_its_day_rows_as_the_pcs_own() {
+    let (_dir, pool) = upgraded_from(
+        8,
+        &[
+            format!(
+                "INSERT INTO daily_docs (install_id, day, doc_type, state, count) VALUES \
+                 ('{ID}', '2026-12-14', 'SELL', 'ACK', 9), \
+                 ('{ID}', '2026-12-14', 'SELL', 'OFFLINE_LOCAL_ACK', 2)"
+            ),
+            format!(
+                "INSERT INTO registers (install_id, register_key, ordinal, fiscal_number, mode, \
+                 node_mode, shift_state, free_offline_codes, offline_seconds_this_month, \
+                 held_documents, updated_at) VALUES ('{ID}', '4000162280', 1, '4000162280', \
+                 'test', 'ONLINE', 'OPENED', 5, 0, 0, '2026-12-14T07:00:00Z')"
+            ),
+        ],
+    )
+    .await;
+    let rows: Vec<(String, String, String, i64)> =
+        sqlx::query_as("SELECT register_key, day, state, count FROM daily_docs ORDER BY state")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                String::new(),
+                "2026-12-14".to_string(),
+                "ACK".to_string(),
+                9
+            ),
+            (
+                String::new(),
+                "2026-12-14".to_string(),
+                "OFFLINE_LOCAL_ACK".to_string(),
+                2
+            )
+        ]
+    );
+    let not_final: Option<i64> = sqlx::query_scalar("SELECT not_final_documents FROM registers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(not_final, None);
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO daily_docs (install_id, day, register_key, doc_type, state, count) \
+         VALUES ('{ID}', '2026-12-14', '4000162280', 'SELL', 'ACK', 1)"
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let pc = prro_collector::reports::day_docs(&mut conn, ID, "2026-12-14")
+        .await
+        .unwrap();
+    assert_eq!(pc[0], ("SELL".to_string(), "ACK".to_string(), 10));
 }

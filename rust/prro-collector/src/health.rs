@@ -335,6 +335,7 @@ mod tests {
             offline_seconds_this_month: 0,
             held_documents: 0,
             oldest_non_terminal_age_s: None,
+            not_final_documents: None,
             // A key end date known (without one a register that has worked is «немає даних»:
             // see the next test).
             key_expires_in_days: Some(100),
@@ -395,6 +396,7 @@ mod tests {
             offline_seconds_this_month: 0,
             held_documents: 0,
             oldest_non_terminal_age_s: None,
+            not_final_documents: None,
             key_expires_in_days: key,
             shift_ever_opened: worked,
             shift_opened_at: None,

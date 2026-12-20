@@ -122,6 +122,12 @@ Going back to an older binary after a migration has run: it refuses the newer da
   old rows of one installation with the same fiscal number (a register whose ordinal had
   shifted) become one — the newest is kept. Problem occurrences and codes still name a
   register by the ordinal reported at the time.
+- `0009_docs_by_register` — `daily_docs` rebuilt (every row kept) with `register_key`: a
+  gateway with the new reporting counts the documents that reached a FINAL state in the period,
+  per register, each once; they are kept under the register's key and shown on the PC's page
+  («Каси за день»). Every row from before, and every row of an older gateway, is the PC's own
+  (`register_key = ''`); the overview's day block sums both. `registers.not_final_documents`:
+  the register's documents not in a final state at its report (NULL from an older gateway).
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go

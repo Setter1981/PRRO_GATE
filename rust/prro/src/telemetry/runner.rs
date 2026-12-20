@@ -56,6 +56,8 @@ pub struct Runner {
     pulse_seq: u64,
     next_send: Option<DateTime<Utc>>,
     backoff: Duration,
+    /// A tick of this process has run.
+    ticked: bool,
 }
 
 impl Runner {
@@ -71,6 +73,7 @@ impl Runner {
             pulse_seq: 0,
             next_send: None,
             backoff: BACKOFF_START,
+            ticked: false,
         }
     }
 
@@ -98,6 +101,7 @@ impl Runner {
     /// Do what is due at `now`.
     pub async fn tick_at(&mut self, now: DateTime<Utc>) -> anyhow::Result<Did> {
         let mut did = Did::default();
+        let first_tick = !std::mem::replace(&mut self.ticked, true);
         let level = consent::level(&self.pool).await?;
         logs::set_keep_messages(level >= 2);
         if level == 0 || self.handle.cfg.url().is_none() {
@@ -106,6 +110,15 @@ impl Runner {
             self.soon_from = None;
             return Ok(did);
         }
+        // When consent was switched on, as this loop sees it: already on at this process's
+        // first tick — its start; else now (the tick before saw it off: a tick is 5 s). Kept
+        // until consent is switched again; the first report's period starts there.
+        let on_at = if first_tick {
+            self.handle.started_at
+        } else {
+            now
+        };
+        store::meta_init(&self.pool, super::META_CONSENT_ON_AT, &rfc3339(on_at)).await?;
         let (install_id, secret) = super::install_identity(&self.pool).await?;
         let cfg = &self.handle.cfg;
 

@@ -381,20 +381,66 @@ pub fn top_reasons(by: &[(String, u64)]) -> String {
 
 // ------------------------------------------------------------------ documents and codes
 
-/// The documents counted on `day`: (type, state, count), by type and state.
+/// The documents counted on `day` for the whole PC: (type, state, count), by type and state —
+/// its registers' rows and the PC's own (an older gateway's) summed.
 pub async fn day_docs(
     conn: &mut SqliteConnection,
     install_id: &str,
     day: &str,
 ) -> sqlx::Result<Vec<(String, String, i64)>> {
     sqlx::query_as(
-        "SELECT doc_type, state, count FROM daily_docs WHERE install_id = ? AND day = ? \
-         ORDER BY doc_type, state",
+        "SELECT doc_type, state, SUM(count) FROM daily_docs WHERE install_id = ? AND day = ? \
+         GROUP BY doc_type, state ORDER BY doc_type, state",
     )
     .bind(install_id)
     .bind(day)
     .fetch_all(&mut *conn)
     .await
+}
+
+/// The documents one register ended on `day` (a gateway that names the register):
+/// (type, state, count).
+pub async fn register_day_docs(
+    conn: &mut SqliteConnection,
+    install_id: &str,
+    register_key: &str,
+    day: &str,
+) -> sqlx::Result<Vec<(String, String, i64)>> {
+    sqlx::query_as(
+        "SELECT doc_type, state, count FROM daily_docs \
+         WHERE install_id = ? AND register_key = ? AND day = ? ORDER BY doc_type, state",
+    )
+    .bind(install_id)
+    .bind(register_key)
+    .bind(day)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// `SELL 140 (з них REJECTED 1), RETURN 3` — documents by type, the states other than `ACK`
+/// named; `—` for none.
+pub fn docs_words(docs: &[(String, String, i64)]) -> String {
+    let mut by: BTreeMap<&str, (i64, Vec<String>)> = BTreeMap::new();
+    for (t, s, n) in docs {
+        let e = by.entry(t.as_str()).or_default();
+        e.0 += n;
+        if s != "ACK" {
+            e.1.push(format!("{s} {n}"));
+        }
+    }
+    if by.is_empty() {
+        return "—".to_string();
+    }
+    by.iter()
+        .map(|(t, (n, other))| {
+            if other.is_empty() {
+                format!("{t} {n}")
+            } else {
+                format!("{t} {n} (з них {})", other.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The refusals (`refusal`) or the tax service's error codes (`tax_service`) on `day`:
