@@ -549,6 +549,9 @@ pub(crate) struct Pc {
     pub last_report: Option<DateTime<Utc>>,
     /// The newest report by seq (schema 6): rows older were not in it.
     pub latest_report_at: Option<String>,
+    /// Reports its gateway set aside since installed (refused for themselves three times), as
+    /// its newest report says; 0 from a gateway that does not count them.
+    pub reports_set_aside: u64,
 }
 
 impl Pc {
@@ -581,7 +584,7 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
         "SELECT i.install_id, i.label, i.current_version, i.current_build, i.build_target, \
          i.host_json, i.last_seen_at, i.health, i.health_reasons, i.clock_skew_ms, \
          i.pulse_clock_skew_ms, p.received_at, p.event, i.first_seen_at, i.last_report_at, \
-         i.latest_report_at \
+         i.latest_report_at, i.process_json \
          FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id",
     )
     .fetch_all(&mut *conn)
@@ -613,6 +616,12 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
                 first_seen: at(13),
                 last_report: at(14),
                 latest_report_at: r.get(15),
+                reports_set_aside: r
+                    .get::<Option<String>, _>(16)
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                    .and_then(|p| p.get("telemetry_set_aside").and_then(|v| v.as_u64()))
+                    .unwrap_or(0),
                 id,
             }
         })

@@ -155,6 +155,15 @@ What a gateway with the new reporting changes once it is installed on a PC:
   warning that was the largest count on every PC stops growing. A slow statement anywhere else
   still warns.
 - **«Cashier roles: no answer from the tax service»** is class ENVIRONMENT, not OUR_DEFECT.
+- **A report this collector refuses no longer blocks the PC's queue.** The gateway sets a
+  report aside after three answers 4xx other than 408 / 429 (it keeps the newest 20 in
+  `refused/` inside its queue folder, never sends them again) and goes on with the next; a 5xx,
+  408, 429 or no answer keeps the report waiting as before. Its count is in the next report
+  (`process.telemetry_set_aside`) and shown on the PC's row of the overview («відкладено
+  звітів: N»). The collector writes every refused report to its log — `report refused` with
+  the status, the reason, the report's `seq`, the install id's first 8 characters and, for a
+  body that is JSON but not a report this collector reads, the reader's own words (which field,
+  where): `journalctl -u prro-collector | grep 'report refused'`.
 
 ## 6. Daily reports and names
 

@@ -12,7 +12,10 @@
 //!   (binds the secret to the id the first time it sees it). The secret is never in a body.
 //!   `User-Agent: prro-gateway/<version>`. Redirects are not followed.
 //! * Answer: any `2xx` — delivered (the body is not read beyond a small cap and is ignored);
-//!   anything else — kept and retried with backoff (reports) or forgotten (pulses).
+//!   anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
+//!   answered with a 4xx other than 408 / 429 three times is set aside on the PC (never sent
+//!   again; counted in [`Process::telemetry_set_aside`]) and the next one goes on — the
+//!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
 //!
 //! # Consent levels ([`Report::consent_level`])
 //! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
@@ -191,6 +194,9 @@ pub struct Process {
     pub telemetry_queue_bytes: Option<u64>,
     /// Reports dropped from the full queue since the installation began.
     pub telemetry_dropped: u64,
+    /// Reports set aside since the installation began: the collector refused each (a 4xx other
+    /// than 408 / 429) three times; kept on the PC, never sent again. 0 from older senders.
+    pub telemetry_set_aside: u64,
 }
 
 /// One register. `ordinal` — its place in the installation (by the order it was added).
@@ -705,6 +711,28 @@ mod tests {
         }
         let read: OldCounters = serde_json::from_str(&text).unwrap();
         assert!(read.documents.is_empty());
+    }
+
+    /// The count of reports set aside is additive: 0 from an older sender, and the reader of
+    /// before reads a newer process line.
+    #[test]
+    fn the_reports_set_aside_count_is_additive_both_ways() {
+        let old: Process = serde_json::from_str(r#"{"pid":7,"telemetry_dropped":2}"#).unwrap();
+        assert_eq!((old.telemetry_dropped, old.telemetry_set_aside), (2, 0));
+        let new = Process {
+            telemetry_set_aside: 3,
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains("\"telemetry_set_aside\":3"), "{text}");
+
+        /// `Process` before the count (the figure beside it).
+        #[derive(Deserialize)]
+        struct OldProcess {
+            telemetry_dropped: u64,
+        }
+        let read: OldProcess = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.telemetry_dropped, 2);
     }
 
     #[test]

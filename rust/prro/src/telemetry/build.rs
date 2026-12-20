@@ -546,6 +546,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         data_disk_free_bytes: sysinfo::volume(&h.db_path).1,
         telemetry_queue_bytes: Some(super::queue::total_bytes(&h.queue_dir)),
         telemetry_dropped: u64::try_from(meta_i64(pool, super::META_DROPPED).await?).unwrap_or(0),
+        telemetry_set_aside: u64::try_from(meta_i64(pool, super::META_SET_ASIDE).await?)
+            .unwrap_or(0),
     };
 
     // Level 2: the problem documents in full, bounded.

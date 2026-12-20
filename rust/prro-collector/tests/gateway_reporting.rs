@@ -297,3 +297,94 @@ async fn a_database_of_schema_8_gets_an_empty_offline_codes_table() {
         2
     );
 }
+
+/// The collector's WARN lines, each as `message field=value …` (a layer of this thread only).
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct V(String);
+        impl tracing::field::Visit for V {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={v:?}", f.name()));
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut v = V(String::new());
+            event.record(&mut v);
+            self.0.lock().unwrap().push(v.0);
+        }
+    }
+}
+
+/// The collector says in its log why it refused a report, with the report's number and the
+/// install id's first 8 characters — also for a body that is JSON but not a report it reads
+/// (the reader's own words say where), and for a wrong secret.
+#[tokio::test]
+async fn a_refused_report_is_logged_with_its_reason_number_and_installation() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let lines = Lines::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
+    let h = harness("").await;
+    assert_eq!(
+        h.report(&report(ID, 1, "0.2.2")).await.status,
+        StatusCode::OK
+    );
+    let mut v = serde_json::to_value(report(ID, 7, "0.2.2")).unwrap();
+    v["registers"][0]["ordinal"] = serde_json::json!("one");
+    let resp = h
+        .report_json(&serde_json::to_vec(&v).unwrap(), SECRET)
+        .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    let resp = h
+        .report_json(
+            &serde_json::to_vec(&report(ID, 8, "0.2.2")).unwrap(),
+            "wrong",
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    let got = lines.0.lock().unwrap().clone();
+    let refused: Vec<&String> = got
+        .iter()
+        .filter(|l| l.contains("report refused"))
+        .collect();
+    assert_eq!(refused.len(), 2, "{got:?}");
+    for (line, (status, why, seq)) in refused
+        .iter()
+        .zip([(400, "bad json", 7), (401, "unauthorized", 8)])
+    {
+        for part in [
+            format!("status={status}"),
+            format!("why=\"{why}\""),
+            format!("seq={seq}"),
+            "install=\"01234567\"".to_string(),
+        ] {
+            assert!(line.contains(&part), "{part} in {line}");
+        }
+    }
+    assert!(refused[0].contains("invalid type"), "{}", refused[0]);
+}
+
+/// A PC whose gateway has set reports aside shows how many on its row; one with none shows
+/// nothing.
+#[tokio::test]
+async fn reports_set_aside_by_the_gateway_are_shown_on_its_row() {
+    let h = harness("").await;
+    let mut r = report(ID, 1, "0.2.2");
+    r.process.telemetry_set_aside = 2;
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(
+        h.report(&report(ID2, 1, "0.2.1")).await.status,
+        StatusCode::OK
+    );
+    let (cookie, _) = h.login().await;
+    let page = h.get("/", Some(&cookie)).await.body;
+    assert_eq!(page.matches("відкладено звітів").count(), 1, "{page}");
+    assert!(page.contains("відкладено звітів: 2"));
+}

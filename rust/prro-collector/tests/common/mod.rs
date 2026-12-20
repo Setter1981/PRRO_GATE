@@ -354,6 +354,7 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
             data_disk_free_bytes: Some(101 * GIB),
             telemetry_queue_bytes: Some(0),
             telemetry_dropped: 0,
+            telemetry_set_aside: 0,
         },
         registers: vec![
             register(1, "4000162280", "ONLINE"),

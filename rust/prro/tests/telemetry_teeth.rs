@@ -1976,3 +1976,115 @@ async fn the_offline_codes_received_and_spent_are_counted_per_register_and_perio
         }]
     );
 }
+
+// ── a report the collector refuses does not hold up the queue ───────────────────────────────
+
+/// The `seq` of every report the stub took, in order (a stored-gzip body carries its JSON as
+/// it is).
+fn sent_seqs(s: &Stub) -> Vec<u64> {
+    s.bodies("/v1/reports")
+        .iter()
+        .map(|b| {
+            let text = String::from_utf8_lossy(b);
+            let at = text.find("\"seq\": ").expect("a report's seq") + 7;
+            text[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A report the collector refuses for itself — a 4xx other than 408 / 429 — three times is set
+/// aside (kept, never sent again) and the next report goes on; how many were set aside is in
+/// the next report's own figures.
+#[tokio::test]
+async fn a_report_refused_three_times_is_set_aside_and_the_next_goes_on() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (g, mut r) = looped(&s, 1).await;
+    let q = g.handle.queue_dir.clone();
+    let t0 = at(0, 0, 0);
+    assert!(r.tick_at(t0).await.unwrap().send_failed);
+    r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1], "the backoff as before");
+    assert_eq!(queue::list(&q).len(), 1, "twice refused: still waiting");
+    let did = r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
+    assert_eq!(did.set_aside, 1, "the third refusal sets it aside");
+    assert!(queue::list(&q).is_empty());
+    let aside: Vec<u64> = queue::refused(&q).iter().map(|x| x.seq).collect();
+    assert_eq!(aside, [1], "kept beside the queue");
+
+    s.status.store(200, Ordering::SeqCst);
+    let did = r.tick_at(t0 + Duration::seconds(900)).await.unwrap();
+    assert_eq!(did.delivered, 1);
+    assert_eq!(
+        sent_seqs(&s),
+        [1, 1, 1, 2],
+        "the next went on; the one set aside never again"
+    );
+    let last: prro_telemetry_contract::Report =
+        serde_json::from_slice(&queue::last_sent(&q).unwrap()).unwrap();
+    assert_eq!(last.process.telemetry_set_aside, 1);
+}
+
+/// A 5xx, 408 and 429 say the collector is unwell or busy, not that the report is wrong: the
+/// report waits at the head as before, however often.
+#[tokio::test]
+async fn a_report_answered_5xx_408_or_429_keeps_waiting_at_the_head() {
+    for status in [500u16, 503, 408, 429] {
+        let s = stub().await;
+        s.status.store(status, Ordering::SeqCst);
+        let (g, mut r) = looped(&s, 1).await;
+        let t0 = at(0, 0, 0);
+        for secs in [0, 60, 180, 420] {
+            let did = r.tick_at(t0 + Duration::seconds(secs)).await.unwrap();
+            assert_eq!(did.set_aside, 0, "{status}");
+        }
+        assert_eq!(sent_seqs(&s), [1, 1, 1, 1], "{status}");
+        assert_eq!(queue::list(&g.handle.queue_dir).len(), 1, "{status}");
+        assert!(queue::refused(&g.handle.queue_dir).is_empty(), "{status}");
+    }
+    for (status, refuses) in [
+        (400, true),
+        (401, true),
+        (404, true),
+        (413, true),
+        (499, true),
+    ] {
+        assert_eq!(prro::telemetry::runner::refuses_the_report(status), refuses);
+    }
+    for status in [200, 301, 399, 408, 429, 500, 503] {
+        assert!(
+            !prro::telemetry::runner::refuses_the_report(status),
+            "{status}"
+        );
+    }
+}
+
+/// The reports set aside: the newest 20 kept; gone with the queue when consent is switched off,
+/// the level-2 ones gone when it goes below 2.
+#[test]
+fn the_reports_set_aside_keep_the_newest_20_and_go_with_the_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path();
+    for seq in 1..=23u64 {
+        let level = if seq == 23 { 2 } else { 1 };
+        queue::push(q, seq, level, b"{}", 200, 1 << 20).unwrap();
+        let item = queue::list(q).pop().unwrap();
+        queue::set_aside(q, &item).unwrap();
+    }
+    let aside = || -> Vec<u64> { queue::refused(q).iter().map(|x| x.seq).collect() };
+    assert_eq!(aside(), (4..=23).collect::<Vec<_>>(), "the newest 20");
+    assert_eq!(queue::total_bytes(q), 0, "no longer queued");
+    queue::purge(q, Some(2));
+    assert_eq!(
+        aside(),
+        (4..=22).collect::<Vec<_>>(),
+        "below level 2: the level-2 one goes"
+    );
+    queue::purge(q, None);
+    assert!(aside().is_empty(), "consent off: all go");
+}

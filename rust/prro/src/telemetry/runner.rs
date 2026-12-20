@@ -5,8 +5,11 @@
 //! makes sure the queue is empty. A report is due every `interval_seconds`, and soon (after
 //! [`SOON_AFTER`]) once the journal signals a new "our defect" problem. The queue is sent
 //! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
-//! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A pulse is due every `pulse_seconds`, sent once,
-//! never queued, never retried before the next one.
+//! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A report the collector answers with a 4xx other
+//! than 408 / 429 — it refuses THAT report — [`REFUSALS_TO_SET_ASIDE`] times is set aside
+//! ([`queue::set_aside`]) and the next one goes on at once; 5xx, no answer, 408 and 429 mean
+//! the collector is unwell or busy, and the report waits as before. A pulse is due every
+//! `pulse_seconds`, sent once, never queued, never retried before the next one.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,6 +38,15 @@ pub const STOPPING_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PULSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `gateway_meta`: the collector's last advice (shown on the admin overview only).
 pub const META_ADVICE: &str = "telemetry.advice";
+/// A report refused this many times (see [`refuses_the_report`]) is set aside.
+pub const REFUSALS_TO_SET_ASIDE: u32 = 3;
+
+/// The collector's answer refuses the report itself: a 4xx, except 408 (it timed out reading)
+/// and 429 (too many: later) — those, a 5xx and no answer at all say the collector is unwell
+/// or busy, not that the report is wrong.
+pub fn refuses_the_report(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
 
 /// What one tick did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,6 +55,8 @@ pub struct Did {
     pub queued: bool,
     pub delivered: usize,
     pub send_failed: bool,
+    /// Reports set aside this tick.
+    pub set_aside: usize,
 }
 
 pub struct Runner {
@@ -58,6 +72,9 @@ pub struct Runner {
     backoff: Duration,
     /// A tick of this process has run.
     ticked: bool,
+    /// The report at the head of the queue (its seq) and how many times the collector has
+    /// refused it (see [`refuses_the_report`]).
+    head_refused: Option<(u64, u32)>,
 }
 
 impl Runner {
@@ -74,6 +91,7 @@ impl Runner {
             next_send: None,
             backoff: BACKOFF_START,
             ticked: false,
+            head_refused: None,
         }
     }
 
@@ -241,6 +259,42 @@ impl Runner {
                             self.keep_advice(&a).await;
                         }
                         did.delivered += 1;
+                        self.head_refused = None;
+                        self.backoff = BACKOFF_START;
+                        self.next_send = None;
+                    }
+                    Sent::Refused(status) if refuses_the_report(status) => {
+                        let times = match self.head_refused {
+                            Some((seq, n)) if seq == item.seq => n + 1,
+                            _ => 1,
+                        };
+                        if times < REFUSALS_TO_SET_ASIDE {
+                            self.head_refused = Some((item.seq, times));
+                            did.send_failed = true;
+                            self.next_send = Some(
+                                now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
+                            );
+                            self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                            break;
+                        }
+                        // The collector will not take THIS report: it is kept aside and the
+                        // ones after it go on, now.
+                        queue::set_aside(&self.handle.queue_dir, &item)?;
+                        self.head_refused = None;
+                        let p = &self.pool;
+                        let before: i64 = store::meta_get(p, super::META_SET_ASIDE)
+                            .await?
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        store::meta_set(p, super::META_SET_ASIDE, &(before + 1).to_string())
+                            .await?;
+                        tracing::warn!(
+                            target: "prro::telemetry",
+                            seq = item.seq,
+                            status,
+                            "a report the collector refused {REFUSALS_TO_SET_ASIDE} times was set aside"
+                        );
+                        did.set_aside += 1;
                         self.backoff = BACKOFF_START;
                         self.next_send = None;
                     }

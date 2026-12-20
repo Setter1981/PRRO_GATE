@@ -228,14 +228,26 @@ pub async fn body(st: &AppState) -> sqlx::Result<String> {
                 esc(&crate::names::short_id(&pc.id))
             ),
             format!("{} {}", link_badge(l), age(now, pc.pulse_at)),
-            if is_stalled {
-                format!(
-                    "{} <span class=\"b y\">звіти не надходять</span>",
+            format!(
+                "{}{}",
+                if is_stalled {
+                    format!(
+                        "{} <span class=\"b y\">звіти не надходять</span>",
+                        age(now, pc.last_report)
+                    )
+                } else {
                     age(now, pc.last_report)
-                )
-            } else {
-                age(now, pc.last_report)
-            },
+                },
+                // Reports this collector refused for themselves, set aside on the PC.
+                if pc.reports_set_aside > 0 {
+                    format!(
+                        " <span class=\"b y\">відкладено звітів: {}</span>",
+                        pc.reports_set_aside
+                    )
+                } else {
+                    String::new()
+                }
+            ),
             crate::web::build_cell(&pc.build.clone().or(pc.version.clone()), &pc.target),
             if comps.is_empty() {
                 "—".into()

@@ -57,6 +57,8 @@ pub const META_INSTALL_SECRET: &str = "install.secret";
 pub const META_LEVEL: &str = "telemetry.level";
 pub const META_SEQ: &str = "telemetry.seq";
 pub const META_DROPPED: &str = "telemetry.dropped";
+/// Reports set aside since the installation began (the collector refused them: `queue`).
+pub const META_SET_ASIDE: &str = "telemetry.set_aside";
 pub const META_PROBLEMS_REV: &str = "telemetry.problems_rev";
 pub const META_PERIOD_FROM: &str = "telemetry.period_from";
 /// When the loop first saw consent on in this consent episode (RFC 3339): the first report's
