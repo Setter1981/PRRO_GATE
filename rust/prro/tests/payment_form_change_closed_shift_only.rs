@@ -253,13 +253,15 @@ async fn the_admin_page_refuses_in_words_and_changes_nothing() {
     .into_new_fn_config()
     .unwrap();
     cli::add_fn(&ui.main, &ui.secure, &new).await.unwrap();
+    // A form of its own, beside the register's default ones (1–4: Готівка, Картка, Кредит,
+    // Сертифікат — a form's name is unique among the active ones).
     cli::add_payment_method(
         &ui.main,
         &ui.secure,
         &no_rest_listener(),
         FN_A,
-        5,
-        "Картка",
+        12,
+        "Картка Б",
         false,
     )
     .await
@@ -272,10 +274,10 @@ async fn the_admin_page_refuses_in_words_and_changes_nothing() {
     let forms_before = cli::list_payment_methods(&ui.secure, FN_A).await.unwrap();
     for (path, fields) in [
         (
-            format!("{base}/oplaty/5"),
+            format!("{base}/oplaty/12"),
             vec![("name", "Картка ПриватБанку")],
         ),
-        (format!("{base}/oplaty/5/vydalyty"), vec![]),
+        (format!("{base}/oplaty/12/vydalyty"), vec![]),
     ] {
         let mut form = vec![("csrf", csrf.as_str())];
         form.extend(fields);
@@ -299,7 +301,11 @@ async fn the_admin_page_refuses_in_words_and_changes_nothing() {
         post(
             &format!("{base}/oplaty"),
             Some(&cookie),
-            &[("csrf", csrf.as_str()), ("pay_index", "6"), ("name", "Сертифікат")],
+            &[
+                ("csrf", csrf.as_str()),
+                ("pay_index", "13"),
+                ("name", "Подарунковий сертифікат"),
+            ],
         ),
     )
     .await;
