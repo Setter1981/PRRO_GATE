@@ -42,6 +42,7 @@ fn mirror(pid: u32, started: &str, counters: &[(&str, u64)]) -> c::Companion {
         rss_bytes: None,
         counters: counters.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         last_errors: vec![],
+        counters_since: None,
     }
 }
 
@@ -295,6 +296,7 @@ async fn a_document_belongs_to_the_shops_day_at_23_30_and_00_30_in_winter_and_in
         let mut r = report_now(&h, seq);
         let doc_type = format!("SELL_{seq}");
         r.counters.documents = vec![c::DocCount {
+            register_ordinal: None,
             doc_type: doc_type.clone(),
             state: "ACK".into(),
             count: 1,
@@ -330,6 +332,7 @@ async fn the_evening_counts_today_so_far_and_the_morning_the_closed_previous_day
         h.clock.set(t(at));
         let mut r = report_now(&h, seq);
         r.counters.documents = vec![c::DocCount {
+            register_ordinal: None,
             doc_type: "SELL".into(),
             state: "ACK".into(),
             count: n,

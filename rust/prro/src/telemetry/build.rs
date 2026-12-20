@@ -14,7 +14,33 @@ use prro_telemetry_contract as c;
 use sqlx::SqlitePool;
 
 use super::{companions, crash, logs, rfc3339, sysinfo, TelemetryHandle};
+use crate::db::models::enums::DocState;
+use crate::db::repositories::fiscal_documents::allowed_transition;
 use crate::problems::{safe_code, store, tally};
+
+/// The document states that end a document for good — the sinks of the document state
+/// machine: no edge of [`allowed_transition`] leaves them. Derived, never listed:
+/// `OFFLINE_LOCAL_ACK` rests until the drain moves it on and is not one.
+pub fn final_states() -> Vec<DocState> {
+    DocState::ALL
+        .iter()
+        .copied()
+        .filter(|from| {
+            !DocState::ALL
+                .iter()
+                .any(|to| allowed_transition(*from, *to))
+        })
+        .collect()
+}
+
+/// [`final_states`] as an SQL list of literals (our own constants).
+fn final_states_sql() -> String {
+    final_states()
+        .iter()
+        .map(|s| format!("'{}'", s.as_str()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Upper bounds of the online-sale latency histogram (ms).
 pub const LATENCY_BOUNDS_MS: [u64; 6] = [250, 500, 1000, 2000, 5000, 10_000];
@@ -102,10 +128,20 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let level2 = i.level >= 2;
     let (install_id, _secret) = super::install_identity(pool).await?;
     let seq = u64::try_from(meta_i64(pool, super::META_SEQ).await? + 1).unwrap_or(1);
-    let period_from = store::meta_get(pool, super::META_PERIOD_FROM)
-        .await?
-        .unwrap_or_else(|| rfc3339(h.started_at));
+    let period_from = match store::meta_get(pool, super::META_PERIOD_FROM).await? {
+        Some(from) => from,
+        // The first report since consent was switched on: from that moment, or from this
+        // process's start when that is later (consent was on before it started).
+        None => {
+            let on = store::meta_get(pool, super::META_CONSENT_ON_AT)
+                .await?
+                .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                .map(|t| t.with_timezone(&Utc));
+            rfc3339(on.map_or(h.started_at, |t| t.max(h.started_at)))
+        }
+    };
     let to = rfc3339(i.now);
+    let finals = final_states_sql();
 
     // Registers.
     let regs = ordinals(pool).await?;
@@ -136,6 +172,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .map(|(n, (f, _))| (f.clone(), u32::try_from(n + 1).unwrap_or(u32::MAX)))
         .collect();
     let mut registers = Vec::new();
+    let mut offline_codes = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
         let node: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT mode, shift_state, current_month_offline_seconds FROM node_state \
@@ -165,6 +202,53 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 .map(|s| format!("'{s}'"))
                 .collect::<Vec<_>>()
                 .join(",")
+        ))
+        .bind(fiscal_number)
+        .fetch_one(pool)
+        .await?;
+        // Its offline codes in the period: received from the tax service — the counts of the
+        // code requests' audit rows (stored new; given again and already held) — and spent
+        // (a document used them). A row that does not read as JSON counts nothing.
+        let (received, deduped): (i64, i64) = sqlx::query_as(
+            "SELECT \
+               COALESCE(SUM(CASE WHEN json_valid(event_payload_json) \
+                 THEN CAST(json_extract(event_payload_json, '$.inserted') AS INTEGER) END), 0), \
+               COALESCE(SUM(CASE WHEN json_valid(event_payload_json) \
+                 THEN CAST(json_extract(event_payload_json, '$.deduped') AS INTEGER) END), 0) \
+             FROM audit_log WHERE entity_type = 'node_state' AND entity_id = ? \
+               AND event_type = ? \
+               AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)",
+        )
+        .bind(fiscal_number)
+        .bind(crate::services::offline_sync::offline_code_replenish::EVENT_CODES_RECEIVED)
+        .bind(&period_from)
+        .bind(&to)
+        .fetch_one(pool)
+        .await?;
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \
+             AND consumed_at IS NOT NULL \
+             AND julianday(consumed_at) >= julianday(?) AND julianday(consumed_at) < julianday(?)",
+        )
+        .bind(fiscal_number)
+        .bind(&period_from)
+        .bind(&to)
+        .fetch_one(pool)
+        .await?;
+        let codes = c::OfflineCodes {
+            register_ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
+            received: u64::try_from(received).unwrap_or(0),
+            deduped: u64::try_from(deduped).unwrap_or(0),
+            spent: u64::try_from(spent).unwrap_or(0),
+        };
+        if codes.received + codes.deduped + codes.spent > 0 {
+            offline_codes.push(codes);
+        }
+        // How many of its documents are not in a final state now (in flight, or resting
+        // offline until the drain): the period counts below hold final documents only.
+        let not_final: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
+             AND state NOT IN ({finals})"
         ))
         .bind(fiscal_number)
         .fetch_one(pool)
@@ -202,6 +286,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             offline_seconds_this_month: u64::try_from(offline_secs).unwrap_or(0),
             held_documents: u64::try_from(held).unwrap_or(0),
             oldest_non_terminal_age_s: oldest.as_deref().and_then(|t| age_secs(i.now, t)),
+            not_final_documents: Some(u64::try_from(not_final).unwrap_or(0)),
             key_expires_in_days: h
                 .registry
                 .as_ref()
@@ -222,12 +307,16 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         });
     }
 
-    // Counters for the period.
-    let docs: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT doc_type, state, COUNT(*) FROM fiscal_documents \
-         WHERE julianday(updated_at) >= julianday(?) AND julianday(updated_at) < julianday(?) \
-         GROUP BY doc_type, state ORDER BY doc_type, state",
-    )
+    // Counters for the period: the documents that reached a final state in it (a final
+    // document's last change is the one that made it final), per register — each document
+    // once, in the period it ended in; one still in flight or resting offline is not here
+    // (`not_final_documents` of its register says how many).
+    let docs: Vec<(String, String, String, i64)> = sqlx::query_as(&format!(
+        "SELECT fiscal_number, doc_type, state, COUNT(*) FROM fiscal_documents \
+         WHERE state IN ({finals}) \
+           AND julianday(updated_at) >= julianday(?) AND julianday(updated_at) < julianday(?) \
+         GROUP BY fiscal_number, doc_type, state ORDER BY fiscal_number, doc_type, state"
+    ))
     .bind(&period_from)
     .bind(&to)
     .fetch_all(pool)
@@ -282,7 +371,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let counters = c::Counters {
         documents: docs
             .into_iter()
-            .map(|(t, s, n)| c::DocCount {
+            .map(|(f, t, s, n)| c::DocCount {
+                register_ordinal: ordinal_of.get(&f).copied(),
                 doc_type: tok(&t),
                 state: tok(&s),
                 count: u64::try_from(n).unwrap_or(0),
@@ -298,6 +388,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             })
             .collect(),
         online_sale_latency_ms: histogram,
+        offline_codes,
     };
 
     // The journal rows changed since the last report.
@@ -455,6 +546,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         data_disk_free_bytes: sysinfo::volume(&h.db_path).1,
         telemetry_queue_bytes: Some(super::queue::total_bytes(&h.queue_dir)),
         telemetry_dropped: u64::try_from(meta_i64(pool, super::META_DROPPED).await?).unwrap_or(0),
+        telemetry_set_aside: u64::try_from(meta_i64(pool, super::META_SET_ASIDE).await?)
+            .unwrap_or(0),
     };
 
     // Level 2: the problem documents in full, bounded.

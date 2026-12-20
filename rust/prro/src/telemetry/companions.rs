@@ -8,8 +8,10 @@
 //! running). An unreadable or unparsable file is "no new data this cycle" — never "dead", never
 //! a crash, never a problem (a writer renames over the file; `std::fs` opens with read, write
 //! AND delete sharing on Windows, so the rename is never blocked by this reader). Counters are
-//! cumulative per (pid, started_at) — a change of either is a reset; they are forwarded as
-//! they are. The optional `host` object is forwarded.
+//! cumulative per (pid, started_at) — a change of either is a reset — unless the heartbeat's
+//! optional `counters_since` says otherwise (`install`: kept across the writer's restarts);
+//! the counters, `counters_since` and the optional `host` object are forwarded as they are,
+//! read by no rule here.
 
 use std::path::{Path, PathBuf};
 
@@ -150,6 +152,9 @@ pub fn read_all(dir: &Path, now: DateTime<Utc>) -> Vec<Seen> {
                             text: None,
                         })
                         .collect(),
+                    // A general field of any heartbeat, forwarded as written (cut): the
+                    // collector reads its counters by it.
+                    counters_since: hb.counters_since.map(|s| s.chars().take(32).collect()),
                 },
                 texts,
             }

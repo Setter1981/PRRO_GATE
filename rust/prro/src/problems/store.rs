@@ -167,6 +167,15 @@ pub async fn meta_set(pool: &SqlitePool, key: &str, value: &str) -> sqlx::Result
     Ok(())
 }
 
+/// Remove `key` (nothing when it has no value).
+pub async fn meta_delete(pool: &SqlitePool, key: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM gateway_meta WHERE key = ?")
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Set `key` to `value` only when it has no value yet; returns the value in force.
 pub async fn meta_init(pool: &SqlitePool, key: &str, value: &str) -> sqlx::Result<String> {
     sqlx::query("INSERT OR IGNORE INTO gateway_meta (key, value) VALUES (?, ?)")

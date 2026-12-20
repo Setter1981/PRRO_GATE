@@ -12,7 +12,10 @@
 //!   (binds the secret to the id the first time it sees it). The secret is never in a body.
 //!   `User-Agent: prro-gateway/<version>`. Redirects are not followed.
 //! * Answer: any `2xx` — delivered (the body is not read beyond a small cap and is ignored);
-//!   anything else — kept and retried with backoff (reports) or forgotten (pulses).
+//!   anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
+//!   answered with a 4xx other than 408 / 429 three times is set aside on the PC (never sent
+//!   again; counted in [`Process::telemetry_set_aside`]) and the next one goes on — the
+//!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
 //!
 //! # Consent levels ([`Report::consent_level`])
 //! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
@@ -191,6 +194,9 @@ pub struct Process {
     pub telemetry_queue_bytes: Option<u64>,
     /// Reports dropped from the full queue since the installation began.
     pub telemetry_dropped: u64,
+    /// Reports set aside since the installation began: the collector refused each (a 4xx other
+    /// than 408 / 429) three times; kept on the PC, never sent again. 0 from older senders.
+    pub telemetry_set_aside: u64,
 }
 
 /// One register. `ordinal` — its place in the installation (by the order it was added).
@@ -207,6 +213,11 @@ pub struct Register {
     pub offline_seconds_this_month: u64,
     pub held_documents: u64,
     pub oldest_non_terminal_age_s: Option<u64>,
+    /// How many of the register's documents are not in a final state at report time — in
+    /// flight, or resting offline (`OFFLINE_LOCAL_ACK`) until the drain. The period counts
+    /// ([`Counters::documents`]) hold final documents only. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_final_documents: Option<u64>,
     /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
     /// that cannot read it.
     pub key_expires_in_days: Option<i64>,
@@ -245,7 +256,11 @@ pub struct Register {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Counters {
-    /// Documents that reached a state in the period, by type × state.
+    /// The documents that reached a FINAL state in the period (the sinks of the document state
+    /// machine: `ACK`, `REJECTED`, `CANCELLED`, `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED`),
+    /// by register × type × state — each document once, in the period it ended in. Older
+    /// senders: every document whose state changed in the period, by type × its state then,
+    /// for the whole PC (no `register_ordinal`).
     #[serde(default)]
     pub documents: Vec<DocCount>,
     /// Refusals answered to the client in the period, by register and code.
@@ -256,10 +271,32 @@ pub struct Counters {
     pub tax_service_errors: Vec<CodeCount>,
     /// Wire round trip of accepted online sales in the period.
     pub online_sale_latency_ms: Option<Histogram>,
+    /// The offline codes of each register in the period (registers with any). Absent from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_codes: Vec<OfflineCodes>,
+}
+
+/// One register's offline codes in a report's period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineCodes {
+    pub register_ordinal: u32,
+    /// Codes the tax service gave that were stored (new ones).
+    #[serde(default)]
+    pub received: u64,
+    /// Codes it gave again that the register already held (not stored twice).
+    #[serde(default)]
+    pub deduped: u64,
+    /// Codes a document used.
+    #[serde(default)]
+    pub spent: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocCount {
+    /// The register ([`Register::ordinal`]). Absent: the whole PC (an older sender).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_ordinal: Option<u32>,
     pub doc_type: String,
     pub state: String,
     pub count: u64,
@@ -374,6 +411,11 @@ pub struct Companion {
     pub counters: BTreeMap<String, u64>,
     #[serde(default)]
     pub last_errors: Vec<CompanionError>,
+    /// The heartbeat's `counters_since`, as written (at most 32 characters): `install` — its
+    /// counters count since the companion was installed (they survive its restarts); absent —
+    /// since `started_at` (this run). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters_since: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +549,10 @@ pub struct Heartbeat {
     /// Optional: where the component runs (flat; every field optional and may be `null`).
     #[serde(default)]
     pub host: BTreeMap<String, Option<HostScalar>>,
+    /// Optional: since when `counters` count — `install` (kept across the component's
+    /// restarts); absent — since `started_at`. Forwarded as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters_since: Option<String>,
 }
 
 /// A scalar of a heartbeat's `host` object.
@@ -583,6 +629,156 @@ mod tests {
         assert_eq!(named.tax_number.as_deref(), Some("12345678"));
         assert_eq!(named.point_name.as_deref(), Some("Кава на розі"));
         assert_eq!(named.address.as_deref(), Some("вул. Тиха, 1"));
+    }
+
+    /// The period's documents by register and the register's not-final count are additive: an
+    /// older sender's lines read without them (the per-PC meaning), a line without them sends
+    /// no key, and the reader of before — these structs as they were — reads a newer line.
+    #[test]
+    fn documents_by_register_and_the_not_final_count_are_additive_both_ways() {
+        let old: DocCount =
+            serde_json::from_str(r#"{"doc_type":"SELL","state":"ACK","count":3}"#).unwrap();
+        assert_eq!(old.register_ordinal, None, "an older sender: the whole PC");
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("register_ordinal"));
+        let new = DocCount {
+            register_ordinal: Some(2),
+            ..old.clone()
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<DocCount>(&text).unwrap(), new);
+
+        /// `DocCount` before the register was added.
+        #[derive(Deserialize)]
+        struct OldDocCount {
+            doc_type: String,
+            state: String,
+            count: u64,
+        }
+        let read: OldDocCount = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.doc_type.as_str(), read.state.as_str(), read.count),
+            ("SELL", "ACK", 3)
+        );
+
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!(old.not_final_documents, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("not_final_documents"));
+        let new: Register =
+            serde_json::from_str(&format!("{reg},\"not_final_documents\":7}}")).unwrap();
+        assert_eq!(new.not_final_documents, Some(7));
+
+        /// `Register` before the not-final count (its required fields).
+        #[derive(Deserialize)]
+        struct OldRegister {
+            ordinal: u32,
+            held_documents: u64,
+        }
+        let read: OldRegister =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!((read.ordinal, read.held_documents), (1, 0));
+    }
+
+    /// The offline codes per register are additive: an older sender's counters read without
+    /// them and a report without any sends no key; the reader of before reads a newer one.
+    #[test]
+    fn the_offline_codes_per_register_are_additive_both_ways() {
+        let old: Counters = serde_json::from_str(r#"{"documents":[],"refusals":[]}"#).unwrap();
+        assert!(old.offline_codes.is_empty());
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("offline_codes"));
+        let new = Counters {
+            offline_codes: vec![OfflineCodes {
+                register_ordinal: 2,
+                received: 2000,
+                deduped: 10,
+                spent: 3,
+            }],
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Counters>(&text).unwrap(), new);
+        let partial: OfflineCodes =
+            serde_json::from_str(r#"{"register_ordinal":1,"spent":4}"#).unwrap();
+        assert_eq!(
+            (partial.received, partial.deduped, partial.spent),
+            (0, 0, 4)
+        );
+
+        /// `Counters` before the offline codes.
+        #[derive(Deserialize)]
+        struct OldCounters {
+            #[serde(default)]
+            documents: Vec<DocCount>,
+        }
+        let read: OldCounters = serde_json::from_str(&text).unwrap();
+        assert!(read.documents.is_empty());
+    }
+
+    /// The count of reports set aside is additive: 0 from an older sender, and the reader of
+    /// before reads a newer process line.
+    #[test]
+    fn the_reports_set_aside_count_is_additive_both_ways() {
+        let old: Process = serde_json::from_str(r#"{"pid":7,"telemetry_dropped":2}"#).unwrap();
+        assert_eq!((old.telemetry_dropped, old.telemetry_set_aside), (2, 0));
+        let new = Process {
+            telemetry_set_aside: 3,
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains("\"telemetry_set_aside\":3"), "{text}");
+
+        /// `Process` before the count (the figure beside it).
+        #[derive(Deserialize)]
+        struct OldProcess {
+            telemetry_dropped: u64,
+        }
+        let read: OldProcess = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.telemetry_dropped, 2);
+    }
+
+    /// `counters_since` is additive in the heartbeat and in the companion line: absent from an
+    /// older writer (since the run's start), read as written from a newer one, no key when
+    /// absent; the reader of before reads a newer companion line.
+    #[test]
+    fn counters_since_is_additive_in_the_heartbeat_and_the_companion_line() {
+        let beat = r#"{"schema_version":1,"component":"x-mirror","version":"1","pid":1,
+            "started_at":"2026-12-11T08:00:00Z","updated_at":"2026-12-11T08:01:00Z""#;
+        let old: Heartbeat = serde_json::from_str(&format!("{beat}}}")).unwrap();
+        assert_eq!(old.counters_since, None);
+        let new: Heartbeat =
+            serde_json::from_str(&format!("{beat},\"counters_since\":\"install\"}}")).unwrap();
+        assert_eq!(new.counters_since.as_deref(), Some("install"));
+
+        let line = r#"{"component":"x-mirror","version":null,"pid":1,"started_at":null,
+            "updated_at":null,"stale":false,"state":"alive","rss_bytes":null"#;
+        let old: Companion = serde_json::from_str(&format!("{line}}}")).unwrap();
+        assert_eq!(old.counters_since, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("counters_since"));
+        let new = Companion {
+            counters_since: Some("install".into()),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Companion>(&text).unwrap(), new);
+
+        /// `Companion` before `counters_since` (the fields that tell a run).
+        #[derive(Deserialize)]
+        struct OldCompanion {
+            pid: Option<u32>,
+            started_at: Option<String>,
+        }
+        let read: OldCompanion = serde_json::from_str(&text).unwrap();
+        assert_eq!((read.pid, read.started_at), (Some(1), None));
     }
 
     #[test]

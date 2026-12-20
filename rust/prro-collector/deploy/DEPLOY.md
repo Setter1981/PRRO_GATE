@@ -122,6 +122,27 @@ Going back to an older binary after a migration has run: it refuses the newer da
   old rows of one installation with the same fiscal number (a register whose ordinal had
   shifted) become one — the newest is kept. Problem occurrences and codes still name a
   register by the ordinal reported at the time.
+- `0009_docs_by_register` — `daily_docs` rebuilt (every row kept) with `register_key`: a
+  gateway with the new reporting counts the documents that reached a FINAL state in the period,
+  per register, each once; they are kept under the register's key and shown on the PC's page
+  («Каси за день»). Every row from before, and every row of an older gateway, is the PC's own
+  (`register_key = ''`); the overview's day block sums both. `registers.not_final_documents`:
+  the register's documents not in a final state at its report (NULL from an older gateway).
+- `0010_offline_codes_by_register` — `daily_offline_codes`: per register and shops' day, the
+  offline codes the tax service gave that were stored (`received`), those it gave again that
+  the register already held (`deduped`) and those a document used (`spent`), summed over the
+  day's reports; shown in «Каси за день». Additive; empty until a gateway sends them.
+- `0011_report_numbers_back` — `installations.last_report_period_to` (the end of the newest
+  accepted report's period; filled at the migration from that report's raw body where it is
+  still kept, else NULL until the next report) and `report_seq_resets`. A gateway's report
+  number lives in its database, so a restore of that database (an hourly backup, the
+  self-update's rollback) takes the number back; such reports used to be dropped as repeats,
+  silently, from then on. Now a report numbered not above the last accepted one whose period
+  ends LATER is accepted, the numbering starts again from it, the PC's timeline shows «номери
+  звітів пішли назад (з N на M)» and ONE alert is raised (`report_numbers_back`). A true
+  repeat (the same number, a period that is not later) is still dropped. An installation
+  whose last period end is not known (NULL) is treated as before until its next accepted
+  report.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
@@ -130,6 +151,42 @@ day may mix a UTC-dated morning with local-dated rows; the companions' rows stor
 their UTC day too. A register whose gateway never opened a shift on it is shown "never used"
 from its next report on (the stored health is replaced then). A PC whose last report is older
 than `reports_stalled_after_minutes` shows its health «станом на …» at once.
+
+What a gateway with the new reporting changes once it is installed on a PC:
+
+- **Log warnings get new fingerprints, once.** A problem raised by a log line in a dependency
+  (`LOG_WARN` / `LOG_ERROR` at `…/index.crates.io-<hash>/sqlx-core-0.8.6/src/logger.rs:125`)
+  is now named `sqlx-core/src/logger.rs:125` — no registry directory, no version — so the next
+  toolchain or dependency bump no longer raises every such problem anew. The price is paid once:
+  after the upgrade each of these problems appears ONE more time under its new fingerprint (a
+  new row on «Проблеми», a new log warning in the morning report); the old rows simply stop
+  growing. Our own locations (`prro/src/…`) are unchanged. There is no migration for it.
+- **The backup is no slow statement.** The hourly `VACUUM INTO` (and the snapshot's check) run
+  on a connection of their own without sqlx's statement log: the `sqlx-core/src/logger.rs`
+  warning that was the largest count on every PC stops growing. A slow statement anywhere else
+  still warns.
+- **«Cashier roles: no answer from the tax service»** is class ENVIRONMENT, not OUR_DEFECT.
+- **A report this collector refuses no longer blocks the PC's queue.** The gateway sets a
+  report aside after three answers 4xx other than 408 / 429 (it keeps the newest 20 in
+  `refused/` inside its queue folder, never sends them again) and goes on with the next; a 5xx,
+  408, 429 or no answer keeps the report waiting as before. Its count is in the next report
+  (`process.telemetry_set_aside`) and shown on the PC's row of the overview («відкладено
+  звітів: N»). The collector writes every refused report to its log — `report refused` with
+  the status, the reason, the report's `seq`, the install id's first 8 characters and, for a
+  body that is JSON but not a report this collector reads, the reader's own words (which field,
+  where): `journalctl -u prro-collector | grep 'report refused'`.
+- **The WebCheck mirror's counters survive its restarts.** A mirror with this change keeps its
+  counters in its state folder and its heartbeat says `"counters_since": "install"`; the
+  gateway forwards the field as it is. For such a companion a day's figure is its last sample of
+  the day less its last sample before the day, ACROSS its runs (a restart mid-day loses
+  nothing; what it did after its last sample before the PC was switched off comes with the next
+  start's first sample, on that day); a figure lower than the one before means its counters
+  were reset — counted from zero, and the comparison says «лічильники скинуто». Companions
+  without the field keep the per-run rule. **Order of the upgrade: this collector first, then
+  the gateway, then the mirror** — an older collector or gateway reads a mirror's counters since
+  installation run by run and would count all of them again at every restart of the mirror.
+  The first heartbeat after the new mirror's first start counts from zero (no counters file
+  yet), so the upgrade itself counts nothing twice.
 
 ## 6. Daily reports and names
 
