@@ -352,10 +352,80 @@ fn the_program_without_053() -> BTreeSet<i64> {
         .collect()
 }
 
+/// The named CHECK of the reverse script's guard: what a refused way back says.
+const GUARD: &str = "a_detached_shift_exists_the_way_back_is_refused_until_the_drain_closes_it";
+
+async fn has_guard_table(pool: &SqlitePool) -> bool {
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'undo_053_guard'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    n > 0
+}
+
+/// The way back from the database at `path` is REFUSED by the reverse script's guard, naming its
+/// constraint, and the database is exactly as before: 053's index there, the old ones absent, no
+/// guard table, 053 still applied.
+async fn assert_way_back_refused(path: &Path, pool: &SqlitePool) {
+    let before = snapshot(pool).await;
+    let err = undo_for_target(path, &the_program_without_053(), &UndoSet::embedded())
+        .await
+        .expect_err("a detached shift refuses the way back");
+    assert!(
+        matches!(&err, UndoError::Script { version: 53, file, .. }
+            if file == "053_shifts_detached_closing.sql"),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains(GUARD),
+        "the guard speaks first: {err}"
+    );
+    pretty_assertions::assert_eq!(snapshot(pool).await, before, "nothing was changed");
+    assert_eq!(
+        unique_partial_shift_indexes(pool).await,
+        vec!["ux_shifts_one_working_per_fn".to_string()]
+    );
+    assert!(!has_guard_table(pool).await, "the guard table rolled back");
+    assert!(applied(pool).await.contains(&53));
+}
+
+/// The way back from the database at `path` PASSES: 053 reversed, the two old indexes back, no
+/// guard table left, every shift and projection row as it was.
+async fn assert_way_back_passes(path: &Path, pool: &SqlitePool) {
+    let rows_before = (
+        rows_of(pool, "shifts").await,
+        rows_of(pool, "node_state").await,
+    );
+    let outcome = undo_for_target(path, &the_program_without_053(), &UndoSet::embedded())
+        .await
+        .unwrap_or_else(|e| panic!("the way back must pass here: {e}"));
+    assert!(
+        matches!(&outcome, UndoOutcome::Reversed { versions, .. } if *versions == [53]),
+        "{outcome:?}"
+    );
+    assert!(!applied(pool).await.contains(&53));
+    assert_eq!(
+        unique_partial_shift_indexes(pool).await,
+        vec![
+            "uq_active_shift_per_fiscal".to_string(),
+            "ux_shifts_one_open_per_fn".to_string()
+        ]
+    );
+    assert!(!has_guard_table(pool).await, "the guard table is gone");
+    assert_eq!(
+        (
+            rows_of(pool, "shifts").await,
+            rows_of(pool, "node_state").await
+        ),
+        rows_before
+    );
+}
+
 /// On a ledger with a detached shift (a closing-in-drain row beside the register's current
-/// working shift) the old indexes cannot be created: the reverse script fails, the runner's
-/// transaction rolls back, nothing changes. Once the drain has closed the detached shift the way
-/// back opens and gives the two old indexes back.
+/// working shift) the reverse script's guard refuses: the runner's transaction rolls back,
+/// nothing changes. Once the drain has closed the detached shift the way back opens and gives the
+/// two old indexes back.
 #[tokio::test]
 async fn the_way_back_is_refused_while_a_detached_shift_exists() {
     let (_dir, path, pool) = fresh(&[FN]).await;
@@ -368,18 +438,7 @@ async fn the_way_back_is_refused_while_a_detached_shift_exists() {
         .await
         .unwrap();
     seed_node_state(&pool, FN, ShiftState::Created, Some(current)).await;
-    let before = snapshot(&pool).await;
-
-    let err = undo_for_target(&path, &the_program_without_053(), &UndoSet::embedded())
-        .await
-        .expect_err("a detached shift keeps the old indexes from being created");
-    assert!(
-        matches!(&err, UndoError::Script { version: 53, file, .. }
-            if file == "053_shifts_detached_closing.sql"),
-        "{err}"
-    );
-    assert!(err.to_string().contains("UNIQUE"), "{err}");
-    pretty_assertions::assert_eq!(snapshot(&pool).await, before, "nothing was changed");
+    assert_way_back_refused(&path, &pool).await;
 
     // The drain closed the detached shift (edge 13): the way back opens.
     sqlx::query("UPDATE shifts SET state = 'CLOSED' WHERE shift_id = ?")
@@ -387,22 +446,214 @@ async fn the_way_back_is_refused_while_a_detached_shift_exists() {
         .execute(&pool)
         .await
         .unwrap();
-    let outcome = undo_for_target(&path, &the_program_without_053(), &UndoSet::embedded())
+    assert_way_back_passes(&path, &pool).await;
+    pool.close().await;
+}
+
+/// A register with a `detached` row in `detached_state` beside a current row in
+/// `current_state` (its projection says so).
+async fn register_with(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    detached_state: ShiftState,
+    current_state: ShiftState,
+) {
+    insert_shift(pool, fiscal_number, ShiftId::new(), detached_state)
         .await
         .unwrap();
-    assert!(
-        matches!(&outcome, UndoOutcome::Reversed { versions, .. } if *versions == [53]),
-        "{outcome:?}"
-    );
-    assert!(!applied(&pool).await.contains(&53));
-    assert_eq!(
-        unique_partial_shift_indexes(&pool).await,
-        vec![
-            "uq_active_shift_per_fiscal".to_string(),
-            "ux_shifts_one_open_per_fn".to_string()
-        ]
-    );
-    pool.close().await;
+    let current = ShiftId::new();
+    insert_shift(pool, fiscal_number, current, current_state)
+        .await
+        .unwrap();
+    seed_node_state(pool, fiscal_number, current_state, Some(current)).await;
+}
+
+/// Refused by the guard: a detached closing-in-drain shift beside an OPENED current shift (the
+/// old indexes would refuse too — the guard speaks first).
+#[tokio::test]
+async fn the_way_back_is_refused_for_a_detached_closing_shift_beside_an_open_one() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    register_with(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        ShiftState::Opened,
+    )
+    .await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: a detached shift in manual reconciliation beside an OPENED current
+/// shift (the old indexes never counted that state).
+#[tokio::test]
+async fn the_way_back_is_refused_for_a_detached_shift_in_manual_reconciliation() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    register_with(
+        &pool,
+        FN,
+        ShiftState::RequiresManualReconciliation,
+        ShiftState::Opened,
+    )
+    .await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: a lone detached closing-in-drain shift beside a CLOSED current shift.
+#[tokio::test]
+async fn the_way_back_is_refused_for_a_lone_detached_shift_beside_a_closed_current_one() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    register_with(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        ShiftState::Closed,
+    )
+    .await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: a detached closing-in-drain shift beside a current shift in manual
+/// reconciliation.
+#[tokio::test]
+async fn the_way_back_is_refused_for_a_detached_shift_beside_an_escalated_current_one() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    register_with(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        ShiftState::RequiresManualReconciliation,
+    )
+    .await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: two registers, only the SECOND has a detached shift (the first's
+/// current shift is closing in the drain — today's ordinary offline Z, not detached).
+#[tokio::test]
+async fn the_way_back_is_refused_when_only_another_register_has_a_detached_shift() {
+    let (_dir, path, pool) = fresh(&[FN, OTHER_FN]).await;
+    insert_shift(&pool, FN, ShiftId::new(), ShiftState::Closed)
+        .await
+        .unwrap();
+    let first_current = ShiftId::new();
+    insert_shift(
+        &pool,
+        FN,
+        first_current,
+        ShiftState::ClosingLocalPendingDrain,
+    )
+    .await
+    .unwrap();
+    seed_node_state(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        Some(first_current),
+    )
+    .await;
+    register_with(
+        &pool,
+        OTHER_FN,
+        ShiftState::ClosingLocalPendingDrain,
+        ShiftState::Closed,
+    )
+    .await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: a register whose projection points at no shift (NULL) — no shift is
+/// current, so its closing-in-drain row counts as detached (the safe side).
+#[tokio::test]
+async fn the_way_back_is_refused_when_the_projection_points_at_no_shift() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    insert_shift(
+        &pool,
+        FN,
+        ShiftId::new(),
+        ShiftState::ClosingLocalPendingDrain,
+    )
+    .await
+    .unwrap();
+    seed_node_state(&pool, FN, ShiftState::Closed, None).await;
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Refused by the guard: a register with no `node_state` row — no shift is current, so its
+/// closing-in-drain row counts as detached (the safe side).
+#[tokio::test]
+async fn the_way_back_is_refused_for_a_register_without_a_projection() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    insert_shift(
+        &pool,
+        FN,
+        ShiftId::new(),
+        ShiftState::ClosingLocalPendingDrain,
+    )
+    .await
+    .unwrap();
+    assert_way_back_refused(&path, &pool).await;
+}
+
+/// Passes, no guard table left: an empty ledger (registers, no shift, no projection).
+#[tokio::test]
+async fn the_way_back_passes_on_an_empty_ledger() {
+    let (_dir, path, pool) = fresh(&[FN, OTHER_FN]).await;
+    assert_way_back_passes(&path, &pool).await;
+}
+
+/// Passes: the register's CURRENT shift is closing in the drain (today's ordinary offline Z) —
+/// not detached.
+#[tokio::test]
+async fn the_way_back_passes_with_a_current_shift_closing_in_the_drain() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    insert_shift(&pool, FN, ShiftId::new(), ShiftState::Closed)
+        .await
+        .unwrap();
+    let current = ShiftId::new();
+    insert_shift(&pool, FN, current, ShiftState::ClosingLocalPendingDrain)
+        .await
+        .unwrap();
+    seed_node_state(
+        &pool,
+        FN,
+        ShiftState::ClosingLocalPendingDrain,
+        Some(current),
+    )
+    .await;
+    assert_way_back_passes(&path, &pool).await;
+}
+
+/// Passes: the register's CURRENT shift is in manual reconciliation — not detached.
+#[tokio::test]
+async fn the_way_back_passes_with_a_current_shift_in_manual_reconciliation() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    let current = ShiftId::new();
+    insert_shift(&pool, FN, current, ShiftState::RequiresManualReconciliation)
+        .await
+        .unwrap();
+    seed_node_state(
+        &pool,
+        FN,
+        ShiftState::RequiresManualReconciliation,
+        Some(current),
+    )
+    .await;
+    assert_way_back_passes(&path, &pool).await;
+}
+
+/// Passes: closed shifts only.
+#[tokio::test]
+async fn the_way_back_passes_with_closed_shifts_only() {
+    let (_dir, path, pool) = fresh(&[FN]).await;
+    insert_shift(&pool, FN, ShiftId::new(), ShiftState::Closed)
+        .await
+        .unwrap();
+    let last = ShiftId::new();
+    insert_shift(&pool, FN, last, ShiftState::Closed)
+        .await
+        .unwrap();
+    seed_node_state(&pool, FN, ShiftState::Closed, Some(last)).await;
+    assert_way_back_passes(&path, &pool).await;
 }
 
 // ─── the transition service: helpers ────────────────────────────────────────────────────────
