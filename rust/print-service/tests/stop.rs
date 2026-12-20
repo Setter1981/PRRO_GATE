@@ -32,7 +32,11 @@ async fn once_the_stop_began_a_request_is_refused_stopping() {
     let reg = print_service::printers::Registry::start(&settings);
     let app = print_service::api::router(reg.clone());
     let first = job("front", "queue", big_items(400_000));
-    let resp = app.clone().oneshot(post("/v1/print", &first)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(post("/v1/print", &first))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     until_connected(&stub, 1).await;
 
@@ -40,7 +44,9 @@ async fn once_the_stop_began_a_request_is_refused_stopping() {
     let late = job("front", "queue", json!([{"kind": "text", "text": "x"}]));
     let resp = app.clone().oneshot(post("/v1/print", &late)).await.unwrap();
     assert_eq!(resp.status(), 503);
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["outcome"], "refused");
     assert_eq!(v["reason_code"], "stopping");
