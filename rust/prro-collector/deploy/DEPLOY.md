@@ -131,6 +131,21 @@ their UTC day too. A register whose gateway never opened a shift on it is shown 
 from its next report on (the stored health is replaced then). A PC whose last report is older
 than `reports_stalled_after_minutes` shows its health «станом на …» at once.
 
+What a gateway with the new reporting changes once it is installed on a PC:
+
+- **Log warnings get new fingerprints, once.** A problem raised by a log line in a dependency
+  (`LOG_WARN` / `LOG_ERROR` at `…/index.crates.io-<hash>/sqlx-core-0.8.6/src/logger.rs:125`)
+  is now named `sqlx-core/src/logger.rs:125` — no registry directory, no version — so the next
+  toolchain or dependency bump no longer raises every such problem anew. The price is paid once:
+  after the upgrade each of these problems appears ONE more time under its new fingerprint (a
+  new row on «Проблеми», a new log warning in the morning report); the old rows simply stop
+  growing. Our own locations (`prro/src/…`) are unchanged. There is no migration for it.
+- **The backup is no slow statement.** The hourly `VACUUM INTO` (and the snapshot's check) run
+  on a connection of their own without sqlx's statement log: the `sqlx-core/src/logger.rs`
+  warning that was the largest count on every PC stops growing. A slow statement anywhere else
+  still warns.
+- **«Cashier roles: no answer from the tax service»** is class ENVIRONMENT, not OUR_DEFECT.
+
 ## 6. Daily reports and names
 
 Besides the alerts, two reports go to the same chat (`[alerts]`): the morning one at

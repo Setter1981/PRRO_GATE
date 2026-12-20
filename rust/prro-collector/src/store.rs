@@ -663,7 +663,8 @@ async fn apply_problem(
     .await?;
 
     let row = sqlx::query(
-        "SELECT status, fixed_in_version, regressed_version FROM problems WHERE fingerprint = ?",
+        "SELECT status, fixed_in_version, regressed_version, last_seen_version FROM problems \
+         WHERE fingerprint = ?",
     )
     .bind(fp)
     .fetch_optional(&mut *conn)
@@ -705,13 +706,35 @@ async fn apply_problem(
             let status: String = row.get(0);
             let fixed_in: Option<String> = row.get(1);
             let regressed: Option<String> = row.get(2);
+            let last_version: String = row.get(3);
+            // The class is the gateway's table's, and a newer table may class the same
+            // fingerprint otherwise (a warning found to be the surroundings', not ours): the
+            // class of a report from the newest version that raised it is taken, an older
+            // version's is not (two versions on two PCs do not flip it back and forth).
+            let seen_in: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT version FROM problem_occurrences WHERE fingerprint = ?",
+            )
+            .bind(fp)
+            .fetch_all(&mut *conn)
+            .await?;
+            let newest = seen_in.iter().fold(last_version.as_str(), |a, b| {
+                if cmp_versions(b, a) == std::cmp::Ordering::Greater {
+                    b.as_str()
+                } else {
+                    a
+                }
+            });
+            let class_follows = cmp_versions(version, newest) != std::cmp::Ordering::Less;
             sqlx::query(
                 "UPDATE problems SET last_seen_at = ?, last_seen_version = ?, \
-                 total_count = total_count + ? WHERE fingerprint = ?",
+                 total_count = total_count + ?, class = CASE WHEN ? THEN ? ELSE class END \
+                 WHERE fingerprint = ?",
             )
             .bind(&now_s)
             .bind(version)
             .bind(delta)
+            .bind(class_follows)
+            .bind(truncate(&p.class, 32))
             .bind(fp)
             .execute(&mut *conn)
             .await?;

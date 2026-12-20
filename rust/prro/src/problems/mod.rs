@@ -197,13 +197,59 @@ pub const KIND_DB_LARGE: &str = "DB_LARGE";
 pub const KIND_USER_REPORT: &str = "USER_REPORT";
 
 /// Source files whose WARN lines are about the surroundings (the network, the tax service's
-/// reachability, the clock), not about us.
-pub const ENVIRONMENT_LOG_TARGETS: [&str; 3] =
-    ["return_online_probe.rs", "clock_check.rs", "transports/"];
+/// reachability, the clock), not about us. `cashier_roles_refresh.rs`: the cashiers' roles are
+/// re-read from the tax service, and its WARN is the service not answering.
+pub const ENVIRONMENT_LOG_TARGETS: [&str; 4] = [
+    "return_online_probe.rs",
+    "clock_check.rs",
+    "transports/",
+    "cashier_roles_refresh.rs",
+];
 
-/// `s` as a source location token (`file:line`): `[A-Za-z0-9_/.:-]`, the last 48 characters.
+/// A dependency's source path in cargo's registry —
+/// `…/registry/src/<registry directory>/<crate>-<version>/<rest>` — as `<crate>/<rest>`: without
+/// the registry directory (its name carries a hash that changes with the toolchain) and without
+/// the version (it changes with every dependency bump), so a problem raised there keeps its
+/// fingerprint across both. `None` for every other path: ours stay as they are.
+pub fn dependency_relative(path: &str) -> Option<String> {
+    const REGISTRY: &str = "registry/src/";
+    let at = path.find(REGISTRY)?;
+    if at > 0 && !path[..at].ends_with('/') {
+        return None;
+    }
+    let (_registry_dir, rest) = path[at + REGISTRY.len()..].split_once('/')?;
+    let (package, rest) = rest.split_once('/')?;
+    if package.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{rest}", crate_name(package)))
+}
+
+/// `sqlx-core-0.8.6` → `sqlx-core`: the name ends at the first `-` a version follows.
+fn crate_name(package: &str) -> &str {
+    package
+        .match_indices('-')
+        .map(|(i, _)| i)
+        .find(|&i| looks_like_version(&package[i + 1..]))
+        .map_or(package, |i| &package[..i])
+}
+
+/// `<major>.<minor>.<patch>`, then anything (`-rc.1`, `+build`).
+fn looks_like_version(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = s.splitn(3, '.');
+    let (Some(major), Some(minor), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let patch = rest.split(['-', '+']).next().unwrap_or("");
+    digits(major) && digits(minor) && digits(patch)
+}
+
+/// `s` as a source location token (`file:line`): `[A-Za-z0-9_/.:-]`, the last 48 characters —
+/// a dependency's path first made [`dependency_relative`].
 pub fn safe_location(s: &str) -> Option<String> {
     let s = s.replace('\\', "/");
+    let s = dependency_relative(&s).unwrap_or(s);
     if s.is_empty()
         || !s
             .bytes()
@@ -598,6 +644,72 @@ mod tests {
                 "{unsafe_value:?} must be withheld"
             );
         }
+    }
+
+    /// A dependency's log line keeps its fingerprint across a toolchain or dependency bump: the
+    /// registry directory and the version leave the location; our own paths stay as they are.
+    #[test]
+    fn a_dependency_location_loses_its_registry_directory_and_version() {
+        let linux = "/home/b/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/\
+                     sqlx-core-0.8.6/src/logger.rs:125";
+        let windows = r"C:\Users\b\.cargo\registry\src\index.crates.io-6f17d22bba15001f\sqlx-core-0.8.7\src\logger.rs:125";
+        for path in [linux, windows] {
+            assert_eq!(
+                safe_location(path).as_deref(),
+                Some("sqlx-core/src/logger.rs:125"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            fingerprint(Source::Log, KIND_LOG_WARN, &safe_location(linux).unwrap()),
+            fingerprint(Source::Log, KIND_LOG_WARN, &safe_location(windows).unwrap()),
+            "another registry directory and another version: the same problem"
+        );
+        for (package, name) in [
+            ("x25519-dalek-2.0.1", "x25519-dalek"),
+            ("hyper-util-0.1.10", "hyper-util"),
+            ("windows_x86_64_gnu-0.52.6", "windows_x86_64_gnu"),
+            ("foo-1.0.0-rc.1", "foo"),
+            ("bar-2d-3.4.5+build.7", "bar-2d"),
+            ("no-version-here", "no-version-here"),
+        ] {
+            let path = format!("/c/registry/src/index-1/{package}/src/lib.rs:3");
+            assert_eq!(
+                dependency_relative(&path),
+                Some(format!("{name}/src/lib.rs:3")),
+                "{package}"
+            );
+        }
+        for ours in [
+            "prro/src/telemetry/crash.rs:88",
+            "prro/src/runtime/registry_reload.rs:150",
+            "src/registry/srcx.rs:1",
+        ] {
+            assert_eq!(dependency_relative(ours), None, "{ours}");
+            assert_eq!(safe_location(ours).as_deref(), Some(ours), "{ours}");
+        }
+        // A dependency path under a user folder with non-ASCII letters now passes: only the
+        // crate's own part is kept.
+        assert_eq!(
+            safe_location("C:/Users/Іван/.cargo/registry/src/i-1/tokio-1.40.0/src/x.rs:9")
+                .as_deref(),
+            Some("tokio/src/x.rs:9")
+        );
+    }
+
+    /// The cashier-roles refresh warns when the tax service does not answer: the surroundings,
+    /// not us. Its ERROR lines (none today) would stay ours.
+    #[test]
+    fn the_cashier_roles_refresh_warning_is_the_environment() {
+        let at = "prro/src/runtime/cashier_roles_refresh.rs:99";
+        assert_eq!(
+            classify(Source::Log, KIND_LOG_WARN, at),
+            ProblemClass::Environment
+        );
+        assert_eq!(
+            classify(Source::Log, KIND_LOG_ERROR, at),
+            ProblemClass::OurDefect
+        );
     }
 
     #[test]
