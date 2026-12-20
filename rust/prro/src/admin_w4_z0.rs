@@ -106,6 +106,14 @@ pub enum CfgAdminError {
     )]
     TaxChangeWithShiftNotClosed(String, String),
 
+    /// Operator 2026-12-20: an existing payment form is not changed (its name or its kind) and
+    /// not removed while the register has a shift that is not closed.
+    #[error(
+        "admin(w4-z0): fn {0} has a shift that is not closed (state {1}) — an existing payment \
+         form cannot be changed or removed until that shift is closed with a Z report"
+    )]
+    PaymentFormChangeWithShiftNotClosed(String, String),
+
     #[error(
         "admin(w4-z0): pay_index {1} is a protected D1 slot for RS-2-enabled fn {0:?} — \
          removing/inactivating it would break the frozen-slot policy a running RestHttp \
@@ -183,6 +191,27 @@ async fn refuse_tax_change_with_shift_not_closed(
         .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
     match state {
         Some(state) => Err(CfgAdminError::TaxChangeWithShiftNotClosed(
+            fn_id.to_string(),
+            state,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Operator 2026-12-20: an EXISTING payment form is changed (its name or its kind — the two
+/// things `update_payment_method` can set; its number is the form's identity) or removed only
+/// while the register has no shift that is not closed — the same rule as the tax groups', for
+/// the same reason: the receipts of one shift and its Z report are under one set of forms.
+/// Adding a NEW form is not a change of an existing one and stays allowed.
+async fn refuse_payment_form_change_with_shift_not_closed(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(), CfgAdminError> {
+    let state = crate::db::repositories::shifts::unclosed_shift_state_for_fn(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
+    match state {
+        Some(state) => Err(CfgAdminError::PaymentFormChangeWithShiftNotClosed(
             fn_id.to_string(),
             state,
         )),
@@ -650,6 +679,7 @@ pub async fn update_payment_method_by(
     iscash: Option<bool>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
+    refuse_payment_form_change_with_shift_not_closed(pool_main, fn_id).await?;
     let current = pm_repo::find(pool_secure, fn_id, pay_index)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("payment_methods::find: {e}")))?
@@ -712,6 +742,7 @@ pub async fn remove_payment_method_by(
     pay_index: i64,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
+    refuse_payment_form_change_with_shift_not_closed(pool_main, fn_id).await?;
     // CF2 — a protected D1 slot (1..=4) cannot be removed/inactivated on an
     // FN with a live RS-2 RestHttp listener (the listener depends on it).
     enforce_protected_slot(rs2_fns, fn_id, pay_index, SlotMutation::Remove)?;

@@ -815,6 +815,26 @@ impl RefModel {
         )
     }
 
+    /// T2 (RULING 3.5) — does the offline code CLOSE-RESERVE gate refuse an ordinary offline
+    /// document now? Mirrors prod `enforce_offline_close_reserve` past its scope checks (the
+    /// callers have established: mode Offline, session Open, shift open — so a Z is still
+    /// owed, the Z term is 1):
+    ///   reserve = (BEGIN missing ? 1 : 0) + 1;  refuse ⟺ free_codes < 1 + reserve
+    /// BEGIN "present" == `session_has_begin` (the model's ISSUED-BEGIN flag). Boundary
+    /// hand-off (as prod): an EMPTY pool with no BEGIN yet is the lazy-BEGIN pre-mint guard's
+    /// domain (503 `OFFLINE_SESSION_BEGIN_PENDING`), so the gate defers — both predict
+    /// `NoMutation`; the branch keeps exact parity with prod's ordering. The gate still owns
+    /// `free == 0` with a BEGIN already present. Invariant: «a shift is NEVER wedged
+    /// un-closable for lack of a code».
+    fn offline_close_reserve_held(&self) -> bool {
+        let free_codes = self.codes_issued - self.codes_consumed;
+        if free_codes == 0 && !self.session_has_begin {
+            return false;
+        }
+        let reserve = i64::from(!self.session_has_begin) + 1;
+        free_codes < 1 + reserve
+    }
+
     /// The OBSERVABLE consumed-code count — the CUMULATIVE `COUNT(*) WHERE
     /// consumed_at IS NOT NULL`, `None` when zero — matching
     /// `FuzzCtx::read_codes_consumed` (the value the real `ObservedDoc` carries).
@@ -1580,9 +1600,15 @@ impl RefModel {
             return ExpectedOutcome::NoMutation;
         }
 
-        // NOTE: T2 close-reserve (enforce_offline_close_reserve, inline.rs:1257) is
-        // scoped to DocType::Sell | DocType::Return only.  ServiceIn/Out bypass it
-        // unconditionally — do NOT apply the reserve gate here.
+        // T2 close-reserve (`enforce_offline_close_reserve`): every document that takes an
+        // offline code inside the shift is held to it (`held_to_offline_close_reserve` —
+        // all but Z / SHIFT_CLOSE / BEGIN / END / SHIFT_OPEN), service cash in / out and the
+        // EPZ (which delegates here) as much as a sale.  Same predicate, same place: after
+        // the mode / session / shift checks, BEFORE the lazy BEGIN — a refused document
+        // mints neither.
+        if self.offline_close_reserve_held() {
+            return ExpectedOutcome::NoMutation;
+        }
 
         // B10 — lazy DocType=9 BEGIN interposition, mirrored from apply_sell's
         // offline arm.  On the FIRST offline doc of a session the impl mints+OLAs
@@ -2285,22 +2311,8 @@ impl RefModel {
                 // exactly as prod fires before `ensure_offline_session_begin` — so a
                 // refused SELL mints neither the BEGIN nor the business doc.  Invariant:
                 // «a shift is NEVER wedged un-closable for lack of a code».
-                let free_codes = self.codes_issued - self.codes_consumed;
-                // Boundary hand-off (mirrors prod): an EMPTY pool with no BEGIN yet
-                // is the lazy-BEGIN pre-mint guard's domain (503
-                // `OFFLINE_SESSION_BEGIN_PENDING`) — a "can't OPEN" refusal — so the
-                // reserve gate defers.  Both cases predict `NoMutation` (row-less), so
-                // the ledger prediction is identical; the branch is kept for exact
-                // parity with `enforce_offline_close_reserve`'s ordering.  The reserve
-                // gate still owns `free == 0` with a BEGIN already present.
-                if free_codes == 0 && !self.session_has_begin {
-                    // Falls through to the lazy-BEGIN arm below, which returns
-                    // `NoMutation` on the 0-code path (no BEGIN, no business doc).
-                } else {
-                    let reserve = i64::from(!self.session_has_begin) + 1;
-                    if free_codes < 1 + reserve {
-                        return ExpectedOutcome::NoMutation;
-                    }
+                if self.offline_close_reserve_held() {
+                    return ExpectedOutcome::NoMutation;
                 }
 
                 // B10 — LAZY DocType=9 BEGIN, predicted INDEPENDENTLY (first

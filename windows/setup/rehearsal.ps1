@@ -402,6 +402,7 @@ function Get-AttentionText([string]$code) {
         'NODE_CRYPTO_DEGRADED' { return 'неисправность подписи (ключ, сертификат)' }
         'SHIFT_REQUIRES_MANUAL_RECONCILIATION' { return 'смена ждёт ручной сверки' }
         'SHIFT_ERROR' { return 'смена в состоянии ошибки' }
+        'SHIFT_DURATION_LIMIT_NEAR' { return 'смена идёт 23 часа или дольше: в 24 часа продажа будет запрещена, смену закроет автоматический Z — закройте смену' }
         'DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION' { return 'есть документы на ручной сверке' }
         'NO_SIGNING_KEY' { return 'ключ кассира не загружен' }
         'KEY_EXPIRING' { return 'срок действия ключа заканчивается (меньше 15 дней)' }
