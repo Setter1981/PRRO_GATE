@@ -447,3 +447,34 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 
 Channels and staged rollout; the licence server as the manifest carrier; Windows code
 signing; updating the 1C-side components; a "withdrawn versions" list; a signed downgrade.
+
+## The way back: reverse scripts
+
+The operator's rule (2026-12-20): every release has a way back. After a confirmation the
+pre-update backup is no longer the way back (it lacks documents issued under the new program),
+so the structure goes back on the LIVE database and every document stays. What exists so far
+(slice A1 of `update-way-back`) is the database tool and the rule — **nothing in the update
+path calls it yet**: a rollback before the confirmation still restores the pre-update backup,
+as described above, and after the confirmation there is still no way back.
+
+* `rust/prro/migrations-undo/<version>_<name>.sql` — the reverse script of the migration with
+  the same file name, embedded in the program like the migrations. None exists yet: no
+  migration is above the 0.2.1 set. The folder's `README.md` holds the rules for writing one
+  (structure back exactly; a new table goes with its rows, a new column with its values; older
+  rows stay byte for byte; a data rewrite is reversed or declared IRREVERSIBLE; no
+  `BEGIN` / `COMMIT` / `PRAGMA foreign_keys` inside).
+* **The rule for a new migration**: a migration that is not in the set shipped in 0.2.1
+  (`FLOOR_0_2_1` in `db::migrations_undo` — a set: a new migration that takes a free number
+  below 055 is above it too) needs its reverse script, or an `IRREVERSIBLE` entry with the
+  reason. The test `migrations_undo::the_gate_passes_on_the_embedded_set` fails otherwise, and
+  `every_reverse_script_above_the_floor_round_trips` applies each migration with a script on a
+  database just below it, reverses it, and compares the schema and every row.
+* The runner, `db::migrations_undo::undo_for_target(db, target_knows, set)`: on its own
+  connection, foreign keys off, ONE `BEGIN IMMEDIATE` — for each applied migration the target
+  program does not know, the one applied last first: its reverse script and its
+  `_sqlx_migrations` row deleted; then `foreign_key_check` and `integrity_check`; commit; then a
+  WAL checkpoint so the main file holds the result. It refuses, changing nothing, on a migration
+  it does not know, an IRREVERSIBLE one or one without a script, or an unsuccessful row; any
+  error rolls everything back. It returns the versions reversed for the caller's log and audit
+  and writes no audit row itself. The caller — the rollback after confirmation, recording what
+  the old program knew — is a later slice.
