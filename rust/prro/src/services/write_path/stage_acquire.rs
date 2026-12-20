@@ -1171,15 +1171,7 @@ pub async fn run(
                     Some(&tax_letters),
                 )
                 .await?;
-            if inbox
-                .idempotency_key
-                .starts_with(fd::REISSUE_IDEMPOTENCY_KEY_PREFIX)
-            {
-                let _ = header_snapshot_id;
-                fd::insert_prepared_tx(tx, &new_doc).await?;
-            } else {
-                fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;
-            }
+            fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;
 
             // [Step 8″] S1 — the excise stamp ledger, the RECORD, right after the PREPARED row
             //           (same transaction): the document's marks (SALE → SOLD, admitted over
