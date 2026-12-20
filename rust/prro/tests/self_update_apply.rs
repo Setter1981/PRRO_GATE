@@ -1209,6 +1209,14 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
         start_lock_wait: Duration::from_secs(5),
     };
     if pending_confirmation {
+        // The program a swap put in place starts over the databases the install backed up:
+        // they are there (a start of an update not finished over a missing one is refused).
+        prro::db::open_pool(&db).await.unwrap().close().await;
+        prro::db::open_secure_pool(&data.join("secure.db"))
+            .await
+            .unwrap()
+            .close()
+            .await;
         state::store(
             &state::state_file_for(&exe),
             &state::UpdateState {
@@ -2131,8 +2139,9 @@ async fn a_rolled_back_release_is_not_taken_again() {
 
 /// The memory's life: a pre-flight failure remembers the package (hash, release, why, when);
 /// a start keeps it; the same package once more (as the operator's retry installs it) is
-/// remembered again; an install of ANOTHER package forgets it as it begins, and that package,
-/// swapped in and confirmed, leaves nothing remembered.
+/// remembered again; an install of ANOTHER package keeps it until it begins replacing the
+/// program (review 2026-12-20: before, it forgot it as it began), and that package, swapped in
+/// and confirmed, leaves nothing remembered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     let stand = Stand::new().await;
@@ -2185,7 +2194,7 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     assert_eq!(again.package_sha256, first.package_sha256);
     assert!(when(&again) >= when(&first), "{again:?} / {first:?}");
 
-    // Another package: forgotten as its install begins…
+    // Another package: kept while its install has not begun replacing the program…
     let good = good_preflight_stub(
         stand.dir.path(),
         version,
@@ -2200,8 +2209,13 @@ async fn a_failed_package_is_remembered_until_another_package_is_installed() {
     .await;
     assert_eq!(outcome, InstallOutcome::Interrupted(Step::Quiesced));
     assert_eq!(stand.phase(), Some(Phase::Quiescing));
-    assert_eq!(failed_package(), None, "the install that began forgot it");
+    assert_eq!(
+        failed_package(),
+        Some(again.clone()),
+        "an install that has not begun replacing the program keeps it"
+    );
     assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(failed_package(), Some(again.clone()), "a start keeps it");
     // …and, installed in full and confirmed, nothing is remembered.
     let staged = stand.stage(&good, version, Urgency::Urgent);
     let outcome = apply::install(
@@ -2257,4 +2271,999 @@ async fn pre_update_backups_are_pruned_when_an_update_ends() {
     for named in [st.backup_main.unwrap(), st.backup_secure.unwrap()] {
         assert!(named.exists(), "{} was removed", named.display());
     }
+}
+
+// ─── review 2026-12-20: the rollback's own failures ────────────────────────
+
+/// The state file as a crash in `phase` leaves it.
+fn set_phase(stand: &Stand, phase: Phase, db_restored: bool, attempts: u32) {
+    let mut st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    st.phase = phase;
+    st.db_restored = db_restored;
+    st.attempts = attempts;
+    st.last_result = Some("test: interrupted".into());
+    state::store(&stand.layout.state_file(), &st).unwrap();
+}
+
+/// `db` and its companions renamed to `<db>.before-restore-<stamp>…`, as a restore sets the
+/// live database aside. The database's new name.
+fn set_aside(db: &Path, stamp: &str) -> PathBuf {
+    let kept = state::with_suffix(db, &format!(".before-restore-{stamp}"));
+    for suffix in ["", "-wal", "-shm"] {
+        let from = state::with_suffix(db, suffix);
+        if from.exists() {
+            std::fs::rename(&from, state::with_suffix(&kept, suffix)).unwrap();
+        }
+    }
+    kept
+}
+
+/// The operator undoes [`set_aside`]: `kept` and its companions back under the name `db`.
+fn put_back(kept: &Path, db: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let from = state::with_suffix(kept, suffix);
+        if from.exists() {
+            std::fs::rename(&from, state::with_suffix(db, suffix)).unwrap();
+        }
+    }
+}
+
+/// The databases set aside beside `db` (`<db name>.before-restore-…`, not their companions).
+fn set_aside_beside(db: &Path) -> Vec<PathBuf> {
+    let prefix = format!(
+        "{}.before-restore-",
+        db.file_name().unwrap().to_string_lossy()
+    );
+    let mut kept: Vec<PathBuf> = files_in(db.parent().unwrap())
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix) && !n.ends_with("-wal") && !n.ends_with("-shm"))
+        .map(|n| db.with_file_name(n))
+        .collect();
+    kept.sort();
+    kept
+}
+
+/// What is in a database where none should be: its documents, for the message.
+async fn documents_in(db: &Path) -> String {
+    match prro::db::open_pool_no_migrate(db).await {
+        Ok(pool) => {
+            let n: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+                .fetch_one(&pool)
+                .await;
+            pool.close().await;
+            format!("{n:?} documents")
+        }
+        Err(e) => format!("not a database: {e}"),
+    }
+}
+
+/// An interrupted rollback (state `rolling_back`) in every combination of "the databases
+/// restored already" yes / no × `.previous` there / gone × the program in place the NEW one /
+/// the OLD one (the old program finishes a rollback the new one began — the frozen state-file
+/// contract). It ends in ONE whole version with its own database — the old program over the
+/// pre-update backup — or, where the old program cannot be put back (no `.previous`, the new
+/// program in place), in a refusal that names what the operator must do; once that is done
+/// the rollback finishes. Never the new program left over the old database, called rolled back.
+///
+/// One test per combination — each in a process of its own: installs run at once in one
+/// process can see another's spawn hold their new program's file ("text file busy").
+macro_rules! interrupted_rollback {
+    ($($name:ident: $restored:expr, $previous:expr, $new_in_place:expr;)*) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                one_interrupted_rollback($restored, $previous, $new_in_place).await;
+            }
+        )*
+    };
+}
+// name: the databases restored already, `.previous` there, the NEW program in place.
+interrupted_rollback! {
+    an_interrupted_rollback_with_previous_and_the_new_program_finishes: false, true, true;
+    an_interrupted_rollback_with_previous_and_the_old_program_finishes: false, true, false;
+    an_interrupted_rollback_without_previous_over_the_new_program_refuses: false, false, true;
+    an_interrupted_rollback_without_previous_over_the_old_program_finishes: false, false, false;
+    a_rollback_restored_with_previous_and_the_new_program_finishes: true, true, true;
+    a_rollback_restored_with_previous_and_the_old_program_finishes: true, true, false;
+    a_rollback_restored_without_previous_over_the_new_program_refuses: true, false, true;
+    a_rollback_restored_without_previous_over_the_old_program_finishes: true, false, false;
+}
+
+async fn one_interrupted_rollback(db_restored: bool, previous_there: bool, new_in_place: bool) {
+    use prro::db::restore::{restore_one, DatabaseKind};
+    let new_program = std::fs::read(gateway()).unwrap();
+    let case =
+        format!("restored={db_restored} previous={previous_there} new_in_place={new_in_place}");
+    let (stand, ledger_before) = swapped_stand().await;
+    // The new program's failed starts wrote to the live database.
+    stand.mark_written_by_new_program().await;
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    if db_restored {
+        // As the rollback puts them back (the live ones set aside).
+        for (backup, live, kind) in [
+            (&st.backup_main, &stand.layout.db_path, DatabaseKind::Main),
+            (
+                &st.backup_secure,
+                &stand.layout.secure_db_path,
+                DatabaseKind::Secure,
+            ),
+        ] {
+            restore_one(backup.as_ref().unwrap(), live, kind, "by-the-test")
+                .await
+                .unwrap();
+        }
+    }
+    let (exe, previous) = (&stand.layout.exe, stand.layout.previous());
+    match (previous_there, new_in_place) {
+        // As the swap left them.
+        (true, true) => {}
+        // The old program put in place by hand; `.previous` still there. (Renamed over it:
+        // never a write into the inode a pre-flight executed — with the cases running at once
+        // that was refused as "text file busy".)
+        (true, false) => {
+            let by_hand = exe.with_file_name("by-hand");
+            write_exe(&by_hand, OLD_PROGRAM);
+            std::fs::rename(&by_hand, exe).unwrap();
+        }
+        // `.previous` lost.
+        (false, true) => std::fs::remove_file(&previous).unwrap(),
+        // As the rollback puts the old program back (the new one kept as `.failed`).
+        (false, false) => {
+            std::fs::hard_link(exe, stand.layout.failed()).unwrap();
+            std::fs::rename(&previous, exe).unwrap();
+        }
+    }
+    set_phase(
+        &stand,
+        Phase::RollingBack,
+        db_restored,
+        apply::MAX_START_ATTEMPTS + 1,
+    );
+    let r = start(&stand).await;
+    if previous_there || !new_in_place {
+        assert_eq!(r, Ok(StartAction::RolledBack), "{case}");
+    } else {
+        let e = r.expect_err(&case);
+        assert!(
+            e.contains(&previous.display().to_string()) && e.contains("start again"),
+            "{case}: {e}"
+        );
+        assert_eq!(
+            stand.exe_bytes(),
+            new_program,
+            "{case}: the new program stays"
+        );
+        assert_eq!(stand.phase(), Some(Phase::RollingBack), "{case}");
+        assert_eq!(
+            stand.has_new_program_mark().await,
+            !db_restored,
+            "{case}: the databases as they were"
+        );
+        assert!(
+            start(&stand).await.is_err(),
+            "{case}: until the operator acts"
+        );
+        // The operator puts the old program back as `.previous`: it finishes.
+        write_exe(&previous, OLD_PROGRAM);
+        assert_eq!(start(&stand).await, Ok(StartAction::RolledBack), "{case}");
+    }
+    // One whole version: the old program over the pre-update database.
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "{case}");
+    assert_eq!(stand.ledger().await, ledger_before, "{case}");
+    assert!(
+        !stand.has_new_program_mark().await,
+        "{case}: the pre-update database"
+    );
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::RolledBack, "{case}");
+    assert_eq!(
+        st.failed_package.map(|f| f.why).as_deref(),
+        Some(state::failure::ROLLED_BACK),
+        "{case}"
+    );
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed), "{case}");
+}
+
+/// What a rollback whose copy of the backup failed leaves behind (`db::restore::restore_one`):
+/// the live main database set aside, nothing under its name. Before this fix the next start
+/// refused the rollback (a missing ledger cannot be compared), `resolve --retry` made the next
+/// start a confirmation, and the core's start CREATED an empty main database and confirmed it —
+/// the issued documents left in the set-aside file. Now no start runs over a missing database,
+/// in any phase of an update not finished: each refusal names the set-aside file, changes
+/// nothing, and nothing creates a database in its place. Once the operator puts it back, the
+/// rollback is made again and finishes. (`resolve`: the next test.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_aside_ledger_is_never_replaced_by_a_new_one() {
+    let (stand, ledger_before) = swapped_stand().await;
+    stand.mark_written_by_new_program().await;
+    let db = stand.layout.db_path.clone();
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    let names_it = |e: &str| e.contains(&kept.display().to_string());
+    let serve =
+        || prro::update::serve::serve_gateway(&stand.config, async {}, serve_options(&stand));
+    let unchanged = |phase: Phase, attempts: u32, what: &str| {
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (phase, attempts),
+            "{what}: nothing changed"
+        );
+    };
+    let starts = [
+        (Phase::RollingBack, apply::MAX_START_ATTEMPTS + 1),
+        // As `resolve --retry` left it before this fix.
+        (Phase::AwaitingConfirmation, 0),
+        (Phase::AwaitingConfirmation, apply::MAX_START_ATTEMPTS),
+        (Phase::RollbackRefused, apply::MAX_START_ATTEMPTS),
+        (Phase::Swapping, 0),
+    ];
+    for (phase, attempts) in starts {
+        set_phase(&stand, phase, false, attempts);
+        let r = serve().await;
+        assert!(
+            !db.exists(),
+            "{phase:?}: a new database ({})",
+            documents_in(&db).await
+        );
+        assert!(
+            matches!(&r, Err((70, e)) if names_it(e.as_str())),
+            "{phase:?}: {r:?}"
+        );
+        unchanged(phase, attempts, &format!("start in {phase:?}"));
+    }
+    // The operator puts the set-aside database back: the rollback is made again and finishes.
+    put_back(&kept, &db);
+    set_phase(
+        &stand,
+        Phase::RollingBack,
+        false,
+        apply::MAX_START_ATTEMPTS + 1,
+    );
+    let r = serve().await;
+    assert!(
+        matches!(r, Ok(prro::update::serve::AfterServe::HandOver { .. })),
+        "{r:?}"
+    );
+    assert_eq!(stand.phase(), Some(Phase::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
+    assert!(!stand.has_new_program_mark().await);
+    // What this rollback set aside is kept, never deleted.
+    assert_eq!(
+        set_aside_beside(&db).len(),
+        1,
+        "{:?}",
+        files_in(db.parent().unwrap())
+    );
+}
+
+/// `prro admin update resolve` over a missing main database (set aside by a failed restore):
+/// neither `--retry` nor `--confirm` — each would let the next start create an empty ledger —
+/// in a refused rollback or an exhausted confirmation. Refused, naming the set-aside file;
+/// nothing changed, nothing created.
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_never_leads_to_a_start_on_a_missing_database() {
+    use prro::update::apply::Resolution;
+    let (stand, _) = swapped_stand().await;
+    let db = stand.layout.db_path.clone();
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    for (phase, how) in [
+        (Phase::RollbackRefused, Resolution::Retry),
+        (Phase::RollbackRefused, Resolution::Confirm),
+        (Phase::AwaitingConfirmation, Resolution::Retry),
+    ] {
+        set_phase(&stand, phase, false, apply::MAX_START_ATTEMPTS);
+        let held = stand.lock();
+        let r = apply::resolve(&stand.layout, &held, how).await;
+        drop(held);
+        assert!(
+            matches!(&r, Err(e) if e.contains(&kept.display().to_string())),
+            "{phase:?} {how:?}: {r:?}"
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (phase, apply::MAX_START_ATTEMPTS),
+            "{phase:?} {how:?}: nothing changed"
+        );
+        assert!(!db.exists(), "{phase:?} {how:?}");
+    }
+}
+
+/// The same refusal over a main database of NO bytes (the core's start takes it for a new one
+/// and migrates it into an empty ledger) and over a missing SECURE database (the cashiers'
+/// keys): the start of an update not finished does not go on, and names what is set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_main_or_a_missing_secure_database_stops_the_start_too() {
+    let (stand, _) = swapped_stand().await;
+    let (db, secure) = (
+        stand.layout.db_path.clone(),
+        stand.layout.secure_db_path.clone(),
+    );
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    std::fs::write(&db, b"").unwrap();
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept.display().to_string())),
+        "an empty main database: {r:?}"
+    );
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 0, "nothing written");
+    std::fs::remove_file(&db).unwrap();
+    put_back(&kept, &db);
+    let kept_secure = set_aside(&secure, "20261220-000000-0a1b2c3d");
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept_secure.display().to_string())),
+        "a missing secure database: {r:?}"
+    );
+    assert!(!secure.exists());
+    assert_eq!(stand.phase(), Some(Phase::AwaitingConfirmation));
+    put_back(&kept_secure, &secure);
+    assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
+}
+
+/// The restore REALLY fails after the live database was set aside: the copy of the backup runs
+/// out of room — the program in place is started under a file-size limit (`ulimit -f`, the
+/// signal ignored so a write past it fails as "file too large", like a full disk), which leaves
+/// room for the state file and SQLite's companions but not for the backup's copy. No half
+/// database is left under the live name (before this fix: the copy, cut at the limit), and the
+/// next start refuses, naming the set-aside file; once it is put back the rollback finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
+    // 512-byte blocks (`dash`; 1 KiB where `sh` is bash): 256 KiB or 512 KiB.
+    const LIMIT_BLOCKS: u64 = 512;
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    exec(
+        &stand.layout.db_path,
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+         event_payload_json) VALUES ('test', 'filler', 'FILLER', 'INFO', \
+         hex(randomblob(1048576)))",
+    )
+    .await;
+    let ledger_before = stand.ledger().await;
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let backup = st.backup_main.clone().unwrap();
+    assert!(
+        std::fs::metadata(&backup).unwrap().len() > 2 * 1024 * LIMIT_BLOCKS,
+        "the backup must not fit under the limit"
+    );
+    // The next start of the program in place is the one past the cap: it rolls back at once.
+    set_phase(
+        &stand,
+        Phase::AwaitingConfirmation,
+        false,
+        apply::MAX_START_ATTEMPTS,
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "trap '' XFSZ; ulimit -f {LIMIT_BLOCKS}; exec \"$0\" serve --config \"$1\""
+        ))
+        .arg(&stand.layout.exe)
+        .arg(&stand.config)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{stderr}");
+    assert!(stderr.contains("restoring the main database"), "{stderr}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!((st.phase, st.db_restored), (Phase::RollingBack, false));
+    let db = stand.layout.db_path.clone();
+    assert!(
+        !db.exists(),
+        "half a database under the live name: {} bytes ({})",
+        std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0),
+        documents_in(&db).await
+    );
+    let kept = set_aside_beside(&db);
+    assert_eq!(kept.len(), 1, "{:?}", files_in(db.parent().unwrap()));
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept[0].display().to_string())),
+        "{r:?}"
+    );
+    assert!(!db.exists());
+    put_back(&kept[0], &db);
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
+}
+
+// ─── review 2026-12-20: a rollback after a migration that changed the schema ───
+
+/// A database's schema (every row of `sqlite_master`) and its migration list (every row of
+/// `_sqlx_migrations`), read without changing anything.
+async fn schema_and_migrations(
+    db: &Path,
+) -> (
+    Vec<(String, String, String, Option<String>)>,
+    Vec<(i64, String, String, i64, Vec<u8>, i64)>,
+) {
+    let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!(
+        "sqlite:{}?mode=ro",
+        db.display()
+    ))
+    .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let schema =
+        sqlx::query_as("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let migrations = sqlx::query_as(
+        "SELECT version, description, CAST(installed_on AS TEXT), CAST(success AS INTEGER), \
+         checksum, execution_time FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    (schema, migrations)
+}
+
+/// The new program's start migrated the live database FORWARD (a new table with an index, a
+/// column added to an existing table, and its `_sqlx_migrations` row — as a later version's
+/// migration would) and then did not come up. The rollback puts back exactly the backup's
+/// schema and migration list — not only its documents — and the previous program (here this
+/// build, the one that made the backup) migrates the restored database with exit 0; over the
+/// forward-migrated one it refuses (an applied migration it does not know).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_puts_back_the_schema_and_the_migrations_of_the_backup() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    // The previous program is a real gateway (this build), so its `migrate` can be run.
+    std::fs::copy(gateway(), &stand.layout.exe).unwrap();
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let (backup_main, backup_secure) = (st.backup_main.unwrap(), st.backup_secure.unwrap());
+    let backup = schema_and_migrations(&backup_main).await;
+    let backup_secure_schema = schema_and_migrations(&backup_secure).await;
+    // The new program's migration, applied to the LIVE database.
+    for sql in [
+        "CREATE TABLE u_new_version_table (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+        "CREATE INDEX ix_u_new_version_note ON u_new_version_table(note)",
+        "ALTER TABLE fiscal_documents ADD COLUMN u_new_version_column TEXT",
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (90001, 'a migration of the new version', 1, X'00', 0)",
+    ] {
+        exec(&stand.layout.db_path, sql).await;
+    }
+    let migrated = schema_and_migrations(&stand.layout.db_path).await;
+    assert_ne!(migrated.0, backup.0, "the live schema moved forward");
+    assert_ne!(
+        migrated.1, backup.1,
+        "the live migration list moved forward"
+    );
+    let migrate_with = |program: &Path| {
+        std::process::Command::new(program)
+            .args(["migrate", "--config"])
+            .arg(&stand.config)
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap()
+    };
+    // The previous program refuses the ledger as the new one left it.
+    let refused = migrate_with(&stand.layout.previous());
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("90001"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        assert_eq!(
+            start(&stand).await,
+            Ok(StartAction::ConfirmAfterBoot),
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
+    let restored = schema_and_migrations(&stand.layout.db_path).await;
+    assert_eq!(restored.0, backup.0, "the schema is the backup's, exactly");
+    assert_eq!(
+        restored.1, backup.1,
+        "the migration list is the backup's, exactly"
+    );
+    assert_eq!(
+        schema_and_migrations(&stand.layout.secure_db_path).await,
+        backup_secure_schema,
+        "the secure database's too"
+    );
+    // The previous program, back in place, migrates the restored database.
+    let out = migrate_with(&stand.layout.exe);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        schema_and_migrations(&stand.layout.db_path).await,
+        restored,
+        "migrate found nothing to do"
+    );
+}
+
+// ─── review 2026-12-20: the test seam of the Windows smoke's rollback ──────
+
+/// `command` run to its end, but for `within` at most: `None` — it was still running then
+/// (and is killed).
+fn exit_within(
+    mut command: std::process::Command,
+    within: Duration,
+) -> Option<std::process::Output> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + within;
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(child.wait_with_output().unwrap())
+}
+
+/// The seam `scripts/windows/update-smoke.ps1` uses to make a new program pass its pre-flight
+/// and then not come up (`update::serve`, test builds only): while the file
+/// `PRRO_TEST_START_FAILS_FLAG` names exists, each start of the new program is ONE failed
+/// attempt — it exits for a restart, nothing is rolled back, the program stays; the start past
+/// the cap rolls back. With the variable set and the file gone, the new program confirms. The
+/// real program, as the smoke runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_test_seam_fails_a_pending_start_only_while_its_flag_file_is_there() {
+    let (stand, ledger_before) = swapped_stand().await;
+    let flag = stand.dir.path().join("start-fails.flag");
+    let command = || {
+        let mut c = std::process::Command::new(&stand.layout.exe);
+        c.args(["serve", "--config"])
+            .arg(&stand.config)
+            .env("RUST_LOG", "error")
+            .env("PRRO_TEST_START_FAILS_FLAG", &flag);
+        c
+    };
+    std::fs::write(&flag, b"").unwrap();
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        let out = exit_within(command(), Duration::from_secs(60))
+            .unwrap_or_else(|| panic!("attempt {attempt}: the start did not end — it served"));
+        assert_eq!(
+            out.status.code(),
+            Some(prro::update::restart::EXIT_CODE_RESTART),
+            "attempt {attempt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (Phase::AwaitingConfirmation, attempt)
+        );
+        assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
+    }
+    // The file gone (the variable still set): the next start confirms — here it is the last
+    // one before the cap, so take a fresh count first.
+    set_phase(&stand, Phase::AwaitingConfirmation, false, 0);
+    std::fs::remove_file(&flag).unwrap();
+    let mut child = command()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while stand.phase() != Some(Phase::Confirmed) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not confirmed (state {:?})",
+            stand.phase()
+        );
+        assert!(child.try_wait().unwrap().is_none(), "the program stopped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(stand.ledger().await, ledger_before);
+    // And with the file there, the start past the cap rolls back (a second stand).
+    let (stand, ledger_before) = swapped_stand().await;
+    let flag = stand.dir.path().join("start-fails.flag");
+    std::fs::write(&flag, b"").unwrap();
+    set_phase(
+        &stand,
+        Phase::AwaitingConfirmation,
+        false,
+        apply::MAX_START_ATTEMPTS,
+    );
+    let mut past_the_cap = std::process::Command::new(&stand.layout.exe);
+    past_the_cap
+        .args(["serve", "--config"])
+        .arg(&stand.config)
+        .env("RUST_LOG", "error")
+        .env("PRRO_TEST_START_FAILS_FLAG", &flag);
+    let out = exit_within(past_the_cap, Duration::from_secs(60)).expect("the start ended");
+    assert_eq!(
+        out.status.code(),
+        Some(prro::update::restart::EXIT_CODE_RESTART),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stand.phase(), Some(Phase::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
+}
+
+// ─── review 2026-12-20: install fault paths ────────────────────────────────
+
+/// An install that ended before the swap changed nothing: the reason is in the outcome, the
+/// state file and the `UPDATE_ABORTED` audit row; the old program is in place, no `.previous`;
+/// the ledger is as it was; no package is remembered as failed (none was tried); and the next
+/// start serves the old program — the service serves again (`update::serve` treats every
+/// `NotInstalled` alike).
+async fn nothing_changed(stand: &Stand, outcome: &InstallOutcome, why: &str, ledger: &str) {
+    match outcome {
+        InstallOutcome::NotInstalled(reason) => assert!(reason.contains(why), "{why}: {reason}"),
+        other => panic!("{why}: {other:?}"),
+    }
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "{why}");
+    assert!(!stand.layout.previous().exists(), "{why}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::NotInstalled, "{why}");
+    assert!(
+        st.last_result.as_deref().is_some_and(|r| r.contains(why)),
+        "{why}: {st:?}"
+    );
+    assert_eq!(st.failed_package, None, "{why}: no package was tried");
+    assert_eq!(stand.ledger().await, ledger, "{why}");
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    let (event, payload): (String, Option<String>) = sqlx::query_as(
+        "SELECT event_type, event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(event, "UPDATE_ABORTED", "{why}");
+    assert!(
+        payload.as_deref().is_some_and(|p| p.contains(why)),
+        "{why}: {payload:?}"
+    );
+    assert_eq!(start(stand).await, Ok(StartAction::Proceed), "{why}");
+}
+
+/// The last byte of `file` changed (its length kept).
+fn change_last_byte(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The backup step fails — not for want of room: `VACUUM INTO` cannot write its file (the
+/// backups' folder refuses writes). Nothing is installed, nothing changed, the package is kept
+/// for the next check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_fails_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let backups = stand.layout.backups_dir();
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        std::fs::write(backups.join("probe"), b"").is_err(),
+        "the folder must refuse writes (this test cannot run as root)"
+    );
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nothing_changed(
+        &stand,
+        &outcome,
+        "backup of the main database failed",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(staged.package.exists(), "the package is kept");
+    assert_eq!(files_in(&backups), Vec::<String>::new());
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+/// The copy of the backups for the pre-flight fails (a folder where the copy goes): nothing
+/// was pre-flighted, so the package is neither discarded nor remembered as failed — before
+/// this fix it was taken for a failed pre-flight (`UPDATE_PREFLIGHT_FAILED`, discarded, not
+/// tried again by itself).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_for_the_preflight_that_fails_installs_nothing_and_blames_no_package() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    std::fs::create_dir_all(stand.layout.staging_dir.join("preflight-main.db")).unwrap();
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "copying the backups for the pre-flight",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(staged.package.exists(), "the package is kept");
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+    assert!(!stand
+        .audit_events()
+        .await
+        .iter()
+        .any(|e| e == "UPDATE_PREFLIGHT_FAILED"));
+}
+
+/// The staged package changed since it was verified (its hash re-checked at the install): not
+/// installed, nothing backed up, nothing changed; the changed package is discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_package_that_changed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    change_last_byte(&staged.package);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "the staged package changed since it was verified",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(!staged.package.exists(), "the changed package is discarded");
+    assert_eq!(files_in(&stand.layout.backups_dir()), Vec::<String>::new());
+}
+
+/// The new program placed beside the current one is not the package (its hash re-checked
+/// there): the staged package is changed under the install, between its check and its copy —
+/// while the install's audit row after the backup waits for the database's write lock, which
+/// this test holds. Not installed, nothing changed, the placed file removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_that_is_not_the_package_once_placed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    let mut held = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let installing = tokio::spawn({
+        let (layout, staged) = (stand.layout.clone(), staged.clone());
+        let options = stand.options(Duration::from_secs(30), None);
+        async move { apply::install(&layout, &staged, &options).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while stand.phase() != Some(Phase::BackedUp) {
+        assert!(std::time::Instant::now() < deadline, "never backed up");
+        assert!(
+            !installing.is_finished(),
+            "the install ended before its backup"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    change_last_byte(&staged.package);
+    sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+    drop(held);
+    pool.close().await;
+    let outcome = installing.await.unwrap();
+    nothing_changed(
+        &stand,
+        &outcome,
+        "the new program placed beside the current one is not the package",
+        &ledger,
+    )
+    .await;
+    assert!(
+        !stand.layout.incoming().exists(),
+        "the placed file is removed"
+    );
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+/// The new program cannot be placed beside the current one (here a folder in its place; a
+/// full disk takes the same way — the free-space check counts the databases twice, not the
+/// program's copy): not installed, nothing changed, the package kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_that_cannot_be_placed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    std::fs::create_dir_all(stand.layout.incoming()).unwrap();
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "placing the new program beside the current one",
+        &ledger,
+    )
+    .await;
+    assert!(staged.package.exists(), "the package is kept");
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+// ─── review 2026-12-20: "exactly one more attempt" ─────────────────────────
+
+/// The operator's one more attempt of a failed package, POSTPONED by the rules (a normal
+/// release waits for the shift that opened meanwhile): the attempt was not made, so the package
+/// stays remembered — before this fix the install forgot it as it began deciding, and the next
+/// ordinary check took the package by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_the_rules_postpone_keeps_the_failed_package_remembered() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let fails = stand.stub("fails", "exit 3");
+    let staged = stand.stage(&fails, version, Urgency::Normal);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r) if r.contains("pre-flight")),
+        "{outcome:?}"
+    );
+    let remembered = state::load(&stand.layout.state_file())
+        .unwrap()
+        .unwrap()
+        .failed_package
+        .expect("remembered");
+    stand.issue(&[SHIFT_OPEN]).await;
+    let staged = stand.stage(&fails, version, Urgency::Normal);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r) if r.contains("shift")),
+        "{outcome:?}"
+    );
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::NotInstalled);
+    assert_eq!(
+        st.failed_package,
+        Some(remembered),
+        "kept: no attempt was made"
+    );
+}
+
+/// The memory of a failed package is cleared exactly when the retried install begins
+/// replacing the program: not after its pre-flight passed, nor at a start after that; at the
+/// swap. (Here the swap is cut short; the start finds the old program in place — not
+/// installed — and nothing is remembered any more: the attempt was made.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_forgets_the_failed_package_only_as_it_begins_replacing_the_program() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let broken = stand.dir.path().join("preflight-fails");
+    std::fs::write(&broken, b"").unwrap();
+    let flaky = stand.stub(
+        "flaky",
+        &format!(
+            "if [ -f '{}' ]; then exit 3; fi\necho 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\
+             \"ok\":true,\"version\":\"{version}\",\"stage\":\"done\",\"error\":null,\
+             \"main_schema\":1,\"secure_schema\":1}}'",
+            broken.display()
+        ),
+    );
+    let failed_package = || {
+        state::load(&stand.layout.state_file())
+            .unwrap()
+            .unwrap()
+            .failed_package
+    };
+    let install = |step: Option<Step>| {
+        let staged = stand.stage(&flaky, version, Urgency::Urgent);
+        let options = stand.options(Duration::from_secs(30), step);
+        let layout = stand.layout.clone();
+        async move { apply::install(&layout, &staged, &options).await }
+    };
+    assert!(matches!(
+        install(None).await,
+        InstallOutcome::NotInstalled(_)
+    ));
+    let remembered = failed_package().expect("remembered");
+    // What made it fail is gone; the operator asks for one more attempt.
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(
+        install(Some(Step::PreflightPassed)).await,
+        InstallOutcome::Interrupted(Step::PreflightPassed)
+    );
+    assert_eq!(failed_package(), Some(remembered.clone()), "pre-flighted");
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(failed_package(), Some(remembered), "and after a start");
+    assert_eq!(
+        install(Some(Step::MovedCurrent)).await,
+        InstallOutcome::Interrupted(Step::MovedCurrent)
+    );
+    assert_eq!(stand.phase(), Some(Phase::Swapping));
+    assert_eq!(failed_package(), None, "the program began to be replaced");
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(stand.phase(), Some(Phase::NotInstalled));
+    assert_eq!(failed_package(), None);
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
 }
