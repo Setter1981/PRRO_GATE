@@ -48,6 +48,15 @@ the highest (049, 051, … in the main chain; 053 was the first) is above the fl
   around the rebuild). Foreign keys are off, so the order of drops does not matter;
   `PRAGMA foreign_key_check` runs after all scripts and must find nothing.
 
+## A way back that must be refused on some data
+
+When the previous program cannot work on some ledger (`053`: while a detached shift exists),
+the script refuses there with a GUARD, first: a scratch table with a named CHECK, one
+`INSERT … SELECT` that fails the CHECK on such data, then `DROP TABLE` of it. The failure fails
+the script, the runner's one transaction rolls back (the scratch table with it) and the error
+names the constraint; otherwise the table is gone at once and the structure is exactly what it
+was. Say in the script's first comment what refuses and why.
+
 ## A migration that rewrote existing DATA
 
 A backfill into an old column, a changed state word, a rebuilt table that dropped something:
