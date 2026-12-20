@@ -185,6 +185,7 @@ fn healthy() -> Counters {
         offline_month_seconds_used: 0,
         offline_enabled: true,
         auto_replenish_stopped: false,
+        shift_seconds: Some(3600),
     }
 }
 
@@ -335,6 +336,7 @@ fn several_reasons_come_in_a_fixed_order() {
         offline_month_seconds_used: OFFLINE_MONTH_MAX_SECONDS + 5,
         offline_enabled: true,
         auto_replenish_stopped: false,
+        shift_seconds: None,
     };
     assert_eq!(
         attention(
@@ -468,6 +470,8 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_month_seconds_used: 36_000 + 26 * 3600,
             offline_enabled: true,
             auto_replenish_stopped: false,
+            // No SHIFT_OPEN document in this fixture: no shift age to measure.
+            shift_seconds: None,
         }
     );
     let theirs = counters(&pool, &clock(), "4000000002").await.unwrap();
@@ -480,6 +484,7 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_month_seconds_used: 0,
             offline_enabled: false,
             auto_replenish_stopped: false,
+            shift_seconds: None,
         }
     );
 }

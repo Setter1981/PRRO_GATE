@@ -41,6 +41,9 @@ use sqlx::SqlitePool;
 
 /// 24h continuous shift duration (INV — LEGAL_INVARIANTS.md "24h shift limit").
 pub const SHIFT_MAX_SECONDS: i64 = 24 * 3600;
+/// The shift age from which the register's status warns that the 24 h limit is near
+/// (`register_health::attention` → `SHIFT_DURATION_LIMIT_NEAR`); refuses nothing.
+pub const SHIFT_DURATION_NEAR_SECONDS: i64 = 23 * 3600;
 /// 36h continuous offline session (INV-09).
 pub const OFFLINE_SESSION_MAX_SECONDS: i64 = 36 * 3600;
 /// 168h cumulative offline per calendar month (INV-10).
