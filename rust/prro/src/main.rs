@@ -1135,27 +1135,25 @@ fn run_as_service(
                 return 1;
             }
         };
-        let code = runtime.block_on(async {
-            match serve_gateway(&config, stop.wait()).await {
-                Ok(AfterServe::Stopped) => 0,
-                // The service manager does not start again a service that stopped by itself:
-                // a detached helper of the program now in place starts it once it has stopped.
-                Ok(AfterServe::HandOver { program, .. }) => {
-                    match prro::update::restart::start_service_again_later(&program, &service_name)
-                    {
-                        Ok(()) => tracing::info!("another program is in place; the service starts again"),
-                        Err(error) => tracing::error!(%error, "could not start the helper that starts the service again"),
-                    }
-                    0
-                }
-                Err((code, message)) => {
-                    tracing::error!(error = %message, "the gateway stopped with an error");
-                    u32::try_from(code).unwrap_or(1).max(1)
-                }
+        // The service manager does not start again a service that stopped by itself: a
+        // hand-over starts a detached helper of the program now in place, which starts it once
+        // it has stopped; an end that must come back without one ends the process without
+        // reporting "stopped" — the service manager's restart actions start it again
+        // (`update::restart::service_end`).
+        let served = runtime.block_on(serve_gateway(&config, stop.wait()));
+        use prro::update::restart::{service_end, start_service_again_later, ServiceEnd};
+        match service_end(&served, |program| {
+            start_service_again_later(program, &service_name)
+        }) {
+            ServiceEnd::Stopped(code) => {
+                tracing::info!(exit_code = code, "service stopped");
+                code
             }
-        });
-        tracing::info!(exit_code = code, "service stopped");
-        code
+            ServiceEnd::RestartByServiceManager => {
+                tracing::warn!("ending without reporting stopped: the service manager starts the service again");
+                std::process::exit(prro::update::restart::EXIT_CODE_RESTART)
+            }
+        }
     })
 }
 

@@ -323,7 +323,16 @@ its core on them as `serve` does before serving — the process lock beside the 
   hand-over it starts a detached helper of the program now in place, `prro service
   start-again --name <name>`, which waits until the service is stopped and starts it (the
   service manager's restart actions apply to crashes only). Needs nothing beyond the
-  LocalSystem account the service already runs as.
+  LocalSystem account the service already runs as. When the helper cannot be started, and
+  when a start awaiting the confirmation of an update finds the database busy (exit 75 —
+  "start me again"), the process ends WITHOUT reporting "stopped": the service manager takes
+  that as a failure and its restart actions (`prro service install`: after 60 s, 60 s, then
+  300 s; the count resets after a day without one) start the program in place again. A
+  service that REPORTS "stopped" is never started again by them, whatever its exit code. A
+  crash before the confirmation is brought back by the same actions; each start is one
+  attempt, so the rollback is made by the fourth start — some 7 minutes (60 + 60 + 300 s and
+  the starts) after the first crash. (A helper that starts but then cannot start the service
+  — it never saw it stop within 300 s — leaves it stopped: a known gap.)
 * **Console / scheduled task / logon autostart** (`prro serve`): `restart = "respawn"` (the
   default) starts the program now in place with the same arguments, then exits `0`.
 * **systemd or another service manager**: `restart = "exit"` exits with code **75**; the unit
