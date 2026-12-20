@@ -448,6 +448,13 @@ impl App {
         self.inner.listener_fronts.get().cloned()
     }
 
+    /// "The ledger became quiet": resolves each time a shift reached `CLOSED`, by any path,
+    /// after its transaction committed ([`crate::db::ledger_signal`]). A general signal — a
+    /// listener judges the ledger itself.
+    pub fn ledger_quiet(&self) -> crate::db::ledger_signal::LedgerQuiet {
+        crate::db::ledger_signal::subscribe()
+    }
+
     /// The write paths an ingress request started and that run DETACHED from it
     /// (`runtime::ingress::inline_binding`): a client that leaves mid-request must not
     /// cancel a document already on its way to the tax service. Graceful shutdown waits

@@ -428,7 +428,12 @@ pub async fn transition(
         .bind(from.as_str())
         .execute(&mut **tx)
         .await?;
-    Ok(res.rows_affected() == 1)
+    let moved = res.rows_affected() == 1;
+    if moved && to == ShiftState::Closed {
+        // "The ledger became quiet" — pulsed after this transaction's commit.
+        crate::db::ledger_signal::note_shift_closed();
+    }
+    Ok(moved)
 }
 
 /// M3b W14a-2a — typed-outcome CAS state transition.
@@ -462,6 +467,11 @@ pub async fn transition_state(
         .execute(&mut **tx)
         .await?;
     if res.rows_affected() == 1 {
+        if to == ShiftState::Closed {
+            // "The ledger became quiet" — pulsed after this transaction's commit
+            // (`db::ledger_signal`).
+            crate::db::ledger_signal::note_shift_closed();
+        }
         return Ok(TransitionOutcome::Applied);
     }
     // CAS miss: re-read current state for the caller's diagnostics.
@@ -1211,6 +1221,8 @@ pub async fn senior_cashier_close_shift_with_audit(
 
     // 6. Success — UPDATE applied; emit canonical Info audit AFTER the
     //    CAS UPDATE success per PR #66 R6 MED audit-ordering fix.
+    // "The ledger became quiet" — pulsed after this transaction's commit (`db::ledger_signal`).
+    crate::db::ledger_signal::note_shift_closed();
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "shift_id": shift_id_hex,

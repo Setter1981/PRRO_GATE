@@ -516,6 +516,25 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("control channel: {e}"))?;
 
+    // Self-update: a release staged before this start may be installed now — after the boot
+    // reconciliation (which may itself have closed what was closing) and the start's own
+    // checks, before any listener's front is filled or any loop runs — when the rules allow
+    // (`update::controller::UpdateController::install_at_start`: it asks for the install, which
+    // is a stop of this round).
+    if let Some(updates) = app.updates() {
+        updates.install_at_start(app.db()).await;
+    }
+    // A stop asked for while the service started (a signal, or that install) is honoured
+    // BEFORE anything is served: no front filled, no loop spawned.
+    let mut shutdown = Box::pin(shutdown);
+    if futures::FutureExt::now_or_never(&mut shutdown).is_some() {
+        tracing::info!(
+            target: "prro::runtime::supervisor",
+            "supervisor: a stop was asked for during the start; stopping before serving"
+        );
+        return Ok(());
+    }
+
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
     // collect the keys ONCE and hand each loop an owned copy — sidesteps the

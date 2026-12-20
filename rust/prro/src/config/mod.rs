@@ -158,7 +158,15 @@ pub struct UpdatesCfg {
     /// How long the loop waits for work in flight to finish before it postpones to the next
     /// check (seconds).
     pub quiet_wait_secs: u64,
+    /// A NORMAL release that found no moment with every shift closed for this many days —
+    /// counted from when this gateway first saw a release pending — installs from then on as
+    /// an urgent one does (at the first moment nothing is in flight, shift open or not).
+    /// Default [`ESCALATE_AFTER_DAYS`]; `0` — never.
+    pub escalate_after_days: u32,
 }
+
+/// [`UpdatesCfg::escalate_after_days`]'s default: three days.
+pub const ESCALATE_AFTER_DAYS: u32 = 3;
 
 /// [`UpdatesCfg::restart`].
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -178,6 +186,7 @@ impl Default for UpdatesCfg {
             restart: RestartMode::Respawn,
             preflight_timeout_secs: 180,
             quiet_wait_secs: 60,
+            escalate_after_days: ESCALATE_AFTER_DAYS,
         }
     }
 }

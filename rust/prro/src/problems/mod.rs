@@ -180,6 +180,10 @@ pub const KIND_UNCLEAN_STOP: &str = "UNCLEAN_STOP";
 pub const KIND_FAILED_STOP: &str = "FAILED_STOP";
 /// The ledger oracle found a breach (code = the breach's kind).
 pub const KIND_LEDGER_INVARIANT: &str = "LEDGER_INVARIANT";
+/// A normal release waited the configured days for a moment with every shift closed and
+/// installs between documents from then on — the audit row's event type (code = the release's
+/// version, `V<major>_<minor>_<patch>`). Written once per pending release.
+pub const KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT: &str = "UPDATE_WAITED_FOR_CLOSED_SHIFT";
 
 /// A panic (code = its `file:line`).
 pub const KIND_PANIC: &str = "PANIC";
@@ -283,6 +287,10 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
             // refusal's code): the shop's catalogue or the register's settings need attention.
             "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
+            // A normal release found no moment with every shift closed for days and installs
+            // between documents from then on (code = its version, `V<major>_<minor>_<patch>`):
+            // the shifts of this shop are never all closed — worth knowing, not a defect.
+            KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -516,6 +524,11 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
         (Source::Audit, "ADMIN_UI_LOGIN_FAILED") => {
             Some("Невдала спроба входу в адмінку (неправильний PIN).")
         }
+        (Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT) => Some(
+            "Звичайне оновлення програми кілька днів не знаходило моменту, коли всі зміни \
+             закриті (поріг — [updates] escalate_after_days), і тепер встановлюється між \
+             документами, як термінове. Версію вказано в коді (V0_2_5 — 0.2.5).",
+        ),
         _ => None,
     };
     let _ = code;
@@ -540,6 +553,25 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A normal release that waited for a closed shift too long is ONE problem per release in
+    /// the journal: its code (the version, `V0_2_5`) passes as a token, its class is the
+    /// operator's (not our defect), and it is explained in words.
+    #[test]
+    fn a_release_that_waited_for_a_closed_shift_is_an_operator_matter_named_by_its_version() {
+        assert_eq!(safe_code("V0_2_5"), Some("V0_2_5"));
+        assert_eq!(
+            classify(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5"),
+            ProblemClass::OperatorAction
+        );
+        let text = explain(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5");
+        assert!(text.contains("escalate_after_days"), "{text}");
+        assert_ne!(
+            fingerprint(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_5"),
+            fingerprint(Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT, "V0_2_6"),
+            "one problem per release"
+        );
+    }
 
     #[test]
     fn codes_pass_only_as_tokens() {

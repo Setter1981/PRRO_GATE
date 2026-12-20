@@ -22,6 +22,10 @@
   must answer that the release waits (nothing downloaded), and take it at the next check once
   the file is there - with no restart in between.
 
+  The release is staged by a check of the running service (its own automatic install switched
+  off meanwhile) and installed at the NEXT START of the service, before it serves: the service
+  is stopped, the switch put back on with the service stopped, and the service started.
+
   The bad cases, as a console process and under the service manager:
   * the ROLLBACK - a new program that passes the pre-flight but does not come up (the test
     builds' seam: while the file PRRO_TEST_START_FAILS_FLAG names exists, a start that awaits
@@ -351,10 +355,15 @@ try {
     Check 'the service serves while the release waits' ($null -ne (Get-Status))
 
     # --- the second signature is published; the SAME running gateway takes the release --------
+    # Automatic install off first: the running service's own loop must not take the release
+    # before the restart below (the release is to be installed at the NEXT START).
+    $r = Invoke-Prro @('admin', 'update', 'auto', 'off', '--config', 'prro.toml')
+    Check 'update auto off exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Add-SecondSignature $secondKeyFile
     Check 'the release tool adds the second signature' (($r.Code -eq 0) -and (Test-Path (Join-Path $rel 'manifest.json.sig2'))) "exit=$($r.Code) $($r.Text)"
 
-    # --- check, then install - a new program that passes the pre-flight, does NOT come up ------
+    # --- check, then RESTART: the staged release is installed at the next start, before the --
+    # service serves - a new program that passes the pre-flight, does NOT come up.
     # The flag file switches the test builds' seam on: every start of the new program fails as
     # a start that cannot boot does, after its attempt is counted.
     New-Item -ItemType File -Force -Path $startFailsFlag | Out-Null
@@ -365,10 +374,34 @@ try {
     # Also what makes "nothing was downloaded" above a real check: this IS the folder.
     $taken = @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue)
     Check 'with two signatures the package is downloaded into the staging folder' ($taken.Count -ge 1) "folder=$staging"
+    Check 'the staged release keeps its signed files on disk' (Test-Path -LiteralPath (Join-Path $staging 'staged\manifest.json')) "folder=$staging"
     Check 'the service still serves after the check' ($null -ne (Get-Status))
+    Check 'nothing was installed while the service ran' ((Get-Phase) -eq '(no state file)') (Get-StateText)
 
-    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
-    Check 'update install is accepted (its new program will not come up)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    # Stop the service, switch automatic install on again (in its database), start it.
+    if ($Service) {
+        Stop-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+    } else {
+        foreach ($p in (Get-GatewayProcesses)) { Stop-Process -Id $p.ProcessId -Force }
+        for ($i = 0; ($i -lt 60) -and (@(Get-GatewayProcesses).Count -gt 0); $i++) { Start-Sleep -Milliseconds 500 }
+    }
+    Check 'the service is stopped' (@(Get-GatewayProcesses).Count -eq 0)
+    $r = Invoke-Prro @('admin', 'update', 'auto', 'on', '--config', 'prro.toml')
+    Check 'update auto on with the service stopped exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    if ($Service) {
+        Start-Service -Name $serviceName
+    } else {
+        $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
+            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $work 'serve.out.txt') -RedirectStandardError (Join-Path $work 'serve.err.txt')
+    }
+    # The start installs it before it serves: the state file names the release at once.
+    $began = $false
+    for ($i = 0; ($i -lt 120) -and (-not $began); $i++) {
+        $s = Get-State
+        if (($null -ne $s) -and ($s.to_version -eq $NewVersion)) { $began = $true } else { Start-Sleep -Milliseconds 500 }
+    }
+    Check "the start installs the staged release $NewVersion" $began ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
     # Three failed starts, each handing over to itself; the fourth rolls back and the old
     # version starts again.
     $rolledBack = Wait-Settled 'rolled_back' $NewVersion

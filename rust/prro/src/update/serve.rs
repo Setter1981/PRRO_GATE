@@ -13,6 +13,9 @@
 //! * A new program confirms inside the supervisor, before the boot reconciliation and the
 //!   first request ([`super::controller::UpdateController::confirm_if_pending`], fail
 //!   closed); a start that ends before that rolls it back — under the lock.
+//! * A release staged before this start is installed before the core serves, when the rules
+//!   allow ([`super::controller::UpdateController::install_at_start`]) — at the first serving
+//!   round of the process only.
 //! * An install asked for by the update loop or the operator stops the service through its
 //!   ordinary graceful stop (invariant #9), then installs ([`super::apply::install`]); if
 //!   nothing was swapped the service starts again on this program.
@@ -243,6 +246,7 @@ where
         None
     };
 
+    let mut first_round = true;
     loop {
         // After an install that changed nothing the lock is taken again — patiently: a write
         // path the grace cut short may still hold the stopped app for a moment.
@@ -278,6 +282,11 @@ where
             config_path.to_path_buf(),
         );
         controller.set_confirm_pending(confirm_pending);
+        // A release staged before this start may be installed before the core serves — at
+        // the FIRST round only: an install at the start that changed nothing is not tried again
+        // by this process (one attempt per start, never a loop).
+        controller.allow_install_at_start(first_round);
+        first_round = false;
         notes_tx.send_replace(None);
         controller.publish_pending_restart_to(Arc::clone(&notes_tx));
         app.attach_updates(controller.clone());
