@@ -159,6 +159,85 @@ pub async fn release_from_manual_reconciliation_tx(
     })
 }
 
+/// The return of a DETACHED shift (design "a new shift during a long outage", slice 1) out of
+/// [`ShiftState::RequiresManualReconciliation`] back to [`ShiftState::ClosingLocalPendingDrain`]
+/// — the state a detached shift only ever reached it from (edge 14). The twin of
+/// [`release_from_manual_reconciliation_tx`], which returns a shift to `OPENED` only.
+///
+/// Contract — NOT routed through the [`allowed_transition`] whitelist (no whitelist edge leaves
+/// `REQUIRES_MANUAL_RECONCILIATION`):
+/// - the ONLY source is `REQUIRES_MANUAL_RECONCILIATION` and the ONLY target is
+///   `CLOSING_LOCAL_PENDING_DRAIN`; the UPDATE is CAS-guarded on
+///   `(shift_id, state = 'REQUIRES_MANUAL_RECONCILIATION')`;
+/// - transaction-bound (`WriteTxConn`): the caller owns the envelope and the preconditions — the
+///   row is the register's and is NOT its current shift
+///   (`services::shift::transition::release_detached_shift_from_manual_reconciliation`, its only
+///   caller); `node_state` is never written for a detached shift.
+///
+/// Returns `Applied` (one row moved), `Conflict { observed }` (the row is in another state) or
+/// `NotFound`; never `Forbidden`.
+pub async fn release_detached_from_manual_reconciliation_tx(
+    tx: &mut WriteTxConn<'_>,
+    shift_id: ShiftId,
+) -> sqlx::Result<TransitionOutcome> {
+    let res = sqlx::query(
+        "UPDATE shifts SET state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+         WHERE shift_id = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
+    )
+    .bind(DbShiftId(shift_id))
+    .execute(&mut **tx)
+    .await?;
+    if res.rows_affected() == 1 {
+        return Ok(TransitionOutcome::Applied);
+    }
+    Ok(match get_tx(tx, shift_id).await? {
+        Some(row) => TransitionOutcome::Conflict {
+            observed: row.state,
+        },
+        None => TransitionOutcome::NotFound,
+    })
+}
+
+/// The columns of a [`ShiftRow`], in its order, as a runtime-bound query decodes them.
+type ShiftRowColumns = (DbShiftId, String, Option<i64>, DbShiftState, i64, DbCashierId);
+
+/// The register's DETACHED shifts (design "a new shift during a long outage", slice 1): its rows
+/// in `CLOSING_LOCAL_PENDING_DRAIN` or `REQUIRES_MANUAL_RECONCILIATION` whose id is not
+/// `node_state.current_shift_id`, oldest first (`rowid`, the rows' creation order). "Detached"
+/// is derived, never stored. With no `node_state` row, or a NULL pointer, no row is current and
+/// every such row is listed. Read inside the caller's envelope; no write.
+pub async fn detached_for_fn_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<ShiftRow>> {
+    let rows: Vec<ShiftRowColumns> = sqlx::query_as(
+        "SELECT shift_id, fiscal_number, serial, state, cash_balance_kop, opened_by_cashier_id \
+         FROM shifts \
+         WHERE fiscal_number = ? \
+           AND state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+           AND shift_id IS NOT ( \
+               SELECT current_shift_id FROM node_state WHERE fiscal_number = ?) \
+         ORDER BY rowid",
+    )
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(shift_id, fiscal_number, serial, state, cash_balance_kop, opened_by)| ShiftRow {
+                shift_id: shift_id.0,
+                fiscal_number,
+                serial,
+                state: state.0,
+                cash_balance_kop,
+                opened_by_cashier_id: opened_by.0,
+            },
+        )
+        .collect())
+}
+
 /// M3b W14a-2a — typed outcome of `transition_state` CAS attempt.
 ///
 /// Replaces the M3a `bool` return of `transition` with a 4-way
