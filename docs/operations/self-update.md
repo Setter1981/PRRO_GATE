@@ -238,6 +238,18 @@ never forced. The operator cannot override it.
    (`failed_package` — the old program's check does not take it again by itself), CRITICAL
    audit `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed`
    ever restores the old database.**
+   **Never over a missing database.** While an update or a rollback is not finished (any
+   phase but `confirmed`, `rolled_back`, `not_installed`), a start whose main or secure
+   database is missing or empty does not go on — the core's start would create an EMPTY
+   ledger in its place — and `resolve` refuses too; the refusal names what a restore set
+   aside beside it (`<db>.before-restore-<stamp>`, never deleted by the program): put the
+   right one back (with its `-wal` / `-shm`) and start again — an interrupted rollback is then
+   made again from the start. A restore copies the backup under a temporary name and renames
+   it into place, so one that fails half-way (no room) leaves no half database under the live
+   name. A rollback with no `<program>.previous` finishes only when the program in place is
+   not the new one (by its SHA-256 — the old one was put back already, or by hand); with the
+   new one in place it refuses and changes nothing more: put the old program at
+   `<program>.previous` and start again.
    **Last line of defence:** before restoring, the rollback compares, through columns every
    version has, the fiscal facts of the live databases with the backup's: per register the
    documents (number, state, tax-service number), the chain seed and the mode, the chain seed

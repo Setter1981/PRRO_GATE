@@ -212,11 +212,20 @@ pub async fn restore_one(
             source,
         })?;
     }
-    std::fs::copy(snapshot, live).map_err(|source| RestoreError::Io {
-        what: "copying the snapshot to",
-        path: live.to_path_buf(),
-        source,
-    })?;
+    // Copied under a temporary name and renamed into place: a copy that fails half-way (no
+    // room) never leaves half a database under the live name — the name stays free, and a
+    // start after an update that did not finish refuses over it, naming what was set aside
+    // (`update::apply::databases_present`).
+    let incoming = with_suffix(live, ".restoring");
+    let copied = std::fs::copy(snapshot, &incoming).and_then(|_| std::fs::rename(&incoming, live));
+    if let Err(source) = copied {
+        let _ = std::fs::remove_file(&incoming);
+        return Err(RestoreError::Io {
+            what: "copying the snapshot to",
+            path: live.to_path_buf(),
+            source,
+        });
+    }
     super::set_owner_only_perms(live).map_err(|e| RestoreError::Permissions {
         path: live.to_path_buf(),
         detail: e.to_string(),

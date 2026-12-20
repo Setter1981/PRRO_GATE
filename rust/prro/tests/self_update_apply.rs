@@ -1209,6 +1209,14 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
         start_lock_wait: Duration::from_secs(5),
     };
     if pending_confirmation {
+        // The program a swap put in place starts over the databases the install backed up:
+        // they are there (a start of an update not finished over a missing one is refused).
+        prro::db::open_pool(&db).await.unwrap().close().await;
+        prro::db::open_secure_pool(&data.join("secure.db"))
+            .await
+            .unwrap()
+            .close()
+            .await;
         state::store(
             &state::state_file_for(&exe),
             &state::UpdateState {
@@ -2257,4 +2265,410 @@ async fn pre_update_backups_are_pruned_when_an_update_ends() {
     for named in [st.backup_main.unwrap(), st.backup_secure.unwrap()] {
         assert!(named.exists(), "{} was removed", named.display());
     }
+}
+
+// ─── review 2026-12-20: the rollback's own failures ────────────────────────
+
+/// The state file as a crash in `phase` leaves it.
+fn set_phase(stand: &Stand, phase: Phase, db_restored: bool, attempts: u32) {
+    let mut st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    st.phase = phase;
+    st.db_restored = db_restored;
+    st.attempts = attempts;
+    st.last_result = Some("test: interrupted".into());
+    state::store(&stand.layout.state_file(), &st).unwrap();
+}
+
+/// `db` and its companions renamed to `<db>.before-restore-<stamp>…`, as a restore sets the
+/// live database aside. The database's new name.
+fn set_aside(db: &Path, stamp: &str) -> PathBuf {
+    let kept = state::with_suffix(db, &format!(".before-restore-{stamp}"));
+    for suffix in ["", "-wal", "-shm"] {
+        let from = state::with_suffix(db, suffix);
+        if from.exists() {
+            std::fs::rename(&from, state::with_suffix(&kept, suffix)).unwrap();
+        }
+    }
+    kept
+}
+
+/// The operator undoes [`set_aside`]: `kept` and its companions back under the name `db`.
+fn put_back(kept: &Path, db: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let from = state::with_suffix(kept, suffix);
+        if from.exists() {
+            std::fs::rename(&from, state::with_suffix(db, suffix)).unwrap();
+        }
+    }
+}
+
+/// The databases set aside beside `db` (`<db name>.before-restore-…`, not their companions).
+fn set_aside_beside(db: &Path) -> Vec<PathBuf> {
+    let prefix = format!(
+        "{}.before-restore-",
+        db.file_name().unwrap().to_string_lossy()
+    );
+    let mut kept: Vec<PathBuf> = files_in(db.parent().unwrap())
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix) && !n.ends_with("-wal") && !n.ends_with("-shm"))
+        .map(|n| db.with_file_name(n))
+        .collect();
+    kept.sort();
+    kept
+}
+
+/// What is in a database where none should be: its documents, for the message.
+async fn documents_in(db: &Path) -> String {
+    match prro::db::open_pool_no_migrate(db).await {
+        Ok(pool) => {
+            let n: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+                .fetch_one(&pool)
+                .await;
+            pool.close().await;
+            format!("{n:?} documents")
+        }
+        Err(e) => format!("not a database: {e}"),
+    }
+}
+
+/// An interrupted rollback (state `rolling_back`) in every combination of "the databases
+/// restored already" yes / no × `.previous` there / gone × the program in place the NEW one /
+/// the OLD one (the old program finishes a rollback the new one began — the frozen state-file
+/// contract). It ends in ONE whole version with its own database — the old program over the
+/// pre-update backup — or, where the old program cannot be put back (no `.previous`, the new
+/// program in place), in a refusal that names what the operator must do; once that is done
+/// the rollback finishes. Never the new program left over the old database, called rolled back.
+///
+/// One test per combination — each in a process of its own: installs run at once in one
+/// process can see another's spawn hold their new program's file ("text file busy").
+macro_rules! interrupted_rollback {
+    ($($name:ident: $restored:expr, $previous:expr, $new_in_place:expr;)*) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                one_interrupted_rollback($restored, $previous, $new_in_place).await;
+            }
+        )*
+    };
+}
+// name: the databases restored already, `.previous` there, the NEW program in place.
+interrupted_rollback! {
+    an_interrupted_rollback_with_previous_and_the_new_program_finishes: false, true, true;
+    an_interrupted_rollback_with_previous_and_the_old_program_finishes: false, true, false;
+    an_interrupted_rollback_without_previous_over_the_new_program_refuses: false, false, true;
+    an_interrupted_rollback_without_previous_over_the_old_program_finishes: false, false, false;
+    a_rollback_restored_with_previous_and_the_new_program_finishes: true, true, true;
+    a_rollback_restored_with_previous_and_the_old_program_finishes: true, true, false;
+    a_rollback_restored_without_previous_over_the_new_program_refuses: true, false, true;
+    a_rollback_restored_without_previous_over_the_old_program_finishes: true, false, false;
+}
+
+async fn one_interrupted_rollback(db_restored: bool, previous_there: bool, new_in_place: bool) {
+    use prro::db::restore::{restore_one, DatabaseKind};
+    let new_program = std::fs::read(gateway()).unwrap();
+    let case =
+        format!("restored={db_restored} previous={previous_there} new_in_place={new_in_place}");
+    let (stand, ledger_before) = swapped_stand().await;
+    // The new program's failed starts wrote to the live database.
+    stand.mark_written_by_new_program().await;
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    if db_restored {
+        // As the rollback puts them back (the live ones set aside).
+        for (backup, live, kind) in [
+            (&st.backup_main, &stand.layout.db_path, DatabaseKind::Main),
+            (
+                &st.backup_secure,
+                &stand.layout.secure_db_path,
+                DatabaseKind::Secure,
+            ),
+        ] {
+            restore_one(backup.as_ref().unwrap(), live, kind, "by-the-test")
+                .await
+                .unwrap();
+        }
+    }
+    let (exe, previous) = (&stand.layout.exe, stand.layout.previous());
+    match (previous_there, new_in_place) {
+        // As the swap left them.
+        (true, true) => {}
+        // The old program put in place by hand; `.previous` still there. (Renamed over it:
+        // never a write into the inode a pre-flight executed — with the cases running at once
+        // that was refused as "text file busy".)
+        (true, false) => {
+            let by_hand = exe.with_file_name("by-hand");
+            write_exe(&by_hand, OLD_PROGRAM);
+            std::fs::rename(&by_hand, exe).unwrap();
+        }
+        // `.previous` lost.
+        (false, true) => std::fs::remove_file(&previous).unwrap(),
+        // As the rollback puts the old program back (the new one kept as `.failed`).
+        (false, false) => {
+            std::fs::hard_link(exe, stand.layout.failed()).unwrap();
+            std::fs::rename(&previous, exe).unwrap();
+        }
+    }
+    set_phase(
+        &stand,
+        Phase::RollingBack,
+        db_restored,
+        apply::MAX_START_ATTEMPTS + 1,
+    );
+    let r = start(&stand).await;
+    if previous_there || !new_in_place {
+        assert_eq!(r, Ok(StartAction::RolledBack), "{case}");
+    } else {
+        let e = r.expect_err(&case);
+        assert!(
+            e.contains(&previous.display().to_string()) && e.contains("start again"),
+            "{case}: {e}"
+        );
+        assert_eq!(
+            stand.exe_bytes(),
+            new_program,
+            "{case}: the new program stays"
+        );
+        assert_eq!(stand.phase(), Some(Phase::RollingBack), "{case}");
+        assert_eq!(
+            stand.has_new_program_mark().await,
+            !db_restored,
+            "{case}: the databases as they were"
+        );
+        assert!(
+            start(&stand).await.is_err(),
+            "{case}: until the operator acts"
+        );
+        // The operator puts the old program back as `.previous`: it finishes.
+        write_exe(&previous, OLD_PROGRAM);
+        assert_eq!(start(&stand).await, Ok(StartAction::RolledBack), "{case}");
+    }
+    // One whole version: the old program over the pre-update database.
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "{case}");
+    assert_eq!(stand.ledger().await, ledger_before, "{case}");
+    assert!(
+        !stand.has_new_program_mark().await,
+        "{case}: the pre-update database"
+    );
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::RolledBack, "{case}");
+    assert_eq!(
+        st.failed_package.map(|f| f.why).as_deref(),
+        Some(state::failure::ROLLED_BACK),
+        "{case}"
+    );
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed), "{case}");
+}
+
+/// What a rollback whose copy of the backup failed leaves behind (`db::restore::restore_one`):
+/// the live main database set aside, nothing under its name. Before this fix the next start
+/// refused the rollback (a missing ledger cannot be compared), `resolve --retry` made the next
+/// start a confirmation, and the core's start CREATED an empty main database and confirmed it —
+/// the issued documents left in the set-aside file. Now no start runs over a missing database,
+/// in any phase of an update not finished: each refusal names the set-aside file, changes
+/// nothing, and nothing creates a database in its place. Once the operator puts it back, the
+/// rollback is made again and finishes. (`resolve`: the next test.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_aside_ledger_is_never_replaced_by_a_new_one() {
+    let (stand, ledger_before) = swapped_stand().await;
+    stand.mark_written_by_new_program().await;
+    let db = stand.layout.db_path.clone();
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    let names_it = |e: &str| e.contains(&kept.display().to_string());
+    let serve =
+        || prro::update::serve::serve_gateway(&stand.config, async {}, serve_options(&stand));
+    let unchanged = |phase: Phase, attempts: u32, what: &str| {
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (phase, attempts),
+            "{what}: nothing changed"
+        );
+    };
+    let starts = [
+        (Phase::RollingBack, apply::MAX_START_ATTEMPTS + 1),
+        // As `resolve --retry` left it before this fix.
+        (Phase::AwaitingConfirmation, 0),
+        (Phase::AwaitingConfirmation, apply::MAX_START_ATTEMPTS),
+        (Phase::RollbackRefused, apply::MAX_START_ATTEMPTS),
+        (Phase::Swapping, 0),
+    ];
+    for (phase, attempts) in starts {
+        set_phase(&stand, phase, false, attempts);
+        let r = serve().await;
+        assert!(
+            !db.exists(),
+            "{phase:?}: a new database ({})",
+            documents_in(&db).await
+        );
+        assert!(
+            matches!(&r, Err((70, e)) if names_it(e.as_str())),
+            "{phase:?}: {r:?}"
+        );
+        unchanged(phase, attempts, &format!("start in {phase:?}"));
+    }
+    // The operator puts the set-aside database back: the rollback is made again and finishes.
+    put_back(&kept, &db);
+    set_phase(
+        &stand,
+        Phase::RollingBack,
+        false,
+        apply::MAX_START_ATTEMPTS + 1,
+    );
+    let r = serve().await;
+    assert!(
+        matches!(r, Ok(prro::update::serve::AfterServe::HandOver { .. })),
+        "{r:?}"
+    );
+    assert_eq!(stand.phase(), Some(Phase::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
+    assert!(!stand.has_new_program_mark().await);
+    // What this rollback set aside is kept, never deleted.
+    assert_eq!(
+        set_aside_beside(&db).len(),
+        1,
+        "{:?}",
+        files_in(db.parent().unwrap())
+    );
+}
+
+/// `prro admin update resolve` over a missing main database (set aside by a failed restore):
+/// neither `--retry` nor `--confirm` — each would let the next start create an empty ledger —
+/// in a refused rollback or an exhausted confirmation. Refused, naming the set-aside file;
+/// nothing changed, nothing created.
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_never_leads_to_a_start_on_a_missing_database() {
+    use prro::update::apply::Resolution;
+    let (stand, _) = swapped_stand().await;
+    let db = stand.layout.db_path.clone();
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    for (phase, how) in [
+        (Phase::RollbackRefused, Resolution::Retry),
+        (Phase::RollbackRefused, Resolution::Confirm),
+        (Phase::AwaitingConfirmation, Resolution::Retry),
+    ] {
+        set_phase(&stand, phase, false, apply::MAX_START_ATTEMPTS);
+        let held = stand.lock();
+        let r = apply::resolve(&stand.layout, &held, how).await;
+        drop(held);
+        assert!(
+            matches!(&r, Err(e) if e.contains(&kept.display().to_string())),
+            "{phase:?} {how:?}: {r:?}"
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (phase, apply::MAX_START_ATTEMPTS),
+            "{phase:?} {how:?}: nothing changed"
+        );
+        assert!(!db.exists(), "{phase:?} {how:?}");
+    }
+}
+
+/// The same refusal over a main database of NO bytes (the core's start takes it for a new one
+/// and migrates it into an empty ledger) and over a missing SECURE database (the cashiers'
+/// keys): the start of an update not finished does not go on, and names what is set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_main_or_a_missing_secure_database_stops_the_start_too() {
+    let (stand, _) = swapped_stand().await;
+    let (db, secure) = (
+        stand.layout.db_path.clone(),
+        stand.layout.secure_db_path.clone(),
+    );
+    let kept = set_aside(&db, "20261220-000000-0a1b2c3d");
+    std::fs::write(&db, b"").unwrap();
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept.display().to_string())),
+        "an empty main database: {r:?}"
+    );
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 0, "nothing written");
+    std::fs::remove_file(&db).unwrap();
+    put_back(&kept, &db);
+    let kept_secure = set_aside(&secure, "20261220-000000-0a1b2c3d");
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept_secure.display().to_string())),
+        "a missing secure database: {r:?}"
+    );
+    assert!(!secure.exists());
+    assert_eq!(stand.phase(), Some(Phase::AwaitingConfirmation));
+    put_back(&kept_secure, &secure);
+    assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
+}
+
+/// The restore REALLY fails after the live database was set aside: the copy of the backup runs
+/// out of room — the program in place is started under a file-size limit (`ulimit -f`, the
+/// signal ignored so a write past it fails as "file too large", like a full disk), which leaves
+/// room for the state file and SQLite's companions but not for the backup's copy. No half
+/// database is left under the live name (before this fix: the copy, cut at the limit), and the
+/// next start refuses, naming the set-aside file; once it is put back the rollback finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
+    // 512-byte blocks (`dash`; 1 KiB where `sh` is bash): 256 KiB or 512 KiB.
+    const LIMIT_BLOCKS: u64 = 512;
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    exec(
+        &stand.layout.db_path,
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+         event_payload_json) VALUES ('test', 'filler', 'FILLER', 'INFO', \
+         hex(randomblob(1048576)))",
+    )
+    .await;
+    let ledger_before = stand.ledger().await;
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let backup = st.backup_main.clone().unwrap();
+    assert!(
+        std::fs::metadata(&backup).unwrap().len() > 2 * 1024 * LIMIT_BLOCKS,
+        "the backup must not fit under the limit"
+    );
+    // The next start of the program in place is the one past the cap: it rolls back at once.
+    set_phase(
+        &stand,
+        Phase::AwaitingConfirmation,
+        false,
+        apply::MAX_START_ATTEMPTS,
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "trap '' XFSZ; ulimit -f {LIMIT_BLOCKS}; exec \"$0\" serve --config \"$1\""
+        ))
+        .arg(&stand.layout.exe)
+        .arg(&stand.config)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{stderr}");
+    assert!(stderr.contains("restoring the main database"), "{stderr}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!((st.phase, st.db_restored), (Phase::RollingBack, false));
+    let db = stand.layout.db_path.clone();
+    assert!(
+        !db.exists(),
+        "half a database under the live name: {} bytes ({})",
+        std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0),
+        documents_in(&db).await
+    );
+    let kept = set_aside_beside(&db);
+    assert_eq!(kept.len(), 1, "{:?}", files_in(db.parent().unwrap()));
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains(&kept[0].display().to_string())),
+        "{r:?}"
+    );
+    assert!(!db.exists());
+    put_back(&kept[0], &db);
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.ledger().await, ledger_before);
 }
