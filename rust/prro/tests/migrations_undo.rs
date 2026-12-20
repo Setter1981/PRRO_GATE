@@ -404,10 +404,14 @@ fn the_gate_passes_on_the_embedded_set() {
     }
 }
 
-#[test]
-fn the_gate_names_each_violation() {
-    let m = |v, name: &str| migration(v, name, "SELECT 1;");
-    let base = || UndoSet {
+fn m(version: i64, name: &str) -> Migration {
+    migration(version, name, "SELECT 1;")
+}
+
+/// Made-up input for the gate: a floor of two migrations (1, 2) and two above it, each with its
+/// reverse script.
+fn gate_base() -> UndoSet {
+    UndoSet {
         migrations: vec![
             m(1, "baseline"),
             m(2, "second"),
@@ -416,71 +420,106 @@ fn the_gate_names_each_violation() {
         ],
         scripts: vec![m(56, "new_table"), m(57, "new_column")],
         irreversible: vec![],
-    };
-    let floor: &[i64] = &[1, 2];
-    let check = |set: &UndoSet, floor: &[i64], expected: Vec<GateViolation>, names: &[&str]| {
-        let got = gate(set, floor);
-        assert_eq!(got, Err(expected.clone()));
-        let text: Vec<String> = expected.iter().map(|v| v.to_string()).collect();
-        for name in names {
-            assert!(
-                text.iter().any(|t| t.contains(name)),
-                "{name} not named in {text:?}"
-            );
-        }
-    };
+    }
+}
 
-    // Covered: a script each, or an IRREVERSIBLE entry instead of a script.
-    assert_eq!(gate(&base(), floor), Ok(vec![56, 57]));
-    let mut irreversible = base();
+const GATE_FLOOR: &[i64] = &[1, 2];
+
+/// The gate refuses `set` with exactly `expected`, and the messages name each of `names`.
+fn assert_refused(set: &UndoSet, floor: &[i64], expected: Vec<GateViolation>, names: &[&str]) {
+    assert_eq!(gate(set, floor), Err(expected.clone()));
+    let text: Vec<String> = expected.iter().map(|v| v.to_string()).collect();
+    for name in names {
+        assert!(
+            text.iter().any(|t| t.contains(name)),
+            "{name} not named in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_gate_accepts_a_script_or_an_irreversible_entry() {
+    assert_eq!(gate(&gate_base(), GATE_FLOOR), Ok(vec![56, 57]));
+    let mut irreversible = gate_base();
     irreversible.scripts.retain(|s| s.version != 57);
     irreversible
         .irreversible
         .push((57, "made up: values moved into another table".into()));
-    assert_eq!(gate(&irreversible, floor), Ok(vec![56]));
+    assert_eq!(gate(&irreversible, GATE_FLOOR), Ok(vec![56]));
+}
 
-    // Neither.
-    let mut neither = base();
-    neither.scripts.retain(|s| s.version != 57);
-    check(
-        &neither,
-        floor,
+#[test]
+fn the_gate_names_a_migration_with_neither() {
+    let mut set = gate_base();
+    set.scripts.retain(|s| s.version != 57);
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![GateViolation::Neither {
             version: 57,
             file: "057_new_column.sql".into(),
         }],
         &["057_new_column.sql"],
     );
-    // Both.
-    let mut both = base();
-    both.irreversible.push((57, "made up".into()));
-    check(
-        &both,
-        floor,
+}
+
+#[test]
+fn the_gate_names_a_migration_with_both() {
+    let mut set = gate_base();
+    set.irreversible.push((57, "made up".into()));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![GateViolation::Both {
             version: 57,
             file: "057_new_column.sql".into(),
         }],
         &["057_new_column.sql"],
     );
-    // A script for a floor migration.
-    let mut floor_script = base();
-    floor_script.scripts.push(m(2, "second"));
-    check(
-        &floor_script,
-        floor,
+}
+
+#[test]
+fn the_gate_names_a_script_for_a_floor_migration() {
+    let mut set = gate_base();
+    set.scripts.push(m(2, "second"));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![GateViolation::ScriptForFloorMigration {
             version: 2,
             file: "002_second.sql".into(),
         }],
         &["002_second.sql"],
     );
-    // A script whose name differs from its migration's (the migration is then uncovered too).
-    let mut differs = base();
-    differs.scripts[1] = m(57, "new_colum");
-    check(
-        &differs,
-        floor,
+}
+
+/// The migration is covered by an IRREVERSIBLE entry here, so the misnamed script is the only
+/// thing wrong.
+#[test]
+fn the_gate_names_a_script_whose_name_differs() {
+    let mut set = gate_base();
+    set.scripts[1] = m(57, "new_colum");
+    set.irreversible.push((57, "made up".into()));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
+        vec![GateViolation::ScriptNameDiffers {
+            version: 57,
+            script: "057_new_colum.sql".into(),
+            migration: "057_new_column.sql".into(),
+        }],
+        &["057_new_colum.sql", "057_new_column.sql"],
+    );
+}
+
+/// Without the IRREVERSIBLE entry a misnamed script also leaves its migration uncovered.
+#[test]
+fn the_gate_names_a_misnamed_script_and_its_uncovered_migration() {
+    let mut set = gate_base();
+    set.scripts[1] = m(57, "new_colum");
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![
             GateViolation::Neither {
                 version: 57,
@@ -494,56 +533,72 @@ fn the_gate_names_each_violation() {
         ],
         &["057_new_colum.sql", "057_new_column.sql"],
     );
-    // A script for no migration.
-    let mut orphan = base();
-    orphan.scripts.push(m(58, "ghost"));
-    check(
-        &orphan,
-        floor,
+}
+
+#[test]
+fn the_gate_names_a_script_without_migration() {
+    let mut set = gate_base();
+    set.scripts.push(m(58, "ghost"));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![GateViolation::ScriptWithoutMigration {
             version: 58,
             file: "058_ghost.sql".into(),
         }],
         &["058_ghost.sql"],
     );
-    // Two scripts for one version.
-    let mut duplicate = base();
-    duplicate.scripts.push(m(56, "new_table"));
-    check(
-        &duplicate,
-        floor,
+}
+
+#[test]
+fn the_gate_names_two_scripts_for_one_version() {
+    let mut set = gate_base();
+    set.scripts.push(m(56, "new_table"));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![GateViolation::DuplicateScript { version: 56 }],
         &["56"],
     );
-    // An IRREVERSIBLE entry for a floor migration, and for no migration.
-    let mut stale = base();
-    stale.irreversible.push((2, "made up".into()));
-    stale.irreversible.push((99, "made up".into()));
-    check(
-        &stale,
-        floor,
+}
+
+#[test]
+fn the_gate_names_a_stale_irreversible_entry() {
+    let mut set = gate_base();
+    set.irreversible.push((2, "made up".into()));
+    set.irreversible.push((99, "made up".into()));
+    assert_refused(
+        &set,
+        GATE_FLOOR,
         vec![
             GateViolation::IrreversibleNotAboveFloor { version: 2 },
             GateViolation::IrreversibleNotAboveFloor { version: 99 },
         ],
-        &["2", "99"],
+        &["entry 2 ", "entry 99 "],
     );
-    // A floor version this program does not carry.
-    check(
-        &base(),
-        &[1, 2, 3][..],
+}
+
+#[test]
+fn the_gate_names_a_floor_migration_this_program_lacks() {
+    assert_refused(
+        &gate_base(),
+        &[1, 2, 3],
         vec![GateViolation::FloorMigrationMissing { version: 3 }],
-        &["3"],
+        &["migration 3 "],
     );
-    // The floor is a SET: a migration taking a free number BELOW the floor's highest is above
-    // the floor and needs its way back like any other.
-    let mut low = base();
-    low.migrations.push(m(49, "late_number"));
-    low.migrations.push(m(50, "floor_top"));
-    low.migrations.sort_by_key(|x| x.version);
-    check(
-        &low,
-        &[1, 2, 50][..],
+}
+
+/// The floor is a SET: a migration taking a free number BELOW the floor's highest is above the
+/// floor and needs its way back like any other.
+#[test]
+fn the_gate_treats_a_free_number_below_the_floor_top_as_above_it() {
+    let mut set = gate_base();
+    set.migrations.push(m(49, "late_number"));
+    set.migrations.push(m(50, "floor_top"));
+    set.migrations.sort_by_key(|x| x.version);
+    assert_refused(
+        &set,
+        &[1, 2, 50],
         vec![GateViolation::Neither {
             version: 49,
             file: "049_late_number.sql".into(),
@@ -691,46 +746,58 @@ async fn a_failing_script_in_the_middle_changes_nothing() {
     pool.close().await;
 }
 
-#[tokio::test]
-async fn each_refusal_changes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let (path, pool) = site(&dir).await;
+/// A site database with the whole made-up set applied, and its snapshot.
+async fn site_with_made_ups(dir: &tempfile::TempDir) -> (PathBuf, SqlitePool, UndoSet, Snapshot) {
+    let (path, pool) = site(dir).await;
     let set = made_up_set();
-    let unused = unused_number();
     migrate(&pool, set.migrations.clone()).await.unwrap();
     let before = snapshot(&pool).await;
-    let target = floor();
+    (path, pool, set, before)
+}
 
-    // An applied migration this program does not know.
-    let err = undo_for_target(&path, &target, &UndoSet::embedded())
+#[tokio::test]
+async fn refuses_a_migration_this_program_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool, set, before) = site_with_made_ups(&dir).await;
+    let unused = unused_number();
+    let err = undo_for_target(&path, &floor(), &UndoSet::embedded())
         .await
         .unwrap_err();
     assert!(
         matches!(&err, UndoError::UnknownToThisProgram(v) if *v == [unused, 9001, 9002, 9003]),
         "{err}"
     );
-    // ... also one with a known version and another checksum.
+    // A known version with another checksum is not known either (sqlx compares both).
     let mut other_checksum = set.clone();
-    let m = other_checksum
+    let changed = other_checksum
         .migrations
         .iter_mut()
-        .find(|m| m.version == 9001)
+        .find(|x| x.version == 9001)
         .unwrap();
-    *m = migration(9001, "undo_probe_tables", &format!("{TABLES_UP}-- changed\n"));
-    let err = undo_for_target(&path, &target, &other_checksum)
+    *changed = migration(9001, "undo_probe_tables", &format!("{TABLES_UP}-- changed\n"));
+    let err = undo_for_target(&path, &floor(), &other_checksum)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, UndoError::UnknownToThisProgram(v) if *v == [9001]),
         "{err}"
     );
-    // IRREVERSIBLE (with no script; and with a script, which the gate forbids anyway).
+    assert_eq!(snapshot(&pool).await, before);
+    pool.close().await;
+}
+
+/// IRREVERSIBLE refuses before anything runs — also when 9003, reversed first, has its script;
+/// and also with a script beside the entry (which the gate forbids anyway).
+#[tokio::test]
+async fn refuses_an_irreversible_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool, set, before) = site_with_made_ups(&dir).await;
     let mut irreversible = set.clone();
     irreversible.scripts.retain(|s| s.version != 9002);
     irreversible
         .irreversible
         .push((9002, "made up: values moved".into()));
-    let err = undo_for_target(&path, &target, &irreversible)
+    let err = undo_for_target(&path, &floor(), &irreversible)
         .await
         .unwrap_err();
     assert!(
@@ -739,30 +806,37 @@ async fn each_refusal_changes_nothing() {
     );
     let mut both = set.clone();
     both.irreversible.push((9002, "made up".into()));
-    let err = undo_for_target(&path, &target, &both).await.unwrap_err();
+    let err = undo_for_target(&path, &floor(), &both).await.unwrap_err();
     assert!(
         matches!(err, UndoError::Irreversible { version: 9002, .. }),
         "{err}"
     );
-    // No script.
+    assert_eq!(snapshot(&pool).await, before);
+    pool.close().await;
+}
+
+/// No script, or a script of the same version under another name (not its script).
+#[tokio::test]
+async fn refuses_a_migration_without_its_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool, set, before) = site_with_made_ups(&dir).await;
     let mut no_script = set.clone();
     no_script.scripts.retain(|s| s.version != 9001);
-    let err = undo_for_target(&path, &target, &no_script)
+    let err = undo_for_target(&path, &floor(), &no_script)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, UndoError::NoScript { version: 9001, file } if file == "9001_undo_probe_tables.sql"),
         "{err}"
     );
-    // A script of the same version under another name is not its script.
     let mut other_name = set.clone();
-    let s = other_name
+    let script = other_name
         .scripts
         .iter_mut()
         .find(|s| s.version == 9001)
         .unwrap();
-    *s = migration(9001, "undo_probe_other", TABLES_DOWN);
-    let err = undo_for_target(&path, &target, &other_name)
+    *script = migration(9001, "undo_probe_other", TABLES_DOWN);
+    let err = undo_for_target(&path, &floor(), &other_name)
         .await
         .unwrap_err();
     assert!(
@@ -770,14 +844,19 @@ async fn each_refusal_changes_nothing() {
         "{err}"
     );
     assert_eq!(snapshot(&pool).await, before);
+    pool.close().await;
+}
 
-    // An unsuccessful row in `_sqlx_migrations`.
+#[tokio::test]
+async fn refuses_an_unsuccessful_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool, set, _) = site_with_made_ups(&dir).await;
     sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = 9002")
         .execute(&pool)
         .await
         .unwrap();
     let before = snapshot(&pool).await;
-    let err = undo_for_target(&path, &target, &set).await.unwrap_err();
+    let err = undo_for_target(&path, &floor(), &set).await.unwrap_err();
     assert!(
         matches!(&err, UndoError::UnsuccessfulMigration(v) if *v == [9002]),
         "{err}"
