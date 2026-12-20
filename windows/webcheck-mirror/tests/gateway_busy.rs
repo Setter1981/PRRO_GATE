@@ -374,6 +374,13 @@ fn a_stop_of_the_service_while_waiting_ends_the_wait_at_once_and_leaves_the_line
     };
     let log = Mutex::new(Vec::new());
     let started = Instant::now();
+    // Should the stop never reach the wait, the loop would follow for ever: a late stop of
+    // its own ends it (and the time below says the wait did not end it).
+    let watchdog = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(seconds(10));
+        watchdog.request();
+    });
 
     Follow {
         gateway: &mut gateway,
