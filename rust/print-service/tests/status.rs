@@ -11,7 +11,11 @@ async fn the_list_shows_every_printer_with_its_capabilities_before_any_look() {
     let dir = tempfile::tempdir().unwrap();
     let toml = format!(
         "{}{}",
-        tcp("front", "192.0.2.10:9100", "base = \"80mm\"\ncode_page = \"cp1251\"\ndrawer = true"),
+        tcp(
+            "front",
+            "192.0.2.10:9100",
+            "base = \"80mm\"\ncode_page = \"cp1251\"\ndrawer = true"
+        ),
         file("archive", dir.path(), "")
     );
     let svc = Service::start(&toml).await;
@@ -58,7 +62,10 @@ async fn a_fresh_look_tells_ready_unreachable_and_unknown() {
 
     let (_, v) = svc.get("/v1/printers/down/status?wait_ms=2000").await;
     assert_eq!(v["state"], "unreachable", "{v}");
-    assert!(v["last_error"].as_str().unwrap().starts_with("device_connect"));
+    assert!(v["last_error"]
+        .as_str()
+        .unwrap()
+        .starts_with("device_connect"));
 
     let t = Instant::now();
     let (_, v) = svc.get("/v1/printers/silent/status?wait_ms=300").await;
@@ -107,7 +114,11 @@ async fn the_status_of_an_unknown_printer_is_an_error_answer() {
 #[tokio::test]
 async fn the_test_sheet_route_prints_the_sheet_in_the_printers_code_page() {
     let dir = tempfile::tempdir().unwrap();
-    let toml = file("front", dir.path(), "base = \"80mm\"\ncode_page = \"cp1251\"");
+    let toml = file(
+        "front",
+        dir.path(),
+        "base = \"80mm\"\ncode_page = \"cp1251\"",
+    );
     let svc = Service::start(&toml).await;
     let (code, a) = svc.post("/v1/printers/front/test?wait_ms=5000").await;
     assert_eq!(code, 200, "{a}");

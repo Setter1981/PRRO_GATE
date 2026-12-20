@@ -272,8 +272,7 @@ impl Unanswering {
         let mut fillers = Vec::new();
         // Fill the accept queue (never accepted) until a connect no longer completes.
         for _ in 0..16 {
-            match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await
-            {
+            match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => fillers.push(s),
                 _ => {
                     return Unanswering {

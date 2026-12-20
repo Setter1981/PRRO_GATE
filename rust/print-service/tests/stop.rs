@@ -31,7 +31,11 @@ async fn a_stop_finishes_the_job_in_hand_drops_the_queue_and_accepts_nothing_new
     assert_eq!(a["outcome"], "queued");
     until_connected(&stub, 1).await;
     let (_, a) = svc
-        .print(job("front", "queue", json!([{"kind": "text", "text": "queued"}])))
+        .print(job(
+            "front",
+            "queue",
+            json!([{"kind": "text", "text": "queued"}]),
+        ))
         .await;
     assert_eq!(a["outcome"], "queued");
 
@@ -41,7 +45,11 @@ async fn a_stop_finishes_the_job_in_hand_drops_the_queue_and_accepts_nothing_new
     // Nothing new: the listener is closed (or, on a kept connection, the job is refused).
     let late = reqwest::Client::new()
         .post(format!("{base}/v1/print"))
-        .json(&job("front", "queue", json!([{"kind": "text", "text": "late"}])))
+        .json(&job(
+            "front",
+            "queue",
+            json!([{"kind": "text", "text": "late"}]),
+        ))
         .timeout(Duration::from_secs(2))
         .send()
         .await;
@@ -49,7 +57,10 @@ async fn a_stop_finishes_the_job_in_hand_drops_the_queue_and_accepts_nothing_new
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["reason_code"], "stopping", "{v}");
     }
-    assert!(!stopping.is_finished(), "the stop must wait for the job in hand");
+    assert!(
+        !stopping.is_finished(),
+        "the stop must wait for the job in hand"
+    );
     // The printer takes the job in hand; the service then exits.
     stub.release();
     let t = Instant::now();
@@ -61,7 +72,11 @@ async fn a_stop_finishes_the_job_in_hand_drops_the_queue_and_accepts_nothing_new
     assert!(t.elapsed() < Duration::from_secs(9));
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Only the job in hand reached the printer, whole.
-    assert_eq!(stub.connections(), 1, "a queued job was sent after the stop");
+    assert_eq!(
+        stub.connections(),
+        1,
+        "a queued job was sent after the stop"
+    );
     let jobs = stub.jobs();
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].len() > 400_000);
@@ -80,5 +95,8 @@ async fn a_stop_is_bounded_when_the_job_in_hand_does_not_finish() {
     until_connected(&stub, 1).await;
     let took = svc.stop().await;
     assert!(took < Duration::from_secs(3), "the stop took {took:?}");
-    assert!(took >= Duration::from_millis(250), "the stop did not wait: {took:?}");
+    assert!(
+        took >= Duration::from_millis(250),
+        "the stop did not wait: {took:?}"
+    );
 }
