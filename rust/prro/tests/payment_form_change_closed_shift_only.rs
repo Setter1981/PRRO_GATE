@@ -70,9 +70,16 @@ async fn register_with_one_payment_form() -> Pools {
 
 /// A shift of `fiscal_number` in `state` (test-only direct state write).
 async fn shift_in(main: &SqlitePool, fiscal_number: &str, state: &str) {
-    shifts::insert_created(main, ShiftId::new(), fiscal_number, "ONLINE", "cashier-1", 0)
-        .await
-        .unwrap();
+    shifts::insert_created(
+        main,
+        ShiftId::new(),
+        fiscal_number,
+        "ONLINE",
+        "cashier-1",
+        0,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE shifts SET state = ? WHERE fiscal_number = ?")
         .bind(state)
         .bind(fiscal_number)

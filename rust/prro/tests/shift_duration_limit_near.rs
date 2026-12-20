@@ -204,16 +204,20 @@ async fn register_with_shift_opened_at(opened_at: &str) -> (tempfile::TempDir, S
     };
     let id = open.document_id;
     fd::insert_prepared(&main, &open).await.expect("insert");
-    sqlx::query("UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = 'srv' WHERE document_id = ?")
-        .bind(DbDocumentId(id))
-        .execute(&main)
-        .await
-        .expect("issue the SHIFT_OPEN");
-    sqlx::query("INSERT INTO offline_codes(fiscal_number, code_lnd, consumed_at) VALUES (?, 1, NULL)")
-        .bind(FN)
-        .execute(&main)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = 'srv' WHERE document_id = ?",
+    )
+    .bind(DbDocumentId(id))
+    .execute(&main)
+    .await
+    .expect("issue the SHIFT_OPEN");
+    sqlx::query(
+        "INSERT INTO offline_codes(fiscal_number, code_lnd, consumed_at) VALUES (?, 1, NULL)",
+    )
+    .bind(FN)
+    .execute(&main)
+    .await
+    .unwrap();
     (dir, main)
 }
 

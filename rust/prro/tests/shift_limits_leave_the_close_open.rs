@@ -285,7 +285,12 @@ async fn after_24_hours_a_service_cash_out_is_still_accepted_online() {
 #[tokio::test]
 async fn after_24_hours_the_z_is_still_accepted_online() {
     let (app, wp) = opened_shift(CLOCK_PAST_24H, &["DPS-OPEN", "DPS-Z"]).await;
-    let z = drive(&*wp, app.db(), entry("Z_REPORT", "{}", "idem-lim-24-Z", None)).await;
+    let z = drive(
+        &*wp,
+        app.db(),
+        entry("Z_REPORT", "{}", "idem-lim-24-Z", None),
+    )
+    .await;
     assert_eq!(state_of(&z), Some(DocState::Ack), "{z:?}");
 }
 

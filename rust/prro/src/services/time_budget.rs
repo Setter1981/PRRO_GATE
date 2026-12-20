@@ -718,14 +718,15 @@ mod tests {
         // A session across the winter-time boundary into November: 21:30Z–22:30Z on 31 October
         // is 23:30–00:30 Kyiv — half an hour in each month.
         let (o, c) = (t("2026-10-31T21:30:00Z"), Some(t("2026-10-31T22:30:00Z")));
-        assert_eq!(
-            month_overlap_seconds(o, c, t("2026-11-05T00:00:00Z")),
-            1800
-        );
+        assert_eq!(month_overlap_seconds(o, c, t("2026-11-05T00:00:00Z")), 1800);
         assert_eq!(month_overlap_seconds(o, c, t("2026-10-20T00:00:00Z")), 1800);
         // December → January across the year.
         let (start, next) = calendar_month_bounds(t("2026-12-31T22:30:00Z"));
-        assert_eq!(start, t("2026-12-31T22:00:00Z"), "00:30 on 1 January in Kyiv");
+        assert_eq!(
+            start,
+            t("2026-12-31T22:00:00Z"),
+            "00:30 on 1 January in Kyiv"
+        );
         assert_eq!(next, t("2027-01-31T22:00:00Z"));
     }
 

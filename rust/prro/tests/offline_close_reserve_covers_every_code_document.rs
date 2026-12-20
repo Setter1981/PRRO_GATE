@@ -330,7 +330,10 @@ async fn pool_of_the_reserve_holds_against(op: &str, payload: &str) {
         Some(RESERVE_HELD),
         "an offline {op} must not take the codes kept for the close: {story}"
     );
-    assert_eq!(codes_after_op, 2, "nothing drawn by the refused {op}: {story}");
+    assert_eq!(
+        codes_after_op, 2,
+        "nothing drawn by the refused {op}: {story}"
+    );
     assert!(
         after_op.len() == 1 && after_op[0] == "SHIFT_OPEN:ACK",
         "no row minted by the refused {op} — not it, not a lazy BEGIN: {story}"
@@ -383,7 +386,11 @@ async fn a_service_document_is_admitted_while_the_close_still_has_its_codes() {
         Some(DocState::OfflineLocalAck),
         "free 3 ≥ itself + BEGIN + Z: admitted ({out:?})"
     );
-    assert_eq!(free_codes(app.db()).await, 1, "BEGIN + SERVICE_OUT drew two");
+    assert_eq!(
+        free_codes(app.db()).await,
+        1,
+        "BEGIN + SERVICE_OUT drew two"
+    );
 
     let cash_in = drive(
         &*wp,
@@ -454,7 +461,12 @@ async fn today_an_offline_shift_open_on_two_codes_leaves_the_shift_without_a_cod
         entry("SELL", SELL_PAYLOAD, "idem-rsv-c2-SELL", Some(TOTAL_KOP)),
     )
     .await;
-    let z = drive(&*wp, app.db(), entry("Z_REPORT", "{}", "idem-rsv-c2-Z", None)).await;
+    let z = drive(
+        &*wp,
+        app.db(),
+        entry("Z_REPORT", "{}", "idem-rsv-c2-Z", None),
+    )
+    .await;
     let story = format!(
         "SHIFT_OPEN → {open:?}, documents {after_open:?}; SELL → {sell:?}; Z → {z:?}; \
          documents {:?}, free codes {}, shift {}",

@@ -33,7 +33,10 @@ fn webcheck_vectors() -> Vec<(i64, i64, i64)> {
 /// Is `(rate, sum, tax)` a vector where the rounding rules tell apart: WebCheck's tax differs
 /// from one-step half-up of `sum × rate / (100 % + rate)`, or from half-to-even?
 fn on_a_boundary(rate: i64, sum: i64, tax: i64) -> bool {
-    let (num, den) = (i128::from(sum) * i128::from(rate), 10_000 + i128::from(rate));
+    let (num, den) = (
+        i128::from(sum) * i128::from(rate),
+        10_000 + i128::from(rate),
+    );
     let (q, r) = (num / den, num % den);
     let half_up = if 2 * r >= den { q + 1 } else { q };
     let half_even = match (2 * r).cmp(&den) {
@@ -53,7 +56,10 @@ fn boundary_vectors(rate: i64) -> Vec<(i64, i64)> {
         .map(|(_, s, t)| (s, t))
         .collect();
     v.sort();
-    assert!(v.len() >= 2, "the reference has boundary vectors at {rate} bps");
+    assert!(
+        v.len() >= 2,
+        "the reference has boundary vectors at {rate} bps"
+    );
     v
 }
 
