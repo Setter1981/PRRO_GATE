@@ -363,6 +363,28 @@ async fn problems_name_their_pcs_and_a_new_log_warning_is_only_in_the_morning_re
         "{morning}"
     );
     assert!(morning.contains("нових проблем 1,"), "{morning}");
+    drop(conn);
+    // The gateway restarted: its new run counts the call site from its own start. The page
+    // shows that run's count beside that run's first time — not beside the old first time.
+    h.clock.set(t("2026-12-14T10:00:00Z"));
+    let mut r = report_now(&h, A, 3);
+    r.registers = vec![reg(1, "4000000001", "CLOSED", true)];
+    r.log_errors = vec![c::LogError {
+        first_at: "2026-12-14T09:30:00Z".into(),
+        last_at: "2026-12-14T09:40:00Z".into(),
+        count: 1,
+        ..report(A, 1, "0.1.0").log_errors[0].clone()
+    }];
+    send(&h, &r, SECRET).await;
+    let inst = h.get(&format!("/install/{A}"), Some(&cookie)).await.body;
+    let logs = section(&inst, "Помилки журналу");
+    assert!(
+        logs.contains(
+            "<td>prro::transports::dps</td><td>1</td><td>14.12.2026 11:30</td>\
+             <td>14.12.2026 11:40</td><td>5</td>"
+        ),
+        "{logs}"
+    );
 }
 
 /// Pulses keep coming, reports do not: past the limit (2 h by default) the PC is yellow
