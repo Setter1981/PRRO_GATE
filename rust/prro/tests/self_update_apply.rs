@@ -2291,8 +2291,13 @@ fn set_aside(db: &Path, stamp: &str) -> PathBuf {
     let kept = state::with_suffix(db, &format!(".before-restore-{stamp}"));
     for suffix in ["", "-wal", "-shm"] {
         let from = state::with_suffix(db, suffix);
-        if from.exists() {
-            std::fs::rename(&from, state::with_suffix(&kept, suffix)).unwrap();
+        // Not "look, then rename": a companion can be removed by a connection still closing
+        // in the background between the two (this test failed so once, 2026-12-20, on a loaded
+        // machine) — as `db::restore` itself does it.
+        match std::fs::rename(&from, state::with_suffix(&kept, suffix)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !from.exists() => {}
+            Err(e) => panic!("setting {} aside: {e}", from.display()),
         }
     }
     kept
