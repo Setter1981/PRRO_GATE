@@ -1160,7 +1160,8 @@ pub async fn run(
                     tx, &fn_id,
                 )
                 .await?;
-            fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;
+            let _ = header_snapshot_id;
+            fd::insert_prepared_tx(tx, &new_doc).await?;
 
             // [Step 8″] S1 — the excise stamp ledger, the RECORD, right after the PREPARED row
             //           (same transaction): the document's marks (SALE → SOLD, admitted over
