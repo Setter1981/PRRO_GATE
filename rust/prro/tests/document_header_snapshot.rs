@@ -5,10 +5,15 @@
 //! - every document the register mints — shift open, service cash in / out, a sale, a return, an
 //!   offline sale with the offline session's BEGIN (the lazy sub-drive) and END (minted by the
 //!   drain), the Z — names a header snapshot of ITS OWN register, even when another register of
-//!   the same shop holds a snapshot with the very same header text, and all of them share one
-//!   row (one header, one row);
+//!   the same shop holds a snapshot with the very same text; the documents of `stage_acquire`
+//!   share one row (one header, one row) that records every tax letter of the register, a
+//!   deactivated group's included; the END's records none;
 //! - a document without its snapshot, or with another register's, is refused at print — never
-//!   printed under today's header — and the invariant checks see both.
+//!   printed under today's header — and the invariant checks see both;
+//! - a document keeps the tax letters it was issued under: a sale and its Z reprint byte-equal
+//!   after their group's letter changed, a document issued after shows the new letter, a
+//!   snapshot that recorded no letters (the 056 backfill) reads today's, and one that recorded
+//!   letters without the document's group is refused.
 //!
 //! The shop data, numbers and names are invented.
 
@@ -16,16 +21,19 @@ mod admin_ui_common;
 mod common;
 mod console_stand;
 
+use std::collections::BTreeMap;
+
 use console_stand::*;
 use prro::db::invariant_scan::{documents_without_header_snapshot, scan, Violation};
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
 use prro::db::repositories::document_header_snapshots::{self, DocumentHeader};
+use prro::db::repositories::tax_groups;
 use prro::db::tx::with_immediate;
 use prro::runtime::ingress::dto::{CanonicalCommand, CanonicalResponse};
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::services::offline_sync::return_online_probe;
-use prro::services::print_view::{PrintViewError, Selector, HEADER_NOT_STORED};
+use prro::services::print_view::{NotPrintable, PrintViewError, Selector, HEADER_NOT_STORED};
 use prro::services::printable::{self, PrintBlockError, PrintSource};
 use prro::services::reconciliation::runtime::RuntimeView;
 use prro::transports::dps::dto::CheckSignBlob;
@@ -139,9 +147,39 @@ async fn link_returns_and_drain(s: &Stand) {
     panic!("the drain did not bring the register back ONLINE");
 }
 
-/// The shop's data on [`FN`], and [`OTHER`] — a register of the same shop with the same header —
-/// whose header snapshot is written FIRST: a lookup of the text alone would find OTHER's row.
-async fn shop_of_two_registers(s: &Stand) -> i64 {
+/// Every tax letter of [`FN`]'s table, deactivated groups included, read here on its own.
+async fn letters_of_the_table(s: &Stand) -> BTreeMap<i64, String> {
+    tax_groups::list_for_fn(s.app.db_secure(), FN)
+        .await
+        .expect("the tax table")
+        .into_iter()
+        .map(|g| (g.tx_num, g.letter))
+        .collect()
+}
+
+/// A header snapshot of [`FN`]'s current header with `letters`, as a mint would pin it.
+async fn pin(s: &Stand, letters: Option<BTreeMap<i64, String>>) -> i64 {
+    with_immediate(s.db(), move |tx| {
+        Box::pin(async move {
+            document_header_snapshots::pin_for_new_document_tx(tx, FN, letters.as_ref())
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .expect("a header snapshot")
+}
+
+/// The shop's data on [`FN`] (its group 5 deactivated — a removed group's letter is recorded
+/// too), and [`OTHER`] — a register of the same shop with the same header and letters — whose
+/// header snapshot is written FIRST: a lookup of the text alone would find OTHER's row. Returns
+/// OTHER's snapshot and [`FN`]'s letters.
+async fn shop_of_two_registers(s: &Stand) -> (i64, BTreeMap<i64, String>) {
+    tax_groups::soft_delete(s.app.db_secure(), FN, 5)
+        .await
+        .expect("group 5 removed");
+    let letters = letters_of_the_table(s).await;
+    assert_eq!(letters.get(&5).map(String::as_str), Some("ГБ"));
     prro::db::repositories::fiscal_number_config::update_org_metadata(
         s.db(),
         FN,
@@ -162,15 +200,17 @@ async fn shop_of_two_registers(s: &Stand) -> i64 {
     .execute(s.db())
     .await
     .expect("the other register");
-    with_immediate(s.db(), |tx| {
+    let for_other = letters.clone();
+    let others = with_immediate(s.db(), move |tx| {
         Box::pin(async move {
-            document_header_snapshots::pin_for_new_document_tx(tx, OTHER)
+            document_header_snapshots::pin_for_new_document_tx(tx, OTHER, Some(&for_other))
                 .await
                 .map_err(anyhow::Error::from)
         })
     })
     .await
-    .expect("the other register's header")
+    .expect("the other register's header");
+    (others, letters)
 }
 
 /// `(doc_type, header_snapshot_id)` of every document of [`FN`], by local number.
@@ -193,13 +233,14 @@ fn shop_header() -> DocumentHeader {
         vat_number: None,
         tax_number: "12345678".into(),
         test_mode: true,
+        letters: None,
     }
 }
 
 #[tokio::test]
 async fn every_document_names_a_header_of_its_own_register() {
     let s = stand_with(false).await;
-    let others = shop_of_two_registers(&s).await;
+    let (others, letters) = shop_of_two_registers(&s).await;
 
     answer(
         &s,
@@ -246,11 +287,14 @@ async fn every_document_names_a_header_of_its_own_register() {
     ] {
         assert!(kinds.contains(kind), "{kind} was issued: {kinds:?}");
     }
-    let ids: std::collections::BTreeSet<Option<i64>> = docs.iter().map(|(_, h)| *h).collect();
+    let (end, minted): (Vec<_>, Vec<_>) = docs
+        .iter()
+        .partition(|(t, _)| t.as_str() == "OFFLINE_SESSION_END");
+    let ids: std::collections::BTreeSet<Option<i64>> = minted.iter().map(|(_, h)| *h).collect();
     assert_eq!(
         ids.len(),
         1,
-        "one header, one row, for every document: {docs:?}"
+        "one header, one row, for every document stage_acquire minted: {docs:?}"
     );
     let id = ids
         .into_iter()
@@ -262,7 +306,36 @@ async fn every_document_names_a_header_of_its_own_register() {
         .await
         .expect("the header row");
     assert_eq!(stored.fiscal_number, FN);
-    assert_eq!(stored.header, shop_header());
+    assert_eq!(
+        stored.header,
+        DocumentHeader {
+            letters: Some(letters),
+            ..shop_header()
+        },
+        "the header and every letter of the table"
+    );
+    assert_eq!(
+        stored
+            .header
+            .letters
+            .as_ref()
+            .and_then(|l| l.get(&5))
+            .map(String::as_str),
+        Some("ГБ"),
+        "a deactivated group's letter is recorded"
+    );
+    // The END (the drain has no tax table): its own row, the same header, no letters.
+    let end_id = end
+        .first()
+        .and_then(|(_, h)| *h)
+        .unwrap_or_else(|| panic!("the END names no header: {docs:?}"));
+    assert_ne!(end_id, id);
+    assert_ne!(end_id, others);
+    let end_stored = document_header_snapshots::get(s.db(), end_id)
+        .await
+        .expect("the END's header row");
+    assert_eq!(end_stored.fiscal_number, FN);
+    assert_eq!(end_stored.header, shop_header(), "letters not recorded");
 
     assert_eq!(
         documents_without_header_snapshot(s.db()).await.unwrap(),
@@ -303,7 +376,7 @@ async fn set_header(s: &Stand, id: [u8; 16], header_snapshot_id: Option<i64>) {
 #[tokio::test]
 async fn a_document_without_its_own_header_is_refused_and_seen() {
     let s = stand_with(false).await;
-    let others = shop_of_two_registers(&s).await;
+    let (others, _) = shop_of_two_registers(&s).await;
     answer(
         &s,
         &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
@@ -374,4 +447,94 @@ async fn a_document_without_its_own_header_is_refused_and_seen() {
     // Its own again: the form it was issued with.
     set_header(&s, sale, Some(own)).await;
     assert_eq!(print(&s, sale).await, Ok(issued));
+}
+
+fn has_line(block: &printable::PrintBlock, text: &str) -> bool {
+    block.lines.iter().any(|l| l.contains(text))
+}
+
+/// A document keeps the tax letters it was issued under. The tax table has no product path that
+/// rewrites a letter (`PRIMARY KEY (fn, tx_num)`, unique active `(fn, letter)`, only
+/// `update_rates` / `soft_delete`), so group 1's letter is changed by hand in the stand's own
+/// secure database: the sale and its Z reprint byte-equal to before; a sale issued after shows the
+/// new letter, and so does the X of its shift; a snapshot that recorded no letters (as the 056
+/// backfill wrote) reads today's; one that recorded letters without the sale's group refuses it.
+#[tokio::test]
+async fn a_document_keeps_the_tax_letters_it_was_issued_under() {
+    let s = stand_with(false).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open-1", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let sale = id_of(&answer(&s, &command("SELL", "sale-1", Value::Null, apples_cash())).await);
+    let z = id_of(
+        &answer(
+            &s,
+            &command("Z_REPORT", "z-1", Value::Null, totals_only(0, 0)),
+        )
+        .await,
+    );
+    let sale_before = print(&s, sale).await.expect("the sale");
+    let z_before = print(&s, z).await.expect("the Z");
+    for (what, form) in [("sale", &sale_before), ("Z", &z_before)] {
+        assert!(has_line(form, "ПДВ А=20.00%"), "{what}: {:#?}", form.lines);
+    }
+
+    sqlx::query("UPDATE tax_groups SET letter = 'Л' WHERE fn = ? AND tx_num = 1")
+        .bind(FN)
+        .execute(s.app.db_secure())
+        .await
+        .expect("the letter changed by hand");
+
+    assert_eq!(print(&s, sale).await, Ok(sale_before), "the sale as issued");
+    assert_eq!(print(&s, z).await, Ok(z_before), "the Z as issued");
+
+    // Issued after the change: the new letter; the X of the open shift reads today's table.
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open-2", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let sale2 = id_of(&answer(&s, &command("SELL", "sale-2", Value::Null, apples_cash())).await);
+    let after = print(&s, sale2).await.expect("the sale after");
+    let x = printable::build(
+        s.db(),
+        s.app.db_secure(),
+        FN,
+        &PrintSource::XReport,
+        None,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("the X");
+    for (what, form) in [("sale after", &after), ("X", &x)] {
+        assert!(
+            has_line(form, "ПДВ Л=20.00%") && !has_line(form, "ПДВ А=20.00%"),
+            "{what}: {:#?}",
+            form.lines
+        );
+    }
+
+    // A snapshot that recorded no letters (the 056 backfill): today's letter.
+    let not_recorded = pin(&s, None).await;
+    set_header(&s, sale, Some(not_recorded)).await;
+    let backfilled = print(&s, sale).await.expect("a sale of before prints");
+    assert!(
+        has_line(&backfilled, "ПДВ Л=20.00%"),
+        "{:#?}",
+        backfilled.lines
+    );
+
+    // A snapshot WITH letters but without the sale's group: refused, not printed.
+    let mut without_group_1 = letters_of_the_table(&s).await;
+    without_group_1.remove(&1);
+    let partial = pin(&s, Some(without_group_1)).await;
+    set_header(&s, sale, Some(partial)).await;
+    assert_eq!(
+        print(&s, sale).await,
+        Err(PrintBlockError::View(PrintViewError::NotPrintable(
+            NotPrintable::TaxLetterUnknown { tx: 1 }
+        )))
+    );
 }

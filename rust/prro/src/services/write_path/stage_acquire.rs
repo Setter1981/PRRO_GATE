@@ -72,9 +72,17 @@ pub async fn run(
             Some(fn_id) => fn_id,
             None => return Ok(WorkerProcessResult::Noop),
         };
-    let tax_snapshot =
-        crate::runtime::tax_snapshot::load_for_fn_driver(pool_secure, &peeked_fn_id, driver_id)
-            .await?;
+    // The same one read gives the register's tax letters (every group, deactivated ones
+    // included) for the document's header snapshot (migration 056): a document's rates and
+    // letters are of one moment, and nothing of the secure database is read inside the write
+    // transaction.
+    let (tax_snapshot, tax_letters) =
+        crate::runtime::tax_snapshot::load_for_fn_driver_with_letters(
+            pool_secure,
+            &peeked_fn_id,
+            driver_id,
+        )
+        .await?;
 
     // W4-Z2a piece 15 (review round 2 M2 close) — Resume snapshot
     // reload hoist.  If a pending fiscal_documents row exists for
@@ -1150,14 +1158,17 @@ pub async fn run(
             };
             // [Step 8a] The header the document is issued under (migration 056,
             //           PRRO_GATE-y1j.7): the register's settings read in THIS
-            //           transaction, its snapshot inserted or found, its id on the row
-            //           at INSERT — every kind of document, the lazy BEGIN's and the
-            //           never-left re-issue's sub-runs included.  Plain SQLite, no
-            //           network, no crypto (invariant #1).  A resumed document returned
-            //           above with its own id: nothing re-pins it.
+            //           transaction and its tax letters from the pre-tx read above,
+            //           its snapshot inserted or found, its id on the row at INSERT —
+            //           every kind of document, the lazy BEGIN's and the never-left
+            //           re-issue's sub-runs included.  Plain SQLite, no network, no
+            //           crypto (invariant #1).  A resumed document returned above with
+            //           its own id: nothing re-pins it.
             let header_snapshot_id =
                 crate::db::repositories::document_header_snapshots::pin_for_new_document_tx(
-                    tx, &fn_id,
+                    tx,
+                    &fn_id,
+                    Some(&tax_letters),
                 )
                 .await?;
             fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;

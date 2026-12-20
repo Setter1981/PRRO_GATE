@@ -3,8 +3,8 @@
 //! and a production register (and a register with none):
 //!
 //! - the backfill writes one snapshot per register that holds documents, from its current
-//!   settings, and every document points to its register's; a register without documents gets
-//!   none;
+//!   settings, with `"letters":null` (not recorded: the tax table is in the secure database), and
+//!   every document points to its register's; a register without documents gets none;
 //! - every document's `updated_at` is as it was (the trigger is dropped around the backfill and is
 //!   back after it);
 //! - deduplication is an economy, not an invariant: two rows of one register with the same
@@ -154,6 +154,7 @@ fn test_register() -> DocumentHeader {
         vat_number: Some("123456789012".into()),
         tax_number: "12345678".into(),
         test_mode: true,
+        letters: None,
     }
 }
 
@@ -165,6 +166,7 @@ fn prod_register() -> DocumentHeader {
         vat_number: None,
         tax_number: "87654321".into(),
         test_mode: false,
+        letters: None,
     }
 }
 
@@ -204,6 +206,20 @@ async fn assert_backfilled(pool: &SqlitePool) {
         .await
         .unwrap();
     assert_eq!(rows, 2, "none for the register without documents");
+    // The backfill records no letters (the tax table is not in this database): `null`.
+    let texts: Vec<String> =
+        sqlx::query_scalar("SELECT payload_json FROM document_header_snapshots ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for text in &texts {
+        assert!(text.contains("\"letters\":null"), "{text}");
+        assert_eq!(
+            document_header_snapshots::parse(text).map(|h| h.letters),
+            Ok(None),
+            "{text}"
+        );
+    }
     assert_eq!(
         documents_without_header_snapshot(pool).await.unwrap(),
         vec![]
@@ -259,7 +275,7 @@ async fn a_second_row_with_the_same_content_is_harmless() {
     let pool = prro::db::open_pool(&path).await.expect("056 applies");
     let backfilled = pointers(&pool).await[0].1.expect("backfilled");
     // The backfilled text, re-spaced and with its keys in another order: the same content.
-    let other_text = r#"{ "v": 1, "vat_number": "123456789012", "test_mode": true, "tax_number": "12345678", "point_name": "Кіоск №1", "org_name": "ТОВ «ВИГАДАНА \"Лапка\"»", "address": "м. Умовне, вул. Вигадана, буд. 1" }"#;
+    let other_text = r#"{ "v": 1, "vat_number": "123456789012", "test_mode": true, "tax_number": "12345678", "point_name": "Кіоск №1", "org_name": "ТОВ «ВИГАДАНА \"Лапка\"»", "letters": null, "address": "м. Умовне, вул. Вигадана, буд. 1" }"#;
     assert_eq!(
         document_header_snapshots::parse(other_text),
         Ok(test_register()),
@@ -271,9 +287,10 @@ async fn a_second_row_with_the_same_content_is_harmless() {
         .execute(&pool)
         .await
         .unwrap();
+    // Pinned with no letters recorded: the backfilled row's very content.
     let pinned = with_immediate(&pool, |tx| {
         Box::pin(async move {
-            document_header_snapshots::pin_for_new_document_tx(tx, FN_TEST)
+            document_header_snapshots::pin_for_new_document_tx(tx, FN_TEST, None)
                 .await
                 .map_err(anyhow::Error::from)
         })
@@ -283,7 +300,7 @@ async fn a_second_row_with_the_same_content_is_harmless() {
     assert_ne!(pinned, backfilled, "another text, another row");
     let again = with_immediate(&pool, |tx| {
         Box::pin(async move {
-            document_header_snapshots::pin_for_new_document_tx(tx, FN_TEST)
+            document_header_snapshots::pin_for_new_document_tx(tx, FN_TEST, None)
                 .await
                 .map_err(anyhow::Error::from)
         })

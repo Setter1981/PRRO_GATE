@@ -3094,11 +3094,13 @@ async fn mint_session_end_prepared(
                 signing_config_snapshot_id: None,
             };
             // The header the END is issued under (migration 056), pinned in this envelope
-            // exactly as `stage_acquire` pins every other document's.
+            // exactly as `stage_acquire` pins every other document's — without tax letters:
+            // the drain has no secure database, and an END carries no tax rows.
             let header_snapshot_id =
                 crate::db::repositories::document_header_snapshots::pin_for_new_document_tx(
                     tx,
                     &fiscal_number_owned,
+                    None,
                 )
                 .await?;
             fiscal_documents::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id)

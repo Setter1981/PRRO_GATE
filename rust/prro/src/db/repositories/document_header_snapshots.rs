@@ -1,26 +1,30 @@
 //! The header an issued document was issued under (migration 056, PRRO_GATE-y1j.7; operator
 //! 2026-12-20: the name and the address as at the moment of issue): the business's name, the
 //! point's name and address, both tax numbers and the test mark — what the printed form's header
-//! shows and the signed bytes do not carry.
+//! shows and the signed bytes do not carry — and the register's tax letters (the signed bytes
+//! name a tax group by its number, the form prints its letter).
 //!
 //! * [`canonical_text`] — THE writer of the stored format (`payload_json`): one JSON object,
-//!   keys sorted, `{"address", "org_name", "point_name", "tax_number", "test_mode", "v": 1,
-//!   "vat_number"}`, each value as the register stores it (`null` when unset). The 056 backfill
-//!   builds the same object in SQL; its text need not be byte-equal — a second row with the same
-//!   content is harmless (deduplication is an economy, not an invariant: a document reads its own
-//!   row by id).
+//!   keys sorted, `{"address", "letters", "org_name", "point_name", "tax_number", "test_mode",
+//!   "v": 1, "vat_number"}`, each header value as the register stores it (`null` when unset);
+//!   `letters` is an object group number → letter of EVERY group of the register's tax table
+//!   (deactivated ones included), or `null` = not recorded. The 056 backfill builds the same
+//!   object in SQL with `"letters": null` (a main-database migration cannot read the secure tax
+//!   table); its text need not be byte-equal — a second row with the same content is harmless
+//!   (deduplication is an economy, not an invariant: a document reads its own row by id).
 //! * [`pin_for_new_document_tx`] — in the transaction that mints a `fiscal_documents` row: the
-//!   register's settings read in THAT transaction, the text built, the row inserted or found, its
-//!   id returned for the row's `header_snapshot_id`. Plain SQLite reads and writes — no network,
-//!   no crypto (invariant #1). Called by the two places that mint a document row:
-//!   `stage_acquire` (every ingress document, the lazy offline-session BEGIN and the never-left
-//!   re-issue included) and the drain's offline-session END. A minted document keeps its id for
-//!   ever: nothing re-pins it.
-//! * [`get`] — the print's read of a document's header.
-//!
-//! The tax letters are not part of it: the tax table is in the secure database, which neither
-//! the main write transaction nor a main-database migration can read
-//! (`print_view::FROM_CURRENT_SETTINGS`).
+//!   register's settings read in THAT transaction and the letters the caller read before it, the
+//!   text built, the row inserted or found, its id returned for the row's `header_snapshot_id`.
+//!   Plain SQLite reads and writes — no network, no crypto (invariant #1). Called by the two
+//!   places that mint a document row: `stage_acquire` (every ingress document, the lazy
+//!   offline-session BEGIN and the never-left re-issue included), with the letters of its one
+//!   pre-transaction read of the tax table (`runtime::tax_snapshot::
+//!   load_for_fn_driver_with_letters` — the same read the tax snapshot is built from), and the
+//!   drain's offline-session END, which has neither the secure database nor tax rows and records
+//!   none. A minted document keeps its id for ever: nothing re-pins it.
+//! * [`get`] — the print's read of a document's header and letters.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -47,6 +51,10 @@ pub struct DocumentHeader {
     pub tax_number: String,
     /// `fiscal_number_config.fiscal_mode = 'test'` — the test mark.
     pub test_mode: bool,
+    /// The register's tax letters by group number when the document was minted — every group
+    /// of its tax table, deactivated ones included (row 11 and the tax rows); `None` = not
+    /// recorded (the 056 backfill; the drain's offline-session END).
+    pub letters: Option<BTreeMap<i64, String>>,
 }
 
 /// A stored header and the register it belongs to (`document_header_snapshots.fn`).
@@ -78,6 +86,8 @@ pub enum HeaderSnapshotError {
 #[serde(deny_unknown_fields)]
 struct Stored {
     address: Option<String>,
+    /// Group number → letter (serde writes the numbers as keys, ascending), or `null`.
+    letters: Option<BTreeMap<i64, String>>,
     org_name: Option<String>,
     point_name: Option<String>,
     tax_number: String,
@@ -90,6 +100,7 @@ struct Stored {
 pub fn canonical_text(header: &DocumentHeader) -> String {
     serde_json::to_string(&Stored {
         address: header.address.clone(),
+        letters: header.letters.clone(),
         org_name: header.org_name.clone(),
         point_name: header.point_name.clone(),
         tax_number: header.tax_number.clone(),
@@ -97,7 +108,7 @@ pub fn canonical_text(header: &DocumentHeader) -> String {
         v: FORMAT_VERSION,
         vat_number: header.vat_number.clone(),
     })
-    .expect("a struct of strings and a bool serialises")
+    .expect("a struct of strings, a bool and a map of strings serialises")
 }
 
 /// Read a stored text (the Rust one or the 056 backfill's): version 1, no other key.
@@ -113,10 +124,12 @@ pub fn parse(text: &str) -> Result<DocumentHeader, String> {
         vat_number: s.vat_number,
         tax_number: s.tax_number,
         test_mode: s.test_mode,
+        letters: s.letters,
     })
 }
 
-/// The register's header as its settings hold it now, read inside the caller's transaction.
+/// The register's header as its settings hold it now, read inside the caller's transaction
+/// (`letters`: not recorded — the tax table is not in this database).
 pub async fn current_header_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
@@ -154,18 +167,22 @@ pub async fn current_header_tx(
         vat_number,
         tax_number,
         test_mode,
+        letters: None,
     })
 }
 
-/// The id of the snapshot of `fiscal_number`'s CURRENT header — inserted, or found when the
-/// register already has this text — for the document row the caller mints in this same
-/// transaction. Both statements are keyed by the register: two registers of one shop with the
-/// same header each get their own row.
+/// The id of the snapshot of `fiscal_number`'s CURRENT header with `letters` — the register's
+/// tax letters the caller read before this transaction (`None`: not recorded) — inserted, or
+/// found when the register already has this text, for the document row the caller mints in this
+/// same transaction. Both statements are keyed by the register: two registers of one shop with
+/// the same header each get their own row.
 pub async fn pin_for_new_document_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
+    letters: Option<&BTreeMap<i64, String>>,
 ) -> Result<i64, HeaderSnapshotError> {
-    let header = current_header_tx(tx, fiscal_number).await?;
+    let mut header = current_header_tx(tx, fiscal_number).await?;
+    header.letters = letters.cloned();
     let text = canonical_text(&header);
     sqlx::query("INSERT OR IGNORE INTO document_header_snapshots (fn, payload_json) VALUES (?, ?)")
         .bind(fiscal_number)
@@ -209,24 +226,39 @@ mod tests {
             vat_number: None,
             tax_number: "12345678".into(),
             test_mode: true,
+            letters: None,
         }
     }
 
-    /// The stored format, byte for byte: keys sorted, unset values `null`, text as is.
+    /// The stored format, byte for byte: keys sorted, unset values `null`, text as is; the
+    /// letters — when recorded — by group number ascending (numerically: 2 before 10).
     #[test]
     fn the_canonical_text_is_one_object_with_its_keys_sorted() {
         assert_eq!(
             canonical_text(&header()),
-            r#"{"address":"м. Умовне, вул. \"Лапки\", 1","org_name":"ТОВ «ВИГАДАНА»","point_name":null,"tax_number":"12345678","test_mode":true,"v":1,"vat_number":null}"#
+            r#"{"address":"м. Умовне, вул. \"Лапки\", 1","letters":null,"org_name":"ТОВ «ВИГАДАНА»","point_name":null,"tax_number":"12345678","test_mode":true,"v":1,"vat_number":null}"#
         );
         assert_eq!(parse(&canonical_text(&header())), Ok(header()));
+        let with_letters = DocumentHeader {
+            letters: Some(BTreeMap::from([
+                (10, "З".to_string()),
+                (1, "А".to_string()),
+                (2, "Б".to_string()),
+            ])),
+            ..header()
+        };
+        assert_eq!(
+            canonical_text(&with_letters),
+            r#"{"address":"м. Умовне, вул. \"Лапки\", 1","letters":{"1":"А","2":"Б","10":"З"},"org_name":"ТОВ «ВИГАДАНА»","point_name":null,"tax_number":"12345678","test_mode":true,"v":1,"vat_number":null}"#
+        );
+        assert_eq!(parse(&canonical_text(&with_letters)), Ok(with_letters));
     }
 
     #[test]
     fn a_text_of_another_version_or_with_another_key_is_not_read() {
         let other_version = canonical_text(&header()).replace("\"v\":1", "\"v\":2");
         assert!(parse(&other_version).unwrap_err().contains("version 2"));
-        let extra = canonical_text(&header()).replace("\"v\":1", "\"v\":1,\"letters\":{}");
+        let extra = canonical_text(&header()).replace("\"v\":1", "\"v\":1,\"logo\":{}");
         assert!(parse(&extra).is_err());
         assert!(parse("not json").is_err());
     }
