@@ -37,10 +37,10 @@ use crate::db::repositories::audit_log;
 use crate::runtime::bindings::{
     registry_channel, BindingsRegistry, RegistryHandle, RegistryPublisher,
 };
+use crate::runtime::ingress::fronts::ListenerFronts;
 use crate::runtime::ingress::inline_binding::production_write_path_live;
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
-use crate::runtime::ingress::fronts::ListenerFronts;
 use crate::runtime::ingress::server::{self, IngressState};
 use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
 use crate::runtime::registry_reload::{self, Reloader};

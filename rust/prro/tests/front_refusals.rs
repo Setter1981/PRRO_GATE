@@ -341,9 +341,11 @@ async fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> Option<
     let text = String::from_utf8_lossy(&out).into_owned();
     let (head, rest) = text.split_once("\r\n\r\n")?;
     let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
-    let retry_after = head
-        .lines()
-        .find_map(|l| l.to_ascii_lowercase().strip_prefix("retry-after:").map(|v| v.trim().to_string()));
+    let retry_after = head.lines().find_map(|l| {
+        l.to_ascii_lowercase()
+            .strip_prefix("retry-after:")
+            .map(|v| v.trim().to_string())
+    });
     Some(Answer {
         status,
         retry_after,
@@ -608,7 +610,9 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
     // ── round 2: the install changed nothing; this program serves again ──
     fronts.refuse(STARTING);
     // The stopped round let go of the database (the fronts hold none of its app).
-    let app = App::boot(stand.cfg.clone()).await.expect("the database is free again");
+    let app = App::boot(stand.cfg.clone())
+        .await
+        .expect("the database is free again");
     app.attach_listener_fronts(Arc::clone(&fronts));
     let registry = stand.registry(&app, &dps).await;
     assert_refuses_every_route(stand.addr(), &STARTING).await;
@@ -639,12 +643,18 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
         .await
         .unwrap();
         assert_eq!(replay.status, 200, "{replay:?}");
-        assert_eq!(replay.body["fiscal_id"], first.body["fiscal_id"], "a replay");
+        assert_eq!(
+            replay.body["fiscal_id"], first.body["fiscal_id"],
+            "a replay"
+        );
         let unknown = http(stand.addr_unknown(), "GET", "/v1/status/4000000002", "")
             .await
             .unwrap();
         assert_eq!(unknown.status, 503, "{unknown:?}");
-        assert_eq!(unknown.body["error_code"], "FN_NOT_PROVISIONED", "{unknown:?}");
+        assert_eq!(
+            unknown.body["error_code"], "FN_NOT_PROVISIONED",
+            "{unknown:?}"
+        );
         stop_tx.send(()).unwrap();
     };
     let (stopped, ()) = tokio::time::timeout(Duration::from_secs(60), async {

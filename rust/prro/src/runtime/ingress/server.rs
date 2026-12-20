@@ -958,7 +958,11 @@ fn into_axum_response(resp: IngressResponse) -> Response {
 }
 
 /// Build an adapter-level error envelope (mints a fresh `request_id`).
-pub(super) fn adapter_error(status: StatusCode, error_code: &str, error_message: String) -> Response {
+pub(super) fn adapter_error(
+    status: StatusCode,
+    error_code: &str,
+    error_message: String,
+) -> Response {
     let request_id = request_id_to_string(RequestId::new().as_bytes());
     let body = CanonicalErrorResponse {
         ok: false,

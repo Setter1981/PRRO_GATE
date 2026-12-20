@@ -105,10 +105,16 @@ async fn assert_refuses_every_route(addr: SocketAddr, code: &str, retry: &str) {
         assert_eq!(a.status, 503, "{method} {path}: {a:?}");
         assert_eq!(a.body["error_code"], code, "{method} {path}: {a:?}");
         assert!(
-            a.body["error_message"].as_str().is_some_and(|m| !m.is_empty()),
+            a.body["error_message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
             "{method} {path}: {a:?}"
         );
-        assert_eq!(a.retry_after.as_deref(), Some(retry), "{method} {path}: {a:?}");
+        assert_eq!(
+            a.retry_after.as_deref(),
+            Some(retry),
+            "{method} {path}: {a:?}"
+        );
     }
 }
 
@@ -243,7 +249,10 @@ async fn answers_until(addr: SocketAddr, status: u16, allowed: &[&str]) -> Answe
                 let code = a.body["error_code"].as_str().unwrap_or("-");
                 assert!(allowed.contains(&code), "{a:?}");
             }
-            None => assert!(!answered, "a connection was refused after the listener answered"),
+            None => assert!(
+                !answered,
+                "a connection was refused after the listener answered"
+            ),
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -291,7 +300,10 @@ async fn a_start_answers_starting_until_the_core_serves() {
         .await
         .unwrap();
     assert_eq!(unknown.status, 503, "{unknown:?}");
-    assert_eq!(unknown.body["error_code"], "FN_NOT_PROVISIONED", "{unknown:?}");
+    assert_eq!(
+        unknown.body["error_code"], "FN_NOT_PROVISIONED",
+        "{unknown:?}"
+    );
     assert_eq!(stand.inbox_rows().await, 0, "nothing refused was recorded");
     stop_tx.send(()).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(60), serving)
@@ -401,12 +413,24 @@ async fn an_install_refuses_every_route_and_an_abandoned_one_serves_again() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(refused.status, 503, "{refused:?}");
-    assert_eq!(refused.body["error_code"], "GATEWAY_UPDATING", "{refused:?}");
+    assert_eq!(
+        refused.body["error_code"], "GATEWAY_UPDATING",
+        "{refused:?}"
+    );
     assert_refuses_every_route(stand.addr(), "GATEWAY_UPDATING", "30").await;
     assert_refuses_every_route(stand.addr_unknown(), "GATEWAY_UPDATING", "30").await;
-    assert_eq!(stand.inbox_rows().await, rows, "nothing refused was recorded");
+    assert_eq!(
+        stand.inbox_rows().await,
+        rows,
+        "nothing refused was recorded"
+    );
     // The pre-flight is killed at its timeout; nothing was swapped; the same process serves.
-    let again = answers_until(stand.addr(), 200, &["GATEWAY_UPDATING", "GATEWAY_STARTING"]).await;
+    let again = answers_until(
+        stand.addr(),
+        200,
+        &["GATEWAY_UPDATING", "GATEWAY_STARTING"],
+    )
+    .await;
     assert_eq!(again.body["fiscal_number"], FN, "{again:?}");
     let state = prro::update::state::load(&prro::update::state::state_file_for(&stand.exe))
         .unwrap()

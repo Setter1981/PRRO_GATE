@@ -261,7 +261,12 @@ impl ListenerFronts {
         let mut waiting = Vec::with_capacity(bound.len());
         for (fiscal_number, addr, listener) in bound {
             let (slot, current) = watch::channel(None::<Router>);
-            let name = format!("ingress:rest:{}:{}:{}", fiscal_number, addr.ip(), addr.port());
+            let name = format!(
+                "ingress:rest:{}:{}:{}",
+                fiscal_number,
+                addr.ip(),
+                addr.port()
+            );
             let router = front_router(Arc::clone(&shared), current, fiscal_number.clone());
             waiting.push((listener, router, name.clone()));
             tracing::info!(

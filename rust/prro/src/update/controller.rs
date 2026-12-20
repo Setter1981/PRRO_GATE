@@ -4118,7 +4118,10 @@ mod tests {
         assert_eq!(shift.reason, "update");
         assert_eq!(shift.version.as_deref(), Some("9.0.0"));
         assert_eq!(shift.waits_for, WAITS_FOR_SHIFT);
-        assert!(chrono::DateTime::parse_from_rfc3339(&shift.since).is_ok(), "{shift:?}");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&shift.since).is_ok(),
+            "{shift:?}"
+        );
         assert_eq!(
             c.status().waiting,
             Some((
@@ -4135,11 +4138,15 @@ mod tests {
         };
         c.check_soon();
         let document = note_until(&mut rx, |n| {
-            n.as_ref().is_some_and(|n| n.waits_for == WAITS_FOR_DOCUMENT)
+            n.as_ref()
+                .is_some_and(|n| n.waits_for == WAITS_FOR_DOCUMENT)
         })
         .await
         .unwrap();
-        assert_eq!(document.since, shift.since, "it waits since it was first found waiting");
+        assert_eq!(
+            document.since, shift.since,
+            "it waits since it was first found waiting"
+        );
 
         // Quiet: the install is asked for, nothing waits any more.
         *lock(&probe.0) = Snapshot::default();
