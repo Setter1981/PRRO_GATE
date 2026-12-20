@@ -767,10 +767,14 @@ listen = "127.0.0.1:8445"
                 .expect("the wire"),
             cut: AtomicBool::new(false),
         });
-        let registry =
-            BindingsRegistry::build_from_db(app.db_secure(), app.db(), link.clone(), &FixtureLoader)
-                .await
-                .expect("registry");
+        let registry = BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            link.clone(),
+            &FixtureLoader,
+        )
+        .await
+        .expect("registry");
         let wp: Arc<dyn WritePathEntry> = Arc::new(
             InlineWritePath::new_with_clock(
                 app.clone(),
@@ -780,7 +784,18 @@ listen = "127.0.0.1:8445"
             .with_reachability(Arc::new(Up)),
         );
         let opened = wp
-            .fiscalize(&insert(app.db(), entry("SHIFT_OPEN", r#"{"opening_sum_kop":0}"#, "idem-hs-OPEN", None)).await)
+            .fiscalize(
+                &insert(
+                    app.db(),
+                    entry(
+                        "SHIFT_OPEN",
+                        r#"{"opening_sum_kop":0}"#,
+                        "idem-hs-OPEN",
+                        None,
+                    ),
+                )
+                .await,
+            )
             .await
             .expect("online SHIFT_OPEN");
         assert_eq!(opened.document_state, DocState::Ack);
@@ -882,7 +897,14 @@ listen = "127.0.0.1:8445"
         let converted = convert_to_signer_payload(&cmd, FN, pool, secure)
             .await
             .expect("converted");
-        let sale_entry = || entry("SELL", &converted.payload_json, "idem-hs-1", Some(TOTAL_KOP));
+        let sale_entry = || {
+            entry(
+                "SELL",
+                &converted.payload_json,
+                "idem-hs-1",
+                Some(TOTAL_KOP),
+            )
+        };
         let sale = insert(pool, sale_entry()).await;
 
         // The send never leaves: aborted, and the same request issued offline.
@@ -909,7 +931,11 @@ listen = "127.0.0.1:8445"
             "{docs:?}"
         );
         assert_eq!(docs[1].2, sale.request_id.to_vec(), "the original");
-        assert_eq!(docs[3].2, derived.to_vec(), "the re-issue, under the derived id");
+        assert_eq!(
+            docs[3].2,
+            derived.to_vec(),
+            "the re-issue, under the derived id"
+        );
         assert_eq!(
             documents_without_header_snapshot(pool).await.unwrap(),
             vec![]
@@ -944,7 +970,10 @@ listen = "127.0.0.1:8445"
         let before = print(&r, reissue).await;
         assert!(
             before.issued_offline
-                && before.lines.iter().any(|l| l.contains("ТОВ «ВИГАДАНА КРАМНИЦЯ»"))
+                && before
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("ТОВ «ВИГАДАНА КРАМНИЦЯ»"))
                 && before.lines.iter().any(|l| l.contains("ПДВ А=20.00%")),
             "{:#?}",
             before.lines
