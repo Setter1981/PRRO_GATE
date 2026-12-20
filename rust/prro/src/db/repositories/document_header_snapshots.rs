@@ -172,10 +172,7 @@ pub async fn pin_for_new_document_tx(
         .bind(&text)
         .execute(&mut **tx)
         .await?;
-    let id: i64 = sqlx::query_scalar(
-        "SELECT id FROM document_header_snapshots WHERE fn = ? AND payload_json = ?",
-    )
-    .bind(fiscal_number)
+    let id: i64 = sqlx::query_scalar("SELECT id FROM document_header_snapshots WHERE payload_json = ?")
     .bind(&text)
     .fetch_one(&mut **tx)
     .await?;

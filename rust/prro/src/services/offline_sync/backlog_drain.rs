@@ -3101,8 +3101,8 @@ async fn mint_session_end_prepared(
                     &fiscal_number_owned,
                 )
                 .await?;
-            let _ = header_snapshot_id;
-            fiscal_documents::insert_prepared_tx(tx, &new_doc).await?;
+            fiscal_documents::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id)
+                .await?;
             Ok(())
         })
     })
