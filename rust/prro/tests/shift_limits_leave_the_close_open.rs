@@ -1,12 +1,20 @@
-//! The time limits refuse a sale and a return only — the documents that let the cashier FINISH
-//! the shift are still accepted past them (deliberate: `inline::enforce_time_budgets` judges
-//! only SELL / RETURN; RULING 3.2 "the legal close is never blocked").
+//! The time limits leave the close open: past them the Z — what lets the cashier FINISH the
+//! shift — is still accepted (RULING 3.2 "the legal close is never blocked").
 //!
 //! - An ONLINE sale on a shift 24 h old is refused `SHIFT_DURATION_LIMIT_EXCEEDED` (row-less);
 //!   until now only the offline case was tested end to end.
-//! - After 24 h (online) a service cash-out and the Z are accepted.
-//! - After 168 h offline this month (offline) a service cash-out and the Z are accepted, while a
-//!   sale is refused `OFFLINE_MONTH_LIMIT_EXCEEDED`.
+//! - After 24 h (online) a service cash-out is refused and the Z is accepted.
+//! - After 168 h offline this month (offline) a service cash-out is refused, like a sale,
+//!   `OFFLINE_MONTH_LIMIT_EXCEEDED`, and the Z is accepted.
+//!
+//! Changed 2026-12-20 (operator's decision: after a time limit only the close passes —
+//! `inline::refused_past_a_time_limit`). Until then the limits refused a sale and a return only,
+//! and this file pinned a service cash-in / cash-out as still accepted past them. Those two tests
+//! (`after_24_hours_a_service_cash_out_is_still_accepted_online`,
+//! `after_168_hours_offline_a_service_cash_out_is_still_accepted`) named a claim no longer true;
+//! they are replaced, through the supersession registry, by the two `..._is_refused` tests below
+//! (the same setup, the opposite answer). The whole matrix — every document past each limit,
+//! online and offline, the lifted limits — is `after_a_time_limit_only_the_close_passes.rs`.
 //!
 //! Harness as `t3_time_budgets.rs` (frozen): a real `App`, the live production binding over a
 //! stub DPS that acknowledges the online documents in order, a fixed clock.
@@ -262,24 +270,36 @@ async fn an_online_sale_on_a_shift_24_hours_old_is_refused() {
     );
 }
 
+/// Replaces `after_24_hours_a_service_cash_out_is_still_accepted_online` (2026-12-20, the
+/// operator's decision: after a time limit only the close passes). The same shift, the same
+/// documents; now both are refused with the 24 h code and nothing is minted.
 #[tokio::test]
-async fn after_24_hours_a_service_cash_out_is_still_accepted_online() {
-    let (app, wp) = opened_shift(CLOCK_PAST_24H, &["DPS-OPEN", "DPS-IN", "DPS-OUT"]).await;
-    // Cash first (a service cash-in is not refused either), so the drawer covers the cash-out.
+async fn after_24_hours_a_service_cash_out_is_refused_online() {
+    let (app, wp) = opened_shift(CLOCK_PAST_24H, &["DPS-OPEN"]).await;
     let cash_in = drive(
         &*wp,
         app.db(),
         entry("SERVICE_IN", SERVICE_IN_PAYLOAD, "idem-lim-24-IN", None),
     )
     .await;
-    assert_eq!(state_of(&cash_in), Some(DocState::Ack), "{cash_in:?}");
+    assert_eq!(
+        refusal_code(&cash_in),
+        Some("SHIFT_DURATION_LIMIT_EXCEEDED"),
+        "{cash_in:?}"
+    );
     let cash_out = drive(
         &*wp,
         app.db(),
         entry("SERVICE_OUT", SERVICE_OUT_PAYLOAD, "idem-lim-24-OUT", None),
     )
     .await;
-    assert_eq!(state_of(&cash_out), Some(DocState::Ack), "{cash_out:?}");
+    assert_eq!(
+        refusal_code(&cash_out),
+        Some("SHIFT_DURATION_LIMIT_EXCEEDED"),
+        "{cash_out:?}"
+    );
+    assert_eq!(doc_count_by_type(app.db(), "SERVICE_IN").await, 0);
+    assert_eq!(doc_count_by_type(app.db(), "SERVICE_OUT").await, 0);
 }
 
 #[tokio::test]
@@ -351,8 +371,11 @@ async fn offline_past_the_month_limit() -> (App, Arc<dyn WritePathEntry>) {
     (app, wp)
 }
 
+/// Replaces `after_168_hours_offline_a_service_cash_out_is_still_accepted` (2026-12-20, the
+/// operator's decision: after a time limit only the close passes). The same register past the
+/// month; the cash-out is now refused like the sale, and draws no offline code.
 #[tokio::test]
-async fn after_168_hours_offline_a_service_cash_out_is_still_accepted() {
+async fn after_168_hours_offline_a_service_cash_out_is_refused() {
     let (app, wp) = offline_past_the_month_limit().await;
     let cash_out = drive(
         &*wp,
@@ -361,10 +384,20 @@ async fn after_168_hours_offline_a_service_cash_out_is_still_accepted() {
     )
     .await;
     assert_eq!(
-        state_of(&cash_out),
-        Some(DocState::OfflineLocalAck),
+        refusal_code(&cash_out),
+        Some("OFFLINE_MONTH_LIMIT_EXCEEDED"),
         "{cash_out:?}"
     );
+    assert_eq!(doc_count_by_type(app.db(), "SERVICE_OUT").await, 0);
+    let free: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes \
+         WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(free, 5, "no offline code drawn");
 }
 
 #[tokio::test]

@@ -111,8 +111,9 @@ pub fn attention(
         ShiftState::Error => reasons.push("SHIFT_ERROR"),
         _ => {}
     }
-    // The shift a sale can still be issued in has run 23 h or more: at 24 h a sale is refused
-    // (`SHIFT_DURATION_LIMIT_EXCEEDED`) and the automatic Z closes the shift. A warning only —
+    // The shift a sale can still be issued in has run 23 h or more: at 24 h every document but
+    // the close is refused (`SHIFT_DURATION_LIMIT_EXCEEDED`) and the automatic Z closes the
+    // shift. A warning only —
     // nothing is refused by it; it stays while the shift stays open.
     if matches!(
         shift_state,

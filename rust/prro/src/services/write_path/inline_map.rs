@@ -116,9 +116,12 @@ pub(crate) mod codes {
     /// sent.  RETRYABLE 503: the SAME op retries once the service answers again or the
     /// operator has made offline work possible.
     pub const DPS_UNREACHABLE: &str = "DPS_UNREACHABLE";
-    /// T3 (RULING 3.3) — a NEW ordinary fiscal op (SELL/RETURN) was refused
-    /// fail-closed PRE-MINT because a document-derived TIME budget is over its
-    /// legal limit AND that budget's enforcement toggle is ON:
+    /// T3 (RULING 3.3) — a NEW fiscal op was refused fail-closed PRE-MINT because a
+    /// document-derived TIME budget is over its legal limit AND that budget's
+    /// enforcement toggle is ON. Since 2026-12-20 (operator's decision) every document
+    /// is refused past a limit — a sale, a return, service cash in / out, the cash
+    /// advance to a card — except those that close the shift or carry the offline
+    /// session, and SHIFT_OPEN (`inline::refused_past_a_time_limit`):
     ///   - `SHIFT_DURATION_LIMIT_EXCEEDED` — the open shift has run ≥ 24h
     ///     (`now − SHIFT_OPEN.business_ts`).  Note the UNCONDITIONAL auto-Z
     ///     ticker also acts at this boundary regardless of the toggle
