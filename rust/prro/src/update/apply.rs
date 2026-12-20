@@ -177,10 +177,14 @@ fn base_state(layout: &Layout, staged: &Staged, from: Version) -> UpdateState {
         db_restored: false,
         last_result: None,
         updated_at: String::new(),
-        // An install that begins forgets a failed package: this is another package — or the
-        // same one, asked for once more by the operator (`check --retry-failed`); should this
-        // attempt fail too, it is remembered again.
-        failed_package: None,
+        // A failed package stays remembered until an install begins REPLACING the program (the
+        // swap clears it): an install the rules postpone, or one that ends before the swap, has
+        // not given it its one more attempt (review 2026-12-20) — the ordinary check still does
+        // not take it by itself. Should the attempt fail, it is remembered again.
+        failed_package: state::load(&layout.state_file())
+            .ok()
+            .flatten()
+            .and_then(|s| s.failed_package),
     }
 }
 
@@ -575,18 +579,31 @@ async fn install_locked(
     remove_db_copy(&copy_secure);
     let copied = std::fs::copy(&main_backup, &copy_main)
         .and_then(|_| std::fs::copy(&secure_backup, &copy_secure));
-    let verdict = match copied {
-        Err(e) => Err(format!("copying the backups for the pre-flight: {e}")),
-        Ok(_) => {
-            let (program, config) = (incoming.clone(), opts.config_path.clone());
-            let (db, sdb) = (copy_main.clone(), copy_secure.clone());
-            let (timeout, version) = (opts.preflight_timeout, release.version);
-            tokio::task::spawn_blocking(move || {
-                run_preflight_child(&program, &config, &db, &sdb, timeout, version)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("the pre-flight stopped: {e}")))
-        }
+    if let Err(e) = copied {
+        // Not the package's failure (review 2026-12-20): nothing was pre-flighted, so the
+        // package is kept and not remembered as failed — the next check tries again.
+        remove_db_copy(&copy_main);
+        remove_db_copy(&copy_secure);
+        let _ = std::fs::remove_file(&incoming);
+        return not_installed(
+            layout,
+            main,
+            st,
+            events::ABORTED,
+            Severity::Error,
+            format!("copying the backups for the pre-flight: {e}"),
+        )
+        .await;
+    }
+    let verdict = {
+        let (program, config) = (incoming.clone(), opts.config_path.clone());
+        let (db, sdb) = (copy_main.clone(), copy_secure.clone());
+        let (timeout, version) = (opts.preflight_timeout, release.version);
+        tokio::task::spawn_blocking(move || {
+            run_preflight_child(&program, &config, &db, &sdb, timeout, version)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the pre-flight stopped: {e}")))
     };
     remove_db_copy(&copy_main);
     remove_db_copy(&copy_secure);
@@ -635,6 +652,9 @@ async fn install_locked(
     // (d) The swap. From here on a state write that fails stops the install BEFORE the next
     // file operation (review S1): the files never get ahead of the state file.
     st.phase = Phase::Swapping;
+    // The program begins to be replaced: a failed package is forgotten — this is its one more
+    // attempt, or another package's install (a rollback remembers it again).
+    st.failed_package = None;
     if let Err(e) = state::store(&layout.state_file(), &st) {
         let _ = std::fs::remove_file(&incoming);
         return not_installed(
@@ -892,6 +912,12 @@ pub async fn on_start(
     let Some(mut st) = state::load(&path).map_err(|e| unreadable(&path, e))? else {
         return Ok(StartAction::Proceed);
     };
+    // An update or a rollback that did not finish never goes on over a missing or new
+    // database: the core's start would create an EMPTY ledger where a failed restore set the
+    // live one aside (review 2026-12-20).
+    if !st.phase.is_terminal() {
+        databases_present(&layout.db_path, &layout.secure_db_path)?;
+    }
     match st.phase {
         Phase::Confirmed | Phase::RolledBack | Phase::NotInstalled => Ok(StartAction::Proceed),
         Phase::RollbackRefused => Err(format!(
@@ -986,6 +1012,65 @@ async fn awaiting(
     Ok(StartAction::ConfirmAfterBoot)
 }
 
+/// After an update or a rollback that did not finish, the program never starts on a missing
+/// or new database (review 2026-12-20): the core's start creates one where none is (an EMPTY
+/// ledger), and a failed restore leaves the live database set aside as
+/// `<db>.before-restore-<stamp>` (never deleted by the program). A file of no bytes counts
+/// as missing — the core's start takes it for a new database too. `Err` names the database
+/// and what is set aside beside it; nothing was changed.
+pub fn databases_present(main: &Path, secure: &Path) -> Result<(), String> {
+    for (what, db) in [("main", main), ("secure", secure)] {
+        let there = std::fs::metadata(db).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if there {
+            continue;
+        }
+        let kept = set_aside_beside(db);
+        let kept = if kept.is_empty() {
+            "nothing is set aside beside it".to_string()
+        } else {
+            format!(
+                "set aside beside it (never deleted): {}",
+                kept.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(format!(
+            "the {what} database {} is not there (or is empty) while an update is not \
+             finished: the program does not start on a missing or new database — nothing was \
+             changed; {kept}. Put the right database back as {} (with its -wal / -shm, if \
+             any) and start again — see docs/operations/self-update.md",
+            db.display(),
+            db.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The files a restore set aside in place of `db` (`<db>.before-restore-<stamp>` and their
+/// `-wal` / `-shm`), sorted.
+fn set_aside_beside(db: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name()) else {
+        return Vec::new();
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = format!("{}.before-restore-", name.to_string_lossy());
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    kept.sort();
+    kept
+}
+
 /// Is a new program awaiting confirmation here?
 pub fn awaiting_confirmation(layout: &Layout) -> bool {
     matches!(
@@ -1037,8 +1122,9 @@ pub async fn confirm(layout: &Layout, pool: &SqlitePool) -> Result<bool, String>
 /// pre-update backup does not (more documents of a register, or a later number), the rollback
 /// is REFUSED — state `rollback_refused`, a CRITICAL audit row, and the program does not start
 /// until the operator decides. Restoring the backup over issued documents would break the
-/// chain with the tax service. (A live ledger that cannot be read at all — a start that failed
-/// on a damaged database — is rolled back: it is set aside, never deleted.)
+/// chain with the tax service. A live ledger whose facts cannot be read at all — a start that
+/// failed on a damaged database — is NOT rolled back either: a fact that cannot be compared
+/// refuses the rollback the same way (`rollback_refused`).
 pub async fn rollback(
     layout: &Layout,
     mut st: UpdateState,
@@ -1057,6 +1143,12 @@ pub async fn rollback(
     st.phase = Phase::RollingBack;
     st.last_result = Some(reason.to_string());
     state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
+    // Without `.previous` the rollback finishes only if the old program is in place already
+    // (put back by an interrupted rollback, or by hand) — never with the NEW program left over
+    // the old database and called rolled back (review 2026-12-20). Before the databases.
+    if !layout.previous().exists() {
+        old_program_in_place(layout, &st)?;
+    }
     if !st.db_restored {
         let (Some(main_backup), Some(secure_backup)) =
             (st.backup_main.clone(), st.backup_secure.clone())
@@ -1211,6 +1303,8 @@ pub async fn resolve(
             st.attempts
         ));
     }
+    // Either way the next start runs on the databases there are: never a missing or new one.
+    databases_present(&layout.db_path, &layout.secure_db_path)?;
     let from = st.phase;
     match how {
         Resolution::Retry => {
@@ -1363,6 +1457,36 @@ pub async fn facts_not_in_backup(
     let secure_diff = compare_facts("secure", secure.0, secure.1, SECURE_FACTS).await?;
     let all: Vec<String> = main_diff.into_iter().chain(secure_diff).collect();
     Ok((!all.is_empty()).then(|| all.join("; ")))
+}
+
+/// A rollback with no `.previous` to put back: `Ok` — the program in place is not the
+/// package (the old one is back already); `Err` — it is the new one, or cannot be told from
+/// it: what the operator must do. Nothing is changed here.
+fn old_program_in_place(layout: &Layout, st: &UpdateState) -> Result<(), String> {
+    let current = super::manifest::sha256_file(&layout.exe).map(|h| super::manifest::to_hex(&h));
+    let in_place = match (&current, &st.package_sha256) {
+        (Ok(current), Some(package)) if current != package => return Ok(()),
+        (Ok(_), Some(_)) => format!("is the new {} (the package)", st.to_version),
+        (Ok(_), None) => {
+            "cannot be told from the new one (no package hash in the state file)".into()
+        }
+        (Err(e), _) => format!("cannot be read ({e})"),
+    };
+    Err(format!(
+        "rollback: the previous program {} is not there and the program in place {} {in_place}: \
+         {} cannot be put back, so the rollback does not finish ({}). Put the program {} at {} \
+         and start again — the rollback finishes from where it is (docs/operations/self-update.md)",
+        layout.previous().display(),
+        layout.exe.display(),
+        st.from_version,
+        if st.db_restored {
+            "the databases are restored from the pre-update backup already"
+        } else {
+            "the databases are not touched"
+        },
+        st.from_version,
+        layout.previous().display(),
+    ))
 }
 
 fn put_previous_back(layout: &Layout) -> std::io::Result<()> {
@@ -1600,6 +1724,52 @@ mod tests {
         assert_eq!(
             state::load(&l.state_file()).unwrap().unwrap().phase,
             Phase::Confirmed
+        );
+    }
+
+    /// The refusal over a missing or empty database names exactly what a restore set aside
+    /// beside it — sorted, with its companions, never another database's or another file — or
+    /// says that nothing is; a database there with bytes in it passes.
+    #[test]
+    fn a_missing_database_is_refused_naming_what_is_set_aside_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |n: &str| dir.path().join(n).display().to_string();
+        let (main, secure) = (dir.path().join("main.db"), dir.path().join("secure.db"));
+        std::fs::write(&secure, b"x").unwrap();
+        let e = databases_present(&main, &secure).unwrap_err();
+        assert!(
+            e.contains(&format!("the main database {}", main.display()))
+                && e.contains("nothing is set aside beside it"),
+            "{e}"
+        );
+        for n in [
+            "main.db.before-restore-2",
+            "main.db.before-restore-1",
+            "main.db.before-restore-1-wal",
+            "secure.db.before-restore-1",
+            "other.db",
+        ] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        std::fs::write(&main, b"").unwrap();
+        let e = databases_present(&main, &secure).unwrap_err();
+        let at = |n: &str| {
+            e.find(&named(n))
+                .unwrap_or_else(|| panic!("{n} not in {e}"))
+        };
+        assert!(at("main.db.before-restore-1") < at("main.db.before-restore-1-wal"));
+        assert!(at("main.db.before-restore-1-wal") < at("main.db.before-restore-2"));
+        assert!(
+            !e.contains("secure.db.before-restore") && !e.contains("other.db"),
+            "{e}"
+        );
+        std::fs::write(&main, b"x").unwrap();
+        assert_eq!(databases_present(&main, &secure), Ok(()));
+        std::fs::remove_file(&secure).unwrap();
+        let e = databases_present(&main, &secure).unwrap_err();
+        assert!(
+            e.contains("the secure database") && e.contains(&named("secure.db.before-restore-1")),
+            "{e}"
         );
     }
 

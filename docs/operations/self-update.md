@@ -128,13 +128,18 @@ distinct keys. A test build takes a rehearsal root of throwaway keys from
 `PRRO_TEST_RELEASE_ROOT` (comma-separated 64-hex public keys) — the gateway's test build and
 the tool's read the same variable; it replaces the keys, never the threshold.
 
-**Refused** (logged, audited `UPDATE_REFUSED`, tried again at the next check): no key compiled
-in; a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that
+**Refused** (logged, audited `UPDATE_REFUSED` with the reason, tried again at the next check):
+a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that
 is not RFC 3339, or earlier than the `issued_at` of the last release this gateway went to
 install (a replayed old manifest — an EQUAL `issued_at` is accepted, so a hotfix must carry a
-later `issued_at` than the release it replaces); another `target`; a `version` not strictly newer than the
-running one (no downgrade, no reinstall); a running version below `min_from_version`; a
-downloaded package whose size or SHA-256 differs.
+later `issued_at` than the release it replaces); another `target`; a running version below
+`min_from_version`; a downloaded package whose SHA-256 differs (a longer one is read only up to
+the manifest's size, and so differs; a shorter one is a download that stopped — kept and
+resumed at the next check, not a refusal).
+
+**Not refusals of a release** (answered, not audited): no key compiled in — a build that never
+updates itself (`no release key is compiled into this program`, above); a `version` not
+strictly newer than the running one — `up to date` (no downgrade, no reinstall).
 
 **Not tried again** (logged at every check, audited `UPDATE_NOT_RETRIED` once — at the first
 refusal of that package in a run of the service): a release whose package (by its SHA-256)
@@ -142,11 +147,15 @@ refusal of that package in a run of the service): a release whose package (by it
 (`failed_package`, below); the check refuses it BEFORE anything is downloaded — no download,
 no stop of the service, no backup — with one line that names the release, the package, what
 happened and when, and how to try it once more. A release with **another package** (a new
-version, or the same version rebuilt) is taken as usual, and the install that begins forgets
-the failed one. To give the same package **exactly one more attempt**:
-`prro admin update check --retry-failed` (or the admin page's «Спробувати ще раз»): it is
-downloaded and staged once more and installed by the same rules; if that attempt fails too,
-it is remembered again. The ordinary `check` never retries it.
+version, or the same version rebuilt) is taken as usual, and the install that begins
+REPLACING the program (the swap) forgets the failed one. To give the same package **exactly
+one more attempt**: `prro admin update check --retry-failed` (or the admin page's «Спробувати
+ще раз»): it is downloaded and staged once more and installed by the same rules; if that
+attempt fails too, it is remembered again. The attempt is made only when its install begins
+replacing the program: an install the rules postpone (a normal release over a shift that
+opened meanwhile), or one that ends before the swap, keeps the package remembered — the
+staged release waits for a quiet moment while the service runs, but after a restart the
+ordinary check does not take the package by itself. The ordinary `check` never retries it.
 
 The source: a shipped build asks only `https://` addresses (plain `http://` only in a test
 build) and follows NO redirect; the manifest and its signature may take 30 s in all, the
@@ -194,6 +203,12 @@ action running. If it
 does not become quiet within `quiet_wait_secs`, the install is postponed to the next check —
 never forced. The operator cannot override it.
 
+An urgent release installs also while a register is offline with an open offline session and
+documents not yet delivered (`OFFLINE_LOCAL_ACK` is not in flight): they are in the database,
+the database is backed up, a rollback over new fiscal facts is refused, and the new program
+drains them when the link returns (pinned by
+`an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole`).
+
 ## The install
 
 1. **(a) quiesce** — the service stops through its ordinary graceful stop (invariant #9: the
@@ -238,6 +253,18 @@ never forced. The operator cannot override it.
    (`failed_package` — the old program's check does not take it again by itself), CRITICAL
    audit `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed`
    ever restores the old database.**
+   **Never over a missing database.** While an update or a rollback is not finished (any
+   phase but `confirmed`, `rolled_back`, `not_installed`), a start whose main or secure
+   database is missing or empty does not go on — the core's start would create an EMPTY
+   ledger in its place — and `resolve` refuses too; the refusal names what a restore set
+   aside beside it (`<db>.before-restore-<stamp>`, never deleted by the program): put the
+   right one back (with its `-wal` / `-shm`) and start again — an interrupted rollback is then
+   made again from the start. A restore copies the backup under a temporary name and renames
+   it into place, so one that fails half-way (no room) leaves no half database under the live
+   name. A rollback with no `<program>.previous` finishes only when the program in place is
+   not the new one (by its SHA-256 — the old one was put back already, or by hand); with the
+   new one in place it refuses and changes nothing more: put the old program at
+   `<program>.previous` and start again.
    **Last line of defence:** before restoring, the rollback compares, through columns every
    version has, the fiscal facts of the live databases with the backup's: per register the
    documents (number, state, tax-service number), the chain seed and the mode, the chain seed
@@ -272,7 +299,8 @@ database that a rollback sets aside; the state file is the durable record.
 `last_result`, `updated_at`; and, added after U1, `failed_package` — written only when there
 is one: `{package_sha256, version, why, detail, at}`, `why` being `preflight_failed` or
 `rolled_back`. It is set when a package fails its pre-flight or is rolled back, and cleared
-when the next install begins (another package, or the same one asked for once more). Every
+when an install begins replacing the program — the swap — (another package, or the same one
+asked for once more); an install postponed or ended before the swap keeps it. Every
 field of it is optional on reading and `why` is open text, so nothing in it can make the
 file unreadable. **An unreadable state file stops the start** (the program cannot
 know whether an update awaits confirmation): look at it, and either delete it (no update
@@ -311,7 +339,16 @@ its core on them as `serve` does before serving — the process lock beside the 
   hand-over it starts a detached helper of the program now in place, `prro service
   start-again --name <name>`, which waits until the service is stopped and starts it (the
   service manager's restart actions apply to crashes only). Needs nothing beyond the
-  LocalSystem account the service already runs as.
+  LocalSystem account the service already runs as. When the helper cannot be started, and
+  when a start awaiting the confirmation of an update finds the database busy (exit 75 —
+  "start me again"), the process ends WITHOUT reporting "stopped": the service manager takes
+  that as a failure and its restart actions (`prro service install`: after 60 s, 60 s, then
+  300 s; the count resets after a day without one) start the program in place again. A
+  service that REPORTS "stopped" is never started again by them, whatever its exit code. A
+  crash before the confirmation is brought back by the same actions; each start is one
+  attempt, so the rollback is made by the fourth start — some 7 minutes (60 + 60 + 300 s and
+  the starts) after the first crash. (A helper that starts but then cannot start the service
+  — it never saw it stop within 300 s — leaves it stopped: a known gap.)
 * **Console / scheduled task / logon autostart** (`prro serve`): `restart = "respawn"` (the
   default) starts the program now in place with the same arguments, then exits `0`.
 * **systemd or another service manager**: `restart = "exit"` exits with code **75**; the unit
@@ -401,7 +438,10 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   hand-over. The confirmation with the supervisor on is covered by the pieces (the supervisor
   calls `confirm_if_pending` before the boot reconciliation) and, with the supervisor off, by
   a real-process test.
-* `test-support` (which can inject a release key) is a compile error in an optimised build.
+* `test-support` (which can inject a release key) is a compile error in an optimised build. So
+  is its seam for the Windows smoke's rollback: while the file `PRRO_TEST_START_FAILS_FLAG`
+  names exists, a start awaiting confirmation fails as one attempt (`update::serve`; a source
+  pin shows a shipped build has no such read).
 
 ## Not in this slice
 

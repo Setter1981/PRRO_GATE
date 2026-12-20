@@ -11,8 +11,10 @@ name: windows-smoke
 # `prro.exe --help` with a main-thread stack overflow (fixed in rust/prro/build.rs).
 #
 # Then the self-update (scripts/windows/update-smoke.ps1, bd PRRO_GATE-h9h): a running gateway
-# takes a signed later version of itself, replaces its own prro.exe and comes back; a package
-# that fails the pre-flight changes nothing — as a console process and as a Windows service.
+# takes a signed later version of itself, replaces its own prro.exe and comes back; a new
+# program that passes the pre-flight but does not come up is rolled back (and not taken again
+# by itself); a pre-flight that hangs is killed; a package that fails the pre-flight changes
+# nothing — as a console process and as a Windows service.
 # No Windows machine had executed that code before; its first run found that an update could
 # never be installed there (the copied program was flushed through a read-only handle).
 #
@@ -51,8 +53,10 @@ jobs:
     # 40 for the gateway smokes; +30 for the update smoke: two more builds of the prro crate
     # alone (test-support adds no dependency feature, so the cached dependencies are reused)
     # and two runs of the script (each waits up to 3 min for the install, normally far less);
-    # +5 for prro-updater's tests (a small crate whose dependencies the gateway's build shares).
-    timeout-minutes: 75
+    # +5 for prro-updater's tests (a small crate whose dependencies the gateway's build shares);
+    # +15 for the update smoke's bad cases (a rollback through four starts, a retried install,
+    # a pre-flight that hangs until its timeout — in each of the two runs).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       # The kit's gateway setup and Windows checks, with fakes only (a fake WebCheck folder, a
@@ -109,10 +113,11 @@ jobs:
           $old = '{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value
           $new = '{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, ([int]$m.Groups[3].Value + 1)
           Write-Host "version N = $old, N+1 = $new, target = $target"
-          cargo build -p prro --bin prro --example update_sign --features test-support --locked
+          cargo build -p prro --bin prro --example update_sign --example update_sleeper --features test-support --locked
           if ($LASTEXITCODE -ne 0) { throw "the build of version $old failed" }
           Copy-Item target/debug/prro.exe (Join-Path $out 'prro-old.exe')
           Copy-Item target/debug/examples/update_sign.exe (Join-Path $out 'update_sign.exe')
+          Copy-Item target/debug/examples/update_sleeper.exe (Join-Path $out 'update_sleeper.exe')
           try {
             $bumped = $text.Remove($m.Index, $m.Length).Insert($m.Index, "version = `"$new`"")
             [IO.File]::WriteAllText((Join-Path $PWD $manifest), $bumped)
@@ -129,9 +134,9 @@ jobs:
           "PRRO_SMOKE_TARGET=$target" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Update smoke (console)
         shell: pwsh
-        run: ./scripts/windows/update-smoke.ps1 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET
+        run: ./scripts/windows/update-smoke.ps1 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -SleeperExe "$env:PRRO_SMOKE_BIN/update_sleeper.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET
       # Under the service manager (the hosted runner is an administrator). Its own ports: the
       # console run's loopback HTTP server may still hold its port in TIME_WAIT.
       - name: Update smoke (Windows service)
         shell: pwsh
-        run: ./scripts/windows/update-smoke.ps1 -Service -Port 18190 -HttpPort 18191 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET
+        run: ./scripts/windows/update-smoke.ps1 -Service -Port 18190 -HttpPort 18191 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -SleeperExe "$env:PRRO_SMOKE_BIN/update_sleeper.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET

@@ -124,9 +124,10 @@ pub struct UpdateState {
     /// When this state was written (UTC, RFC 3339).
     pub updated_at: String,
     /// ADDED after U1 (module docs): the package this gateway does not install again by
-    /// itself. Set when a package fails its pre-flight or is rolled back; cleared when the
-    /// next install begins (a release with another package — or this one, asked for once more
-    /// by the operator). Not written when absent.
+    /// itself. Set when a package fails its pre-flight or is rolled back; cleared when an
+    /// install begins REPLACING the program — the swap — (a release with another package, or
+    /// this one asked for once more by the operator); an install postponed or ended before the
+    /// swap keeps it. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_package: Option<FailedPackage>,
 }

@@ -1,2 +1,3 @@
+live-dps	prro	prro	update::restart::service_end_tests::the_service_ends_so_that_a_start_meant_to_come_back_does	false
 live-dps	prro	prro	update::restart::tests::respawn_reports_a_program_it_cannot_start	false
 live-dps	prro	prro	update::restart::tests::respawn_starts_the_program_with_the_same_arguments	false
