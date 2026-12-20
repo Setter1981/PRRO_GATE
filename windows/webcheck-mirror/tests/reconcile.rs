@@ -336,7 +336,7 @@ fn a_vat_that_differs_alone_is_one_differing_line_with_its_amounts() {
         ["25.00", "24.99", "-0.01"]
     );
     assert!(
-        report.ends_with("  Підсумок: DIFFERS (1 lines)\n"),
+        report.ends_with("  Підсумок: DIFFERS (1 line)\n"),
         "{report}"
     );
 }
