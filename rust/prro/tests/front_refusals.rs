@@ -293,22 +293,29 @@ listen_addr = "127.0.0.1"
         n
     }
 
-    async fn registry(&self, app: &App, gate: &Gate) -> Arc<BindingsRegistry> {
+    /// The bindings over `dps` — ONE tax service for every round: its latest check is the
+    /// gateway's own (a fresh stub would say another program issued since, and the register
+    /// would be blocked for re-adoption).
+    async fn registry(&self, app: &App, dps: &Arc<GatedDps>) -> Arc<BindingsRegistry> {
         Arc::new(
             BindingsRegistry::build_from_db(
                 app.db_secure(),
                 app.db(),
-                Arc::new(GatedDps {
-                    gate: gate.clone(),
-                    seq: AtomicUsize::new(0),
-                    last_sfn: Mutex::new(String::new()),
-                }) as Arc<dyn DpsChannel>,
+                Arc::clone(dps) as Arc<dyn DpsChannel>,
                 &FixtureLoader,
             )
             .await
             .unwrap(),
         )
     }
+}
+
+fn tax_service(gate: &Gate) -> Arc<GatedDps> {
+    Arc::new(GatedDps {
+        gate: gate.clone(),
+        seq: AtomicUsize::new(0),
+        last_sfn: Mutex::new(String::new()),
+    })
 }
 
 // ─── a raw HTTP/1.1 client ─────────────────────────────────────────────────
@@ -479,11 +486,12 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
     );
     fronts.open();
     let gate = Gate::new();
+    let dps = tax_service(&gate);
 
     // ── round 1 ──
     let app = App::boot(stand.cfg.clone()).await.expect("boot");
     app.attach_listener_fronts(Arc::clone(&fronts));
-    let registry = stand.registry(&app, &gate).await;
+    let registry = stand.registry(&app, &dps).await;
     // Before the core serves.
     assert_refuses_every_route(stand.addr(), &STARTING).await;
 
@@ -602,7 +610,7 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
     // The stopped round let go of the database (the fronts hold none of its app).
     let app = App::boot(stand.cfg.clone()).await.expect("the database is free again");
     app.attach_listener_fronts(Arc::clone(&fronts));
-    let registry = stand.registry(&app, &gate).await;
+    let registry = stand.registry(&app, &dps).await;
     assert_refuses_every_route(stand.addr(), &STARTING).await;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let owner = Arc::clone(&fronts);
@@ -667,9 +675,10 @@ async fn the_status_route_shows_a_pending_restart_only_while_one_is_published() 
     );
     fronts.open();
     let gate = Gate::new();
+    let dps = tax_service(&gate);
     let app = App::boot(stand.cfg.clone()).await.expect("boot");
     app.attach_listener_fronts(Arc::clone(&fronts));
-    let registry = stand.registry(&app, &gate).await;
+    let registry = stand.registry(&app, &dps).await;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let owner = Arc::clone(&fronts);
     let shutdown = async move {
