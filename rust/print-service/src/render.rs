@@ -1,13 +1,23 @@
-//! Laying a job out for one printer and turning it into ESC/POS bytes.
+//! Laying a job out for one printer, and turning the layout into ESC/POS bytes.
 //!
 //! This happens when the service ACCEPTS a job, so what the printer cannot print is refused
 //! before anything is queued: a character outside the printer's code page, a QR on a printer
 //! without QR, an invalid item. `cut` and `drawer` on a printer without them are skipped and
-//! reported. The queue holds the bytes this module returns.
+//! reported.
 //!
-//! Layout is in characters (every letter is one character; the code pages are single-byte):
-//! `text` is word-wrapped to the line (half the line for double width), `pair` puts its parts
-//! at the two edges, `rule` fills the line.
+//! Two steps, one layout:
+//!
+//! * **the layout** ([`layout`], [`Layout`]) — the job on the printer's character grid, the
+//!   same for every output method: `text` word-wrapped to the line (half the line for double
+//!   width), `pair` with its parts at the two edges, `rule` filling the line, the QR items, the
+//!   feeds, the cut and drawer the printer has, and the items it skipped. Every letter is one
+//!   character of the grid.
+//! * **the output** — [`render`] turns the layout into ESC/POS bytes (the methods that send the
+//!   printer's own commands; the code page is checked here, character by character); the drawing
+//!   plan of a Windows driver (`crate::plan`) draws the same layout on the driver's page.
+//!
+//! [`render`] lays out and encodes item by item, so the refusal names the first item that cannot
+//! be printed, whichever of the two steps refuses it.
 
 use crate::caps::Capabilities;
 use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
@@ -121,7 +131,7 @@ impl Refusal {
         }
     }
 
-    fn item(code: &'static str, index: usize, text: impl Into<String>) -> Refusal {
+    pub(crate) fn item(code: &'static str, index: usize, text: impl Into<String>) -> Refusal {
         Refusal {
             code,
             text: format!("item {index}: {}", text.into()),
@@ -141,112 +151,267 @@ pub struct Rendered {
 /// QR module sizes `GS ( k` accepts.
 const QR_SIZES: std::ops::RangeInclusive<u8> = 1..=16;
 
-/// Lay `items` out for a printer with `caps`. Every job starts with `ESC @` and the printer's
-/// code page.
+/// A job on the printer's character grid: what every output method prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The grid's width in characters (the printer's `chars_per_line`).
+    pub chars_per_line: u16,
+    pub blocks: Vec<Block>,
+    /// The items the printer cannot do and that were left out (`cut`, `drawer`).
+    pub skipped: Vec<SkippedItem>,
+}
+
+/// One item, laid out. `index` is the item's index in the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    /// Lines of the grid in one print mode: a `text` item (wrapped to the line, half the line
+    /// for double width; the alignment is applied when the line is printed), or a `pair` (its
+    /// lines are full-width, left-aligned, normal size).
+    Lines {
+        index: usize,
+        align: Align,
+        bold: bool,
+        size: Size,
+        lines: Vec<String>,
+    },
+    /// A `rule`: `line` is `ch` the grid's whole width.
+    Rule {
+        index: usize,
+        ch: char,
+        line: String,
+    },
+    /// A `qr` item: its data and module size (the item's, or the printer's default).
+    Qr {
+        index: usize,
+        data: String,
+        size: u8,
+    },
+    /// Paper feed, in lines.
+    Feed { lines: u8 },
+    /// A cut of a printer that has a cutter (`kind` is never `none`).
+    Cut { kind: Cut },
+    /// A drawer pulse of a printer that has a drawer.
+    Drawer,
+}
+
+/// Lay `items` out for a printer with `caps`, without a code page: the grid, as every method
+/// prints it. Invalid items are refused (with their index); the characters are not checked
+/// against a code page here — [`render`] does that for the methods that send bytes.
+pub fn layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
+    lay_out(items, caps, |_| Ok(()))
+}
+
+/// [`layout`], with `each` called on every block as soon as it is laid out: a refusal of `each`
+/// is the job's refusal, so an output step that refuses item by item names the first item it
+/// cannot print, before a later item's layout refusal.
+pub fn lay_out(
+    items: &[Item],
+    caps: &Capabilities,
+    mut each: impl FnMut(&Block) -> Result<(), Refusal>,
+) -> Result<Layout, Refusal> {
+    let mut blocks = Vec::with_capacity(items.len());
+    let mut skipped = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match lay_out_item(index, item, caps)? {
+            Some(block) => {
+                each(&block)?;
+                blocks.push(block);
+            }
+            None => skipped.push(SkippedItem {
+                index,
+                kind: item.kind().into(),
+            }),
+        }
+    }
+    Ok(Layout {
+        chars_per_line: caps.chars_per_line,
+        blocks,
+        skipped,
+    })
+}
+
+/// One item on the grid; `None`: the printer cannot do it and it is skipped (`cut`, `drawer`).
+fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option<Block>, Refusal> {
+    let full = usize::from(caps.chars_per_line);
+    let block = match item {
+        Item::Text {
+            text,
+            align,
+            bold,
+            size,
+        } => {
+            let width = match size {
+                Size::DoubleWidth | Size::Double => full / 2,
+                Size::Normal | Size::DoubleHeight => full,
+            };
+            Block::Lines {
+                index,
+                align: *align,
+                bold: *bold,
+                size: *size,
+                lines: text_lines(text, width),
+            }
+        }
+        Item::Pair { left, right, bold } => Block::Lines {
+            index,
+            align: Align::Left,
+            bold: *bold,
+            size: Size::Normal,
+            lines: pair_lines(left, right, full),
+        },
+        Item::Rule { ch } => {
+            let mut chars = ch.chars();
+            let c = match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => {
+                    return Err(Refusal::item(
+                        reason::BAD_ITEM,
+                        index,
+                        format!("rule.ch must be exactly one character, got {ch:?}"),
+                    ))
+                }
+            };
+            Block::Rule {
+                index,
+                ch: c,
+                line: c.to_string().repeat(full),
+            }
+        }
+        Item::Qr { data, size } => {
+            if caps.qr == Qr::None {
+                return Err(Refusal::item(
+                    reason::QR_NOT_SUPPORTED,
+                    index,
+                    "this printer has no QR (qr = none)",
+                ));
+            }
+            if data.is_empty() || data.len() > MAX_QR_DATA_BYTES {
+                return Err(Refusal::item(
+                    reason::BAD_ITEM,
+                    index,
+                    format!(
+                        "qr.data must be 1 to {MAX_QR_DATA_BYTES} bytes, got {}",
+                        data.len()
+                    ),
+                ));
+            }
+            let size = size.unwrap_or(caps.qr_size);
+            if !QR_SIZES.contains(&size) {
+                return Err(Refusal::item(
+                    reason::BAD_ITEM,
+                    index,
+                    format!("qr.size must be 1 to 16, got {size}"),
+                ));
+            }
+            Block::Qr {
+                index,
+                data: data.clone(),
+                size,
+            }
+        }
+        Item::Feed { lines } => Block::Feed { lines: *lines },
+        Item::Cut {} => match caps.cut {
+            Cut::None => return Ok(None),
+            kind => Block::Cut { kind },
+        },
+        Item::Drawer {} => {
+            if !caps.drawer {
+                return Ok(None);
+            }
+            Block::Drawer
+        }
+    };
+    Ok(Some(block))
+}
+
+/// Lay `items` out for a printer with `caps` and encode the layout as ESC/POS bytes. Every job
+/// starts with `ESC @` and the printer's code page.
 pub fn render(items: &[Item], caps: &Capabilities) -> Result<Rendered, Refusal> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&esc::INIT);
     out.extend_from_slice(&esc::code_page(caps.code_page_number));
-    let mut skipped = Vec::new();
-    let full = usize::from(caps.chars_per_line);
-    for (index, item) in items.iter().enumerate() {
-        match item {
-            Item::Text {
-                text,
-                align,
-                bold,
-                size,
-            } => {
-                let width = match size {
-                    Size::DoubleWidth | Size::Double => full / 2,
-                    Size::Normal | Size::DoubleHeight => full,
-                };
-                out.extend_from_slice(&esc::align(*align));
-                out.extend_from_slice(&esc::mode(*bold, *size));
-                for line in text_lines(text, width) {
-                    encode_into(&mut out, index, &line, caps)?;
-                    out.push(esc::LF);
-                }
-            }
-            Item::Pair { left, right, bold } => {
-                out.extend_from_slice(&esc::align(Align::Left));
-                out.extend_from_slice(&esc::mode(*bold, Size::Normal));
-                for line in pair_lines(left, right, full) {
-                    encode_into(&mut out, index, &line, caps)?;
-                    out.push(esc::LF);
-                }
-            }
-            Item::Rule { ch } => {
-                let mut chars = ch.chars();
-                let c = match (chars.next(), chars.next()) {
-                    (Some(c), None) => c,
-                    _ => {
-                        return Err(Refusal::item(
-                            reason::BAD_ITEM,
-                            index,
-                            format!("rule.ch must be exactly one character, got {ch:?}"),
-                        ))
-                    }
-                };
-                out.extend_from_slice(&esc::align(Align::Left));
-                out.extend_from_slice(&esc::mode(false, Size::Normal));
-                let line = c.to_string().repeat(full);
-                encode_into(&mut out, index, &line, caps)?;
-                out.push(esc::LF);
-            }
-            Item::Qr { data, size } => {
-                if caps.qr == Qr::None {
-                    return Err(Refusal::item(
-                        reason::QR_NOT_SUPPORTED,
-                        index,
-                        "this printer has no QR (qr = none)",
-                    ));
-                }
-                if data.is_empty() || data.len() > MAX_QR_DATA_BYTES {
-                    return Err(Refusal::item(
-                        reason::BAD_ITEM,
-                        index,
-                        format!(
-                            "qr.data must be 1 to {MAX_QR_DATA_BYTES} bytes, got {}",
-                            data.len()
-                        ),
-                    ));
-                }
-                let size = size.unwrap_or(caps.qr_size);
-                if !QR_SIZES.contains(&size) {
-                    return Err(Refusal::item(
-                        reason::BAD_ITEM,
-                        index,
-                        format!("qr.size must be 1 to 16, got {size}"),
-                    ));
-                }
-                out.extend_from_slice(&esc::align(Align::Center));
-                out.extend_from_slice(&esc::qr(data.as_bytes(), size));
-                out.extend_from_slice(&esc::align(Align::Left));
-            }
-            Item::Feed { lines } => out.extend_from_slice(&esc::feed(*lines)),
-            Item::Cut {} => match esc::cut(caps.cut) {
-                Some(bytes) => out.extend_from_slice(&bytes),
-                None => skipped.push(SkippedItem {
-                    index,
-                    kind: "cut".into(),
-                }),
-            },
-            Item::Drawer {} => {
-                if caps.drawer {
-                    out.extend_from_slice(&esc::DRAWER);
-                } else {
-                    skipped.push(SkippedItem {
-                        index,
-                        kind: "drawer".into(),
-                    });
-                }
-            }
-        }
-    }
+    let laid = lay_out(items, caps, |block| escpos_block(&mut out, block, caps))?;
     Ok(Rendered {
         bytes: out,
-        skipped,
+        skipped: laid.skipped,
+    })
+}
+
+/// One block as ESC/POS bytes: the print mode once per item, then its lines.
+fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result<(), Refusal> {
+    match block {
+        Block::Lines {
+            index,
+            align,
+            bold,
+            size,
+            lines,
+        } => {
+            out.extend_from_slice(&esc::align(*align));
+            out.extend_from_slice(&esc::mode(*bold, *size));
+            for line in lines {
+                encode_into(out, *index, line, caps)?;
+                out.push(esc::LF);
+            }
+        }
+        Block::Rule { index, line, .. } => {
+            out.extend_from_slice(&esc::align(Align::Left));
+            out.extend_from_slice(&esc::mode(false, Size::Normal));
+            encode_into(out, *index, line, caps)?;
+            out.push(esc::LF);
+        }
+        Block::Qr { data, size, .. } => {
+            out.extend_from_slice(&esc::align(Align::Center));
+            out.extend_from_slice(&esc::qr(data.as_bytes(), *size));
+            out.extend_from_slice(&esc::align(Align::Left));
+        }
+        Block::Feed { lines } => out.extend_from_slice(&esc::feed(*lines)),
+        Block::Cut { kind } => {
+            if let Some(bytes) = esc::cut(*kind) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Block::Drawer => out.extend_from_slice(&esc::DRAWER),
+    }
+    Ok(())
+}
+
+/// The text of a block, line by line, with the item it belongs to (`Lines` and `Rule`).
+fn block_text(block: &Block) -> Option<(usize, &[String])> {
+    match block {
+        Block::Lines { index, lines, .. } => Some((*index, lines)),
+        Block::Rule { index, line, .. } => Some((*index, std::slice::from_ref(line))),
+        Block::Qr { .. } | Block::Feed { .. } | Block::Cut { .. } | Block::Drawer => None,
+    }
+}
+
+/// The layout of a job for a printer whose Windows driver draws the page (`windows_driver`).
+/// Not limited to a code page — the driver draws any letter — but a control character (other
+/// than the `"\n"` that ends a line of `text`) is refused as for every printer, and so is a
+/// character beyond U+FFFF (an emoji, for one): it is two UTF-16 units to Windows and would not
+/// keep to the character grid. Same reason code as a character outside a code page.
+pub fn drawing_layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
+    lay_out(items, caps, |block| {
+        let Some((index, lines)) = block_text(block) else {
+            return Ok(());
+        };
+        for c in lines.iter().flat_map(|l| l.chars()) {
+            let why = if c.is_control() {
+                format!("U+{:04X} (a control character) cannot be printed", u32::from(c))
+            } else if u32::from(c) > 0xFFFF {
+                format!(
+                    "'{c}' (U+{:04X}) cannot be printed: the driver's character grid holds \
+                     characters up to U+FFFF",
+                    u32::from(c)
+                )
+            } else {
+                continue;
+            };
+            let mut r = Refusal::item(reason::CHAR_NOT_IN_CODE_PAGE, index, why);
+            r.character = Some(c);
+            return Err(r);
+        }
+        Ok(())
     })
 }
 

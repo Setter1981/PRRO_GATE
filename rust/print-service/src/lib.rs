@@ -22,6 +22,7 @@ pub mod caps;
 pub mod codepage;
 pub mod config;
 pub mod device;
+pub mod plan;
 pub mod printers;
 pub mod render;
 pub mod spooler;
