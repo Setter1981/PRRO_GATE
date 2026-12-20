@@ -32,7 +32,8 @@
     check does not take it; `check --retry-failed` takes it once more and, the flag file gone,
     it comes up;
   * a pre-flight that HANGS (update_sleeper.exe signed as a release; the gateway installed
-    before it read a short preflight_timeout_secs at its start) - killed, nothing changed;
+    before it read a short preflight_timeout_secs at its start) - killed, nothing changed; the
+    port answers 503 GATEWAY_UPDATING while it hangs and the real answer after;
   * a package that fails the pre-flight - nothing changed.
 
   NOT covered (known gap): the 300-second deadline of the start-again helper (`prro service
@@ -133,6 +134,37 @@ function Invoke-Prro([string[]]$Arguments) { return Invoke-Tool $exe $Arguments 
 
 function Get-Status {
     try { return Invoke-RestMethod -Uri $url -TimeoutSec 5 } catch { return $null }
+}
+# The status route's answer in one line: '200', or '<code> <error_code> <Retry-After>' for a
+# refusal (e.g. '503 GATEWAY_UPDATING 30'), or '' when nothing answered. A raw HTTP/1.1 GET
+# over a socket: the same on Windows PowerShell 5.1 and PowerShell 7 (whose web cmdlets throw
+# different exceptions for a 503).
+function Get-StatusAnswer {
+    $client = $null
+    $text = ''
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.ReceiveTimeout = 5000
+        $client.SendTimeout = 5000
+        $client.Connect('127.0.0.1', $Port)
+        $stream = $client.GetStream()
+        $request = [System.Text.Encoding]::ASCII.GetBytes("GET /v1/status/$FiscalNumber HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n")
+        $stream.Write($request, 0, $request.Length)
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+    } catch {
+        return ''
+    } finally {
+        if ($null -ne $client) { $client.Close() }
+    }
+    if ($text -notmatch '^HTTP/1\.\d (\d{3})') { return '' }
+    $code = $Matches[1]
+    if ($code -eq '200') { return '200' }
+    $machine = ''
+    if ($text -match '"error_code"\s*:\s*"([A-Z_]+)"') { $machine = $Matches[1] }
+    $after = ''
+    if ($text -match '(?im)^Retry-After:\s*(\d+)') { $after = $Matches[1] }
+    return ("$code $machine $after").Trim()
 }
 function Wait-Serving([int]$Seconds) {
     for ($i = 0; $i -lt ($Seconds * 2); $i++) {
@@ -406,6 +438,14 @@ try {
     Check 'update check takes the sleeping release (it is signed and newer)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
     Check 'update install is accepted for the sleeping release' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    # While the install runs (its pre-flight hangs for $HangTimeoutSecs s) the port stays bound
+    # and refuses with GATEWAY_UPDATING; the real answer comes back after (Wait-Settled).
+    $seen = ''
+    for ($i = 0; ($i -lt 60) -and ($seen -notmatch '^503 GATEWAY_UPDATING'); $i++) {
+        $seen = Get-StatusAnswer
+        if ($seen -notmatch '^503 GATEWAY_UPDATING') { Start-Sleep -Milliseconds 250 }
+    }
+    Check 'while the pre-flight hangs the port answers 503 GATEWAY_UPDATING, Retry-After 30' ($seen -eq '503 GATEWAY_UPDATING 30') "seen=$seen"
     $settled = Wait-Settled 'not_installed' $hangVersion
     Check 'after a pre-flight that hangs the service serves again' $settled ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
     $s = Get-State

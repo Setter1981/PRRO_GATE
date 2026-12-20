@@ -4066,4 +4066,108 @@ mod tests {
             .contains("no release key"));
         assert_eq!(refused_rows(&pool).await, Vec::<String>::new());
     }
+
+    // ─── slice G part 1: what the status route says of a release waiting for its moment ───
+
+    /// A probe the test changes while the loop looks.
+    struct Switchable(Mutex<Snapshot>);
+
+    #[async_trait::async_trait]
+    impl QuietProbe for Switchable {
+        async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+            Ok(lock(&self.0).clone())
+        }
+    }
+
+    /// Wait until the published note satisfies `ok`; return it.
+    async fn note_until(
+        rx: &mut watch::Receiver<Option<PendingRestart>>,
+        ok: impl Fn(&Option<PendingRestart>) -> bool,
+    ) -> Option<PendingRestart> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = rx.borrow_and_update().clone();
+                if ok(&now) {
+                    return now;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the note was never published")
+    }
+
+    /// The staged release waiting for its moment is published — version, since when, what it
+    /// waits for — and shown in `status`: a normal release over an open shift waits for the
+    /// shift; with only a document on its way it waits for the document (the same "since");
+    /// once its install is asked for, nothing waits.
+    #[tokio::test]
+    async fn a_waiting_release_is_published_with_what_it_waits_for() {
+        let (_dir, c) = controller(false);
+        let probe = Arc::new(Switchable(Mutex::new(open_shift())));
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(probe.clone(), pool);
+        let (tx, mut rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        c.set_staged(Some(staged(Urgency::Normal)));
+        let (stop, srx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(srx);
+
+        let shift = note_until(&mut rx, Option::is_some).await.unwrap();
+        assert_eq!(shift.reason, "update");
+        assert_eq!(shift.version.as_deref(), Some("9.0.0"));
+        assert_eq!(shift.waits_for, WAITS_FOR_SHIFT);
+        assert!(chrono::DateTime::parse_from_rfc3339(&shift.since).is_ok(), "{shift:?}");
+        assert_eq!(
+            c.status().waiting,
+            Some((
+                "9.0.0".to_string(),
+                shift.since.clone(),
+                WAITS_FOR_SHIFT.to_string()
+            ))
+        );
+
+        // The shift closed; a document is on its way: the loop waits for it, the same "since".
+        *lock(&probe.0) = Snapshot {
+            documents_in_flight: 1,
+            ..Snapshot::default()
+        };
+        c.check_soon();
+        let document = note_until(&mut rx, |n| {
+            n.as_ref().is_some_and(|n| n.waits_for == WAITS_FOR_DOCUMENT)
+        })
+        .await
+        .unwrap();
+        assert_eq!(document.since, shift.since, "it waits since it was first found waiting");
+
+        // Quiet: the install is asked for, nothing waits any more.
+        *lock(&probe.0) = Snapshot::default();
+        note_until(&mut rx, Option::is_none).await;
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("installed once quiet");
+        assert_eq!(c.status().waiting, None);
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The ban on: the staged release waits for the operator — so the status route says.
+    #[tokio::test]
+    async fn with_the_ban_on_the_waiting_release_waits_for_the_operator() {
+        let (_dir, c) = controller(false);
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
+        ban(&pool).await;
+        let (tx, mut rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, srx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(srx);
+        let note = note_until(&mut rx, Option::is_some).await.unwrap();
+        assert_eq!(note.waits_for, WAITS_FOR_OPERATOR_REQUEST);
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
 }

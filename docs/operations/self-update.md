@@ -209,11 +209,55 @@ the database is backed up, a rollback over new fiscal facts is refused, and the 
 drains them when the link returns (pinned by
 `an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole`).
 
+## What the cash-register program gets meanwhile
+
+The listeners (`[[listeners]]`, `rest_http`) are bound ONCE by the serving process — right
+after the start-up side of the update (step (f) below), before the core starts — and kept for
+the life of the process, across an install that changed nothing (`runtime::ingress::fronts`,
+`update::serve`). So the port answers from that moment on, never a refused connection:
+
+| when | every route (`POST /v1/ingress/:source`, `GET /v1/status/:fn`, `GET /v1/print/:fn`, any other) |
+|---|---|
+| from the bind until the core serves (migrations, boot reconciliation, the registers' fronts filled) | `503`, `error_code = GATEWAY_STARTING`, `Retry-After: 5`, «Програма запускається. Повторіть операцію за кілька секунд.» |
+| the core serves | the real answers; a register that is not provisioned: `503 FN_NOT_PROVISIONED`, as before |
+| an install was asked for: from BEFORE the core's stop, through the backup, the pre-flight and the swap, to this process's end | `503`, `error_code = GATEWAY_UPDATING`, `Retry-After: 30`, «Програма оновлюється. Повторіть операцію за хвилину.» |
+| the install ended before the swap (pre-flight failed, backup failed, the rules said no) | `GATEWAY_STARTING` while the core starts again, then the real answers |
+| between the old process's end and the new one's bind (1–2 s) | nothing answers (accepted) |
+
+The refusal is answered by the front alone: no pool, no write path, no inbox row — nothing was
+taken, so **the program repeats the same request with the same `idempotency_key`** after
+`Retry-After` and gets what the first request would have got (never a second document). The
+two codes and this rule are in the ingress contract (`rust/prro-ingress-contract`).
+
+The order of an install's stop: the front switches to `GATEWAY_UPDATING` FIRST, then the core
+stops through its ordinary graceful stop; a request the core was already answering (a document
+on its way to the tax service) finishes with its real answer — the core's stop waits until no
+request can reach it any more and none it was handed is still being answered, under the same
+shutdown grace as before (`ListenerFronts::quiesced`), and then for its write paths as always.
+No request sees a half-closed core: either its real answer or `GATEWAY_UPDATING`. A stop of the
+service (not an install) stops the listeners with the core, as before.
+
+`Retry-After: 30` for an install: on a pilot-sized ledger an install takes some ten to forty
+seconds (the stop, a `VACUUM INTO` of both databases, the new program's pre-flight on copies,
+the swap, the new start). `5` for a start: seconds.
+
+A listener the serving process could not bind before the start (a busy port, a config error)
+is left to the supervisor, which binds it as it always did and fails the start the same way —
+never a reason to roll a new program back before it even started. The M1-idle start
+(`[supervisor] enabled = false`) binds nothing, as before.
+
+**While a release waits for its moment** `GET /v1/status/:fn` says so (additive; `null` when
+none waits): `"pending_restart": {"reason": "update", "version": "0.2.5", "since":
+"2026-12-20T10:00:00Z", "waits_for": "shift_open" | "document_in_progress" | "operator"}` —
+"since" is the first look of this run that found that version waiting. The admin page's block
+«Оновлення програми» has the row «Чекає на момент встановлення» with the same.
+
 ## The install
 
-1. **(a) quiesce** — the service stops through its ordinary graceful stop (invariant #9: the
-   ingress stops taking requests, write paths and loops are joined under the shutdown grace);
-   the install takes the process lock and decides again over the ledger.
+1. **(a) quiesce** — the listeners' fronts answer `GATEWAY_UPDATING` from here on (above), then
+   the service stops through its ordinary graceful stop (invariant #9: a request it was
+   answering finishes, write paths and loops are joined under the shutdown grace); the install
+   takes the process lock and decides again over the ledger.
 2. **(b) backup** — both databases (`VACUUM INTO`, verified) into
    `<staging>/pre-update/pre-update-<version>-{main,secure}-….db`, after a free-space check.
    **Pruned:** where an update has just become terminal (`not_installed`, `confirmed`,
