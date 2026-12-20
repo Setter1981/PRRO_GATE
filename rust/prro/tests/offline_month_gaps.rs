@@ -352,21 +352,23 @@ async fn an_aborted_sessions_end_starts_the_gap() {
 #[tokio::test]
 async fn a_gap_across_the_month_boundary_counts_only_its_part_in_the_month() {
     let app = register_with_online_docs(&[]).await;
-    // The last session of June ends 22:00; the first of July starts 02:00.
+    // The last session of June ends 22:00; the first of July starts 02:00 — Kyiv time
+    // (re-based 2026-12-20: the month is the Kyiv calendar month, which starts at
+    // 2026-06-30T21:00Z; the times were UTC, split around 00:00Z).
     seed_closed(
         app.db(),
         FN,
-        ("2026-06-30T20:00:00Z", "2026-06-30T22:00:00Z"),
+        ("2026-06-30T17:00:00Z", "2026-06-30T19:00:00Z"),
     )
     .await;
     seed_closed(
         app.db(),
         FN,
-        ("2026-07-01T02:00:00Z", "2026-07-01T04:00:00Z"),
+        ("2026-06-30T23:00:00Z", "2026-07-01T01:00:00Z"),
     )
     .await;
 
-    // July: its session (2 h) and the gap's July part (00:00–02:00, 2 h).
+    // July: its session (2 h) and the gap's July part (00:00–02:00 Kyiv, 2 h).
     assert_eq!(month(app.db(), FN, NOW).await, 4 * H);
 }
 
