@@ -533,6 +533,16 @@ async fn a_staged_release_is_installed_at_the_start_before_the_first_request_is_
             && (code == "GATEWAY_STARTING" || code == "GATEWAY_UPDATING")),
         "never a real answer before the install: {seen:?}"
     );
+    // The old program never began a serving run — no loop, no front filled: its run marker
+    // (written where the serving run begins) is not there.
+    let pool = prro::db::open_pool_no_migrate(&stand.cfg.database.db_path)
+        .await
+        .unwrap();
+    let starts = prro::problems::store::meta_get(&pool, prro::problems::journal::META_STARTS)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(starts, None, "the old program began to serve");
 }
 
 /// The start serves and installs nothing — the old program stays — when a shift is open, the
