@@ -970,11 +970,11 @@ async fn the_release_deletes_only_a_new_row_and_records_it_once() {
     .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     let new_row = new_row.unwrap();
-    let id_hex: String = new_row
-        .request_id
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let id_hex: String = sqlx::query_scalar("SELECT lower(hex(?))")
+        .bind(&new_row.request_id[..])
+        .fetch_one(pool)
+        .await
+        .unwrap();
     let payload: Value = serde_json::from_str(&rows[0].2).unwrap();
     assert_eq!(
         (
