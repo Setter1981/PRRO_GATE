@@ -401,7 +401,10 @@ async fn an_install_refuses_every_route_and_an_abandoned_one_serves_again() {
     assert_eq!(installing.exit_code, 0, "{installing:?}");
     // From the request on: the real answer until the front switches, then the refusal — never
     // a refused connection, never a half-closed core.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // The switch comes at once — BEFORE the core's stop, not after it: a refusal put in force
+    // only once the core has stopped would leave the real router answering for the whole
+    // shutdown grace (the core's stop waits for a refusal or the listeners' end).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let refused = loop {
         let a = http(stand.addr(), "GET", &format!("/v1/status/{FN}"), "")
             .await
@@ -409,7 +412,10 @@ async fn an_install_refuses_every_route_and_an_abandoned_one_serves_again() {
         if a.status != 200 {
             break a;
         }
-        assert!(std::time::Instant::now() < deadline, "never switched");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the front did not switch to the refusal at once"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(refused.status, 503, "{refused:?}");

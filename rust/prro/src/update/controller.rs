@@ -4569,6 +4569,25 @@ mod tests {
         }
 
         async fn open_shift(&self) {
+            crate::db::repositories::fiscal_number_config::insert(
+                &self.pool,
+                &crate::db::repositories::fiscal_number_config::NewFnConfig {
+                    fiscal_number: "4000000001".into(),
+                    tax_number: "12345678".into(),
+                    vat_payer_inn: None,
+                    fiscal_mode: crate::db::models::enums::FiscalMode::Test,
+                    org_name: None,
+                    point_name: None,
+                    org_address: None,
+                    tsp_enabled: false,
+                    offline_enabled: true,
+                    national_check_enabled: false,
+                    min_offline_codes: 0,
+                    max_offline_codes: 0,
+                },
+            )
+            .await
+            .unwrap();
             sqlx::query(
                 "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, cash_balance_kop, \
                  opened_by_cashier_id) VALUES (?, '4000000001', 'OPENED', 'ONLINE', 0, 'c')",
