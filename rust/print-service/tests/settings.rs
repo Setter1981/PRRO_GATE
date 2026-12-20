@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
 use print_service::codepage::CodePage;
-use print_service::config::Target;
+use print_service::config::{Platform, Target};
 use print_service::Settings;
 
 const ONE_PRINTER: &str = r#"
@@ -15,8 +15,126 @@ address = "192.0.2.10:9100"
 base = "58mm"
 "#;
 
+/// The Windows example of docs/operations/print-service.md, kept in step with it.
+const WINDOWS_PRINTER: &str = r#"
+[[printer]]
+name = "front"
+method = "windows_raw"
+printer = "POS-80"
+base = "80mm"
+code_page = "cp1251"
+"#;
+
 fn refused(toml: &str) -> String {
     Settings::from_toml(toml).unwrap_err().0
+}
+
+/// The refusal a Windows build gives: what is refused there is refused for the entry itself,
+/// not for the platform.
+fn refused_on_windows(toml: &str) -> String {
+    Settings::from_toml_on(toml, Platform::Windows)
+        .unwrap_err()
+        .0
+}
+
+#[test]
+fn a_windows_raw_printer_is_named_by_its_windows_name_and_has_the_usual_capabilities() {
+    let s = Settings::from_toml_on(WINDOWS_PRINTER, Platform::Windows).unwrap();
+    let p = &s.printers[0];
+    assert_eq!(p.method, Method::WindowsRaw);
+    assert_eq!(p.target, Target::WindowsPrinter("POS-80".into()));
+    // The same capabilities as a network printer of that base and code page: the bytes that
+    // go through the Windows queue are the same bytes.
+    let tcp = WINDOWS_PRINTER.replace(
+        "method = \"windows_raw\"\nprinter = \"POS-80\"",
+        "method = \"escpos_tcp\"\naddress = \"192.0.2.10:9100\"",
+    );
+    let tcp = Settings::from_toml(&tcp).unwrap();
+    assert_eq!(p.caps, tcp.printers[0].caps);
+    assert_eq!(
+        (p.caps.chars_per_line, p.caps.code_page, p.caps.code_page_number),
+        (48, CodePage::Cp1251, 46)
+    );
+}
+
+#[test]
+fn windows_raw_works_only_on_windows() {
+    let t = Settings::from_toml_on(WINDOWS_PRINTER, Platform::Other("linux"))
+        .unwrap_err()
+        .0;
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("method \"windows_raw\" works only on Windows (this build is for linux)"),
+        "{t}"
+    );
+}
+
+/// This build, at start: a build for another platform refuses `windows_raw`.
+#[cfg(not(windows))]
+#[test]
+fn this_build_refuses_windows_raw_at_start() {
+    let t = refused(WINDOWS_PRINTER);
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    let want = format!(
+        "works only on Windows (this build is for {})",
+        std::env::consts::OS
+    );
+    assert!(t.contains(&want), "{t}");
+}
+
+/// This build, at start: the Windows build takes `windows_raw`.
+#[cfg(windows)]
+#[test]
+fn this_build_accepts_windows_raw_at_start() {
+    let s = Settings::from_toml(WINDOWS_PRINTER).unwrap();
+    assert_eq!(
+        s.printers[0].target,
+        Target::WindowsPrinter("POS-80".into())
+    );
+}
+
+#[test]
+fn the_printer_address_and_dir_keys_belong_to_their_methods() {
+    let t = refused_on_windows(&format!("{WINDOWS_PRINTER}address = \"192.0.2.10:9100\"\n"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("address is for method \"escpos_tcp\", not \"windows_raw\""),
+        "{t}"
+    );
+    let t = refused_on_windows(&format!("{WINDOWS_PRINTER}dir = \"/var/out\"\n"));
+    assert!(
+        t.contains("dir is for method \"file\", not \"windows_raw\""),
+        "{t}"
+    );
+    let t = refused_on_windows(&format!("{ONE_PRINTER}printer = \"POS-80\"\n"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("printer is for method \"windows_raw\", not \"escpos_tcp\""),
+        "{t}"
+    );
+    let file = "[[printer]]\nname = \"a\"\nmethod = \"file\"\ndir = \"/var/out\"\nbase = \"58mm\"\nprinter = \"POS-80\"\n";
+    let t = refused_on_windows(file);
+    assert!(t.contains("printer #1 (\"a\")"), "{t}");
+    assert!(
+        t.contains("printer is for method \"windows_raw\", not \"file\""),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_windows_raw_printer_needs_a_windows_name_that_is_not_empty() {
+    let t = refused_on_windows(&WINDOWS_PRINTER.replace("printer = \"POS-80\"\n", ""));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("needs printer = "), "{t}");
+    for empty in ["", "   "] {
+        let t = refused_on_windows(&WINDOWS_PRINTER.replace("\"POS-80\"", &format!("\"{empty}\"")));
+        assert!(t.contains("printer #1 (\"front\")"), "{empty:?}: {t}");
+        assert!(t.contains("is empty"), "{empty:?}: {t}");
+    }
+    // A NUL would cut the name short on its way to Windows.
+    let t = refused_on_windows(&WINDOWS_PRINTER.replace("\"POS-80\"", "\"POS\\u0000-80\""));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("control character"), "{t}");
 }
 
 #[test]
@@ -129,9 +247,16 @@ fn an_unknown_method_is_refused_naming_the_entry() {
 
 #[test]
 fn the_windows_method_is_not_in_this_version() {
-    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows"));
+    // The Windows driver drawing the page (windows_driver) is named and not in this version; the
+    // first version's unreleased plain "windows" is no method any more.
+    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
     assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("\"windows_driver\""), "{t}");
     assert!(t.contains("not in this version"), "{t}");
+    let t = refused_on_windows(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
+    assert!(t.contains("not in this version"), "{t}");
+    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows"));
+    assert!(t.contains("unknown method \"windows\""), "{t}");
 }
 
 #[test]

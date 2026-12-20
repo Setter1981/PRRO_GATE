@@ -60,7 +60,9 @@ async fn a_fresh_look_tells_ready_unreachable_and_unknown() {
     assert_eq!(v["name"], "up");
     assert_eq!(v["schema_version"], 1);
 
-    let (_, v) = svc.get("/v1/printers/down/status?wait_ms=2000").await;
+    // Windows answers a connect to a closed local port only after retrying for about two
+    // seconds; the wait leaves room for that.
+    let (_, v) = svc.get("/v1/printers/down/status?wait_ms=5000").await;
     assert_eq!(v["state"], "unreachable", "{v}");
     assert!(v["last_error"]
         .as_str()

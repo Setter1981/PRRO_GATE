@@ -17,7 +17,7 @@
 //!   call Windows (the guards' drops come later).
 
 use std::ffi::c_void;
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, size_of, size_of_val};
 use std::ptr;
 
 use print_contract::SystemPrinter;
@@ -341,7 +341,7 @@ fn filled(
 ) -> Result<Vec<u64>, SpoolError> {
     let mut buf: Vec<u64> = Vec::new();
     for _ in 0..4 {
-        let size = u32::try_from(buf.len() * size_of::<u64>())
+        let size = u32::try_from(size_of_val(buf.as_slice()))
             .map_err(|_| SpoolError::new(call, 0, "the answer is too big"))?;
         let at = if buf.is_empty() {
             ptr::null_mut()
@@ -371,7 +371,7 @@ fn filled(
 /// # Safety
 /// The call that filled `buf` was asked for exactly a `T` (its level) and succeeded.
 unsafe fn first<'b, T>(call: &'static str, buf: &'b [u64]) -> Result<&'b T, SpoolError> {
-    if buf.len() * size_of::<u64>() < size_of::<T>() {
+    if size_of_val(buf) < size_of::<T>() {
         return Err(SpoolError::new(
             call,
             0,
@@ -462,7 +462,7 @@ fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    if buf.len() * size_of::<u64>() < count * size_of::<PRINTER_INFO_2W>() {
+    if size_of_val(buf.as_slice()) < count * size_of::<PRINTER_INFO_2W>() {
         return Err(SpoolError::new(
             "EnumPrintersW",
             0,
