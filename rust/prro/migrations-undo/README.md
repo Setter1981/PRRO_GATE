@@ -1,18 +1,27 @@
-# Reverse scripts — the way back for the main database's structure
+# Reverse scripts — the way back for the databases' structure
 
 Every release has a way back (operator's decision, 2026-12-20). A migration changes the
-database's structure; its reverse script here puts the structure back, on the LIVE database,
+database's structure; its reverse script puts the structure back, on the LIVE database,
 keeping every document. The runner is `prro::db::migrations_undo::undo_for_target`; the rules
 below are what it — and the gate test — rely on.
 
+These rules are for BOTH chains:
+
+| chain | migrations | reverse scripts | floor | IRREVERSIBLE list |
+|---|---|---|---|---|
+| main database | `../migrations/` | this folder | `FLOOR_0_2_1` | `IRREVERSIBLE` |
+| secure database | `../migrations_secure/` | `../migrations_secure-undo/` | `FLOOR_SECURE_0_2_1` | `IRREVERSIBLE_SECURE` |
+
+(the constants are in `src/db/migrations_undo.rs`). "Here" below means the chain's
+reverse-script folder.
+
 ## Which migration needs one
 
-Every migration in `../migrations/` that is NOT in the 0.2.1 set (`FLOOR_0_2_1` in
-`src/db/migrations_undo.rs`) needs EITHER a reverse script here OR an entry in `IRREVERSIBLE`
-(same file) with the reason — never both, never neither. The test
-`migrations_undo::the_gate_passes_on_the_embedded_set` fails otherwise. The floor is a SET:
-a new migration that takes an unused number below the highest (049, 051, 053, …) is above
-the floor too.
+Every migration of a chain that is NOT in that chain's 0.2.1 set (its floor) needs EITHER a
+reverse script here OR an entry in the chain's IRREVERSIBLE list with the reason — never
+both, never neither. The test `migrations_undo::the_gate_passes_on_the_embedded_set` (both
+chains) fails otherwise. A floor is a SET: a new migration that takes an unused number below
+the highest (049, 051, 053, … in the main chain) is above the floor too.
 
 ## The file
 
@@ -27,7 +36,7 @@ the floor too.
 
 * Return the structure to EXACTLY what it was before the migration: tables, columns, indexes,
   triggers, views, CHECKs. The generic round-trip test (`migrations_undo::
-  every_reverse_script_above_the_floor_round_trips`) applies the migration on a database
+  every_reverse_script_above_the_floor_round_trips`, both chains) applies the migration on a database
   migrated just below it, runs the script, and compares the schema (comments, whitespace and
   the quotes SQLite's `RENAME` puts around a name do not count) and every table's rows.
 * A table the migration created goes away with its rows. A column the migration added goes
@@ -43,6 +52,6 @@ the floor too.
 
 A backfill into an old column, a changed state word, a rebuilt table that dropped something:
 the script reverses the data too, or the migration is IRREVERSIBLE. Say which, and why, in
-the script's FIRST comment (or as the `IRREVERSIBLE` entry's reason). An IRREVERSIBLE
+the script's FIRST comment (or as the IRREVERSIBLE entry's reason). An IRREVERSIBLE
 migration makes its release IRREVERSIBLE; such a release is published only on the operator's
 separate word.

@@ -1,6 +1,7 @@
-//! The way back for the database's structure, slice A1 (`prro::db::migrations_undo`): the gate
-//! over the embedded migrations, and the runner proven on MADE-UP migrations above the real set
-//! (no real migration is above the 0.2.1 floor yet).
+//! The way back for the databases' structure, slice A1 (`prro::db::migrations_undo`): the gate
+//! over both embedded chains (main and secure), and the runner proven on MADE-UP migrations
+//! above the real sets (no real migration is above either 0.2.1 floor yet). The secure chain's
+//! made-up migrations (9101, 9102) are at the end of the file.
 //!
 //! A "site" database is the 0.2.1 set applied with a register, a document and a meta row in it.
 //! The made-up migrations on top of it:
@@ -20,8 +21,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use prro::db::migrations_undo::{
-    gate, undo_for_target, GateViolation, UndoError, UndoOutcome, UndoSet, FLOOR_0_2_1,
+    floor_0_2_1, gate, undo_for_target, GateViolation, UndoError, UndoOutcome, UndoSet,
+    FLOOR_0_2_1, FLOOR_SECURE_0_2_1,
 };
+use prro::db::restore::DatabaseKind;
 use sqlx::migrate::{MigrateError, Migration, MigrationType, Migrator};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -164,10 +167,11 @@ fn floor() -> BTreeSet<i64> {
     FLOOR_0_2_1.iter().copied().collect()
 }
 
-fn floor_migrations(set: &UndoSet) -> Vec<Migration> {
+/// The migrations of `set` in `kind`'s 0.2.1 floor.
+fn floor_migrations(kind: DatabaseKind, set: &UndoSet) -> Vec<Migration> {
     set.migrations
         .iter()
-        .filter(|m| FLOOR_0_2_1.contains(&m.version))
+        .filter(|m| floor_0_2_1(kind).contains(&m.version))
         .cloned()
         .collect()
 }
@@ -218,15 +222,38 @@ async fn seed_site(pool: &SqlitePool) {
     }
 }
 
-/// A 0.2.1 database with a register, a document and a meta row in it.
-async fn site(dir: &tempfile::TempDir) -> (PathBuf, SqlitePool) {
+/// A made-up cashier in the secure database (nothing real: no key behind the path).
+async fn seed_secure(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO operators (operator_id, fiscal_number, name, key_path, key_pass_enc) \
+         VALUES ('1234567890', '4000000777', 'Made-up Cashier', '/nonexistent/key.dat', x'00ff')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed(kind: DatabaseKind, pool: &SqlitePool) {
+    match kind {
+        DatabaseKind::Main => seed_site(pool).await,
+        DatabaseKind::Secure => seed_secure(pool).await,
+    }
+}
+
+/// A 0.2.1 database of `kind` with made-up rows in it.
+async fn site_of(kind: DatabaseKind, dir: &tempfile::TempDir) -> (PathBuf, SqlitePool) {
     let path = dir.path().join("site.db");
     let pool = pool(&path).await;
-    migrate(&pool, floor_migrations(&UndoSet::embedded()))
+    migrate(&pool, floor_migrations(kind, &UndoSet::embedded_for(kind)))
         .await
         .unwrap();
-    seed_site(&pool).await;
+    seed(kind, &pool).await;
     (path, pool)
+}
+
+/// A 0.2.1 main database with a register, a document and a meta row in it.
+async fn site(dir: &tempfile::TempDir) -> (PathBuf, SqlitePool) {
+    site_of(DatabaseKind::Main, dir).await
 }
 
 /// `_sqlx_migrations`' versions in the order they were applied.
@@ -404,17 +431,38 @@ fn normalise_takes_out_only_what_carries_no_structure() {
 // ---------------------------------------------------------------------------------------------
 // The gate.
 
-/// The rule on the embedded set: a new migration above the 0.2.1 floor without a reverse script
-/// or an IRREVERSIBLE entry fails here.
+/// Both chains: (kind, its migrations folder, its reverse-script folder).
+const CHAINS: [(DatabaseKind, &str, &str); 2] = [
+    (
+        DatabaseKind::Main,
+        "rust/prro/migrations",
+        "rust/prro/migrations-undo",
+    ),
+    (
+        DatabaseKind::Secure,
+        "rust/prro/migrations_secure",
+        "rust/prro/migrations_secure-undo",
+    ),
+];
+
+/// The rule on both embedded sets: a new migration above its chain's 0.2.1 floor without a
+/// reverse script or an IRREVERSIBLE entry fails here.
 #[test]
 fn the_gate_passes_on_the_embedded_set() {
-    if let Err(violations) = gate(&UndoSet::embedded(), FLOOR_0_2_1) {
-        let lines: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
-        panic!(
-            "the way back is incomplete (see rust/prro/migrations-undo/README.md):\n{}",
-            lines.join("\n")
-        );
+    for (kind, migrations, undo) in CHAINS {
+        let set = UndoSet::embedded_for(kind);
+        assert!(!set.migrations.is_empty(), "{kind:?}: the chain is embedded");
+        if let Err(violations) = gate(&set, floor_0_2_1(kind)) {
+            let lines: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
+            panic!(
+                "{kind:?}: the way back is incomplete for {migrations}/ (reverse scripts in \
+                 {undo}/, rules in rust/prro/migrations-undo/README.md):\n{}",
+                lines.join("\n")
+            );
+        }
     }
+    assert_eq!(floor_0_2_1(DatabaseKind::Main), FLOOR_0_2_1);
+    assert_eq!(floor_0_2_1(DatabaseKind::Secure), FLOOR_SECURE_0_2_1);
 }
 
 fn m(version: i64, name: &str) -> Migration {
@@ -687,7 +735,9 @@ async fn undo_of_several_runs_newest_first_and_the_0_2_1_program_accepts_the_res
     );
     assert_eq!(snapshot(&pool).await, at_floor);
     // The 0.2.1 program accepts the result and applies nothing.
-    migrate(&pool, floor_migrations(&set)).await.unwrap();
+    migrate(&pool, floor_migrations(DatabaseKind::Main, &set))
+        .await
+        .unwrap();
     assert_eq!(snapshot(&pool).await, at_floor);
     pool.close().await;
 }
@@ -1110,23 +1160,25 @@ async fn a_missing_database_is_refused_and_not_created() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The generic round trip: it bites the first real migration above the floor without anyone
-// remembering to write a test for it.
+// The generic round trip: it bites the first real migration above a floor without anyone
+// remembering to write a test for it. Both chains.
 
-/// Migration `v` of `set` applied and reversed on a site database migrated just below it — the
-/// floor plus every migration above it with a lower number, the state a site is in before `v`
-/// arrives: the schema and every table's rows are what they were, `_sqlx_migrations` lacks `v`,
-/// and the program just below accepts the file and applies nothing.
-async fn round_trip(set: &UndoSet, v: i64) {
+/// Migration `v` of `set` (`kind`'s chain) applied and reversed on a site database migrated just
+/// below it — the floor plus every migration above it with a lower number, the state a site is
+/// in before `v` arrives: the schema and every table's rows are what they were,
+/// `_sqlx_migrations` lacks `v`, and the program just below accepts the file and applies
+/// nothing.
+async fn round_trip(kind: DatabaseKind, set: &UndoSet, v: i64) {
+    let floor = floor_0_2_1(kind);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("round_trip.db");
     let pool = pool(&path).await;
-    migrate(&pool, floor_migrations(set)).await.unwrap();
-    seed_site(&pool).await;
+    migrate(&pool, floor_migrations(kind, set)).await.unwrap();
+    seed(kind, &pool).await;
     let below: Vec<Migration> = set
         .migrations
         .iter()
-        .filter(|m| FLOOR_0_2_1.contains(&m.version) || m.version < v)
+        .filter(|m| floor.contains(&m.version) || m.version < v)
         .cloned()
         .collect();
     migrate(&pool, below.clone()).await.unwrap();
@@ -1135,54 +1187,60 @@ async fn round_trip(set: &UndoSet, v: i64) {
     with_v.extend(set.migrations.iter().filter(|m| m.version == v).cloned());
     with_v.sort_by_key(|m| m.version);
     migrate(&pool, with_v).await.unwrap();
-    assert!(applied(&pool).await.contains(&v), "migration {v} applied");
+    assert!(applied(&pool).await.contains(&v), "{kind:?} migration {v} applied");
 
     let outcome = undo_for_target(&path, &versions(&below), set)
         .await
-        .unwrap_or_else(|e| panic!("migration {v}: {e}"));
+        .unwrap_or_else(|e| panic!("{kind:?} migration {v}: {e}"));
     assert_eq!(
         outcome,
         UndoOutcome::Reversed {
             versions: vec![v],
             wal_checkpointed: true
         },
-        "migration {v}"
+        "{kind:?} migration {v}"
     );
     pretty_assertions::assert_eq!(
         snapshot(&pool).await,
         before,
-        "migration {v}: its reverse script does not give the structure and the rows back"
+        "{kind:?} migration {v}: its reverse script does not give the structure and the rows back"
     );
     migrate(&pool, below).await.unwrap();
-    assert_eq!(snapshot(&pool).await, before, "migration {v}");
+    assert_eq!(snapshot(&pool).await, before, "{kind:?} migration {v}");
     pool.close().await;
 }
 
-/// Round-trips every migration of `set` above the floor that has a reverse script (found here
-/// on its own, not through the gate); returns the versions covered.
-async fn round_trip_all(set: &UndoSet) -> Vec<i64> {
+/// Round-trips every migration of `set` above `kind`'s floor that has a reverse script (found
+/// here on its own, not through the gate); returns the versions covered.
+async fn round_trip_all(kind: DatabaseKind, set: &UndoSet) -> Vec<i64> {
     let mut covered = Vec::new();
     for m in &set.migrations {
         let has_script = set
             .scripts
             .iter()
             .any(|s| s.version == m.version && s.description == m.description);
-        if FLOOR_0_2_1.contains(&m.version) || !has_script {
+        if floor_0_2_1(kind).contains(&m.version) || !has_script {
             continue;
         }
-        round_trip(set, m.version).await;
+        round_trip(kind, set, m.version).await;
         covered.push(m.version);
     }
     covered
 }
 
-/// Every real reverse script above the floor. It covers nothing today — and must say so: the
-/// versions covered equal the versions the gate says must be covered (none == none today).
+/// Every real reverse script above its floor, in both chains. It covers nothing today — and
+/// must say so: per chain, the versions covered equal the versions the gate says must be
+/// covered (none == none today, in each).
 #[tokio::test]
 async fn every_reverse_script_above_the_floor_round_trips() {
-    let set = UndoSet::embedded();
-    let must = gate(&set, FLOOR_0_2_1).expect("the gate passes (its own test says why not)");
-    assert_eq!(round_trip_all(&set).await, must);
+    for (kind, ..) in CHAINS {
+        let set = UndoSet::embedded_for(kind);
+        let must = gate(&set, floor_0_2_1(kind))
+            .unwrap_or_else(|v| panic!("{kind:?}: the gate fails (its own test says why): {v:?}"));
+        let covered = round_trip_all(kind, &set).await;
+        assert_eq!(covered, must, "{kind:?}");
+        assert_eq!(covered.len(), must.len(), "{kind:?}: counts");
+    }
 }
 
 /// The same round trip on the made-up set, so the generic machinery is seen to work.
@@ -1191,5 +1249,113 @@ async fn the_round_trip_covers_the_made_up_migrations() {
     let set = made_up_set();
     let must = gate(&set, FLOOR_0_2_1).expect("the made-up set passes the gate");
     assert_eq!(must, vec![unused_number(), 9001, 9002, 9003]);
-    assert_eq!(round_trip_all(&set).await, must);
+    assert_eq!(round_trip_all(DatabaseKind::Main, &set).await, must);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The secure database's chain: the same runner, its own set and floor.
+
+const SECURE_COLUMN_UP: &str = "\
+ALTER TABLE operators ADD COLUMN undo_probe_note TEXT NOT NULL DEFAULT 'made up';
+CREATE INDEX ix_operators_undo_probe_note ON operators(undo_probe_note);
+";
+const SECURE_COLUMN_DOWN: &str = "\
+DROP INDEX ix_operators_undo_probe_note;
+ALTER TABLE operators DROP COLUMN undo_probe_note;
+";
+const SECURE_TABLE_UP: &str = "\
+CREATE TABLE undo_probe_secure (
+    id   INTEGER PRIMARY KEY,
+    note TEXT NOT NULL
+);
+INSERT INTO undo_probe_secure (id, note) VALUES (1, 'made up'), (2, 'also made up');
+";
+const SECURE_TABLE_DOWN: &str = "DROP TABLE undo_probe_secure;\n";
+
+/// The embedded secure set plus two made-up migrations above its floor (a column with values
+/// and an index on the real `operators` table; a new table with rows), each with its script.
+fn made_up_secure_set() -> UndoSet {
+    let mut set = UndoSet::embedded_for(DatabaseKind::Secure);
+    for (version, name, up, down) in [
+        (
+            9101,
+            "undo_probe_secure_column",
+            SECURE_COLUMN_UP,
+            SECURE_COLUMN_DOWN,
+        ),
+        (
+            9102,
+            "undo_probe_secure_table",
+            SECURE_TABLE_UP,
+            SECURE_TABLE_DOWN,
+        ),
+    ] {
+        set.migrations.push(migration(version, name, up));
+        set.scripts.push(migration(version, name, down));
+    }
+    set
+}
+
+fn secure_floor() -> BTreeSet<i64> {
+    FLOOR_SECURE_0_2_1.iter().copied().collect()
+}
+
+/// Today the gateway's own open of the SECURE database (`db::open_secure_pool`) refuses a file
+/// with a secure migration it does not know — the same `VersionMissing` as the main database;
+/// the runner reverses it with the secure set, and the 0.2.1 secure set accepts the result and
+/// applies nothing.
+#[tokio::test]
+async fn an_unknown_secure_migration_is_refused_today_and_reversed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool) = site_of(DatabaseKind::Secure, &dir).await;
+    let at_floor = snapshot(&pool).await;
+    let set = made_up_secure_set();
+    migrate(&pool, set.migrations.clone()).await.unwrap();
+    assert_eq!(
+        applied(&pool).await[FLOOR_SECURE_0_2_1.len()..],
+        [9101, 9102]
+    );
+    let refused = prro::db::open_secure_pool(&path).await.unwrap_err();
+    assert!(
+        matches!(
+            refused.downcast_ref::<MigrateError>(),
+            Some(MigrateError::VersionMissing(9101))
+        ),
+        "{refused:#}"
+    );
+    // The main set does not know the secure chain's migrations: refused, nothing changed.
+    let err = undo_for_target(&path, &secure_floor(), &UndoSet::embedded())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, UndoError::UnknownToThisProgram(_)),
+        "{err}"
+    );
+
+    let outcome = undo_for_target(&path, &secure_floor(), &set).await.unwrap();
+    assert_eq!(
+        outcome,
+        UndoOutcome::Reversed {
+            versions: vec![9102, 9101],
+            wal_checkpointed: true
+        }
+    );
+    assert_eq!(snapshot(&pool).await, at_floor);
+    migrate(
+        &pool,
+        floor_migrations(DatabaseKind::Secure, &UndoSet::embedded_for(DatabaseKind::Secure)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot(&pool).await, at_floor);
+    pool.close().await;
+}
+
+/// The generic round trip on the made-up secure set: the second chain is wired the same way.
+#[tokio::test]
+async fn the_round_trip_covers_the_made_up_secure_migrations() {
+    let set = made_up_secure_set();
+    let must = gate(&set, FLOOR_SECURE_0_2_1).expect("the made-up secure set passes the gate");
+    assert_eq!(must, vec![9101, 9102]);
+    assert_eq!(round_trip_all(DatabaseKind::Secure, &set).await, must);
 }

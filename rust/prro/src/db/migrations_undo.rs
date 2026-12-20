@@ -1,5 +1,5 @@
-//! The way back for the main database's STRUCTURE: a reverse script per migration, the gate
-//! that keeps every new migration covered, and the runner that applies the scripts (design
+//! The way back for the databases' STRUCTURE: a reverse script per migration, the gate that
+//! keeps every new migration covered, and the runner that applies the scripts (design
 //! `update-way-back.md`, mechanism 1; slice A1).
 //!
 //! The operator's rule (2026-12-20): every release has a way back. The reverse of a structure
@@ -7,24 +7,27 @@
 //! document stays. Once a document was issued under a new program, the backup taken before its
 //! install lacks documents the tax service holds — so the way back works on the LIVE database.
 //!
-//! * The reverse scripts: `rust/prro/migrations-undo/<version>_<name>.sql`, the same file name as
-//!   the migration each reverses, embedded at build time like the migrations (the same
-//!   `sqlx::migrate!` file-name rule). The folder's `README.md` holds the rules for whoever adds
-//!   a migration.
-//! * [`FLOOR_0_2_1`]: the migrations of release 0.2.1. No rollback goes below them, so they need
-//!   no reverse script.
-//! * [`IRREVERSIBLE`]: migrations above the floor that have no way back, each with its reason.
+//! Both chains, each with its own set ([`UndoSet::embedded_for`]): the main database
+//! (`migrations/`, reverse scripts in `migrations-undo/`) and the secure database
+//! (`migrations_secure/`, reverse scripts in `migrations_secure-undo/`).
+//!
+//! * The reverse scripts: `<version>_<name>.sql` in the chain's undo folder, the same file name
+//!   as the migration each reverses, embedded at build time like the migrations (the same
+//!   `sqlx::migrate!` file-name rule). `rust/prro/migrations-undo/README.md` holds the rules for
+//!   whoever adds a migration to either chain.
+//! * [`FLOOR_0_2_1`] / [`FLOOR_SECURE_0_2_1`]: each chain's migrations in release 0.2.1. No
+//!   rollback goes below them, so they need no reverse script.
+//! * [`IRREVERSIBLE`] / [`IRREVERSIBLE_SECURE`]: migrations above the floor that have no way
+//!   back, each with its reason — one list per chain, as the versions of the two chains are
+//!   separate numberings.
 //! * [`gate`]: every migration above the floor has a reverse script or an IRREVERSIBLE entry —
-//!   never both, never neither. A test runs it on the embedded set, so a new migration without
+//!   never both, never neither. A test runs it on both embedded sets, so a new migration without
 //!   either fails the suite.
-//! * [`undo_for_target`]: the runner.
+//! * [`undo_for_target`]: the runner — one for both: it is given the file and the set.
 //!
 //! Nothing in the running gateway calls the runner (slice A1): it is a database tool and knows
 //! nothing about updates. Its caller — the rollback after confirmation, a later slice — writes
 //! the log / audit line from what it returns.
-//!
-//! The main database only (`migrations/`). The secure database's chain (`migrations_secure/`)
-//! is not covered by this slice.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -38,8 +41,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteSynchronous};
 use sqlx::{Connection, Row};
 use thiserror::Error;
 
-/// The exact SET of migration versions shipped in release 0.2.1 — the first release that
-/// updates itself on a site, so the oldest program a rollback can return to.
+use super::restore::DatabaseKind;
+
+/// The exact SET of the main database's migration versions shipped in release 0.2.1 — the
+/// first release that updates itself on a site, so the oldest program a rollback can return to.
 ///
 /// Provenance: the repository at the commit of version 0.2.1 (`21d46d16`, "Version 0.2.1 for
 /// the gateway and the tools shipped with it", #586 — the version bump of
@@ -53,21 +58,46 @@ pub const FLOOR_0_2_1: &[i64] = &[
     47, 48, 50, 52, 54, 55,
 ];
 
-/// Migrations above the floor that have no way back: `(version, reason)`. Such a migration
-/// makes its release IRREVERSIBLE (published only on the operator's separate word). Empty today.
+/// The exact SET of the secure database's migration versions shipped in release 0.2.1.
+///
+/// Provenance: as for [`FLOOR_0_2_1`], at `21d46d16`:
+/// `git ls-tree --name-only 21d46d16 rust/prro/migrations_secure/` — `020_operators`,
+/// `021_w4_z0_config_tables`, `022_operators_primary_role`, `043_ui_credentials`,
+/// `047_operator_next_key`. Its own numbering: a free number of this chain (023, 044, …) taken
+/// later is above this floor.
+pub const FLOOR_SECURE_0_2_1: &[i64] = &[20, 21, 22, 43, 47];
+
+/// Main-database migrations above the floor that have no way back: `(version, reason)`. Such a
+/// migration makes its release IRREVERSIBLE (published only on the operator's separate word).
+/// Empty today.
 pub const IRREVERSIBLE: &[(i64, &str)] = &[];
+
+/// The same for the secure database's chain. Empty today.
+pub const IRREVERSIBLE_SECURE: &[(i64, &str)] = &[];
 
 /// This program's migrations (the same set `db::open_pool` applies).
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 /// The reverse scripts. Held as a `Migrator` only because that is how `sqlx::migrate!` embeds
-/// a folder; it is never run as one — [`UndoSet::embedded`] hands out the scripts alone.
+/// a folder; it is never run as one — [`UndoSet::embedded_for`] hands out the scripts alone.
 static REVERSE_SCRIPTS: Migrator = sqlx::migrate!("./migrations-undo");
+/// The secure database's migrations (the same set `db::open_secure_pool` applies).
+static SECURE_MIGRATIONS: Migrator = sqlx::migrate!("./migrations_secure");
+/// The secure chain's reverse scripts (never run as a `Migrator` either).
+static SECURE_REVERSE_SCRIPTS: Migrator = sqlx::migrate!("./migrations_secure-undo");
+
+/// The 0.2.1 floor of `kind`'s chain: [`FLOOR_0_2_1`] or [`FLOOR_SECURE_0_2_1`].
+pub fn floor_0_2_1(kind: DatabaseKind) -> &'static [i64] {
+    match kind {
+        DatabaseKind::Main => FLOOR_0_2_1,
+        DatabaseKind::Secure => FLOOR_SECURE_0_2_1,
+    }
+}
 
 /// The same wait as the gateway's pools (`db::open_pool`).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What the gate and the runner work from. The production value is [`UndoSet::embedded`];
-/// tests build their own (made-up migrations and scripts).
+/// What the gate and the runner work from. The production values are
+/// [`UndoSet::embedded_for`] each chain; tests build their own (made-up migrations and scripts).
 ///
 /// A reverse script is held as an sqlx [`Migration`] (the type `sqlx::migrate!` embeds a folder
 /// as): its `version` and `description` (the file name's part after the version, `_` read as a
@@ -83,12 +113,26 @@ pub struct UndoSet {
 }
 
 impl UndoSet {
-    /// The migrations, reverse scripts and IRREVERSIBLE list compiled into this program.
+    /// The main database's set: [`UndoSet::embedded_for`] `DatabaseKind::Main`.
     pub fn embedded() -> Self {
+        Self::embedded_for(DatabaseKind::Main)
+    }
+
+    /// The migrations, reverse scripts and IRREVERSIBLE list of `kind`'s chain compiled into
+    /// this program.
+    pub fn embedded_for(kind: DatabaseKind) -> Self {
+        let (migrations, scripts, irreversible) = match kind {
+            DatabaseKind::Main => (&MIGRATIONS, &REVERSE_SCRIPTS, IRREVERSIBLE),
+            DatabaseKind::Secure => (
+                &SECURE_MIGRATIONS,
+                &SECURE_REVERSE_SCRIPTS,
+                IRREVERSIBLE_SECURE,
+            ),
+        };
         Self {
-            migrations: MIGRATIONS.iter().cloned().collect(),
-            scripts: REVERSE_SCRIPTS.iter().cloned().collect(),
-            irreversible: IRREVERSIBLE
+            migrations: migrations.iter().cloned().collect(),
+            scripts: scripts.iter().cloned().collect(),
+            irreversible: irreversible
                 .iter()
                 .map(|(version, reason)| (*version, (*reason).to_string()))
                 .collect(),
@@ -123,12 +167,13 @@ fn file_name(version: i64, description: &str) -> String {
     format!("{version:03}_{}.sql", description.replace(' ', "_"))
 }
 
-/// One thing the gate found wrong. Each names the file.
+/// One thing the gate found wrong. Each names the file (in the chain's migrations folder, or in
+/// its undo folder for a reverse script).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GateViolation {
     #[error(
-        "migration {file} is above the floor and has neither a reverse script \
-         (migrations-undo/{file}) nor an IRREVERSIBLE entry"
+        "migration {file} is above the floor and has neither a reverse script of the same name \
+         nor an IRREVERSIBLE entry"
     )]
     Neither { version: i64, file: String },
     #[error(
@@ -137,13 +182,13 @@ pub enum GateViolation {
     )]
     Both { version: i64, file: String },
     #[error(
-        "reverse script migrations-undo/{file} is for a migration of the floor — no rollback \
-         goes below the floor"
+        "reverse script {file} is for a migration of the floor — no rollback goes below the \
+         floor"
     )]
     ScriptForFloorMigration { version: i64, file: String },
-    #[error("reverse script migrations-undo/{file} has no migration of version {version}")]
+    #[error("reverse script {file} has no migration of version {version}")]
     ScriptWithoutMigration { version: i64, file: String },
-    #[error("reverse script migrations-undo/{script} is not named like its migration {migration}")]
+    #[error("reverse script {script} is not named like its migration {migration}")]
     ScriptNameDiffers {
         version: i64,
         script: String,
@@ -312,7 +357,9 @@ fn sqlite(step: &'static str) -> impl FnOnce(sqlx::Error) -> UndoError {
 /// must return no row and `PRAGMA integrity_check` must say `ok`; then `COMMIT`. Any error
 /// before the commit rolls the transaction back: the file is as it was. A commit hook refuses
 /// every commit but the runner's own, so a `COMMIT` a script should not hold fails the undo
-/// instead of committing half of it.
+/// instead of committing half of it. `integrity_check` reads the whole file inside that write
+/// transaction, and how long it takes on a large ledger is NOT measured: the caller (a later
+/// slice) must measure it before relying on it.
 ///
 /// "Newest" is the migration applied last — the order `_sqlx_migrations`' rows were written
 /// in. Within one install that is the descending version (sqlx applies in ascending order);
