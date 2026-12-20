@@ -175,6 +175,18 @@ What a gateway with the new reporting changes once it is installed on a PC:
   the status, the reason, the report's `seq`, the install id's first 8 characters and, for a
   body that is JSON but not a report this collector reads, the reader's own words (which field,
   where): `journalctl -u prro-collector | grep 'report refused'`.
+- **The WebCheck mirror's counters survive its restarts.** A mirror with this change keeps its
+  counters in its state folder and its heartbeat says `"counters_since": "install"`; the
+  gateway forwards the field as it is. For such a companion a day's figure is its last sample of
+  the day less its last sample before the day, ACROSS its runs (a restart mid-day loses
+  nothing; what it did after its last sample before the PC was switched off comes with the next
+  start's first sample, on that day); a figure lower than the one before means its counters
+  were reset — counted from zero, and the comparison says «лічильники скинуто». Companions
+  without the field keep the per-run rule. **Order of the upgrade: this collector first, then
+  the gateway, then the mirror** — an older collector or gateway reads a mirror's counters since
+  installation run by run and would count all of them again at every restart of the mirror.
+  The first heartbeat after the new mirror's first start counts from zero (no counters file
+  yet), so the upgrade itself counts nothing twice.
 
 ## 6. Daily reports and names
 

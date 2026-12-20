@@ -415,6 +415,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
                 ("not_mirrored".to_string(), 2),
             ]),
             last_errors: vec![],
+            // A mirror from before the counters kept since its installation.
+            counters_since: None,
         }],
         pc_clock: Some(c::PcClock {
             skew_ms: 350,

@@ -9,14 +9,22 @@
 //!
 //! A heartbeat that cannot be written never stops the mirror: the failure is counted
 //! (`heartbeat_writes_failed`) and the next write tries again.
+//!
+//! The counters survive a restart when they are kept in the state folder
+//! ([`Heartbeat::keep_counters_in`], [`COUNTERS_FILE`]): loaded at start, written WHOLE (a
+//! temporary file, then a rename) with every heartbeat and BEFORE it — a heartbeat never shows
+//! more than the file holds — so they count since the installation, not since this start; the
+//! heartbeat then says `"counters_since": "install"`. A missing or unreadable file is a start
+//! from zero, and what was found is said in the log. The current values (`spool_lines_pending`,
+//! `stopped`) are not carried over.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Version of the file's shape.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -31,6 +39,61 @@ pub const PRIVATE_KEPT: usize = 2000;
 /// How often the file is rewritten while the mirror runs — half the contract's 60 s, so one
 /// late write is not yet a missed one.
 pub const EVERY: Duration = Duration::from_secs(30);
+/// The file in the state folder the counters are kept in across restarts.
+pub const COUNTERS_FILE: &str = "webcheck-mirror.counters.json";
+/// The heartbeat's `counters_since` when the counters are kept: since the installation.
+pub const COUNTERS_SINCE_INSTALL: &str = "install";
+
+/// What the counters file held at start ([`Heartbeat::keep_counters_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountersFrom {
+    /// Read: the counters go on from it (how many counters it held).
+    Kept(usize),
+    /// None yet (the first start since the installation): from zero.
+    NoFile,
+    /// It could not be read, or it is damaged (why): from zero.
+    Unreadable(String),
+}
+
+impl CountersFrom {
+    /// The words for the log.
+    pub fn words(&self, path: &Path) -> String {
+        match self {
+            Self::Kept(n) => format!(
+                "counters since installation: {n} kept in {}",
+                path.display()
+            ),
+            Self::NoFile => format!(
+                "counters since installation: no {} yet, they start from zero",
+                path.display()
+            ),
+            Self::Unreadable(why) => format!(
+                "counters since installation: {} could not be read ({why}), they start from zero",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// The counters file beside the state file `state` (`--state`): in the state folder.
+pub fn counters_path(state: &Path) -> PathBuf {
+    state.with_file_name(COUNTERS_FILE)
+}
+
+/// The counters file as written.
+#[derive(Serialize, Deserialize)]
+struct CountersDocument {
+    schema_version: u32,
+    component: String,
+    updated_at: String,
+    counters: BTreeMap<String, u64>,
+}
+
+/// Where the counters are kept, and its temporary file.
+struct CountersFile {
+    path: PathBuf,
+    temporary: PathBuf,
+}
 
 /// The error kinds this component writes — a fixed set; the README lists them with meanings.
 pub mod kind {
@@ -148,6 +211,9 @@ pub mod counter {
     pub const STATE_WRITES_FAILED: &str = "state_writes_failed";
     pub const JOURNAL_WRITES_FAILED: &str = "journal_writes_failed";
     pub const HEARTBEAT_WRITES_FAILED: &str = "heartbeat_writes_failed";
+    /// Writes of the counters file ([`super::COUNTERS_FILE`]) that failed (each tried again with
+    /// the next heartbeat).
+    pub const COUNTERS_WRITES_FAILED: &str = "counters_writes_failed";
     /// Passes over the spool folder (one a second with `--follow`).
     pub const PASSES: &str = "passes";
     /// Closed shifts the mirror compared by itself (`auto_reconcile`), by verdict — each shift
@@ -310,6 +376,9 @@ struct Shared {
     /// Held while the file is written, so two writers never share the temporary file. Always
     /// taken BEFORE `inner`, never while holding it.
     file: Mutex<()>,
+    /// Where the counters are kept across restarts, once [`Heartbeat::keep_counters_in`] is
+    /// called; written under `file` too.
+    counters_file: OnceLock<CountersFile>,
 }
 
 /// The file as written.
@@ -321,6 +390,9 @@ struct Document<'a> {
     pid: u32,
     started_at: &'a str,
     updated_at: String,
+    /// `install` when the counters are kept across restarts; absent — since `started_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counters_since: Option<&'static str>,
     rss_bytes: Option<u64>,
     host: &'a Host,
     counters: &'a BTreeMap<String, u64>,
@@ -362,8 +434,68 @@ impl Heartbeat {
                     errors: VecDeque::new(),
                 }),
                 file: Mutex::new(()),
+                counters_file: OnceLock::new(),
             }),
         })
+    }
+
+    /// Keep the counters in `path` (a file in the state folder, [`COUNTERS_FILE`]) from now on:
+    /// load what it holds — every counter but the current values `spool_lines_pending` and
+    /// `stopped` — added to the counters so far, then write it with every heartbeat, before the
+    /// heartbeat. A missing or unreadable file is a start from zero; the answer says which, for
+    /// the log. Called once, before the first write.
+    pub fn keep_counters_in(&self, path: &Path) -> CountersFrom {
+        let from = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CountersFrom::NoFile,
+            Err(e) => CountersFrom::Unreadable(e.to_string()),
+            Ok(bytes) => match serde_json::from_slice::<CountersDocument>(&bytes) {
+                Err(e) => CountersFrom::Unreadable(e.to_string()),
+                Ok(kept) => {
+                    let mut inner = self.inner();
+                    let mut n = 0;
+                    for (name, value) in kept.counters {
+                        if name == counter::SPOOL_LINES_PENDING || name == counter::STOPPED {
+                            continue;
+                        }
+                        let v = inner.counters.entry(name).or_default();
+                        *v = v.saturating_add(value);
+                        n += 1;
+                    }
+                    CountersFrom::Kept(n)
+                }
+            },
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| COUNTERS_FILE.to_owned());
+        let _ = self.shared.counters_file.set(CountersFile {
+            path: path.to_path_buf(),
+            temporary: path.with_file_name(format!("{name}.{}.tmp", self.shared.pid)),
+        });
+        from
+    }
+
+    /// The counters file's bytes, when the counters are kept.
+    fn counters_bytes(&self, inner: &Inner) -> Option<Vec<u8>> {
+        self.shared.counters_file.get()?;
+        let document = CountersDocument {
+            schema_version: SCHEMA_VERSION,
+            component: COMPONENT.to_owned(),
+            updated_at: rfc3339_utc(SystemTime::now()),
+            counters: inner.counters.clone(),
+        };
+        Some(serde_json::to_vec(&document).expect("plain strings and numbers"))
+    }
+
+    /// Write the counters file (when kept); whether it failed.
+    fn write_counters(&self, bytes: Option<Vec<u8>>) -> bool {
+        match (self.shared.counters_file.get(), bytes) {
+            (Some(file), Some(bytes)) => {
+                replace_atomically(&file.path, &file.temporary, &bytes).is_err()
+            }
+            _ => false,
+        }
     }
 
     /// The heartbeat file.
@@ -469,7 +601,8 @@ impl Heartbeat {
         let _ = self.write();
     }
 
-    /// Rewrite the file now. A failure is counted (`heartbeat_writes_failed`) and returned;
+    /// Rewrite the file now — the counters file first, when they are kept. A failure is counted
+    /// (`heartbeat_writes_failed`, `counters_writes_failed`) and the heartbeat's is returned;
     /// the caller is free to ignore it.
     pub fn write(&self) -> std::io::Result<()> {
         let _file = self
@@ -477,7 +610,13 @@ impl Heartbeat {
             .file
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let bytes = self.render(&self.inner());
+        let (counters, bytes) = {
+            let inner = self.inner();
+            (self.counters_bytes(&inner), self.render(&inner))
+        };
+        if self.write_counters(counters) {
+            self.add(counter::COUNTERS_WRITES_FAILED, 1);
+        }
         self.replace_file(&bytes)
     }
 
@@ -489,6 +628,11 @@ impl Heartbeat {
             pid: self.shared.pid,
             started_at: &self.shared.started_at,
             updated_at: rfc3339_utc(SystemTime::now()),
+            counters_since: self
+                .shared
+                .counters_file
+                .get()
+                .map(|_| COUNTERS_SINCE_INSTALL),
             rss_bytes: rss_bytes(),
             host: &self.shared.host,
             counters: &inner.counters,
@@ -556,6 +700,14 @@ impl Heartbeat {
             return;
         };
         push_error(&mut inner, kind::PANIC, &text);
+        // The counters as far as they got, kept first (the process may end with this panic).
+        if self.write_counters(self.counters_bytes(&inner)) {
+            let failed = inner
+                .counters
+                .entry(counter::COUNTERS_WRITES_FAILED.to_owned())
+                .or_default();
+            *failed = failed.saturating_add(1);
+        }
         let bytes = self.render(&inner);
         drop(inner);
         let _ = self.replace_file(&bytes);

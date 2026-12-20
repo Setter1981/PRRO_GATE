@@ -457,12 +457,17 @@ pub(crate) fn comparison_cells(k: &Comparison) -> Vec<String> {
         k.calls_forwarded
             .map(|n| n.to_string())
             .unwrap_or_else(|| "—".into()),
-        if k.trouble.is_empty() {
+        if k.trouble.is_empty() && k.counters_reset.is_empty() {
             "—".into()
         } else {
             k.trouble
                 .iter()
                 .map(|(c, t, n)| format!("{}: {} <span class=\"b y\">{n}</span>", esc(c), esc(t)))
+                .chain(
+                    k.counters_reset.iter().map(|c| {
+                        format!("{}: <span class=\"b y\">лічильники скинуто</span>", esc(c))
+                    }),
+                )
                 .collect::<Vec<_>>()
                 .join("<br>")
         },

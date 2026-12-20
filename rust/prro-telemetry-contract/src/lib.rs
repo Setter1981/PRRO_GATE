@@ -411,6 +411,11 @@ pub struct Companion {
     pub counters: BTreeMap<String, u64>,
     #[serde(default)]
     pub last_errors: Vec<CompanionError>,
+    /// The heartbeat's `counters_since`, as written (at most 32 characters): `install` — its
+    /// counters count since the companion was installed (they survive its restarts); absent —
+    /// since `started_at` (this run). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters_since: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +549,10 @@ pub struct Heartbeat {
     /// Optional: where the component runs (flat; every field optional and may be `null`).
     #[serde(default)]
     pub host: BTreeMap<String, Option<HostScalar>>,
+    /// Optional: since when `counters` count — `install` (kept across the component's
+    /// restarts); absent — since `started_at`. Forwarded as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters_since: Option<String>,
 }
 
 /// A scalar of a heartbeat's `host` object.
@@ -733,6 +742,43 @@ mod tests {
         }
         let read: OldProcess = serde_json::from_str(&text).unwrap();
         assert_eq!(read.telemetry_dropped, 2);
+    }
+
+    /// `counters_since` is additive in the heartbeat and in the companion line: absent from an
+    /// older writer (since the run's start), read as written from a newer one, no key when
+    /// absent; the reader of before reads a newer companion line.
+    #[test]
+    fn counters_since_is_additive_in_the_heartbeat_and_the_companion_line() {
+        let beat = r#"{"schema_version":1,"component":"x-mirror","version":"1","pid":1,
+            "started_at":"2026-12-11T08:00:00Z","updated_at":"2026-12-11T08:01:00Z""#;
+        let old: Heartbeat = serde_json::from_str(&format!("{beat}}}")).unwrap();
+        assert_eq!(old.counters_since, None);
+        let new: Heartbeat =
+            serde_json::from_str(&format!("{beat},\"counters_since\":\"install\"}}")).unwrap();
+        assert_eq!(new.counters_since.as_deref(), Some("install"));
+
+        let line = r#"{"component":"x-mirror","version":null,"pid":1,"started_at":null,
+            "updated_at":null,"stale":false,"state":"alive","rss_bytes":null"#;
+        let old: Companion = serde_json::from_str(&format!("{line}}}")).unwrap();
+        assert_eq!(old.counters_since, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("counters_since"));
+        let new = Companion {
+            counters_since: Some("install".into()),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Companion>(&text).unwrap(), new);
+
+        /// `Companion` before `counters_since` (the fields that tell a run).
+        #[derive(Deserialize)]
+        struct OldCompanion {
+            pid: Option<u32>,
+            started_at: Option<String>,
+        }
+        let read: OldCompanion = serde_json::from_str(&text).unwrap();
+        assert_eq!((read.pid, read.started_at), (Some(1), None));
     }
 
     #[test]

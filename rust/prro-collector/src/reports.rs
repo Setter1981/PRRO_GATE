@@ -36,7 +36,9 @@
 //! The comparison with the reference program ([`companion_day`], one implementation for the
 //! pages and both reports): per installation and day, every companion run's growth that day —
 //! its last figures of the day less its last figures of an earlier day, or less zero when the
-//! run was not seen on an earlier day (a companion's counters start at zero when it starts).
+//! run was not seen on an earlier day (a companion's counters start at zero when it starts) —
+//! where a companion whose counters count since its installation (`counters_since: install`)
+//! is ONE run across its restarts, and a figure lower than before is a reset.
 
 use std::collections::BTreeMap;
 
@@ -148,7 +150,24 @@ pub fn day_words(day: &str) -> String {
 
 // ------------------------------------------------------------------ companions' day figures
 
-/// Keep a companion's day counters for `day` (the shops' day), per run (`pid@started_at`):
+/// The run key of a companion whose counters count since its installation (its heartbeat's
+/// `counters_since` is `install`): one row per day across its runs.
+pub const SINCE_INSTALL_RUN: &str = "install";
+
+/// The run a companion's counters belong to: since its installation — one run across its
+/// restarts ([`SINCE_INSTALL_RUN`]) — or since this start (`pid@started_at`).
+pub fn counters_run(c: &Companion) -> String {
+    if c.counters_since.as_deref() == Some(SINCE_INSTALL_RUN) {
+        return SINCE_INSTALL_RUN.to_string();
+    }
+    format!(
+        "{}@{}",
+        c.pid.map(|p| p.to_string()).unwrap_or_default(),
+        c.started_at.as_deref().unwrap_or("")
+    )
+}
+
+/// Keep a companion's day counters for `day` (the shops' day), per run ([`counters_run`]):
 /// the first figures of the day stay, the last are replaced.
 pub async fn companion_counters_seen(
     conn: &mut SqliteConnection,
@@ -165,16 +184,14 @@ pub async fn companion_counters_seen(
     if counters.is_empty() {
         return Ok(());
     }
-    let run = format!(
-        "{}@{}",
-        c.pid.map(|p| p.to_string()).unwrap_or_default(),
-        c.started_at.as_deref().unwrap_or("")
-    );
+    let run = counters_run(c);
     let json = serde_json::to_string(&counters).unwrap_or_default();
+    // `started_at`: the run's (the newest run's, for one since the installation).
     sqlx::query(
         "INSERT INTO companion_counter_days (install_id, component, run, day, started_at, \
          first_json, last_json) VALUES (?,?,?,?,?,?,?) \
-         ON CONFLICT(install_id, component, run, day) DO UPDATE SET last_json = excluded.last_json",
+         ON CONFLICT(install_id, component, run, day) DO UPDATE SET last_json = excluded.last_json, \
+         started_at = excluded.started_at",
     )
     .bind(install_id)
     .bind(truncate(&c.component, 64))
@@ -193,14 +210,24 @@ pub async fn companion_counters_seen(
 pub struct CompanionDay {
     pub component: String,
     pub counts: BTreeMap<String, u64>,
+    /// Its counters since the installation were found lower than before: reset (its kept
+    /// counters were lost) — counted from zero.
+    pub counters_reset: bool,
 }
 
-/// Each companion's work on `day`, summed over its runs: for every run seen that day, its last
-/// figures of the day less its last figures of the latest earlier day it was seen on — or less
-/// ZERO when it was not seen on an earlier day (its counters start at zero when it starts: a
-/// run seen only once, after it finished, still counts all it did). A gauge
-/// ([`GAUGES`]) is the newest run's last value. A restart is a new run counted from zero —
-/// what the old run counted after its last report is lost with it.
+/// Each companion's work on `day`, summed over its runs ([`counters_run`]): for every run seen
+/// that day, its last figures of the day less its last figures of the latest earlier day it was
+/// seen on — or less ZERO when it was not seen on an earlier day. ONE rule, two kinds of run:
+/// * since this start (`pid@started_at`, the companions of before): its counters start at zero
+///   when it starts, so a run seen only once, after it finished, still counts all it did; a
+///   restart is a new run counted from zero — what the old run counted after its last report
+///   is lost with it;
+/// * since the installation ([`SINCE_INSTALL_RUN`]: its counters survive restarts): one run
+///   across its restarts, so what a run did after its last report is counted with the next
+///   run's first report; a figure LOWER than the one before means the counters were reset — it
+///   is counted from zero, and the day says «лічильники скинуто» ([`CompanionDay::counters_reset`]).
+///
+/// A gauge ([`GAUGES`]) is the newest run's last value.
 pub async fn companion_day(
     conn: &mut SqliteConnection,
     install_id: &str,
@@ -231,11 +258,13 @@ pub async fn companion_day(
         .fetch_optional(&mut *conn)
         .await?;
         let base = before.as_deref().map(parse).unwrap_or_default();
+        let since_install = run == SINCE_INSTALL_RUN;
         let entry = out
             .entry(component.clone())
             .or_insert_with(|| CompanionDay {
                 component: component.clone(),
                 counts: BTreeMap::new(),
+                counters_reset: false,
             });
         for (k, v) in parse(&last) {
             if GAUGES.contains(&k.as_str()) {
@@ -248,7 +277,14 @@ pub async fn companion_day(
                 }
                 continue;
             }
-            let grown = v.saturating_sub(*base.get(&k).unwrap_or(&0));
+            let was = *base.get(&k).unwrap_or(&0);
+            let grown = if since_install && v < was {
+                // Counted since the installation, and lower than before: reset — from zero.
+                entry.counters_reset = true;
+                v
+            } else {
+                v.saturating_sub(was)
+            };
             *entry.counts.entry(k).or_default() += grown;
         }
     }
@@ -283,6 +319,8 @@ pub struct Comparison {
     pub calls_forwarded: Option<u64>,
     /// (companion, counter, figure) of every trouble counter above zero.
     pub trouble: Vec<(String, String, u64)>,
+    /// The companions whose counters since the installation were reset that day.
+    pub counters_reset: Vec<String>,
 }
 
 fn by_code(days: &[CompanionDay], prefix: &str) -> Vec<(String, u64)> {
@@ -331,6 +369,11 @@ pub fn comparison(days: &[CompanionDay]) -> Comparison {
         shifts_not_compared: sum("shifts_not_compared"),
         calls_forwarded: has("calls_forwarded").then(|| sum("calls_forwarded")),
         trouble,
+        counters_reset: days
+            .iter()
+            .filter(|c| c.counters_reset)
+            .map(|c| c.component.clone())
+            .collect(),
     }
 }
 
@@ -1251,6 +1294,9 @@ fn companion_line(c: &CompanionDay) -> Option<String> {
                 .join(", ")
         ));
     }
+    if c.counters_reset {
+        parts.push("лічильники скинуто (рахуються від нуля)".to_string());
+    }
     (!parts.is_empty()).then(|| format!("  {}: {}", c.component, parts.join("; ")))
 }
 
@@ -1831,6 +1877,7 @@ mod tests {
         CompanionDay {
             component: component.into(),
             counts: counts.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            counters_reset: false,
         }
     }
 

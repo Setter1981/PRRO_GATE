@@ -2088,3 +2088,48 @@ fn the_reports_set_aside_keep_the_newest_20_and_go_with_the_consent() {
     queue::purge(q, None);
     assert!(aside().is_empty(), "consent off: all go");
 }
+
+// ── a companion's counters_since: forwarded as written ───────────────────────────────────────
+
+/// `counters_since` is a general field of any heartbeat: forwarded as written (cut at 32
+/// characters) whatever the component, read by no rule of the gateway; absent stays absent.
+#[test]
+fn a_heartbeats_counters_since_is_forwarded_as_written_for_any_companion() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "x".repeat(40);
+    for (component, since) in [
+        ("some-mirror", Some("install")),
+        ("another-companion", Some("since-the-big-bang")),
+        ("third-companion", Some(long.as_str())),
+        ("old-companion", None),
+    ] {
+        let field = since
+            .map(|s| format!(",\"counters_since\":\"{s}\""))
+            .unwrap_or_default();
+        std::fs::write(
+            dir.path().join(format!("{component}.heartbeat.json")),
+            format!(
+                r#"{{"schema_version":1,"component":"{component}","version":"1","pid":7,
+                    "started_at":"2026-12-09T08:00:00Z","updated_at":"2026-12-09T11:59:30Z",
+                    "counters":{{"match":3}}{field}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let seen: BTreeMap<String, Option<String>> = companions::read_all(dir.path(), at(12, 0, 0))
+        .into_iter()
+        .map(|s| match s {
+            companions::Seen::Ok { companion, .. } => {
+                (companion.component, companion.counters_since)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(seen["some-mirror"].as_deref(), Some("install"));
+    assert_eq!(
+        seen["another-companion"].as_deref(),
+        Some("since-the-big-bang")
+    );
+    assert_eq!(seen["third-companion"].as_deref(), Some(&long[..32]));
+    assert_eq!(seen["old-companion"], None);
+}

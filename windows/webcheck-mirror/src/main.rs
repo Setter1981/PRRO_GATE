@@ -390,6 +390,13 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
     };
     let heartbeat = Heartbeat::with_detail(dir, follow_options.detail)
         .map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?;
+    // The counters since installation, in the state folder. A first start says nothing on the
+    // console; a counters file that cannot be read says so (the counters start from zero).
+    let counters = heartbeat::counters_path(&settings.state);
+    let from = heartbeat.keep_counters_in(&counters);
+    if let heartbeat::CountersFrom::Unreadable(_) = from {
+        eprintln!("{}", from.words(&counters));
+    }
     let mut reconcile =
         reconciles.then(|| AutoReconcile::for_settings(&settings, Some(&heartbeat)));
     heartbeat.install_panic_hook();

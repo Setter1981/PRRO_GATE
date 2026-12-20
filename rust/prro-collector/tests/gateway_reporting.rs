@@ -1,6 +1,8 @@
 //! What the gateway and the mirror report, as the collector keeps and shows it: a problem's
 //! class from the newest gateway that raised it; the documents a register ended in a day, and
-//! its documents not in a final state.
+//! its documents not in a final state; its offline codes received and spent; a refused report
+//! in the log and the reports a gateway set aside; report numbers that went back after a
+//! restore; a mirror's counters since its installation beside an old mirror's per-run ones.
 
 mod common;
 
@@ -516,4 +518,102 @@ async fn a_database_of_schema_8_learns_the_last_period_end_from_the_raw_report()
         .await
         .unwrap();
     assert_eq!(events, 0);
+}
+
+/// A report at `at` (UTC) carrying the mirror's one heartbeat sample: run (`pid`, `started`),
+/// its `match` counter, its `counters_since`.
+fn sample(
+    id: &str,
+    seq: u64,
+    at: &str,
+    run: (u32, &str),
+    matched: u64,
+    since: Option<&str>,
+) -> c::Report {
+    let mut r = report(id, seq, "0.2.2");
+    r.period.to = at.into();
+    r.sent_at = at.into();
+    let mirror = c::Companion {
+        pid: Some(run.0),
+        started_at: Some(run.1.into()),
+        updated_at: Some(at.into()),
+        counters: std::collections::BTreeMap::from([("match".to_string(), matched)]),
+        counters_since: since.map(str::to_string),
+        ..r.companions[0].clone()
+    };
+    r.companions = vec![mirror];
+    r
+}
+
+async fn send_sample(h: &H, r: &c::Report) {
+    h.clock.set(t(&r.period.to) + chrono::Duration::minutes(1));
+    assert_eq!(h.report(r).await.status, StatusCode::OK);
+}
+
+/// The mirror's work on `day` (the shops' day): its `match` and whether it was reset.
+async fn mirror_day(h: &H, id: &str, day: &str) -> (u64, bool) {
+    let mut conn = h.st.pool.acquire().await.unwrap();
+    let days = prro_collector::reports::companion_day(&mut conn, id, day)
+        .await
+        .unwrap();
+    let d = days
+        .iter()
+        .find(|d| d.component == "webcheck-mirror")
+        .expect("the mirror's day");
+    (d.counts["match"], d.counters_reset)
+}
+
+/// A mirror whose counters count since its installation (`counters_since: install`): a day is
+/// its last sample of the day less its last sample before the day, across its runs — a restart
+/// mid-day loses nothing, and what a run did after its last sample (the shift's comparison just
+/// before the PC is switched off) comes with the next run's first sample; a figure lower than
+/// the one before is a reset, counted from zero and said. Beside it, a PC with a mirror of
+/// before keeps the per-run rule.
+#[tokio::test]
+async fn a_mirror_counting_since_installation_is_read_across_its_runs_beside_an_old_one() {
+    let h = harness("").await;
+    let install = Some("install");
+    let (a, b, c_, d) = (
+        (10, "2026-12-13T06:00:00Z"),
+        (11, "2026-12-14T06:00:00Z"),
+        (12, "2026-12-14T09:00:00Z"),
+        (13, "2026-12-15T06:00:00Z"),
+    );
+    // 13 Dec: run A, two samples; after its last one it counts 2 more and the PC goes off.
+    send_sample(&h, &sample(ID, 1, "2026-12-13T10:00:00Z", a, 5, install)).await;
+    send_sample(&h, &sample(ID, 2, "2026-12-13T19:00:00Z", a, 8, install)).await;
+    // 14 Dec: run B carries A's tail (10) and counts 1; a restart mid-day, run C counts 3.
+    send_sample(&h, &sample(ID, 3, "2026-12-14T07:00:00Z", b, 11, install)).await;
+    send_sample(&h, &sample(ID, 4, "2026-12-14T09:30:00Z", c_, 14, install)).await;
+    // 15 Dec: its kept counters were lost — run D starts from zero and counts 3.
+    send_sample(&h, &sample(ID, 5, "2026-12-15T07:00:00Z", d, 3, install)).await;
+
+    // The PC beside it, a mirror of before: per run, a restart mid-day.
+    let (x, y) = ((20, "2026-12-14T06:00:00Z"), (21, "2026-12-14T09:00:00Z"));
+    send_sample(&h, &sample(ID2, 1, "2026-12-14T07:00:00Z", x, 4, None)).await;
+    send_sample(&h, &sample(ID2, 2, "2026-12-14T09:30:00Z", y, 2, None)).await;
+
+    assert_eq!(mirror_day(&h, ID, "2026-12-13").await, (8, false));
+    assert_eq!(
+        mirror_day(&h, ID, "2026-12-14").await,
+        (6, false),
+        "14 − 8: A's tail, B's one, C's three — not 11 + 14 run by run"
+    );
+    assert_eq!(
+        mirror_day(&h, ID, "2026-12-15").await,
+        (3, true),
+        "lower than the 14 before: reset, from zero"
+    );
+    assert_eq!(
+        mirror_day(&h, ID2, "2026-12-14").await,
+        (6, false),
+        "the old mirror: 4 + 2, run by run"
+    );
+    // The PC's page on 15 Dec: today's comparison says the counters were reset.
+    h.clock.set(t("2026-12-15T08:00:00Z"));
+    let (cookie, _) = h.login().await;
+    let page = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    assert!(page.contains("лічильники скинуто"), "{page}");
+    let page = h.get(&format!("/install/{ID2}"), Some(&cookie)).await.body;
+    assert!(!page.contains("лічильники скинуто"));
 }

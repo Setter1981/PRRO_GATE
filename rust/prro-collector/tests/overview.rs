@@ -64,6 +64,7 @@ fn companion(component: &str, state: &str, counters: &[(&str, u64)]) -> c::Compa
         rss_bytes: None,
         counters: counters.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         last_errors: vec![],
+        counters_since: None,
     }
 }
 

@@ -42,6 +42,7 @@ fn mirror(pid: u32, started: &str, counters: &[(&str, u64)]) -> c::Companion {
         rss_bytes: None,
         counters: counters.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         last_errors: vec![],
+        counters_since: None,
     }
 }
 
