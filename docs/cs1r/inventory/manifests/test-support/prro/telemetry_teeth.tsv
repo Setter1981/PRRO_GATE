@@ -33,6 +33,7 @@ test-support	prro	prro::telemetry_teeth	consent_off_needs_no_address_and_only_a_
 test-support	prro	prro::telemetry_teeth	consent_on_before_the_process_started_counts_from_the_start	false
 test-support	prro	prro::telemetry_teeth	file_size_is_the_file_length	false
 test-support	prro	prro::telemetry_teeth	log_message_text_is_kept_only_while_consent_is_at_level_2	false
+test-support	prro	prro::telemetry_teeth	one_offline_code_count_alone_gives_the_register_its_line	false
 test-support	prro	prro::telemetry_teeth	only_crash_json_files_are_crash_records	false
 test-support	prro	prro::telemetry_teeth	only_crashes_after_the_last_reported_one_go_and_fatal_means_another_process	false
 test-support	prro	prro::telemetry_teeth	open_handles_counts_this_process_files	false
