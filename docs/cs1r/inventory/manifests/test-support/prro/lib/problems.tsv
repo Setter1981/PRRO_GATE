@@ -1,4 +1,5 @@
 test-support	prro	prro	problems::tests::a_build_commit_passes_only_as_a_short_alphanumeric_token	false
+test-support	prro	prro	problems::tests::a_release_that_waited_for_a_closed_shift_is_an_operator_matter_named_by_its_version	false
 test-support	prro	prro	problems::tests::a_source_location_passes_only_as_a_path_token	false
 test-support	prro	prro	problems::tests::an_excise_warning_is_the_operators_and_names_its_code_heading	false
 test-support	prro	prro	problems::tests::codes_pass_only_as_tokens	false
