@@ -1,0 +1,3 @@
+live-dps	prro	prro	db::restore::tests::a_file_that_is_there_and_could_not_be_moved_is_a_failure	false
+live-dps	prro	prro	db::restore::tests::a_file_under_the_name_is_moved_whole	false
+live-dps	prro	prro	db::restore::tests::a_name_with_nothing_under_it_is_not_a_failure_to_set_aside	false
