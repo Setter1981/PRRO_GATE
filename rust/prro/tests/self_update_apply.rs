@@ -2672,3 +2672,129 @@ async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
     assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
     assert_eq!(stand.ledger().await, ledger_before);
 }
+
+// ─── review 2026-12-20: a rollback after a migration that changed the schema ───
+
+/// A database's schema (every row of `sqlite_master`) and its migration list (every row of
+/// `_sqlx_migrations`), read without changing anything.
+async fn schema_and_migrations(
+    db: &Path,
+) -> (
+    Vec<(String, String, String, Option<String>)>,
+    Vec<(i64, String, String, i64, Vec<u8>, i64)>,
+) {
+    let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!(
+        "sqlite:{}?mode=ro",
+        db.display()
+    ))
+    .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let schema =
+        sqlx::query_as("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let migrations = sqlx::query_as(
+        "SELECT version, description, CAST(installed_on AS TEXT), CAST(success AS INTEGER), \
+         checksum, execution_time FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    (schema, migrations)
+}
+
+/// The new program's start migrated the live database FORWARD (a new table with an index, a
+/// column added to an existing table, and its `_sqlx_migrations` row — as a later version's
+/// migration would) and then did not come up. The rollback puts back exactly the backup's
+/// schema and migration list — not only its documents — and the previous program (here this
+/// build, the one that made the backup) migrates the restored database with exit 0; over the
+/// forward-migrated one it refuses (an applied migration it does not know).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_puts_back_the_schema_and_the_migrations_of_the_backup() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    // The previous program is a real gateway (this build), so its `migrate` can be run.
+    std::fs::copy(gateway(), &stand.layout.exe).unwrap();
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let (backup_main, backup_secure) = (st.backup_main.unwrap(), st.backup_secure.unwrap());
+    let backup = schema_and_migrations(&backup_main).await;
+    let backup_secure_schema = schema_and_migrations(&backup_secure).await;
+    // The new program's migration, applied to the LIVE database.
+    for sql in [
+        "CREATE TABLE u_new_version_table (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+        "CREATE INDEX ix_u_new_version_note ON u_new_version_table(note)",
+        "ALTER TABLE fiscal_documents ADD COLUMN u_new_version_column TEXT",
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (90001, 'a migration of the new version', 1, X'00', 0)",
+    ] {
+        exec(&stand.layout.db_path, sql).await;
+    }
+    let migrated = schema_and_migrations(&stand.layout.db_path).await;
+    assert_ne!(migrated.0, backup.0, "the live schema moved forward");
+    assert_ne!(
+        migrated.1, backup.1,
+        "the live migration list moved forward"
+    );
+    let migrate_with = |program: &Path| {
+        std::process::Command::new(program)
+            .args(["migrate", "--config"])
+            .arg(&stand.config)
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap()
+    };
+    // The previous program refuses the ledger as the new one left it.
+    let refused = migrate_with(&stand.layout.previous());
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("90001"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        assert_eq!(
+            start(&stand).await,
+            Ok(StartAction::ConfirmAfterBoot),
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
+    let restored = schema_and_migrations(&stand.layout.db_path).await;
+    assert_eq!(restored.0, backup.0, "the schema is the backup's, exactly");
+    assert_eq!(
+        restored.1, backup.1,
+        "the migration list is the backup's, exactly"
+    );
+    assert_eq!(
+        schema_and_migrations(&stand.layout.secure_db_path).await,
+        backup_secure_schema,
+        "the secure database's too"
+    );
+    // The previous program, back in place, migrates the restored database.
+    let out = migrate_with(&stand.layout.exe);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        schema_and_migrations(&stand.layout.db_path).await,
+        restored,
+        "migrate found nothing to do"
+    );
+}
