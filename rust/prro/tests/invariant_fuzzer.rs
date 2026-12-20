@@ -8224,6 +8224,48 @@ fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
     });
 }
 
+/// PRRO_GATE-91b part 1 — the release aborts the ruled register's offline session at the write
+/// path's gate clock's now (`shift_release::release_after_ruling`, `aborted_at` — the end the 168 h
+/// month counts the session up to), not at the wall clock's. RED when the release stamps
+/// `Utc::now()` again.
+#[test]
+fn slice3_the_release_aborts_the_session_at_the_gate_clocks_now() {
+    s3_rt().block_on(async {
+        let (ctx, model, s3) = s3_fixture(slice3::Scenario::Ruled).await;
+        let mut ctx = run_harness_s3(&slice3::Scenario::Ruled.prefix(), ctx, model, s3).await;
+        let clock = prro::services::time_budget::FixedClock::from_rfc3339("2026-06-11T07:45:00Z");
+        let gate = prro::services::time_budget::TimeBudgetGate::new(
+            &clock,
+            prro::services::time_budget::EnforcementToggles {
+                shift_24h: false,
+                session_36h: false,
+                month_168h: false,
+            },
+        );
+        let out = slice3::z_by_with_gate(
+            &mut ctx,
+            &mut slice3::S3Model::default(),
+            true,
+            &DpsScript::ack_path(),
+            gate,
+        )
+        .await;
+        assert!(matches!(out, interp::RealOutcome::Doc(_)), "{out:?}");
+        let aborted: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT aborted_at FROM offline_sessions WHERE fiscal_number = ? AND state = 'ABORTED'",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            aborted,
+            vec![Some("2026-06-11T07:45:00+00:00".to_string())],
+            "the release aborted the one session at the gate clock's now"
+        );
+    });
+}
+
 /// Fuzzer slice 1, Z-number continuity (seed `cc f8ae47d0…`, found before #520): a Z is refused,
 /// then retried and accepted. Before #520 the refused Z kept its number and the retry skipped it
 /// (the seed's ruled register issued Z #1, then #3 — there the retry was a second senior `ZBy`,

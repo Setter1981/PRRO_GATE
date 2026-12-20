@@ -288,7 +288,7 @@ pub async fn enter(
         Trigger::Probe { .. } => AUTO_ENTRY_REASON,
         Trigger::SendNeverLeft => NEVER_LEFT_ENTRY_REASON,
     };
-    match crate::admin::go_offline_as(pool, fiscal_number, reason, "AUTO_GO_OFFLINE").await {
+    match crate::admin::go_offline_as(pool, fiscal_number, reason, "AUTO_GO_OFFLINE", clock).await {
         Ok(entered) => Ok(Outcome::Entered {
             offline_session_id: entered.offline_session_id,
         }),

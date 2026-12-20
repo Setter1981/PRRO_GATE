@@ -800,6 +800,7 @@ async fn release_for_senior_z(
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     row: &InboxRow,
+    clock: &dyn crate::services::time_budget::Clock,
 ) -> Option<Result<FiscalOutcome, FiscalError>> {
     use crate::services::reconciliation::shift_release::{self, ReleaseError};
 
@@ -848,7 +849,15 @@ async fn release_for_senior_z(
         }
         Err(_) => return Some(internal().await),
     }
-    match shift_release::release_after_ruling(pool, &row.fiscal_number, cashier, dps, fn_sign).await
+    match shift_release::release_after_ruling(
+        pool,
+        &row.fiscal_number,
+        cashier,
+        dps,
+        fn_sign,
+        clock,
+    )
+    .await
     {
         Ok(released) => {
             tracing::warn!(
@@ -1080,7 +1089,9 @@ pub async fn run(
                 // manual reconciliation after the operator's ruling first releases the shift
                 // (`shift_release`); then the normal Z below closes it.
                 if row.operation_type == "Z_REPORT" {
-                    if let Some(refused) = release_for_senior_z(pool, dps, fn_sign, row).await {
+                    if let Some(refused) =
+                        release_for_senior_z(pool, dps, fn_sign, row, budget_gate.clock).await
+                    {
                         return refused;
                     }
                 }
@@ -2858,6 +2869,16 @@ async fn ensure_offline_session_begin(
     }
 }
 
+/// The BEGIN's `business_ts`: the OPEN session's `opened_at`, or — with no such row, never the
+/// case in practice — `clock`'s now (the write path's gate clock, the clock the session's own
+/// times are stamped from and the limits are judged by).
+fn begin_business_ts(
+    opened_at: Option<String>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> String {
+    opened_at.unwrap_or_else(|| clock.now_utc().to_rfc3339())
+}
+
 /// B10 — mint+sign+offline-ack a DocType=9 (OFFLINE_SESSION_BEGIN) via a
 /// synthetic inbox row + the shared `run_staged` pipeline (Mechanism A —
 /// reuses the proven offline mint path: lnd alloc, code acquire, `<MAC ID>`
@@ -2891,7 +2912,8 @@ async fn mint_offline_session_begin(
     // The BEGIN business_ts = the session's offline-entry time (`opened_at`) so
     // the DPS 168h budget counts from the real go-offline moment (docs-as-canon).
     // Fall back to now() only if the session row has no timestamp (never in
-    // practice — insert_opening always stamps it).
+    // practice — insert_opening always stamps it) — the gate's clock's now, the
+    // clock the session's own times and the limits read.
     let opened_at: Option<String> = sqlx::query_scalar(
         "SELECT opened_at FROM offline_sessions \
          WHERE fiscal_number = ? AND state = 'OPEN' LIMIT 1",
@@ -2900,7 +2922,7 @@ async fn mint_offline_session_begin(
     .fetch_optional(pool)
     .await
     .map_err(|_| internal_fail(codes::ACQUIRE_INTERNAL))?;
-    let business_ts = opened_at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let business_ts = begin_business_ts(opened_at, budget_gate.clock);
 
     let payload_json = "{}".to_string();
     let payload_sha256_canonical: [u8; 32] =
@@ -3260,6 +3282,19 @@ mod tests {
         let dps = StubLastChk::new(Ok(ack(SERVER_FISCAL_NO, vec![0xDE; 64])));
         let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
         assert_eq!(outcome, InlineConfirmOutcome::Acked(vec![0xDE; 64]));
+    }
+
+    /// PRRO_GATE-91b part 1 — the BEGIN's `business_ts` without a session time is the gate
+    /// clock's now, not the wall clock's (RED when the fallback reads `Utc::now()` again); with
+    /// one it is the session's `opened_at`, verbatim.
+    #[test]
+    fn the_begins_time_without_a_session_time_is_the_gate_clocks() {
+        let clock = crate::services::time_budget::FixedClock::from_rfc3339("2026-06-09T12:00:00Z");
+        assert_eq!(begin_business_ts(None, &clock), "2026-06-09T12:00:00+00:00");
+        assert_eq!(
+            begin_business_ts(Some("2026-06-09T00:00:00Z".into()), &clock),
+            "2026-06-09T00:00:00Z"
+        );
     }
 
     /// Match but EMPTY data_sign → Hold (no KVT1 evidence → 202, NOT a fake ACK).

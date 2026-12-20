@@ -801,6 +801,25 @@ pub async fn z_by(
     senior: bool,
     script: &DpsScript,
 ) -> RealOutcome {
+    z_by_with_gate(
+        ctx,
+        s3,
+        senior,
+        script,
+        prro::services::time_budget::system_gate(),
+    )
+    .await
+}
+
+/// [`z_by`] through a write path judged by `budget_gate` (its clock is the one the release stamps
+/// the aborted session's `aborted_at` from).
+pub async fn z_by_with_gate(
+    ctx: &mut FuzzCtx,
+    s3: &mut S3Model,
+    senior: bool,
+    script: &DpsScript,
+    budget_gate: prro::services::time_budget::TimeBudgetGate<'_>,
+) -> RealOutcome {
     if ctx.read_shift_state().await != ShiftState::RequiresManualReconciliation {
         return RealOutcome::Refused(
             "ZBy: the shift is not in manual reconciliation (the other Z ops own it)".into(),
@@ -880,7 +899,7 @@ pub async fn z_by(
         &CheckSignBlob(vec![0xAB, 0xCD]),
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        budget_gate,
     )
     .await;
     drop(guard);

@@ -43,6 +43,7 @@ use crate::db::repositories::delivery_reservation;
 use crate::db::repositories::fiscal_documents::TransitionOutcome;
 use crate::db::repositories::offline_sessions::{self, NewOpeningSession};
 use crate::db::tx::with_immediate;
+use crate::services::time_budget::{Clock, SystemClock};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 
 /// Coordinator for offline-session state-machine writes.
@@ -52,11 +53,24 @@ use crate::services::write_path::types::hex_encode_lower as hex_lower;
 #[derive(Clone)]
 pub struct OfflineSessionService {
     pool: Arc<SqlitePool>,
+    /// The clock the session's `opened_at` / `closed_at` / `aborted_at` are stamped from — the
+    /// times the 36 h and 168 h limits are computed from. System UTC; tests inject another one
+    /// ([`Self::with_clock`]).
+    clock: Arc<dyn Clock>,
 }
 
 impl OfflineSessionService {
     pub fn new(pool: Arc<SqlitePool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// The same service stamping the session's times from `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Open a new offline session for `fiscal_number`.
@@ -74,7 +88,7 @@ impl OfflineSessionService {
     /// Returns the generated `OfflineSessionId` on success.
     pub async fn open_session(&self, fiscal_number: &str) -> anyhow::Result<OfflineSessionId> {
         let session_id = OfflineSessionId::new();
-        let opened_at = chrono::Utc::now().to_rfc3339();
+        let opened_at = self.clock.now_utc().to_rfc3339();
         let fn_owned: String = fiscal_number.to_string();
 
         with_immediate(&self.pool, move |tx| {
@@ -200,15 +214,17 @@ impl OfflineSessionService {
         severity: Severity,
     ) -> anyhow::Result<TransitionOutcome> {
         let reason_owned: Option<String> = reason_abort.map(|s| s.to_string());
+        let now = self.clock.now_utc();
 
         with_immediate(&self.pool, move |tx| {
             Box::pin(async move {
-                let outcome = offline_sessions::transition_state(
+                let outcome = offline_sessions::transition_state_at(
                     tx,
                     session_id,
                     from,
                     to,
                     reason_owned.as_deref(),
+                    now,
                 )
                 .await?;
                 if outcome == TransitionOutcome::Applied {
