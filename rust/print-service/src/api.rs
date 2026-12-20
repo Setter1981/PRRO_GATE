@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use print_contract::{
-    reason, ErrorAnswer, Item, JobAnswer, Mode, Outcome, PrintRequest, PrinterList, PrinterRef,
-    SkippedItem, InlinePrinter, ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
+    reason, ErrorAnswer, InlinePrinter, Item, JobAnswer, Mode, Outcome, PrintRequest, PrinterList,
+    PrinterRef, SkippedItem, ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -268,7 +268,10 @@ fn not_accepted(n: NotAccepted, printer: &Printer) -> Refusal {
     match n {
         NotAccepted::QueueFull => bad(
             reason::QUEUE_FULL,
-            format!("the queue of printer {:?} is full; try again later", printer.name),
+            format!(
+                "the queue of printer {:?} is full; try again later",
+                printer.name
+            ),
         ),
         NotAccepted::Stopping => bad(reason::STOPPING, "the service is stopping"),
     }
@@ -351,7 +354,9 @@ async fn status(
 ) -> Response {
     let wait_ms = match query {
         Ok(Query(q)) => q.wait_ms,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text()),
+        Err(e) => {
+            return error_response(StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())
+        }
     };
     let Some(printer) = reg.find(&name) else {
         return error_response(
@@ -373,13 +378,28 @@ async fn test_sheet(
     let job_id = reg.next_job_id();
     let wait_ms = match query {
         Ok(Query(q)) => q.wait_ms,
-        Err(e) => return refused(&name, job_id, bad(reason::BAD_REQUEST, e.body_text()), started),
+        Err(e) => {
+            return refused(
+                &name,
+                job_id,
+                bad(reason::BAD_REQUEST, e.body_text()),
+                started,
+            )
+        }
     };
     if reg.is_stopping() {
-        return refused(&name, job_id, bad(reason::STOPPING, "the service is stopping"), started);
+        return refused(
+            &name,
+            job_id,
+            bad(reason::STOPPING, "the service is stopping"),
+            started,
+        );
     }
     let Some(printer) = reg.find(&name) else {
-        let r = bad(reason::UNKNOWN_PRINTER, format!("no printer named {name:?}"));
+        let r = bad(
+            reason::UNKNOWN_PRINTER,
+            format!("no printer named {name:?}"),
+        );
         return refused(&name, job_id, r, started);
     };
     let items = render::test_sheet(&printer.name, printer.method, &printer.caps);

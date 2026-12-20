@@ -57,14 +57,20 @@ async fn wait_answers_failed_when_the_connection_is_refused() {
     assert_eq!(a["reason_code"], "device_connect");
     let st = svc.printer_state("front").await;
     assert_eq!(st["state"], "unreachable");
-    assert!(st["last_error"].as_str().unwrap().starts_with("device_connect"));
+    assert!(st["last_error"]
+        .as_str()
+        .unwrap()
+        .starts_with("device_connect"));
     assert!(st["last_error_at"].is_string());
 }
 
 #[tokio::test]
 async fn wait_answers_accepted_not_finished_when_the_wait_runs_out_and_the_job_prints_later() {
     let stub = StubPrinter::paused().await;
-    let toml = format!("write_timeout_ms = 30000\n{}", tcp("front", &stub.address(), ""));
+    let toml = format!(
+        "write_timeout_ms = 30000\n{}",
+        tcp("front", &stub.address(), "")
+    );
     let svc = Service::start(&toml).await;
     let (_, a) = svc.print(job("front", "queue", big_items(400_000))).await;
     assert_eq!(a["outcome"], "queued");

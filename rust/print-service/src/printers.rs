@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use print_contract::{
-    reason, InlinePrinter, Method, PrinterStatus, State, SCHEMA_VERSION,
-};
+use print_contract::{reason, InlinePrinter, Method, PrinterStatus, State, SCHEMA_VERSION};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 

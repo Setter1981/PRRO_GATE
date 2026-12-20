@@ -64,9 +64,7 @@ impl CodePage {
             return None;
         }
         let high = self.high_half();
-        high.iter()
-            .position(|&h| h == c)
-            .map(|i| 0x80 + i as u8)
+        high.iter().position(|&h| h == c).map(|i| 0x80 + i as u8)
     }
 
     /// The characters of bytes 0x80..=0xFF (index 0 = byte 0x80); `'\0'` where the byte prints

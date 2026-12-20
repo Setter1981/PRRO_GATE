@@ -10,9 +10,7 @@
 //! at the two edges, `rule` fills the line.
 
 use crate::caps::Capabilities;
-use print_contract::{
-    reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES,
-};
+use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
 
 /// The ESC/POS commands the service emits.
 ///
@@ -89,7 +87,16 @@ pub mod esc {
         v.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x43, size]);
         v.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x45, 0x31]);
         let n = data.len() + 3;
-        v.extend_from_slice(&[0x1D, 0x28, 0x6B, (n & 0xFF) as u8, (n >> 8) as u8, 0x31, 0x50, 0x30]);
+        v.extend_from_slice(&[
+            0x1D,
+            0x28,
+            0x6B,
+            (n & 0xFF) as u8,
+            (n >> 8) as u8,
+            0x31,
+            0x50,
+            0x30,
+        ]);
         v.extend_from_slice(data);
         v.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30]);
         v
@@ -348,7 +355,11 @@ pub fn pair_lines(left: &str, right: &str, width: usize) -> Vec<String> {
     }
     if rl + 2 > width {
         let mut out = wrap(left, width);
-        out.extend(wrap(right, width).into_iter().map(|r| right_aligned(&r, width)));
+        out.extend(
+            wrap(right, width)
+                .into_iter()
+                .map(|r| right_aligned(&r, width)),
+        );
         return out;
     }
     let mut out = wrap(left, width);
@@ -427,7 +438,10 @@ pub fn test_sheet(name: &str, method: Method, caps: &Capabilities) -> Vec<Item> 
         )),
         text(format!("cut: {cut}")),
         text(format!("qr: {qr}")),
-        text(format!("drawer: {}", if caps.drawer { "yes" } else { "no" })),
+        text(format!(
+            "drawer: {}",
+            if caps.drawer { "yes" } else { "no" }
+        )),
         rule("-"),
         text("ruler:".into()),
         text(ruler_tens(w)),

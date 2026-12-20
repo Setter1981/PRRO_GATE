@@ -263,7 +263,9 @@ pub fn method(name: &str) -> Result<Method, String> {
              escpos_tcp"
                 .to_string(),
         ),
-        other => Err(format!("unknown method {other:?} (known: escpos_tcp, file)")),
+        other => Err(format!(
+            "unknown method {other:?} (known: escpos_tcp, file)"
+        )),
     }
 }
 
