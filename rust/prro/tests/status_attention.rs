@@ -461,9 +461,11 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_codes_free: 4,
             // 10 h this month; November's session itself counts nothing here, but the gap
             // since it holds no receipt registered online, so its December part — 1 Dec 00:00
-            // to the December session's start, 24 h — is offline time too (Order 317, V.10;
-            // owner's ruling 2026-12-16). Was 36_000 before that rule.
-            offline_month_seconds_used: 36_000 + 24 * 3600,
+            // to the December session's start — is offline time too (Order 317, V.10;
+            // owner's ruling 2026-12-16). Was 36_000 before that rule. 26 h since 2026-12-20:
+            // the month is the Kyiv calendar month, so December starts at 2026-11-30T22:00Z
+            // (00:00 Kyiv winter time), two hours before 1 Dec 00:00 UTC (24 h before that).
+            offline_month_seconds_used: 36_000 + 26 * 3600,
             offline_enabled: true,
             auto_replenish_stopped: false,
         }
