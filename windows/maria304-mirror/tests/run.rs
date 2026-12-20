@@ -249,7 +249,11 @@ struct Fake {
     answers: BTreeMap<String, Reply>,
     /// One-off answers to a key, before it is processed (202, a refusal …).
     queued: Vec<(String, Reply)>,
+    /// One-off answers to the status query, before the real one.
+    status_queued: Vec<Reply>,
     unreachable: bool,
+    /// Every wait the mirror asked for after a "come back" — noted, never slept.
+    waits: Vec<Duration>,
 }
 
 impl Fake {
@@ -262,7 +266,9 @@ impl Fake {
             ledger: Ledger::default(),
             answers: BTreeMap::new(),
             queued: Vec::new(),
+            status_queued: Vec::new(),
             unreachable: false,
+            waits: Vec::new(),
         }
     }
 
@@ -288,6 +294,7 @@ fn accepted(key: &str, sale: i64, returns: i64) -> Reply {
                      "fiscal_id": format!("F-{key}"), "fiscal_ts": null, "issued_offline": false,
                      "document_state": "ACK", "sale_total_kopecks": sale,
                      "return_total_kopecks": returns}),
+        retry_after: None,
     }
 }
 
@@ -296,6 +303,7 @@ fn refusal(status: u16, code: &str) -> Reply {
         status,
         body: json!({"ok": false, "request_id": "r", "schema_version": "1.0",
                      "error_code": code, "error_message": "refused by the stand-in"}),
+        retry_after: None,
     }
 }
 
@@ -324,6 +332,7 @@ impl Fake {
                         "service_sums": [{"name": "SERVICE_IN", "sum_in_kop": ledger.service_in, "sum_out_kop": 0},
                                          {"name": "SERVICE_OUT", "sum_in_kop": 0, "sum_out_kop": ledger.service_out}],
                         "sell_count": ledger.sell_count, "return_count": ledger.return_count}}),
+                retry_after: None,
             },
             "Z_REPORT" => {
                 self.shift_open = false;
@@ -388,12 +397,33 @@ impl Gateway for Fake {
         if self.unreachable {
             return Err("connection refused".to_owned());
         }
+        if !self.status_queued.is_empty() {
+            return Ok(self.status_queued.remove(0));
+        }
         let mut body = json!({"schema_version": "1.0", "fiscal_number": register,
                               "node_mode": "ONLINE", "shift_state": "OPENED"});
         if let Some(mode) = self.fiscal_mode {
             body["fiscal_mode"] = json!(mode);
         }
-        Ok(Reply { status: 200, body })
+        Ok(Reply {
+            status: 200,
+            body,
+            retry_after: None,
+        })
+    }
+
+    fn wait_busy(&mut self, pause: Duration) {
+        self.waits.push(pause);
+    }
+}
+
+/// The gateway's "come back", as its listener fronts answer it (every route).
+fn come_back(code: &str, retry_after: Option<&str>) -> Reply {
+    Reply {
+        status: 503,
+        body: json!({"ok": false, "error_code": code,
+                     "error_message": "the gateway is busy; repeat the same request"}),
+        retry_after: retry_after.map(str::to_owned),
     }
 }
 
@@ -1242,6 +1272,7 @@ fn no_tax_number_cashier_goods_card_or_password_reaches_the_heartbeat() {
                 "error_message": format!(
                     "cashier {NAME} ({TAX_NUMBER}) sold '{GOODS}' by card {CARD}: total 25.00 not allowed"
                 )}),
+            retry_after: None,
         },
     ));
     stand
@@ -1490,4 +1521,297 @@ fn the_program_keeps_a_heartbeat_and_its_last_beat_says_it_stopped_and_why() {
         .as_str()
         .is_some_and(|t| t.contains("\"prod\"")));
     assert!(stand.journal().is_empty());
+}
+
+// ── The gateway's "come back" (HTTP 503 GATEWAY_UPDATING / GATEWAY_STARTING) ────────────
+
+const UPDATING: &str = "GATEWAY_UPDATING";
+const STARTING: &str = "GATEWAY_STARTING";
+
+fn seconds(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// One sale (its key [`key`]`(1, 4)`), and with `second` another after it (`key(1, 7)`).
+fn one_sale(stand: &Stand, second: bool) -> Vec<PathBuf> {
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(17, 2500, 1, 2500);
+    if second {
+        tap.sale(18, 1000, 1, 1000);
+    }
+    tap.close();
+    stand.spool(&tap)
+}
+
+#[test]
+fn updating_twice_then_an_answer_is_one_operation_sent_three_times_under_the_same_key() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut gateway = Fake::new();
+    for _ in 0..2 {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some("30"))));
+    }
+
+    let counts = stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+
+    assert_eq!(gateway.keys(), vec![key(1, 4); 3]);
+    assert_eq!(gateway.posted[0], gateway.posted[2]);
+    assert_eq!(gateway.waits, [seconds(30), seconds(30)]);
+    assert_eq!((counts.matched, counts.diverged), (1, 0), "{counts:?}");
+    let journal = stand.journal();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0]["result"], json!("match"));
+    assert_eq!(journal[0]["steps"].as_array().map(Vec::len), Some(1));
+    assert_eq!(journal[0]["steps"][0]["http"], json!(200));
+    let counters = heartbeat.counters();
+    for (name, value) in [
+        ("gateway_busy_waits", 2),
+        ("commands_posted", 3),
+        ("operations_posted", 1),
+        ("retries", 0),
+        ("gateway_5xx", 0),
+        ("diverged", 0),
+    ] {
+        assert_eq!(counters.get(name), Some(&value), "{name}: {counters:?}");
+    }
+    assert!(heartbeat.errors().is_empty(), "{:?}", heartbeat.errors());
+
+    // Done once: the next pass sends nothing.
+    gateway.posted.clear();
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert!(gateway.posted.is_empty());
+}
+
+#[test]
+fn starting_without_a_retry_after_or_with_one_that_is_not_seconds_waits_five_seconds() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.queued.push((key(1, 4), come_back(STARTING, None)));
+    gateway
+        .queued
+        .push((key(1, 4), come_back(STARTING, Some("soon"))));
+
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(gateway.waits, [seconds(5), seconds(5)]);
+    assert_eq!(gateway.keys(), vec![key(1, 4); 3]);
+    assert_eq!((counts.matched, counts.diverged), (1, 0));
+}
+
+#[test]
+fn a_retry_after_is_taken_within_one_and_sixty_seconds() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    for retry_after in ["0", "9999", "61", "7"] {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some(retry_after))));
+    }
+
+    stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        gateway.waits,
+        [seconds(1), seconds(60), seconds(60), seconds(7)]
+    );
+}
+
+#[test]
+fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again()
+{
+    let stand = Stand::new();
+    let files = one_sale(&stand, true);
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut gateway = Fake::new();
+    // Far longer than the cap; it would answer after that.
+    for _ in 0..100 {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some("60"))));
+    }
+
+    let stop = stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect_err("stopped");
+
+    match &stop {
+        Stop::GatewayUnreachable { what, reason } => {
+            assert_eq!(what, &key(1, 4));
+            assert_eq!(
+                reason,
+                "it still answers HTTP 503 GATEWAY_UPDATING after 600 s of waiting"
+            );
+        }
+        other => panic!("{other}"),
+    }
+    // Ten waits of a minute are the ten minutes; the eleventh "come back" stops the run.
+    assert_eq!(gateway.waits, vec![seconds(60); 10]);
+    assert_eq!(gateway.waits.iter().sum::<Duration>(), run::BUSY_WAIT_CAP);
+    assert_eq!(gateway.keys(), vec![key(1, 4); 11]);
+    // Not done, not journalled; the sale after it was not sent.
+    assert!(stand.journal().is_empty());
+    assert!(load_state(&stand.state()).expect("state").done.is_empty());
+    assert_eq!(heartbeat.counters()["gateway_busy_waits"], 10);
+    let kinds: Vec<String> = heartbeat.errors().into_iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, ["gateway_unreachable"]);
+
+    // The next run sends it again, under the same key, and goes on.
+    gateway.queued.clear();
+    gateway.posted.clear();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.keys(), vec![key(1, 4), key(1, 7)]);
+    assert_eq!(counts.matched, 2);
+}
+
+#[test]
+fn another_503_or_a_busy_code_under_another_status_is_the_gateways_answer_as_before() {
+    let with_retry_after = |reply: Reply| Reply {
+        retry_after: Some("30".to_owned()),
+        ..reply
+    };
+    for answer in [
+        with_retry_after(refusal(503, "NODE_BLOCKED")),
+        refusal(503, "FN_NOT_PROVISIONED"),
+        refusal(503, "DPS_UNREACHABLE"),
+        with_retry_after(refusal(500, UPDATING)),
+        refusal(502, STARTING),
+    ] {
+        let stand = Stand::new();
+        let files = one_sale(&stand, false);
+        let companions = tempfile::tempdir().expect("a folder");
+        let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+        let mut gateway = Fake::new();
+        gateway.queued.push((key(1, 4), answer.clone()));
+
+        let counts = stand
+            .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+            .expect("a pass");
+
+        let case = format!("{} {}", answer.status, answer.body["error_code"]);
+        assert_eq!(gateway.keys(), [key(1, 4)], "{case}");
+        assert!(gateway.waits.is_empty(), "{case}");
+        assert_eq!(counts.diverged, 1, "{case}");
+        let journal = stand.journal();
+        assert_eq!(journal[0]["result"], json!("diverged"), "{case}");
+        assert_eq!(journal[0]["steps"][0]["http"], json!(answer.status), "{case}");
+        assert_eq!(
+            journal[0]["steps"][0]["error_code"], answer.body["error_code"],
+            "{case}"
+        );
+        let counters = heartbeat.counters();
+        assert_eq!(counters["gateway_5xx"], 1, "{case}");
+        assert_eq!(counters["gateway_busy_waits"], 0, "{case}");
+    }
+}
+
+#[test]
+fn a_status_query_answered_come_back_is_asked_again_and_the_register_still_checked() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = vec![come_back(STARTING, Some("5")), come_back(UPDATING, None)];
+
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(gateway.status_calls, 3);
+    assert_eq!(gateway.waits, [seconds(5), seconds(5)]);
+    assert_eq!(gateway.keys(), [key(1, 4)]);
+    assert_eq!(counts.matched, 1);
+
+    // Past the cap: the run stops as for a gateway that does not answer, nothing posted.
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = (0..100)
+        .map(|_| come_back(UPDATING, Some("60")))
+        .collect();
+    let stop = stand.pass(&mut gateway, &files).expect_err("stopped");
+    match &stop {
+        Stop::GatewayUnreachable { what, reason } => {
+            assert_eq!(what, &format!("GET /v1/status/{REGISTER}"));
+            assert!(reason.contains("600 s"), "{reason}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(gateway.status_calls, 11);
+    assert!(gateway.posted.is_empty());
+
+    // Any other 503 is the status answer it always was: it does not say the mode — no test
+    // register, nothing sent.
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = vec![refusal(503, "FN_NOT_PROVISIONED")];
+    let stop = stand.pass(&mut gateway, &files).expect_err("stopped");
+    assert!(matches!(stop, Stop::NotTest { .. }), "{stop}");
+    assert!(gateway.waits.is_empty());
+    assert!(gateway.posted.is_empty());
+}
+
+/// The real HTTP client reads `Retry-After` from the status query's answer and from a POST's.
+#[test]
+fn the_http_gateway_reads_the_retry_after_of_an_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        for (code, retry_after) in [(STARTING, 5), (UPDATING, 30)] {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).expect("header");
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().expect("a length");
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("body");
+            let text = json!({"ok": false, "error_code": code, "error_message": "busy"}).to_string();
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .expect("answer");
+        }
+    });
+    let mut gateway = HttpGateway::new(
+        BTreeMap::from([(REGISTER.to_owned(), base)]),
+        Duration::from_secs(10),
+    );
+
+    let status = gateway.status(REGISTER).expect("status");
+    let reply = gateway
+        .post(
+            REGISTER,
+            &json!({"command_type": "SELL", "idempotency_key": "k"}),
+        )
+        .expect("post");
+    server.join().expect("the server");
+
+    assert_eq!(
+        (status.status, status.retry_after.as_deref()),
+        (503, Some("5"))
+    );
+    assert!(run::is_gateway_busy(&status));
+    assert_eq!(
+        (reply.status, reply.retry_after.as_deref()),
+        (503, Some("30"))
+    );
+    assert!(run::is_gateway_busy(&reply));
 }

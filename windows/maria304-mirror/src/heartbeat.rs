@@ -48,7 +48,8 @@ pub mod kind {
     /// An operation the device accepted that the gateway refused, or whose sums (a receipt's,
     /// a shift's before a Z) differ from the device's. The run goes on.
     pub const DIVERGED: &str = "diverged";
-    /// The gateway did not answer after every retry (the run stopped there).
+    /// The gateway did not answer after every retry, or kept saying "come back" for
+    /// `run::BUSY_WAIT_CAP` (the run stopped there).
     pub const GATEWAY_UNREACHABLE: &str = "gateway_unreachable";
     /// The gateway does not say the register is a test one (the run stopped; nothing was sent
     /// to it).
@@ -94,6 +95,10 @@ pub mod counter {
     pub const RETRIES: &str = "retries";
     /// Answers with HTTP status 500..=599.
     pub const GATEWAY_5XX: &str = "gateway_5xx";
+    /// Times the gateway said "come back" (HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING`: it
+    /// installs a new version of itself, or is starting) and the mirror waited to send the same
+    /// request again. Such an answer is not an answer: not a divergence, not a `gateway_5xx`.
+    pub const GATEWAY_BUSY_WAITS: &str = "gateway_busy_waits";
     /// Journal results, as in the journal (see the README).
     pub const MATCH: &str = "match";
     pub const DIVERGED: &str = "diverged";
@@ -114,12 +119,13 @@ pub mod counter {
     pub const STOPPED: &str = "stopped";
 
     /// Every fixed name above.
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 18] = [
         PASSES,
         OPERATIONS_POSTED,
         COMMANDS_POSTED,
         RETRIES,
         GATEWAY_5XX,
+        GATEWAY_BUSY_WAITS,
         MATCH,
         DIVERGED,
         UNVERIFIED,

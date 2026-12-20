@@ -193,6 +193,7 @@ Counters:
 | `commands_posted` | count | POSTs to the gateway, repeats included. |
 | `retries` | count | POSTs that repeated an unanswered or still-in-progress command. |
 | `gateway_5xx` | count | Gateway answers with HTTP 5xx. |
+| `gateway_busy_waits` | count | Times the gateway said "come back" (HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING`, while it installs a new version or starts) and the mirror waited to send the same command again — not an answer, not a `gateway_5xx`. |
 | `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed` | count | Failed writes of the state file, the journal, this file. |
 | `counters_writes_failed` | count | Failed writes of the counters file (below). |
 | `passes` | count | Passes over the spool folder. |
@@ -210,8 +211,8 @@ Error kinds:
 
 | Kind | Meaning |
 |---|---|
-| `gateway_unreachable` | The gateway did not answer a command after every retry; the run stopped there. |
-| `gateway_5xx` | The gateway answered HTTP 5xx (journalled as a divergence; the run goes on). |
+| `gateway_unreachable` | The gateway did not answer a command after every retry, or still said "come back" after 10 minutes of waiting; the run stopped there. |
+| `gateway_5xx` | The gateway answered HTTP 5xx other than its "come back" (journalled as a divergence; the run goes on). |
 | `spool_unreadable_line` | A complete spool line that is not a valid spool line (skipped). |
 | `spool_newer_format` | A spool line of a newer format; the run stopped there. |
 | `spool_read_failed` | The spool folder or a spool file could not be read; the run stopped. |
