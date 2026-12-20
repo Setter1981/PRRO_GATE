@@ -356,7 +356,9 @@ fn normalise(sql: &str) -> String {
                 .chars()
                 .next()
                 .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
-                && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
             if plain {
                 name
             } else {
@@ -367,7 +369,10 @@ fn normalise(sql: &str) -> String {
             c.to_string()
         };
         let first = token.chars().next().unwrap_or(' ');
-        if space && !out.is_empty() && !out.ends_with(['(', ',']) && !matches!(first, '(' | ')' | ',')
+        if space
+            && !out.is_empty()
+            && !out.ends_with(['(', ','])
+            && !matches!(first, '(' | ')' | ',')
         {
             out.push(' ');
         }
@@ -380,12 +385,20 @@ fn normalise(sql: &str) -> String {
 #[test]
 fn normalise_takes_out_only_what_carries_no_structure() {
     assert_eq!(
-        normalise("CREATE TABLE \"t\" (\n  a INTEGER, -- note\n  b TEXT /* x */ DEFAULT 'a  b'\n) STRICT"),
+        normalise(
+            "CREATE TABLE \"t\" (\n  a INTEGER, -- note\n  b TEXT /* x */ DEFAULT 'a  b'\n) STRICT"
+        ),
         normalise("CREATE TABLE t(a INTEGER,b TEXT DEFAULT 'a  b') STRICT"),
     );
-    assert_ne!(normalise("CHECK (a = 'x y')"), normalise("CHECK (a = 'x  y')"));
+    assert_ne!(
+        normalise("CHECK (a = 'x y')"),
+        normalise("CHECK (a = 'x  y')")
+    );
     assert_ne!(normalise("CHECK (a > 1)"), normalise("CHECK (a > 2)"));
-    assert_ne!(normalise("CREATE TABLE \"a b\" (x)"), normalise("CREATE TABLE a b (x)"));
+    assert_ne!(
+        normalise("CREATE TABLE \"a b\" (x)"),
+        normalise("CREATE TABLE a b (x)")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -705,8 +718,11 @@ async fn newest_means_applied_last() {
         "CREATE INDEX ix_undo_probe_late_code ON undo_probe_late(code);\n",
     ));
     set.migrations.sort_by_key(|m| m.version);
-    set.scripts
-        .push(migration(9004, index, "DROP INDEX ix_undo_probe_late_code;\n"));
+    set.scripts.push(migration(
+        9004,
+        index,
+        "DROP INDEX ix_undo_probe_late_code;\n",
+    ));
     // The later release: sqlx applies the missing lower number after the higher one.
     migrate(&pool, set.migrations.clone()).await.unwrap();
     assert_eq!(applied(&pool).await[FLOOR_0_2_1.len()..], [9005, 9004]);
@@ -741,7 +757,10 @@ async fn a_failing_script_in_the_middle_changes_nothing() {
         matches!(err, UndoError::Script { version: 9002, .. }),
         "{err}"
     );
-    assert!(err.to_string().contains("9002_undo_probe_column.sql"), "{err}");
+    assert!(
+        err.to_string().contains("9002_undo_probe_column.sql"),
+        "{err}"
+    );
     assert_eq!(snapshot(&pool).await, before);
     pool.close().await;
 }
@@ -774,7 +793,11 @@ async fn refuses_a_migration_this_program_does_not_know() {
         .iter_mut()
         .find(|x| x.version == 9001)
         .unwrap();
-    *changed = migration(9001, "undo_probe_tables", &format!("{TABLES_UP}-- changed\n"));
+    *changed = migration(
+        9001,
+        "undo_probe_tables",
+        &format!("{TABLES_UP}-- changed\n"),
+    );
     let err = undo_for_target(&path, &floor(), &other_checksum)
         .await
         .unwrap_err();
@@ -1015,7 +1038,11 @@ async fn the_main_file_holds_the_result() {
     );
     let mut wal = path.clone().into_os_string();
     wal.push("-wal");
-    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "the -wal is empty");
+    assert_eq!(
+        std::fs::metadata(&wal).unwrap().len(),
+        0,
+        "the -wal is empty"
+    );
 
     let copy = dir.path().join("copy.db");
     std::fs::copy(&path, &copy).unwrap();
@@ -1045,7 +1072,9 @@ async fn another_writer_makes_it_refuse_after_the_busy_timeout() {
     let set = made_up_set();
     migrate(&pool, set.migrations.clone()).await.unwrap();
     let before = snapshot(&pool).await;
-    let mut writer = SqliteConnection::connect_with(&options(&path)).await.unwrap();
+    let mut writer = SqliteConnection::connect_with(&options(&path))
+        .await
+        .unwrap();
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut writer)
         .await

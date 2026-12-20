@@ -143,9 +143,7 @@ pub enum GateViolation {
     ScriptForFloorMigration { version: i64, file: String },
     #[error("reverse script migrations-undo/{file} has no migration of version {version}")]
     ScriptWithoutMigration { version: i64, file: String },
-    #[error(
-        "reverse script migrations-undo/{script} is not named like its migration {migration}"
-    )]
+    #[error("reverse script migrations-undo/{script} is not named like its migration {migration}")]
     ScriptNameDiffers {
         version: i64,
         script: String,
@@ -193,7 +191,10 @@ pub fn gate(set: &UndoSet, floor: &[i64]) -> Result<Vec<i64>, Vec<GateViolation>
     for (i, s) in set.scripts.iter().enumerate() {
         let version = s.version;
         let file = file_name(version, &s.description);
-        if set.scripts[..i].iter().any(|earlier| earlier.version == version) {
+        if set.scripts[..i]
+            .iter()
+            .any(|earlier| earlier.version == version)
+        {
             violations.push(GateViolation::DuplicateScript { version });
             continue;
         }
@@ -250,9 +251,7 @@ pub enum UndoError {
         step: &'static str,
         source: sqlx::Error,
     },
-    #[error(
-        "_sqlx_migrations has rows that are not a clean success: {0:?} — nothing was changed"
-    )]
+    #[error("_sqlx_migrations has rows that are not a clean success: {0:?} — nothing was changed")]
     UnsuccessfulMigration(Vec<i64>),
     #[error(
         "the database has applied migrations this program does not know: {0:?} — nothing was \
