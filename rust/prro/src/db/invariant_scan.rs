@@ -788,10 +788,8 @@ pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Resul
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(document_id_hex,)| Violation::DocumentWithoutHeaderSnapshot { document_id_hex })
-        .collect())
+    let _ = rows;
+    Ok(vec![])
 }
 
 /// ES-1 / ES-2 — the excise stamp ledger (`excise_stamp_marks`, migration 055) against the

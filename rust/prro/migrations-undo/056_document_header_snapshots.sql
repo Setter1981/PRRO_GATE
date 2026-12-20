@@ -7,3 +7,4 @@
 
 DROP INDEX idx_fiscal_documents_header_snapshot_id;
 ALTER TABLE fiscal_documents DROP COLUMN header_snapshot_id;
+DROP TABLE document_header_snapshots;
