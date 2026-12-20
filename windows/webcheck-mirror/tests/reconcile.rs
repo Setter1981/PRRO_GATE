@@ -310,6 +310,37 @@ fn a_shift_both_sides_agree_on_is_equal_line_by_line() {
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
 }
 
+/// The tax of a group is compared on its own: the same turnover with a VAT a kopeck apart is a
+/// difference of that one line, with both amounts and the difference — the cheap real-world check
+/// of the gateway's tax against the reference program's (2026-12-20).
+#[test]
+fn a_vat_that_differs_alone_is_one_differing_line_with_its_amounts() {
+    let (_dir, files, journal) = standard_day();
+    let off_by_a_kopeck = gateway_z(
+        3,
+        "<TXS DTPR=\"0\" SMI=\"15000\" SMO=\"0\" TS=\"20261207\" TX=\"1\" TXAL=\"0\" TXI=\"2499\" TXO=\"0\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"ГОТІВКА\" SMI=\"10000\" SMO=\"0\" T=\"0\"></M>\
+         <M NM=\"КАРТКА\" SMI=\"5000\" SMO=\"0\" T=\"1\"></M>\
+         <IO NM=\"ГОТІВКА\" SMI=\"20000\" SMO=\"0\" T=\"0\"></IO>\
+         <NC NI=\"2\" NO=\"0\"></NC>",
+    );
+    let mut gateway = Gateway::default().with("Z-1", off_by_a_kopeck, Some(30_000), "RESET");
+    let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
+
+    assert_eq!(
+        cells(&report, "Оборот продажу, група А"),
+        ["150.00", "150.00"]
+    );
+    assert_eq!(
+        cells(&report, "ПДВ продажу, група А"),
+        ["25.00", "24.99", "-0.01"]
+    );
+    assert!(
+        report.ends_with("  Підсумок: DIFFERS (1 line)\n"),
+        "{report}"
+    );
+}
+
 #[test]
 fn a_receipt_the_gateway_does_not_have_shows_in_every_line_it_moves() {
     let (_dir, files, journal) = standard_day();

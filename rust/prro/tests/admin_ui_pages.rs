@@ -573,6 +573,7 @@ fn every_attention_code_has_a_sentence() {
         offline_month_seconds_used: i64::MAX,
         offline_enabled: true,
         auto_replenish_stopped: true,
+        shift_seconds: Some(i64::MAX),
     };
     for mode in [
         NodeMode::Online,

@@ -82,6 +82,9 @@ pub fn attention(code: &str) -> Option<&'static str> {
             "Зміна потребує ручного розбору: ДПС не прийняла частину офлайн-документів."
         }
         "SHIFT_ERROR" => "Зміна в стані помилки — потрібне втручання.",
+        "SHIFT_DURATION_LIMIT_NEAR" => {
+            "Зміна триває 23 години або довше: о 24 годині продаж буде заборонено, а зміну закриє автоматичний Z-звіт — закрийте зміну."
+        }
         "DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION" => {
             "Є документи, які чекають на рішення людини (див. «Чеки, які ДПС не прийняв»)."
         }
@@ -442,6 +445,7 @@ mod tests {
             "NODE_CRYPTO_DEGRADED",
             "SHIFT_REQUIRES_MANUAL_RECONCILIATION",
             "SHIFT_ERROR",
+            "SHIFT_DURATION_LIMIT_NEAR",
             "DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION",
             "NO_SIGNING_KEY",
             "KEY_EXPIRING",

@@ -13,7 +13,8 @@
 //!      of the FN's current OPEN session.
 //!   3. **168h cumulative offline / calendar month** — RECOMPUTED-ON-READ by
 //!      summing each offline session's `[opened_at, closed_at)` overlap with the
-//!      current calendar month (UTC), plus the still-open session's
+//!      current calendar month in Kyiv (Europe/Kyiv — a legal limit of a Ukrainian
+//!      register; `calendar_month_bounds`), plus the still-open session's
 //!      `[opened_at, now)`, PLUS every gap between two consecutive sessions in
 //!      which no receipt was registered online (Order 317, section V, point 10 —
 //!      owner's ruling 2026-12-16; [`gaps_between_sessions`],
@@ -33,12 +34,16 @@
 //! INV-1 safe).
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono_tz::Europe::Kiev;
 use sqlx::SqlitePool;
 
 // ─── budget thresholds (INV-08 / INV-09 / INV-10, LEGAL_INVARIANTS.md) ───
 
 /// 24h continuous shift duration (INV — LEGAL_INVARIANTS.md "24h shift limit").
 pub const SHIFT_MAX_SECONDS: i64 = 24 * 3600;
+/// The shift age from which the register's status warns that the 24 h limit is near
+/// (`register_health::attention` → `SHIFT_DURATION_LIMIT_NEAR`); refuses nothing.
+pub const SHIFT_DURATION_NEAR_SECONDS: i64 = 23 * 3600;
 /// 36h continuous offline session (INV-09).
 pub const OFFLINE_SESSION_MAX_SECONDS: i64 = 36 * 3600;
 /// 168h cumulative offline per calendar month (INV-10).
@@ -134,7 +139,7 @@ pub fn elapsed_seconds_clamped(start: DateTime<Utc>, now: DateTime<Utc>) -> i64 
 }
 
 /// Overlap (seconds) of the half-open interval `[start, end)` with the calendar
-/// month (UTC) that contains `now`. Used to recompute the 168h monthly
+/// month in Kyiv that contains `now`. Used to recompute the 168h monthly
 /// accumulator from durable session rows without a stored counter.
 ///
 /// - `end == None` means the session is still open → clamp the end to `now`.
@@ -151,20 +156,26 @@ pub fn month_overlap_seconds(
     (seg_end - seg_start).num_seconds().max(0)
 }
 
-/// `[first-of-month 00:00:00 UTC, first-of-next-month 00:00:00 UTC)` for the
-/// month containing `now`.
+/// `[first-of-month 00:00:00 Kyiv, first-of-next-month 00:00:00 Kyiv)`, as UTC instants, for
+/// the Kyiv calendar month containing `now`.
+///
+/// The 168 h limit is a legal one for a Ukrainian register, so its month is the calendar month
+/// in Kyiv (Europe/Kyiv, summer / winter time included) — the same zone the document time
+/// (`stage_sign::format_kyiv_local`) and the scheduled Z (`scheduled_z::last_due_at`) use. A
+/// month starts at 21:00 or 22:00 UTC of the previous day. Midnight is never inside Kyiv's
+/// summer / winter change (03:00 / 04:00 on the last Sunday of March / October), so the
+/// first-of-month instant is always a single one; `earliest` is only the defensive read.
 fn calendar_month_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let (y, m) = (now.year(), now.month());
-    let start = Utc
-        .with_ymd_and_hms(y, m, 1, 0, 0, 0)
-        .single()
-        .expect("first-of-month is always valid");
+    let local = now.with_timezone(&Kiev);
+    let (y, m) = (local.year(), local.month());
+    let midnight_of_first = |y: i32, m: u32| -> DateTime<Utc> {
+        Kiev.with_ymd_and_hms(y, m, 1, 0, 0, 0)
+            .earliest()
+            .expect("the first of a month at 00:00 exists in Kyiv")
+            .with_timezone(&Utc)
+    };
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    let next = Utc
-        .with_ymd_and_hms(ny, nm, 1, 0, 0, 0)
-        .single()
-        .expect("first-of-next-month is always valid");
-    (start, next)
+    (midnight_of_first(y, m), midnight_of_first(ny, nm))
 }
 
 /// A single durable offline-session interval feeding the monthly recompute.
@@ -629,8 +640,12 @@ mod tests {
         // A session spanning the June→July boundary; recompute for a July `now`
         // must count ONLY the July portion (the month accumulator RESETS at the
         // calendar boundary — RULING 3.3 "month rollover resets 168").
-        let opened = t("2026-06-30T22:00:00Z"); // 2h in June
-        let closed = Some(t("2026-07-01T02:00:00Z")); // 2h in July
+        // Re-based 2026-12-20: the month is the Kyiv calendar month, so the
+        // boundary is 2026-06-30T21:00Z (00:00 Kyiv summer time), and the session
+        // keeps its 2h + 2h split around THAT boundary (it was 22:00Z–02:00Z, split
+        // around 00:00Z).
+        let opened = t("2026-06-30T19:00:00Z"); // 2h in June (22:00–24:00 Kyiv)
+        let closed = Some(t("2026-06-30T23:00:00Z")); // 2h in July (00:00–02:00 Kyiv)
         let now_july = t("2026-07-10T00:00:00Z");
         assert_eq!(
             month_overlap_seconds(opened, closed, now_july),
@@ -642,12 +657,77 @@ mod tests {
         // accumulator is per-calendar-month (the July slice is excluded).  For a
         // CLOSED session the overlap is bounded by the month end, not by `now`
         // (the July recompute above independently excludes the June slice).
-        let now_june = t("2026-06-30T23:00:00Z");
+        let now_june = t("2026-06-30T20:00:00Z"); // 23:00 Kyiv, still June
         assert_eq!(
             month_overlap_seconds(opened, closed, now_june),
             2 * 3600,
-            "for a June now, only the June slice [22:00,24:00) counts (July excluded)"
+            "for a June now, only the June slice [22:00,24:00) Kyiv counts (July excluded)"
         );
+    }
+
+    // ── the month is the Kyiv calendar month (Europe/Kyiv), not the UTC one ──
+
+    /// A session across the Kyiv month boundary but inside one UTC month counts by the Kyiv
+    /// boundary; and the reverse — inside one Kyiv month, across the UTC boundary — counts
+    /// wholly in its Kyiv month.
+    #[test]
+    fn the_month_is_the_kyiv_calendar_month_not_the_utc_one() {
+        // August starts in Kyiv at 2026-07-31T21:00Z (00:00 summer time).
+        // 20:00Z–23:00Z on 31 July: all July in UTC; in Kyiv 1 h July, 2 h August.
+        let (o, c) = (t("2026-07-31T20:00:00Z"), Some(t("2026-07-31T23:00:00Z")));
+        assert_eq!(
+            month_overlap_seconds(o, c, t("2026-08-10T00:00:00Z")),
+            2 * 3600
+        );
+        assert_eq!(month_overlap_seconds(o, c, t("2026-07-20T00:00:00Z")), 3600);
+        // 22:00Z on 31 July – 02:00Z on 1 August: across the UTC boundary, all August in Kyiv
+        // (01:00–05:00).
+        let (o, c) = (t("2026-07-31T22:00:00Z"), Some(t("2026-08-01T02:00:00Z")));
+        assert_eq!(
+            month_overlap_seconds(o, c, t("2026-08-10T00:00:00Z")),
+            4 * 3600
+        );
+        assert_eq!(month_overlap_seconds(o, c, t("2026-07-20T00:00:00Z")), 0);
+        // `now` itself is placed by Kyiv time: 22:30Z on 31 July is already August there.
+        assert_eq!(
+            calendar_month_bounds(t("2026-07-31T22:30:00Z")).0,
+            t("2026-07-31T21:00:00Z")
+        );
+        assert_eq!(
+            calendar_month_bounds(t("2026-07-31T20:59:59Z")).1,
+            t("2026-07-31T21:00:00Z")
+        );
+    }
+
+    /// The boundaries follow Kyiv's summer / winter time: a month in which the clock changes
+    /// starts at one offset and ends at the other.
+    #[test]
+    fn the_kyiv_month_follows_summer_and_winter_time() {
+        // October 2026: starts in summer time (UTC+3), ends in winter time (UTC+2) — the clock
+        // goes back on 25 October; 31 days and one hour.
+        let (start, next) = calendar_month_bounds(t("2026-10-15T12:00:00Z"));
+        assert_eq!(start, t("2026-09-30T21:00:00Z"));
+        assert_eq!(next, t("2026-10-31T22:00:00Z"));
+        assert_eq!((next - start).num_hours(), 31 * 24 + 1);
+        // March 2027: starts in winter time, ends in summer time (28 March); 31 days less one
+        // hour.
+        let (start, next) = calendar_month_bounds(t("2027-03-15T12:00:00Z"));
+        assert_eq!(start, t("2027-02-28T22:00:00Z"));
+        assert_eq!(next, t("2027-03-31T21:00:00Z"));
+        assert_eq!((next - start).num_hours(), 31 * 24 - 1);
+        // A session across the winter-time boundary into November: 21:30Z–22:30Z on 31 October
+        // is 23:30–00:30 Kyiv — half an hour in each month.
+        let (o, c) = (t("2026-10-31T21:30:00Z"), Some(t("2026-10-31T22:30:00Z")));
+        assert_eq!(month_overlap_seconds(o, c, t("2026-11-05T00:00:00Z")), 1800);
+        assert_eq!(month_overlap_seconds(o, c, t("2026-10-20T00:00:00Z")), 1800);
+        // December → January across the year.
+        let (start, next) = calendar_month_bounds(t("2026-12-31T22:30:00Z"));
+        assert_eq!(
+            start,
+            t("2026-12-31T22:00:00Z"),
+            "00:30 on 1 January in Kyiv"
+        );
+        assert_eq!(next, t("2027-01-31T22:00:00Z"));
     }
 
     #[test]

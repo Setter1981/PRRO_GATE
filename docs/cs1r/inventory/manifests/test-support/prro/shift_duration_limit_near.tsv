@@ -1,0 +1,5 @@
+test-support	prro	prro::shift_duration_limit_near	the_counters_carry_the_shift_age_and_the_warning_follows_it	false
+test-support	prro	prro::shift_duration_limit_near	the_status_route_lists_the_warning	false
+test-support	prro	prro::shift_duration_limit_near	the_warning_appears_at_23_hours_and_not_before	false
+test-support	prro	prro::shift_duration_limit_near	the_warning_comes_after_the_mode_and_before_the_documents	false
+test-support	prro	prro::shift_duration_limit_near	the_warning_is_only_for_a_shift_a_sale_can_still_be_issued_in	false

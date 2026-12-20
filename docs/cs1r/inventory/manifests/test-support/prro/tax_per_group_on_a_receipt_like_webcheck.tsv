@@ -1,0 +1,2 @@
+test-support	prro	prro::tax_per_group_on_a_receipt_like_webcheck	each_group_s_tax_is_the_reference_rule_on_that_group_s_base	false
+test-support	prro	prro::tax_per_group_on_a_receipt_like_webcheck	with_a_line_discount_the_group_s_base_is_its_sum_after_the_discount	false
