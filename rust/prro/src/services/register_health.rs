@@ -13,7 +13,9 @@ use sqlx::SqlitePool;
 
 use crate::db::models::enums::{NodeMode, ShiftState};
 use crate::db::repositories::fiscal_number_config;
-use crate::services::time_budget::{self, Clock, OFFLINE_MONTH_MAX_SECONDS};
+use crate::services::time_budget::{
+    self, Clock, OFFLINE_MONTH_MAX_SECONDS, SHIFT_DURATION_NEAR_SECONDS,
+};
 
 /// The register's counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,9 @@ pub struct Counters {
     /// request got no answer (or the chains disagree), and no later document has been
     /// accepted since (`offline_sync::auto_replenish`).
     pub auto_replenish_stopped: bool,
+    /// Seconds since the register's current shift was opened — the 24 h shift budget
+    /// (`time_budget::Budgets::shift_seconds`); `None` when there is no shift to measure.
+    pub shift_seconds: Option<i64>,
 }
 
 /// Read the counters of `fiscal_number`.
@@ -62,11 +67,9 @@ pub async fn counters(
     .bind(fiscal_number)
     .fetch_one(pool)
     .await?;
-    let offline_month_seconds_used =
-        time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
-            .await?
-            .month_seconds
-            .unwrap_or(0);
+    let budgets = time_budget::compute_budgets_for_fn(pool, clock, fiscal_number).await?;
+    let offline_month_seconds_used = budgets.month_seconds.unwrap_or(0);
+    let shift_seconds = budgets.shift_seconds;
     let offline_enabled = fiscal_number_config::get(pool, fiscal_number)
         .await?
         .is_some_and(|register| register.offline_enabled);
@@ -79,6 +82,7 @@ pub async fn counters(
         offline_month_seconds_used,
         offline_enabled,
         auto_replenish_stopped,
+        shift_seconds,
     })
 }
 
@@ -106,6 +110,18 @@ pub fn attention(
         }
         ShiftState::Error => reasons.push("SHIFT_ERROR"),
         _ => {}
+    }
+    // The shift a sale can still be issued in has run 23 h or more: at 24 h a sale is refused
+    // (`SHIFT_DURATION_LIMIT_EXCEEDED`) and the automatic Z closes the shift. A warning only —
+    // nothing is refused by it; it stays while the shift stays open.
+    if matches!(
+        shift_state,
+        ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+    ) && counters
+        .shift_seconds
+        .is_some_and(|s| s >= SHIFT_DURATION_NEAR_SECONDS)
+    {
+        reasons.push("SHIFT_DURATION_LIMIT_NEAR");
     }
     if counters.manual_reconciliation > 0 {
         reasons.push("DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION");

@@ -614,10 +614,12 @@ async fn a_session_closed_before_the_fix_in_the_sqlite_form_counts_its_own_lengt
     .await
     .unwrap();
 
+    // The last instant is the last second of December in Kyiv (re-based 2026-12-20: the month
+    // is the Kyiv calendar month; 23:59:59 UTC on 31 December is already January there).
     for now in [
         "2026-12-01T10:30:00Z",
         "2026-12-08T00:00:00Z",
-        "2026-12-31T23:59:59Z",
+        "2026-12-31T21:59:59Z",
     ] {
         let budgets =
             time_budget::compute_budgets_for_fn(app.db(), &FixedClock::from_rfc3339(now), FN)
