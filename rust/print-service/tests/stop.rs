@@ -8,24 +8,37 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::Request;
 use serde_json::json;
-use support::{big_items, file, job, tcp, Service, StubPrinter};
+use support::{big_items, job, tcp, Service, StubPrinter};
 use tower::ServiceExt;
 
+fn post(path: &str, body: &serde_json::Value) -> Request<Body> {
+    Request::post(path)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 /// Once the stop began, a request that still reaches the routes (on a connection opened
-/// before) is refused, not queued.
+/// before) is refused, not queued — also for a printer busy with the job in hand, whose queue
+/// is still open: a job queued there now would only be dropped.
 #[tokio::test]
 async fn once_the_stop_began_a_request_is_refused_stopping() {
-    let dir = tempfile::tempdir().unwrap();
-    let settings = print_service::Settings::from_toml(&file("front", dir.path(), "")).unwrap();
+    let stub = StubPrinter::paused().await; // never released: the job stays in hand
+    let toml = format!(
+        "write_timeout_ms = 30000\n{}",
+        tcp("front", &stub.address(), "")
+    );
+    let settings = print_service::Settings::from_toml(&toml).unwrap();
     let reg = print_service::printers::Registry::start(&settings);
-    reg.begin_stop();
     let app = print_service::api::router(reg.clone());
-    let body = job("front", "wait", json!([{"kind": "text", "text": "x"}]));
-    let req = Request::post("/v1/print")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&body).unwrap()))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let first = job("front", "queue", big_items(400_000));
+    let resp = app.clone().oneshot(post("/v1/print", &first)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    until_connected(&stub, 1).await;
+
+    reg.begin_stop();
+    let late = job("front", "queue", json!([{"kind": "text", "text": "x"}]));
+    let resp = app.clone().oneshot(post("/v1/print", &late)).await.unwrap();
     assert_eq!(resp.status(), 503);
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -36,8 +49,8 @@ async fn once_the_stop_began_a_request_is_refused_stopping() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), 503);
-    reg.join_workers().await;
-    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    // Only the job in hand is there.
+    assert_eq!(reg.all()[0].status().queued, 1);
 }
 
 async fn until_connected(stub: &StubPrinter, n: usize) {

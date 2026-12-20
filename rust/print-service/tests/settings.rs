@@ -187,15 +187,39 @@ fn incomplete_or_bad_entries_are_refused() {
 
 #[test]
 fn the_program_refuses_to_start_with_such_settings() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.toml");
-    std::fs::write(&path, format!("listen = \"0.0.0.0:9120\"\n{ONE_PRINTER}")).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_print-service"))
+    // Port 0: should the refusal ever be lost, the program binds a free port, not a known one.
+    std::fs::write(&path, format!("listen = \"0.0.0.0:0\"\n{ONE_PRINTER}")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_print-service"))
         .arg("--config")
         .arg(&path)
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // A bounded wait: a program that starts after all is stopped, and the test fails.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program started with a listen address off this computer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
     assert!(stderr.contains("not a loopback address"), "{stderr}");
 }
