@@ -242,12 +242,16 @@ pub enum UndoOutcome {
 
 /// Why [`undo_for_target`] refused. Whatever the variant, NOTHING was changed: every check runs
 /// before the commit, and an error before the commit rolls the transaction back.
+///
+/// (No variant may be named like a type the compile-fail tests print — `Sqlite`, say: rustc
+/// then stops shortening that type's path in their expected output.)
 #[derive(Debug, Error)]
 pub enum UndoError {
     #[error("opening {path}: {source} — nothing was changed")]
     Open { path: PathBuf, source: sqlx::Error },
+    /// A database step of the runner failed (`step` names it).
     #[error("{step}: {source} — nothing was changed")]
-    Sqlite {
+    DatabaseStep {
         step: &'static str,
         source: sqlx::Error,
     },
@@ -284,7 +288,7 @@ pub enum UndoError {
 }
 
 fn sqlite(step: &'static str) -> impl FnOnce(sqlx::Error) -> UndoError {
-    move |source| UndoError::Sqlite { step, source }
+    move |source| UndoError::DatabaseStep { step, source }
 }
 
 /// Reverse every migration applied to the database at `db` that the target program does not
@@ -319,9 +323,9 @@ fn sqlite(step: &'static str) -> impl FnOnce(sqlx::Error) -> UndoError {
 ///
 /// Writers: the caller guarantees nobody else writes (the service is stopped). If somebody
 /// does, `BEGIN IMMEDIATE` waits up to the busy timeout (5 s) for the write lock and then
-/// refuses ([`UndoError::Sqlite`], step `begin immediate`), changing nothing; once the runner
-/// holds the lock, other writers wait for it. Readers are not blocked (WAL) and see the old
-/// structure until the commit.
+/// refuses ([`UndoError::DatabaseStep`], step `begin immediate`), changing nothing; once the
+/// runner holds the lock, other writers wait for it. Readers are not blocked (WAL) and see the
+/// old structure until the commit.
 ///
 /// The WAL: the commit lands in `<db>-wal`. A program that opens the SAME path sees it without
 /// a checkpoint — SQLite reads the `-wal` of a file it opens. But the database is the file

@@ -1084,7 +1084,7 @@ async fn another_writer_makes_it_refuse_after_the_busy_timeout() {
     assert!(
         matches!(
             err,
-            UndoError::Sqlite {
+            UndoError::DatabaseStep {
                 step: "begin immediate",
                 ..
             }
