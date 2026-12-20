@@ -68,9 +68,11 @@ threshold. **A release with one signature is never installed by this build.**
 
 One decision (`update::second_signature::may_install`) is asked by every path: the loop's
 check before anything is downloaded, the loop's install, the operator's `prro admin update
-check [--retry-failed]` and `install`, and the admin page's «Встановити зараз» and «Спробувати
-ще раз». There is no other way to a downloaded, staged or installed package (no install from a
-local file); a test pins it at the source.
+check [--retry-failed]` and `install`, the admin page's «Встановити зараз» and «Спробувати
+ще раз», and the start's install of a release staged before it (its signed files kept by the
+check, judged again — "The moments a staged release is looked at", below). There is no other
+way to a downloaded, staged or installed package (no install from a file the gateway did not
+fetch and verify itself); a test pins it at the source.
 
 **Publishing order.** Put the files in place so that no gateway ever sees a manifest without
 its second file: the package first, then `manifest.json.sig` and `manifest.json.sig2`, and

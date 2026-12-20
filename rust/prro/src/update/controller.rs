@@ -96,6 +96,17 @@ impl QuietProbe for ServiceProbe {
     }
 }
 
+/// What is in flight at the start, before anything runs ([`UpdateController::install_at_start`]):
+/// no write path and no operator action has started yet — the ledger alone.
+struct AtStartProbe(sqlx::SqlitePool);
+
+#[async_trait::async_trait]
+impl QuietProbe for AtStartProbe {
+    async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+        Ok(Snapshot::of(0, 0, read_ledger(&self.0).await?))
+    }
+}
+
 /// What the operator sees.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Status {
@@ -793,38 +804,27 @@ impl UpdateController {
             tracing::info!(target: "prro::update", %refusal, "the staged package is absent or incomplete; the loop downloads it later");
             return false;
         }
-        let staged = Staged {
+        self.set_staged(Some(Staged {
             release,
             package,
             second_signature: second,
-        };
-        self.set_staged(Some(staged.clone()));
+        }));
         pending::note(pool, chrono::Utc::now()).await;
-        let ledger = match read_ledger(pool).await {
-            Ok(ledger) => ledger,
-            Err(e) => {
-                tracing::warn!(target: "prro::update", error = %e, "the ledger could not be read at the start; the loop looks later");
-                return false;
+        // The SAME install as the loop's and the operator's ([`Self::install`]: the second
+        // signature, the rules — a normal release waiting too long taken as urgent — and the
+        // request), over the ledger as the start left it: nothing runs yet. The service attaches
+        // its own probe before it serves.
+        self.attach(Arc::new(AtStartProbe(pool.clone())), pool.clone());
+        match self.install().await {
+            Ok(line) => {
+                tracing::info!(target: "prro::update", "at the start, before anything is served: {line}");
+                true
             }
-        };
-        let staged = self.as_installed(staged, pool).await;
-        let decision = decide(staged.release.urgency, &Snapshot::of(0, 0, ledger));
-        if decision != Decision::InstallNow {
-            self.record(&format!(
-                "not installed at the start: {}",
-                decision.reason().unwrap_or_default()
-            ));
-            return false;
+            Err(withheld) => {
+                self.record(&format!("not installed at the start: {}", withheld.line()));
+                false
+            }
         }
-        let line = format!(
-            "installing {} at the start, before anything is served: backs up, checks the new \
-             program, swaps and starts it",
-            staged.release.version
-        );
-        tracing::info!(target: "prro::update", "{line}");
-        self.record(&line);
-        self.install.send_replace(Some(staged));
-        true
     }
 
     /// `staged` as the rules take it now: a NORMAL release that has waited
@@ -4608,12 +4608,13 @@ mod tests {
         assert_eq!(asked.release.version.to_string(), "0.2.0");
         assert_eq!(asked.release.urgency, Urgency::Normal);
         assert_eq!(std::fs::read(&asked.package).unwrap(), at.body);
+        // Asked for by the one install the loop and the operator use.
         assert!(at
             .c
             .status()
             .last_result
             .unwrap_or_default()
-            .contains("at the start"));
+            .starts_with("installing 0.2.0"));
         assert!(!at.start().await, "one attempt per start");
         assert!(at.c.take_install_request().is_none());
     }
@@ -4640,6 +4641,12 @@ mod tests {
             Some("0.2.0".into()),
             "staged for the loop"
         );
+        assert!(at
+            .c
+            .status()
+            .last_result
+            .unwrap_or_default()
+            .starts_with("not installed at the start: a normal update waits for every shift"));
         let at = AtStart::new(enabled()).await;
         at.open_shift().await;
         at.stage(&release_key().0, "0.3.0", Urgency::Urgent, "t");

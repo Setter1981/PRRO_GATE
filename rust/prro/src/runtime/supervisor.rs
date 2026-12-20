@@ -532,6 +532,10 @@ where
             target: "prro::runtime::supervisor",
             "supervisor: a stop was asked for during the start; stopping before serving"
         );
+        // Nothing of this round outlives it through the update controller (review B1).
+        if let Some(updates) = app.updates() {
+            updates.detach();
+        }
         return Ok(());
     }
 
