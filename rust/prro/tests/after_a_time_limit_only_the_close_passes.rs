@@ -11,9 +11,9 @@
 //!   - for each limit (24 h online and offline, 36 h and 168 h offline): a service cash-in, a
 //!     service cash-out, the cash advance to a card (and, as before, a sale and a return) are
 //!     refused with THAT limit's code — row-less, before anything is minted: no document, no
-//!     local number, no offline code, no session BEGIN, nothing sent; the inbox row is left NEW
-//!     (the ingress releases it, the same request can be sent again — pinned through the ingress
-//!     for a service cash-in);
+//!     local number, no offline code, no session BEGIN, nothing sent; the inbox row is left NEW,
+//!     a retryable refusal, and the same request sent again through the ingress is answered as a
+//!     sale's is (idempotency unchanged);
 //!   - the Z is accepted past each limit — offline it is the session's first document, so its
 //!     lazy BEGIN passes the same gate; a SHIFT_CLOSE is accepted past 24 h;
 //!   - SHIFT_OPEN keeps its own rules: after the Z of a shift opened 24 h ago (the clock the gate
@@ -412,7 +412,7 @@ const NOT_THE_CLOSE: &[(&str, &str, Option<i64>)] = &[
 
 /// Every document of [`NOT_THE_CLOSE`] is refused with `code`, row-less: no document (for it or
 /// a lazy BEGIN), no local number, no offline code, no session, nothing sent; the inbox row stays
-/// NEW (not terminal — the ingress releases it and the same request may be sent again).
+/// NEW (a retryable refusal, not terminalised — as a sale's).
 async fn every_document_but_the_close_is_refused(rig: &Rig, code: &str, tag: &str) {
     for (op, payload, total) in NOT_THE_CLOSE {
         let before = ledger(rig.app.db(), &rig.dps).await;
@@ -577,61 +577,81 @@ async fn after_24_hours_the_x_report_is_still_served() {
     );
 }
 
-/// Through the ingress: a service cash-in past 24 h is answered 503 with the limit's code; the
-/// SAME request (the same idempotency key) sent again gets the same answer — the inbox row was
-/// released, not terminalised — and nothing is ever minted.
-#[tokio::test]
-async fn after_24_hours_a_refused_service_cash_in_can_be_sent_again_with_the_same_key() {
-    let rig = opened_shift("", CLOCK_PAST_24H, &["DPS-OPEN"]).await;
-    let cmd: CanonicalCommand = serde_json::from_value(serde_json::json!({
+/// A 1C command of `command_type` with `payload`, for the ingress.
+fn wire_command(command_type: &str, key: &str, payload: serde_json::Value) -> CanonicalCommand {
+    serde_json::from_value(serde_json::json!({
         "schema_version": "1.0",
         "fiscal_number": FN,
-        "command_type": "SERVICE_IN",
-        "idempotency_key": "idem-oz-24-IN-again",
+        "command_type": command_type,
+        "idempotency_key": key,
         "cashier_id": CASHIER,
         "department": null,
         "return_check_number": null,
-        "payload": {"direction": "SALE", "goods": [], "payments": [],
-                    "totals": {"sale_kopecks": 45000, "return_kopecks": 0}},
+        "payload": payload,
     }))
-    .expect("the service cash-in command");
-    let before = ledger(rig.app.db(), &rig.dps).await;
-    for attempt in 1..=2 {
-        let resp = handle_command(
-            &cmd,
-            FN,
-            DriverId::new(DRIVER).unwrap(),
-            Protocol::Rest,
-            rig.app.db(),
-            rig.app.db_secure(),
-            rig.wp.as_ref(),
-        )
-        .await;
-        let code = match &resp.body {
-            IngressBody::Error(e) => e.error_code.clone(),
-            other => panic!("attempt {attempt}: expected a refusal, got {other:?}"),
-        };
-        assert_eq!(
-            (resp.http_status, code.as_str()),
-            (503, SHIFT_24H),
-            "attempt {attempt}"
-        );
-        assert_eq!(
-            ledger(rig.app.db(), &rig.dps).await,
-            before,
-            "attempt {attempt}"
-        );
-    }
-    let left: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    .expect("the 1C wire command")
+}
+
+/// The ingress's answer: the HTTP status and the error code (`OK` on success).
+async fn through_the_ingress(rig: &Rig, cmd: &CanonicalCommand) -> (u16, String) {
+    let resp = handle_command(
+        cmd,
+        FN,
+        DriverId::new(DRIVER).unwrap(),
+        Protocol::Rest,
+        rig.app.db(),
+        rig.app.db_secure(),
+        rig.wp.as_ref(),
     )
-    .bind(FN)
-    .bind("idem-oz-24-IN-again")
-    .fetch_one(rig.app.db())
-    .await
-    .unwrap();
-    assert_eq!(left, 0, "the refused request's inbox row was released each time");
-    assert_eq!(doc_count_by_type(rig.app.db(), "SERVICE_IN").await, 0);
+    .await;
+    match resp.body {
+        IngressBody::Error(e) => (resp.http_status, e.error_code),
+        _ => (resp.http_status, "OK".into()),
+    }
+}
+
+/// Idempotency unchanged — a service cash-in past 24 h is answered exactly as a sale is: through
+/// the ingress, 503 with the limit's code; the SAME request (the same idempotency key) sent again
+/// is answered from its inbox row (`202 IN_PROGRESS` — a retryable refusal leaves the row `NEW`,
+/// the inbox reaper ends it later), never attempted a second time; nothing is ever minted.
+#[tokio::test]
+async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() {
+    let rig = opened_shift("", CLOCK_PAST_24H, &["DPS-OPEN"]).await;
+    prro::runtime::bootstrap::bootstrap_fn_defaults(rig.app.db_secure(), FN)
+        .await
+        .expect("default tax groups and payment forms");
+    let cash_in = wire_command(
+        "SERVICE_IN",
+        "idem-oz-24-IN-twice",
+        serde_json::json!({"direction": "SALE", "goods": [], "payments": [],
+            "totals": {"sale_kopecks": 45000, "return_kopecks": 0}}),
+    );
+    let sale = wire_command(
+        "SELL",
+        "idem-oz-24-SELL-twice",
+        serde_json::json!({
+            "direction": "SALE",
+            "goods": [{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 2550,
+                       "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}],
+            "payments": [{"type": "CASH", "amount_kopecks": 2550}],
+            "totals": {"sale_kopecks": 2550, "return_kopecks": 0}
+        }),
+    );
+    let before = ledger(rig.app.db(), &rig.dps).await;
+    let mut answers = Vec::new();
+    for cmd in [&cash_in, &sale] {
+        let first = through_the_ingress(&rig, cmd).await;
+        let again = through_the_ingress(&rig, cmd).await;
+        answers.push((first, again));
+    }
+    let refused_then_pending = ((503, SHIFT_24H.to_string()), (202, "IN_PROGRESS".to_string()));
+    assert_eq!(answers[0], refused_then_pending, "the service cash-in");
+    assert_eq!(answers[1], refused_then_pending, "the sale");
+    assert_eq!(
+        ledger(rig.app.db(), &rig.dps).await,
+        before,
+        "nothing minted, numbered, drawn or sent"
+    );
 }
 
 // ─── 36 h ─────────────────────────────────────────────────────────────────────
