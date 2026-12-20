@@ -40,7 +40,7 @@ use prro::db::repositories::{fiscal_number_config as fn_cfg, payment_methods, ta
 use prro::runtime::ingress::dto::{CanonicalCommand, CanonicalResponse};
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::services::offline_sync::return_online_probe;
-use prro::services::print_view::Selector;
+use prro::services::print_view::{Selector, FROM_CURRENT_SETTINGS};
 use prro::services::printable::{self, PrintBlock, PrintSource};
 use prro::services::reconciliation::runtime::RuntimeView;
 use prro::transports::dps::dto::CheckSignBlob;
@@ -229,11 +229,7 @@ async fn issue_every_kind(s: &Stand) {
     go_offline_with_codes(s).await;
     answer(s, &command("SELL", "sale-off", Value::Null, apples_cash())).await;
     link_returns_and_drain(s).await;
-    answer(
-        s,
-        &command("Z_REPORT", "z", Value::Null, totals_only(0, 0)),
-    )
-    .await;
+    answer(s, &command("Z_REPORT", "z", Value::Null, totals_only(0, 0))).await;
 }
 
 // ── the forms ───────────────────────────────────────────────────────────────
@@ -306,11 +302,15 @@ fn assert_every_kind(forms: &Forms) {
         ])
     );
     assert!(
-        forms.iter().any(|(_, f)| f[0].kind == "SALE" && f[0].issued_offline),
+        forms
+            .iter()
+            .any(|(_, f)| f[0].kind == "SALE" && f[0].issued_offline),
         "an offline sale"
     );
     assert!(
-        forms.iter().any(|(_, f)| f[0].kind == "SALE" && !f[0].issued_offline),
+        forms
+            .iter()
+            .any(|(_, f)| f[0].kind == "SALE" && !f[0].issued_offline),
         "an online sale"
     );
 }
@@ -534,6 +534,18 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
     .await
     .unwrap();
 
+    // Each value that moves is an entry of THE list.
+    let listed: Vec<&str> = FROM_CURRENT_SETTINGS.iter().map(|(f, _)| *f).collect();
+    for field in [
+        "org_name",
+        "point_name",
+        "address",
+        "tax_number",
+        "vat_number",
+        "test_mode",
+    ] {
+        assert!(listed.contains(&field), "{field} is on the list: {listed:?}");
+    }
     let expected_profile = RegisterProfile {
         org_name: "ТОВ «НОВА ВИГАДАНА НАЗВА»".into(),
         point_name: "Кіоск «Інший»".into(),
@@ -661,7 +673,10 @@ async fn a_document_issued_after_the_change_shows_the_new_values() {
     let t = across_the_change(&s).await;
 
     let reprinted = vec![
-        ("SELL".to_string(), forms(&s, t.sale1).await.expect("sale 1")),
+        (
+            "SELL".to_string(),
+            forms(&s, t.sale1).await.expect("sale 1"),
+        ),
         ("Z_REPORT".to_string(), forms(&s, t.z1).await.expect("Z 1")),
     ];
     assert_same_forms(&t.before, &reprinted, "issued before the change");
@@ -802,7 +817,8 @@ async fn the_period_report_across_the_change_keeps_each_rate_and_form_name_as_is
     )
     .await
     .expect("the period form");
-    for label in ["ПДВ А=20.00%", "ПДВ А=7.00%", "Готівка", "Готівкові кошти"] {
+    for label in ["ПДВ А=20.00%", "ПДВ А=7.00%", "Готівка", "Готівкові кошти"]
+    {
         assert!(has(&paper, label), "{label}: {:#?}", paper.lines);
     }
 }
