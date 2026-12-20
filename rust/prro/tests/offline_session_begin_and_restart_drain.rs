@@ -1359,6 +1359,10 @@ async fn an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole
             target: prro::update::BUILD_TARGET.into(),
         },
         package,
+        second_signature: prro::update::second_signature::SecondSignature::Enough {
+            keys: 2,
+            needed: 2,
+        },
     };
     let outcome = apply::install(
         &layout,

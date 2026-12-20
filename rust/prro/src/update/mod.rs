@@ -26,8 +26,9 @@
 //!   the admin page.
 //! * [`restart`] — how the process hands over to the new program.
 //! * [`second_signature`] — the second signature file beside the manifest (design §12.2):
-//!   fetched once the manifest is accepted, checked against the trust root and REPORTED;
-//!   this build decides nothing by it (release R — "observed", not yet "required").
+//!   fetched once the manifest is accepted and checked against the trust root; REQUIRED — a
+//!   release is downloaded, staged and installed only when two distinct keys of the root sign
+//!   it ([`second_signature::may_install`], the one decision every path asks).
 //! * [`auto_install`] — "only by the button": the client's switch that forbids the loop's own
 //!   install (checked, downloaded and staged as before; installed only by the operator).
 
@@ -70,8 +71,12 @@ pub mod events {
     /// (once per package per run of the service, not once per check).
     pub const NOT_RETRIED: &str = "UPDATE_NOT_RETRIED";
     /// What the second signature file showed for an accepted release (once per release and
-    /// result per run of the service, not once per check). Reported only: nothing was refused.
+    /// result per run of the service, not once per check). Anything but "enough" (a WARNING
+    /// row): the release is not downloaded or installed — it waits.
     pub const SECOND_SIGNATURE: &str = "UPDATE_SECOND_SIGNATURE";
+    /// The operator asked for an install (command line or admin page) and it was refused
+    /// because the release's second signature is not enough: one row per such request.
+    pub const INSTALL_REFUSED_SECOND_SIGNATURE: &str = "UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE";
     /// The operator moved the automatic-install switch (`auto_install`): the old and the new
     /// position and the entrance. Not written when the position was already in force.
     pub const AUTO_INSTALL_SET: &str = "UPDATE_AUTO_INSTALL_SET";

@@ -114,11 +114,14 @@ impl Layout {
     }
 }
 
-/// A verified package waiting in the staging directory.
+/// A verified package waiting in the staging directory, and what its manifest's second
+/// signature showed when it was staged — the operator's and the loop's `install` ask
+/// [`super::second_signature::may_install`] of it before anything is asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
     pub release: Release,
     pub package: PathBuf,
+    pub second_signature: super::second_signature::SecondSignature,
 }
 
 /// A step boundary of the install (the test seam [`InstallOptions::interrupt_after`]).
