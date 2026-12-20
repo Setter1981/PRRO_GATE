@@ -1,0 +1,678 @@
+//! The Windows print queue as the service sees it — compiled and tested on every platform.
+//!
+//! `windows_raw` hands the service's ready ESC/POS bytes to a Windows printer's print queue as
+//! they are (data type `RAW`), the printer named by its Windows name. The Windows calls
+//! themselves are in `winspool.rs` (Windows only, the service's only `unsafe` code); this module
+//! is everything else:
+//!
+//! * [`Spooler`] — the seam: the four things the service asks of a print system. On Windows it
+//!   is the print spooler (`winspool::WinSpool`); tests give a fake.
+//! * the pure mappings — a printer's status flags → ready or not ([`printer_problems`]); what
+//!   the queue shows of a handed-over job → the answer of a `wait` request ([`Follow`]); the
+//!   call that failed → the reason code ([`reason_for_step`]).
+//! * [`WindowsRaw`] — the [`Device`]: every spooler call runs off the async runtime
+//!   (`spawn_blocking`) and under a bound.
+//!
+//! **A spooler that hangs.** A Windows call cannot be cancelled. When the bound runs out, the
+//! job is answered `failed` / `device_timeout` (a look: `unknown`) and the worker goes on to the
+//! next job; the call itself stays blocked in its thread of the runtime's blocking pool until
+//! Windows returns — then its handles are closed and its result is dropped. If Windows never
+//! returns, that thread is lost until the service exits (the exit does not wait for it: see
+//! `main.rs`). So that a hung spooler cannot take thread after thread, a printer has at most ONE
+//! hand-over in flight — a next job while the last one is still blocked fails at once
+//! (`device_timeout`) and is not sent — and at most [`READS_IN_FLIGHT`] reads (looks, follow-ups);
+//! the system printer list too. A hand-over the service stopped waiting for is not started if the
+//! printer had not been opened yet when the bound ran out; one whose document had begun is
+//! finished (never cut short, never deleted), so it may still print later.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use print_contract::{reason, Outcome, SystemPrinter};
+
+use crate::device::{Device, DeviceError, DeviceFuture, Handover};
+
+/// The most reads (looks, job follow-ups, the system printer list) in flight at once for one
+/// printer (for the list: for the service), blocked ones included.
+pub const READS_IN_FLIGHT: usize = 4;
+
+/// How often a `wait` request looks at its job in the Windows queue.
+pub const FOLLOW_EVERY: Duration = Duration::from_millis(100);
+
+/// The Windows SDK's numbers (`winspool.h`) of the flags this service reads. The Windows build
+/// checks each one against `windows-sys`.
+pub mod flags {
+    // PRINTER_INFO_2.Status
+    pub const PRINTER_STATUS_PAUSED: u32 = 0x0000_0001;
+    pub const PRINTER_STATUS_ERROR: u32 = 0x0000_0002;
+    pub const PRINTER_STATUS_PENDING_DELETION: u32 = 0x0000_0004;
+    pub const PRINTER_STATUS_PAPER_JAM: u32 = 0x0000_0008;
+    pub const PRINTER_STATUS_PAPER_OUT: u32 = 0x0000_0010;
+    pub const PRINTER_STATUS_MANUAL_FEED: u32 = 0x0000_0020;
+    pub const PRINTER_STATUS_PAPER_PROBLEM: u32 = 0x0000_0040;
+    pub const PRINTER_STATUS_OFFLINE: u32 = 0x0000_0080;
+    pub const PRINTER_STATUS_IO_ACTIVE: u32 = 0x0000_0100;
+    pub const PRINTER_STATUS_BUSY: u32 = 0x0000_0200;
+    pub const PRINTER_STATUS_PRINTING: u32 = 0x0000_0400;
+    pub const PRINTER_STATUS_OUTPUT_BIN_FULL: u32 = 0x0000_0800;
+    pub const PRINTER_STATUS_NOT_AVAILABLE: u32 = 0x0000_1000;
+    pub const PRINTER_STATUS_WAITING: u32 = 0x0000_2000;
+    pub const PRINTER_STATUS_PROCESSING: u32 = 0x0000_4000;
+    pub const PRINTER_STATUS_INITIALIZING: u32 = 0x0000_8000;
+    pub const PRINTER_STATUS_WARMING_UP: u32 = 0x0001_0000;
+    pub const PRINTER_STATUS_TONER_LOW: u32 = 0x0002_0000;
+    pub const PRINTER_STATUS_NO_TONER: u32 = 0x0004_0000;
+    pub const PRINTER_STATUS_PAGE_PUNT: u32 = 0x0008_0000;
+    pub const PRINTER_STATUS_USER_INTERVENTION: u32 = 0x0010_0000;
+    pub const PRINTER_STATUS_OUT_OF_MEMORY: u32 = 0x0020_0000;
+    pub const PRINTER_STATUS_DOOR_OPEN: u32 = 0x0040_0000;
+    pub const PRINTER_STATUS_SERVER_UNKNOWN: u32 = 0x0080_0000;
+    pub const PRINTER_STATUS_POWER_SAVE: u32 = 0x0100_0000;
+    pub const PRINTER_STATUS_SERVER_OFFLINE: u32 = 0x0200_0000;
+    pub const PRINTER_STATUS_DRIVER_UPDATE_NEEDED: u32 = 0x0400_0000;
+    // PRINTER_INFO_2.Attributes
+    pub const PRINTER_ATTRIBUTE_WORK_OFFLINE: u32 = 0x0000_0400;
+    // JOB_INFO_1.Status
+    pub const JOB_STATUS_PAUSED: u32 = 0x0000_0001;
+    pub const JOB_STATUS_ERROR: u32 = 0x0000_0002;
+    pub const JOB_STATUS_DELETING: u32 = 0x0000_0004;
+    pub const JOB_STATUS_SPOOLING: u32 = 0x0000_0008;
+    pub const JOB_STATUS_PRINTING: u32 = 0x0000_0010;
+    pub const JOB_STATUS_OFFLINE: u32 = 0x0000_0020;
+    pub const JOB_STATUS_PAPEROUT: u32 = 0x0000_0040;
+    pub const JOB_STATUS_PRINTED: u32 = 0x0000_0080;
+    pub const JOB_STATUS_DELETED: u32 = 0x0000_0100;
+    pub const JOB_STATUS_BLOCKED_DEVQ: u32 = 0x0000_0200;
+    pub const JOB_STATUS_USER_INTERVENTION: u32 = 0x0000_0400;
+    pub const JOB_STATUS_RESTART: u32 = 0x0000_0800;
+    pub const JOB_STATUS_COMPLETE: u32 = 0x0000_1000;
+    pub const JOB_STATUS_RETAINED: u32 = 0x0000_2000;
+    pub const JOB_STATUS_RENDERING_LOCALLY: u32 = 0x0000_4000;
+}
+
+use flags::*;
+
+/// A failed call of the print system: which call, the Windows error number, its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpoolError {
+    pub call: &'static str,
+    pub code: u32,
+    pub text: String,
+}
+
+impl SpoolError {
+    pub fn new(call: &'static str, code: u32, text: impl Into<String>) -> SpoolError {
+        SpoolError {
+            call,
+            code,
+            text: text.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SpoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} failed (Windows error {}): {}",
+            self.call, self.code, self.text
+        )
+    }
+}
+
+/// The steps of a hand-over, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// `OpenPrinterW`.
+    Open,
+    /// `StartDocPrinterW` (data type `RAW`).
+    StartDoc,
+    /// `StartPagePrinter`.
+    StartPage,
+    /// `WritePrinter`, until every byte is written.
+    Write,
+    /// `EndPagePrinter`.
+    EndPage,
+    /// `EndDocPrinter`: when it succeeds, the queue has the whole job.
+    EndDoc,
+}
+
+/// The reason code of a hand-over that failed at `step`: before any byte went into the queue it
+/// could not be reached (`device_connect`); from the first write on, part of the job may be in
+/// the queue (`device_write`).
+pub fn reason_for_step(step: Step) -> &'static str {
+    match step {
+        Step::Open | Step::StartDoc | Step::StartPage => reason::DEVICE_CONNECT,
+        Step::Write | Step::EndPage | Step::EndDoc => reason::DEVICE_WRITE,
+    }
+}
+
+/// Why a hand-over did not end with the whole job in the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandOverError {
+    /// A call failed; `written` bytes had gone into the queue.
+    Failed {
+        step: Step,
+        error: SpoolError,
+        written: usize,
+    },
+    /// The service had stopped waiting before the document was started: nothing was handed
+    /// over.
+    Abandoned,
+}
+
+/// What the print system says of a printer (`PRINTER_INFO_2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrinterView {
+    pub status: u32,
+    pub attributes: u32,
+}
+
+/// What the print system says of a job in a queue (`JOB_INFO_1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobView {
+    pub status: u32,
+    /// The driver's or port's own status text (often empty).
+    pub status_text: String,
+    /// The document name the queue shows.
+    pub document: String,
+}
+
+/// The print system, as the service uses it. Every call blocks; the service calls them off the
+/// async runtime and bounds the wait.
+pub trait Spooler: Send + Sync + 'static {
+    /// Hand `bytes` to the queue of the printer `printer` as one `RAW` document named
+    /// `document`; the queue's job number when the queue has the whole job. `go_on` is asked
+    /// once, after the printer is opened and before the document is started: `false` → nothing
+    /// is started ([`HandOverError::Abandoned`]).
+    fn print_raw(
+        &self,
+        printer: &str,
+        document: &str,
+        bytes: &[u8],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<u32, HandOverError>;
+
+    /// The printer's status flags and attributes.
+    fn printer(&self, printer: &str) -> Result<PrinterView, SpoolError>;
+
+    /// A job of the printer's queue; `Ok(None)` when the queue no longer has it.
+    fn job(&self, printer: &str, job: u32) -> Result<Option<JobView>, SpoolError>;
+
+    /// The printers the system knows.
+    fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError>;
+}
+
+/// The print system of this build: the Windows print spooler.
+#[cfg(windows)]
+pub fn system() -> Option<Arc<dyn Spooler>> {
+    Some(Arc::new(crate::winspool::WinSpool))
+}
+
+/// The print system of this build: none (only the Windows build has one in this version).
+#[cfg(not(windows))]
+pub fn system() -> Option<Arc<dyn Spooler>> {
+    None
+}
+
+/// The printer status flags that stop paper coming out, with the words `last_error` uses. A
+/// printer with any of them, or set to "use printer offline"
+/// ([`PRINTER_ATTRIBUTE_WORK_OFFLINE`]), is not ready. Every other flag — busy, printing,
+/// processing, I/O active, waiting, warming up, initializing, power save, toner low, driver
+/// update needed, and any flag this list does not know — leaves it ready.
+pub const PRINTER_NOT_READY: [(u32, &str); 17] = [
+    (PRINTER_STATUS_PAUSED, "paused"),
+    (PRINTER_STATUS_ERROR, "error"),
+    (PRINTER_STATUS_PENDING_DELETION, "being deleted"),
+    (PRINTER_STATUS_PAPER_JAM, "paper jam"),
+    (PRINTER_STATUS_PAPER_OUT, "paper out"),
+    (PRINTER_STATUS_MANUAL_FEED, "manual feed"),
+    (PRINTER_STATUS_PAPER_PROBLEM, "paper problem"),
+    (PRINTER_STATUS_OFFLINE, "offline"),
+    (PRINTER_STATUS_OUTPUT_BIN_FULL, "output bin full"),
+    (PRINTER_STATUS_NOT_AVAILABLE, "not available"),
+    (PRINTER_STATUS_NO_TONER, "no toner"),
+    (PRINTER_STATUS_PAGE_PUNT, "cannot print the page"),
+    (PRINTER_STATUS_USER_INTERVENTION, "user intervention"),
+    (PRINTER_STATUS_OUT_OF_MEMORY, "out of memory"),
+    (PRINTER_STATUS_DOOR_OPEN, "door open"),
+    (PRINTER_STATUS_SERVER_UNKNOWN, "server unknown"),
+    (PRINTER_STATUS_SERVER_OFFLINE, "server offline"),
+];
+
+/// Why a printer with these status flags and attributes is not ready, in words; empty: ready.
+pub fn printer_problems(status: u32, attributes: u32) -> Vec<&'static str> {
+    let mut words: Vec<&'static str> = PRINTER_NOT_READY
+        .iter()
+        .filter(|(flag, _)| status & flag != 0)
+        .map(|(_, word)| *word)
+        .collect();
+    if attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE != 0 {
+        words.push("set to use the printer offline");
+    }
+    words
+}
+
+/// The words of a job's status flags, as the answer of a `wait` request shows them.
+pub const JOB_WORDS: [(u32, &str); 15] = [
+    (JOB_STATUS_PAUSED, "paused"),
+    (JOB_STATUS_ERROR, "error"),
+    (JOB_STATUS_DELETING, "deleting"),
+    (JOB_STATUS_SPOOLING, "spooling"),
+    (JOB_STATUS_PRINTING, "printing"),
+    (JOB_STATUS_OFFLINE, "offline"),
+    (JOB_STATUS_PAPEROUT, "paper out"),
+    (JOB_STATUS_PRINTED, "printed"),
+    (JOB_STATUS_DELETED, "deleted"),
+    (JOB_STATUS_BLOCKED_DEVQ, "blocked"),
+    (JOB_STATUS_USER_INTERVENTION, "user intervention"),
+    (JOB_STATUS_RESTART, "restarting"),
+    (JOB_STATUS_COMPLETE, "sent to the printer"),
+    (JOB_STATUS_RETAINED, "retained"),
+    (JOB_STATUS_RENDERING_LOCALLY, "rendering locally"),
+];
+
+/// The words of a job's status flags.
+pub fn job_words(status: u32) -> Vec<&'static str> {
+    JOB_WORDS
+        .iter()
+        .filter(|(flag, _)| status & flag != 0)
+        .map(|(_, word)| *word)
+        .collect()
+}
+
+/// What one look at a handed-over job found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobLook {
+    /// The queue no longer has the job.
+    Gone,
+    /// The job is in the queue.
+    There(JobView),
+    /// The queue could not be read this time (why).
+    NotRead(String),
+}
+
+/// The answer of a `wait` request about a job handed to a Windows queue, built look by look:
+///
+/// * the job left the queue → `printed` (unless the queue was deleting it: then nobody knows);
+/// * the queue marks it printed or sent to the printer → `printed`;
+/// * still there when the wait runs out → `accepted_not_finished`, with the queue's own words.
+///
+/// Never `failed`: what the queue shows is only told (drivers report such flags unreliably), and
+/// the job is never cancelled.
+#[derive(Debug, Clone, Default)]
+pub struct Follow {
+    deleting: bool,
+    last: Option<String>,
+}
+
+impl Follow {
+    pub fn new() -> Follow {
+        Follow::default()
+    }
+
+    /// One look; `Some` once the answer is known.
+    pub fn see(&mut self, look: JobLook) -> Option<(Outcome, Option<String>)> {
+        match look {
+            JobLook::Gone if self.deleting => Some((
+                Outcome::AcceptedNotFinished,
+                Some(
+                    "the job left the Windows queue while the queue was deleting it (cancelled \
+                     there?): whether it was printed is not known"
+                        .to_string(),
+                ),
+            )),
+            JobLook::Gone => Some((Outcome::Printed, None)),
+            JobLook::There(job) => {
+                if job.status & (JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE) != 0 {
+                    return Some((Outcome::Printed, None));
+                }
+                if job.status & (JOB_STATUS_DELETING | JOB_STATUS_DELETED) != 0 {
+                    self.deleting = true;
+                }
+                self.last = still_there(&job);
+                None
+            }
+            JobLook::NotRead(why) => {
+                self.last = Some(format!("the Windows queue could not be read: {why}"));
+                None
+            }
+        }
+    }
+
+    /// The wait ran out: the job is still in the queue (or was not seen); it stays there.
+    pub fn end(self) -> (Outcome, Option<String>) {
+        (Outcome::AcceptedNotFinished, self.last)
+    }
+}
+
+/// "still in the Windows queue: error, offline (\"Printer offline\")" — or nothing when the queue
+/// shows neither a flag nor a text.
+fn still_there(job: &JobView) -> Option<String> {
+    let words = job_words(job.status).join(", ");
+    let text = job.status_text.trim();
+    match (words.is_empty(), text.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("still in the Windows queue: {words}")),
+        (true, false) => Some(format!("still in the Windows queue: {text:?}")),
+        (false, false) => Some(format!("still in the Windows queue: {words} ({text:?})")),
+    }
+}
+
+/// A bound on how many calls of one kind may be in flight at once, blocked ones included.
+#[derive(Debug)]
+pub struct InFlight {
+    busy: AtomicUsize,
+    max: usize,
+}
+
+/// One call in flight; the place is given back when the token is dropped — by the blocking call
+/// itself when it returns, not when the service stops waiting for it.
+#[derive(Debug)]
+pub struct InFlightToken(Arc<InFlight>);
+
+impl InFlight {
+    pub fn new(max: usize) -> Arc<InFlight> {
+        Arc::new(InFlight {
+            busy: AtomicUsize::new(0),
+            max,
+        })
+    }
+
+    /// A place, or `None` when `max` calls are in flight.
+    pub fn enter(self: &Arc<Self>) -> Option<InFlightToken> {
+        self.busy
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| InFlightToken(self.clone()))
+    }
+
+    /// Calls in flight now.
+    pub fn busy(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for InFlightToken {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Why a blocking call gave no result.
+enum Stopped {
+    /// The bound ran out (the call may still be running).
+    TimedOut,
+    /// The call panicked.
+    Panicked(String),
+}
+
+/// Run `f` on the blocking pool within `bound`; `token` is held by the call until it returns.
+async fn off_runtime<T: Send + 'static>(
+    token: InFlightToken,
+    bound: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Stopped> {
+    let task = tokio::task::spawn_blocking(move || {
+        let _token = token;
+        f()
+    });
+    match tokio::time::timeout(bound, task).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(Stopped::Panicked(e.to_string())),
+        Err(_) => Err(Stopped::TimedOut),
+    }
+}
+
+/// The printers the system knows, within `wait`.
+pub async fn system_printers(
+    spooler: &Arc<dyn Spooler>,
+    reads: &Arc<InFlight>,
+    wait: Duration,
+) -> Result<Vec<SystemPrinter>, DeviceError> {
+    let Some(token) = reads.enter() else {
+        return Err(DeviceError::new(
+            reason::DEVICE_TIMEOUT,
+            "earlier requests for the system's printer list have not been answered by the \
+             print system yet",
+        ));
+    };
+    let s = spooler.clone();
+    match off_runtime(token, wait, move || s.printers()).await {
+        Ok(Ok(list)) => Ok(list),
+        Ok(Err(e)) => Err(DeviceError::new(
+            reason::DEVICE_CONNECT,
+            format!("the print system did not give its printer list: {e}"),
+        )),
+        Err(Stopped::TimedOut) => Err(DeviceError::new(
+            reason::DEVICE_TIMEOUT,
+            format!(
+                "the print system did not give its printer list within {} ms",
+                wait.as_millis()
+            ),
+        )),
+        Err(Stopped::Panicked(e)) => Err(DeviceError::new(
+            reason::DEVICE_CONNECT,
+            format!("reading the system's printer list failed: {e}"),
+        )),
+    }
+}
+
+/// A printer of the Windows print system, by its Windows name (method `windows_raw`).
+pub struct WindowsRaw {
+    printer: String,
+    spooler: Arc<dyn Spooler>,
+    write_timeout: Duration,
+    sending: Arc<InFlight>,
+    reading: Arc<InFlight>,
+}
+
+impl WindowsRaw {
+    pub fn new(
+        printer: impl Into<String>,
+        spooler: Arc<dyn Spooler>,
+        write_timeout: Duration,
+    ) -> WindowsRaw {
+        WindowsRaw {
+            printer: printer.into(),
+            spooler,
+            write_timeout,
+            sending: InFlight::new(1),
+            reading: InFlight::new(READS_IN_FLIGHT),
+        }
+    }
+
+    async fn hand_over(&self, job_id: &str, bytes: &[u8]) -> Result<Handover, DeviceError> {
+        let Some(token) = self.sending.enter() else {
+            return Err(DeviceError::new(
+                reason::DEVICE_TIMEOUT,
+                format!(
+                    "the Windows queue of {:?} has not answered for an earlier job yet (its print \
+                     spooler hangs?); this job was not sent",
+                    self.printer
+                ),
+            ));
+        };
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let (spooler, printer, document, data, gave_up) = (
+            self.spooler.clone(),
+            self.printer.clone(),
+            job_id.to_string(),
+            bytes.to_vec(),
+            abandoned.clone(),
+        );
+        let call = move || {
+            spooler.print_raw(&printer, &document, &data, &|| {
+                !gave_up.load(Ordering::SeqCst)
+            })
+        };
+        match off_runtime(token, self.write_timeout, call).await {
+            Ok(Ok(queue_job)) => Ok(Handover::Queued(queue_job)),
+            Ok(Err(HandOverError::Failed {
+                step,
+                error,
+                written,
+            })) => {
+                let part = if written > 0 || reason_for_step(step) == reason::DEVICE_WRITE {
+                    format!(
+                        "; {written} of {} bytes had gone into the queue, which may still print them",
+                        bytes.len()
+                    )
+                } else {
+                    String::new()
+                };
+                Err(DeviceError::new(
+                    reason_for_step(step),
+                    format!("Windows printer {:?}: {error}{part}", self.printer),
+                ))
+            }
+            Ok(Err(HandOverError::Abandoned)) => Err(DeviceError::new(
+                reason::DEVICE_TIMEOUT,
+                format!(
+                    "the job was not started in the Windows queue of {:?}: the service had \
+                     stopped waiting",
+                    self.printer
+                ),
+            )),
+            Err(Stopped::TimedOut) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(DeviceError::new(
+                    reason::DEVICE_TIMEOUT,
+                    format!(
+                        "the Windows queue of {:?} did not take the job within {} ms; if it had \
+                         begun taking it, it may still print it later (look at the Windows queue \
+                         before printing again)",
+                        self.printer,
+                        self.write_timeout.as_millis()
+                    ),
+                ))
+            }
+            Err(Stopped::Panicked(e)) => Err(DeviceError::new(
+                reason::DEVICE_WRITE,
+                format!(
+                    "handing the job to the Windows queue of {:?} failed: {e}",
+                    self.printer
+                ),
+            )),
+        }
+    }
+
+    async fn look_now(&self) -> Result<(), DeviceError> {
+        let Some(token) = self.reading.enter() else {
+            return Err(DeviceError::new(
+                reason::DEVICE_TIMEOUT,
+                format!(
+                    "earlier looks at the Windows printer {:?} have not been answered yet",
+                    self.printer
+                ),
+            ));
+        };
+        let (s, name) = (self.spooler.clone(), self.printer.clone());
+        let view = match off_runtime(token, self.write_timeout, move || s.printer(&name)).await {
+            Ok(Ok(view)) => view,
+            Ok(Err(e)) => {
+                return Err(DeviceError::new(
+                    reason::DEVICE_CONNECT,
+                    format!("Windows printer {:?}: {e}", self.printer),
+                ))
+            }
+            Err(Stopped::TimedOut) => {
+                return Err(DeviceError::new(
+                    reason::DEVICE_TIMEOUT,
+                    format!(
+                        "the print system did not tell the state of {:?} within {} ms",
+                        self.printer,
+                        self.write_timeout.as_millis()
+                    ),
+                ))
+            }
+            Err(Stopped::Panicked(e)) => {
+                return Err(DeviceError::new(
+                    reason::DEVICE_CONNECT,
+                    format!(
+                        "looking at the Windows printer {:?} failed: {e}",
+                        self.printer
+                    ),
+                ))
+            }
+        };
+        let problems = printer_problems(view.status, view.attributes);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(DeviceError::new(
+                reason::DEVICE_CONNECT,
+                format!(
+                    "Windows printer {:?} is not ready: {} (status 0x{:08X}, attributes 0x{:08X})",
+                    self.printer,
+                    problems.join(", "),
+                    view.status,
+                    view.attributes
+                ),
+            ))
+        }
+    }
+
+    async fn read_job(&self, queue_job: u32, bound: Duration) -> JobLook {
+        let Some(token) = self.reading.enter() else {
+            return JobLook::NotRead(
+                "earlier reads of the queue have not been answered yet".into(),
+            );
+        };
+        let (s, name) = (self.spooler.clone(), self.printer.clone());
+        match off_runtime(token, bound, move || s.job(&name, queue_job)).await {
+            Ok(Ok(None)) => JobLook::Gone,
+            Ok(Ok(Some(job))) => JobLook::There(job),
+            Ok(Err(e)) => JobLook::NotRead(e.to_string()),
+            Err(Stopped::TimedOut) => {
+                JobLook::NotRead("the print system did not answer in time".into())
+            }
+            Err(Stopped::Panicked(e)) => JobLook::NotRead(e),
+        }
+    }
+
+    async fn follow_job(&self, queue_job: u32, wait: Duration) -> (Outcome, Option<String>) {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut follow = Follow::new();
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Some(answer) = follow.see(self.read_job(queue_job, left).await) {
+                return answer;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(FOLLOW_EVERY.min(left)).await;
+        }
+        follow.end()
+    }
+}
+
+impl Device for WindowsRaw {
+    fn print<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(self.hand_over(job_id, bytes))
+    }
+
+    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+        Box::pin(self.look_now())
+    }
+
+    fn follow(
+        &self,
+        queue_job: u32,
+        wait: Duration,
+    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
+        Box::pin(self.follow_job(queue_job, wait))
+    }
+}

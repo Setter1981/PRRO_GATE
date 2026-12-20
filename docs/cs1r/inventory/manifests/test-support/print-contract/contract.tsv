@@ -1,0 +1,9 @@
+test-support	print-contract	print-contract::contract	an_inline_printer_is_an_object_and_a_name_is_a_string	false
+test-support	print-contract	print-contract::contract	answers_leave_out_what_is_not_there	false
+test-support	print-contract	print-contract::contract	item_kinds_list_matches_the_enum	false
+test-support	print-contract	print-contract::contract	reason_codes_are_unique_lowercase_words	false
+test-support	print-contract	print-contract::contract	text_defaults_are_left_normal_not_bold_and_rule_defaults_to_dash	false
+test-support	print-contract	print-contract::contract	the_documented_request_parses	false
+test-support	print-contract	print-contract::contract	the_methods_are_escpos_tcp_file_windows_raw_and_windows_driver	false
+test-support	print-contract	print-contract::contract	the_system_printer_list_has_its_printers_or_says_it_is_not_supported	false
+test-support	print-contract	print-contract::contract	unknown_fields_are_refused_everywhere_cut_included	false

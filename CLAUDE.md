@@ -63,7 +63,7 @@ real migration set applied.
 **Workspace root:** `rust/` — the gateway crate is `rust/prro/`; the pure domain vocabulary
 (`DocState`, `ShiftState`, `DocType`, ids, the sealed delivery algebra) lives in `rust/prro-domain/`.
 Sibling crates: `prro_crypto` / `prro_crypto_v2` (DSTU signing), `prro_sidecar`, `maria304_driver`,
-`prro_escpos*`, and the contract crates (`prro-ingress-contract`, `prro-dps-contract`,
+the print service (`print-contract`, `print-service`), and the contract crates (`prro-ingress-contract`, `prro-dps-contract`,
 `prro-fleet-contract`, `prro-testkit`).
 
 **Request flow (all paths under `rust/prro/src/`):**

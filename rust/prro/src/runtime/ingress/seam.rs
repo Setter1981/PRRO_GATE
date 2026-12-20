@@ -274,17 +274,18 @@ pub enum FiscalError {
 ///
 /// INBOX-LIFECYCLE OBLIGATION (the handler relies on this and CANNOT verify
 /// it from its stale `Created(row)` snapshot): returning ANY non-`NotImplemented`
-/// [`FiscalError`] variant MUST leave the inbox row **non-`NEW` and
-/// terminal/audited** — the lease has moved it `NEW→PROCESSING`, and a
-/// terminal refusal (DPS reject / offline-refused / shift-not-open /
-/// shift-guard-refused / sign failure / internal breach / Z-surface-not-ready)
-/// MUST drive the row to a terminal inbox status (e.g. `DONE` / rejected),
-/// since the persistence pin forbids a `fiscal_documents` row for a rejection.
-/// The handler does NOT release the row for these errors (only
-/// `NotImplemented`, where nothing durable happened, is released); if a real
-/// failure ever returns with the row still `NEW`, a retry of that key would
-/// resolve to `202 IN_PROGRESS` **forever** (`replay.rs`).  An A2 gate test
-/// MUST assert this for every real-failure path.
+/// [`FiscalError`] variant MUST NOT leave the inbox row `NEW`. A refusal either
+/// TERMINALISES the row (a terminal inbox status with its audit row — e.g. a DPS
+/// reject, shift-not-open, a shift-guard refusal: the persistence pin forbids a
+/// `fiscal_documents` row for a rejection) or RELEASES it (deletes the still-`NEW`
+/// row, guarded `WHERE status = 'NEW'`, with an audit row) when it created nothing
+/// and recorded nothing under the request's key, so the same request sent again is
+/// a first request (PRRO_GATE-91d; the production binding does this at ONE place,
+/// `inline_binding::InlineWritePath::fiscalize_attached` →
+/// `inline::release_refused_request`). The handler itself releases only for
+/// `NotImplemented`. A row left `NEW` would answer a retry of that key
+/// `202 IN_PROGRESS` until the inbox reaper turned it into `INBOX_REJECTED`
+/// (`replay.rs`, `inbox_reaper.rs`).
 #[async_trait]
 pub trait WritePathEntry: Send + Sync {
     /// Fiscalize an inbox-accepted receipt.  Returns the outcome the

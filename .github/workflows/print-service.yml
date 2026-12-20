@@ -1,0 +1,114 @@
+name: print-service
+
+# The print service (rust/print-contract, rust/print-service): a general product, separate from
+# the gateway. Its Windows output method (`windows_raw`: the service's ESC/POS bytes through a
+# Windows printer's print queue, src/winspool.rs) is compiled on Windows only, so the
+# workspace's Linux jobs neither build nor lint it. This workflow does, and its Windows leg tests
+# the real path with no hardware: it creates two printers with Windows' built-in
+# "Generic / Text Only" driver on Standard TCP/IP ports (protocol RAW) to 127.0.0.1, and the
+# test (tests/windows_raw.rs) itself listens behind the first one and receives what Windows
+# sends; nothing listens behind the second, so its jobs stay in its queue.
+# NOT a required check: path-filtered, runs only when the print service changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/print-contract/**"
+      - "rust/print-service/**"
+      - "rust/Cargo.lock"
+      - ".github/workflows/print-service.yml"
+  pull_request:
+    paths:
+      - "rust/print-contract/**"
+      - "rust/print-service/**"
+      - "rust/Cargo.lock"
+      - ".github/workflows/print-service.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: print-service-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  print-service:
+    name: print service (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is where windows_raw runs; Linux is where the rest is developed.
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      # The Windows leg's test printers (created below; tests/windows_raw.rs reads these and
+      # fails on CI without them). Fixed ports on the runner's loopback.
+      PRINT_SERVICE_TEST_PRINTER: print-service-test
+      PRINT_SERVICE_TEST_PORT: "19101"
+      PRINT_SERVICE_TEST_HELD_PRINTER: print-service-held
+      PRINT_SERVICE_TEST_HELD_PORT: "19102"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: rust
+      - name: cargo fmt --check
+        run: cargo fmt -p print-contract -p print-service -- --check
+      # On Windows this lints src/winspool.rs and tests/windows_raw.rs, which the Linux jobs
+      # never compile.
+      - name: cargo clippy (-D warnings)
+        run: cargo clippy -p print-contract -p print-service --all-targets --no-deps --locked -- -D warnings
+      # The print spooler, the driver, two ports and two printers. The hosted runner is an
+      # administrator. The spooler may be stopped or disabled on a server image: start it.
+      - name: Test printers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spooler = Get-Service -Name Spooler
+          Write-Host "Spooler: $($spooler.Status), start type $($spooler.StartType)"
+          if ($spooler.StartType -eq 'Disabled') { Set-Service -Name Spooler -StartupType Manual }
+          if ($spooler.Status -ne 'Running') { Start-Service -Name Spooler }
+          (Get-Service -Name Spooler).WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+          $driver = 'Generic / Text Only'
+          if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+            try {
+              Add-PrinterDriver -Name $driver
+            } catch {
+              Write-Host 'Add-PrinterDriver failed; the installed printer drivers are:'
+              Get-PrinterDriver | Format-Table -AutoSize Name, PrinterEnvironment | Out-String -Width 200 | Write-Host
+              throw
+            }
+          }
+          Add-PrinterPort -Name 'print-service-test-port' -PrinterHostAddress '127.0.0.1' -PortNumber ([int]$env:PRINT_SERVICE_TEST_PORT)
+          Add-Printer -Name $env:PRINT_SERVICE_TEST_PRINTER -DriverName $driver -PortName 'print-service-test-port'
+          Add-PrinterPort -Name 'print-service-held-port' -PrinterHostAddress '127.0.0.1' -PortNumber ([int]$env:PRINT_SERVICE_TEST_HELD_PORT)
+          Add-Printer -Name $env:PRINT_SERVICE_TEST_HELD_PRINTER -DriverName $driver -PortName 'print-service-held-port'
+          Get-Printer | Format-Table -AutoSize Name, DriverName, PortName, PrinterStatus | Out-String -Width 200 | Write-Host
+          Get-PrinterPort | Where-Object { $_.Name -like 'print-service-*' } | Format-List * | Out-String -Width 200 | Write-Host
+      # --no-fail-fast: one run shows every failing test file, not only the first.
+      - name: cargo test
+        run: cargo test -p print-contract -p print-service --locked --no-fail-fast
+      # What the Windows queues held when something failed (the service never removes a job).
+      - name: Windows queues after a failure
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          Get-Printer | Format-Table -AutoSize Name, DriverName, PortName, PrinterStatus | Out-String -Width 200 | Write-Host
+          foreach ($name in @($env:PRINT_SERVICE_TEST_PRINTER, $env:PRINT_SERVICE_TEST_HELD_PRINTER)) {
+            Write-Host "jobs of ${name}:"
+            Get-PrintJob -PrinterName $name -ErrorAction Continue | Format-Table -AutoSize Id, DocumentName, JobStatus, Size | Out-String -Width 200 | Write-Host
+          }

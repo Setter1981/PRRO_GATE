@@ -1,0 +1,10 @@
+test-support	print-service	print-service::render_bytes	a_character_outside_the_code_page_is_refused_with_its_item_and_character	false
+test-support	print-service	print-service::render_bytes	a_full_cut_is_function_b_65	false
+test-support	print-service	print-service::render_bytes	a_right_part_too_long_to_share_a_line_goes_on_its_own	false
+test-support	print-service	print-service::render_bytes	bad_items_are_refused_with_their_index	false
+test-support	print-service	print-service::render_bytes	double_width_text_wraps_at_half_the_line	false
+test-support	print-service	print-service::render_bytes	golden_bytes_58mm_cp1125_without_cutter_and_drawer	false
+test-support	print-service	print-service::render_bytes	golden_bytes_80mm_cp1251_with_cutter_and_drawer	false
+test-support	print-service	print-service::render_bytes	pair_fits_on_one_line_at_both_widths	false
+test-support	print-service	print-service::render_bytes	pair_wraps_the_left_and_keeps_the_right_on_the_last_line	false
+test-support	print-service	print-service::render_bytes	the_test_sheet_has_the_ruler_and_the_ukrainian_letters_in_the_printers_code_page	false
