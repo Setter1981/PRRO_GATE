@@ -353,6 +353,36 @@ async fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> Option<
     })
 }
 
+/// A POST whose BODY is held back until `release`: its headers are sent at once, so the front
+/// has handed it to the core's router — which waits for the body — before the body comes.
+fn post_held_body(
+    addr: SocketAddr,
+    path: &'static str,
+    body: String,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<Option<Answer>> {
+    tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.ok()?;
+        let _ = release.await;
+        s.write_all(body.as_bytes()).await.ok()?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.ok()?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, rest) = text.split_once("\r\n\r\n")?;
+        Some(Answer {
+            status: head.split(' ').nth(1)?.parse().ok()?,
+            retry_after: None,
+            body: serde_json::from_str(rest).unwrap_or(serde_json::Value::Null),
+        })
+    })
+}
+
 fn command(command_type: &str, key: &str, payload: &str) -> String {
     format!(
         r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"{command_type}",
@@ -470,11 +500,14 @@ async fn a_refusal_answers_every_route_of_every_listener_and_records_nothing() {
 /// The order of an install's stop, with the production write path behind the fronts:
 ///
 /// 1. until the core serves: `GATEWAY_STARTING`;
-/// 2. a SELL is on its way to the tax service (held there) when the install is asked: the
-///    front refuses at once — every route `GATEWAY_UPDATING`, the same request id twice, no
-///    inbox row — while the held SELL is still being answered and the core's stop waits for it;
+/// 2. a SELL is on its way to the tax service (held there) and a second one is in the core's
+///    router (its body held back) when the install is asked: the front refuses at once — every
+///    route `GATEWAY_UPDATING`, the same request id twice, no inbox row — while both are still
+///    being answered and the core's stop waits for them;
 /// 3. released, the SELL is answered for real (`200`, its fiscal number) and its document is
-///    whole (`ACK`); the core's stop ends after it;
+///    whole (`ACK`); the core still waits for the second (no write path of it ran yet — only
+///    the front knows it), which is answered for real once its body comes; then the core's
+///    stop ends;
 /// 4. the next round on the SAME fronts (an install that changed nothing): `GATEWAY_STARTING`,
 ///    then the real router — the refused request id is a first request now, and its repeat is
 ///    its replay (frozen invariant #4); the not-provisioned listener says so again.
@@ -505,7 +538,16 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
         let _ = install_rx.await;
         owner.refuse(UPDATING);
     };
-    let server = prro::runtime::supervisor::run_with_registry(app, registry, shutdown);
+    // Whether the core's stop has ended (the supervisor returned).
+    let core_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let core_stopped = Arc::clone(&core_stopped);
+        async move {
+            let r = prro::runtime::supervisor::run_with_registry(app, registry, shutdown).await;
+            core_stopped.store(true, Ordering::SeqCst);
+            r
+        }
+    };
     let client = async {
         wait_for_status(stand.addr(), 200).await;
         let opened = http(
@@ -535,6 +577,19 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
         })
         .await;
         assert_eq!(fronts.in_flight(), 1);
+        // A second SELL is in the core's router, its body still on the way: no write path
+        // runs for it yet, only the front counts it.
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel::<()>();
+        let in_router = post_held_body(
+            stand.addr(),
+            "/v1/ingress/webcheck",
+            command("SELL", "sell-3", SELL),
+            body_rx,
+        );
+        wait_for("the second SELL is handed to the core", || {
+            fronts.in_flight() == 2
+        })
+        .await;
         let rows_before = stand.count("SELECT COUNT(*) FROM ingress_inbox").await;
 
         install_tx.send(()).unwrap();
@@ -563,9 +618,10 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
                 .await,
             0
         );
-        // The SELL inside is still being answered: the core has not stopped under it.
+        // The SELLs inside are still being answered: the core has not stopped under them.
         assert!(!inside.is_finished());
-        assert_eq!(fronts.in_flight(), 1);
+        assert_eq!(fronts.in_flight(), 2);
+        assert!(!core_stopped.load(Ordering::SeqCst));
 
         gate.open();
         let answered = inside.await.unwrap().expect("the SELL is answered");
@@ -576,6 +632,19 @@ async fn an_install_refuses_new_requests_and_lets_the_one_inside_finish() {
                 .is_some_and(|f| f.starts_with("FRONT-SFN-")),
             "{answered:?}"
         );
+        // Its write path is done, but the core still waits for the SELL it was handed and has
+        // not got the body of yet (`ListenerFronts::quiesced`) — no half-closed core for it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !core_stopped.load(Ordering::SeqCst),
+            "the core stopped under a request it was handed"
+        );
+        body_tx.send(()).unwrap();
+        let second = in_router
+            .await
+            .unwrap()
+            .expect("the second SELL is answered");
+        assert_eq!(second.status, 200, "its real answer: {second:?}");
         answered
     };
     let (stopped, answered) = tokio::time::timeout(Duration::from_secs(60), async {
