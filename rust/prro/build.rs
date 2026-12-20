@@ -16,6 +16,8 @@ mod build_id;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=migrations");
+    // The reverse scripts (`db::migrations_undo`), embedded by `sqlx::migrate!` the same way.
+    println!("cargo:rerun-if-changed=migrations-undo");
     println!("cargo:rerun-if-changed=proto/fiscal_server.proto");
     // Self-update (`update::manifest`): a release manifest names the target triple its
     // package was built for; the running program compares it with its own.
