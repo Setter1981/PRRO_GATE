@@ -425,12 +425,7 @@ async fn an_install_refuses_every_route_and_an_abandoned_one_serves_again() {
         "nothing refused was recorded"
     );
     // The pre-flight is killed at its timeout; nothing was swapped; the same process serves.
-    let again = answers_until(
-        stand.addr(),
-        200,
-        &["GATEWAY_UPDATING", "GATEWAY_STARTING"],
-    )
-    .await;
+    let again = answers_until(stand.addr(), 200, &["GATEWAY_UPDATING", "GATEWAY_STARTING"]).await;
     assert_eq!(again.body["fiscal_number"], FN, "{again:?}");
     let state = prro::update::state::load(&prro::update::state::state_file_for(&stand.exe))
         .unwrap()
