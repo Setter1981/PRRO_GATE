@@ -575,18 +575,31 @@ async fn install_locked(
     remove_db_copy(&copy_secure);
     let copied = std::fs::copy(&main_backup, &copy_main)
         .and_then(|_| std::fs::copy(&secure_backup, &copy_secure));
-    let verdict = match copied {
-        Err(e) => Err(format!("copying the backups for the pre-flight: {e}")),
-        Ok(_) => {
-            let (program, config) = (incoming.clone(), opts.config_path.clone());
-            let (db, sdb) = (copy_main.clone(), copy_secure.clone());
-            let (timeout, version) = (opts.preflight_timeout, release.version);
-            tokio::task::spawn_blocking(move || {
-                run_preflight_child(&program, &config, &db, &sdb, timeout, version)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("the pre-flight stopped: {e}")))
-        }
+    if let Err(e) = copied {
+        // Not the package's failure (review 2026-12-20): nothing was pre-flighted, so the
+        // package is kept and not remembered as failed — the next check tries again.
+        remove_db_copy(&copy_main);
+        remove_db_copy(&copy_secure);
+        let _ = std::fs::remove_file(&incoming);
+        return not_installed(
+            layout,
+            main,
+            st,
+            events::ABORTED,
+            Severity::Error,
+            format!("copying the backups for the pre-flight: {e}"),
+        )
+        .await;
+    }
+    let verdict = {
+        let (program, config) = (incoming.clone(), opts.config_path.clone());
+        let (db, sdb) = (copy_main.clone(), copy_secure.clone());
+        let (timeout, version) = (opts.preflight_timeout, release.version);
+        tokio::task::spawn_blocking(move || {
+            run_preflight_child(&program, &config, &db, &sdb, timeout, version)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the pre-flight stopped: {e}")))
     };
     remove_db_copy(&copy_main);
     remove_db_copy(&copy_secure);

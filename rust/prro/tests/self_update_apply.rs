@@ -2908,3 +2908,251 @@ async fn the_test_seam_fails_a_pending_start_only_while_its_flag_file_is_there()
     assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
     assert_eq!(stand.ledger().await, ledger_before);
 }
+
+// ─── review 2026-12-20: install fault paths ────────────────────────────────
+
+/// An install that ended before the swap changed nothing: the reason is in the outcome, the
+/// state file and the `UPDATE_ABORTED` audit row; the old program is in place, no `.previous`;
+/// the ledger is as it was; no package is remembered as failed (none was tried); and the next
+/// start serves the old program — the service serves again (`update::serve` treats every
+/// `NotInstalled` alike).
+async fn nothing_changed(stand: &Stand, outcome: &InstallOutcome, why: &str, ledger: &str) {
+    match outcome {
+        InstallOutcome::NotInstalled(reason) => assert!(reason.contains(why), "{why}: {reason}"),
+        other => panic!("{why}: {other:?}"),
+    }
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "{why}");
+    assert!(!stand.layout.previous().exists(), "{why}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(st.phase, Phase::NotInstalled, "{why}");
+    assert!(
+        st.last_result.as_deref().is_some_and(|r| r.contains(why)),
+        "{why}: {st:?}"
+    );
+    assert_eq!(st.failed_package, None, "{why}: no package was tried");
+    assert_eq!(stand.ledger().await, ledger, "{why}");
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    let (event, payload): (String, Option<String>) = sqlx::query_as(
+        "SELECT event_type, event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(event, "UPDATE_ABORTED", "{why}");
+    assert!(
+        payload.as_deref().is_some_and(|p| p.contains(why)),
+        "{why}: {payload:?}"
+    );
+    assert_eq!(start(stand).await, Ok(StartAction::Proceed), "{why}");
+}
+
+/// The last byte of `file` changed (its length kept).
+fn change_last_byte(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The backup step fails — not for want of room: `VACUUM INTO` cannot write its file (the
+/// backups' folder refuses writes). Nothing is installed, nothing changed, the package is kept
+/// for the next check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_fails_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let backups = stand.layout.backups_dir();
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        std::fs::write(backups.join("probe"), b"").is_err(),
+        "the folder must refuse writes (this test cannot run as root)"
+    );
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nothing_changed(
+        &stand,
+        &outcome,
+        "backup of the main database failed",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(staged.package.exists(), "the package is kept");
+    assert_eq!(files_in(&backups), Vec::<String>::new());
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+/// The copy of the backups for the pre-flight fails (a folder where the copy goes): nothing
+/// was pre-flighted, so the package is neither discarded nor remembered as failed — before
+/// this fix it was taken for a failed pre-flight (`UPDATE_PREFLIGHT_FAILED`, discarded, not
+/// tried again by itself).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_for_the_preflight_that_fails_installs_nothing_and_blames_no_package() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    std::fs::create_dir_all(stand.layout.staging_dir.join("preflight-main.db")).unwrap();
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "copying the backups for the pre-flight",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(staged.package.exists(), "the package is kept");
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+    assert!(!stand
+        .audit_events()
+        .await
+        .iter()
+        .any(|e| e == "UPDATE_PREFLIGHT_FAILED"));
+}
+
+/// The staged package changed since it was verified (its hash re-checked at the install): not
+/// installed, nothing backed up, nothing changed; the changed package is discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_package_that_changed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    change_last_byte(&staged.package);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "the staged package changed since it was verified",
+        &ledger,
+    )
+    .await;
+    assert!(!stand.layout.incoming().exists());
+    assert!(!staged.package.exists(), "the changed package is discarded");
+    assert_eq!(files_in(&stand.layout.backups_dir()), Vec::<String>::new());
+}
+
+/// The new program placed beside the current one is not the package (its hash re-checked
+/// there): the staged package is changed under the install, between its check and its copy —
+/// while the install's audit row after the backup waits for the database's write lock, which
+/// this test holds. Not installed, nothing changed, the placed file removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_that_is_not_the_package_once_placed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    let mut held = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let installing = tokio::spawn({
+        let (layout, staged) = (stand.layout.clone(), staged.clone());
+        let options = stand.options(Duration::from_secs(30), None);
+        async move { apply::install(&layout, &staged, &options).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while stand.phase() != Some(Phase::BackedUp) {
+        assert!(std::time::Instant::now() < deadline, "never backed up");
+        assert!(
+            !installing.is_finished(),
+            "the install ended before its backup"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    change_last_byte(&staged.package);
+    sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+    drop(held);
+    pool.close().await;
+    let outcome = installing.await.unwrap();
+    nothing_changed(
+        &stand,
+        &outcome,
+        "the new program placed beside the current one is not the package",
+        &ledger,
+    )
+    .await;
+    assert!(
+        !stand.layout.incoming().exists(),
+        "the placed file is removed"
+    );
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
+
+/// The new program cannot be placed beside the current one (here a folder in its place; a
+/// full disk takes the same way — the free-space check counts the databases twice, not the
+/// program's copy): not installed, nothing changed, the package kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_that_cannot_be_placed_installs_nothing() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let ledger = stand.ledger().await;
+    let good = good_preflight_stub(
+        stand.dir.path(),
+        prro::update::RUNNING_VERSION,
+        &stand.dir.path().join("ran-from"),
+    );
+    let staged = stand.stage(&good, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    std::fs::create_dir_all(stand.layout.incoming()).unwrap();
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    nothing_changed(
+        &stand,
+        &outcome,
+        "placing the new program beside the current one",
+        &ledger,
+    )
+    .await;
+    assert!(staged.package.exists(), "the package is kept");
+    assert!(!stand.dir.path().join("ran-from").exists(), "nothing ran");
+}
