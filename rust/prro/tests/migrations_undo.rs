@@ -451,7 +451,10 @@ const CHAINS: [(DatabaseKind, &str, &str); 2] = [
 fn the_gate_passes_on_the_embedded_set() {
     for (kind, migrations, undo) in CHAINS {
         let set = UndoSet::embedded_for(kind);
-        assert!(!set.migrations.is_empty(), "{kind:?}: the chain is embedded");
+        assert!(
+            !set.migrations.is_empty(),
+            "{kind:?}: the chain is embedded"
+        );
         if let Err(violations) = gate(&set, floor_0_2_1(kind)) {
             let lines: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
             panic!(
@@ -1187,7 +1190,10 @@ async fn round_trip(kind: DatabaseKind, set: &UndoSet, v: i64) {
     with_v.extend(set.migrations.iter().filter(|m| m.version == v).cloned());
     with_v.sort_by_key(|m| m.version);
     migrate(&pool, with_v).await.unwrap();
-    assert!(applied(&pool).await.contains(&v), "{kind:?} migration {v} applied");
+    assert!(
+        applied(&pool).await.contains(&v),
+        "{kind:?} migration {v} applied"
+    );
 
     let outcome = undo_for_target(&path, &versions(&below), set)
         .await
@@ -1327,10 +1333,7 @@ async fn an_unknown_secure_migration_is_refused_today_and_reversed() {
     let err = undo_for_target(&path, &secure_floor(), &UndoSet::embedded())
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, UndoError::UnknownToThisProgram(_)),
-        "{err}"
-    );
+    assert!(matches!(err, UndoError::UnknownToThisProgram(_)), "{err}");
 
     let outcome = undo_for_target(&path, &secure_floor(), &set).await.unwrap();
     assert_eq!(
@@ -1343,7 +1346,10 @@ async fn an_unknown_secure_migration_is_refused_today_and_reversed() {
     assert_eq!(snapshot(&pool).await, at_floor);
     migrate(
         &pool,
-        floor_migrations(DatabaseKind::Secure, &UndoSet::embedded_for(DatabaseKind::Secure)),
+        floor_migrations(
+            DatabaseKind::Secure,
+            &UndoSet::embedded_for(DatabaseKind::Secure),
+        ),
     )
     .await
     .unwrap();
