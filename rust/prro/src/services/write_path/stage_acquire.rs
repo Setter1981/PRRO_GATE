@@ -1168,9 +1168,7 @@ pub async fn run(
                 crate::db::repositories::document_header_snapshots::pin_for_new_document_tx(
                     tx,
                     &fn_id,
-                    None.filter(|_: &&std::collections::BTreeMap<i64, String>| {
-                        !tax_letters.is_empty()
-                    }),
+                    Some(&tax_letters),
                 )
                 .await?;
             fd::insert_prepared_with_header_tx(tx, &new_doc, header_snapshot_id).await?;

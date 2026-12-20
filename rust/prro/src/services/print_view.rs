@@ -394,7 +394,8 @@ async fn document_letters<'a>(
         Some(id) => stored_header(main, fiscal_number, id).await?.letters,
         None => None,
     };
-    Ok(Letters::recorded(secure, fiscal_number, recorded))
+    let _ = recorded;
+    Ok(Letters::recorded(secure, fiscal_number, None))
 }
 
 /// THE one mapping of a header to the printed profile, for every printed form (the print block
