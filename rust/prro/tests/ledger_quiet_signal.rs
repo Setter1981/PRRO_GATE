@@ -13,11 +13,31 @@ use sqlx::SqlitePool;
 
 const FN: &str = "4000000001";
 
+/// A migrated main database with the register `FN` configured (a shift row needs it).
 async fn pool() -> (tempfile::TempDir, SqlitePool) {
     let dir = tempfile::tempdir().unwrap();
     let pool = prro::db::open_pool(&dir.path().join("main.db"))
         .await
         .unwrap();
+    prro::db::repositories::fiscal_number_config::insert(
+        &pool,
+        &prro::db::repositories::fiscal_number_config::NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: prro::db::models::enums::FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
     (dir, pool)
 }
 
@@ -192,25 +212,6 @@ async fn the_plain_transition_and_the_senior_close_pulse_too() {
         "{refused:?}"
     );
     assert!(!pulsed(&mut quiet).await, "a refused senior close");
-    prro::db::repositories::fiscal_number_config::insert(
-        &pool,
-        &prro::db::repositories::fiscal_number_config::NewFnConfig {
-            fiscal_number: FN.into(),
-            tax_number: "12345678".into(),
-            vat_payer_inn: None,
-            fiscal_mode: prro::db::models::enums::FiscalMode::Test,
-            org_name: None,
-            point_name: None,
-            org_address: None,
-            tsp_enabled: false,
-            offline_enabled: true,
-            national_check_enabled: false,
-            min_offline_codes: 0,
-            max_offline_codes: 0,
-        },
-    )
-    .await
-    .unwrap();
     sqlx::query(
         "INSERT INTO cashier_certs (cashier_id, fiscal_number, primary_cert_ski_hex) VALUES (?, ?, ?)",
     )
