@@ -1,0 +1,53 @@
+# Settings of scripts/release/release.sh — make a COPY of this file OUTSIDE the repository:
+# ~/.config/prro-release/settings (the default place), or anywhere, given with --settings <file>
+# or PRRO_RELEASE_SETTINGS=<file>. release.sh refuses a settings file inside the repository, and a
+# key file inside the repository, a release folder or the updates folder.
+#
+# KEY=value, one per line; `#` starts a comment line. Nothing is expanded or run: write absolute
+# paths (BUILD_DIR alone may start with ~/, expanded on the build server).
+
+# ── this PC ───────────────────────────────────────────────────────────────────────────────
+# Release folders are made here: <LOCAL_DIR>/<version>-<commit, 12 hex>/
+LOCAL_DIR=/path/to/prro-releases
+# A clone of the repository. `build` fetches GIT_REMOTE's GIT_MAIN into it, then checks that the
+# commit is on it and reads rust/prro/Cargo.toml at the commit.
+GIT_REPO=/path/to/a/clone/of/the/repository
+GIT_REMOTE=origin
+GIT_MAIN=main
+
+# ── build ─────────────────────────────────────────────────────────────────────────────────
+# The build server: an ssh host alias (~/.ssh/config), and a folder there for these builds
+# (made when absent: a bare clone, one checkout per commit, the built programs).
+BUILD_HOST=build-server-alias
+BUILD_DIR=/path/on/the/build/server/release-builds
+# Where the build server fetches the commit from: a repository that has main.
+BUILD_GIT_URL=https://git.example.org/owner/repository.git
+# release (optimised; build-one.sh's default) or debug.
+BUILD_PROFILE=release
+# The targets built, signed and published (windows/cross-build: vista32, win64).
+TARGETS=i686-win7-windows-gnu x86_64-pc-windows-gnu
+# Instead of the three BUILD_* above: a command run as <command> <commit> <target> <output file>.
+#BUILD_COMMAND=/path/to/a/build/command
+
+# ── sign (run by the operator) ────────────────────────────────────────────────────────────
+# update_sign, a release build of rust/prro/examples/update_sign.rs:
+#   cargo build -p prro --example update_sign --release --locked
+UPDATE_SIGN=/path/to/update_sign
+# The two release keys, as FILES. Only their paths are used: update_sign reads them, release.sh
+# never reads, prints, copies, moves or lists them.
+KEY_A=/path/to/release-key-a
+KEY_B=/path/to/release-key-b
+
+# ── the updates server (stage, publish, promote, rollback, status) ─────────────────────────
+# An ssh host alias (~/.ssh/config); `local` = a folder on this PC (a rehearsal without a server).
+SERVER=updates-server-alias
+# The updates folder there: the folder the web server serves, and nothing else is touched.
+SERVER_DIR=/path/to/the/updates/folder
+# That folder's outside address, as a gateway asks it (https only).
+PUBLIC_URL=https://updates.example.org
+CHANNELS=rehearsal canary stable
+
+# ── tests only (scripts/release/teeth.sh) ─────────────────────────────────────────────────
+# A rehearsal trust root of throwaway public keys (64 hex each, comma-separated), for a
+# test-support build of update_sign. Refused unless PUBLIC_URL is an example.org address.
+#TEST_TRUST_ROOT=
