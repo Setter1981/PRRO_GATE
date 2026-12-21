@@ -356,6 +356,39 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
+    /// drain's stop: the tax service, asked the drain replay's own question before the ruling is
+    /// stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
+    /// Refused, nothing mutated but one Warning `ACCEPTED_RULING_NOT_CONFIRMED` row; carried in
+    /// the family of the other refused rulings (exit 65).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
+         (ACCEPTED_NOT_CONFIRMED): the tax service does not confirm {typed:?} for the held \
+         document — its latest document for the register is {} — check the number in the \
+         taxpayer's cabinet (nothing was mutated)",
+        .tax_service_last.as_deref().unwrap_or("none")
+    )]
+    AcceptedNotConfirmed {
+        fiscal_number: String,
+        typed: String,
+        tax_service_last: Option<String>,
+    },
+
+    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
+    /// drain's stop: the tax service could not be asked the check's question (no link, an error
+    /// answer). Not done, nothing written — ask later (exit 75, as `TipRecheckUnavailable`).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
+         (ACCEPTED_CHECK_UNAVAILABLE): an accepted ruling on a document the offline drain holds \
+         is checked with the tax service first, and it could not be asked ({reason}) — the \
+         drain could not go on without it either; rule again when the tax service answers \
+         (nothing was mutated)"
+    )]
+    AcceptedCheckUnavailable {
+        fiscal_number: String,
+        reason: String,
+    },
+
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
     /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
@@ -493,12 +526,14 @@ impl AdminError {
             | AdminError::AdoptRefused { .. }
             | AdminError::DeliveryResumeRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
-            AdminError::TipRecheckUnavailable { .. } => 75,
+            AdminError::TipRecheckUnavailable { .. }
+            | AdminError::AcceptedCheckUnavailable { .. } => 75,
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
-            | AdminError::ResolutionRefusedAcrossShifts { .. } => 65,
+            | AdminError::ResolutionRefusedAcrossShifts { .. }
+            | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
             // EX_IOERR (74): input device failure.

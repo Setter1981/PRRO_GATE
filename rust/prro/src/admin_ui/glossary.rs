@@ -263,6 +263,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
             "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
         }
         "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
+        "ACCEPTED_RULING_NOT_CONFIRMED" => {
+            "рішення «прийнято» не записано: податкова не підтверджує номер документа"
+        }
         "OFFLINE_SESSION_OPENED" => "почалася робота офлайн",
         "OFFLINE_SESSION_DRAIN_STARTED" => "почалася передача офлайн-документів",
         "OFFLINE_SESSION_CLOSED" => "робота офлайн завершена",

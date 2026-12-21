@@ -1066,6 +1066,17 @@ impl ActionRunner {
             } => {
                 let _lease = self.lease(fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+                // bd `PRRO_GATE-frt` part 2 — an `Accepted` ruling on the held document of an
+                // offline drain's stop is checked with the tax service BEFORE it is stored, under
+                // the lease, outside any write transaction; a number it does not confirm is
+                // refused here and nothing is written but its Warning row.
+                if let OperatorResolution::Accepted {
+                    fiscal_number: typed,
+                } = resolution
+                {
+                    self.check_accepted(fiscal_number, *reservation_id, typed, actor)
+                        .await?;
+                }
                 let mut outcome = admin::resolve_operator_pending_by(
                     pool,
                     fiscal_number,
@@ -1156,6 +1167,70 @@ impl ActionRunner {
                     report,
                 }))
             }
+        }
+    }
+
+    /// The check of an `Accepted` ruling (`services::reconciliation::accepted_check`): for the
+    /// held document of an offline drain's stop, ask the tax service the drain replay's question
+    /// with the register's own key and address; `Ok(())` — confirmed, or not a drain-held
+    /// document (nothing asked). The caller holds the register's lease; no write transaction is
+    /// open.
+    async fn check_accepted(
+        &self,
+        fiscal_number: &str,
+        reservation_id: ReservationId,
+        typed: &str,
+        actor: Option<&str>,
+    ) -> Result<(), AdminError> {
+        use crate::services::reconciliation::accepted_check::{self, Verdict};
+        let pool = self.app.db();
+        let infra = |what: &str, e: &dyn std::fmt::Display| {
+            AdminError::Infrastructure(format!("accepted-ruling check: {what}: {e}"))
+        };
+        let Some(held) = accepted_check::drain_held(pool, fiscal_number, reservation_id)
+            .await
+            .map_err(|e| infra("read the held document", &e))?
+        else {
+            return Ok(());
+        };
+        let (registry, fn_sign) = self.register(fiscal_number).await?;
+        let binding = registry
+            .get(fiscal_number)
+            .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+        let verdict = accepted_check::ask(
+            pool,
+            binding.dps.as_ref(),
+            &fn_sign,
+            fiscal_number,
+            &held,
+            typed,
+        )
+        .await
+        .map_err(|e| infra("ask the tax service", &format!("{e:?}")))?;
+        match verdict {
+            Verdict::Confirmed => Ok(()),
+            Verdict::NotConfirmed { shown } => {
+                accepted_check::record_not_confirmed(
+                    pool,
+                    fiscal_number,
+                    reservation_id,
+                    &held,
+                    typed,
+                    shown.as_deref(),
+                    actor,
+                )
+                .await
+                .map_err(|e| infra("record the refusal", &e))?;
+                Err(AdminError::AcceptedNotConfirmed {
+                    fiscal_number: fiscal_number.to_string(),
+                    typed: typed.to_string(),
+                    tax_service_last: shown,
+                })
+            }
+            Verdict::Unavailable { reason } => Err(AdminError::AcceptedCheckUnavailable {
+                fiscal_number: fiscal_number.to_string(),
+                reason,
+            }),
         }
     }
 

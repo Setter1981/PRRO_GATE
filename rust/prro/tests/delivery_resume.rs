@@ -8,8 +8,8 @@
 //! * Two shifts (the test-only seam open: one detached), the refused document in either: every
 //!   shift back, the drain finishes (this replaces the slice-3 characterisation that such a
 //!   register stays stopped after the ruling).
-//! * An `Accepted` number the tax service does not confirm: the shifts come back and the drain's
-//!   replay halts on the mismatch (the existing mechanism), sending nothing.
+//! * (An `Accepted` number the tax service does not confirm is refused at the ruling since part 2
+//!   — `tests/accepted_ruling_checked.rs`.)
 //! * Each refusal D2–D7 changes nothing but its Warning row; D1 after a lost answer writes nothing.
 //! * The three entrances (the ruling's post-step, `prro admin resume-delivery` through the running
 //!   service's control channel, the maintenance page) reach the one implementation; a second call
@@ -1072,72 +1072,6 @@ async fn two_shifts_return_when_the_refused_document_is_the_detached_shifts() {
 #[tokio::test]
 async fn two_shifts_return_when_the_refused_document_is_the_current_shifts() {
     assert_both_shifts_return(5).await;
-}
-
-// ─── 5. an Accepted number the tax service does not confirm ──────────────────
-
-/// Case 5. The operator rules `Accepted` with a number the tax service does not confirm (its
-/// `lastChk` still answers the document before the refused one). The ruling's post-step resumes
-/// delivery — it does not check the number (the operator types it; the drain's replay is the
-/// check). The drain's next tick then asks `lastChk` for the held document and halts on the
-/// mismatch: the EXISTING mechanism, `kvt2_confirm`'s structural drift (a
-/// `KVT2_CONFIRM_STRUCTURAL_DRIFT` row, `LASTCHK_ID_MISMATCH`, the tick an error) — it sends
-/// nothing, the held document stays `SENT`, the register stays `GOING_ONLINE`, which refuses
-/// every document. Every later tick the same; nothing is ever sent twice. The resume is not
-/// repeatable over it: a second call has nothing to resume (the shift is no longer in manual
-/// reconciliation), and no reservation awaits a second ruling.
-#[tokio::test]
-async fn an_accepted_number_the_tax_service_does_not_confirm_halts_the_resumed_drain_on_its_replay()
-{
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    let shift = stopped_online_shift(&g).await;
-
-    let ruled = rule_accepted(&g, "DPS-NOT-CONFIRMED").await;
-    assert_eq!(resumed_by_the_ruling(&ruled).shifts[0].to, "OPENED");
-    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
-
-    let sends = g.tax.sends();
-    for round in 1..=2 {
-        let halted = drain_tick(&g).await;
-        assert!(
-            halted.is_err(),
-            "round {round}: the replay halts: {halted:?}"
-        );
-        assert_eq!(g.tax.sends(), sends, "round {round}: nothing is sent");
-        let drift = audit_rows(pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await;
-        assert_eq!(drift.len(), round, "{drift:?}");
-        assert_eq!(
-            drift[round - 1].1["drift_reason"],
-            "LASTCHK_ID_MISMATCH",
-            "{}",
-            drift[round - 1].1
-        );
-        assert_eq!(doc_state(pool, "offline-sell-2").await, "SENT");
-        assert_eq!(doc_state(pool, "offline-sell-3").await, "OFFLINE_LOCAL_ACK");
-        assert_eq!(node_mode(pool).await, "GOING_ONLINE");
-        assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
-    }
-    let sale = drive(&g, CASHIER_A, "SELL", "a-sale-meanwhile", CASH_SALE).await;
-    assert_ne!(
-        sale.status, 200,
-        "a GOING_ONLINE register refuses: {sale:?}"
-    );
-    g.tax.assert_nothing_sent_twice();
-
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM delivery_reservation \
-         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
-    )
-    .bind(FN)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(pending, 0, "no reservation awaits a second ruling");
-    assert_eq!(
-        refused_code(resume(&g).await),
-        "DELIVERY_RESUME_NOTHING_TO_RESUME"
-    );
 }
 
 // ─── 6. the refusals ─────────────────────────────────────────────────────────

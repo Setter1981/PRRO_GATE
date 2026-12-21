@@ -21,6 +21,9 @@
 //! wire ctx-needy dispatch arms (PREPARED / SIGNED / SENT /
 //! ERROR_RETRYABLE) without re-touching the dispatch tree shape.
 
+/// An `Accepted` ruling on a document the offline drain holds is checked with the tax service
+/// before it is stored — the drain replay's own question (bd `PRRO_GATE-frt` part 2).
+pub mod accepted_check;
 /// Adopt a register from the tax service: continue the chain of a register that never issued
 /// a document here from the tax service's latest document (`prro admin adopt-register`).
 pub mod adopt;
