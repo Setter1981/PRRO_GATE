@@ -1596,11 +1596,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         .collect();
     let owes = |fn_id: &str| -> bool {
         !diverged_regs.contains(fn_id)
-            && records
-                .get(fn_id)
-                .is_none_or(|r| {
-                    r.causes.is_empty() && !r.forced && !r.unscripted && r.masked.is_empty()
-                })
+            && records.get(fn_id).is_none_or(|r| {
+                r.causes.is_empty() && !r.forced && !r.unscripted && r.masked.is_empty()
+            })
     };
     let forced = records.values().any(|r| r.forced);
     let unscripted = records.values().any(|r| r.unscripted);
