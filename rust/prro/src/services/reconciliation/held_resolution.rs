@@ -557,10 +557,10 @@ async fn resolve_observed(
         Decision::Keep(KeepReason::Predecessor { .. }) => {
             match resend_arm(pool, view, reservation_id, &h, previous_hash.as_deref()).await? {
                 Ok(accepted) => accepted,
-                Err(reason) => return Ok(HeldOutcome::Kept(reason)),
+                Err(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
             }
         }
-        Decision::Keep(reason) => return Ok(HeldOutcome::Kept(reason)),
+        Decision::Keep(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
     };
 
     if let Err(e) = accept_held_with_proof(
@@ -593,6 +593,92 @@ async fn resolve_observed(
         server_fiscal_no,
         document_state,
     })
+}
+
+/// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
+/// over a DRAIN hold that ended in a verdict for a person: the tax service's latest check is
+/// neither the held document nor its predecessor (a foreign tip), or cannot be read (bd
+/// `PRRO_GATE-e69` step 3, review round R1). A definite refusal of a resend is already recorded
+/// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
+/// by [`hold_needs_a_person`].
+pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
+
+/// The reasons a pass keeps a hold for a PERSON (review round R1): a foreign tip, an unreadable
+/// answer — and the same shown by the `lastChk` asked after a resend refused as a copy. Not "the
+/// attempts are spent" (nothing was refused), not a lagging or missing answer.
+fn needs_a_person(reason: &KeepReason) -> bool {
+    match reason {
+        KeepReason::Foreign { .. } | KeepReason::Unreadable { .. } => true,
+        KeepReason::DuplicateNotShown { after } => needs_a_person(after),
+        _ => false,
+    }
+}
+
+/// The hold stays for `reason`; over a drain hold a reason for a person is marked, once per
+/// reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one short transaction — the mark that ends the
+/// interrupts for this hold (`offline_sync::drain_interrupt`, I6).
+async fn kept(
+    pool: &SqlitePool,
+    reservation_id: ReservationId,
+    drain_hold: bool,
+    reason: KeepReason,
+) -> anyhow::Result<HeldOutcome> {
+    if drain_hold && needs_a_person(&reason) {
+        let entity = hex_lower(&reservation_id);
+        let payload = serde_json::json!({
+            "reservation_id": entity,
+            "reason": format!("{reason:?}"),
+        })
+        .to_string();
+        with_immediate(pool, move |tx| {
+            Box::pin(async move {
+                let marked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM audit_log WHERE entity_type = 'delivery_reservation' \
+                       AND entity_id = ? AND event_type = ?)",
+                )
+                .bind(&entity)
+                .bind(HELD_NEEDS_A_PERSON_EVENT)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !marked {
+                    audit_log::append_tx(
+                        tx,
+                        "delivery_reservation",
+                        &entity,
+                        HELD_NEEDS_A_PERSON_EVENT,
+                        Severity::Warning,
+                        Some(HELD_RESOLVER_ACTOR),
+                        Some(&payload),
+                    )
+                    .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+        })
+        .await?;
+    }
+    Ok(HeldOutcome::Kept(reason))
+}
+
+/// Review round R1 — has the tax service ever answered about THIS reservation with a verdict for
+/// a person: the resolver's [`HELD_NEEDS_A_PERSON_EVENT`] mark, or a definite refusal of a resend
+/// of its bytes (the resend's `HELD_RESEND_RESULT` row with verdict `Refused` — the resolver's or
+/// the operator's)? Monotone for the reservation's life. Reads only, on the caller's connection.
+pub(crate) async fn hold_needs_a_person(
+    conn: &mut SqliteConnection,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+          WHERE entity_type = 'delivery_reservation' AND entity_id = ? \
+            AND (event_type = ? \
+                 OR (event_type = ? AND json_extract(event_payload_json, '$.verdict') = 'Refused')))",
+    )
+    .bind(hex_lower(&reservation_id))
+    .bind(HELD_NEEDS_A_PERSON_EVENT)
+    .bind(HELD_RESEND_RESULT_EVENT)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// Slice E2 — after a drain hold's acceptance, what the operator's «Передати ще раз» does after

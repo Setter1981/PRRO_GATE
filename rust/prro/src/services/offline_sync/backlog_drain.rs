@@ -122,8 +122,9 @@
 //!   REPORTED in the summary (`DrainSummary::held_because_lastchk_not_asked`). The drain decides
 //!   nothing about the register's mode: the supervisor's scheduled drain tick interrupts the drain
 //!   on that report (`drain_interrupt`: the register `OFFLINE`, the session `OPEN` again, the
-//!   drain back-off cleared) — the register sells offline while the tax service cannot be asked;
-//!   the return-online probe brings it back, and the drain resumes with that document's replay.
+//!   drain back-off kept) — the register sells offline while the tax service cannot be asked;
+//!   once the drain is due the return-online probe brings it back, and the drain resumes with
+//!   that document's replay.
 //!   An answer that does not show the document yet is not this: it stays the hold, as before.
 //!   An explicit drain (the operator's) does not interrupt.
 //! - **An unresolved delivery reservation rests** when the drain would start (a hold under an

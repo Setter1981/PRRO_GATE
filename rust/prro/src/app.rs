@@ -662,8 +662,36 @@ impl App {
         // so boot only ever sees the stop it preserves (branch f): no `Sending → ErrorRetryable`
         // over the hold, no stuck-document alarm. Boot cannot know whether the tax service can
         // be asked; the resolver's first pass that cannot ask interrupts the drain again. No wire
-        // I/O, one short transaction per register, under the recon mutex.
+        // I/O, short transactions, under the recon mutex. Review round R6 — the ORDER: first its
+        // documents not issued yet (a sale the process died in the middle of) are settled as for
+        // any offline register, while it is still `OFFLINE` (`settle_unissued_before_stop`); the
+        // stop after.
         for fn_cfg in &fns {
+            let held_offline =
+                crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(
+                    pool,
+                    &fn_cfg.fiscal_number,
+                )
+                .await
+                .map_err(BootError::Database)?;
+            if held_offline {
+                let view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
+                boot_phase::settle_unissued_before_stop(
+                    &_recon_guard,
+                    pool,
+                    &fn_cfg.fiscal_number,
+                    view.as_ref(),
+                    &mut summary,
+                )
+                .await
+                .map_err(|e| match e.downcast::<sqlx::Error>() {
+                    Ok(sqlx_err) => BootError::Database(sqlx_err),
+                    Err(other) => BootError::ReconciliationFailed {
+                        fiscal_number: fn_cfg.fiscal_number.clone(),
+                        source: other,
+                    },
+                })?;
+            }
             crate::services::offline_sync::drain_interrupt::restore_stop(
                 pool,
                 &fn_cfg.fiscal_number,
@@ -1169,9 +1197,13 @@ impl App {
     }
 
     /// bd `PRRO_GATE-e69` step 3 — the supervisor's interrupt of a drain
-    /// (`offline_sync::drain_interrupt::interrupt`), under the lock of the loop whose report it
-    /// acts on: the App reconcile mutex for the drain's (the drain runs under it), the register's
-    /// write lease for the held resolver's (the resolver runs under it). No wire call.
+    /// (`offline_sync::drain_interrupt::interrupt`), ALWAYS under the register's write lease
+    /// (review round R2: a sale's offline gates run before its acquire, under the lease, and rely
+    /// on nothing moving the register INTO `OFFLINE` meanwhile). For the drain's report also
+    /// under the App reconcile mutex the drain runs under, taken FIRST — the one order: no path
+    /// takes the reconcile mutex while holding a register's lease (the mutex is taken only by the
+    /// boot reconciliation, `bring_up_fn` (before the reload takes any lease), the drain entries
+    /// and here). No wire call.
     pub async fn interrupt_drain(
         &self,
         fiscal_number: &str,
@@ -1186,6 +1218,7 @@ impl App {
         match cause {
             Cause::LastChkUnreachable => {
                 let _recon = self.inner.reconcile_mutex.lock().await;
+                let _gate = self.acquire_fn_gate(fiscal_number).await;
                 drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
             }
             Cause::HeldLastChkUnreachable => {
@@ -1195,12 +1228,36 @@ impl App {
         }
     }
 
-    /// bd `PRRO_GATE-e69` step 3 — forget `fiscal_number`'s drain back-off
-    /// (`offline_sync::backoff::forget`): its next scheduled drain tick runs at once. The
-    /// scheduled entry's own back-off rules are not changed.
-    pub async fn forget_drain_backoff(&self, fiscal_number: &str) {
+    /// Integration tests: `elapsed` passes for `fiscal_number`'s drain back-off — its next
+    /// eligible moment moves `elapsed` earlier (the held count is kept), as if that much time had
+    /// gone by. Nothing else of the App is touched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn advance_drain_backoff_for_testing(
+        &self,
+        fiscal_number: &str,
+        elapsed: std::time::Duration,
+    ) {
         let mut map = self.inner.backoff_state.lock().await;
-        crate::services::offline_sync::backoff::forget(&mut map, fiscal_number);
+        if let Some(state) = map.get_mut(fiscal_number) {
+            if let Some(earlier) = state.next_eligible.checked_sub(elapsed) {
+                state.next_eligible = earlier;
+            }
+        }
+    }
+
+    /// bd `PRRO_GATE-e69` step 3, review round R3 — is `fiscal_number`'s scheduled drain due
+    /// (no back-off window open: [`Self::drain_offline_backlog_scheduled`] would run it now)? The
+    /// supervisor's return-online probe tick leaves a register alone while it is not: leaving
+    /// `OFFLINE` (where it sells) for `GOING_ONLINE` (where it does not) is of no use before the
+    /// drain may run. One read of the back-off state; nothing written.
+    pub async fn drain_due(&self, fiscal_number: &str) -> bool {
+        let map = self.inner.backoff_state.lock().await;
+        crate::services::offline_sync::backoff::check_eligibility(
+            &map,
+            fiscal_number,
+            std::time::Instant::now(),
+        )
+        .is_none()
     }
 
     /// For integration tests: how long `fiscal_number`'s scheduled drain still waits out its
