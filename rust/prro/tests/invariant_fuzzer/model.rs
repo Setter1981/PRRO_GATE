@@ -817,8 +817,9 @@ impl RefModel {
 
     /// T2 (RULING 3.5) — does the offline code CLOSE-RESERVE gate refuse an ordinary offline
     /// document now? Mirrors prod `enforce_offline_close_reserve` past its scope checks (the
-    /// callers have established: mode Offline, session Open, shift open — so a Z is still
-    /// owed, the Z term is 1):
+    /// callers have established: mode Offline, session Open, and a shift that owes a Z — the
+    /// open shift for an ordinary document, the shift a CLOSED register's offline SHIFT_OPEN
+    /// opens (operator's decision 2 of 2026-12-20) — so the Z term is 1):
     ///   reserve = (BEGIN missing ? 1 : 0) + 1;  refuse ⟺ free_codes < 1 + reserve
     /// BEGIN "present" == `session_has_begin` (the model's ISSUED-BEGIN flag). Boundary
     /// hand-off (as prod): an EMPTY pool with no BEGIN yet is the lazy-BEGIN pre-mint guard's
@@ -1602,7 +1603,7 @@ impl RefModel {
 
         // T2 close-reserve (`enforce_offline_close_reserve`): every document that takes an
         // offline code inside the shift is held to it (`held_to_offline_close_reserve` —
-        // all but Z / SHIFT_CLOSE / BEGIN / END / SHIFT_OPEN), service cash in / out and the
+        // all but Z / SHIFT_CLOSE / BEGIN / END), service cash in / out and the
         // EPZ (which delegates here) as much as a sale.  Same predicate, same place: after
         // the mode / session / shift checks, BEFORE the lazy BEGIN — a refused document
         // mints neither.
@@ -1904,6 +1905,15 @@ impl RefModel {
                 }
                 return ExpectedOutcome::Fault;
             }
+            return ExpectedOutcome::NoMutation;
+        }
+        // Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww): an offline open of a CLOSED shift
+        // is held to the close reserve of the shift it opens — prod's `enforce_offline_close_reserve`,
+        // the same predicate as a sale's (`offline_close_reserve_held`: its own code + the BEGIN
+        // if not issued + the Z), BEFORE the lazy BEGIN: a refused open mints neither, draws no
+        // code, moves no seed (`OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, row-less). The empty pool with
+        // no BEGIN stays the BEGIN guard's (the hand-off inside the predicate) — NoMutation both.
+        if self.offline_close_reserve_held() {
             return ExpectedOutcome::NoMutation;
         }
         // Item 5b — the cashier's shift is active on another register: production refuses

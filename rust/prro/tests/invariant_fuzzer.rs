@@ -5004,11 +5004,12 @@ async fn differential_online_shift_open_ack_notfound_holds_sent_and_opens_shift(
 }
 
 /// Offline SHIFT_OPEN local-acks and leaves the shift in
-/// OpenedLocalPendingDrain until the backlog drains.
+/// OpenedLocalPendingDrain until the backlog drains. Three codes: the BEGIN, the open and the
+/// Z it must leave (operator's decision 2 of 2026-12-20 — on two the open is refused).
 #[tokio::test]
 async fn differential_offline_shift_open_enters_opened_pending_drain() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(2).await;
-    let mut model = RefModel::new_offline_closed_shift(2);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
+    let mut model = RefModel::new_offline_closed_shift(3);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5072,11 +5073,11 @@ async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
 }
 
 /// Offline SHIFT_OPEN followed by GoOnline(AckPath) drains the open artifact and
-/// reaches Opened.
+/// reaches Opened. Three codes (the open must leave its Z one).
 #[tokio::test]
 async fn differential_offline_shift_open_go_online_ack_opens_shift() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(2).await;
-    let mut model = RefModel::new_offline_closed_shift(2);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
+    let mut model = RefModel::new_offline_closed_shift(3);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5093,11 +5094,12 @@ async fn differential_offline_shift_open_go_online_ack_opens_shift() {
 }
 
 /// Edge 6 RMR pin: an offline SHIFT_OPEN has crossed the local-commit threshold
-/// (`OpenedLocalPendingDrain`).  A drain reject requires manual reconciliation.
+/// (`OpenedLocalPendingDrain`).  A drain reject requires manual reconciliation. Three codes
+/// (the open must leave its Z one).
 #[tokio::test]
 async fn differential_offline_shift_open_drain_reject_escalates_edge6_rmr() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(2).await;
-    let mut model = RefModel::new_offline_closed_shift(2);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
+    let mut model = RefModel::new_offline_closed_shift(3);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5111,6 +5113,37 @@ async fn differential_offline_shift_open_drain_reject_escalates_edge6_rmr() {
     oracle::check_shift_state(ctx.read_shift_state().await, Some(model.shift_state))
         .expect("edge-6 reject shift state must match model");
     assert_eq!(model.shift_state, ShiftState::RequiresManualReconciliation);
+}
+
+/// Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww) — the model's prediction of an offline
+/// open of a CLOSED shift on too few codes: two codes, no BEGIN yet — the open must leave its Z
+/// one (BEGIN + open + Z = 3), so it is refused row-less BEFORE the lazy BEGIN. Both sides: no
+/// row, no code drawn, the shift CLOSED. One code: the same.
+#[tokio::test]
+async fn differential_offline_shift_open_on_too_few_codes_is_refused_before_its_begin() {
+    for codes in [1, 2] {
+        let mut ctx = interp::FuzzCtx::new_offline_closed_shift(codes).await;
+        let mut model = RefModel::new_offline_closed_shift(codes);
+
+        let predicted = model.apply(&Op::OfflineShiftOpen);
+        let real = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
+
+        assert!(
+            matches!(predicted, ExpectedOutcome::NoMutation),
+            "{codes} code(s): the model predicts the refusal, got {predicted:?}"
+        );
+        assert!(
+            matches!(real, interp::RealOutcome::Refused(_)),
+            "{codes} code(s): prod refuses the open, got {real:?}"
+        );
+        let real_ledger = ctx.read_ledger().await;
+        oracle::check_ledger_delta(&model.docs, &real_ledger)
+            .expect("no row on either side — not the open, not its BEGIN");
+        assert_eq!(ctx.observed_doc_count().await, 0, "{codes} code(s)");
+        assert_eq!(ctx.consumed_codes_count().await, 0, "{codes} code(s)");
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+        assert_eq!(model.shift_state, ShiftState::Closed);
+    }
 }
 
 /// Acceptance [3]: an invalid op (`SellWithClosedShift`) is `ExpectedNoMutation`
@@ -8874,17 +8907,39 @@ fn harness_recovered_go_online_full_snapshot_verified() {
 /// `drive(&ops, true)` + x-report turnover oracle `harness_offline_seeded`
 /// uses; it MUST be GREEN once `apply_offline_shift_open` hard-zeroes the
 /// accumulator at its successful-mint tail.
+///
+/// Four codes, not the offline lane's three (operator's decision 2 of 2026-12-20): the sale and
+/// its BEGIN take two, and the open of shift B must leave its Z one — on the lane's three it is
+/// refused (`OFFLINE_CODES_TOO_FEW_FOR_SHIFT`) and shift B, the point of this pin, never opens.
 #[test]
 fn regression_offline_shiftopen_resets_cash_on_hand() {
-    drive(
-        &[
-            Op::OnlineSell(DpsScript::ack_path()),
-            Op::SellWithClosedShift,
-            Op::OfflineShiftOpen,
-            Op::XReport,
-        ],
-        true,
-    );
+    let ops = [
+        Op::OnlineSell(DpsScript::ack_path()),
+        Op::SellWithClosedShift,
+        Op::OfflineShiftOpen,
+        Op::XReport,
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+        let model = RefModel::new_offline_open_shift(4);
+        let opened = {
+            let mut probe = model.clone();
+            for op in &ops[..3] {
+                let _ = probe.apply(op);
+            }
+            probe.shift_state
+        };
+        assert_eq!(
+            opened,
+            ShiftState::OpenedLocalPendingDrain,
+            "shift B opens — the X report below reads a fresh shift"
+        );
+        run_harness(&ops, ctx, model).await;
+    });
 }
 
 /// bd `PRRO_GATE-6hl` MODEL-BUG regression (fuzzer find 2026-08-02, `harness_online_seeded`
