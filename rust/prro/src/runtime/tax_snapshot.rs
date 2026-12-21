@@ -20,6 +20,8 @@
 //! maria304's view of tax_groups" forensic claim even when two
 //! drivers see identical canonical map.
 
+use std::collections::BTreeMap;
+
 use sqlx::SqlitePool;
 use thiserror::Error;
 
@@ -31,7 +33,7 @@ use crate::services::write_path::tax_summary::{
 
 #[derive(Debug, Error)]
 pub enum LoadSnapshotError {
-    /// `tax_groups::list_active_for_fn` DB failure (corrupted table,
+    /// `tax_groups::list_for_fn` DB failure (corrupted table,
     /// transient sqlx error).  Caller MUST audit_log + route to
     /// RequiresManualReconciliation; deterministic from caller's
     /// perspective (next attempt sees same / new failure).
@@ -62,7 +64,8 @@ pub enum LoadSnapshotError {
     },
 }
 
-/// Load the active `tax_groups` for `fn_id` from `pool_secure`, run
+/// Load the active `tax_groups` for `fn_id` from `pool_secure` (the active rows of
+/// [`load_for_fn_driver_with_letters`]'s one read), run
 /// W4-Z2a bps round-trip validation, return a snapshot keyed for
 /// `(fn_id, driver_id)`.
 ///
@@ -80,12 +83,32 @@ pub async fn load_for_fn_driver(
     fn_id: &str,
     driver_id: &str,
 ) -> Result<TaxResolutionSnapshot, LoadSnapshotError> {
-    let raw = tax_groups::list_active_for_fn(pool_secure, fn_id)
+    load_for_fn_driver_with_letters(pool_secure, fn_id, driver_id)
+        .await
+        .map(|(snapshot, _)| snapshot)
+}
+
+/// The tax letters of a register by group number — EVERY group its table has, deactivated
+/// ("removed") ones included: what a document records in its header snapshot (migration 056).
+pub type TaxLetters = BTreeMap<i64, String>;
+
+/// [`load_for_fn_driver`] and the register's [`TaxLetters`], from ONE read of the table
+/// (`tax_groups::list_for_fn`): the snapshot is built from its active rows exactly as before,
+/// the letters from all of them — so a document's rates and letters are of one moment.
+/// `stage_acquire` calls it once per document, before its write transaction.
+pub async fn load_for_fn_driver_with_letters(
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    driver_id: &str,
+) -> Result<(TaxResolutionSnapshot, TaxLetters), LoadSnapshotError> {
+    let every = tax_groups::list_for_fn(pool_secure, fn_id)
         .await
         .map_err(|source| LoadSnapshotError::TaxGroupsLoad {
             fn_id: fn_id.to_string(),
             source,
         })?;
+    let letters: TaxLetters = every.iter().map(|g| (g.tx_num, g.letter.clone())).collect();
+    let raw: Vec<_> = every.into_iter().filter(|g| g.is_active).collect();
 
     // External mid-review CRIT-1 — load active driver_tax_mapping
     // for `driver_id`.  Each row maps the POS-side driver_number
@@ -113,10 +136,12 @@ pub async fn load_for_fn_driver(
         .map(|g| (g.fn_id, g.tx_num, g.txpr, g.dtpr, g.txal, g.txty))
         .collect();
 
-    TaxResolutionSnapshot::try_from_live(rows, driver_mappings).map_err(|source| {
-        LoadSnapshotError::SnapshotBuild {
-            fn_id: fn_id.to_string(),
-            source,
-        }
-    })
+    let snapshot =
+        TaxResolutionSnapshot::try_from_live(rows, driver_mappings).map_err(|source| {
+            LoadSnapshotError::SnapshotBuild {
+                fn_id: fn_id.to_string(),
+                source,
+            }
+        })?;
+    Ok((snapshot, letters))
 }

@@ -14,15 +14,17 @@
 //! - a tax rate changed, a tax group removed, a payment form renamed → the SAME block, byte for
 //!   byte (lines, items, link, numbers, hash): the rates, the tax rows and the payment rows are
 //!   the document's own (a receipt's pinned tax snapshot, the Z's own body, the stored `<M NM>`);
-//!   the tax letter is read by group number from a table that only deactivates a removed group
-//!   and never rewrites a letter;
-//! - the shop's name, point, address, tax numbers, mode → the DOCUMENT part of the form does not
-//!   move; the header is today's: the signed bytes do not carry it (`<DAT>` holds FN, TN, ZN, DI
-//!   only), so it is on `print_view::FROM_CURRENT_SETTINGS`, the one explicit list of values read
-//!   from the current settings — the open gap of PRRO_GATE-y1j.7, pinned here.
+//!   the tax letters are the ones its header snapshot recorded (migration 056);
+//! - the shop's name, point, address, tax numbers, mode, and a tax group's letter (changed by
+//!   hand in the secure database: no product path rewrites a letter) → the SAME block too, the
+//!   header and the letters included: the signed bytes carry neither (`<DAT>` holds FN, TN, ZN,
+//!   DI only; `<TX>` names a group by its number), so every document names the header and the
+//!   letters it was issued under (its header snapshot); the letter of a document issued before
+//!   letters were recorded is the one value left on `print_view::FROM_CURRENT_SETTINGS`.
 //!
-//! A document issued after the change shows the new values, and the period report across the
-//! change keeps each rate and each form's name as issued — one row each, never merged.
+//! A document issued after the change shows the new values (the X and the period report,
+//! printed now, today's header and today's letters), and the period report across the change
+//! keeps each rate and each form's name as issued — one row each, never merged.
 //! The shop data, numbers and names are invented.
 
 mod admin_ui_common;
@@ -483,11 +485,18 @@ async fn every_kind_reprints_byte_for_byte_after_a_payment_form_was_renamed() {
     assert_same_forms(&before, &every_form(&s).await, "a payment form was renamed");
 }
 
-/// The shop's name, point, address, tax numbers and mode changed. The DOCUMENT part of every
-/// form — what `print_view` builds from the ledger — is the one taken before; the header is
-/// TODAY's: the signed bytes do not carry it, and these values are exactly those of
-/// `print_view::FROM_CURRENT_SETTINGS` (PRRO_GATE-y1j.7: keeping them per document needs storage
-/// that piece did not add). When they are stored per document, this test's claim changes.
+/// The shop's name, point, address, tax numbers and mode changed, and the letters of the two
+/// groups the documents used (by hand in the secure database: no product path rewrites a
+/// letter). Every form is the one taken before, byte for byte — the HEADER and the LETTERS too:
+/// each document is printed under the header and the letters it was issued under (its header
+/// snapshot, migration 056, PRRO_GATE-y1j.7), and no header value is left on
+/// `print_view::FROM_CURRENT_SETTINGS` (the letter of a document issued before letters were
+/// recorded alone is). A document issued after the change shows the new header; the X and the
+/// period report, printed now, show today's header and today's letters.
+///
+/// The name is the one this test had while the header was today's (the open gap it pinned): a
+/// renamed test counts as a removed one in the test inventory, so the name stays and the claim
+/// is the body's.
 #[tokio::test]
 async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_does_not_move() {
     let s = stand_with(false).await;
@@ -533,23 +542,21 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
     .execute(s.db())
     .await
     .unwrap();
-
-    // Each value that moves is an entry of THE list.
-    let listed: Vec<&str> = FROM_CURRENT_SETTINGS.iter().map(|(f, _)| *f).collect();
-    for field in [
-        "org_name",
-        "point_name",
-        "address",
-        "tax_number",
-        "vat_number",
-        "test_mode",
-    ] {
-        assert!(
-            listed.contains(&field),
-            "{field} is on the list: {listed:?}"
-        );
+    // No path of the product rewrites a tax letter either: by hand, in the secure database.
+    for (tx, letter) in [(1, "Л"), (4, "ЛА")] {
+        sqlx::query("UPDATE tax_groups SET letter = ? WHERE fn = ? AND tx_num = ?")
+            .bind(letter)
+            .bind(FN)
+            .bind(tx)
+            .execute(s.app.db_secure())
+            .await
+            .unwrap();
     }
-    let expected_profile = RegisterProfile {
+
+    // No header value is on THE list any more: the tax letter alone is.
+    let listed: Vec<&str> = FROM_CURRENT_SETTINGS.iter().map(|(f, _)| *f).collect();
+    assert_eq!(listed, ["tax letter"]);
+    let todays_profile = RegisterProfile {
         org_name: "ТОВ «НОВА ВИГАДАНА НАЗВА»".into(),
         point_name: "Кіоск «Інший»".into(),
         address: "м. Умовне, вул. Нова, буд. 2".into(),
@@ -558,6 +565,14 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
         test_mode: false,
         ..profile_before.clone()
     };
+    assert_eq!(
+        prro::services::print_view::register_print(s.db(), FN)
+            .await
+            .expect("today's profile")
+            .profile,
+        todays_profile,
+        "the change took"
+    );
     for (doc_type, id, doc_before, rp_before) in &before {
         let source = PrintSource::Stored(Selector::Id(*id));
         let (doc, rp) = printable::view(s.db(), s.app.db_secure(), FN, &source, at())
@@ -565,37 +580,93 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
             .unwrap_or_else(|e| panic!("{doc_type}: {e}"));
         assert_eq!(&doc, doc_before, "{doc_type}: the document part moved");
         assert_eq!(
-            rp.profile, expected_profile,
-            "{doc_type}: the header is today's"
+            rp.profile, rp_before.profile,
+            "{doc_type}: the header is the one it was issued under"
         );
         assert_eq!(rp.settings, rp_before.settings, "{doc_type}: the paper");
-        // The block is the document as issued under today's header.
-        let block = printable::build(s.db(), s.app.db_secure(), FN, &source, Some(wide()), at())
-            .await
-            .unwrap_or_else(|e| panic!("{doc_type}: {e}"));
-        assert_eq!(
-            block,
-            printable::block(doc_before, &rp, wide()).expect("the layout"),
-            "{doc_type}: the block"
-        );
     }
-    // The open gap, pinned: a reprint carries today's header, not the one it was issued under.
+    // Every form, byte for byte, the header and the letters included.
     let after_forms = every_form(&s).await;
-    let (sale_before, sale_after) = (
-        form_of(&before_forms, "SALE", false),
-        form_of(&after_forms, "SALE", false),
+    assert_same_forms(
+        &before_forms,
+        &after_forms,
+        "the shop's data and two letters changed",
     );
-    for line in [
+    let sale_after = form_of(&after_forms, "SALE", false);
+    let new_lines = [
         "ТОВ «НОВА ВИГАДАНА НАЗВА»",
         "ПН 210987654321",
         "ІД 87654321",
-    ] {
-        assert!(
-            !has(sale_before, line) && has(sale_after, line),
-            "{line}: {:#?}",
-            sale_after.lines
-        );
+    ];
+    for line in new_lines {
+        assert!(!has(sale_after, line), "{line}: {:#?}", sale_after.lines);
     }
+    for line in ["ІД 12345678", "ПДВ А=20.00%", "АКЦ.ПОД. ГА=5.00%"] {
+        assert!(has(sale_after, line), "{line}: {:#?}", sale_after.lines);
+    }
+
+    // A document issued after the change carries the new header; the X of its shift and the
+    // period report over the earlier Z, printed now, carry today's. (The mode goes back to test
+    // first: the stand's register is a test register.)
+    sqlx::query("UPDATE fiscal_number_config SET fiscal_mode = 'test' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(s.db())
+        .await
+        .unwrap();
+    let z_before = form_of(&before_forms, "Z_REPORT", false).clone();
+    let open = answer(
+        &s,
+        &command("SHIFT_OPEN", "open-after", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let opened_after = forms(&s, id_of(&open))
+        .await
+        .expect("the new shift's opening");
+    let x = printable::build(
+        s.db(),
+        s.app.db_secure(),
+        FN,
+        &PrintSource::XReport,
+        Some(wide()),
+        at(),
+    )
+    .await
+    .expect("the X of the new shift");
+    let z_id = documents(&s)
+        .await
+        .into_iter()
+        .find(|(t, _)| t == "Z_REPORT")
+        .expect("the Z")
+        .1;
+    let day = business_day(&s, z_id).await;
+    let period = printable::build(
+        s.db(),
+        s.app.db_secure(),
+        FN,
+        &PrintSource::Period { from: day, to: day },
+        Some(wide()),
+        at(),
+    )
+    .await
+    .expect("the period report");
+    for (what, form) in [
+        ("issued after the change", &opened_after[1]),
+        ("the X", &x),
+        ("the period report", &period),
+    ] {
+        for line in new_lines {
+            assert!(has(form, line), "{what}: {line}: {:#?}", form.lines);
+        }
+    }
+    // The period report reads today's letters (the Z's own rows under today's table).
+    assert!(
+        has(&period, "ПДВ Л=20.00%") && !has(&period, "ПДВ А=20.00%"),
+        "{:#?}",
+        period.lines
+    );
+    // ... while the Z issued before it keeps its own.
+    let z_now = forms(&s, z_id).await.expect("the Z")[1].clone();
+    assert_eq!(z_now, z_before, "the Z reprinted after a new document");
 }
 
 // ── across the change: new documents, the period report ─────────────────────
