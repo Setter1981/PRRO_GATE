@@ -398,8 +398,9 @@ pub async fn create_shift_in_mode_tx(
 // ([`shifts::detached_for_fn_tx`] lists them). Migration 053 lets such a row stand beside the
 // register's working shift. The three functions below are a detached shift's only moves; of
 // them only the detaching open writes `node_state` (it moves the projection to the new shift).
-// Nothing calls them from production code yet: slice 2 (the drain) and slice 5 (the admission)
-// wire them; the ingress still refuses a shift open on a closing register.
+// The detaching open is called by `stage_acquire` (slice 2), reachable only through the
+// test-only seam `write_path::shift_beside_closing` — a production build still refuses a shift
+// open on a closing register. The two row-only moves wait for the drain (slice 3).
 //
 // Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
 

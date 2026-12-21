@@ -1371,6 +1371,13 @@ async fn run_staged(
         .driver_id
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
+    // The slice-2 seam of the design "a new shift during a long outage" (TEMPORARY, slice 6
+    // removes it): may an offline SHIFT_OPEN be admitted beside the register's shift closing in
+    // the offline drain? `false` in every production build. Read ONCE here and handed down: the
+    // close reserve (judges such an open), the cashier-busy check (runs for it), stage_acquire's
+    // guard matrix and its detaching open (Step 5′ / Step 8′).
+    let beside_closing =
+        super::shift_beside_closing::shift_open_beside_closing_allowed(budget_gate.beside_closing);
 
     // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
     // the pre-mint lane: it may change the register's mode, and every gate below reads
@@ -1421,8 +1428,9 @@ async fn run_staged(
     // always draw the reserve.  Placed HERE (not deeper at acquire) so a refused
     // SELL does NOT even trigger its lazy-BEGIN mint, keeping the pool intact for
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
-    // un-closable for lack of a code».
-    enforce_offline_close_reserve(pool, row, doc_type).await?;
+    // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
+    // decision 2 of 2026-12-20): it must leave the code of its own shift's Z.
+    enforce_offline_close_reserve(pool, row, doc_type, beside_closing).await?;
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
     // Placed in the SAME pre-mint lane as the T2 close-reserve: a NEW ordinary
@@ -1436,8 +1444,9 @@ async fn run_staged(
     // Item 5b — an OFFLINE SHIFT_OPEN by a cashier whose shift is open on another
     // register of this gateway: refused here, row-less, BEFORE the lazy BEGIN / any
     // code / lnd (the tax service would refuse it only at the drain, taking the
-    // session's receipts with it).
-    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command).await? {
+    // session's receipts with it).  The detaching open (behind the slice-2 seam) is judged
+    // too: another cashier may open the next shift (E50), not one busy on another register.
+    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command, beside_closing).await? {
         let fe = FiscalError::CashierShiftOpenElsewhere {
             request_id,
             other_fiscal_number: other.clone(),
@@ -1479,7 +1488,16 @@ async fn run_staged(
     )
     .await?;
 
-    let acq = match stage_acquire::run(pool, pool_secure, driver_id, request_id, command).await {
+    let acq = match stage_acquire::run_with(
+        pool,
+        pool_secure,
+        driver_id,
+        request_id,
+        command,
+        beside_closing,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_e) => {
             // stage_acquire's lease+PREPARED is one tx that rolls back on
@@ -2336,7 +2354,9 @@ pub(crate) async fn session_begin_state_tx(
 /// `CLOSED` / `ERROR` (opening, opened, the pending-drain states, closing, manual
 /// reconciliation — the tax service most likely still has it open), and its current shift
 /// was opened by this cashier.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
-/// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`).
+/// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`) —
+/// or, `beside_closing` (the slice-2 seam), whose own shift is closing in the offline drain:
+/// the detaching open, which another cashier may make (E50) but not one busy elsewhere.
 /// Online the tax service decides (its `-2` "this key opens a shift on another device fn
 /// <N>" is the refused-open path).  A plain read of the other registers' rows: no write
 /// transaction, no cross-register lock — two simultaneous offline opens by one cashier on
@@ -2345,6 +2365,7 @@ async fn cashier_shift_open_elsewhere(
     pool: &SqlitePool,
     row: &InboxRow,
     command: &CanonicalFiscalCommand,
+    beside_closing: bool,
 ) -> Result<Option<String>, FiscalError> {
     if command.doc_type != DocType::ShiftOpen {
         return Ok(None);
@@ -2365,12 +2386,12 @@ async fn cashier_shift_open_elsewhere(
         Ok(None) => return Ok(None),
         Err(e) => return Err(internal("node_state", &e)),
     };
-    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline)
-        || !matches!(
-            ns.shift_state,
-            ShiftState::Created | ShiftState::Closed | ShiftState::Error
-        )
-    {
+    let own_shift_lets_it_open = matches!(
+        ns.shift_state,
+        ShiftState::Created | ShiftState::Closed | ShiftState::Error
+    ) || (beside_closing
+        && ns.shift_state == ShiftState::ClosingLocalPendingDrain);
+    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) || !own_shift_lets_it_open {
         return Ok(None);
     }
     // ordering-justified: `fiscal_number` is node_state's key — a total order.
@@ -2388,8 +2409,8 @@ async fn cashier_shift_open_elsewhere(
     .map_err(|e| internal("other registers' shifts", &e))
 }
 
-/// T2 (RULING 3.5) — is an offline document of `doc_type` inside an open shift held to the
-/// shift's close reserve?
+/// T2 (RULING 3.5) — is an offline document of `doc_type` held to the close reserve of the shift
+/// it belongs to?
 ///
 /// Every document minted while the register works offline takes an offline code at signing —
 /// `stage_sign::resolve_offline_dps_code` draws one for any offline-origin document, whatever its
@@ -2397,9 +2418,10 @@ async fn cashier_shift_open_elsewhere(
 /// of them could spend the code the Z needs. Held: all of them, EXCEPT the documents that end
 /// the shift or carry the session, which draw the reserve itself (`ZReport`, `ShiftClose`,
 /// `OfflineSessionBegin`, `OfflineSessionEnd` — the lazy BEGIN's own sub-drive re-enters
-/// `run_staged` as `OfflineSessionBegin`), and `ShiftOpen`, left out on purpose (opening a shift
-/// during a long outage is a separate change; for a `Closed` shift the gate would not look
-/// anyway). A doc type added later is held by default — the safe side.
+/// `run_staged` as `OfflineSessionBegin`). `ShiftOpen` is held too (operator's decision 2 of
+/// 2026-12-20, PRRO_GATE-eww): an offline open must leave the code of the Z of the shift it
+/// opens — it is judged against THAT shift, see [`owes_an_offline_z`]. A doc type added later is
+/// held by default — the safe side.
 fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
     !matches!(
         doc_type,
@@ -2407,8 +2429,28 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
             | DocType::ShiftClose
             | DocType::OfflineSessionBegin
             | DocType::OfflineSessionEnd
-            | DocType::ShiftOpen
     )
+}
+
+/// T2 — does the shift a held offline document of `doc_type` belongs to owe an offline Z on a
+/// register whose projection is `shift_state`? An ordinary document belongs to the open shift
+/// (`Opened` / `OpenedLocalPendingDrain`). A `ShiftOpen` belongs to the shift it opens, so it is
+/// judged where its own guard admits it: `Closed`, and — `beside_closing`, the slice-2 seam
+/// (`shift_beside_closing`) — a register whose current shift is closing in the offline drain
+/// (the detaching open). Anywhere else the document is refused by its own guard
+/// (`SHIFT_ALREADY_OPEN`, `SHIFT_CLOSING_IN_FLIGHT`, `NO_OPEN_SHIFT`, …), and the reserve does
+/// not pre-empt that answer.
+fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing: bool) -> bool {
+    match doc_type {
+        DocType::ShiftOpen => {
+            shift_state == ShiftState::Closed
+                || (beside_closing && shift_state == ShiftState::ClosingLocalPendingDrain)
+        }
+        _ => matches!(
+            shift_state,
+            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+        ),
+    }
 }
 
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
@@ -2416,7 +2458,10 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
 /// Refuses an ORDINARY offline op ([`held_to_offline_close_reserve`]: every document that takes
 /// an offline code inside the shift — SELL / RETURN / SERVICE_IN / SERVICE_OUT /
 /// CASH_ADVANCE_EPZ …) fail-closed PRE-MINT when granting its pool code would leave fewer free
-/// codes than the shift needs to be CLOSED offline.  The dynamic legal reserve (per contract):
+/// codes than the shift needs to be CLOSED offline — and, by the same formula, an offline
+/// SHIFT_OPEN that would leave the shift it opens no code for its Z (operator's decision 2 of
+/// 2026-12-20, PRRO_GATE-eww; refused [`FiscalError::OfflineCodesTooFewForShift`], which names
+/// the codes held and needed).  The dynamic legal reserve (per contract):
 ///
 /// ```text
 ///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
@@ -2436,11 +2481,12 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
 ///     (`ZReport` / `ShiftClose` / `OfflineSessionBegin` / `OfflineSessionEnd`)
 ///     always draw the reserve → excluded.  The lazy-BEGIN sub-drive re-enters
 ///     `run_staged` with `doc_type == OfflineSessionBegin`, so it is excluded too.
-///     `ShiftOpen` is excluded (not this gate's case).
 ///   - node mode: only `Offline` / `GoingOffline`.  Online ops are never gated
 ///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
-///   - shift: only `Opened` / `OpenedLocalPendingDrain` (a shift that still owes
-///     an offline Z).  Other shift states → nothing to protect → bypass.
+///   - shift: [`owes_an_offline_z`] — `Opened` / `OpenedLocalPendingDrain` for an ordinary
+///     document (the open shift still owes an offline Z); for a `ShiftOpen` the shift it opens,
+///     judged where its guard admits it (`Closed`; a closing one only behind the slice-2 seam,
+///     `beside_closing`).  Other shift states → nothing to protect → bypass.
 ///   - an active OPEN offline session MUST exist (residual-hole #2): with no
 ///     session there is no offline shift to protect and no BEGIN to reserve for;
 ///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
@@ -2461,9 +2507,10 @@ async fn enforce_offline_close_reserve(
     pool: &SqlitePool,
     row: &InboxRow,
     doc_type: DocType,
+    beside_closing: bool,
 ) -> Result<(), FiscalError> {
-    // Doc-type filter: every document that takes an offline code inside the shift, but those
-    // that close it or carry the session (and SHIFT_OPEN).  Everything else bypasses.
+    // Doc-type filter: every document that takes an offline code, but those that close the shift
+    // or carry the session.  Everything else bypasses.
     if !held_to_offline_close_reserve(doc_type) {
         return Ok(());
     }
@@ -2489,11 +2536,9 @@ async fn enforce_offline_close_reserve(
     if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) {
         return Ok(());
     }
-    // Shift gate: only a shift that still owes an offline Z has a close-reserve.
-    if !matches!(
-        ns.shift_state,
-        ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
-    ) {
+    // Shift gate: only a shift that still owes an offline Z has a close-reserve — for a
+    // SHIFT_OPEN, the shift it opens.
+    if !owes_an_offline_z(doc_type, ns.shift_state, beside_closing) {
         return Ok(());
     }
 
@@ -2562,6 +2607,14 @@ async fn enforce_offline_close_reserve(
     let reserve = i64::from(!begin_present) + 1; // (BEGIN missing?1:0) + Z(1, shift owes a Z here)
     let need = 1 + reserve; // this op's own code + the close-reserve
     if free_codes < need {
+        // The same reserve; a SHIFT_OPEN's refusal names the codes held and needed.
+        if doc_type == DocType::ShiftOpen {
+            return Err(FiscalError::OfflineCodesTooFewForShift {
+                request_id,
+                free_codes,
+                codes_needed: need,
+            });
+        }
         return Err(FiscalError::OfflineRefused {
             request_id,
             code: codes::OFFLINE_CODE_RESERVE_HELD,
@@ -2596,9 +2649,10 @@ async fn enforce_offline_close_reserve(
 /// (`handler::handle_x_report`). So it is served past every limit, as decided — it registers
 /// nothing, and the cashier needs it to count the drawer before the Z.
 ///
-/// The same set as [`held_to_offline_close_reserve`] today, and on purpose not merged with it:
-/// that one says which documents may not spend the offline codes the close needs, this one which
-/// documents a passed time limit stops. The two answer different questions and may part.
+/// Not merged with [`held_to_offline_close_reserve`], on purpose: that one says which documents
+/// may not spend the offline codes the close needs, this one which documents a passed time limit
+/// stops. The two answer different questions and have parted: since operator's decision 2 of
+/// 2026-12-20 an offline `ShiftOpen` is held to the reserve, while it still passes here.
 fn refused_past_a_time_limit(doc_type: DocType) -> bool {
     !matches!(
         doc_type,
@@ -2775,6 +2829,10 @@ async fn ensure_offline_session_begin(
     //     (`Opened` / `OpenedLocalPendingDrain`); on a `Closed` shift they are
     //     refused (`ShiftNotOpen`) — so do NOT interpose a BEGIN (the SellWith-
     //     ClosedShift no-op must mint no row).
+    //   - A SHIFT_OPEN on `ClosingLocalPendingDrain` (the detaching open, behind the slice-2
+    //     seam) is left out ON PURPOSE: its session already has its BEGIN — the closing
+    //     shift's Z, issued in that OPEN session, follows it (stage_acquire Step 5′ refuses the
+    //     open otherwise) — so nothing is minted or refused here.
     {
         use crate::db::models::enums::ShiftState;
         let admissible = match command.doc_type {

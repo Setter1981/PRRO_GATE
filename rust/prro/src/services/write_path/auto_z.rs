@@ -408,6 +408,9 @@ fn fiscal_error_code(e: &FiscalError) -> String {
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT".to_string(),
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED".to_string(),
         FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE".to_string(),
+        FiscalError::OfflineCodesTooFewForShift { .. } => {
+            "OFFLINE_CODES_TOO_FEW_FOR_SHIFT".to_string()
+        }
         FiscalError::SignFailure { .. } => "SIGN_FAILED".to_string(),
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY".to_string(),
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED".to_string(),
@@ -445,6 +448,14 @@ mod tests {
                     other_fiscal_number: "4000000099".into(),
                 },
                 "CASHIER_SHIFT_OPEN_ELSEWHERE",
+            ),
+            (
+                FiscalError::OfflineCodesTooFewForShift {
+                    request_id,
+                    free_codes: 2,
+                    codes_needed: 3,
+                },
+                "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
             ),
             (
                 FiscalError::ZSurfaceNotReady { request_id },

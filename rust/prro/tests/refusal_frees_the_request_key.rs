@@ -63,6 +63,7 @@ const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.ce
 
 const BEGIN_PENDING: &str = "OFFLINE_SESSION_BEGIN_PENDING";
 const RESERVE_HELD: &str = "OFFLINE_CODE_RESERVE_HELD";
+const TOO_FEW_FOR_SHIFT: &str = "OFFLINE_CODES_TOO_FEW_FOR_SHIFT";
 const UNREACHABLE: &str = "DPS_UNREACHABLE";
 const SHIFT_24H: &str = "SHIFT_DURATION_LIMIT_EXCEEDED";
 const SESSION_36H: &str = "OFFLINE_SESSION_LIMIT_EXCEEDED";
@@ -663,6 +664,51 @@ async fn a_close_reserve_refusal_frees_the_key_and_the_sale_is_issued_once_codes
     .await;
     reg.seed_codes("RESERVE-B", 3).await;
     served_once_then_replayed(&reg, &sale_body("idem-reserve"), "SELL").await;
+    reg.stop().await;
+}
+
+/// Offline with no shift and two codes, the BEGIN not yet issued: the shift open would leave its
+/// Z no code (BEGIN + open + Z = 3) — `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, twice, the answer
+/// naming the codes held and needed; nothing minted (no BEGIN either), no code drawn. One code
+/// more arrives: the same key opens the shift (operator's decision 2, 2026-12-20).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codes_too_few_for_the_shift_refusal_frees_the_key_and_the_open_is_issued_once_codes_arrive(
+) {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, false).await;
+    reg.go_offline().await;
+    reg.seed_codes("SHIFT-A", 2).await;
+    let body = command_body("SHIFT_OPEN", "idem-too-few");
+    refused_twice_and_the_key_is_free(&reg, &body, "idem-too-few", 503, TOO_FEW_FOR_SHIFT).await;
+    assert_eq!(
+        reg.docs("OFFLINE_SESSION_BEGIN").await,
+        0,
+        "no BEGIN minted"
+    );
+    assert_eq!(reg.docs("SHIFT_OPEN").await, 0, "no shift open minted");
+    let free: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \
+         AND consumed_at IS NULL AND dps_code IS NOT NULL",
+    )
+    .bind(FN)
+    .fetch_one(reg.pool())
+    .await
+    .unwrap();
+    assert_eq!(free, 2, "no code drawn");
+    let told = reg.post(&body).await;
+    let message = told
+        .body
+        .get("error_message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        message.contains("holds 2 offline code") && message.contains("needs 3"),
+        "the answer says how many codes there are and how many the open needs: {told:?}"
+    );
+
+    reg.seed_codes("SHIFT-B", 1).await;
+    served_once_then_replayed(&reg, &body, "SHIFT_OPEN").await;
+    assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 1);
     reg.stop().await;
 }
 

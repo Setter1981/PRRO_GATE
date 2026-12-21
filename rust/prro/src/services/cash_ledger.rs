@@ -470,10 +470,14 @@ pub async fn opening_carry_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sql
 }
 
 /// The opening drawer of a NEW shift being opened on `fiscal_number`, and the register's mode
-/// it was decided by (operator decision 2026-12-14): RESET → 0; CARRY → [`opening_carry_for_fn`].
-/// The caller records both on the shift row (`transition::create_shift_in_mode_tx`), so the
-/// invariant scan re-derives the opening under the mode in force WHEN the shift opened — a later
-/// change of the setting applies from the next shift open only.
+/// it was decided by (operator decision 2026-12-14): RESET → 0; CARRY → the drawer the register
+/// hands on — [`closing_shift_drawer_for_fn`] when its current shift is closing in the offline
+/// drain (the detaching open, design "a new shift during a long outage" — operator's decision 1
+/// of 2026-12-20: the drawer of the shift not yet delivered), else [`opening_carry_for_fn`].
+/// The caller records both on the shift row (`transition::create_shift_in_mode_tx` /
+/// `create_shift_beside_closing_tx`), so the invariant scan re-derives the opening under the mode
+/// in force WHEN the shift opened — a later change of the setting applies from the next shift
+/// open only.
 ///
 /// Pure main-pool reads, called BEFORE the write-tx (invariant #1).
 pub async fn opening_for_new_shift(
@@ -481,8 +485,45 @@ pub async fn opening_for_new_shift(
     fiscal_number: &str,
 ) -> sqlx::Result<(i64, CashCarryMode)> {
     let mode = cash_carry_settings::get(pool, fiscal_number).await?;
-    let carried_kop = opening_carry_for_fn(pool, fiscal_number).await?;
+    let carried_kop = match closing_shift_drawer_for_fn(pool, fiscal_number).await? {
+        Some(drawer_kop) => drawer_kop,
+        None => opening_carry_for_fn(pool, fiscal_number).await?,
+    };
     Ok((mode.opening_kop(carried_kop), mode))
+}
+
+/// The drawer of `fiscal_number`'s CURRENT shift when it is closing in the offline drain
+/// (projection and row both `CLOSING_LOCAL_PENDING_DRAIN`), else `None`: its stored opening
+/// anchor plus the counted cash of the documents bound to it ([`derive_closing_cash`] —
+/// keyed on that shift's id, the pool twin of the computation the shift transition service
+/// stores as its closing drawer when the drain closes it, edge 13). Only a shift open beside it
+/// (the detaching open, behind the slice-2 seam) reads it; for any other open the projection is
+/// not closing and nothing changes.
+///
+/// Pure main-pool reads, called BEFORE the write-tx (invariant #1).
+pub async fn closing_shift_drawer_for_fn(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<i64>> {
+    let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT s.shift_id, s.cash_balance_kop FROM node_state ns \
+         JOIN shifts s ON s.shift_id = ns.current_shift_id \
+         WHERE ns.fiscal_number = ? AND s.fiscal_number = ns.fiscal_number \
+           AND ns.shift_state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+           AND s.state = 'CLOSING_LOCAL_PENDING_DRAIN'",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
+    let Some((shift_id_bytes, opening_kop)) = row else {
+        return Ok(None);
+    };
+    let arr: [u8; 16] = shift_id_bytes
+        .try_into()
+        .map_err(|_| sqlx::Error::Decode("shift_id not 16 bytes".into()))?;
+    let drawer_kop =
+        derive_closing_cash(pool, fiscal_number, ShiftId::from_bytes(arr), opening_kop).await?;
+    Ok(Some(drawer_kop))
 }
 
 /// Compute current cash-on-hand for `fiscal_number`'s open shift.

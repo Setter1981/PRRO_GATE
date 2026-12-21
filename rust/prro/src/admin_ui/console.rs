@@ -1868,6 +1868,9 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
         "DPS_UNREACHABLE" => "податкова не відповідає, а перейти в офлайн каса зараз не може",
         "OFFLINE_CODE_RESERVE_HELD" => "закінчуються офлайн-коди — їх залишено для закриття зміни",
+        "OFFLINE_CODES_TOO_FEW_FOR_SHIFT" => {
+            "замало офлайн-кодів, щоб відкрити зміну і потім закрити її Z-звітом"
+        }
         "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
@@ -2350,6 +2353,7 @@ mod tests {
             "IN_PROGRESS",
             "DPS_UNREACHABLE",
             "OFFLINE_CODE_RESERVE_HELD",
+            "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
             "NODE_STOP_MODE",
             "NODE_BLOCKED",
             "NODE_GOING_ONLINE",

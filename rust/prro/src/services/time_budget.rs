@@ -542,6 +542,10 @@ pub struct TimeBudgetGate<'a> {
     /// a policy (`system_gate`) records nothing even though it enforces nothing. Only the
     /// production binding sets it, from config.
     pub lifted: crate::services::offline_regime::LiftedLimits,
+    /// TEMPORARY (design "a new shift during a long outage", slice 2; slice 6 removes it) — the
+    /// switch of the test-only seam `write_path::shift_beside_closing`: closed by default, and
+    /// in a build without `test-support` it holds nothing and the seam answers `false`.
+    pub beside_closing: crate::services::write_path::shift_beside_closing::BesideClosingSwitch,
 }
 
 impl<'a> TimeBudgetGate<'a> {
@@ -552,7 +556,18 @@ impl<'a> TimeBudgetGate<'a> {
             auto_entry: None,
             register_keys: None,
             lifted: Default::default(),
+            beside_closing: Default::default(),
         }
+    }
+
+    /// The same gate with the slice-2 seam OPEN: an offline shift open beside a shift closing in
+    /// the offline drain is admitted (`write_path::shift_beside_closing`). `test-support` builds
+    /// only.
+    #[cfg(feature = "test-support")]
+    pub fn with_shift_open_beside_closing(mut self) -> Self {
+        self.beside_closing =
+            crate::services::write_path::shift_beside_closing::BesideClosingSwitch::opened();
+        self
     }
 
     /// The same gate recording the crossings of the limits config lifts (see `lifted`).
