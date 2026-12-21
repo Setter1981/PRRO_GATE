@@ -1,0 +1,824 @@
+//! The offline session's END (bd `PRRO_GATE-y84`): may the drain close a session whose END is
+//! not confirmed?
+//!
+//! Every case drives a whole offline session through the REAL ingress core (`handle_command`),
+//! the production binding and write path, over a stub tax service: the register goes offline,
+//! a cashier opens a shift and sells offline, the link returns, and the drain delivers the
+//! session's documents (BEGIN, the shift's open, the sale — every one `ACK`). Then the END — the
+//! online document the drain mints and sends last — meets a fault, and the gateway is followed
+//! through one more drain tick and a "restart" (the boot reconciliation, the held-document
+//! resolver's pass and a drain tick, as the supervisor runs them; the same `App`, not a new
+//! process).
+//!
+//! The rule every case holds (`assert_closed_only_over_an_ack_end`): the session is `CLOSED` and
+//! the register `ONLINE` only when the END is `ACK`; the END reaches the tax service at most once
+//! (nothing is sent twice, nothing at boot). Made-up register and cashier.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+
+use prro::app::App;
+use prro::config::AppConfig;
+use prro::crypto::errors::{CryptoError, SignKind};
+use prro::crypto::provider::{
+    CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+};
+use prro::crypto::session::SigningSession;
+use prro::db::models::enums::{FiscalMode, NodeMode, Protocol, ShiftState};
+use prro::db::models::ids::DriverId;
+use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_repo};
+use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+use prro::runtime::coding::Coding;
+use prro::runtime::ingress::dto::CanonicalCommand;
+use prro::runtime::ingress::handler::{handle_command, IngressBody};
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::ingress::seam::WritePathEntry;
+use prro::services::offline_sync::return_online_probe;
+use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+use prro::services::write_path::stage_sign::SigningContext;
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+};
+use prro::transports::dps::error::DpsError;
+use sqlx::SqlitePool;
+
+use common::det_signing_ctx_for;
+
+/// Invented register number and cashier.
+const FN: &str = "4000007841";
+const CASHIER: &str = "cashier-a";
+const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer");
+
+/// The END's send in every fixture: the drain sends the BEGIN (0), the shift's open (1), the
+/// sale (2), then the END (3) — counted from the first send of the drain.
+const END_SEND: usize = 3;
+
+// ─── the tax service ─────────────────────────────────────────────────────────
+
+/// What the tax service (or the link) does to one send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireFault {
+    /// Refused `-5` — a definite refusal; nothing is recorded.
+    Refuse,
+    /// The link drops before the tax service takes the check: nothing recorded, no answer.
+    TransportNotRecorded,
+    /// The tax service records the check; its answer is lost on the way back.
+    AnswerLost,
+    /// The process dies during the call (the stub panics inside `send_chk`).
+    Crash,
+}
+
+/// Accepts every send unless told otherwise: an offline document keeps the offline number it
+/// was issued with, an online one gets a fresh number; `lastChk` answers the last one recorded.
+/// Every send is logged: `(local_number, recorded)`.
+struct TaxService {
+    sends: AtomicUsize,
+    last_id: Mutex<Option<String>>,
+    received: Mutex<Vec<(i32, bool)>>,
+    fault: Mutex<Option<(usize, WireFault)>>,
+    lose_last_chk_at: Mutex<Option<usize>>,
+}
+
+impl TaxService {
+    fn sends(&self) -> usize {
+        self.sends.load(Ordering::SeqCst)
+    }
+    /// `fault` on the send `ahead` sends from now (0 = the next one).
+    fn fault_in(&self, ahead: usize, fault: WireFault) {
+        *self.fault.lock().unwrap() = Some((self.sends() + ahead, fault));
+    }
+    /// Lose (once) the `lastChk` asked right after the send `ahead` sends from now.
+    fn lose_last_chk_after_send(&self, ahead: usize) {
+        *self.lose_last_chk_at.lock().unwrap() = Some(self.sends() + ahead + 1);
+    }
+    /// `(wire attempts, recorded)` of the check with local number `lnd`.
+    fn of_lnd(&self, lnd: i64) -> (usize, usize) {
+        let received = self.received.lock().unwrap();
+        let mine: Vec<&(i32, bool)> = received
+            .iter()
+            .filter(|(n, _)| i64::from(*n) == lnd)
+            .collect();
+        (mine.len(), mine.iter().filter(|(_, r)| *r).count())
+    }
+}
+
+#[async_trait]
+impl DpsChannel for TaxService {
+    async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        let n = self.sends.fetch_add(1, Ordering::SeqCst);
+        let fault = match *self.fault.lock().unwrap() {
+            Some((at, kind)) if at == n => Some(kind),
+            _ => None,
+        };
+        let id = if envelope.id_offline.is_empty() {
+            format!("DPS-SFN-{n}")
+        } else {
+            envelope.id_offline.clone()
+        };
+        match fault {
+            Some(WireFault::Crash) => {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push((envelope.local_number, false));
+                panic!("stub: the process dies during the call (send {n})");
+            }
+            Some(WireFault::Refuse) => {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push((envelope.local_number, false));
+                return Err(DpsError::Server {
+                    code: -5,
+                    message: "stub: refused".into(),
+                });
+            }
+            Some(WireFault::TransportNotRecorded) => {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push((envelope.local_number, false));
+                return Err(DpsError::Transport(
+                    "stub: the link dropped before the check was taken".into(),
+                ));
+            }
+            Some(WireFault::AnswerLost) => {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push((envelope.local_number, true));
+                *self.last_id.lock().unwrap() = Some(id);
+                return Err(DpsError::Transport("stub: the answer was lost".into()));
+            }
+            None => {}
+        }
+        self.received
+            .lock()
+            .unwrap()
+            .push((envelope.local_number, true));
+        *self.last_id.lock().unwrap() = Some(id.clone());
+        Ok(CheckAck {
+            id,
+            id_sign: vec![],
+            data_sign: vec![0xDE; 64],
+        })
+    }
+
+    async fn send_chk_observed(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (
+        Result<CheckAck, DpsError>,
+        prro::transports::dps::raw_reply::RawSendObservation,
+    ) {
+        prro::transports::dps::dto::scripted_observation(self.send_chk(envelope).await)
+    }
+
+    async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        {
+            let mut lose = self.lose_last_chk_at.lock().unwrap();
+            if *lose == Some(self.sends()) {
+                *lose = None;
+                return Err(DpsError::Transport("stub: the link dropped".into()));
+            }
+        }
+        match self.last_id.lock().unwrap().clone() {
+            Some(id) => Ok(CheckAck {
+                id,
+                id_sign: vec![],
+                data_sign: vec![0xDE; 64],
+            }),
+            None => Err(DpsError::Transport("stub: nothing accepted yet".into())),
+        }
+    }
+
+    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        Err(DpsError::Transport("stub: ping".into()))
+    }
+
+    async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        Ok(StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "stub".into(),
+        })
+    }
+
+    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        Err(DpsError::Transport("stub: no operator list".into()))
+    }
+
+    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        Err(DpsError::Transport("stub: no codes".into()))
+    }
+}
+
+// ─── the signer of the drain: works, fails, or the process dies in it ───────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Signer {
+    Works,
+    Fails,
+    Crashes,
+}
+
+/// The drain's crypto when it must not sign: an error, or the process dies in the call.
+struct BrokenCrypto {
+    crash: bool,
+}
+
+#[async_trait]
+impl CryptoProvider for BrokenCrypto {
+    async fn sign_cms_detached(
+        &self,
+        _: SignCmsRequest<'_>,
+    ) -> Result<SignedCmsBytes, CryptoError> {
+        if self.crash {
+            panic!("stub: the process dies while the END is signed");
+        }
+        Err(CryptoError::CmsSign {
+            reason: SignKind::BackendError,
+        })
+    }
+    async fn verify_dstu(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<DstuVerifyResult, CryptoError> {
+        unreachable!("stub: verify_dstu not exercised");
+    }
+    async fn unwrap_envelope(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &SigningSession,
+    ) -> Result<Vec<u8>, CryptoError> {
+        unreachable!("stub: unwrap_envelope not exercised");
+    }
+    async fn fetch_cert_by_ski(
+        &self,
+        _: &[String],
+        _: &[u8; 32],
+        _: std::time::Duration,
+    ) -> Result<CertDer, CryptoError> {
+        unreachable!("stub: fetch_cert_by_ski not exercised");
+    }
+}
+
+fn drain_ctx(signer: Signer) -> SigningContext {
+    let mut ctx = det_signing_ctx_for(CASHIER);
+    match signer {
+        Signer::Works => {}
+        Signer::Fails => {
+            ctx.provider = Arc::new(BrokenCrypto { crash: false }) as Arc<dyn CryptoProvider>
+        }
+        Signer::Crashes => {
+            ctx.provider = Arc::new(BrokenCrypto { crash: true }) as Arc<dyn CryptoProvider>
+        }
+    }
+    ctx
+}
+
+// ─── the gateway ─────────────────────────────────────────────────────────────
+
+struct FixtureLoader;
+#[async_trait]
+impl OperatorKeyLoader for FixtureLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        _key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        let mut ctx = det_signing_ctx_for(operator_id);
+        ctx.session = SigningSession::new_for_test(
+            operator_id.to_string(),
+            [7u8; 32],
+            FIXTURE_CERT_DER.to_vec(),
+        );
+        Ok(ctx)
+    }
+}
+
+struct Gateway {
+    app: App,
+    wp: Arc<dyn WritePathEntry>,
+    tax: Arc<TaxService>,
+}
+
+async fn gateway() -> Gateway {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("session_end_recovery.db");
+    std::mem::forget(dir);
+    let db_path = db_path.display().to_string().replace('\\', "/");
+    let toml_text = format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
+         secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
+         listen = \"127.0.0.1:8446\"\n"
+    );
+    let app = App::boot(AppConfig::from_toml(&toml_text).unwrap())
+        .await
+        .unwrap();
+    fn_cfg::insert(
+        app.db(),
+        &fn_cfg::NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .expect("seed FN config");
+    ops_repo::insert(
+        app.db_secure(),
+        &ops_repo::NewOperator {
+            operator_id: CASHIER.to_string(),
+            fiscal_number: FN.into(),
+            name: "Cashier".into(),
+            key_path: format!("/tmp/k-{FN}-{CASHIER}.dat"),
+            key_pass_enc: Coding::encode(b"secret1").expect("encode test password"),
+        },
+    )
+    .await
+    .expect("seed operator");
+    prro::runtime::bootstrap::bootstrap_fn_defaults(app.db_secure(), FN)
+        .await
+        .expect("bootstrap FN defaults");
+    sqlx::query(
+        "INSERT INTO node_state \
+         (fiscal_number, mode, shift_state, current_shift_id, next_lnd, \
+          backend_profile_id, transport_profile_id) \
+         VALUES (?, ?, ?, NULL, 1, 'b', 't')",
+    )
+    .bind(FN)
+    .bind(NodeMode::Online.as_str())
+    .bind(ShiftState::Closed.as_str())
+    .execute(app.db())
+    .await
+    .unwrap();
+    let tax = Arc::new(TaxService {
+        sends: AtomicUsize::new(0),
+        last_id: Mutex::new(None),
+        received: Mutex::new(Vec::new()),
+        fault: Mutex::new(None),
+        lose_last_chk_at: Mutex::new(None),
+    });
+    let dps: Arc<dyn DpsChannel> = tax.clone();
+    let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+        .await
+        .expect("build_from_db");
+    let wp: Arc<dyn WritePathEntry> =
+        Arc::new(InlineWritePath::new(app.clone(), Arc::new(registry)));
+    Gateway { app, wp, tax }
+}
+
+const NO_GOODS: &str = r#"{"direction":"SALE","totals":{"sale_kopecks":0,"return_kopecks":0}}"#;
+const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":1500,"return_kopecks":0}}"#;
+
+/// Drive a document that must be issued offline (a fixture step).
+async fn issue_offline(g: &Gateway, command: &str, idem: &str, payload: &str) {
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"{command}","idempotency_key":"{idem}","cashier_id":"{CASHIER}","department":null,"return_check_number":null,"payload":{payload}}}"#
+    );
+    let cmd: CanonicalCommand = serde_json::from_str(&body).expect("parse wire command");
+    let resp = handle_command(
+        &cmd,
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        &*g.wp,
+    )
+    .await;
+    let (status, code) = match resp.body {
+        IngressBody::Success(cr) => (resp.http_status, cr.document_state),
+        IngressBody::Error(er) => (
+            resp.http_status,
+            format!("{} {}", er.error_code, er.error_message),
+        ),
+        IngressBody::XReport(_) => unreachable!("no X-report is driven here"),
+    };
+    assert_eq!(
+        (status, code.as_str()),
+        (200, "OFFLINE_LOCAL_ACK"),
+        "fixture: {command} {idem}"
+    );
+}
+
+fn fn_sign() -> CheckSignBlob {
+    CheckSignBlob(vec![0xAB, 0xCD])
+}
+
+/// The register offline: a shift opened offline and a cash sale, every document of the session
+/// `OFFLINE_LOCAL_ACK`; then the link is back (`GOING_ONLINE`). Nothing has been sent yet.
+async fn offline_session_ready_to_drain(g: &Gateway) {
+    prro::admin::go_offline(g.app.db(), FN, "the link is lost")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..8).map(|i| format!("END-RECOVERY-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
+        .await
+        .expect("seed codes");
+    issue_offline(g, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    issue_offline(g, "SELL", "sell-1", CASH_SALE).await;
+    let probe = return_online_probe::run_tick_for_fn(g.app.db(), &*g.tax, FN, &fn_sign()).await;
+    assert!(probe.is_ok(), "{probe:?}");
+    assert_eq!(node_mode(g.app.db()).await, "GOING_ONLINE", "fixture");
+    assert_eq!(g.tax.sends(), 0, "fixture: nothing sent yet");
+}
+
+/// One drain tick, as the supervisor's drain runs it, with the drain's signer `signer`.
+async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<(), String> {
+    let ctx = drain_ctx(signer);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let ran = g.app.drain_offline_backlog_with(FN, &view).await;
+    eprintln!("TRACE drain tick: {ran:?}");
+    ran.map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+async fn drain_tick(g: &Gateway) -> Result<(), String> {
+    drain_tick_with(g, Signer::Works).await
+}
+
+/// A drain tick during which the process dies (the panic of the signer or of the tax service's
+/// stub), run in its own task so the test outlives it. What was committed before stays.
+async fn drain_tick_that_crashes(g: &Gateway, signer: Signer) {
+    let app = g.app.clone();
+    let tax = g.tax.clone();
+    let joined = tokio::spawn(async move {
+        let ctx = drain_ctx(signer);
+        let sign = fn_sign();
+        let view = RuntimeView {
+            dps: &*tax,
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        };
+        app.drain_offline_backlog_with(FN, &view)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .await;
+    match joined {
+        Err(e) if e.is_panic() => eprintln!("TRACE drain tick: the process died in it"),
+        other => panic!("fixture: the drain tick was to die, got {other:?}"),
+    }
+}
+
+/// The restart: the boot reconciliation, the held-document resolver's pass and a drain tick —
+/// what the supervisor runs at a start (the same `App`).
+async fn restart(g: &Gateway) {
+    let ctx = det_signing_ctx_for(CASHIER);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let boot = g
+        .app
+        .reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+            dps: &*g.tax,
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        }))
+        .await;
+    eprintln!("TRACE restart, boot: {boot:?}");
+    boot.expect("the boot reconciliation succeeds");
+    let held = g.app.resolve_held_for_fn(FN, &view).await;
+    eprintln!("TRACE restart, held resolver: {held:?}");
+    let _ = drain_tick(g).await;
+}
+
+// ─── what is looked at ───────────────────────────────────────────────────────
+
+async fn node_mode(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn count(pool: &SqlitePool, event: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The register at one moment: the session, the node, the shift, the END and what the tax
+/// service got of it, and which finalize ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snap {
+    session: String,
+    mode: String,
+    shift_state: String,
+    shift_row: String,
+    end_state: Option<String>,
+    end_wires: usize,
+    end_recorded: usize,
+    completed: i64,
+    recovered: i64,
+    halted: i64,
+}
+
+async fn snap(g: &Gateway) -> Snap {
+    let pool = g.app.db();
+    let session: String = sqlx::query_scalar(
+        "SELECT group_concat(state, ',') FROM \
+         (SELECT state FROM offline_sessions WHERE fiscal_number = ? ORDER BY rowid)",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let (shift_state, current): (String, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT shift_state, current_shift_id FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let shift_row: String = match current {
+        Some(id) => sqlx::query_scalar("SELECT state FROM shifts WHERE shift_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        None => "<none>".into(),
+    };
+    let end: Option<(i64, String)> = sqlx::query_as(
+        "SELECT lnd, state FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+    )
+    .bind(FN)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let (end_wires, end_recorded) = match &end {
+        Some((lnd, _)) => g.tax.of_lnd(*lnd),
+        None => (0, 0),
+    };
+    let s = Snap {
+        session,
+        mode: node_mode(pool).await,
+        shift_state,
+        shift_row,
+        end_state: end.map(|(_, s)| s),
+        end_wires,
+        end_recorded,
+        completed: count(pool, "OFFLINE_DRAIN_COMPLETED").await,
+        recovered: count(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE").await,
+        halted: count(pool, "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL").await,
+    };
+    eprintln!("TRACE snap: {s:?}");
+    s
+}
+
+/// The session's content documents (everything but the END), `lnd` order: `type:state`.
+async fn content_docs(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT doc_type, state FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type <> 'OFFLINE_SESSION_END' ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(t, s)| format!("{t}:{s}"))
+    .collect()
+}
+
+/// The rule: the session is closed (and the register online) only over an `ACK` END, and the
+/// END reaches the tax service at most once.
+fn assert_closed_only_over_an_ack_end(s: &Snap, when: &str) {
+    let end_ack = s.end_state.as_deref() == Some("ACK");
+    assert!(
+        s.session != "CLOSED" || end_ack,
+        "{when}: the session is CLOSED while its END is {:?}: {s:?}",
+        s.end_state
+    );
+    assert!(
+        s.mode != "ONLINE" || end_ack,
+        "{when}: the register is ONLINE while the END is {:?}: {s:?}",
+        s.end_state
+    );
+    assert!(
+        s.end_wires <= 1,
+        "{when}: the END was sent {} times: {s:?}",
+        s.end_wires
+    );
+}
+
+/// The content documents of the session are delivered (the fixture's precondition for every
+/// case): BEGIN, open and sale `ACK`.
+async fn assert_content_delivered(g: &Gateway) {
+    assert_eq!(
+        content_docs(g.app.db()).await,
+        ["OFFLINE_SESSION_BEGIN:ACK", "SHIFT_OPEN:ACK", "SELL:ACK"]
+            .map(String::from)
+            .to_vec(),
+        "fixture: every document of the session ACK"
+    );
+}
+
+/// After the END's fault: one more drain tick, then the restart — the rule after each.
+async fn follow(g: &Gateway) -> (Snap, Snap) {
+    let _ = drain_tick(g).await;
+    let after_tick = snap(g).await;
+    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
+    restart(g).await;
+    let after_restart = snap(g).await;
+    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
+    (after_tick, after_restart)
+}
+
+// ─── 6 (control). the END ACK ────────────────────────────────────────────────
+
+/// The normal case: one drain tick delivers the session and its END, and closes it (the normal
+/// finalize); the shift's open delivered (edge 5). A later tick and a restart change nothing.
+#[tokio::test]
+async fn control_an_ack_end_closes_the_session_in_the_same_tick() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    drain_tick(&g).await.expect("the drain tick");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_eq!(
+        (
+            s.session.as_str(),
+            s.mode.as_str(),
+            s.shift_state.as_str(),
+            s.end_state.as_deref(),
+            s.end_wires,
+            s.completed,
+            s.recovered,
+        ),
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1, 1, 0)
+    );
+    let (after_tick, after_restart) = follow(&g).await;
+    assert_eq!(after_tick, s, "a later tick changes nothing");
+    assert_eq!(after_restart, s, "a restart changes nothing");
+}
+
+// ─── 1. the END PREPARED: not signed ─────────────────────────────────────────
+
+/// The END is minted but its signing fails (the drain returns the error): the END rests
+/// `PREPARED`, the session `DRAINING`.
+#[tokio::test]
+async fn an_end_whose_signing_failed_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    let first = drain_tick_with(&g, Signer::Fails).await;
+    assert!(first.is_err(), "the tick reports the failed signing");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_eq!(
+        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
+        ("DRAINING", Some("PREPARED"), 0),
+        "fixture"
+    );
+    follow(&g).await;
+}
+
+/// The process dies while the END is signed: the END rests `PREPARED`, the session `DRAINING`.
+#[tokio::test]
+async fn an_end_whose_signing_the_process_died_in_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    drain_tick_that_crashes(&g, Signer::Crashes).await;
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_eq!(
+        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
+        ("DRAINING", Some("PREPARED"), 0),
+        "fixture"
+    );
+    follow(&g).await;
+}
+
+// ─── 2. the END SENDING: the process died during the call ───────────────────
+
+/// The process dies during the END's call (after the intent marker): the END rests `SENDING`.
+/// Then one more drain tick (the drain went on without a restart), then the restart.
+#[tokio::test]
+async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.fault_in(END_SEND, WireFault::Crash);
+    drain_tick_that_crashes(&g, Signer::Works).await;
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_eq!(
+        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
+        ("DRAINING", Some("SENDING"), 1),
+        "fixture"
+    );
+    follow(&g).await;
+}
+
+/// The same crash, then the restart straight away (the real order after a crash), then a tick.
+#[tokio::test]
+async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.fault_in(END_SEND, WireFault::Crash);
+    drain_tick_that_crashes(&g, Signer::Works).await;
+    assert_content_delivered(&g).await;
+    restart(&g).await;
+    let after_restart = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
+    let _ = drain_tick(&g).await;
+    let after_tick = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
+}
+
+// ─── 3. the link dropped before the tax service took the END ────────────────
+
+#[tokio::test]
+async fn an_end_whose_send_failed_on_the_link_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.fault_in(END_SEND, WireFault::TransportNotRecorded);
+    let first = drain_tick(&g).await;
+    eprintln!("TRACE first tick: {first:?}");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_eq!((s.end_wires, s.end_recorded), (1, 0), "fixture");
+    follow(&g).await;
+}
+
+// ─── 4. the END sent and taken, the answer lost ─────────────────────────────
+
+/// The tax service takes the END; the answer to the send is lost.
+#[tokio::test]
+async fn an_end_whose_send_answer_was_lost_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.fault_in(END_SEND, WireFault::AnswerLost);
+    let first = drain_tick(&g).await;
+    eprintln!("TRACE first tick: {first:?}");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_eq!((s.end_wires, s.end_recorded), (1, 1), "fixture");
+    follow(&g).await;
+}
+
+/// The tax service takes the END and answers; the `lastChk` that confirms it is lost.
+#[tokio::test]
+async fn an_end_whose_confirmation_was_lost_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.lose_last_chk_after_send(END_SEND);
+    let first = drain_tick(&g).await;
+    eprintln!("TRACE first tick: {first:?}");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_eq!((s.end_wires, s.end_recorded), (1, 1), "fixture");
+    assert_ne!(s.end_state.as_deref(), Some("ACK"), "fixture: not confirmed");
+    follow(&g).await;
+}
+
+// ─── 5. the END refused ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_refused_end_is_not_closed_over() {
+    let g = gateway().await;
+    offline_session_ready_to_drain(&g).await;
+    g.tax.fault_in(END_SEND, WireFault::Refuse);
+    let first = drain_tick(&g).await;
+    eprintln!("TRACE first tick: {first:?}");
+    assert_content_delivered(&g).await;
+    let s = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_eq!((s.end_wires, s.end_recorded), (1, 0), "fixture");
+    follow(&g).await;
+}
