@@ -232,8 +232,15 @@ pub struct Journal {
     /// Crash records, log call sites, companions, resources (`telemetry`).
     extra: Option<Extra>,
     logs_seen: HashMap<String, u64>,
-    /// The resident memory at each tick of the last 24 h (time, bytes), for "grew by N %".
+    /// The resident memory at each tick of the last 24 h (time, bytes), for "grew by N %" —
+    /// only the samples taken from the 24th hour of this process's life on.
     memory_history: std::collections::VecDeque<(DateTime<Utc>, u64)>,
+    /// When this process's memory was first read. Kept in memory only: a restart (an update
+    /// too) starts the count again.
+    memory_first_at: Option<DateTime<Utc>>,
+    /// Reads the resident memory (bytes); `None` — the process's own
+    /// (`telemetry::sysinfo::process_memory`), always so outside the tests.
+    memory_reading: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
     refusals_seen: BTreeMap<(String, String), u64>,
     /// Watchdog conditions present at the last tick — a condition counts once per onset.
     active: HashSet<WatchKey>,
@@ -254,6 +261,8 @@ impl Journal {
             extra: None,
             logs_seen: HashMap::new(),
             memory_history: std::collections::VecDeque::new(),
+            memory_first_at: None,
+            memory_reading: None,
             refusals_seen: BTreeMap::new(),
             active: HashSet::new(),
             modes_seen: HashMap::new(),
@@ -278,6 +287,17 @@ impl Journal {
 
     pub fn with_wake(mut self, wake: Arc<Notify>) -> Self {
         self.wake = Some(wake);
+        self
+    }
+
+    /// Read the resident memory from `read` instead of the process: the tests of the growth
+    /// rule play days of a memory that warms up, grows and restarts without allocating it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_memory_reading(
+        mut self,
+        read: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.memory_reading = Some(Box::new(read));
         self
     }
 
@@ -582,8 +602,22 @@ impl Journal {
             }
             let resource =
                 |kind: &'static str| (Source::Resource, kind, String::new(), String::new());
-            if let Some(rss) = crate::telemetry::sysinfo::process_memory().rss {
-                self.memory_history.push_back((now, rss));
+            let rss = match &self.memory_reading {
+                Some(read) => read(),
+                None => crate::telemetry::sysinfo::process_memory().rss,
+            };
+            if let Some(rss) = rss {
+                // "Grew by N %" compares the memory now with the oldest sample of the last 24 h,
+                // when that one is at least 23 h old. Only a sample of a process that has lived
+                // a day is kept for it: a gateway warms up over its first hours (seen: 21 MB
+                // just started, 32 MB warm — half again by warm-up alone, 23 h after every
+                // start). So the problem is possible from the 47th hour after a start on and
+                // means growth after the warm-up. The limit in megabytes holds from the first
+                // sample.
+                let started = *self.memory_first_at.get_or_insert(now);
+                if now - started >= chrono::Duration::hours(24) {
+                    self.memory_history.push_back((now, rss));
+                }
                 while self
                     .memory_history
                     .front()
