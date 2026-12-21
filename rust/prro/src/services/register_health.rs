@@ -31,8 +31,9 @@ pub struct Counters {
     /// Offline work is enabled for the register.
     pub offline_enabled: bool,
     /// The automatic request for offline codes is stopped for the register: its last
-    /// request got no answer (or the chains disagree), and no later document has been
-    /// accepted since (`offline_sync::auto_replenish`).
+    /// request broke off half-way or the chains disagree, and no later document has been
+    /// accepted since (`offline_sync::auto_replenish`). A lost answer is not a stop — it is
+    /// [`codes_request_pending_check`] until the tax service is asked.
     pub auto_replenish_stopped: bool,
     /// Seconds since the register's current shift was opened — the 24 h shift budget
     /// (`time_budget::Budgets::shift_seconds`); `None` when there is no shift to measure.
@@ -168,6 +169,52 @@ pub async fn delivery_held_selling_offline(
 ) -> sqlx::Result<bool> {
     crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(pool, fiscal_number)
         .await
+}
+
+/// Whether an earlier request for offline codes lost its answer and the tax service has not yet
+/// been asked whether it processed it (`offline_code_replenish::outstanding_ambiguity` — the one
+/// reader): the next request, or the service's automatic tick, asks first. Reads only.
+pub async fn codes_request_pending_check(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    Ok(
+        crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+            pool,
+            fiscal_number,
+        )
+        .await?
+        .is_some(),
+    )
+}
+
+/// [`attention_with_held`] for a register that may have a request for offline codes waiting
+/// for its check ([`codes_request_pending_check`]): `CODES_REQUEST_PENDING_CHECK`, last. With
+/// nothing waiting the answer is [`attention_with_held`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with_codes_check(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+    codes_request_pending_check: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention_with_held(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        held_selling_offline,
+    );
+    if codes_request_pending_check {
+        reasons.push("CODES_REQUEST_PENDING_CHECK");
+    }
+    reasons
 }
 
 /// [`attention_with_detached`] for a register that may sell offline with a document held for

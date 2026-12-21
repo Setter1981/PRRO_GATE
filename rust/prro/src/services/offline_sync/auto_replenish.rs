@@ -14,18 +14,21 @@
 //!
 //! A request for codes moves the chain: the tax service re-bases its tip onto it. If the
 //! answer is lost on the way, nobody here knows whether the tip moved
-//! ([`ReplenishError::DpsTransport`]). Asking again blindly could deepen a fork, so the
-//! automation **stops for that register** and stays stopped — across a restart — until a
-//! LATER document of the register has been accepted by the tax service: that acceptance is
-//! the proof that both sides agree on the tip again (either the lost request was never
-//! processed, or a person repaired the fork through the existing held-document path).
+//! ([`ReplenishError::DpsTransport`]) — until the tax service is ASKED: the replenish service
+//! asks its latest check at once, and settles the request as processed or not
+//! (`offline_code_replenish::clear_ambiguity`). While that is not settled (the ambiguity is
+//! OUTSTANDING, `offline_code_replenish::outstanding_ambiguity`) the automation asks for no
+//! codes: its tick only tries to settle it — with the loop's own back-off, and no row for an
+//! attempt that could not ask — and goes on once it is settled.
 //!
 //! The stop is not new state: it is read off the audit log. Before the wire an
 //! [`EVENT_ATTEMPT`] row is written (the intent, like the `SENDING` marker of a document);
 //! after it exactly one outcome row. The register is stopped while its latest row is the
-//! attempt itself (the process died in between), [`EVENT_AMBIGUOUS`] or
-//! [`EVENT_FORK_SUSPECTED`]. This module repairs nothing and moves nothing: the chain seed
-//! is moved only by the replenish service's own success path, as before.
+//! attempt itself (the process died in between) or [`EVENT_FORK_SUSPECTED`] — until a LATER
+//! document of the register has been accepted by the tax service: that acceptance is the proof
+//! that both sides agree on the tip again. An [`EVENT_AMBIGUOUS`] row is no longer a stop (the
+//! outstanding ambiguity is). This module moves no seed itself: the chain seed is moved by the
+//! replenish service — its success path, and its settling of a lost answer.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -39,7 +42,7 @@ use crate::db::repositories::{
 };
 use crate::services::offline_sync::auto_entry::DpsReachability;
 use crate::services::offline_sync::offline_code_replenish::{
-    OfflineCodeReplenishService, ReplenishError, RequestedBy,
+    self, ClearOutcome, OfflineCodeReplenishService, ReplenishError, RequestedBy,
 };
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
@@ -56,7 +59,8 @@ pub const EVENT_SKIPPED: &str = "AUTO_REPLENISH_SKIPPED";
 pub const EVENT_LOCAL_FAILURE: &str = "AUTO_REPLENISH_LOCAL_FAILURE";
 /// The tax service answered with a refusal.
 pub const EVENT_REFUSED: &str = "AUTO_REPLENISH_REFUSED";
-/// No answer: whether the tax service processed the request is unknown. STOPS the register.
+/// No answer: the replenish service then asked the tax service whether it processed the
+/// request. Not a stop: while that is not settled the tick only tries to settle it.
 pub const EVENT_AMBIGUOUS: &str = "AUTO_REPLENISH_AMBIGUOUS";
 /// The two chains are known or bound to disagree. STOPS the register.
 pub const EVENT_FORK_SUSPECTED: &str = "AUTO_REPLENISH_FORK_SUSPECTED";
@@ -122,6 +126,9 @@ pub enum Why {
     EnoughCodes,
     /// A batch no larger than the threshold would be asked for again on every pass.
     BatchNotAboveThreshold,
+    /// An earlier request's lost answer is not settled yet and could not be settled now
+    /// (`offline_code_replenish::outstanding_ambiguity`); the register rests for the back-off.
+    PendingClear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +190,33 @@ pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
     Decision::Request { size: batch as u32 }
 }
 
+/// May the tick try to settle an outstanding ambiguity now? `Some(why)` when not: the feature or
+/// the register's offline work is off, the automation is stopped, the register is not ONLINE
+/// exactly, or what refuses a request before the wire refuses this too (an undelivered offline
+/// backlog, a document in flight). The shift and the free codes do not matter: a seed left
+/// behind the tax service's tip hurts the next document whatever the pool holds.
+pub fn may_clear(settings: &Settings, facts: &Facts) -> Option<Why> {
+    if !settings.enabled {
+        return Some(Why::Disabled);
+    }
+    if !facts.offline_enabled {
+        return Some(Why::RegisterOfflineDisabled);
+    }
+    if facts.stopped {
+        return Some(Why::Stopped);
+    }
+    if facts.mode != NodeMode::Online {
+        return Some(Why::NotOnline);
+    }
+    if facts.undrained > 0 {
+        return Some(Why::UndrainedBacklog);
+    }
+    if facts.fence_active {
+        return Some(Why::DocumentInFlight);
+    }
+    None
+}
+
 /// What a failed request means for the automation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -192,7 +226,8 @@ pub enum Failure {
     Local,
     /// The tax service said no.
     Refused,
-    /// Outcome unknown — the register is stopped.
+    /// The answer was lost — the register rests for the back-off; an ambiguity the replenish
+    /// service could not settle at once is settled before anything else is asked.
     Ambiguous,
     /// The chains disagree, or are bound to — the register is stopped.
     ForkSuspected,
@@ -202,9 +237,9 @@ pub enum Failure {
 /// code compiles.
 pub fn classify(error: &ReplenishError) -> Failure {
     match error {
-        ReplenishError::UndrainedOfflineBacklog { .. } | ReplenishError::FenceActive { .. } => {
-            Failure::Skipped
-        }
+        ReplenishError::UndrainedOfflineBacklog { .. }
+        | ReplenishError::FenceActive { .. }
+        | ReplenishError::PendingClear { .. } => Failure::Skipped,
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
         | ReplenishError::NodeStateMissing
@@ -215,7 +250,10 @@ pub fn classify(error: &ReplenishError) -> Failure {
             Failure::ForkSuspected
         }
         ReplenishError::DpsServer { .. } => Failure::Refused,
-        ReplenishError::DpsTransport(_) => Failure::Ambiguous,
+        // A lost answer — settled at once as processed (the seed moved, no codes) or not.
+        ReplenishError::DpsTransport(_) | ReplenishError::AnswerLostConfirmedLate { .. } => {
+            Failure::Ambiguous
+        }
         // Both come from the persist step AFTER the tax service answered: its tip moved,
         // ours did not.
         ReplenishError::SeedUpdateMissing | ReplenishError::Internal(_) => Failure::ForkSuspected,
@@ -283,13 +321,7 @@ pub enum Outcome {
 /// The newest document of the register the tax service has accepted — the witness that
 /// lifts a stop when it moves.
 async fn accepted_lnd(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar(
-        "SELECT MAX(lnd) FROM fiscal_documents \
-         WHERE fiscal_number = ? AND state IN ('SENT','KVT1','KVT2','ACK')",
-    )
-    .bind(fiscal_number)
-    .fetch_one(pool)
-    .await
+    offline_code_replenish::newest_accepted_lnd(pool, fiscal_number).await
 }
 
 /// Codes a sale could take: unused AND issued by the tax service — the very condition the
@@ -330,9 +362,10 @@ async fn latest_row(
     }))
 }
 
-/// The register's latest row stops the automation.
+/// The register's latest row stops the automation. A lost answer ([`EVENT_AMBIGUOUS`]) does not:
+/// the outstanding ambiguity it may leave is settled by asking, not waited out.
 fn is_stop(event: &str) -> bool {
-    event == EVENT_ATTEMPT || event == EVENT_AMBIGUOUS || event == EVENT_FORK_SUSPECTED
+    event == EVENT_ATTEMPT || event == EVENT_FORK_SUSPECTED
 }
 
 /// Is the automation stopped for this register? Read-only; also what the status reports.
@@ -435,6 +468,36 @@ pub async fn tick_for_register(
         register_max: register.max_offline_codes,
         stopped,
     };
+
+    // An earlier request's lost answer, not settled yet: this tick only tries to settle it
+    // (`clear_ambiguity`: under the lease, the question outside any transaction). Settled → the
+    // automation goes on in this same tick; not settled → the register rests for the back-off,
+    // and no row is written for an attempt that could not ask.
+    let Ok(pending) = offline_code_replenish::outstanding_ambiguity(pool, fiscal_number).await
+    else {
+        return Outcome::NotReady;
+    };
+    if pending.is_some() {
+        if let Some(why) = may_clear(settings, &facts) {
+            return Outcome::NotAsked(why);
+        }
+        match offline_code_replenish::clear_ambiguity(
+            app,
+            dps,
+            sign_ctx,
+            fiscal_number,
+            RequestedBy::Service,
+        )
+        .await
+        {
+            Ok(None | Some(ClearOutcome::Processed { .. } | ClearOutcome::NotProcessed)) => {}
+            Ok(Some(ClearOutcome::StillOutstanding(_))) | Err(_) => {
+                memory.rest(fiscal_number, now + settings.backoff);
+                return Outcome::NotAsked(Why::PendingClear);
+            }
+        }
+    }
+
     let size = match decide(settings, &facts) {
         Decision::Request { size } => size,
         Decision::No(why) => return Outcome::NotAsked(why),
@@ -504,6 +567,12 @@ pub async fn tick_for_register(
                 Failure::Skipped => (EVENT_SKIPPED, Severity::Info),
                 Failure::Local => (EVENT_LOCAL_FAILURE, Severity::Warning),
                 Failure::Refused => (EVENT_REFUSED, Severity::Warning),
+                // Settled at once as processed: the chain is confirmed, only the codes are late.
+                Failure::Ambiguous
+                    if matches!(error, ReplenishError::AnswerLostConfirmedLate { .. }) =>
+                {
+                    (EVENT_AMBIGUOUS, Severity::Warning)
+                }
                 Failure::Ambiguous => (EVENT_AMBIGUOUS, Severity::Critical),
                 Failure::ForkSuspected => (EVENT_FORK_SUSPECTED, Severity::Critical),
             };
@@ -516,12 +585,14 @@ pub async fn tick_for_register(
             )
             .await;
             match failure {
-                Failure::Local | Failure::Refused => {
+                // Ambiguous: the link just lost an answer; whatever is still to settle is settled
+                // first when the register is looked at again.
+                Failure::Local | Failure::Refused | Failure::Ambiguous => {
                     memory.rest(fiscal_number, now + settings.backoff)
                 }
                 // Skipped: the state that refused it is looked at again next pass.
-                // Ambiguous / ForkSuspected: the row just written is the stop.
-                Failure::Skipped | Failure::Ambiguous | Failure::ForkSuspected => {}
+                // ForkSuspected: the row just written is the stop.
+                Failure::Skipped | Failure::ForkSuspected => {}
             }
             Outcome::Failed(failure)
         }

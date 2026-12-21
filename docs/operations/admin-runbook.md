@@ -15,6 +15,7 @@
 | The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — the number is checked with the tax service first (exit 65 `ACCEPTED_NOT_CONFIRMED`: not the number it holds; exit 75: ask later), then delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
 | The link dropped in the middle of the drain (a lost answer, a send that never left) | nothing at first — the service heals it by itself once the link is back: it asks the tax service, accepts the document if the tax service has it, else sends the same document again (at most three attempts in all); the drain then carries on (§3.5) |
 | The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got, after the service's own three attempts) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
+| A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -767,6 +768,31 @@ minimum — it asks again when its free codes fall to it — so size the MINIMUM
   `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
   the code. A minimum above what one request brings needs several requests while online.
+
+**A code request whose answer was lost** (manual or automatic). A code request is a link of the
+tax service's chain: if it processed the request and the answer was lost, its tip is the request
+while the register's chain is not, and the next document would earn `-12`. Nobody has to act:
+
+- at once, in the same call, the service asks the tax service's latest check (`lastChk`):
+  - it IS the request → the register's chain seed moves to the request (as a granted answer would
+    have moved it; witness `T112_CONFIRMED_LATE` in `chain_seed_transitions`), journal
+    `OFFLINE_CODES_REQUEST_CLEARED` with `"outcome": "processed"` (Info). No codes arrived with it:
+    the next request brings them (the tax service hands out its whole unused stock again);
+  - it is what the register's chain ended with → `OFFLINE_CODES_REQUEST_CLEARED`,
+    `"outcome": "not_processed"`; nothing else changes;
+  - no answer, or anything else → nothing is written and the request WAITS FOR ITS CHECK: the
+    register's status says `CODES_REQUEST_PENDING_CHECK` («очікує перевірки»);
+- while it waits, every next code request asks first and is sent only once that is settled;
+  otherwise it is refused `CODES_REQUEST_PENDING_CLEAR` — nothing signed or sent, nothing written
+  (`prro admin request-offline-codes`: exit as for a failed request; try again later). The
+  automatic request does the same on each of its passes after its back-off, writes no row for a
+  pass that could not ask, and requests codes as soon as it is settled;
+- what still refuses it: an undelivered offline backlog (drain first) and a document in flight —
+  the same preconditions as a request. A document the tax service accepts after the lost request
+  also settles it (the two chains met again);
+- the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
+  hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
+  version carries neither and waits for nothing.
 
 ---
 

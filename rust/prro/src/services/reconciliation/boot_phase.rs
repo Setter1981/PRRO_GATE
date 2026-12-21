@@ -3251,6 +3251,17 @@ pub enum TipConsistency {
     Diverged { dps_last_chk_id: String },
 }
 
+/// The tax service's chain tip as its latest check (`lastChk`) shows it:
+/// `sha256(eContent(data_sign))` — the hash of the signed content it holds (an attached CMS).
+/// `None` when `data_sign` carries no readable content. The recipe [`tip_consistency`] trusts,
+/// shared with the late confirmation of a code request whose answer was lost
+/// (`offline_code_replenish::clear_ambiguity`), so the two cannot compute the tip differently.
+pub fn last_chk_content_hash(data_sign: &[u8]) -> Option<[u8; 32]> {
+    prro_crypto::cms::signed_data::extract_econtent(data_sign)
+        .ok()
+        .map(|content| Sha256::digest(&content).into())
+}
+
 /// Is the check DPS returned from `lastChk` our own tip?  The ONE decision shared by the
 /// boot tip guard ([`run_boot_tip_guard`]) and the operator's `admin recheck-tip`, so the
 /// two cannot drift apart.
@@ -3297,10 +3308,7 @@ pub async fn tip_consistency(
             actual_id,
             data_sign,
         } => {
-            let theirs: Option<[u8; 32]> =
-                prro_crypto::cms::signed_data::extract_econtent(data_sign)
-                    .ok()
-                    .map(|content| Sha256::digest(&content).into());
+            let theirs: Option<[u8; 32]> = last_chk_content_hash(data_sign);
             let ours =
                 fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, fiscal_number)
                     .await?;

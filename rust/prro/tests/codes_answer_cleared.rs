@@ -949,3 +949,54 @@ async fn a_clear_under_an_undelivered_offline_backlog_is_refused_as_a_request_is
     assert_eq!(seed(pool).await, h1);
     assert_eq!(tax.code_request_count(), 1);
 }
+
+// ─── 8: what the status says ───
+
+/// The register's status says a request waits for its check while the ambiguity is outstanding
+/// (`CODES_REQUEST_PENDING_CHECK`, not the automation's stop), and nothing once it is settled.
+#[tokio::test]
+async fn the_status_says_a_lost_answer_waits_for_its_check_and_nothing_once_settled() {
+    use prro::services::register_health;
+    use prro::services::time_budget::SystemClock;
+
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    let attention = |pending: bool, counters: &register_health::Counters| {
+        register_health::attention_with_codes_check(
+            NodeMode::Online,
+            ShiftState::Opened,
+            true,
+            false,
+            counters,
+            register_health::DetachedShifts::default(),
+            false,
+            pending,
+        )
+    };
+
+    tax.push_codes(lost());
+    tax.push_last(no_answer());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    let pending = register_health::codes_request_pending_check(pool, FN)
+        .await
+        .unwrap();
+    assert!(pending, "outstanding");
+    let counters = register_health::counters(pool, &SystemClock, FN)
+        .await
+        .unwrap();
+    assert!(!counters.auto_replenish_stopped, "not a stop");
+    let reasons = attention(pending, &counters);
+    assert!(reasons.contains(&"CODES_REQUEST_PENDING_CHECK"), "{reasons:?}");
+    assert!(!reasons.contains(&"AUTO_REPLENISH_STOPPED"), "{reasons:?}");
+
+    // Settled by the next request (answered now): nothing to say any more.
+    tax.push_codes(granted(0, 10));
+    request_codes(&app, &tax, 2).await.expect("settled and granted");
+    let pending = register_health::codes_request_pending_check(pool, FN)
+        .await
+        .unwrap();
+    assert!(!pending, "settled");
+    assert!(!attention(pending, &counters).contains(&"CODES_REQUEST_PENDING_CHECK"));
+}
