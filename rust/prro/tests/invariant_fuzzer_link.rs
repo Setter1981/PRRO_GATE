@@ -200,11 +200,27 @@ async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
     clean(&lane, "the drop").await;
     server_is_the_ledgers_chain(&lane, &fn_id, "the drop").await;
 
+    let after_drop = describe(&lane, &fn_id).await;
     lane.link.set(LinkState::Up);
     assert!(lane.ticks(10).await);
-    eprintln!("back: {}", describe(&lane, &fn_id).await);
     clean(&lane, "back").await;
-    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
+    let probe: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type || ' ' || COALESCE(event_payload_json, '') FROM audit_log \
+         WHERE event_type LIKE 'RETURN_ONLINE_PROBE%' OR event_type LIKE 'OFFLINE_DRAIN%' \
+         ORDER BY audit_id DESC LIMIT 4",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        node_mode(lane.db(), &fn_id).await,
+        "ONLINE",
+        "\nTRACE after the drop: {after_drop}\nTRACE back: {}\nTRACE the server's session open: \
+         {}\nTRACE {}",
+        describe(&lane, &fn_id).await,
+        lane.link.peer(&fn_id).server_session_open(),
+        probe.join("\nTRACE "),
+    );
     server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
     assert_eq!(at_server(&lane, &fn_id).len(), 6, "open, BEGIN, three sales, END");
 }
