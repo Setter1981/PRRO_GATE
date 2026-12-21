@@ -1134,8 +1134,12 @@ impl Truthful {
         }
     }
 
-    /// The answer laid for the document on the wire (the register's single `SENDING` row).
-    async fn answer(&self) -> Result<CheckAck, DpsError> {
+    /// The answer laid for the document on the wire (the register's single `SENDING` row), whose
+    /// envelope carries `check_sign`: refused `-12` only when the service holds that document
+    /// with these very bytes (a rebuilt document — new bytes — is another document to it).
+    async fn answer(&self, check_sign: &[u8]) -> Result<CheckAck, DpsError> {
+        use sha2::{Digest, Sha256};
+        let bytes: [u8; 32] = Sha256::digest(check_sign).into();
         let rows: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT lower(hex(document_id)), previous_hash, unsigned_xml_sha256 \
              FROM fiscal_documents WHERE fiscal_number = ? AND state = 'SENDING'",
@@ -1145,11 +1149,13 @@ impl Truthful {
         .await
         .expect("the document on the wire");
         if let [(doc, prev, own)] = rows.as_slice() {
-            let holds = self
-                .peer
-                .wire_issues()
-                .iter()
-                .any(|i| i.document_id.as_deref() == Some(doc.as_str()));
+            let this_doc = |d: &Option<String>| d.as_deref() == Some(doc.as_str());
+            let holds = self.peer.wire_issues().iter().any(|i| this_doc(&i.document_id))
+                && self
+                    .peer
+                    .wire_sends()
+                    .iter()
+                    .any(|s| this_doc(&s.document_id) && s.sign_sha256 == bytes);
             if holds {
                 let store = self.peer.tip().or_else(|| own.clone()).unwrap_or_default();
                 return Err(DpsError::Server {
@@ -1183,7 +1189,8 @@ fn hex(bytes: &[u8]) -> String {
 #[async_trait]
 impl DpsChannel for Truthful {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
-        self.inner.push_send(self.answer().await);
+        self.inner
+            .push_send(self.answer(&envelope.check_sign).await);
         let reply = self.inner.send_chk(envelope).await;
         self.count(&reply);
         reply
@@ -1193,7 +1200,8 @@ impl DpsChannel for Truthful {
         &self,
         envelope: CheckEnvelope,
     ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
-        self.inner.push_send(self.answer().await);
+        self.inner
+            .push_send(self.answer(&envelope.check_sign).await);
         let (reply, observation) = self.inner.send_chk_observed(envelope).await;
         self.count(&reply);
         (reply, observation)
@@ -1503,6 +1511,24 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     };
     let forced = records.values().any(|r| r.forced);
     let settle = Box::pin(all_clear_settle(regs, book, &owes)).await;
+    // Row 11 (row 25: "a refusal the reality lane's server model PREDICTS for a drained document")
+    // — the simulated service's OWN enabled rules refused a document the settle delivered (the
+    // reality lane's realistic server): the service's verdict, not production's state.
+    for (ctx, _) in regs {
+        let Some(peer) = PeerLedger::lookup(&ctx.pool, ctx.fn_id()) else {
+            continue;
+        };
+        let refusals = peer.take_rule_refusals();
+        if !refusals.is_empty() {
+            update_record(ctx.fn_id(), |r| {
+                r.causes.push(Cause::DeliveryRefused);
+                r.history.push(format!(
+                    "all-clear settle: the service's own rules refused {refusals:?} → \
+                     Person(DeliveryRefused) row 11"
+                ));
+            });
+        }
+    }
     // Rows 19, 20 — a document the service refused `-12` during the settle, on an armed register.
     for ((ctx, _), refused) in regs.iter().zip(&settle.refused_12) {
         if *refused > 0 {
