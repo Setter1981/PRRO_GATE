@@ -30,7 +30,7 @@ maria304-mirror run --state mirror.state.json --journal mirror.journal.jsonl ^
 ```
 
 `maria304-mirror --version` says which build this is and what it was built for:
-`maria304-mirror 0.2.1+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the first 8
+`maria304-mirror 0.2.2+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the first 8
 hex digits of the commit, `.dirty` after it when the sources had uncommitted changes, `+unknown`
 when built without git or outside a checkout (`build.rs`; the format every site tool shares).
 
