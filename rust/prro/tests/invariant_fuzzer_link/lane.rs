@@ -948,7 +948,8 @@ impl Case {
         match op {
             Op::Doc { reg, kind } => {
                 let reg = *reg;
-                let down = self.lane.link.state() != LinkState::Up;
+                let asked_with = self.lane.link.state();
+                let down = asked_with != LinkState::Up;
                 let shift = self.w.regs[reg].shift;
                 let reissued_before = self.count_audit("SEND_NEVER_LEFT_REISSUED").await;
                 let ans = self.request(reg, kind.command(), kind.payload()).await;
@@ -967,7 +968,8 @@ impl Case {
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
-                    self.p4_sells_while_down(reg, &ans, &gaps_before[reg]).await;
+                    self.p4_sells_while_down(reg, &ans, &gaps_before[reg], asked_with)
+                        .await;
                 }
             }
             Op::ShiftOpen { reg } | Op::ZReport { reg } => {
@@ -1395,7 +1397,13 @@ impl Case {
     }
 
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).
-    async fn p4_sells_while_down(&mut self, reg: usize, ans: &Ans, before: &Gaps) {
+    async fn p4_sells_while_down(
+        &mut self,
+        reg: usize,
+        ans: &Ans,
+        before: &Gaps,
+        asked_with: LinkState,
+    ) {
         if matches!(ans, Ans::Done { .. }) {
             return;
         }
@@ -1403,8 +1411,11 @@ impl Case {
         let link_up = self.lane.link.state() == LinkState::Up;
         let idem = self.w.reqs.last().map(|r| r.idem.clone()).unwrap_or_default();
         // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
-        // unanswered request whose own send made the hold.
+        // unanswered request whose own send made the hold — only where G1's cause can be: a
+        // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
+        // link the automatic entry must have taken the request offline before any send.
         let own_hold = match (&now.hold, ans) {
+            (Some(_), Ans::NoAnswer) if asked_with != LinkState::HalfOpen => false,
             (Some(h), Ans::NoAnswer) => {
                 let fn_id = self.lane.registers[reg].fn_id.clone();
                 documents_of(self.lane.db(), &fn_id, &idem)
