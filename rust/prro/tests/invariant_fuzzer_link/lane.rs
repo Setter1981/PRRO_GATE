@@ -123,14 +123,25 @@ pub enum Op {
     LinkUp,
     Blink(Down),
     DropAt { n: usize, took: bool },
+    /// The lane's extension of the design's link table: the link is `Up` until the `n`-th wire
+    /// call from now, which cannot open its connection (never left); `Refused` from then on. Under
+    /// the table alone no send can ever be never-left while the gateway thinks the tax service
+    /// reachable (`Refused` makes the reachability check say no first), so two of §6's items — a
+    /// never-left drain send, a never-left online sale re-issued offline — would be unreachable.
+    RefuseAt { n: usize },
     Kill { n: usize, took: bool },
     Reboot,
     Ticks(usize),
+    /// The register's latest request sent again (a `Replay` of the last one).
+    ReplayLast { reg: usize },
 }
 
 impl Op {
     fn is_link_fault(&self) -> bool {
-        matches!(self, Op::LinkDown(_) | Op::Blink(_) | Op::DropAt { .. })
+        matches!(
+            self,
+            Op::LinkDown(_) | Op::Blink(_) | Op::DropAt { .. } | Op::RefuseAt { .. }
+        )
     }
 }
 
@@ -171,6 +182,7 @@ pub fn op(regs: usize) -> BoxedStrategy<Op> {
         5 => Just(Op::LinkUp),
         3 => down().prop_map(Op::Blink),
         6 => (1..=6usize, any::<bool>()).prop_map(|(n, took)| Op::DropAt { n, took }),
+        2 => (1..=6usize).prop_map(|n| Op::RefuseAt { n }),
         5 => (1..=6usize, any::<bool>()).prop_map(|(n, took)| Op::Kill { n, took }),
         2 => Just(Op::Reboot),
         17 => round_counts().prop_map(Op::Ticks),
@@ -178,9 +190,53 @@ pub fn op(regs: usize) -> BoxedStrategy<Op> {
     .boxed()
 }
 
+/// A block of steps: one step, or now and then one of the short sequences the design's §6 needs
+/// and a flat stream of single steps meets too rarely — a one-document outage with the drop late
+/// in the drain (its END), a kill on a shift open, the resolver's resends lost three times over,
+/// a send that never leaves in the middle of a drain, a never-left online sale and its replay.
+fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+    prop_oneof![
+        44 => op(regs).prop_map(|op| vec![op]),
+        1 => (0..regs, 4..=6usize, any::<bool>()).prop_map(|(reg, n, took)| vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::DropAt { n, took },
+            Op::Ticks(2),
+        ]),
+        1 => (0..regs, 1..=3usize, any::<bool>()).prop_map(|(reg, n, took)| vec![
+            Op::ZReport { reg },
+            Op::Kill { n, took },
+            Op::ShiftOpen { reg },
+        ]),
+        1 => any::<bool>().prop_map(|took| vec![
+            Op::DropAt { n: 2, took },
+            Op::Ticks(4),
+            Op::DropAt { n: 2, took },
+            Op::Ticks(4),
+            Op::DropAt { n: 2, took },
+            Op::Ticks(4),
+        ]),
+        1 => (0..regs, 2..=5usize).prop_map(|(reg, n)| vec![
+            Op::LinkDown(Down::Silent),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::RefuseAt { n },
+            Op::Ticks(2),
+        ]),
+        1 => (0..regs).prop_map(|reg| vec![
+            Op::RefuseAt { n: 1 },
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::ReplayLast { reg },
+        ]),
+    ]
+    .boxed()
+}
+
 /// A case: 12–30 steps, at least one link fault, at most [`MAX_CASE_ROUNDS`] rounds.
 pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
-    proptest::collection::vec(op(regs), 12..=30).prop_map(|mut ops| {
+    proptest::collection::vec(block(regs), 12..=24).prop_map(|blocks| {
+        let mut ops: Vec<Op> = blocks.into_iter().flatten().collect();
+        ops.truncate(30);
         if !ops.iter().any(Op::is_link_fault) {
             let at = ops.len() / 3;
             ops[at] = Op::LinkDown(Down::Silent);
@@ -748,7 +804,21 @@ impl Case {
             // The cash floor reads the OPEN shift's drawer: with no shift open (as the witness
             // knows it) it reads 0, and its refusal is the closed shift's, not the lane's bug.
             let cash_floor = matches!(a.code.as_str(), "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE");
-            let shift_open = self.w.regs[reg].shift == Shift::Open;
+            // Only to tell the lane's bug from a shift that is not open in fact (the witness may
+            // believe it open while production put it in manual reconciliation): the ledger.
+            let shift_state: String =
+                sqlx::query_scalar("SELECT shift_state FROM node_state WHERE fiscal_number = ?")
+                    .bind(&self.lane.registers[reg].fn_id)
+                    .fetch_one(self.lane.db())
+                    .await
+                    .unwrap();
+            let shift_open = self.w.regs[reg].shift == Shift::Open
+                && matches!(shift_state.as_str(), "OPENED" | "OPENED_LOCAL_PENDING_DRAIN");
+            if cash_floor && !shift_open {
+                self.note(format!(
+                    "the cash floor refused r{reg} {command} with the shift {shift_state}"
+                ));
+            }
             if lane_bug_code(&a.code) && (shift_open || !cash_floor) {
                 panic!(
                     "\nTRACE LANE BUG: a cash floor or a payment guard refused {command}: {a:?}\n\
@@ -889,6 +959,13 @@ impl Case {
                 self.link_changed(LinkState::Up, &gaps).await;
             }
             Op::DropAt { n, took } => self.lane.link.drop_at(*n, *took),
+            Op::RefuseAt { n } => self.lane.link.refuse_at(*n),
+            Op::ReplayLast { reg } => {
+                if let Some(idx) = (0..self.w.reqs.len()).rev().find(|&k| self.w.reqs[k].reg == *reg)
+                {
+                    self.replay(idx).await;
+                }
+            }
             Op::Kill { n, took } => self.lane.link.kill_at(*n, *took),
             Op::Reboot => self.lane.reboot().await,
             Op::Ticks(n) => self.rounds(*n).await,

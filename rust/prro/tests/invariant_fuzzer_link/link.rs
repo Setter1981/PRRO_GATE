@@ -93,6 +93,7 @@ struct LinkInner {
     state: LinkState,
     calls: usize,
     drop_at: Option<(usize, bool)>,
+    refuse_at: Option<usize>,
     kill_at: Option<(usize, bool)>,
     kills: usize,
     drops: usize,
@@ -192,6 +193,7 @@ impl LinkChannel {
                 state: LinkState::Up,
                 calls: 0,
                 drop_at: None,
+                refuse_at: None,
                 kill_at: None,
                 kills: 0,
                 drops: 0,
@@ -223,12 +225,26 @@ impl LinkChannel {
         let mut inner = self.inner.lock().unwrap();
         inner.state = state;
         inner.drop_at = None;
+        inner.refuse_at = None;
+    }
+
+    /// `RefuseAt{n}` (the lane's extension of the design's table, see `lane::Op::RefuseAt`): the
+    /// link is `Up` until the `n`-th wire call from now; that call cannot open its connection
+    /// (a send: the never-left evidence; nothing reaches the server), and the link is `Refused`
+    /// from that call on.
+    pub fn refuse_at(&self, n: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = LinkState::Up;
+        inner.drop_at = None;
+        let at = inner.calls + n.max(1) - 1;
+        inner.refuse_at = Some(at);
     }
 
     /// `DropAt{n, took}`: the link is `Up` until the `n`-th wire call from now (1 = the next).
     pub fn drop_at(&self, n: usize, took: bool) {
         let mut inner = self.inner.lock().unwrap();
         inner.state = LinkState::Up;
+        inner.refuse_at = None;
         let at = inner.calls + n.max(1) - 1;
         inner.drop_at = Some((at, took));
     }
@@ -338,6 +354,12 @@ impl LinkChannel {
                 let reaches = took && passes(state, kind);
                 return (Verdict::NoAnswer { reaches }, Fate::Dropped);
             }
+        }
+        if inner.refuse_at == Some(n) {
+            inner.refuse_at = None;
+            inner.drops += 1;
+            inner.state = LinkState::Refused;
+            return (Verdict::NeverLeft, Fate::NeverLeft);
         }
         match state {
             LinkState::Up => (Verdict::Serve, Fate::Served),
