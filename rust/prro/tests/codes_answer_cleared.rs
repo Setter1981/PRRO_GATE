@@ -655,7 +655,10 @@ async fn a_lost_answer_the_tax_service_did_not_process_is_cleared_and_nothing_mo
 
     tax.push_codes(lost());
     assert!(request_codes(&app, &tax, 1).await.is_err());
-    assert!(rows(pool, CLEARED).await.is_empty(), "inside the gap: nothing");
+    assert!(
+        rows(pool, CLEARED).await.is_empty(),
+        "inside the gap: nothing"
+    );
 
     let_the_gap_pass(pool).await;
     tax.push_codes(granted(0, 10));
@@ -723,7 +726,10 @@ async fn a_question_inside_the_gap_that_shows_the_old_tip_writes_nothing() {
     start(&app, &tax).await;
     assert_eq!(mode(pool).await, "ONLINE", "the tip is ours: not blocked");
     assert_eq!(rows(pool, "TIP_GUARD_OK").await.len(), 1);
-    assert!(rows(pool, CLEARED).await.is_empty(), "still nothing written");
+    assert!(
+        rows(pool, CLEARED).await.is_empty(),
+        "still nothing written"
+    );
     assert!(outstanding(pool).await, "still outstanding");
 }
 
@@ -751,7 +757,10 @@ async fn a_request_processed_late_is_settled_by_the_next_question_and_the_next_r
 
     tax.push_codes(lost());
     assert!(request_codes(&app, &tax, 1).await.is_err());
-    assert!(rows(pool, CLEARED).await.is_empty(), "inside the gap: nothing");
+    assert!(
+        rows(pool, CLEARED).await.is_empty(),
+        "inside the gap: nothing"
+    );
     tax.process_late(0);
     let hs1 = hash_of_content(&tax.code_request(0));
 
