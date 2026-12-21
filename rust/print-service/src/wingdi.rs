@@ -24,10 +24,10 @@ use std::ptr;
 
 use windows_sys::Win32::Graphics::Gdi::{
     CreateDCW, CreateFontW, DeleteDC, DeleteObject, ExtTextOutW, GetDeviceCaps, GetTextFaceW,
-    PatBlt, SelectObject, SetBkMode, SetTextColor, BLACKNESS, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEVMODEW, DM_IN_BUFFER, DM_OUT_BUFFER, DM_PAPERLENGTH, FF_MODERN,
-    FIXED_PITCH, FW_BOLD, FW_NORMAL, GET_DEVICE_CAPS_INDEX, HDC, HGDIOBJ, HORZRES, LOGPIXELSX,
-    LOGPIXELSY, NONANTIALIASED_QUALITY, OUT_TT_PRECIS, PHYSICALHEIGHT, TRANSPARENT, VERTRES,
+    PatBlt, SelectObject, SetBkMode, SetTextColor, BLACKNESS, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEVMODEW, DM_IN_BUFFER, DM_OUT_BUFFER, DM_PAPERLENGTH, FF_MODERN, FIXED_PITCH, FW_BOLD,
+    FW_NORMAL, GET_DEVICE_CAPS_INDEX, HDC, HGDIOBJ, HORZRES, LOGPIXELSX, LOGPIXELSY,
+    NONANTIALIASED_QUALITY, OUT_TT_PRECIS, PHYSICALHEIGHT, TRANSPARENT, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{DocumentPropertiesW, GetPrinterW, PRINTER_INFO_2W};
 use windows_sys::Win32::Storage::Xps::{EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
@@ -59,7 +59,15 @@ impl Drawer for WinGdi {
         face: &str,
         go_on: &dyn Fn() -> bool,
     ) -> Result<u32, DrawError> {
-        draw(printer, document, wanted_length, plan, face, go_on, Output::Port)
+        draw(
+            printer,
+            document,
+            wanted_length,
+            plan,
+            face,
+            go_on,
+            Output::Port,
+        )
     }
 }
 
@@ -135,7 +143,11 @@ fn select(dc: HDC, obj: HGDIOBJ) -> Result<Selected, SpoolError> {
     // SAFETY: `dc` is a live context and `obj` a live object of a kind it takes.
     let old = unsafe { SelectObject(dc, obj) };
     if select_failed(old) {
-        return Err(SpoolError::new("SelectObject", 0, "the object was not selected"));
+        return Err(SpoolError::new(
+            "SelectObject",
+            0,
+            "the object was not selected",
+        ));
     }
     Ok(Selected { dc, old })
 }
@@ -442,11 +454,7 @@ fn draw(
         doc: true,
         open: true,
     };
-    for (i, cmds) in plan
-        .cmds
-        .split(|c| matches!(c, Cmd::PageBreak))
-        .enumerate()
-    {
+    for (i, cmds) in plan.cmds.split(|c| matches!(c, Cmd::PageBreak)).enumerate() {
         let number = i as u32 + 1;
         // SAFETY: a document is started on this live context and no page is open.
         if unsafe { StartPage(dc.0) } <= 0 {
@@ -535,7 +543,8 @@ fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
             }
             Cmd::Rect { x, y, w, h } => {
                 // SAFETY: `dc` is live; BLACKNESS fills the rectangle without a brush.
-                let ok = unsafe { PatBlt(dc, *x as i32, *y as i32, *w as i32, *h as i32, BLACKNESS) };
+                let ok =
+                    unsafe { PatBlt(dc, *x as i32, *y as i32, *w as i32, *h as i32, BLACKNESS) };
                 if ok == 0 {
                     return Err(draw_failed(last_error("PatBlt")));
                 }
@@ -740,7 +749,11 @@ mod tests {
             }
         }
         assert_eq!(c.ink_count(0, 0, 576, qy), 0, "the quiet zone above");
-        assert_eq!(c.ink_count(0, qy + n * m, 576, p.length), 0, "the quiet zone below");
+        assert_eq!(
+            c.ink_count(0, qy + n * m, 576, p.length),
+            0,
+            "the quiet zone below"
+        );
     }
 
     /// Lines of every letter of `letters`, one in every other cell, alternating from line to
@@ -824,7 +837,10 @@ mod tests {
         let run = "Хліб житній WMШ 25.00";
         let c = Canvas::new(576, 48);
         c.draw(
-            &[text(0, 0, 12, 24, false, run), text(0, 24, 12, 24, true, run)],
+            &[
+                text(0, 0, 12, 24, false, run),
+                text(0, 24, 12, 24, true, run),
+            ],
             &face(),
         );
         let regular = c.ink_count(0, 0, 576, 24);

@@ -384,7 +384,10 @@ const ESCPOS_METHODS: &[Method] = &[Method::EscposTcp, Method::File, Method::Win
 
 /// `"a"`, `"a" or "b"`, `"a", "b" or "c"`.
 fn method_names(methods: &[Method]) -> String {
-    let names: Vec<String> = methods.iter().map(|m| format!("\"{}\"", m.name())).collect();
+    let names: Vec<String> = methods
+        .iter()
+        .map(|m| format!("\"{}\"", m.name()))
+        .collect();
     match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => names.concat(),

@@ -223,13 +223,18 @@ impl QrMatrix {
 pub fn qr_matrix(data: &str) -> Result<QrMatrix, String> {
     for version in 1..=40 {
         let mut bits = Bits::new(Version::Normal(version));
-        if bits.push_byte_data(data.as_bytes()).is_err() || bits.push_terminator(EcLevel::M).is_err()
+        if bits.push_byte_data(data.as_bytes()).is_err()
+            || bits.push_terminator(EcLevel::M).is_err()
         {
             continue;
         }
         let code = QrCode::with_bits(bits, EcLevel::M).map_err(|e| format!("{e:?}"))?;
         let width = u32::try_from(code.width()).map_err(|e| e.to_string())?;
-        let dark = code.to_colors().into_iter().map(|c| c == Color::Dark).collect();
+        let dark = code
+            .to_colors()
+            .into_iter()
+            .map(|c| c == Color::Dark)
+            .collect();
         return Ok(QrMatrix { width, dark });
     }
     Err(format!(
@@ -367,8 +372,7 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
             Block::Qr { index, data, size } => {
                 let code = qr_matrix(data).map_err(|t| item_error(*index, t))?;
                 let n = code.width;
-                let module_h =
-                    |mx: u32| ((mx * page.dpi_y + page.dpi_x / 2) / page.dpi_x).max(1);
+                let module_h = |mx: u32| ((mx * page.dpi_y + page.dpi_x / 2) / page.dpi_x).max(1);
                 let asked = u32::from(*size) * page.dpi_x / DOT_DPI;
                 let mut mx = asked.max(MIN_QR_MODULE).min(m.grid_w / n);
                 if let Some(page_h) = p.page_h {

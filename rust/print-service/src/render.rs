@@ -397,7 +397,10 @@ pub fn drawing_layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Ref
         };
         for c in lines.iter().flat_map(|l| l.chars()) {
             let why = if c.is_control() {
-                format!("U+{:04X} (a control character) cannot be printed", u32::from(c))
+                format!(
+                    "U+{:04X} (a control character) cannot be printed",
+                    u32::from(c)
+                )
             } else if u32::from(c) > 0xFFFF {
                 format!(
                     "'{c}' (U+{:04X}) cannot be printed: the driver's character grid holds \

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use print_contract::{
-    reason, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem, State,
-    SystemPrinter, SCHEMA_VERSION,
+    reason, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem, State, SystemPrinter,
+    SCHEMA_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;

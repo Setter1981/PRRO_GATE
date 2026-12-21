@@ -30,7 +30,9 @@ use crate::config::DriverSettings;
 use crate::device::{Device, DeviceError, DeviceFuture, Handover};
 use crate::plan::{font_box, metrics, plan, px_to_mm, Grid, Metrics, PageInfo, Plan, PlanError};
 use crate::render::{ruler_tens, ruler_units, Layout, Refusal};
-use crate::spooler::{off_runtime, InFlight, SpoolError, Spooler, Stopped, WindowsRaw, READS_IN_FLIGHT};
+use crate::spooler::{
+    off_runtime, InFlight, SpoolError, Spooler, Stopped, WindowsRaw, READS_IN_FLIGHT,
+};
 
 /// The monospace faces tried, in order, when the settings name none: Consolas (Windows Vista
 /// on), Lucida Console and Courier New (every Windows since the 1990s).
@@ -580,10 +582,7 @@ pub fn test_sheet(
         Base::Mm58 => "58mm",
         Base::Mm80 => "80mm",
     };
-    let asked = settings
-        .font
-        .clone()
-        .unwrap_or_else(|| FACES.join(", "));
+    let asked = settings.font.clone().unwrap_or_else(|| FACES.join(", "));
     let mut items = vec![
         Item::Text {
             text: "PRINT TEST".into(),
