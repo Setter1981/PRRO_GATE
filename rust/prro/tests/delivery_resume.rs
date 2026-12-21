@@ -842,7 +842,7 @@ async fn stopped_across_shifts(g: &Gateway, reject_at: usize) -> (ShiftId, Shift
 
 // ─── 1–3. one shift: back to its state before the stop ───────────────────────
 
-/// 1. One shift opened ONLINE before the outage; the drain's send of the second of three offline
+/// Case 1. One shift opened ONLINE before the outage; the drain's send of the second of three offline
 /// sales is definitely refused: the register stops (edge 15, the stop recording `OPENED`). The
 /// operator rules `Accepted` (the tax service's `lastChk` shows the document): the ruling's own
 /// post-step resumes delivery — the shift `OPENED` again, row and projection, one Critical row on
@@ -914,7 +914,7 @@ async fn one_shift_opened_online_is_opened_again_and_the_drain_finishes() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
-/// 2. One shift opened OFFLINE in this session; the drain's send of its first sale is refused:
+/// Case 2. One shift opened OFFLINE in this session; the drain's send of its first sale is refused:
 /// the stop records `OPENED_LOCAL_PENDING_DRAIN` (edge 6). After `Accepted` the shift is back in
 /// `OPENED_LOCAL_PENDING_DRAIN`, and the drain's finalize opens it (edge 5).
 #[tokio::test]
@@ -953,7 +953,7 @@ async fn one_shift_opened_offline_returns_to_pending_drain_and_the_finalize_open
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
-/// 3. One shift (opened online) closed OFFLINE: its Z in the backlog AFTER the refused sale. The
+/// Case 3. One shift (opened online) closed OFFLINE: its Z in the backlog AFTER the refused sale. The
 /// stop records `CLOSING_LOCAL_PENDING_DRAIN` (edge 14). After `Accepted` the shift is back in
 /// `CLOSING_LOCAL_PENDING_DRAIN`, the drain delivers the Z, and the finalize closes it (edge 13).
 #[tokio::test]
@@ -996,7 +996,7 @@ async fn one_shift_closed_offline_returns_to_closing_and_the_finalize_closes_it(
 
 // ─── 4. two shifts: every shift back, whichever held the refused document ────
 
-/// 4. Two shifts in one session (the seam open: shift 1 detached, shift 2 current), the refused
+/// Case 4. Two shifts in one session (the seam open: shift 1 detached, shift 2 current), the refused
 /// document in shift 1 (`reject_at` 2) or in shift 2 (5). After `Accepted` every shift is back —
 /// shift 2 (current) `OPENED_LOCAL_PENDING_DRAIN`, shift 1 (detached) `CLOSING_LOCAL_PENDING_
 /// DRAIN`, in that order, both named in the one Critical row — and the drain finishes: shift 1
@@ -1049,7 +1049,7 @@ async fn two_shifts_return_when_the_refused_document_is_the_current_shifts() {
 
 // ─── 5. an Accepted number the tax service does not confirm ──────────────────
 
-/// 5. The operator rules `Accepted` with a number the tax service does not confirm (its
+/// Case 5. The operator rules `Accepted` with a number the tax service does not confirm (its
 /// `lastChk` still answers the document before the refused one). The ruling's post-step resumes
 /// delivery — it does not check the number (the operator types it; the drain's replay is the
 /// check). The drain's next tick then asks `lastChk` for the held document and halts on the
