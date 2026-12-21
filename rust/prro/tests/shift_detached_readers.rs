@@ -192,6 +192,8 @@ struct Gateway {
     app: App,
     wp: Arc<dyn WritePathEntry>,
     tax: Arc<TaxService>,
+    /// The databases' directory, removed when the test ends (declared last: dropped last).
+    _dir: tempfile::TempDir,
 }
 
 /// The gateway with the slice-2 seam OPEN (the detaching open admitted offline); `carry` — FN's
@@ -199,7 +201,6 @@ struct Gateway {
 async fn gateway(carry: bool) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("detached_readers.db");
-    std::mem::forget(dir);
     let db_path = db_path.display().to_string().replace('\\', "/");
     let toml_text = format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
@@ -279,7 +280,13 @@ async fn gateway(carry: bool) -> Gateway {
         .expect("build_from_db");
     let binding = InlineWritePath::new(app.clone(), Arc::new(registry));
     let wp: Arc<dyn WritePathEntry> = Arc::new(binding.with_shift_open_beside_closing());
-    Gateway { cfg, app, wp, tax }
+    Gateway {
+        cfg,
+        app,
+        wp,
+        tax,
+        _dir: dir,
+    }
 }
 
 #[derive(Debug)]
