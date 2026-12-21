@@ -38,6 +38,7 @@ use prro::transports::dps::dto::{
 };
 use prro::transports::dps::error::DpsError;
 use serde_json::Value;
+use sha2::Digest;
 use sqlx::SqlitePool;
 
 use crate::common::det_signing_ctx_for;
@@ -60,18 +61,29 @@ pub const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quan
 // ─── the tax service ──────────────────────────────────────────────────────────
 
 /// Accepts every send: an offline document keeps the offline number it was issued with, an online
-/// one gets a fresh number; `lastChk` answers the last one accepted. On demand: the send with a
-/// given number (0-based, every send counted) is refused with a given code; or taken and its
-/// answer lost; `lastChk` cannot be reached; a document it holds sent again is refused `-12`
-/// naming its own hash, as the test server answers an exact copy. It keeps every envelope it got.
+/// one gets a fresh number; `lastChk` answers the last one accepted, with that document's own
+/// signed bytes (an attached CMS, as the tax service gives it). On demand: the send with a given
+/// number (0-based, every send counted) is refused with a given code; or taken and its answer
+/// lost; or lost WITHOUT being taken; `lastChk` cannot be reached, or answers once what it answered
+/// before the last acceptance (a lag); a document it holds sent again is refused `-12` naming its
+/// own hash, as the test server answers an exact copy; the link cut, every send going to a real
+/// gRPC channel whose connection is closed before the handshake (a send that never left). It keeps
+/// every envelope it got, and the order it accepted documents in.
 pub struct TaxService {
     sends: AtomicUsize,
     pub last_id: Mutex<Option<String>>,
+    last_sign: Mutex<Option<Vec<u8>>>,
+    previous: Mutex<Option<(Option<String>, Option<Vec<u8>>)>>,
+    lag_once: AtomicBool,
     reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
+    drop_send: Mutex<Option<usize>>,
     last_chk_down: AtomicBool,
     copy_refused: AtomicBool,
     held: Mutex<HashSet<String>>,
+    signs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    accepted: Mutex<Vec<String>>,
+    cut: Mutex<Option<(usize, Arc<prro::transports::dps::GrpcDpsChannel>)>>,
     pub envelopes: Mutex<Vec<CheckEnvelope>>,
     refused: Mutex<Vec<String>>,
 }
@@ -81,14 +93,74 @@ impl TaxService {
         Arc::new(TaxService {
             sends: AtomicUsize::new(0),
             last_id: Mutex::new(None),
+            last_sign: Mutex::new(None),
+            previous: Mutex::new(None),
+            lag_once: AtomicBool::new(false),
             reject_send: Mutex::new(None),
             lose_answer: Mutex::new(None),
+            drop_send: Mutex::new(None),
             last_chk_down: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             held: Mutex::new(HashSet::new()),
+            signs: Mutex::new(std::collections::HashMap::new()),
+            accepted: Mutex::new(Vec::new()),
+            cut: Mutex::new(None),
             envelopes: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
         })
+    }
+    /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
+    pub fn drop_send_in(&self, ahead: usize) {
+        *self.drop_send.lock().unwrap() = Some(self.sends() + ahead);
+    }
+    /// The next `lastChk` answers what it answered before the last acceptance (once).
+    pub fn lag_once(&self) {
+        self.lag_once.store(true, Ordering::SeqCst);
+    }
+    /// The link is cut `ahead` sends from now (or back, with `None`): while cut, every send goes
+    /// to a real gRPC channel at `relay`, whose connection the relay closes before the TLS
+    /// handshake — the request is never written (and the stub does not count it).
+    pub fn cut_link(&self, ahead: usize, relay: Option<std::net::SocketAddr>) {
+        let from = self.sends() + ahead;
+        *self.cut.lock().unwrap() = relay.map(|addr| {
+            (
+                from,
+                Arc::new(
+                    prro::transports::dps::GrpcDpsChannel::connect_lazy(
+                        &format!("https://{addr}"),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .expect("a lazy channel"),
+                ),
+            )
+        });
+    }
+    /// `lastChk` answers the document with number `id` (one it received) as its latest check.
+    pub fn show_as_latest(&self, id: &str) {
+        let sign = self.signs.lock().unwrap().get(id).cloned();
+        *self.last_id.lock().unwrap() = Some(id.to_string());
+        *self.last_sign.lock().unwrap() = sign;
+    }
+    /// The numbers of the documents it accepted (or took), in the order it did.
+    pub fn accepted(&self) -> Vec<String> {
+        self.accepted.lock().unwrap().clone()
+    }
+    /// No document was registered twice.
+    pub fn assert_nothing_registered_twice(&self) {
+        let accepted = self.accepted();
+        let distinct: HashSet<&String> = accepted.iter().collect();
+        assert_eq!(distinct.len(), accepted.len(), "registered twice: {accepted:?}");
+    }
+    fn take(&self, id: &str, sign: &[u8]) {
+        let before = (
+            self.last_id.lock().unwrap().clone(),
+            self.last_sign.lock().unwrap().clone(),
+        );
+        *self.previous.lock().unwrap() = Some(before);
+        self.held.lock().unwrap().insert(id.to_string());
+        self.accepted.lock().unwrap().push(id.to_string());
+        *self.last_id.lock().unwrap() = Some(id.to_string());
+        *self.last_sign.lock().unwrap() = Some(sign.to_vec());
     }
     pub fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
@@ -124,7 +196,7 @@ impl TaxService {
     }
     /// The tax service holds `id` as its latest check after all: `lastChk` answers it.
     pub fn confirm(&self, id: &str) {
-        *self.last_id.lock().unwrap() = Some(id.to_string());
+        self.show_as_latest(id);
     }
     /// The offline numbers of the documents it registered (accepted or taken), in order.
     pub fn registered(&self) -> Vec<String> {
@@ -155,6 +227,10 @@ impl DpsChannel for TaxService {
         } else {
             envelope.id_offline.clone()
         };
+        self.signs
+            .lock()
+            .unwrap()
+            .insert(id.clone(), envelope.check_sign.clone());
         let reject = *self.reject_send.lock().unwrap();
         if let Some((at, code)) = reject {
             if at == n {
@@ -165,14 +241,26 @@ impl DpsChannel for TaxService {
                 });
             }
         }
+        if *self.drop_send.lock().unwrap() == Some(n) {
+            return Err(DpsError::Transport(
+                "stub: the request was lost on its way".into(),
+            ));
+        }
         if self.copy_refused.load(Ordering::SeqCst) && self.held.lock().unwrap().contains(&id) {
+            // The live shape: `store` = the content hash of the check it holds.
+            let content = prro_crypto::cms::signed_data::extract_econtent(&envelope.check_sign)
+                .expect("an attached CMS");
+            let store: [u8; 32] = sha2::Sha256::digest(&content).into();
+            let store_hex: String = store.iter().map(|b| format!("{b:02x}")).collect();
             return Err(DpsError::Server {
                 code: -12,
-                message: format!("stub: a copy of a document held as {id}"),
+                message: format!(
+                    "ERROR_BAD_HASH_PREV  store {store_hex} chk {}",
+                    "00".repeat(32)
+                ),
             });
         }
-        self.held.lock().unwrap().insert(id.clone());
-        *self.last_id.lock().unwrap() = Some(id.clone());
+        self.take(&id, &envelope.check_sign);
         if *self.lose_answer.lock().unwrap() == Some(n) {
             return Err(DpsError::Transport(
                 "stub: the answer was lost after the request left".into(),
@@ -192,18 +280,29 @@ impl DpsChannel for TaxService {
         Result<CheckAck, DpsError>,
         prro::transports::dps::raw_reply::RawSendObservation,
     ) {
-        prro::transports::dps::dto::scripted_observation(self.send_chk(envelope).await)
+        let cut = self.cut.lock().unwrap().clone();
+        match cut {
+            Some((from, wire)) if self.sends() >= from => wire.send_chk_observed(envelope).await,
+            _ => prro::transports::dps::dto::scripted_observation(self.send_chk(envelope).await),
+        }
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
         if self.last_chk_down.load(Ordering::SeqCst) {
             return Err(DpsError::Transport("stub: no link".into()));
         }
-        match self.last_id.lock().unwrap().clone() {
+        let (id, sign) = match self.lag_once.swap(false, Ordering::SeqCst) {
+            true => self.previous.lock().unwrap().clone().unwrap_or((None, None)),
+            false => (
+                self.last_id.lock().unwrap().clone(),
+                self.last_sign.lock().unwrap().clone(),
+            ),
+        };
+        match id {
             Some(id) => Ok(CheckAck {
                 id,
                 id_sign: vec![],
-                data_sign: vec![0xDE; 64],
+                data_sign: sign.unwrap_or_else(|| vec![0xDE; 64]),
             }),
             None => Err(DpsError::Transport("stub: nothing accepted yet".into())),
         }
@@ -572,6 +671,81 @@ pub fn admin_router(g: &Gateway, runner: Arc<ActionRunner>) -> axum::Router {
     )
     .with_actions(runner);
     prro::admin_ui::router(state)
+}
+
+/// A local port that accepts a connection and closes it at once: a TLS handshake against it fails
+/// before the request is written (the transport's `LocalHandshakeFailure`).
+pub async fn accept_and_close_relay() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    addr
+}
+
+/// Time passes beyond the resend window of every attempt so far: every trace row's start and wire
+/// start move back by the window and a second (the window is judged by SQLite's clock).
+pub async fn let_the_window_pass(pool: &SqlitePool) {
+    let back = format!(
+        "-{} seconds",
+        prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS + 1
+    );
+    sqlx::query(
+        "UPDATE transport_trace SET started_at = datetime(started_at, ?), \
+                wire_call_started_at = datetime(wire_call_started_at, ?)",
+    )
+    .bind(&back)
+    .bind(&back)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The stored signed file of the document of request `idem`.
+pub async fn stored_signed(pool: &SqlitePool, idem: &str) -> Vec<u8> {
+    sqlx::query_scalar(
+        "SELECT df.content FROM document_files df \
+         JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ? AND df.kind = 'SIGNED_XML'",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The server fiscal number of the document of request `idem`.
+pub async fn server_number(pool: &SqlitePool, idem: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT fd.server_fiscal_no FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The real wire attempts (`is_probe = 0`) of the document of request `idem`.
+pub async fn wire_attempts(pool: &SqlitePool, idem: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transport_trace tt \
+         JOIN fiscal_documents fd ON fd.document_id = tt.document_id \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ? AND tt.is_probe = 0",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 // ─── probes ──────────────────────────────────────────────────────────────────
