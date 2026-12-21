@@ -24,8 +24,9 @@
 //! * D5 `DOCUMENT_NOT_DELIVERABLE` — a document of the session (or the session's END, found by
 //!   its per-session request id: its row carries no session) is neither `ACK` nor in the drain's
 //!   own cohort ([`fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd`] — the one list
-//!   of the states the drain carries on from; the END, an online issuance, is never in it), or
-//!   was ruled out by a `NotAcceptedOffline` ruling (`chain_superseded_at`);
+//!   of the states the drain carries on from; the END, an online issuance, is never in it) nor
+//!   `ABORTED` (never issued, passed over by the drain — `PASSED_OVER`), or was ruled out by a
+//!   `NotAcceptedOffline` ruling (`chain_superseded_at`);
 //! * D6 `SHIFT_NOT_RESTORABLE` — for every shift in manual reconciliation the state before the
 //!   stop is DERIVED from the ledger and must be derivable: a detached shift →
 //!   `CLOSING_LOCAL_PENDING_DRAIN` (exactly one live closing document, a document of the draining
@@ -76,6 +77,21 @@ pub const RESUMED_EVENT: &str = "DELIVERY_RESUMED_AFTER_STOP";
 pub const REFUSED_EVENT: &str = "DELIVERY_RESUME_REFUSED";
 
 const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
+
+/// D5's one never-issued terminal a document of the session can rest in that the drain simply
+/// passes over (it is not in the cohort and blocks nothing after it): `ABORTED`. An offline
+/// document is bound to its session (`offline_session_id`, its code consumed) in `stage_sign`'s
+/// pin transaction, BEFORE it is built and signed; a sign that then fails aborts it —
+/// `abort_deterministic_defect` (a tax-summary defect of a sale or a return) or
+/// `inline::terminalise_inbox` (any refused request's dangling PREPARED / SIGNED document) —
+/// and it was never issued. The other two never-issued terminals stay refused: `REJECTED` cannot
+/// rest on a session document (every session document is offline-origin — the stamp sets
+/// `offline_session_id` with `offline_fiscal_no` — and a definite refusal of an offline-origin
+/// document is held for the operator, whose `not-accepted` ruling is refused for that origin);
+/// `CANCELLED` is written only by a `NotAcceptedOffline` ruling's cohort cleanup, i.e. the
+/// rollback path.
+const PASSED_OVER: &str = "ABORTED";
+
 const CLOSING_TYPES: &str = "('Z_REPORT','SHIFT_CLOSE')";
 const OPENING_TYPES: &str = "('SHIFT_OPEN')";
 
@@ -364,8 +380,8 @@ pub async fn check(
         return Ok(Err(ResumeRefused::DeliveryPending));
     }
 
-    // D5 — every document of the session is ACK or in the drain's own cohort, and none was
-    // ruled out.
+    // D5 — every document of the session is ACK, in the drain's own cohort, or never issued and
+    // passed over by the drain (`PASSED_OVER`), and none was ruled out.
     let cohort: HashSet<Vec<u8>> = fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd(
         &mut *conn,
         fiscal_number,
@@ -384,7 +400,9 @@ pub async fn check(
     .fetch_all(&mut *conn)
     .await?;
     for (document_id, lnd, doc_type, state, ruled_out) in docs {
-        if ruled_out || !(state == "ACK" || cohort.contains(&document_id)) {
+        if ruled_out
+            || !(state == "ACK" || state == PASSED_OVER || cohort.contains(&document_id))
+        {
             return Ok(Err(ResumeRefused::DocumentNotDeliverable {
                 lnd,
                 doc_type,

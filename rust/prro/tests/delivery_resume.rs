@@ -1327,6 +1327,66 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
     .await;
 }
 
+/// D5 lets a never-issued `ABORTED` document of the session pass — the drain passes over it. Made
+/// through the real path: an offline sale whose tax group (99) the register's table does not know
+/// passes the ingress ("a group the table does not know is not this guard's business — the
+/// signer reports it"), is bound to the session and takes its code at sign, then the signer's
+/// tax-summary defect aborts it (`SIGN_DETERMINISTIC_DEFECT_ABORTED`). The drain's refusal of
+/// another sale stops the register; after `Accepted` the shift is back and the drain finishes
+/// over the aborted row, which stays as it is.
+#[tokio::test]
+async fn d5_an_aborted_document_of_the_session_does_not_stop_the_resume() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    let shift = current(pool).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    let unknown_group = CASH_SALE.replace("\"tax_group_1\":1", "\"tax_group_1\":99");
+    let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-bad", &unknown_group).await;
+    assert_ne!(
+        refused.status, 200,
+        "fixture: the signer refuses it: {refused:?}"
+    );
+    issue(&g, CASHIER_A, "SELL", "offline-sell-3", CASH_SALE).await;
+    assert_eq!(
+        doc_state(pool, "offline-sell-bad").await,
+        "ABORTED",
+        "fixture"
+    );
+    let bound: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = 'offline-sell-bad' AND fd.offline_session_id IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bound, 1,
+        "fixture: the aborted sale is a document of the session"
+    );
+    link_back(&g).await;
+    g.tax.reject_send_in(1); // the BEGIN, the first sale ← refused (the aborted one is never sent)
+    stop(&g).await;
+
+    let ruled = rule_accepted_confirmed(&g).await;
+    let resumed = resumed_by_the_ruling(&ruled);
+    assert_eq!(resumed.shifts[0].to, "OPENED", "{resumed:?}");
+    assert_eq!(
+        resumed.documents_to_deliver, 2,
+        "the held sale and the third; not the aborted one"
+    );
+    let (_, _, finalized) = tick(&g).await;
+    assert!(finalized, "the drain finishes over the aborted row");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    assert_eq!(doc_state(pool, "offline-sell-bad").await, "ABORTED");
+    assert_eq!(doc_state(pool, "offline-sell-3").await, "ACK");
+    g.tax.assert_nothing_sent_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 /// D5 for the session's END: every content document delivered, then the END — an online
 /// issuance, its row bound to no session — refused by the tax service; the drain escalates the
 /// register over it (`session_end_not_sent`). A resume would let the next tick's crash-recovery
