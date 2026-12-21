@@ -2341,7 +2341,8 @@ async fn session_begin_state_tx(
 /// `None`.  Active: the register's `node_state.shift_state` is anything but `CREATED` /
 /// `CLOSED` / `ERROR` (opening, opened, the pending-drain states, closing, manual
 /// reconciliation — the tax service most likely still has it open), and its current shift
-/// was opened by this cashier.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
+/// was opened by this cashier — or a DETACHED shift of that register (closed offline, not yet
+/// delivered, not its current one) was.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
 /// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`) —
 /// or, `beside_closing` (the slice-2 seam), whose own shift is closing in the offline drain:
 /// the detaching open, which another cashier may make (E50) but not one busy elsewhere.
@@ -2383,7 +2384,7 @@ async fn cashier_shift_open_elsewhere(
         return Ok(None);
     }
     // ordering-justified: `fiscal_number` is node_state's key — a total order.
-    sqlx::query_scalar(
+    let current: Option<String> = sqlx::query_scalar(
         "SELECT ns.fiscal_number FROM node_state ns \
          JOIN shifts s ON s.shift_id = ns.current_shift_id \
          WHERE ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
@@ -2394,7 +2395,32 @@ async fn cashier_shift_open_elsewhere(
     .bind(cashier.as_str())
     .fetch_optional(pool)
     .await
-    .map_err(|e| internal("other registers' shifts", &e))
+    .map_err(|e| internal("other registers' shifts", &e))?;
+    if current.is_some() {
+        return Ok(current);
+    }
+    // Design "a new shift during a long outage", slice 4 — and a DETACHED shift of this cashier on
+    // another register: closed offline there (`CLOSING_LOCAL_PENDING_DRAIN`, or
+    // `REQUIRES_MANUAL_RECONCILIATION` after a stop) and not that register's current shift. The
+    // tax service still has it open until that register's drain delivers its Z, and the
+    // registers drain independently: this open could reach it first and be refused there. The
+    // register's OWN detached shift does not count (its documents drain in order before this
+    // one; operator's decision 4 — another or the same cashier may open its next shift).
+    // ordering-justified: the answer is the fiscal number alone; every row of one register gives
+    // the same one, and `fiscal_number` orders the registers totally.
+    sqlx::query_scalar(
+        "SELECT s.fiscal_number FROM shifts s \
+         WHERE s.fiscal_number != ? AND s.opened_by_cashier_id = ? \
+           AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+           AND s.shift_id IS NOT (SELECT n.current_shift_id FROM node_state n \
+                                  WHERE n.fiscal_number = s.fiscal_number) \
+         ORDER BY s.fiscal_number LIMIT 1",
+    )
+    .bind(&row.fiscal_number)
+    .bind(cashier.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| internal("other registers' detached shifts", &e))
 }
 
 /// T2 (RULING 3.5) — is an offline document of `doc_type` held to the close reserve of the shift
