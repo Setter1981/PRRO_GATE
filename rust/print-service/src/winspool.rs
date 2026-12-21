@@ -328,7 +328,7 @@ fn print_raw(
     }
     page.end().map_err(|e| failed(Step::EndPage, e, written))?;
     doc.end().map_err(|e| failed(Step::EndDoc, e, written))?;
-    Ok(job)
+    Ok(job.min(1))
 }
 
 /// Call `call_with(buffer, size, &mut needed)` the way the spooler's Get / Enum functions want
