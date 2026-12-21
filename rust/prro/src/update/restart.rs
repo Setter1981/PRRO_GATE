@@ -96,8 +96,11 @@ pub enum ServiceEnd {
 ///
 /// * a hand-over — the helper; when it cannot be started, the service manager's restart;
 /// * a start that found the database busy ([`super::serve::EXIT_DATABASE_BUSY`], 75: a
-///   start awaiting the confirmation of an update, nothing changed — "start me again") — the
-///   service manager's restart: reported as "stopped" it would leave the register down;
+///   start awaiting the confirmation of an update, nothing changed — "start me again"), and a
+///   start whose rollback stopped on something that may pass by itself
+///   ([`super::serve::EXIT_ROLLBACK_UNFINISHED`], the same 75: the next start goes on from
+///   where it stopped) — the service manager's restart: reported as "stopped" it would leave
+///   the register down;
 /// * any other failure — reported, the service stays stopped.
 pub fn service_end(
     served: &Result<super::serve::AfterServe, super::serve::ServeFailure>,
@@ -171,6 +174,42 @@ mod service_end_tests {
                 "{code}"
             );
         }
+    }
+
+    /// A start's update side that did not let it start ends by the failure's KIND
+    /// (`update::serve::start_failed`): a rollback stopped on something that may pass ends
+    /// WITHOUT reporting "stopped" (the service manager starts it again; `prro serve` exits 75);
+    /// one that needs a person reports 70 and stays stopped. The words are passed on unchanged,
+    /// and an error that is only words is a person's.
+    #[test]
+    fn a_rollback_that_may_pass_comes_back_and_one_that_needs_a_person_stays_stopped() {
+        use crate::update::apply::{FailureKind, StartFailure};
+        use crate::update::serve::start_failed;
+        let never = |_: &Path| -> std::io::Result<()> { panic!("no helper for this end") };
+        let words = "rollback: the previous program: held (os error 32)";
+        let failed = |kind| {
+            start_failed(StartFailure {
+                kind,
+                message: words.into(),
+            })
+        };
+        assert_eq!(
+            failed(FailureKind::MayPass),
+            (EXIT_CODE_RESTART, words.to_string())
+        );
+        assert_eq!(
+            service_end(&Err(failed(FailureKind::MayPass)), never),
+            ServiceEnd::RestartByServiceManager
+        );
+        assert_eq!(failed(FailureKind::NeedsAPerson), (70, words.to_string()));
+        assert_eq!(
+            service_end(&Err(failed(FailureKind::NeedsAPerson)), never),
+            ServiceEnd::Stopped(70)
+        );
+        assert_eq!(
+            StartFailure::from(words.to_string()).kind,
+            FailureKind::NeedsAPerson
+        );
     }
 }
 

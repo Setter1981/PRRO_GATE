@@ -44,7 +44,8 @@ use prro::transports::dps::dto::{
 };
 use prro::transports::dps::error::DpsError;
 use prro::update::apply::{
-    self, InstallOptions, InstallOutcome, Layout, Staged, StartAction, Step,
+    self, FailureKind, InstallOptions, InstallOutcome, Layout, Staged, StartAction, StartFailure,
+    Step,
 };
 use prro::update::manifest::{sha256_file, Release, TrustRoot, Urgency, Version};
 use prro::update::second_signature::SecondSignature;
@@ -406,7 +407,7 @@ impl Stand {
 }
 
 /// A start's update side, under the process lock (as `update::serve` runs it).
-async fn start(stand: &Stand) -> Result<StartAction, String> {
+async fn start(stand: &Stand) -> Result<StartAction, StartFailure> {
     let held = stand.lock();
     apply::on_start(&stand.layout, &held).await
 }
@@ -1237,6 +1238,7 @@ async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bo
                 last_result: None,
                 updated_at: String::new(),
                 failed_package: None,
+                rollback_retries: None,
             },
         )
         .unwrap();
@@ -1365,7 +1367,11 @@ async fn a_rollback_over_documents_issued_after_the_backup_is_refused() {
     let held = stand.lock();
     let r = apply::rollback(&stand.layout, st, "test: a failed start", &held).await;
     drop(held);
-    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    // A refusal needs a person: never "start me again".
+    assert!(
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains("refused")),
+        "{r:?}"
+    );
     assert_eq!(
         stand.ledger().await,
         ledger_now,
@@ -1379,7 +1385,7 @@ async fn a_rollback_over_documents_issued_after_the_backup_is_refused() {
         .iter()
         .any(|e| e == "UPDATE_ROLLBACK_REFUSED"));
     // And nothing starts until the operator decides.
-    assert!(start(&stand).await.is_err());
+    assert!(matches!(start(&stand).await, Err(e) if e.kind == FailureKind::NeedsAPerson));
 }
 
 // ─── review S3: the real probe over a real ledger ───────────────────────────
@@ -1519,7 +1525,7 @@ async fn a_swapping_state_without_the_package_hash_stops_the_start() {
     state::store(&stand.layout.state_file(), &st).unwrap();
     let r = start(&stand).await;
     assert!(
-        matches!(&r, Err(e) if e.contains("package_sha256")),
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains("package_sha256")),
         "{r:?}"
     );
     assert_eq!(stand.phase(), Some(Phase::Swapping), "nothing decided");
@@ -1661,7 +1667,10 @@ async fn a_rollback_refuses_over_an_empty_backup_and_over_an_unreadable_ledger()
     let held = stand.lock();
     let r = apply::rollback(&stand.layout, st, "test", &held).await;
     drop(held);
-    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    assert!(
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains("refused")),
+        "{r:?}"
+    );
     assert_eq!(stand.phase(), Some(Phase::RollbackRefused));
 
     let (stand, _) = swapped_stand().await;
@@ -1673,7 +1682,10 @@ async fn a_rollback_refuses_over_an_empty_backup_and_over_an_unreadable_ledger()
     let held = stand.lock();
     let r = apply::rollback(&stand.layout, st, "test", &held).await;
     drop(held);
-    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    assert!(
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains("refused")),
+        "{r:?}"
+    );
     assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
 }
 
@@ -2430,9 +2442,12 @@ async fn one_interrupted_rollback(db_restored: bool, previous_there: bool, new_i
     } else {
         let e = r.expect_err(&case);
         assert!(
-            e.contains(&previous.display().to_string()) && e.contains("start again"),
+            e.message.contains(&previous.display().to_string())
+                && e.message.contains("start again"),
             "{case}: {e}"
         );
+        // The old program must be put back by somebody: never "start me again".
+        assert_eq!(e.kind, FailureKind::NeedsAPerson, "{case}");
         assert_eq!(
             stand.exe_bytes(),
             new_program,
@@ -2589,7 +2604,7 @@ async fn an_empty_main_or_a_missing_secure_database_stops_the_start_too() {
     std::fs::write(&db, b"").unwrap();
     let r = start(&stand).await;
     assert!(
-        matches!(&r, Err(e) if e.contains(&kept.display().to_string())),
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains(&kept.display().to_string())),
         "an empty main database: {r:?}"
     );
     assert_eq!(std::fs::metadata(&db).unwrap().len(), 0, "nothing written");
@@ -2598,7 +2613,7 @@ async fn an_empty_main_or_a_missing_secure_database_stops_the_start_too() {
     let kept_secure = set_aside(&secure, "20261220-000000-0a1b2c3d");
     let r = start(&stand).await;
     assert!(
-        matches!(&r, Err(e) if e.contains(&kept_secure.display().to_string())),
+        matches!(&r, Err(e) if e.message.contains(&kept_secure.display().to_string())),
         "a missing secure database: {r:?}"
     );
     assert!(!secure.exists());
@@ -2611,8 +2626,11 @@ async fn an_empty_main_or_a_missing_secure_database_stops_the_start_too() {
 /// out of room — the program in place is started under a file-size limit (`ulimit -f`, the
 /// signal ignored so a write past it fails as "file too large", like a full disk), which leaves
 /// room for the state file and SQLite's companions but not for the backup's copy. No half
-/// database is left under the live name (before this fix: the copy, cut at the limit), and the
-/// next start refuses, naming the set-aside file; once it is put back the rollback finishes.
+/// database is left under the live name (before this fix: the copy, cut at the limit). A file
+/// operation of the restore that failed may pass by itself, so that start ends "start me again"
+/// (75, counted in the state file); but the next start finds the live name empty and refuses —
+/// a person's (70 for the service), naming the set-aside file; once it is put back the rollback
+/// finishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
     // 512-byte blocks (`dash`; 1 KiB where `sh` is bash): 256 KiB or 512 KiB.
@@ -2659,10 +2677,15 @@ async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(70), "{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(prro::update::restart::EXIT_CODE_RESTART),
+        "{stderr}"
+    );
     assert!(stderr.contains("restoring the main database"), "{stderr}");
     let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
     assert_eq!((st.phase, st.db_restored), (Phase::RollingBack, false));
+    assert_eq!(st.rollback_retries, Some(1));
     let db = stand.layout.db_path.clone();
     assert!(
         !db.exists(),
@@ -2674,7 +2697,7 @@ async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
     assert_eq!(kept.len(), 1, "{:?}", files_in(db.parent().unwrap()));
     let r = start(&stand).await;
     assert!(
-        matches!(&r, Err(e) if e.contains(&kept[0].display().to_string())),
+        matches!(&r, Err(e) if e.kind == FailureKind::NeedsAPerson && e.message.contains(&kept[0].display().to_string())),
         "{r:?}"
     );
     assert!(!db.exists());
@@ -2682,6 +2705,107 @@ async fn a_restore_that_runs_out_of_room_leaves_no_half_ledger() {
     assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
     assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
     assert_eq!(stand.ledger().await, ledger_before);
+}
+
+/// The `rollback_retries` of the `UPDATE_ROLLED_BACK` rows in the database at `db`.
+async fn rolled_back_retries(db: &Path) -> Vec<Option<i64>> {
+    let pool = prro::db::open_pool_no_migrate(db).await.unwrap();
+    let rows: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT json_extract(event_payload_json, '$.rollback_retries') FROM audit_log \
+         WHERE entity_type = 'update' AND event_type = 'UPDATE_ROLLED_BACK' ORDER BY audit_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    rows
+}
+
+/// A rollback that stops on a file operation of its own — the rename that puts the old program
+/// back, refused by the file system (a folder in the program's place: on Linux that rename fails
+/// at once, as a file held longer than the rename waits fails on Windows) — ends the start
+/// "start me again": `serve` returns 75, the Windows service ends without reporting "stopped"
+/// (the service manager starts it again), counted in the state file; the databases are restored
+/// already and the state is `rolling_back`. The obstacle passes, and the NEXT start finishes the
+/// rollback from where it stopped: `rolled_back`, the old program in place, the new one kept as
+/// `.failed`, the databases NOT restored a second time, ONE `UPDATE_ROLLED_BACK` row that says
+/// it took a retry; `attempts` keeps its meaning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_stopped_by_a_file_that_may_pass_is_finished_by_the_next_start() {
+    use prro::update::restart::{service_end, ServiceEnd, EXIT_CODE_RESTART};
+    use prro::update::serve::AfterServe;
+    let (stand, ledger_before) = swapped_stand().await;
+    stand.mark_written_by_new_program().await;
+    let new_program = std::fs::read(gateway()).unwrap();
+    // The next start is the one past the cap: it rolls back.
+    set_phase(
+        &stand,
+        Phase::AwaitingConfirmation,
+        false,
+        apply::MAX_START_ATTEMPTS,
+    );
+    let exe = stand.layout.exe.clone();
+    let meanwhile = exe.with_file_name("the-new-program-meanwhile");
+    std::fs::rename(&exe, &meanwhile).unwrap();
+    std::fs::create_dir(&exe).unwrap();
+    let serve =
+        || prro::update::serve::serve_gateway(&stand.config, async {}, serve_options(&stand));
+    let restored_sets = || {
+        [&stand.layout.db_path, &stand.layout.secure_db_path]
+            .map(|db| set_aside_beside(db).len())
+    };
+
+    let r = serve().await;
+    assert!(
+        matches!(&r, Err((code, e)) if *code == EXIT_CODE_RESTART
+            && e.starts_with("rollback: the previous program: ")),
+        "{r:?}"
+    );
+    let never = |_: &Path| -> std::io::Result<()> { panic!("no helper for this end") };
+    assert_eq!(service_end(&r, never), ServiceEnd::RestartByServiceManager);
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(
+        (st.phase, st.db_restored, st.rollback_retries),
+        (Phase::RollingBack, true, Some(1))
+    );
+    assert_eq!(st.attempts, apply::MAX_START_ATTEMPTS + 1);
+    assert_eq!(
+        std::fs::read(stand.layout.previous()).unwrap(),
+        OLD_PROGRAM,
+        "the old program waits as .previous"
+    );
+    assert_eq!(restored_sets(), [1, 1], "both databases restored");
+    assert!(!stand.has_new_program_mark().await);
+    assert!(rolled_back_retries(&stand.layout.db_path).await.is_empty());
+
+    // What held the file lets go: the next start goes on from where the rollback stopped.
+    std::fs::remove_dir(&exe).unwrap();
+    std::fs::rename(&meanwhile, &exe).unwrap();
+    let r = serve().await;
+    assert!(matches!(r, Ok(AfterServe::HandOver { .. })), "{r:?}");
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(
+        (st.phase, st.db_restored, st.rollback_retries),
+        (Phase::RolledBack, true, Some(1))
+    );
+    assert_eq!(st.attempts, apply::MAX_START_ATTEMPTS + 1);
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "the old program is back");
+    assert_eq!(
+        std::fs::read(stand.layout.failed()).unwrap(),
+        new_program,
+        "the failed program is kept aside"
+    );
+    assert!(!stand.layout.previous().exists());
+    assert_eq!(restored_sets(), [1, 1], "the databases restored once");
+    assert_eq!(stand.ledger().await, ledger_before);
+    assert!(!stand.has_new_program_mark().await);
+    assert_eq!(
+        rolled_back_retries(&stand.layout.db_path).await,
+        vec![Some(1)],
+        "one row however many starts it took"
+    );
+    // And the old program then starts as always.
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 }
 
 // ─── review 2026-12-20: a rollback after a migration that changed the schema ───
