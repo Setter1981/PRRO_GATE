@@ -36,7 +36,11 @@ async fn listen(port: u16) -> tokio::net::TcpListener {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_reuseaddr(true).unwrap();
         match socket.bind(addr) {
-            Ok(()) => return socket.listen(16).expect("listening on the test printer's port"),
+            Ok(()) => {
+                return socket
+                    .listen(16)
+                    .expect("listening on the test printer's port")
+            }
             Err(e) if std::time::Instant::now() < until => {
                 eprintln!("the test printer's port is not free yet ({e}); trying again");
                 tokio::time::sleep(Duration::from_millis(500)).await;
