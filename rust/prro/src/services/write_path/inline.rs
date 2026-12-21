@@ -2286,8 +2286,9 @@ fn begin_request_id(fiscal_number: &str, session_id: OfflineSessionId) -> [u8; 1
 /// `sha256("b10-begin-<fn>")[..16]`; it is THIS session's BEGIN only when its
 /// document is stamped with this session (`offline_session_id`, set at sign) —
 /// a previous session's BEGIN under that id is not.  Shared by both BEGIN
-/// probes (`ensure_offline_session_begin`, `enforce_offline_close_reserve`).
-async fn session_begin_state_tx(
+/// probes (`ensure_offline_session_begin`, `enforce_offline_close_reserve`), and read by the
+/// drain's crash-recovery finalize (`backlog_drain`: does a session without an END owe one).
+pub(crate) async fn session_begin_state_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
     session_id: OfflineSessionId,

@@ -2023,8 +2023,9 @@ mod tests {
     }
 
     /// Held for good: exactly [`RENAME_ATTEMPTS`] tries, and the LAST error comes back
-    /// unchanged — after some 5 s of pauses in all. The fake ends a core that would never stop
-    /// trying with an error of its own (the test never hangs).
+    /// unchanged — after some 5 s of pauses in all. The fake PANICS past its own bound: a core
+    /// that would never stop trying — whatever the error — ends the test at once, instead of
+    /// filling the memory with recorded pauses (which killed the mutation check's machine).
     #[test]
     fn a_rename_held_for_good_fails_with_its_last_error_after_the_bounded_tries() {
         let bound = RENAME_ATTEMPTS + 5;
@@ -2034,11 +2035,8 @@ mod tests {
             Path::new("prro.exe"),
             || {
                 calls += 1;
-                if calls > bound {
-                    Err(std::io::Error::other("the test's own bound"))
-                } else {
-                    Err(held(calls))
-                }
+                assert!(calls <= bound, "the rename is tried without end");
+                Err(held(calls))
             },
             held_in_test,
             |d| pauses.push(d),
@@ -2075,6 +2073,8 @@ mod tests {
                     Path::new("prro.exe"),
                     || {
                         calls += 1;
+                        // A core that tries again whatever the error must end the test at once.
+                        assert!(calls <= RENAME_ATTEMPTS + 5, "tried without end: {what}");
                         Err(error())
                     },
                     |e| is_held_file(windows, e),

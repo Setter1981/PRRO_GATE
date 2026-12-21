@@ -3,14 +3,16 @@
 //! (`Journal::tick`, `note_start`, `store`, `report`, `tally`) over a real temp SQLite, on the
 //! journal's clock seam (`services::time_budget::Clock`). No real minutes pass.
 //!
-//! The PC's own readings (memory, free disk space, file sizes) have no seam: the tests that
-//! need them drive the real process (touched ballast memory), a volume with nothing free
-//! (`/proc`, Linux only) and sparse files.
+//! The PC's own readings (memory, free disk space, file sizes) have no seam but one: the tests
+//! that need them drive the real process (touched ballast memory), a volume with nothing free
+//! (`/proc`, Linux only) and sparse files. The memory reading alone can be set
+//! (`Journal::with_memory_reading`, `test-support`): the growth rule is played over days of a
+//! memory that warms up, grows and restarts.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -939,8 +941,11 @@ async fn memory_growth_is_measured_against_the_sample_a_full_day_old() {
         u64::MAX,
         100,
     ));
+    // The start, and the first sample of a process that has lived a day.
     j.tick().await.unwrap();
-    // Exactly 24 h later the first sample is still the day's oldest; the process has tripled.
+    clock.advance(Duration::hours(24));
+    j.tick().await.unwrap();
+    // Exactly 24 h later that sample is still the day's oldest; the process has tripled.
     clock.advance(Duration::hours(24));
     let grown = ballast((2 * rss()).max(128 << 20));
     j.tick().await.unwrap();
@@ -984,6 +989,9 @@ async fn memory_that_shrank_is_no_growth_even_with_no_allowance() {
         u64::MAX,
         0,
     ));
+    // The start; a day later the base.
+    j.tick().await.unwrap();
+    clock.advance(Duration::hours(24));
     let big = ballast(256 << 20);
     let before = rss();
     j.tick().await.unwrap();
@@ -1008,6 +1016,9 @@ async fn a_small_growth_within_its_allowance_is_no_problem() {
         u64::MAX,
         50,
     ));
+    // The start; a day later the base.
+    j.tick().await.unwrap();
+    clock.advance(Duration::hours(24));
     let base = ballast(256 << 20);
     j.tick().await.unwrap();
     clock.advance(Duration::hours(23));
@@ -1017,6 +1028,159 @@ async fn a_small_growth_within_its_allowance_is_no_problem() {
     let r = rows(&d.main).await;
     assert!(of_kind(&r, p::KIND_MEMORY_GROWTH).is_empty(), "{r:#?}");
     drop((base, more));
+}
+
+const MB: u64 = 1 << 20;
+
+/// A journal that reads the memory from `memory` (bytes) instead of the process: the default
+/// allowance of half again (50 %), the limit `limit` bytes.
+fn set_memory_journal(
+    d: &Db,
+    clock: &Arc<TestClock>,
+    memory: &Arc<AtomicU64>,
+    limit: u64,
+) -> Journal {
+    let reading = memory.clone();
+    Journal::new(d.main.clone(), thresholds(), clock.clone())
+        .with_extra(Extra {
+            memory_limit_bytes: limit,
+            memory_growth_percent: 50,
+            ..quiet_extra(d.dir.path())
+        })
+        .with_memory_reading(move || Some(reading.load(Ordering::SeqCst)))
+}
+
+/// One tick an hour, for each hour of `hours` (the first now, then an hour later each): the
+/// memory is `bytes(hour)` at the tick. The hours at which "memory grew" was raised anew (its
+/// count went up).
+async fn growth_raised_at(
+    d: &Db,
+    j: &mut Journal,
+    clock: &TestClock,
+    memory: &AtomicU64,
+    hours: std::ops::RangeInclusive<i64>,
+    bytes: impl Fn(i64) -> u64,
+) -> Vec<i64> {
+    let count = |r: Vec<ProblemRow>| -> i64 {
+        r.iter()
+            .filter(|x| x.kind == p::KIND_MEMORY_GROWTH)
+            .map(|x| x.count)
+            .sum()
+    };
+    let mut seen = count(rows(&d.main).await);
+    let mut raised = Vec::new();
+    for hour in hours {
+        memory.store(bytes(hour), Ordering::SeqCst);
+        j.tick().await.unwrap();
+        let now = count(rows(&d.main).await);
+        if now > seen {
+            raised.push(hour);
+        }
+        seen = now;
+        clock.advance(Duration::hours(1));
+    }
+    raised
+}
+
+/// A start's warm-up is no growth: 21 MB just started, 32 MB from the second hour on (half
+/// again and more: +52 %), flat for three days — never raised. Every hour is looked at, the
+/// 23rd, 24th, 47th, 48th and 72nd among them; a base from the first day raised it at the 23rd.
+#[tokio::test]
+async fn memory_warming_up_after_a_start_is_no_growth() {
+    let d = db().await;
+    let clock = TestClock::at(Utc::now());
+    let memory = Arc::new(AtomicU64::new(0));
+    let mut j = set_memory_journal(&d, &clock, &memory, u64::MAX);
+    let raised = growth_raised_at(&d, &mut j, &clock, &memory, 0..=72, |hour| {
+        if hour == 0 {
+            21 * MB
+        } else {
+            32 * MB
+        }
+    })
+    .await;
+    assert_eq!(raised, Vec::<i64>::new());
+}
+
+/// Growth after the warm-up: flat 32 MB for the first day, then +60 % a day. The base is the
+/// sample of the 24th hour; it is 23 h old at the 47th hour — raised there (+56 % by then), not
+/// an hour sooner, and once: the growth lasts to the 96th hour.
+#[tokio::test]
+async fn memory_growing_after_the_warm_up_is_raised_from_the_47th_hour() {
+    let d = db().await;
+    let clock = TestClock::at(Utc::now());
+    let memory = Arc::new(AtomicU64::new(0));
+    let mut j = set_memory_journal(&d, &clock, &memory, u64::MAX);
+    let raised = growth_raised_at(&d, &mut j, &clock, &memory, 0..=96, |hour| {
+        let days = (hour - 24).max(0) as f64 / 24.0;
+        (32.0 * MB as f64 * 1.6f64.powf(days)) as u64
+    })
+    .await;
+    assert_eq!(raised, vec![47]);
+}
+
+/// Growth that stops: 32 MB, 64 MB from the 31st hour — raised at the 47th. The problem goes
+/// out at the 55th, when the day's base is the 31st hour's 64 MB too: the memory doubling again
+/// at the 56th raises it anew.
+#[tokio::test]
+async fn memory_growth_that_stops_goes_out_when_the_days_base_has_caught_up() {
+    let d = db().await;
+    let clock = TestClock::at(Utc::now());
+    let memory = Arc::new(AtomicU64::new(0));
+    let mut j = set_memory_journal(&d, &clock, &memory, u64::MAX);
+    let raised = growth_raised_at(&d, &mut j, &clock, &memory, 0..=60, |hour| {
+        if hour < 31 {
+            32 * MB
+        } else if hour < 56 {
+            64 * MB
+        } else {
+            128 * MB
+        }
+    })
+    .await;
+    assert_eq!(raised, vec![47, 56]);
+}
+
+/// A restart starts the count again: a gateway warm for three days (32 MB) is restarted — a
+/// new journal over the same database — and the new process reads ten times that and grows by
+/// as much every hour. Nothing is raised in its first 47 hours (no sample of the old process,
+/// and none of its own first day, is a base); at its 47th it is.
+#[tokio::test]
+async fn a_restart_starts_the_count_of_a_days_growth_again() {
+    let d = db().await;
+    let clock = TestClock::at(Utc::now());
+    let memory = Arc::new(AtomicU64::new(0));
+    let mut before = set_memory_journal(&d, &clock, &memory, u64::MAX);
+    let raised = growth_raised_at(&d, &mut before, &clock, &memory, 0..=71, |_| 32 * MB).await;
+    assert_eq!(raised, Vec::<i64>::new(), "precondition: flat");
+    drop(before);
+    let mut after = set_memory_journal(&d, &clock, &memory, u64::MAX);
+    let raised = growth_raised_at(&d, &mut after, &clock, &memory, 0..=50, |hour| {
+        (u64::try_from(hour).unwrap() + 1) * 320 * MB
+    })
+    .await;
+    assert_eq!(raised, vec![47]);
+}
+
+/// The limit in megabytes does not wait for the warm-up: over it in the first hour after a
+/// start is raised at once — and is no growth.
+#[tokio::test]
+async fn memory_over_its_limit_is_raised_in_the_first_hour_after_a_start() {
+    let d = db().await;
+    let clock = TestClock::at(Utc::now());
+    let memory = Arc::new(AtomicU64::new(21 * MB));
+    let mut j = set_memory_journal(&d, &clock, &memory, 64 * MB);
+    j.tick().await.unwrap();
+    assert!(
+        of_kind(&rows(&d.main).await, p::KIND_MEMORY_HIGH).is_empty(),
+        "under its limit"
+    );
+    clock.advance(Duration::minutes(30));
+    memory.store(100 * MB, Ordering::SeqCst);
+    j.tick().await.unwrap();
+    let r = rows(&d.main).await;
+    assert_eq!(of_kind(&r, p::KIND_MEMORY_HIGH).len(), 1, "{r:#?}");
+    assert!(of_kind(&r, p::KIND_MEMORY_GROWTH).is_empty(), "{r:#?}");
 }
 
 /// `/proc` has exactly zero bytes free: below a 1-byte minimum, not below a 0-byte one.
