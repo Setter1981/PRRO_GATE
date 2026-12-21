@@ -199,7 +199,9 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
             }) {
                 (Class::Person(Cause::ShiftDocumentUnanswered), 9)
             } else if any(&|l| l == Leaf::Reject) {
-                (Class::Never, 8)
+                // Round 2 (the planner's ruling): a refused online shift open is `Heals` at once —
+                // production quarantines the never-opened shift and the register can open again.
+                (Class::Heals, 8)
             } else if any(&|l| l == Leaf::Internal) {
                 (Class::Never, 0)
             } else {
@@ -240,36 +242,22 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
 
 /// `KNOWN_STOPS` — findings (production contradicting a row of the table), each masked under its
 /// NARROWEST condition so the suite stays green while the finding is open. Every entry is a
-/// finding of the report. A `NOT-IN-TABLE-n` entry masks a red of a step or leaf the table does
-/// not name (design §2: classified `Never`, reported, the planner adds the row).
+/// finding of the report. (Round 2: FINDING-2 was the definition's error and is gone — see
+/// [`shift_stop`]; NOT-IN-TABLE-1 is no row — an unscripted send is "forced by the interpreter",
+/// [`RegRecord::unscripted`].)
 const KNOWN_STOPS: &[KnownStop] = &[
     KnownStop {
-        // NOT-IN-TABLE-1 — an online document (an offline-issuance op on an ONLINE node: the
-        // interpreter laid nothing in its stub) whose send consumed ONLY the simulated service's
-        // queue-empty `Internal` — a stub over-call, not an answer of the tax service. Production
-        // routes the transport's `DpsError::Internal` as its own defect (fails closed:
-        // STOP_MODE). Minimal case (harness_online_seeded): `[OfflineSell]`.
-        name: "NOT-IN-TABLE-1",
-        masks: |red| {
-            matches!(
-                red,
-                Red::Stop {
-                    kind: Kind::OnlineDoc | Kind::ShiftDoc,
-                    leaves,
-                    row: 0,
-                    ..
-                } if !leaves.is_empty() && leaves.iter().all(|l| *l == Leaf::Internal)
-            )
-        },
-    },
-    KnownStop {
-        // FINDING-1 — rows 3 / 16 / 17 (`Heals`): a register's FIRST document whose send crashed or
-        // whose answer was lost while the tax service did not take it rests held for ever. The held
-        // resolver's `lastChk` finds no check at all (`ProbeOutcome::NotFound` →
-        // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the held
-        // document's predecessor opens the resend arm — a genesis document has none. Minimal case
-        // (harness_online_seeded): `[CrashSend(NotTook)]` → the lane's settle reboots → STOP_MODE
-        // over the SELL `SENDING`, for every round of the all-clear settle.
+        // FINDING-1 — a held document with no predecessor cannot be resolved (the tax service
+        // holds nothing). Rows 3 / 16 / 17 say `Heals`: a register's first document whose send
+        // crashed or whose answer was lost while the tax service did not take it rests held for
+        // ever. The held resolver keeps on `lastChk` `NotFound` (`ProbeOutcome::NotFound` →
+        // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the
+        // held document's predecessor opens a resend — a document with none never gets one. Its
+        // real-life shape: the first document of a brand-new register; common in the lanes only
+        // because the seeded fixtures start with an open shift whose open the simulated service
+        // never saw. A product fix is on the stack (the service holding nothing IS the
+        // predecessor of a document that has none): when it lands, this mask must go. Minimal
+        // case (harness_online_seeded): `[CrashSend(NotTook)]`.
         name: "FINDING-1",
         masks: |red| {
             matches!(
@@ -279,29 +267,6 @@ const KNOWN_STOPS: &[KnownStop] = &[
                     why,
                     genesis_hold: true,
                 } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
-            )
-        },
-    },
-    KnownStop {
-        // FINDING-2 — row 8 (`Never`): a DEFINITE refusal of an online SHIFT_OPEN leaves the
-        // shift row `ERROR` — production quarantines the never-opened shift on purpose
-        // (`inline.rs:435-444` `quarantine_refused_shift_open`, P1 2026-12-13: "the register is
-        // back to no active shift and can open again at once"); the node stays `ONLINE`, shift
-        // `CLOSED`. The design's `stopped` (and WORKING) count any shift row in `ERROR`, so the
-        // register reads stopped — the definition and an intended production behaviour disagree.
-        // Minimal case (harness_online_seeded): `[SellWithClosedShift,
-        // OnlineShiftOpen([Reject])]`.
-        name: "FINDING-2",
-        masks: |red| {
-            matches!(
-                red,
-                Red::Stop {
-                    kind: Kind::ShiftDoc,
-                    row: 8,
-                    mode: "ONLINE",
-                    shift: "CLOSED",
-                    ..
-                }
             )
         },
     },
@@ -359,10 +324,13 @@ fn append_to(file: &str, text: &str) {
 /// tried case — the shortest is the minimal one), a one-line panic.
 fn red(short: String, steps: &[String]) -> ! {
     let lane = with_case(|c| c.lane).unwrap_or("?");
+    let input = with_case(|c| c.input.clone())
+        .flatten()
+        .unwrap_or_else(|| "(not recorded)".to_string());
     append_to(
         "stop_oracle_failures.txt",
         &format!(
-            "=== {lane} ({} steps): {short}\n{}",
+            "=== {lane} ({} steps): {short}\n  input: {input}\n{}",
             steps.len(),
             steps
                 .iter()
@@ -405,6 +373,11 @@ pub struct RegRecord {
     /// Known stops (`KNOWN_STOPS`) S1a met on the register: such a register is not held to
     /// WORKING either (its stop is the known finding's).
     pub masked: Vec<&'static str>,
+    /// Round 2 — a step the interpreter ran with nothing scripted stopped the register: its send
+    /// consumed only the stub's queue-empty `Internal` (an offline-issuance op on an online node,
+    /// `interp::offline_sell` and its siblings lay nothing). Forced by the interpreter: the stop
+    /// is not judged and S1b is skipped for the register; counted apart.
+    pub unscripted: bool,
 }
 
 struct CaseState {
@@ -413,6 +386,8 @@ struct CaseState {
     /// Nesting of [`watch_begin`]: only the outermost step is judged (the reality lane judges its
     /// plan; the `s3_step` inside it is not a step of its own).
     depth: u32,
+    /// The case's generated input as the lane drew it (`Debug`), for the failures file.
+    input: Option<String>,
 }
 
 /// Per lane, over its cases.
@@ -422,6 +397,8 @@ struct LaneTotals {
     causes: BTreeMap<Cause, usize>,
     diverged: usize,
     forced: usize,
+    /// Cases with a register an unscripted send stopped ([`RegRecord::unscripted`]).
+    unscripted: usize,
     masked: BTreeMap<&'static str, usize>,
     rounds: Vec<usize>,
     /// Cases whose settle did not bring every owing register to WORKING (a fixed point or
@@ -456,13 +433,18 @@ impl LaneTotals {
         format!(
             "stop-oracle lane {lane}: cases {}; diverged (S1b/S2 skipped) {} ({:.1}%); \
              forced by the interpreter (S1b skipped) {} ({:.1}%); \
-             person causes [{}]; known stops {:?}; documents issued past an unresolved send {}; \
+             an unscripted send stopped a register (forced by the interpreter, not judged) {} \
+             ({:.1}%); person causes [{}]; TODAY percentages are shares of the lane's GENERATED \
+             cases, not of real life — no field rate; known stops {:?}; \
+             documents issued past an unresolved send {}; \
              settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}, not reached: {}",
             self.cases,
             self.diverged,
             pct(self.diverged),
             self.forced,
             pct(self.forced),
+            self.unscripted,
+            pct(self.unscripted),
             causes.join(", "),
             self.masked,
             self.issued_past_unresolved,
@@ -513,9 +495,20 @@ pub fn case(lane: &'static str) -> CaseGuard {
             lane,
             regs: HashMap::new(),
             depth: 0,
+            input: None,
         })
     });
     CaseGuard { lane }
+}
+
+impl CaseGuard {
+    /// Record the case's generated input (the lane's proptest values, `Debug`): a red writes it
+    /// to the failures file with the register's steps — proptest's own seed line goes to the
+    /// lane's regressions file in the worktree the run used, and the build server's runner drops
+    /// it from the output.
+    pub fn input(&self, input: String) {
+        with_case(|c| c.input = Some(input));
+    }
 }
 
 impl Drop for CaseGuard {
@@ -553,30 +546,48 @@ async fn node_of(pool: &SqlitePool, fn_id: &str) -> (String, String) {
         .expect("the register's node_state")
 }
 
-/// Design §1 — `stopped(r)`: the node `STOP_MODE` / `BLOCKED` / `CRYPTO_DEGRADED`, or a shift of
-/// the register in manual reconciliation / `ERROR`.
+/// Design §1 — `stopped(r)`: the node `STOP_MODE` / `BLOCKED` / `CRYPTO_DEGRADED`, or the
+/// register's shift stops it ([`shift_stop`]).
 pub async fn stopped(ctx: &FuzzCtx) -> bool {
-    let (mode, shift) = node_of(&ctx.pool, ctx.fn_id()).await;
-    if matches!(mode.as_str(), "STOP_MODE" | "BLOCKED" | "CRYPTO_DEGRADED")
-        || matches!(shift.as_str(), "REQUIRES_MANUAL_RECONCILIATION" | "ERROR")
-    {
-        return true;
-    }
-    let shifts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM shifts WHERE fiscal_number = ? \
-         AND state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR')",
+    let (mode, _) = node_of(&ctx.pool, ctx.fn_id()).await;
+    matches!(mode.as_str(), "STOP_MODE" | "BLOCKED" | "CRYPTO_DEGRADED")
+        || shift_stop(ctx).await.is_some()
+}
+
+/// The planner's ruling of round 2 (FINDING-2 was the definition's error): a shift in manual
+/// reconciliation or `ERROR` stops the register only when it is the register's CURRENT shift
+/// (`node_state.current_shift_id`), or — with no current shift — when production itself refuses
+/// to open a new shift because of it: its own shift-open check lets a register open from the
+/// projection `CREATED` / `CLOSED` / `ERROR` only (`inline.rs` `own_shift_lets_it_open`; the
+/// register's own detached shift does not count), so the projection in manual reconciliation
+/// refuses. A quarantined refused shift open (`ERROR`, no longer pointed to) is no stop. `Some`
+/// names the stopping shift.
+async fn shift_stop(ctx: &FuzzCtx) -> Option<String> {
+    let (current, projection): (Option<String>, String) = sqlx::query_as(
+        "SELECT (SELECT s.state FROM shifts s WHERE s.shift_id = ns.current_shift_id), \
+                ns.shift_state \
+         FROM node_state ns WHERE ns.fiscal_number = ?",
     )
     .bind(ctx.fn_id())
     .fetch_one(&ctx.pool)
     .await
-    .expect("the register's shifts");
-    shifts > 0
+    .expect("the register's current shift");
+    match current {
+        Some(state) if matches!(state.as_str(), "REQUIRES_MANUAL_RECONCILIATION" | "ERROR") => {
+            Some(format!("current shift {state} (node shift {projection})"))
+        }
+        Some(_) => None,
+        None if projection == "REQUIRES_MANUAL_RECONCILIATION" => Some(format!(
+            "no current shift, node shift {projection}: a new shift cannot be opened"
+        )),
+        None => None,
+    }
 }
 
 /// Design §1 — WORKING: node `ONLINE`; no unresolved delivery reservation; no offline session
 /// `OPENING` / `OPEN` / `DRAINING`; no document `PREPARED` / `SIGNED` / `ENCRYPTED` / `SENDING` /
-/// `SENT` / `KVT1` / `KVT2` / `ERROR_RETRYABLE` / `OFFLINE_LOCAL_ACK`; no shift in manual
-/// reconciliation or `ERROR`. `Err` names what is not.
+/// `SENT` / `KVT1` / `KVT2` / `ERROR_RETRYABLE` / `OFFLINE_LOCAL_ACK`; and (round 2) the register can
+/// work its shift: no [`shift_stop`]. `Err` names what is not.
 pub async fn working(ctx: &FuzzCtx) -> Result<(), String> {
     let (mode, shift) = node_of(&ctx.pool, ctx.fn_id()).await;
     let mut not = Vec::new();
@@ -610,16 +621,8 @@ pub async fn working(ctx: &FuzzCtx) -> Result<(), String> {
     if !docs.is_empty() {
         not.push(format!("documents (lnd, type, state) {docs:?}"));
     }
-    let shifts: Vec<(Option<i64>, String)> = sqlx::query_as(
-        "SELECT serial, state FROM shifts WHERE fiscal_number = ? \
-         AND state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR')",
-    )
-    .bind(ctx.fn_id())
-    .fetch_all(&ctx.pool)
-    .await
-    .expect("the register's shifts");
-    if !shifts.is_empty() || matches!(shift.as_str(), "REQUIRES_MANUAL_RECONCILIATION" | "ERROR") {
-        not.push(format!("shift(s) {shifts:?} (node shift {shift})"));
+    if let Some(why) = shift_stop(ctx).await {
+        not.push(why);
     }
     if not.is_empty() {
         Ok(())
@@ -820,7 +823,16 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
     let rec = record_of(&w.fn_id);
     let now_stopped = stopped(ctx).await;
     let mut note = String::new();
-    if now_stopped && !w.stopped_before {
+    let unscripted = matches!(kind, Kind::OnlineDoc | Kind::ShiftDoc)
+        && !leaves.is_empty()
+        && leaves.iter().all(|l| *l == Leaf::Internal);
+    if now_stopped && !w.stopped_before && unscripted {
+        // Round 2 (the planner's ruling on NOT-IN-TABLE-1): an op the interpreter ran with nothing
+        // scripted, whose send got only the stub's queue-empty `Internal`, is "forced by the
+        // interpreter" — not judged, the register not held to WORKING, counted on its own.
+        update_record(&w.fn_id, |r| r.unscripted = true);
+        note = " → stopped: unscripted send (forced by the interpreter, not judged)".to_string();
+    } else if now_stopped && !w.stopped_before {
         let (class, row) = classify(kind, &leaves, &rec);
         let (mode, shift) = node_of(&ctx.pool, ctx.fn_id()).await;
         match class {
@@ -927,9 +939,10 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
             "{op_label} consumed {leaves:?} → {mode_after}/{shift_after}{note}"
         ));
     });
-    // S2, per step: while the case's simulated service mirrors the chain.
+    // S2, per step, BOTH directions (round 2: "counted delivered, the service does not hold it"
+    // is named at the step that made it): while the case's simulated service mirrors the chain.
     if !diverged(ctx) {
-        if let Err(e) = check_service_holds_issued(ctx, false).await {
+        if let Err(e) = check_service_holds_issued(ctx, true).await {
             red(
                 format!("S2 after {op_label} on register {}: {e}", ctx.fn_id()),
                 &record_of(ctx.fn_id()).history,
@@ -1085,6 +1098,9 @@ const TAX_SERVICE_ID: &str = "DPS-FN-ONLINE-1";
 /// return-online probe and the convergence tick every 60 s by default — `config::SupervisorCfg`,
 /// `OfflineCfg`; the held probe every 60 s, every 10 s while stopped).
 pub const ROUND_SECS: i64 = 60;
+
+/// [`ROUND_SECS`] as a duration.
+const ROUND: std::time::Duration = std::time::Duration::from_secs(ROUND_SECS as u64);
 
 /// Design §1 — at most this many rounds.
 pub const MAX_ROUNDS: usize = 90;
@@ -1436,14 +1452,15 @@ pub struct AllClear {
 }
 
 /// The all-clear settle over the case's registers `(ctx, the model's shift open)`, `owes(fn)` =
-/// the register must end WORKING. Rounds of [`ROUND_SECS`]: the case's clock moves on, then the
-/// supervisor's return-online probe, its scheduled drain (each register whose back-off, kept on
-/// the case's clock, is over — the App keeps it on the wall clock, which the case cannot move, so
-/// it is read after each tick and forgotten when the case's clock says it has passed), its held
-/// probe (one pass: every register asked — the loop asks a stopped one every 10 s, the others
-/// every minute, a failed probe or a refused resend of a register not stopped after 5 min;
-/// asking once a round is never faster than it for the stopped and the minute), its
-/// online-convergence tick. Stops as soon as every owing register is WORKING.
+/// the register must end WORKING. Rounds of [`ROUND_SECS`]: the case's clock moves on, and so do
+/// the times the loops keep on the wall clock — every register's drain back-off
+/// (`App::advance_drain_backoff_for_testing`, the held count kept) and the wire log's start times
+/// the resend's minimum gap reads; then the supervisor's return-online probe (it leaves alone a
+/// register whose drain is not due, `App::drain_due`), its scheduled drain (production's own
+/// back-off gate decides who is due), its held probe (one pass: every register asked — the loop
+/// asks a stopped one every 10 s, the others every minute, a failed probe or a refused resend of a
+/// register not stopped after 5 min; asking once a round is never faster than it for the stopped
+/// and the minute), its online-convergence tick. Stops as soon as every owing register is WORKING.
 pub async fn all_clear_settle(
     regs: &[(&FuzzCtx, bool)],
     book: Option<&SignatureBook>,
@@ -1455,8 +1472,6 @@ pub async fn all_clear_settle(
     let app = &ctx0.app;
     let fns: Vec<String> = regs.iter().map(|(c, _)| c.fn_id().to_string()).collect();
     let mut registry: Option<BindingsRegistry> = None;
-    let mut drain_due: HashMap<String, i64> = HashMap::new();
-    let mut sim: i64 = 0;
     let mut rounds = 0;
     let mut last_seen = String::new();
     let mut unchanged = 0usize;
@@ -1484,8 +1499,14 @@ pub async fn all_clear_settle(
             unchanged = 0;
             last_seen = seen;
         }
-        if unchanged >= STABLE_ROUNDS && drain_due.values().all(|due| sim >= *due) {
-            break false;
+        if unchanged >= STABLE_ROUNDS {
+            let mut every_drain_due = true;
+            for f in &fns {
+                every_drain_due &= app.drain_due(f).await;
+            }
+            if every_drain_due {
+                break false;
+            }
         }
         if registry.is_none() {
             registry = Some(settle_registry(regs, book, &refused).await);
@@ -1493,26 +1514,12 @@ pub async fn all_clear_settle(
         let reg = registry.as_ref().expect("built");
         rounds += 1;
         ctx0.advance_clock(ROUND_SECS);
-        sim += ROUND_SECS;
         time_passes_for_the_wire_log(&ctx0.pool, ROUND_SECS).await;
+        for f in &fns {
+            app.advance_drain_backoff_for_testing(f, ROUND).await;
+        }
         probe_tick_for_testing(app, reg, &fns).await;
-        let due: Vec<String> = fns
-            .iter()
-            .filter(|f| sim >= drain_due.get(*f).copied().unwrap_or(0))
-            .cloned()
-            .collect();
-        for f in &due {
-            app.forget_drain_backoff(f).await;
-        }
-        drain_tick_for_testing(app, reg, &due).await;
-        for f in &due {
-            let wait = app
-                .drain_backoff_remaining_for_testing(f)
-                .await
-                .map(|d| d.as_secs_f64().ceil() as i64)
-                .unwrap_or(0);
-            drain_due.insert(f.clone(), sim + wait);
-        }
+        drain_tick_for_testing(app, reg, &fns).await;
         HeldProbeLoopForTesting::default()
             .tick(app, reg, &fns)
             .await;
@@ -1557,9 +1564,12 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         !diverged_regs.contains(fn_id)
             && records
                 .get(fn_id)
-                .is_none_or(|r| r.causes.is_empty() && !r.forced && r.masked.is_empty())
+                .is_none_or(|r| {
+                    r.causes.is_empty() && !r.forced && !r.unscripted && r.masked.is_empty()
+                })
     };
     let forced = records.values().any(|r| r.forced);
+    let unscripted = records.values().any(|r| r.unscripted);
     let settle = Box::pin(all_clear_settle(regs, book, &owes)).await;
     // Row 11 (row 25: "a refusal the reality lane's server model PREDICTS for a drained document")
     // — the simulated service's OWN enabled rules refused a document the settle delivered (the
@@ -1616,6 +1626,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         if diverged_regs.contains(fn_id)
             || !rec.causes.is_empty()
             || rec.forced
+            || rec.unscripted
             || !rec.masked.is_empty()
         {
             continue;
@@ -1655,6 +1666,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         if forced {
             t.forced += 1;
         }
+        if unscripted {
+            t.unscripted += 1;
+        }
         if settle.reached {
             t.rounds.push(settle.rounds);
         } else {
@@ -1670,7 +1684,7 @@ mod directed {
     use super::*;
     use crate::interp;
     use crate::op::DpsScript;
-    use prro::db::models::enums::{DocState, NodeMode};
+    use prro::db::models::enums::{DocState, NodeMode, ShiftState};
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -1802,6 +1816,71 @@ mod directed {
             let _ = interp::run_op(&mut ctx, &op).await;
             watch_end(watch, &ctx, Step::S3(&step)).await;
             assert!(!stopped(&ctx).await, "a refused sale stops nothing");
+        });
+    }
+
+    /// Round 2 (FINDING-2 was the definition's error): a refused online shift open leaves the
+    /// register able to work — the quarantined `ERROR` shift is no longer its current shift, S1a
+    /// sees no stop, and the next shift open is accepted.
+    #[test]
+    fn a_refused_shift_open_leaves_a_register_that_opens_again() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            for op in [
+                Op::SellWithClosedShift,
+                Op::OnlineShiftOpen(DpsScript::send_then_reject()),
+            ] {
+                let step = S3Op::Core(op.clone());
+                let watch = watch_begin(&ctx).await;
+                let _ = interp::run_op(&mut ctx, &op).await;
+                watch_end(watch, &ctx, Step::S3(&step)).await;
+            }
+            assert_eq!(
+                ctx.count_doc_type("SHIFT_OPEN").await,
+                1,
+                "fixture: the refused open minted its document"
+            );
+            assert!(!stopped(&ctx).await, "a quarantined open stops nothing");
+            let _ = interp::run_op(&mut ctx, &Op::OnlineShiftOpen(DpsScript::ack_path())).await;
+            assert_eq!(
+                ctx.read_shift_state().await,
+                ShiftState::Opened,
+                "the next shift open is accepted"
+            );
+            assert_eq!(ctx.count_doc_type("SHIFT_OPEN").await, 2);
+            working(&ctx).await.expect("the register works");
+        });
+    }
+
+    /// Round 2 — S2's own teeth in the direction "counted delivered, the service does not hold
+    /// it": the simulated service answers a success for one online sale and records nothing of
+    /// it (`PeerLedger::forget_next_acceptance`, a planted fault production and the realistic
+    /// service never make — built with the scripted service only); the ledger counts the sale
+    /// `ACK`, the case still mirrors the chain, and S2 names it AT THAT STEP.
+    #[test]
+    #[should_panic(expected = "and the tax service does not hold it")]
+    fn s2_names_at_its_step_a_sale_counted_delivered_the_service_does_not_hold() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            let first = Op::OnlineSell(DpsScript::ack_path());
+            let step = S3Op::Core(first.clone());
+            let watch = watch_begin(&ctx).await;
+            let _ = interp::run_op(&mut ctx, &first).await;
+            watch_end(watch, &ctx, Step::S3(&step)).await;
+            PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+                .expect("the register's simulated tax service")
+                .forget_next_acceptance();
+            let watch = watch_begin(&ctx).await;
+            let _ = interp::run_op(&mut ctx, &first).await;
+            assert_eq!(
+                ctx.read_ledger().await.get(&2),
+                Some(&DocState::Ack),
+                "fixture: counted delivered"
+            );
+            assert!(ctx.peer_diverged().is_none(), "fixture: still mirroring");
+            watch_end(watch, &ctx, Step::S3(&step)).await;
         });
     }
 

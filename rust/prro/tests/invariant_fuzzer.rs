@@ -8296,6 +8296,7 @@ proptest! {
     #[test]
     fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, false, false, lifted);
     }
 
@@ -8304,6 +8305,7 @@ proptest! {
     #[test]
     fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_offline_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, true, false, lifted);
     }
 
@@ -8318,6 +8320,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_carry_seeded");
+        _case.input(format!("ops = {ops:?}, offline = {offline}, lifted = {lifted:?}"));
         drive_in_regime(&ops, offline, true, lifted);
     }
 }
@@ -8342,6 +8345,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, false, lifted);
     }
 
@@ -8353,6 +8357,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_mixed_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, true, lifted);
     }
 }
@@ -8480,6 +8485,7 @@ proptest! {
     #[test]
     fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_slice3");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         drive_s3_in_regime(case.0, &case.1, lifted);
     }
 }
@@ -8502,6 +8508,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_slice3_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
     }
 }
@@ -12069,6 +12076,7 @@ proptest! {
     #[test]
     fn harness_reality(case in reality::case(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_reality");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
     }
 }

@@ -1260,25 +1260,6 @@ impl App {
         .is_none()
     }
 
-    /// For integration tests: how long `fiscal_number`'s scheduled drain still waits out its
-    /// back-off (`None`: it is eligible now). The back-off runs on the wall clock
-    /// (`std::time::Instant`), which a test case's own clock cannot move; a harness that keeps the
-    /// loops' schedule on the case's clock reads the window here and forgets it
-    /// ([`Self::forget_drain_backoff`]) once the case's clock says it has passed. Read-only.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn drain_backoff_remaining_for_testing(
-        &self,
-        fiscal_number: &str,
-    ) -> Option<std::time::Duration> {
-        let map = self.inner.backoff_state.lock().await;
-        crate::services::offline_sync::backoff::check_eligibility(
-            &map,
-            fiscal_number,
-            std::time::Instant::now(),
-        )
-        .map(|until| until.saturating_duration_since(std::time::Instant::now()))
-    }
-
     /// T3 (RULING 3.4) — the UNCONDITIONAL shift-limit auto-Z for one FN.
     ///
     /// Reads the 24h shift budget against the injected `clock` (the SAME seam the
