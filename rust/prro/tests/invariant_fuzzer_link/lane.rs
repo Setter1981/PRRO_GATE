@@ -282,9 +282,10 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    the INV-21 guards, ConvertError::CashInsufficient) when the drawer has moved \
                    since (seen: no shift open any more), instead of being answered from the \
                    ledger with the document it made",
-        condition: "a replay of a request answered done, of command RETURN / SERVICE_OUT / \
-                    CASH_ADVANCE_EPZ, answered CASH_INSUFFICIENT or CASH_INSUFFICIENT_IN_LEASE",
-        admitted: "P3 for that replay only (the witness keeps the request done)",
+        condition: "a replay of a request of command RETURN / SERVICE_OUT / CASH_ADVANCE_EPZ whose \
+                    own document is issued (answered done, or not answered and issued since), \
+                    answered CASH_INSUFFICIENT or CASH_INSUFFICIENT_IN_LEASE",
+        admitted: "P3 for that replay only (the witness keeps what it had)",
         still_demanded: "everything else; P2's end holds the document at the server once",
     },
 ];
@@ -965,6 +966,23 @@ impl Case {
         if let Some(finding) = self.p3_answer_is_the_truth(idx, Some(&ans)).await {
             self.findings.insert(finding);
             self.note(format!("{finding}: the replay of r{reg} {command} answered {ans:?}"));
+            // FINDING-4 masks the replay's answer, not the truth: the request's document is
+            // issued, and P2's end holds it at the server once.
+            if !matches!(before, Ans::Done { .. }) {
+                let fn_id = self.lane.registers[reg].fn_id.clone();
+                let idem = self.w.reqs[idx].idem.clone();
+                if let Some((doc, _, _)) = documents_of(self.lane.db(), &fn_id, &idem)
+                    .await
+                    .into_iter()
+                    .find(|d| d.2)
+                {
+                    self.w.reqs[idx].ans = Ans::Done {
+                        doc,
+                        offline: false,
+                    };
+                }
+            }
+            return;
         }
         let new = match (&before, &ans) {
             (_, Ans::NoAnswer) => before.clone(),
@@ -1182,6 +1200,9 @@ impl Case {
         let now = replayed.unwrap_or(&req.ans);
         if let Ans::Refused(code) = now {
             if replayed.is_none() || !matches!(req.ans, Ans::Done { .. }) {
+                if !issued.is_empty() && replayed.is_some() && replay_refused_by_cash_floor(req.command, now) {
+                    return Some("FINDING-4");
+                }
                 if !issued.is_empty() {
                     self.fail(
                         "P3 (an answer is the truth)",
