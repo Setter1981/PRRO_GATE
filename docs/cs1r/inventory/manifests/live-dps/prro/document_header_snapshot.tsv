@@ -1,0 +1,4 @@
+live-dps	prro	prro::document_header_snapshot	a_document_keeps_the_tax_letters_it_was_issued_under	false
+live-dps	prro	prro::document_header_snapshot	a_document_without_its_own_header_is_refused_and_seen	false
+live-dps	prro	prro::document_header_snapshot	every_document_names_a_header_of_its_own_register	false
+live-dps	prro	prro::document_header_snapshot	never_left::the_reissue_of_a_send_that_never_left_keeps_its_header_and_letters	false

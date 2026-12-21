@@ -1518,6 +1518,17 @@ pub async fn check_mirrors(pool: &SqlitePool) -> Result<(), Divergence> {
             "invariant_scan (Mirror-1 / Mirror-3 / chain / check-6d): {violations:?}"
         )));
     }
+    // HS-1 (migration 056) — every document the fuzzer's write path minted names its header.
+    // Outside `scan` (frozen synthetic-ledger tests mint rows without one); here every document
+    // comes from the production mint sites.
+    let headerless = prro::db::invariant_scan::documents_without_header_snapshot(pool)
+        .await
+        .map_err(|e| Divergence(format!("header snapshot query failed: {e}")))?;
+    if !headerless.is_empty() {
+        return Err(Divergence(format!(
+            "HS-1: documents without a header snapshot: {headerless:?}"
+        )));
+    }
 
     // Mirror-2 — the active (OPEN / DRAINING) session PER FN (the cohort the
     // drain scopes to; mirrors `current_open_or_draining_session`).

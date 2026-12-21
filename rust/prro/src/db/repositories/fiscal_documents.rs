@@ -2232,14 +2232,35 @@ pub async fn exists_terminal_by_request_id_tx(
 /// audit append all run on the same connection inside the same
 /// BEGIN IMMEDIATE transaction.
 pub async fn insert_prepared_tx(tx: &mut WriteTxConn<'_>, n: &NewDocument) -> sqlx::Result<()> {
+    insert_prepared_row_tx(tx, n, None).await
+}
+
+/// The PRODUCTION mint: [`insert_prepared_tx`]'s row, naming the header it is issued under
+/// (`header_snapshot_id`, migration 056 — the id `document_header_snapshots::
+/// pin_for_new_document_tx` returned in this same transaction). Both places that mint a
+/// document row call this one (`stage_acquire`, the drain's offline-session END); the plain
+/// [`insert_prepared_tx`] / [`insert_prepared`] stay for fixtures.
+pub async fn insert_prepared_with_header_tx(
+    tx: &mut WriteTxConn<'_>,
+    n: &NewDocument,
+    header_snapshot_id: i64,
+) -> sqlx::Result<()> {
+    insert_prepared_row_tx(tx, n, Some(header_snapshot_id)).await
+}
+
+async fn insert_prepared_row_tx(
+    tx: &mut WriteTxConn<'_>,
+    n: &NewDocument,
+    header_snapshot_id: Option<i64>,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"INSERT INTO fiscal_documents (
              document_id, request_id, fiscal_number, shift_id, offline_session_id,
              lnd, doc_type, state, backend_profile_id, transport_profile_id,
              fs_mode, business_ts, total_sum_kop, payload_json,
              payload_sha256_canonical, source_sha256, unsigned_xml_sha256, previous_hash,
-             signed_by_cashier_id, signing_config_snapshot_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+             signed_by_cashier_id, signing_config_snapshot_id, header_snapshot_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(DbDocumentId(n.document_id))
     .bind(DbRequestId(n.request_id))
@@ -2260,6 +2281,7 @@ pub async fn insert_prepared_tx(tx: &mut WriteTxConn<'_>, n: &NewDocument) -> sq
     .bind(n.previous_hash.as_ref().map(|b| &b[..]))
     .bind(n.signed_by_cashier_id.as_ref().map(|c| c.as_str()))
     .bind(n.signing_config_snapshot_id)
+    .bind(header_snapshot_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
