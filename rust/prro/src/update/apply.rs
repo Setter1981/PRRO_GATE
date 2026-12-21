@@ -683,7 +683,7 @@ async fn install_locked(
     if opts.interrupt_after == Some(Step::MovedCurrent) {
         return InstallOutcome::Interrupted(Step::MovedCurrent);
     }
-    if let Err(e) = std::fs::rename(&incoming, &layout.exe) {
+    if let Err(e) = rename_patiently(&incoming, &layout.exe) {
         // Put the current program back where it was (Windows renamed it away).
         undo_keep_previous(layout);
         let _ = std::fs::remove_file(&incoming);
@@ -726,6 +726,75 @@ fn make_executable(p: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_: &Path) {}
 
+/// How many times [`rename_patiently`] tries a rename while the file is held, and the pause
+/// between two tries: some 5 s in all (19 pauses of 250 ms). On Windows a program just written
+/// or just started is routinely held for a moment by another process without delete sharing —
+/// the antivirus looking at it, a process that ended milliseconds ago still being torn down —
+/// and a rename of it fails with an error that passes by itself; one attempt left a rollback
+/// half done and the gateway down (`PRRO_GATE-rib`). Long enough for such a hold to pass,
+/// short enough that a file held for good fails as it did, only a few seconds later.
+const RENAME_ATTEMPTS: u32 = 20;
+const RENAME_PAUSE: Duration = Duration::from_millis(250);
+
+/// The Windows error codes of a file another process holds for a moment: 32 (sharing
+/// violation), 33 (lock violation), 5 (access denied — what a rename over a just-released
+/// program image often returns). A pure list, compiled and tested on every system.
+fn is_held_file_code(code: i32) -> bool {
+    matches!(code, 32 | 33 | 5)
+}
+
+/// Is `e` a file held for a moment, on a system where files are held that way (`windows`)?
+/// Elsewhere nothing is ever "held" (the same numbers are other errors there), so
+/// [`rename_patiently`] is exactly one rename.
+fn is_held_file(windows: bool, e: &std::io::Error) -> bool {
+    windows && e.raw_os_error().is_some_and(is_held_file_code)
+}
+
+/// `std::fs::rename`, tried again while the file is held for a moment (Windows; up to
+/// [`RENAME_ATTEMPTS`] tries, [`RENAME_PAUSE`] apart); any other error is returned at once, and
+/// when the tries run out the last error is returned unchanged. Blocking: it runs in the
+/// install (after the service stopped serving) and in the start's rollback (before anything
+/// binds), never while a request is served.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_patiently_with(
+        from,
+        to,
+        || std::fs::rename(from, to),
+        |e| is_held_file(cfg!(windows), e),
+        std::thread::sleep,
+    )
+}
+
+/// [`rename_patiently`] with the rename, the "held" predicate and the pause given (so the
+/// tests drive it on any system). `from` and `to` name the files in the log.
+fn rename_patiently_with(
+    from: &Path,
+    to: &Path,
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    is_held: impl Fn(&std::io::Error) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < RENAME_ATTEMPTS && is_held(&e) => {
+                tracing::warn!(
+                    target: "prro::update",
+                    from = %from.display(),
+                    to = %to.display(),
+                    attempt,
+                    error = %e,
+                    "the file is held by another process; the rename is tried again"
+                );
+                pause(RENAME_PAUSE);
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Keep the current program as `.previous` — Unix: a hard link (the rename that follows
 /// replaces the current name atomically, so the program's name never disappears);
 /// elsewhere: a rename (Windows cannot overwrite a running program, only rename it).
@@ -744,7 +813,7 @@ fn keep_current_as_previous(layout: &Layout) -> std::io::Result<()> {
         }
     }
     #[cfg(not(unix))]
-    std::fs::rename(&layout.exe, &previous)?;
+    rename_patiently(&layout.exe, &previous)?;
     state::sync_dir_of(&previous);
     Ok(())
 }
@@ -755,7 +824,7 @@ fn keep_current_as_previous(layout: &Layout) -> std::io::Result<()> {
 fn undo_keep_previous(layout: &Layout) {
     #[cfg(not(unix))]
     if !layout.exe.exists() {
-        let _ = std::fs::rename(layout.previous(), &layout.exe);
+        let _ = rename_patiently(&layout.previous(), &layout.exe);
     }
     #[cfg(unix)]
     {
@@ -1499,10 +1568,10 @@ fn put_previous_back(layout: &Layout) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         if layout.exe.exists() {
-            std::fs::rename(&layout.exe, &failed)?;
+            rename_patiently(&layout.exe, &failed)?;
         }
     }
-    std::fs::rename(layout.previous(), &layout.exe)?;
+    rename_patiently(&layout.previous(), &layout.exe)?;
     state::sync_dir_of(&layout.exe);
     Ok(())
 }
@@ -1785,5 +1854,166 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         assert_eq!(confirm(&l, &pool).await, Ok(true));
         assert_eq!(left(&l).len(), 6, "{:?}", left(&l));
+    }
+
+    /// The error the rename tests call "held" (their own predicate, [`held_in_test`]), naming
+    /// the try that got it.
+    fn held(attempt: u32) -> std::io::Error {
+        std::io::Error::other(format!("held at try {attempt}"))
+    }
+
+    fn held_in_test(e: &std::io::Error) -> bool {
+        e.to_string().starts_with("held at try ")
+    }
+
+    /// Held twice, then free: done at the third try, after two pauses.
+    #[test]
+    fn a_rename_held_for_a_moment_is_tried_again_until_it_passes() {
+        let (mut calls, mut pauses) = (0u32, Vec::new());
+        let done = rename_patiently_with(
+            Path::new("prro.exe"),
+            Path::new("prro.exe.failed"),
+            || {
+                calls += 1;
+                if calls <= 2 {
+                    Err(held(calls))
+                } else {
+                    Ok(())
+                }
+            },
+            held_in_test,
+            |d| pauses.push(d),
+        );
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(calls, 3);
+        assert_eq!(pauses, vec![RENAME_PAUSE; 2]);
+    }
+
+    /// Held for good: exactly [`RENAME_ATTEMPTS`] tries, and the LAST error comes back
+    /// unchanged — after some 5 s of pauses in all. The fake PANICS past its own bound: a core
+    /// that would never stop trying — whatever the error — ends the test at once, instead of
+    /// filling the memory with recorded pauses (which killed the mutation check's machine).
+    #[test]
+    fn a_rename_held_for_good_fails_with_its_last_error_after_the_bounded_tries() {
+        let bound = RENAME_ATTEMPTS + 5;
+        let (mut calls, mut pauses) = (0u32, Vec::new());
+        let e = rename_patiently_with(
+            Path::new("prro.exe.previous"),
+            Path::new("prro.exe"),
+            || {
+                calls += 1;
+                assert!(calls <= bound, "the rename is tried without end");
+                Err(held(calls))
+            },
+            held_in_test,
+            |d| pauses.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), format!("held at try {RENAME_ATTEMPTS}"));
+        assert_eq!(calls, RENAME_ATTEMPTS);
+        assert_eq!(pauses, vec![RENAME_PAUSE; RENAME_ATTEMPTS as usize - 1]);
+        let waited: Duration = pauses.iter().sum();
+        assert!(
+            waited > Duration::from_secs(4) && waited <= Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+
+    /// Any other error — not there, a code that means nothing here — is returned at once: one
+    /// try, no pause. Through the predicate the real rename uses, as on Windows and as on this
+    /// system.
+    #[test]
+    fn a_rename_that_fails_otherwise_fails_at_once() {
+        type MakeError = fn() -> std::io::Error;
+        let others: [(&str, MakeError); 3] = [
+            ("not found", || std::io::ErrorKind::NotFound.into()),
+            ("a made-up code", || {
+                std::io::Error::from_raw_os_error(98_765)
+            }),
+            ("no code", || std::io::Error::other("refused")),
+        ];
+        for windows in [true, false, cfg!(windows)] {
+            for (what, error) in others {
+                let (mut calls, mut pauses) = (0u32, 0u32);
+                let e = rename_patiently_with(
+                    Path::new("prro.new.exe"),
+                    Path::new("prro.exe"),
+                    || {
+                        calls += 1;
+                        // A core that tries again whatever the error must end the test at once.
+                        assert!(calls <= RENAME_ATTEMPTS + 5, "tried without end: {what}");
+                        Err(error())
+                    },
+                    |e| is_held_file(windows, e),
+                    |_| pauses += 1,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    e.to_string(),
+                    error().to_string(),
+                    "{what}, windows {windows}"
+                );
+                assert_eq!((calls, pauses), (1, 0), "{what}, windows {windows}");
+            }
+        }
+    }
+
+    /// A rename that passes at its first try: one try, no pause.
+    #[test]
+    fn a_rename_that_passes_at_once_is_done_at_once() {
+        let (mut calls, mut pauses) = (0u32, 0u32);
+        let done = rename_patiently_with(
+            Path::new("prro.new.exe"),
+            Path::new("prro.exe"),
+            || {
+                calls += 1;
+                Ok(())
+            },
+            held_in_test,
+            |_| pauses += 1,
+        );
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!((calls, pauses), (1, 0));
+    }
+
+    /// Held are exactly the Windows codes 32, 33 and 5 — and only on Windows: on another
+    /// system the same numbers are other errors, and nothing is held.
+    #[test]
+    fn only_the_windows_held_file_codes_are_held_and_only_on_windows() {
+        for code in [32, 33, 5] {
+            assert!(is_held_file_code(code), "{code}");
+            let e = std::io::Error::from_raw_os_error(code);
+            assert!(is_held_file(true, &e), "{code}");
+            assert!(!is_held_file(false, &e), "{code}");
+        }
+        for code in [0, 2, 4, 6, 13, 31, 34, 98_765, -1] {
+            assert!(!is_held_file_code(code), "{code}");
+            assert!(
+                !is_held_file(true, &std::io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        assert!(!is_held_file(true, &std::io::Error::other("no code")));
+    }
+
+    /// The real helper on this system: an ordinary rename moves the file; a rename of a file
+    /// that is not there fails at once (no waiting out the tries) and leaves the target as it
+    /// is.
+    #[test]
+    fn the_real_rename_moves_a_file_and_fails_at_once_on_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("prro.exe.previous");
+        let to = dir.path().join("prro.exe");
+        std::fs::write(&from, b"the old program").unwrap();
+        rename_patiently(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"the old program");
+
+        let started = Instant::now();
+        let e = rename_patiently(&from, &to).unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"the old program");
     }
 }
