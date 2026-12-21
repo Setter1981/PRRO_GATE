@@ -129,7 +129,9 @@ impl Drop for Selected {
     fn drop(&mut self) {
         // SAFETY: `old` is the object `dc` had before; the context is alive (it is dropped
         // after this guard).
-        unsafe { SelectObject(self.dc, self.old) };
+        if self.dc.is_null() {
+            unsafe { SelectObject(self.dc, self.old) };
+        }
     }
 }
 
