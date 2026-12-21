@@ -240,8 +240,29 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
 
 /// `KNOWN_STOPS` — findings (production contradicting a row of the table), each masked under its
 /// NARROWEST condition so the suite stays green while the finding is open. Every entry is a
-/// finding of the report.
-const KNOWN_STOPS: &[KnownStop] = &[KnownStop {
+/// finding of the report. A `NOT-IN-TABLE-n` entry masks a red of a step or leaf the table does
+/// not name (design §2: classified `Never`, reported, the planner adds the row).
+const KNOWN_STOPS: &[KnownStop] = &[
+    KnownStop {
+        // NOT-IN-TABLE-1 — an online document (an offline-issuance op on an ONLINE node: the
+        // interpreter laid nothing in its stub) whose send consumed ONLY the simulated service's
+        // queue-empty `Internal` — a stub over-call, not an answer of the tax service. Production
+        // routes the transport's `DpsError::Internal` as its own defect (fails closed:
+        // STOP_MODE). Minimal case (harness_online_seeded): `[OfflineSell]`.
+        name: "NOT-IN-TABLE-1",
+        masks: |red| {
+            matches!(
+                red,
+                Red::Stop {
+                    kind: Kind::OnlineDoc | Kind::ShiftDoc,
+                    leaves,
+                    row: 0,
+                    ..
+                } if !leaves.is_empty() && leaves.iter().all(|l| *l == Leaf::Internal)
+            )
+        },
+    },
+    KnownStop {
     // FINDING-1 — rows 3 / 16 / 17 (`Heals`): a register's FIRST document whose send crashed or
     // whose answer was lost while the tax service did not take it rests held for ever. The held
     // resolver's `lastChk` finds no check at all (`ProbeOutcome::NotFound` →
@@ -260,7 +281,8 @@ const KNOWN_STOPS: &[KnownStop] = &[KnownStop {
             } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
         )
     },
-}];
+    },
+];
 
 /// One masked finding: its name and the condition it masks (an S1a red: the step's kind, leaves
 /// and row; an S1b red: the register's record and what is not WORKING).
@@ -354,6 +376,9 @@ pub struct RegRecord {
     /// forced-mode artifact (`TerminalVerdict::ArtifactNoResend`). S1b cannot hold production to
     /// a state it never made: skipped for the register, and counted.
     pub forced: bool,
+    /// Known stops (`KNOWN_STOPS`) S1a met on the register: such a register is not held to
+    /// WORKING either (its stop is the known finding's).
+    pub masked: Vec<&'static str>,
 }
 
 struct CaseState {
@@ -682,6 +707,21 @@ fn kind_of_op(op: &Op, online: bool) -> (Kind, Vec<WireResponse>, Layout) {
         Op::PaidSell(_) | Op::PaidReturn(_) | Op::L5Probe(_) if online => {
             (Kind::OnlineDoc, ack, Layout::Plain)
         }
+        // An offline issuance on an ONLINE node is an online document: the interpreter runs it
+        // through the write path with a stub it laid nothing in (`interp::offline_sell`: "the
+        // offline branch never touches the wire"), so its send consumes the stub's `Internal`.
+        Op::OfflineSell
+        | Op::OfflineReturn
+        | Op::OfflineServiceIn
+        | Op::OfflineServiceOut
+        | Op::OfflineEpz
+            if online =>
+        {
+            (Kind::OnlineDoc, Vec::new(), Layout::Plain)
+        }
+        Op::OfflineShiftOpen | Op::OfflineZReport if online => {
+            (Kind::ShiftDoc, Vec::new(), Layout::Plain)
+        }
         Op::OnlineShiftOpen(s) | Op::OnlineZReport(s) => (Kind::ShiftDoc, s.0.clone(), Layout::Plain),
         Op::AutoZTick if online => (Kind::ShiftDoc, ack, Layout::Plain),
         Op::Drain(s) | Op::GoOnline(s) => (Kind::Delivery, s.0.clone(), Layout::Drain),
@@ -771,6 +811,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                 };
                 match known_stop(&seen) {
                     Some(name) => {
+                        update_record(&w.fn_id, |r| r.masked.push(name));
                         note = format!(" → stopped: masked {name}");
                         if let Some(lane) = with_case(|c| c.lane) {
                             with_totals(lane, |t| *t.masked.entry(name).or_default() += 1);
@@ -1435,7 +1476,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         !diverged_regs.contains(fn_id)
             && records
                 .get(fn_id)
-                .is_none_or(|r| r.causes.is_empty() && !r.forced)
+                .is_none_or(|r| r.causes.is_empty() && !r.forced && r.masked.is_empty())
     };
     let forced = records.values().any(|r| r.forced);
     let settle = Box::pin(all_clear_settle(regs, book, &owes)).await;
@@ -1457,7 +1498,11 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     for (ctx, _) in regs {
         let fn_id = ctx.fn_id();
         let rec = record_of(fn_id);
-        if diverged_regs.contains(fn_id) || !rec.causes.is_empty() || rec.forced {
+        if diverged_regs.contains(fn_id)
+            || !rec.causes.is_empty()
+            || rec.forced
+            || !rec.masked.is_empty()
+        {
             continue;
         }
         if let Err(why) = working(ctx).await {
