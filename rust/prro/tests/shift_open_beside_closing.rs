@@ -740,7 +740,8 @@ async fn with_the_seam_open_too_few_codes_refuse_the_detaching_open_until_codes_
 /// CARRY (operator's decision 1): the new shift opens with the drawer of the shift closing in
 /// the drain — a service cash-in, a cash sale and a service cash-out in it, so the drawer is
 /// neither 0 nor its opening — the very number the drain's close of that shift stores as its
-/// closing drawer (slice 1's detached edge 13, called here directly).
+/// closing drawer (slice 1's detached edge 13, called here directly). The oracle reports nothing
+/// TODAY, with the shift detached and after it is closed (pinned for slices 4 / 5).
 #[tokio::test]
 async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_shifts_drawer() {
     let g = gateway(Seam::Open, true).await;
@@ -770,11 +771,10 @@ async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_sh
         "the closing shift's drawer"
     );
     assert_ne!(opening, first_opening);
+    // What the oracle says TODAY of a CARRY register with a detached shift (slices 4 / 5 own
+    // the oracle and its opening-anchor reader): nothing.
     let scan = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!("TRACE carry scan: {} finding(s)", scan.len());
-    for finding in &scan {
-        trace("carry", &format!("{finding:?}"));
-    }
+    assert!(scan.is_empty(), "TODAY's oracle: {scan:?}");
 
     // The drain's close of shift 1 (slice 3) stores its closing drawer with slice 1's detached
     // edge 13 — the same number.
@@ -795,13 +795,10 @@ async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_sh
     assert!(matches!(moved, TransitionOutcome::Applied), "{moved:?}");
     assert_eq!(row_of(pool, first).await.1, opening, "the same drawer");
     let closed = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!(
-        "TRACE carry scan, shift 1 closed: {} finding(s)",
-        closed.len()
+    assert!(
+        closed.is_empty(),
+        "TODAY's oracle, shift 1 closed: {closed:?}"
     );
-    for finding in &closed {
-        trace("carry closed", &format!("{finding:?}"));
-    }
 }
 
 /// RESET (the default): the new shift opens with nothing, whatever the closing shift's drawer.
