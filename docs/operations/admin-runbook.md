@@ -778,8 +778,11 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
     have moved it; witness `T112_CONFIRMED_LATE` in `chain_seed_transitions`), journal
     `OFFLINE_CODES_REQUEST_CLEARED` with `"outcome": "processed"` (Info). No codes arrived with it:
     the next request brings them (the tax service hands out its whole unused stock again);
-  - it is what the register's chain ended with → `OFFLINE_CODES_REQUEST_CLEARED`,
-    `"outcome": "not_processed"`; nothing else changes;
+  - it is what the register's chain ended with → only once the held resolver's resend gap
+    (`HELD_RESEND_MIN_GAP_SECS`: the longest request deadline + 1 minute) has passed since the loss
+    is that proof: `OFFLINE_CODES_REQUEST_CLEARED`, `"outcome": "not_processed"`, nothing else
+    changes. Earlier the tax service may still be processing the request, so nothing is written and
+    the request waits for its check (the question right after the loss is always inside the gap);
   - no answer, or anything else → nothing is written and the request WAITS FOR ITS CHECK: the
     register's status says `CODES_REQUEST_PENDING_CHECK` («очікує перевірки»);
 - a restart while it waits: the start's tip guard asks the tax service's latest check anyway, and

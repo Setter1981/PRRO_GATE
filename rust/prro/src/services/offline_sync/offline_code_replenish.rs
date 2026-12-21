@@ -23,9 +23,10 @@
 //!    `OFFLINE_CODES_REQUEST_AMBIGUOUS` row records the request's hash and the seed it was
 //!    built on, and the SAME call asks the tax service's latest check (`lastChk`) once —
 //!    [`clear_ambiguity`]'s rule: the request itself → the seed advances to its hash
-//!    (witness `T112_CONFIRMED_LATE`, no codes); the seed it was built on → nothing moved;
-//!    anything else, or no answer → the ambiguity stays OUTSTANDING
-//!    ([`outstanding_ambiguity`]).
+//!    (witness `T112_CONFIRMED_LATE`, no codes); the seed it was built on → nothing moved, but
+//!    only from a question asked [`NOT_PROCESSED_MIN_GAP_SECS`] or more after the loss (earlier
+//!    the request may still be in progress there, and the old tip writes nothing); anything else,
+//!    or no answer → the ambiguity stays OUTSTANDING ([`outstanding_ambiguity`]).
 //! 8. While an ambiguity is outstanding, every later request settles it FIRST (step 2c, before
 //!    the new request is built on a seed that may be stale) and is refused
 //!    (`CODES_REQUEST_PENDING_CLEAR`, nothing signed, nothing sent) if it cannot. The start
@@ -318,7 +319,21 @@ pub struct Ambiguity {
     /// The newest document of the register the tax service had accepted when the request was
     /// made (`None`: none).
     pub accepted_lnd: Option<i64>,
+    /// Seconds since the loss was recorded — the `created_at` of the
+    /// `OFFLINE_CODES_REQUEST_AMBIGUOUS` row, written right after the wire call came back empty,
+    /// by the database's clock, judged by it as the held resolver judges its resend gap. `0` for
+    /// the loss of the call that is asking.
+    pub age_secs: i64,
 }
+
+/// The least time after a lost code request before the tax service's latest check may prove it
+/// was NOT processed: absence of the request right after a timeout proves nothing — the tax
+/// service may still be processing it. The SAME gap the held resolver waits before it resends a
+/// held document (`held_resolution::HELD_RESEND_MIN_GAP_SECS`: the longest per-call deadline plus a
+/// minute), not a second number. "Processed" needs no wait: the request itself as the tax
+/// service's tip proves it.
+pub const NOT_PROCESSED_MIN_GAP_SECS: i64 =
+    crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
 
 /// What asking the tax service settled ([`clear_ambiguity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +364,7 @@ fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
 
 /// The ambiguity an `OFFLINE_CODES_REQUEST_AMBIGUOUS` payload records — `None` for a row written
 /// before the request's hash was recorded (nothing to settle it by).
-fn ambiguity_of(payload: &str) -> Option<Ambiguity> {
+fn ambiguity_of(payload: &str, age_secs: i64) -> Option<Ambiguity> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
     let request_sha256 = hash_from_hex(value.get("request_sha256")?.as_str()?)?;
     let built_on = match value.get("built_on_seed")? {
@@ -364,6 +379,7 @@ fn ambiguity_of(payload: &str) -> Option<Ambiguity> {
         request_sha256,
         built_on,
         accepted_lnd,
+        age_secs,
     })
 }
 
@@ -401,8 +417,12 @@ pub async fn outstanding_ambiguity(
 ) -> sqlx::Result<Option<Ambiguity>> {
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique
     // and strictly increasing in insertion order, so "the newest row" has exactly one winner.
-    let newest: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT audit_id, event_payload_json FROM audit_log \
+    // The age is the database clock's, the form the held resolver judges its resend gap by
+    // (`transport_trace::newest_send_tx`).
+    let newest: Option<(i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT audit_id, event_payload_json, \
+                CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) \
+         FROM audit_log \
          WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? \
          ORDER BY audit_id DESC LIMIT 1",
     )
@@ -410,10 +430,10 @@ pub async fn outstanding_ambiguity(
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
     .fetch_optional(pool)
     .await?;
-    let Some((audit_id, payload)) = newest else {
+    let Some((audit_id, payload, age_secs)) = newest else {
         return Ok(None);
     };
-    let Some(ambiguity) = payload.as_deref().and_then(ambiguity_of) else {
+    let Some(ambiguity) = payload.as_deref().and_then(|p| ambiguity_of(p, age_secs)) else {
         return Ok(None);
     };
     let settled: bool = sqlx::query_scalar(
@@ -482,7 +502,9 @@ async fn refuse_before_the_wire(
 ///   compare-and-set on `seed_now` (a seed moved meanwhile is not overwritten and nothing is
 ///   written), the `chain_seed_transitions` witness at the ordinal the next document takes (source
 ///   `T112_CONFIRMED_LATE`), the Info row `outcome: "processed"`. No codes: none arrived;
-/// - the tip is the seed it was built on → the Info row `outcome: "not_processed"`, nothing else;
+/// - the tip is the seed it was built on → the Info row `outcome: "not_processed"`, nothing else —
+///   only when the loss is [`NOT_PROCESSED_MIN_GAP_SECS`] old or more; inside the gap the request
+///   may still be in progress at the tax service, and nothing is written;
 /// - anything else, no answer, unreadable content → nothing written.
 ///
 /// `question`: ask now, or the answer a caller already holds (the start's tip guard and the
@@ -619,6 +641,16 @@ async fn clear_locked(
         });
     }
     if tip == ambiguity.built_on {
+        // The ruling of 2026-12-21: "not processed" is a conclusion from ABSENCE, and absence
+        // inside the gap proves nothing — the tax service may still be processing the request.
+        if ambiguity.age_secs < NOT_PROCESSED_MIN_GAP_SECS {
+            return Ok(ClearOutcome::StillOutstanding(format!(
+                "the tax service's latest check is still the one the request was built on, \
+                 {}s after the loss — too soon to conclude it was not processed (it may still be \
+                 in progress there; {NOT_PROCESSED_MIN_GAP_SECS}s are waited)",
+                ambiguity.age_secs
+            )));
+        }
         audit_log::append(
             pool,
             "node_state",
@@ -1083,6 +1115,9 @@ impl OfflineCodeReplenishService {
                     request_sha256: Sha256::digest(request.xml.as_bytes()).into(),
                     built_on: seed_now,
                     accepted_lnd,
+                    // The loss of THIS call: its question is asked inside the gap, so it may
+                    // conclude only "processed".
+                    age_secs: 0,
                 };
                 record_unaccepted(
                     pool,

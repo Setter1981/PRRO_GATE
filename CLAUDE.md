@@ -145,6 +145,9 @@ Every mover that leaves no issued document behind writes its witness in the SAME
    (`offline_code_replenish::clear_ambiguity`; asked in the same call, before every later
    request while the ambiguity is outstanding, by the automatic tick, and at the START with the
    boot tip guard's / the block recheck's own `lastChk` answer, `settle_with_latest_check`);
+   "not processed" (the old tip — nothing moves) is concluded only by a question asked at least
+   `held_resolution::HELD_RESEND_MIN_GAP_SECS` after the loss (judged by SQLite's clock on the
+   loss's `OFFLINE_CODES_REQUEST_AMBIGUOUS` row); earlier, the old tip writes nothing;
 5. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
    `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`);
 6. **operator MacReseed** (`complete_operator_pending`, guard-B) — to the operator's seed, with a
