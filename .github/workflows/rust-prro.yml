@@ -324,19 +324,20 @@ jobs:
       # workspace members had NO build/test leg on the required x86 context — a
       # crate-local break in prro_crypto_v2 / prro_sidecar / maria304_driver /
       # prro_escpos / prro_escpos_daemon was SKIPPED. Every member now carries
-      # build + test (all five ship test targets: crypto_v2 21 src, sidecar
-      # 1 int+10 src, maria304 10 int+27 src, escpos/escpos_daemon 1 int each).
-      - name: Build CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
+      # build + test (crypto_v2 21 src, sidecar 1 int+10 src, maria304 10 int+27
+      # src). prro_escpos and prro_escpos_daemon were removed 2026-12-20 (output to
+      # a device is the separate print service, print-contract / print-service).
+      - name: Build CS-1R matrix members (crypto_v2 / sidecar / maria304 and the later members)
         if: steps.scope.outputs.heavy == 'true'
         working-directory: rust
-        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust -p prro-updater -p print-contract -p print-service --target x86_64-unknown-linux-gnu --locked
+        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust -p prro-updater -p print-contract -p print-service --target x86_64-unknown-linux-gnu --locked
 
-      - name: Test CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
+      - name: Test CS-1R matrix members (crypto_v2 / sidecar / maria304 and the later members)
         if: steps.scope.outputs.heavy == 'true'
         working-directory: rust
         # prro-release-trust: the self-update's trust check and download, moved out of
         # prro/src/update with their own unit tests (slice K1) — they run here, not in `-p prro`.
-        run: cargo nextest run -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust -p print-contract -p print-service --target x86_64-unknown-linux-gnu --locked
+        run: cargo nextest run -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro-telemetry-contract -p prro_hostinfo -p prro-collector -p prro-print -p prro-release-trust -p print-contract -p print-service --target x86_64-unknown-linux-gnu --locked
 
       - name: Test prro-updater (the update service, slice K2)
         if: steps.scope.outputs.heavy == 'true'

@@ -11,7 +11,9 @@ name: print-service
 # the second, so its jobs stay in its queue (tests/windows_driver.rs draws its jobs there). The
 # drawing itself is checked on pixels of a memory bitmap (src/wingdi.rs's tests).
 # NOT a required check: path-filtered, runs only when the print service changes.
+# workflow_dispatch: to run it on a branch with no pull request (a canary of the Windows code).
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
