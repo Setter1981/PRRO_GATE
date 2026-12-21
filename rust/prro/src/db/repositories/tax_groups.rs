@@ -271,6 +271,27 @@ pub async fn list_active_for_fn(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// List EVERY tax-group row of the given FN — active and deactivated ("removed") alike —
+/// ordered by `tx_num` ascending. The write path's one read of the table per document
+/// (`runtime::tax_snapshot::load_for_fn_driver_with_letters`): the tax snapshot takes the active
+/// rows, the document's recorded letters (migration 056) take them all.
+pub async fn list_for_fn(
+    pool: &SqlitePool,
+    fn_id: &str,
+) -> Result<Vec<TaxGroup>, TaxGroupsRepoError> {
+    let rows = sqlx::query_as::<_, TaxGroupRowRaw>(
+        "SELECT fn, tx_num, letter, dtpr, txpr, txal, txty, \
+                is_active, created_at \
+         FROM tax_groups \
+         WHERE fn = ? \
+         ORDER BY tx_num ASC",
+    )
+    .bind(fn_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
 /// Raw sqlx row used as a structural mirror of the table; converted to
 /// `TaxGroup` at the boundary so consumers see a typed `is_active: bool`.
 #[derive(sqlx::FromRow)]

@@ -26,8 +26,7 @@ use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::fiscal_number_config;
 use crate::db::repositories::register_views::{self, DocumentView, ShiftSummary};
-use crate::services::print_view::Selector;
-use crate::services::printable::PrintSource;
+use crate::services::print_view::{self, Selector};
 
 /// Shifts per page.
 pub const SHIFTS_PAGE_SIZE: u32 = 20;
@@ -543,16 +542,18 @@ pub(super) async fn receipt(
         ));
     }
     // The check link of the printed form (read-only; none when the document has no printed form).
-    let check_link = crate::services::printable::view(
+    // The link is the document's own (its number, time, sum, hash): the document view alone,
+    // not the printing profile (whose header needs the document's header snapshot, migration
+    // 056).
+    let check_link = print_view::document_view(
         &st.inner.main,
         &st.inner.secure,
         &fiscal_number,
-        &PrintSource::Stored(Selector::Id(doc_id)),
-        now(&st),
+        &Selector::Id(doc_id),
     )
     .await
     .ok()
-    .and_then(|(doc, _)| prro_print::link_for(&doc, &fiscal_number));
+    .and_then(|doc| prro_print::link_for(&doc, &fiscal_number));
     let number_line = format!(
         "{}{}",
         number_html(&d),

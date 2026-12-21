@@ -1,9 +1,11 @@
 //! The way back for the databases' structure, slice A1 (`prro::db::migrations_undo`): the gate
 //! over both embedded chains (main and secure), and the runner proven on MADE-UP migrations
-//! above the real sets. The first real migration above the main floor is 053 (its reverse script
-//! is covered by the generic round trip at the end; the made-up tests count the real ones above
-//! the floor through [`real_above_floor`]). The secure chain's made-up migrations (9101, 9102)
-//! are at the end of the file.
+//! above the real sets. The real migrations above the main 0.2.1 floor (053, `shifts detached
+//! closing`, and 056, `document_header_snapshots`) are part of every made-up set built on the
+//! embedded one, so the
+//! runner tests expect them beside the made-up ones ([`real_above_floor`]); each is covered by
+//! the generic round trip (forward, reverse, the program just below accepts the file, forward
+//! again). The secure chain's made-up migrations (9101, 9102) are at the end of the file.
 //!
 //! A "site" database is the 0.2.1 set applied with a register, a document and a meta row in it.
 //! The made-up migrations on top of it:
@@ -169,21 +171,22 @@ fn floor() -> BTreeSet<i64> {
     FLOOR_0_2_1.iter().copied().collect()
 }
 
-/// The REAL main-chain migrations above the 0.2.1 floor (053 on), ascending.
+/// The real main-chain migrations above the 0.2.1 floor, ascending (056 `document_header_
+/// snapshots` the first).
 fn real_above_floor() -> Vec<i64> {
-    let floor = floor();
-    versions(&UndoSet::embedded().migrations)
-        .into_iter()
-        .filter(|v| !floor.contains(v))
+    UndoSet::embedded()
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| !FLOOR_0_2_1.contains(v))
         .collect()
 }
 
-/// `made_up` and every real migration above the floor, ascending — the order sqlx applies them
-/// in on a database at the floor.
-fn with_real_above_floor(made_up: &[i64]) -> Vec<i64> {
-    let mut all = real_above_floor();
-    all.extend_from_slice(made_up);
-    all.sort();
+/// `made_up` and the real migrations above the floor, in the order sqlx applies them to a site
+/// database at the floor (ascending version).
+fn with_real(made_up: &[i64]) -> Vec<i64> {
+    let mut all: Vec<i64> = made_up.iter().copied().chain(real_above_floor()).collect();
+    all.sort_unstable();
     all
 }
 
@@ -733,8 +736,8 @@ async fn undo_of_several_runs_newest_first_and_the_0_2_1_program_accepts_the_res
     let at_floor = snapshot(&pool).await;
     let set = made_up_set();
     let unused = unused_number();
-    let above = with_real_above_floor(&[unused, 9001, 9002, 9003]);
     migrate(&pool, set.migrations.clone()).await.unwrap();
+    let above = with_real(&[unused, 9001, 9002, 9003]);
     assert_eq!(applied(&pool).await[FLOOR_0_2_1.len()..], above[..]);
     // Today the gateway's own open refuses a database with a migration it does not know.
     let refused = prro::db::open_pool(&path).await.unwrap_err();
@@ -770,12 +773,8 @@ async fn undo_of_several_runs_newest_first_and_the_0_2_1_program_accepts_the_res
 async fn newest_means_applied_last() {
     let dir = tempfile::tempdir().unwrap();
     let (path, pool) = site(&dir).await;
+    let at_floor = snapshot(&pool).await;
     let mut set = UndoSet::embedded();
-    // The real migrations above the floor (053 on) are applied first and stay: the target below
-    // is this program, so only the two made-up ones are reversed.
-    migrate(&pool, set.migrations.clone()).await.unwrap();
-    let at_embedded = snapshot(&pool).await;
-    let embedded = versions(&set.migrations);
     let table = "undo_probe_late_table";
     let index = "undo_probe_late_index";
     set.migrations.push(migration(
@@ -798,19 +797,22 @@ async fn newest_means_applied_last() {
         index,
         "DROP INDEX ix_undo_probe_late_code;\n",
     ));
-    // The later release: sqlx applies the missing lower number after the higher one.
+    // The later release: sqlx applies the missing lower number after the higher one (the real
+    // migrations above the floor arrived with the first release, before 9005).
     migrate(&pool, set.migrations.clone()).await.unwrap();
-    assert_eq!(applied(&pool).await[embedded.len()..], [9005, 9004]);
+    let mut above = real_above_floor();
+    above.extend([9005, 9004]);
+    assert_eq!(applied(&pool).await[FLOOR_0_2_1.len()..], above[..]);
 
-    let outcome = undo_for_target(&path, &embedded, &set).await.unwrap();
+    let outcome = undo_for_target(&path, &floor(), &set).await.unwrap();
     assert_eq!(
         outcome,
         UndoOutcome::Reversed {
-            versions: vec![9004, 9005],
+            versions: above.iter().rev().copied().collect(),
             wal_checkpointed: true
         }
     );
-    assert_eq!(snapshot(&pool).await, at_embedded);
+    assert_eq!(snapshot(&pool).await, at_floor);
     pool.close().await;
 }
 
@@ -1190,9 +1192,9 @@ async fn a_missing_database_is_refused_and_not_created() {
 
 /// Migration `v` of `set` (`kind`'s chain) applied and reversed on a site database migrated just
 /// below it — the floor plus every migration above it with a lower number, the state a site is
-/// in before `v` arrives: the schema and every table's rows are what they were,
-/// `_sqlx_migrations` lacks `v`, and the program just below accepts the file and applies
-/// nothing.
+/// in before `v` arrives: the schema and every table's rows are what they were (every document
+/// still there), `_sqlx_migrations` lacks `v`, the program just below accepts the file and
+/// applies nothing, and the program WITH `v` applies it again on the reversed file.
 async fn round_trip(kind: DatabaseKind, set: &UndoSet, v: i64) {
     let floor = floor_0_2_1(kind);
     let dir = tempfile::tempdir().unwrap();
@@ -1211,11 +1213,12 @@ async fn round_trip(kind: DatabaseKind, set: &UndoSet, v: i64) {
     let mut with_v = below.clone();
     with_v.extend(set.migrations.iter().filter(|m| m.version == v).cloned());
     with_v.sort_by_key(|m| m.version);
-    migrate(&pool, with_v).await.unwrap();
+    migrate(&pool, with_v.clone()).await.unwrap();
     assert!(
         applied(&pool).await.contains(&v),
         "{kind:?} migration {v} applied"
     );
+    let forward = snapshot(&pool).await;
 
     let outcome = undo_for_target(&path, &versions(&below), set)
         .await
@@ -1235,6 +1238,19 @@ async fn round_trip(kind: DatabaseKind, set: &UndoSet, v: i64) {
     );
     migrate(&pool, below).await.unwrap();
     assert_eq!(snapshot(&pool).await, before, "{kind:?} migration {v}");
+    // Forward again: the reversed file takes `v` once more, to the same structure.
+    migrate(&pool, with_v)
+        .await
+        .unwrap_or_else(|e| panic!("{kind:?} migration {v} forward again: {e}"));
+    assert!(
+        applied(&pool).await.contains(&v),
+        "{kind:?} migration {v} applied again"
+    );
+    assert_eq!(
+        snapshot(&pool).await.schema,
+        forward.schema,
+        "{kind:?} migration {v}: forward again gives the structure the first forward gave"
+    );
     pool.close().await;
 }
 
@@ -1257,7 +1273,8 @@ async fn round_trip_all(kind: DatabaseKind, set: &UndoSet) -> Vec<i64> {
 }
 
 /// Every real reverse script above its floor, in both chains: per chain, the versions covered
-/// equal the versions the gate says must be covered (main: 053 on; secure: none today).
+/// equal the versions the gate says must be covered — today 056 (`document_header_snapshots`)
+/// in the main chain, none in the secure one.
 #[tokio::test]
 async fn every_reverse_script_above_the_floor_round_trips() {
     for (kind, ..) in CHAINS {
@@ -1268,9 +1285,10 @@ async fn every_reverse_script_above_the_floor_round_trips() {
         assert_eq!(covered, must, "{kind:?}");
         assert_eq!(covered.len(), must.len(), "{kind:?}: counts");
         if kind == DatabaseKind::Main {
+            assert!(covered.contains(&56), "056 is round-tripped: {covered:?}");
             assert!(
                 covered.contains(&53),
-                "053 (shifts detached closing) round-trips: {covered:?}"
+                "053 (shifts detached closing) is round-tripped: {covered:?}"
             );
         }
     }
@@ -1281,10 +1299,7 @@ async fn every_reverse_script_above_the_floor_round_trips() {
 async fn the_round_trip_covers_the_made_up_migrations() {
     let set = made_up_set();
     let must = gate(&set, FLOOR_0_2_1).expect("the made-up set passes the gate");
-    assert_eq!(
-        must,
-        with_real_above_floor(&[unused_number(), 9001, 9002, 9003])
-    );
+    assert_eq!(must, with_real(&[unused_number(), 9001, 9002, 9003]));
     assert_eq!(round_trip_all(DatabaseKind::Main, &set).await, must);
 }
 

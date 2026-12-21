@@ -1,6 +1,6 @@
 [package]
 name = "prro-webcheck-mirror"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Parallel-run rig: replays the calls a POS made to WebCheck (recorded by the tee) against the local PRRO gateway on a TEST fiscal number"
 publish = false
