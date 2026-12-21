@@ -229,6 +229,32 @@ impl TaxService {
     fn lasts(&self) -> usize {
         self.lasts.load(Ordering::SeqCst)
     }
+    /// The tax service finishes the `i`-th code request LATE — after the question that followed
+    /// its lost answer: its tip and its latest check become that request.
+    fn process_late(&self, i: usize) {
+        let request = self.code_request(i);
+        *self.tip.lock().unwrap() = Some(hash_of_content(&request));
+        *self.latest.lock().unwrap() = Some((format!("T112-late-{i}"), request));
+    }
+}
+
+/// Time passes beyond the gap after every loss so far: the `OFFLINE_CODES_REQUEST_AMBIGUOUS` rows'
+/// time moves back by the gap + 1 s (it is judged by SQLite's clock). The held-resolver tests'
+/// `let_the_window_pass` (`tests/held_send_auto_accept.rs`), the same shape on the row this gap
+/// is measured from — no sleep.
+async fn let_the_gap_pass(pool: &SqlitePool) {
+    let back = format!(
+        "-{} seconds",
+        prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS + 1
+    );
+    sqlx::query(
+        "UPDATE audit_log SET created_at = datetime(created_at, ?) \
+         WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS'",
+    )
+    .bind(&back)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[async_trait]
@@ -613,7 +639,10 @@ async fn a_lost_answer_the_tax_service_processed_is_cleared_at_once_and_the_next
 // ─── 2: not processed ───
 
 /// The answer is lost and the tax service did NOT process the request: its latest check is the
-/// receipt the request was built on. Cleared, nothing moved; the next request needs no question.
+/// receipt the request was built on. Asked at once that proves nothing (the ruling of 2026-12-21:
+/// the request may still be in progress there) — nothing is written. Asked again once the gap has
+/// passed, the same answer settles it `not_processed`: nothing moved, and the request that asked
+/// goes out in the same call, built on the seed it always had.
 #[tokio::test]
 async fn a_lost_answer_the_tax_service_did_not_process_is_cleared_and_nothing_moves() {
     let (_dir, app) = boot_app().await;
@@ -626,24 +655,129 @@ async fn a_lost_answer_the_tax_service_did_not_process_is_cleared_and_nothing_mo
 
     tax.push_codes(lost());
     assert!(request_codes(&app, &tax, 1).await.is_err());
+    assert!(rows(pool, CLEARED).await.is_empty(), "inside the gap: nothing");
 
-    assert_eq!(seed(pool).await, Some(h1), "nothing moved");
-    assert!(witnesses(pool).await.is_empty(), "no witness");
-    assert_eq!(codes(pool).await, 0);
+    let_the_gap_pass(pool).await;
+    tax.push_codes(granted(0, 10));
+    request_codes(&app, &tax, 2)
+        .await
+        .expect("settled, then the request goes out and is granted");
+
+    let w = witnesses(pool).await;
+    assert_eq!(w.len(), 1, "only the granted request's witness: {w:?}");
+    assert_eq!(w[0].1, "T112");
     let cleared = rows(pool, CLEARED).await;
     assert_eq!(cleared.len(), 1, "{cleared:?}");
     assert_eq!(cleared[0].0, "INFO");
     assert_eq!(cleared[0].1["outcome"], "not_processed");
+    assert_eq!(cleared[0].1["trigger"], "before_request");
+    assert_eq!(codes(pool).await, 10);
+    assert!(
+        xml_of(&tax.code_request(1)).contains(&format!("<MAC>{}</MAC>", hex(&h1))),
+        "nothing moved: the request is built on the seed it always had"
+    );
+}
 
-    // Settled: the next request is simply sent, without asking again.
-    let asked_before = tax.lasts();
+/// The ruling's first half, by itself: the question asked right after the loss shows the OLD tip
+/// — nothing is written and the ambiguity stays outstanding, exactly as for an unanswered
+/// question. Inside the gap: a new request is refused `CODES_REQUEST_PENDING_CLEAR` with nothing
+/// sent; the automatic tick waits with its back-off and writes no row; a restart's tip guard sees
+/// our own tip and passes (the register is not blocked), and the ambiguity is still outstanding.
+#[tokio::test]
+async fn a_question_inside_the_gap_that_shows_the_old_tip_writes_nothing() {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    tax.lost_answers_are_processed(false);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+    let h1 = seed(pool).await;
+
+    tax.push_codes(lost());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    assert!(rows(pool, CLEARED).await.is_empty(), "nothing written");
+    assert_eq!(seed(pool).await, h1);
+    assert!(outstanding(pool).await, "outstanding");
+
+    tax.push_codes(granted(0, 10)); // must not be reached
+    let refused = request_codes(&app, &tax, 2).await;
+    let text = format!("{}", refused.expect_err("refused inside the gap"));
+    assert!(text.contains("CODES_REQUEST_PENDING_CLEAR"), "{text}");
+    assert_eq!(tax.code_request_count(), 1, "nothing sent");
+
+    let audit_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let waiting = tick(&app, &tax, &mut Memory::default(), Instant::now()).await;
+    assert!(
+        format!("{waiting:?}").contains("PendingClear"),
+        "the tick waits: {waiting:?}"
+    );
+    let audit_rows_now: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_rows_now, audit_rows, "no row for the tick");
+
+    start(&app, &tax).await;
+    assert_eq!(mode(pool).await, "ONLINE", "the tip is ours: not blocked");
+    assert_eq!(rows(pool, "TIP_GUARD_OK").await.len(), 1);
+    assert!(rows(pool, CLEARED).await.is_empty(), "still nothing written");
+    assert!(outstanding(pool).await, "still outstanding");
+}
+
+/// Is a lost answer of the register still waiting for its check (the one reader)?
+async fn outstanding(pool: &SqlitePool) -> bool {
+    prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(pool, FN)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// The tax service processes the request LATE — after the question that followed the loss showed
+/// its old tip. The next question (here inside the gap: "processed" needs no wait) finds the
+/// request as its tip and settles it `processed`; the new request is built on it, and the next
+/// online document is accepted.
+#[tokio::test]
+async fn a_request_processed_late_is_settled_by_the_next_question_and_the_next_receipt_goes_through(
+) {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    tax.lost_answers_are_processed(false);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+
+    tax.push_codes(lost());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    assert!(rows(pool, CLEARED).await.is_empty(), "inside the gap: nothing");
+    tax.process_late(0);
+    let hs1 = hash_of_content(&tax.code_request(0));
+
     tax.push_codes(granted(0, 10));
     request_codes(&app, &tax, 2)
         .await
-        .expect("the next request goes out and is granted");
-    assert_eq!(tax.lasts(), asked_before, "no second question");
-    assert_eq!(codes(pool).await, 10);
-    assert!(xml_of(&tax.code_request(1)).contains(&format!("<MAC>{}</MAC>", hex(&h1))));
+        .expect("settled processed, then granted");
+
+    let cleared = rows(pool, CLEARED).await;
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert_eq!(cleared[0].1["outcome"], "processed");
+    assert_eq!(cleared[0].1["trigger"], "before_request");
+    assert!(xml_of(&tax.code_request(1)).contains(&format!("<MAC>{}</MAC>", hex(&hs1))));
+    let hs2 = hash_of_content(&tax.code_request(1));
+    assert_eq!(
+        witnesses(pool).await,
+        vec![
+            (hs1.to_vec(), "T112_CONFIRMED_LATE".to_string()),
+            (hs2.to_vec(), "T112".to_string()),
+        ]
+    );
+    assert_eq!(
+        issue_receipt(&app, &tax, 2).await,
+        DocState::Ack,
+        "the next online document is accepted"
+    );
 }
 
 // ─── 3: the question unanswered → outstanding → refused → settled at the next attempt ───
@@ -741,6 +875,8 @@ async fn when_the_seed_moved_since_the_request_nothing_is_written() {
 
     let moved = [0x5Au8; 32];
     node_state::seed_prevhash(pool, FN, &moved).await.unwrap();
+    // Past the gap, so that only the moved seed — not the gap — keeps "not processed" unwritten.
+    let_the_gap_pass(pool).await;
 
     tax.push_codes(granted(0, 10)); // must not be reached
     let refused = request_codes(&app, &tax, 2).await;
