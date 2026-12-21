@@ -334,6 +334,85 @@ impl DpsChannel for TaxService {
 
 // ─── the gateway ──────────────────────────────────────────────────────────────
 
+/// The signature value stubbed (no key): the CMS around it is real.
+struct StubRawSigner;
+impl prro_crypto::cms::RawSigner for StubRawSigner {
+    fn sign_digest(&self, _digest: &[u8]) -> Result<Vec<u8>, prro_crypto::cms::SignerError> {
+        Ok(vec![0u8; 64])
+    }
+}
+
+/// A real ATTACHED CMS around `content` (over the committed test certificate): what the tax
+/// service's `lastChk` gives back, its content the document's own XML.
+fn attached_cms(content: &[u8]) -> Vec<u8> {
+    prro_crypto::cms::CmsSigner {
+        cert_der: FIXTURE_CERT_DER,
+        signer: &StubRawSigner,
+        profile: prro_crypto::cms::CmsProfile::Dstu4145WithGost34311Pb,
+    }
+    .sign_with(
+        content,
+        prro_crypto::cms::CmsBuildOptions {
+            attached: true,
+            signing_time: Some(std::time::SystemTime::now()),
+        },
+    )
+    .expect("an attached CMS over the committed test certificate")
+    .cms_der
+}
+
+/// Signs every document as an attached CMS around its XML (the signature value stubbed).
+struct AttachedCmsCrypto;
+
+#[async_trait]
+impl prro::crypto::provider::CryptoProvider for AttachedCmsCrypto {
+    async fn sign_cms_detached(
+        &self,
+        request: prro::crypto::provider::SignCmsRequest<'_>,
+    ) -> Result<prro::crypto::provider::SignedCmsBytes, prro::crypto::errors::CryptoError> {
+        Ok(prro::crypto::provider::SignedCmsBytes(attached_cms(
+            request.canonical_xml,
+        )))
+    }
+    async fn verify_dstu(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<prro::crypto::provider::DstuVerifyResult, prro::crypto::errors::CryptoError> {
+        unreachable!("verify_dstu is not exercised here");
+    }
+    async fn unwrap_envelope(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &SigningSession,
+    ) -> Result<Vec<u8>, prro::crypto::errors::CryptoError> {
+        unreachable!("unwrap_envelope is not exercised here");
+    }
+    async fn fetch_cert_by_ski(
+        &self,
+        _: &[String],
+        _: &[u8; 32],
+        _: std::time::Duration,
+    ) -> Result<prro::crypto::provider::CertDer, prro::crypto::errors::CryptoError> {
+        unreachable!("fetch_cert_by_ski is not exercised here");
+    }
+}
+
+/// The register's signing as the service loads it for `operator_id`, every document an attached
+/// CMS (so the tax service's `lastChk` content is the document's own XML).
+pub fn signing_ctx_for(operator_id: &str) -> SigningContext {
+    let mut ctx = det_signing_ctx_for(operator_id);
+    ctx.provider = Arc::new(AttachedCmsCrypto);
+    ctx.session = SigningSession::new_for_test(
+        operator_id.to_string(),
+        [7u8; 32],
+        FIXTURE_CERT_DER.to_vec(),
+    );
+    ctx
+}
+
 struct FixtureLoader;
 #[async_trait]
 impl OperatorKeyLoader for FixtureLoader {
@@ -343,13 +422,7 @@ impl OperatorKeyLoader for FixtureLoader {
         _key_path: &Path,
         _password: &[u8],
     ) -> Result<SigningContext, KeyLoadFailure> {
-        let mut ctx = det_signing_ctx_for(operator_id);
-        ctx.session = SigningSession::new_for_test(
-            operator_id.to_string(),
-            [7u8; 32],
-            FIXTURE_CERT_DER.to_vec(),
-        );
-        Ok(ctx)
+        Ok(signing_ctx_for(operator_id))
     }
 }
 
@@ -546,7 +619,7 @@ pub async fn link_back(g: &Gateway) {
 
 /// One drain tick, as the supervisor's drain runs it.
 pub async fn drain_tick(g: &Gateway) -> Result<DrainSummary, String> {
-    let ctx = det_signing_ctx_for(CASHIER_A);
+    let ctx = signing_ctx_for(CASHIER_A);
     let sign = fn_sign();
     let view = RuntimeView {
         dps: &*g.tax,

@@ -761,7 +761,7 @@ async fn a_not_accepted_ruling_waits_out_the_window_of_an_operator_resend() {
 async fn resolver_pass(
     g: &Gateway,
 ) -> prro::services::reconciliation::held_resolution::HeldOutcome {
-    let ctx = crate::common::det_signing_ctx_for(CASHIER_A);
+    let ctx = signing_ctx_for(CASHIER_A);
     let sign = fn_sign();
     let view = prro::services::reconciliation::RuntimeView {
         dps: &*g.tax,
