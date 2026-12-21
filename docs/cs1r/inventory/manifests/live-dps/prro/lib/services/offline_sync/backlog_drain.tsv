@@ -1,3 +1,12 @@
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_over_a_detached_shift_in_manual_reconciliation_fails_and_changes_nothing	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_over_a_detached_shift_whose_z_is_not_one_ack_fails_and_changes_nothing	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_without_a_detached_shift_writes_the_completion_row_as_before	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::every_finalize_entry_closes_a_detached_shift_whose_z_is_ack	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::the_escalation_is_one_transaction_across_the_shift_boundary	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::the_escalation_moves_every_detached_shift_with_the_current_one	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::with_no_detached_shift_the_escalation_writes_what_it_always_wrote	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::with_no_escalatable_current_shift_a_detached_shift_is_moved_all_the_same	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::with_the_current_shift_already_stopped_a_detached_shift_is_moved_all_the_same	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_eligible_arm_commits_mode_session_audits_and_finalizes_summary	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_closing_local_pending_drain_ladder_to_closed	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_opened_local_pending_drain_ladder_to_opened	false
