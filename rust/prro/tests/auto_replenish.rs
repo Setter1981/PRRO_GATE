@@ -641,7 +641,10 @@ async fn an_answer_that_never_came_stops_the_register_and_nothing_moves() {
     for later in [1, 3600, 86_400] {
         let again = look(&app, &dps, &mut memory, now + Duration::from_secs(later)).await;
         assert!(
-            matches!(again, Outcome::Resting | Outcome::NotAsked(Why::PendingClear)),
+            matches!(
+                again,
+                Outcome::Resting | Outcome::NotAsked(Why::PendingClear)
+            ),
             "{later}: {again:?}"
         );
     }

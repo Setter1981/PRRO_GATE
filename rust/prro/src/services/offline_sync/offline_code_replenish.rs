@@ -634,9 +634,7 @@ async fn clear_locked(
     }
     Ok(ClearOutcome::StillOutstanding(format!(
         "the tax service's latest check{} is neither the request nor the check it was built on",
-        last_chk_id
-            .map(|id| format!(" {id}"))
-            .unwrap_or_default()
+        last_chk_id.map(|id| format!(" {id}")).unwrap_or_default()
     )))
 }
 

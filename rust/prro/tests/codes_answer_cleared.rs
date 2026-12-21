@@ -682,7 +682,11 @@ async fn an_unanswered_question_keeps_the_ambiguity_the_next_request_is_refused_
     );
     assert_eq!(tax.code_request_count(), 1, "nothing was sent");
     assert_eq!(seed(pool).await, Some(h1));
-    assert_eq!(rows(pool, AMBIGUOUS).await.len(), 1, "no row for the refusal");
+    assert_eq!(
+        rows(pool, AMBIGUOUS).await.len(),
+        1,
+        "no row for the refusal"
+    );
     assert!(rows(pool, CLEARED).await.is_empty());
     assert!(rows(pool, "OFFLINE_CODES_REQUEST_REFUSED").await.is_empty());
 
@@ -742,7 +746,11 @@ async fn when_the_seed_moved_since_the_request_nothing_is_written() {
     let refused = request_codes(&app, &tax, 2).await;
     let text = format!("{}", refused.expect_err("refused: the seed moved"));
     assert!(text.contains("CODES_REQUEST_PENDING_CLEAR"), "{text}");
-    assert_eq!(seed(pool).await, Some(moved), "the seed stays where it was put");
+    assert_eq!(
+        seed(pool).await,
+        Some(moved),
+        "the seed stays where it was put"
+    );
     assert!(witnesses(pool).await.is_empty());
     assert!(rows(pool, CLEARED).await.is_empty(), "nothing written");
     assert_eq!(tax.code_request_count(), 1, "nothing sent");
@@ -769,9 +777,16 @@ async fn a_seed_moved_during_the_question_is_not_overwritten() {
     *tax.move_seed_on_last_chk.lock().unwrap() = Some(other);
     tax.push_codes(granted(0, 10)); // must not be reached
     let refused = request_codes(&app, &tax, 2).await;
-    let text = format!("{}", refused.expect_err("refused: the seed moved meanwhile"));
+    let text = format!(
+        "{}",
+        refused.expect_err("refused: the seed moved meanwhile")
+    );
     assert!(text.contains("CODES_REQUEST_PENDING_CLEAR"), "{text}");
-    assert_eq!(seed(pool).await, Some(other), "the other mover's seed stands");
+    assert_eq!(
+        seed(pool).await,
+        Some(other),
+        "the other mover's seed stands"
+    );
     assert!(witnesses(pool).await.is_empty(), "no witness");
     assert!(rows(pool, CLEARED).await.is_empty(), "nothing written");
     assert_eq!(tax.code_request_count(), 1, "nothing sent");
@@ -884,7 +899,13 @@ async fn an_automatic_tick_that_cannot_settle_rests_and_writes_nothing() {
         "it waits for the check: {waiting:?}"
     );
     assert_eq!(tax.code_request_count(), 1, "no codes asked for");
-    let resting = tick(&app, &tax, &mut memory, t0 + backoff + Duration::from_secs(1)).await;
+    let resting = tick(
+        &app,
+        &tax,
+        &mut memory,
+        t0 + backoff + Duration::from_secs(1),
+    )
+    .await;
     assert_eq!(resting, Outcome::Resting, "the loop's own back-off");
     let audit_rows_now: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(pool)
