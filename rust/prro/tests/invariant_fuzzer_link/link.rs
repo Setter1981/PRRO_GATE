@@ -23,6 +23,12 @@
 //! request reaches the server iff `took` (for a question `took` means nothing: the answer is lost);
 //! its answer is lost; the link is `Silent` from that call on.
 //!
+//! [`LinkChannel::refuse_at`] — the lane's EXTENSION of the design's table: the link is `Up`
+//! until the n-th wire call from now; that call cannot open its connection (never left) and the
+//! link is `Refused` from that call on. Without it no send can be never-left while the gateway
+//! believes the tax service reachable (`Refused` makes the reachability check say no before any
+//! send), and the design's §6 asks for a never-left drain send and a never-left online sale.
+//!
 //! [`LinkChannel::kill_at`] — at the n-th wire call from now the gateway's process dies at that
 //! call: its request reaches the server iff `took` (and the link lets it), then the call panics
 //! with [`Killed`]. The harness catches the panic at the step's boundary, drops the whole gateway

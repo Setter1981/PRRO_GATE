@@ -11,7 +11,11 @@
 //! `Blink(kind)` (the link up for ONE round — long enough for the resolver's pass to get an answer
 //! about a resting hold — then down again), `DropAt{n, took}`, `Kill{n, took}`, `Reboot`;
 //! `Ticks(n)`, n ∈ {1, 2, 3, 5, 10, 60, 120} rounds of the supervisor's loops
-//! (`gateway::Lane::ticks`). A case is 12–30 steps after a prefix that opens every register's
+//! (`gateway::Lane::ticks`); and two the design does not name: `RefuseAt{n}` (the link breaks
+//! at the n-th call with a connection that cannot be opened — the only way to a never-left send
+//! while the gateway believes the tax service reachable) and `ReplayLast` (the register's latest
+//! request again). Now and then a block of steps is one of §6's short sequences ([`block`]). A
+//! case is 12–30 steps after a prefix that opens every register's
 //! shift online and puts a large float in its drawer (the register keeps its cash across shifts,
 //! so no cash floor can refuse); every case has at least one link fault; a case runs at most
 //! [`MAX_CASE_ROUNDS`] rounds (the time limits are the next lane's).
@@ -32,6 +36,21 @@
 //! - P4 [`Case::p4_sells_while_down`] on every document asked while the link is not up;
 //! - P5 [`Case::p5_comes_back`]: the settle, at most [`B`] rounds, until every register WORKING;
 //! - P6 [`Case::p6_no_critical_row`] after every step.
+//!
+//! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
+//! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
+//! the design's ("not ABORTED, CANCELLED, REJECTED"). An answer `202` (in flight) is the witness's
+//! `NoAnswer`, as a death is.
+//!
+//! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
+//! the lane's findings, each masked under the narrowest condition that holds where it was seen
+//! (so the same defect elsewhere is still caught): FINDING-1 (an interrupted drain whose BEGIN
+//! reached the tax service never comes back — the server reports `online: false` over its open
+//! session), FINDING-2 and FINDING-3 (the automatic offline entry and the resolver's automatic
+//! acceptance write CRITICAL rows), FINDING-4 (the replay of an issued return / service cash-out /
+//! cash advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5 part: a session END
+//! with no answer stops the register for a person). The masked findings are counted and printed at
+//! the end of each test with the reach counters and the settle's distribution.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
