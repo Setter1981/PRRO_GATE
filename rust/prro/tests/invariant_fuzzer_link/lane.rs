@@ -1280,6 +1280,8 @@ impl Case {
                     ),
                 );
             }
+            // The gaps open as this round starts (the operator's action below is taken under them).
+            let gaps_round = self.all_gaps().await;
             for reg in 0..self.lane.registers.len() {
                 let gaps = self.gaps(reg).await;
                 if gaps.g3 {
@@ -1293,7 +1295,6 @@ impl Case {
                     }
                 }
             }
-            let gaps_round = self.all_gaps().await;
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
             rounds += 1;

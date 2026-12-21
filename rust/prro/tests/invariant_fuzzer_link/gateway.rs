@@ -13,8 +13,12 @@
 //! (`supervisor::drain_tick_for_testing`: the back-off-gated `App::drain_offline_backlog_scheduled`
 //! and the supervisor's own reading of it, step 3's interrupt; the loop wakes every 60 s and the
 //! back-off decides), the held probe (`supervisor::HeldProbeLoopForTesting`, its state kept for the
-//! life of the process: the per-register back-off and stopped window decide). The automatic codes
-//! request is off; the automatic Z and the online convergence are not in the round.
+//! life of the process: the per-register back-off and stopped window decide), then the online
+//! convergence (`App::converge_online_for_fn` per register, what the convergence loop runs; 60 s,
+//! no back-off). The design's list of a round's loops does not name the convergence; it is in the
+//! round because production runs it, and without it an online document left `SENT` by a lost
+//! `lastChk` after its acceptance never reaches `ACK` (seen: P5 red on a resting `SELL:SENT`). The
+//! automatic codes request is off; the automatic Z is not in the round.
 //!
 //! The 60 s reach every clock those schedules are judged on: the write path's injected clock (the
 //! time budgets), the drain's back-off clock (`App::skew_drain_backoff_clock_for_testing`), the held
