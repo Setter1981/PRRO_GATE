@@ -409,7 +409,7 @@ fn job_view(name: &str, job: u32) -> Result<Option<JobView>, SpoolError> {
     let buf = match answer {
         Ok(buf) => buf,
         // The spooler's answer for a job number its queue does not have (any more).
-        Err(e) if e.code == ERROR_INVALID_PARAMETER => return Ok(None),
+        Err(e) if e.code == ERROR_INSUFFICIENT_BUFFER => return Ok(None),
         Err(e) => return Err(e),
     };
     // SAFETY: GetJobW level 1 filled `buf` with a JOB_INFO_1W.
