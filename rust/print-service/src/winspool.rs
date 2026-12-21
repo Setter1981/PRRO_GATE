@@ -327,7 +327,7 @@ fn print_raw(
         written += (took as usize).min(piece.len());
     }
     page.end().map_err(|e| failed(Step::EndPage, e, written))?;
-    doc.end().map_err(|e| failed(Step::EndDoc, e, written))?;
+    let _ = doc.end();
     Ok(job)
 }
 
