@@ -1022,13 +1022,20 @@ async fn after_a_restart_the_start_settles_the_lost_answer_and_the_register_trad
     tax.push_last(no_answer());
     assert!(request_codes(&app, &tax, 1).await.is_err());
     let hs = hash_of_content(&tax.code_request(0));
-    assert!(rows(pool, CLEARED).await.is_empty(), "outstanding before the start");
+    assert!(
+        rows(pool, CLEARED).await.is_empty(),
+        "outstanding before the start"
+    );
 
     start(&app, &tax).await;
 
     assert_eq!(mode(pool).await, "ONLINE", "not blocked");
     assert!(rows(pool, "TIP_GUARD_STALE_LEDGER").await.is_empty());
-    assert_eq!(rows(pool, "TIP_GUARD_OK").await.len(), 1, "the guard passed");
+    assert_eq!(
+        rows(pool, "TIP_GUARD_OK").await.len(),
+        1,
+        "the guard passed"
+    );
     assert_eq!(seed(pool).await, Some(hs), "the seed is the request's hash");
     assert_eq!(
         witnesses(pool).await,
@@ -1074,7 +1081,10 @@ async fn a_start_whose_question_goes_unanswered_defers_and_the_next_request_sett
     request_codes(&app, &tax, 2)
         .await
         .expect("settled first, then granted");
-    assert_eq!(witnesses(pool).await[0], (hs.to_vec(), "T112_CONFIRMED_LATE".to_string()));
+    assert_eq!(
+        witnesses(pool).await[0],
+        (hs.to_vec(), "T112_CONFIRMED_LATE".to_string())
+    );
     assert_eq!(codes(pool).await, 10);
 }
 
@@ -1172,12 +1182,17 @@ async fn the_status_says_a_lost_answer_waits_for_its_check_and_nothing_once_sett
         .unwrap();
     assert!(!counters.auto_replenish_stopped, "not a stop");
     let reasons = attention(pending, &counters);
-    assert!(reasons.contains(&"CODES_REQUEST_PENDING_CHECK"), "{reasons:?}");
+    assert!(
+        reasons.contains(&"CODES_REQUEST_PENDING_CHECK"),
+        "{reasons:?}"
+    );
     assert!(!reasons.contains(&"AUTO_REPLENISH_STOPPED"), "{reasons:?}");
 
     // Settled by the next request (answered now): nothing to say any more.
     tax.push_codes(granted(0, 10));
-    request_codes(&app, &tax, 2).await.expect("settled and granted");
+    request_codes(&app, &tax, 2)
+        .await
+        .expect("settled and granted");
     let pending = register_health::codes_request_pending_check(pool, FN)
         .await
         .unwrap();

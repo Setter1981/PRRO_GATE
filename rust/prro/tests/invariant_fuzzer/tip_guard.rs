@@ -464,8 +464,7 @@ mod pins {
         .await;
         let blocks = audit_payloads(&ctx.pool, ctx.fn_id(), "TIP_GUARD_STALE_LEDGER").await;
         assert!(blocks.is_empty(), "no block at either start: {blocks:?}");
-        let cleared =
-            audit_payloads(&ctx.pool, ctx.fn_id(), "OFFLINE_CODES_REQUEST_CLEARED").await;
+        let cleared = audit_payloads(&ctx.pool, ctx.fn_id(), "OFFLINE_CODES_REQUEST_CLEARED").await;
         assert_eq!(cleared.len(), 1, "settled once: {cleared:?}");
         assert_eq!(payload_field(&cleared[0], "trigger"), "boot_tip_guard");
         assert_eq!(payload_field(&cleared[0], "outcome"), "processed");

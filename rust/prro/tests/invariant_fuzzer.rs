@@ -3262,7 +3262,11 @@ async fn phase_d_the_start_after_a_lost_code_answer_does_not_block_the_register(
         .fetch_all(&ctx.pool)
         .await
         .unwrap();
-        assert_eq!(triggers, vec![trigger.to_string()], "{leaf:?}: settled once");
+        assert_eq!(
+            triggers,
+            vec![trigger.to_string()],
+            "{leaf:?}: settled once"
+        );
     }
 }
 
@@ -3273,7 +3277,10 @@ async fn phase_d_the_start_after_a_lost_code_answer_does_not_block_the_register(
 fn phase_d_model_settles_an_ambiguity_before_the_next_replenish() {
     let mut model = RefModel::new_online_open_shift();
     let _ = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
-    assert_eq!(model.seed, model.peer_tip, "asked at once: both sides on the request");
+    assert_eq!(
+        model.seed, model.peer_tip,
+        "asked at once: both sides on the request"
+    );
     assert!(model.pending_t112.is_none());
 
     let before = model.seed;
