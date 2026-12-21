@@ -282,6 +282,29 @@ const KNOWN_STOPS: &[KnownStop] = &[
         )
     },
     },
+    KnownStop {
+        // FINDING-2 — row 8 (`Never`): a DEFINITE refusal of an online SHIFT_OPEN leaves the
+        // shift row `ERROR` — production quarantines the never-opened shift on purpose
+        // (`inline.rs:435-444` `quarantine_refused_shift_open`, P1 2026-12-13: "the register is
+        // back to no active shift and can open again at once"); the node stays `ONLINE`, shift
+        // `CLOSED`. The design's `stopped` (and WORKING) count any shift row in `ERROR`, so the
+        // register reads stopped — the definition and an intended production behaviour disagree.
+        // Minimal case (harness_online_seeded): `[SellWithClosedShift,
+        // OnlineShiftOpen([Reject])]`.
+        name: "FINDING-2",
+        masks: |red| {
+            matches!(
+                red,
+                Red::Stop {
+                    kind: Kind::ShiftDoc,
+                    row: 8,
+                    mode: "ONLINE",
+                    shift: "CLOSED",
+                    ..
+                }
+            )
+        },
+    },
 ];
 
 /// One masked finding: its name and the condition it masks (an S1a red: the step's kind, leaves
