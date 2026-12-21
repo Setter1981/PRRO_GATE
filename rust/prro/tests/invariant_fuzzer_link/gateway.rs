@@ -395,10 +395,10 @@ impl Lane {
         self.run(move |lane| {
             async move {
                 let gw = lane.gw();
-                let runner = prro::operator_actions::ActionRunner::in_service(
+                let runner = Arc::new(prro::operator_actions::ActionRunner::in_service(
                     gw.app.clone(),
                     prro::runtime::bindings::RegistryHandle::fixed(gw.registry.clone()),
-                );
+                ));
                 let parsed = action.parse().expect("a well-formed operator action");
                 let result = runner
                     .run_in_service(parsed, prro::operator_actions::Entry::ControlChannel)
