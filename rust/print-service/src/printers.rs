@@ -389,8 +389,8 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let systems = (spooler.as_ref(), drawer.as_ref());
-                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, systems);
+                let (p, handle) =
+                    spawn_printer(ps, &limits, &stop_tx, spooler.as_ref(), drawer.as_ref());
                 workers.push(handle);
                 p
             })
@@ -482,7 +482,7 @@ impl Registry {
             target: Target::Tcp(d.address.clone()),
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, (None, None));
+        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None, None);
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -538,7 +538,8 @@ fn spawn_printer(
     ps: &PrinterSettings,
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
-    (spooler, drawer): (Option<&Arc<dyn Spooler>>, Option<&Arc<dyn Drawer>>),
+    spooler: Option<&Arc<dyn Spooler>>,
+    drawer: Option<&Arc<dyn Drawer>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
         Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
