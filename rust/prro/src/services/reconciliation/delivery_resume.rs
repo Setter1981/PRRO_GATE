@@ -400,9 +400,7 @@ pub async fn check(
     .fetch_all(&mut *conn)
     .await?;
     for (document_id, lnd, doc_type, state, ruled_out) in docs {
-        if ruled_out
-            || !(state == "ACK" || state == PASSED_OVER || cohort.contains(&document_id))
-        {
+        if ruled_out || !(state == "ACK" || state == PASSED_OVER || cohort.contains(&document_id)) {
             return Ok(Err(ResumeRefused::DocumentNotDeliverable {
                 lnd,
                 doc_type,
