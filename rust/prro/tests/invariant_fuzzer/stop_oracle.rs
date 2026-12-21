@@ -424,6 +424,8 @@ struct LaneTotals {
     cases: usize,
     causes: BTreeMap<Cause, usize>,
     diverged: usize,
+    /// Why the diverged registers diverged (the simulated service's first divergence reason).
+    diverged_why: BTreeMap<String, usize>,
     forced: usize,
     /// Cases with a register an unscripted send stopped ([`RegRecord::unscripted`]).
     unscripted: usize,
@@ -460,6 +462,7 @@ impl LaneTotals {
         let zero = self.rounds.iter().filter(|r| **r == 0).count();
         format!(
             "stop-oracle lane {lane}: cases {}; diverged (S1b/S2 skipped) {} ({:.1}%); \
+             diverged registers by reason {:?}; \
              forced by the interpreter (S1b skipped) {} ({:.1}%); \
              an unscripted send stopped a register (forced by the interpreter, not judged) {} \
              ({:.1}%); person causes [{}]; TODAY percentages are shares of the lane's GENERATED \
@@ -469,6 +472,7 @@ impl LaneTotals {
             self.cases,
             self.diverged,
             pct(self.diverged),
+            self.diverged_why,
             self.forced,
             pct(self.forced),
             self.unscripted,
@@ -1585,6 +1589,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         .filter(|(c, _)| diverged(c))
         .map(|(c, _)| c.fn_id().to_string())
         .collect();
+    let diverged_why: Vec<String> = regs.iter().filter_map(|(c, _)| c.peer_diverged()).collect();
     let records: HashMap<String, RegRecord> = regs
         .iter()
         .map(|(c, _)| (c.fn_id().to_string(), record_of(c.fn_id())))
@@ -1691,6 +1696,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         }
         if !diverged_regs.is_empty() {
             t.diverged += 1;
+        }
+        for why in diverged_why {
+            *t.diverged_why.entry(why).or_default() += 1;
         }
         if forced {
             t.forced += 1;
