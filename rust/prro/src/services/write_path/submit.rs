@@ -130,15 +130,17 @@ pub async fn submit_authorized(
 ///   2. the port's live protocol binding must equal the reservation's bound one, all four
 ///      components ([`SubmitRefused::BindingMismatch`]).
 ///
-/// Returns the tax service's answer as is. Nothing here touches the ledger: the attempt was recorded
-/// when the permit was minted (`delivery_reservation::authorize_resend`), the caller closes it
-/// (`stage_send::resend_held`) and the resolver judges the answer (`held_resolution`).
+/// Returns the tax service's answer as is, with the transport-minted observation of the call (slice
+/// E2: the caller reads from it whether the request never left, as the first send's evidence is
+/// read). Nothing here touches the ledger: the attempt was recorded when the permit was minted
+/// (`delivery_reservation::authorize_resend`), the caller closes it (`stage_send::resend_held`) and
+/// the resolver judges the answer (`held_resolution`).
 pub(crate) async fn resubmit_held(
     channel: &dyn DpsChannel,
     port_binding: &DpsProtocolBinding,
     permit: ResendPermit,
     envelope: CheckEnvelope,
-) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
+) -> Result<(Result<CheckAck, DpsError>, RawSendObservation), SubmitRefused> {
     // 1. Same bytes as the first send — the full prost `gen::Check` hash, every wire field.
     if &envelope.wire_hash() != permit.envelope_hash() {
         return Err(SubmitRefused::EnvelopeRebind);
@@ -160,12 +162,11 @@ pub(crate) async fn resubmit_held(
     }
 
     // 3. The wire. The permit was moved in and dies here: it cannot reach the wire twice.
-    let (answer, _observation) = wire(channel, envelope).await;
-    Ok(answer)
+    Ok(wire(channel, envelope).await)
 }
 
-/// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern). Production
-/// code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
+/// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern): its answer.
+/// Production code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
 /// `tests/s7_p2_2_sole_seam.rs`).
 #[cfg(any(test, feature = "test-support"))]
 pub async fn resubmit_held_for_testing(
@@ -174,5 +175,7 @@ pub async fn resubmit_held_for_testing(
     permit: ResendPermit,
     envelope: CheckEnvelope,
 ) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
-    resubmit_held(channel, port_binding, permit, envelope).await
+    resubmit_held(channel, port_binding, permit, envelope)
+        .await
+        .map(|(answer, _observation)| answer)
 }

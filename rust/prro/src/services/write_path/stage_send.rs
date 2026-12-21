@@ -2164,6 +2164,30 @@ fn resend_attempt_completion(
     }
 }
 
+/// Slice E2 — did a resend's request provably never leave? The first send's rule
+/// (`delivery_reservation::is_never_left_evidence`) over the evidence the first send would record
+/// for the same observation: the transport-minted reply mapped as `submit_authorized` maps it
+/// (`shadow_map::map_send_reply`), its evidence leaf's columns
+/// (`EvidenceDiscriminant::to_columns`, as `stage_send::run` reads them).
+fn resend_never_left(
+    observation: &crate::transports::dps::raw_reply::RawSendObservation,
+    doc_type: DocType,
+    binding: &prro_domain::delivery::DpsProtocolBinding,
+    envelope_hash: [u8; 32],
+) -> bool {
+    let evidence = prro_domain::delivery::SubmissionEvidence::Started {
+        response: super::shadow_map::map_send_reply(observation.evidence(), doc_type),
+        binding: binding.clone(),
+        envelope_hash: prro_domain::delivery::EnvelopeHash(envelope_hash),
+    };
+    let cols = prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence)
+        .to_columns();
+    crate::db::repositories::delivery_reservation::is_never_left_evidence(
+        Some(cols.kind),
+        cols.text.as_deref(),
+    )
+}
+
 /// What the resend's first transaction came to. Built once per resend and moved once out of the
 /// transaction, so the size of `Marked` costs nothing worth a box.
 #[allow(clippy::large_enum_variant)]
@@ -2188,8 +2212,9 @@ fn hex32(bytes: &[u8]) -> String {
 /// Slice E1a — send a held document's SAME stored bytes again and return what came of it.
 ///
 /// Callers, each with its own [`ResendAuthority`] (a structural pin holds the door to them): the
-/// held resolver (`held_resolution`, by itself, an online document) and the operator's «Передати ще
-/// раз» (`delivery_retry`, an offline document the drain holds, bd `PRRO_GATE-frt` part 3) — both
+/// held resolver (`held_resolution`, by itself, an online document or — slice E2 — a transient
+/// hold of the drain) and the operator's «Передати ще раз» (`delivery_retry`, an offline document
+/// the drain holds, bd `PRRO_GATE-frt` part 3) — both
 /// under the register's write lease, and only when the tax service's latest check is the held
 /// document's predecessor. It never signs and never touches the document or the reservation:
 ///   * **tx A** (`BEGIN IMMEDIATE`): the document's send inputs and its stored `SignedXml`, the
@@ -2199,8 +2224,10 @@ fn hex32(bytes: &[u8]) -> String {
 ///     (`is_probe = 0`, the same envelope hash) and `HELD_RESEND_INTENT`. A `BytesDiffer` refusal
 ///     commits one CRITICAL `HELD_RESEND_BYTES_DIFFER` per hold instead, and nothing is sent;
 ///   * **wire** — no transaction open: `submit::resubmit_held` (hash + binding guards again);
-///   * **tx B**: the trace row closed with the answer, and `HELD_RESEND_RESULT` — under the
-///     operator's authority also one CRITICAL `OPERATOR_DELIVERY_RETRY`
+///   * **tx B**: the trace row closed with the answer — a request the transport's own evidence
+///     proves never left with `error_kind` [`transport_trace::RESEND_NEVER_LEFT_ERROR_KIND`] (slice
+///     E2: the next permit's minimum gap reads it) — and `HELD_RESEND_RESULT`; under the operator's
+///     authority also one CRITICAL `OPERATOR_DELIVERY_RETRY`
 ///     (`delivery_retry::OPERATOR_DELIVERY_RETRY_EVENT`).
 ///
 /// The rows carry the authority's actor; the operator's say whose authority it was (`authority`).
@@ -2398,32 +2425,39 @@ pub(crate) async fn resend_held(
 
     // ── wire — no transaction open (invariant #1) ──
     let wire_call_started_at = now_db_format();
-    let answer = match super::submit::resubmit_held(
-        dps_channel,
-        &production_dps_binding(),
-        permit,
-        envelope,
-    )
-    .await
-    {
-        Ok(answer) => answer,
-        // Unreachable by construction (the envelope was just rebuilt and hash-checked in tx A; the
-        // binding is the fixed production one). Recorded like a wrapper-side failure: no I/O
-        // happened, the attempt row is closed, the hold stays.
-        Err(refused) => Err(DpsError::Internal(format!(
-            "the resend door refused before any I/O: {refused:?}"
-        ))),
-    };
+    let envelope_hash = *permit.envelope_hash();
+    let binding = production_dps_binding();
+    let (answer, never_left) =
+        match super::submit::resubmit_held(dps_channel, &binding, permit, envelope).await {
+            Ok((answer, observation)) => {
+                let never_left = resend_never_left(&observation, doc_type, &binding, envelope_hash);
+                (answer, never_left)
+            }
+            // Unreachable by construction (the envelope was just rebuilt and hash-checked in tx A;
+            // the binding is the fixed production one). Recorded like a wrapper-side failure: no
+            // I/O happened, the attempt row is closed, the hold stays.
+            Err(refused) => (
+                Err(DpsError::Internal(format!(
+                    "the resend door refused before any I/O: {refused:?}"
+                ))),
+                false,
+            ),
+        };
     let wire_call_finished_at = now_db_format();
     let verdict = resend_verdict(&answer, &own);
 
     // ── tx B — close the trace row + result audit ──
-    let completion = resend_attempt_completion(
+    let mut completion = resend_attempt_completion(
         &answer,
         doc_type,
         wire_call_started_at,
         wire_call_finished_at,
     );
+    // Slice E2: a resend mints no reservation, so the transport's never-left evidence is kept on
+    // its own row — the newest attempt's, which the next permit's minimum gap reads.
+    if never_left && answer.is_err() {
+        completion.error_kind = Some(transport_trace::RESEND_NEVER_LEFT_ERROR_KIND.to_string());
+    }
     let store = match &answer {
         Err(DpsError::Server { code: -12, message }) => {
             super::mac_recovery::regex_extract_store_hash(message).map(|h| hex32(&h))

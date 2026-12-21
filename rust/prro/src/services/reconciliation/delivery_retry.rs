@@ -6,8 +6,10 @@
 //! it: a definite refusal whose cause lay outside the document and was removed by support (the
 //! register's registration, the cashier's key not yet entered at the tax service, …), or a lost
 //! answer / `-3` / a send that never left, the tax service's latest check still the document's
-//! predecessor. The automatic resolver re-sends only ONLINE documents, so until this action the
-//! only move left was `NotAcceptedOffline`, which throws the document and everything after it away.
+//! predecessor. Before this action the only move left was `NotAcceptedOffline`, which throws the
+//! document and everything after it away. (Since slice E2 the automatic resolver sends a
+//! TRANSIENT drain hold again by itself, at most three wire attempts in all; a definite refusal's
+//! hold, and a transient one past those three, stay this action's.)
 //!
 //! One implementation ([`retry_delivery`]) behind two entrances through the service's action runner
 //! (`operator_actions::ActionRunner`, which carries the register's tax-service client):

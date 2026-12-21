@@ -794,14 +794,17 @@ async fn resolver_pass(
     resolution.outcome
 }
 
-/// Case 8. The automatic resolver still refuses to send an offline document the drain holds
-/// (`OfflineOrigin`, nothing sent) — and for an online held document its cap of three wire
-/// attempts in total still holds: two resends, then no more.
+/// Case 8. The automatic resolver still refuses to send an offline document that is not a
+/// document of the session being delivered (`OfflineOrigin`, nothing sent; since slice E2 a
+/// transient hold of the drain itself is the resolver's — `tests/drain_hold_auto_resend.rs`) —
+/// and for an online held document its cap of three wire attempts in total still holds: two
+/// resends, then no more.
 #[tokio::test]
 async fn the_resolver_still_refuses_an_offline_document_and_keeps_its_cap_online() {
     use prro::db::repositories::delivery_reservation::ResendRefused;
     use prro::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
-    // An offline document the drain holds after a lost answer the tax service did not get.
+    // An offline document held after a lost answer the tax service did not get, its session made
+    // one that is not being delivered.
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
@@ -810,6 +813,13 @@ async fn the_resolver_still_refuses_an_offline_document_and_keeps_its_cap_online
     link_back(&g).await;
     g.tax.drop_send_in(1);
     stop(&g).await;
+    sqlx::query(
+        "UPDATE offline_sessions SET state = 'OPEN' WHERE fiscal_number = ? AND state = 'DRAINING'",
+    )
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
     let_the_window_pass(pool).await;
     let sends = g.tax.sends();
     assert_eq!(

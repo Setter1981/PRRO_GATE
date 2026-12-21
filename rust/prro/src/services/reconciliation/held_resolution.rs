@@ -34,8 +34,9 @@
 //! that it does not hold the document, so the resolver sends the SAME stored bytes again
 //! ([`crate::services::write_path::stage_send::resend_held`]): at most
 //! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`] wire attempts per document in total, the first send included,
-//! one per resolver pass; an ONLINE-origin document of the kinds above only (an offline-origin one
-//! is the drain's — E2). The answer decides:
+//! one per resolver pass, [`HELD_RESEND_MIN_GAP_SECS`] after the newest attempt; an ONLINE-origin
+//! document of the kinds above (the node seed still its `previous_hash`), or a drain hold (slice
+//! E2, below). The answer decides:
 //!
 //!   * an id → `Accepted` through the same completion as a `lastChk` proof;
 //!   * `-12` whose `store` is the document's own content hash (the tax service refuses an exact copy
@@ -43,22 +44,59 @@
 //!     only a `lastChk` showing our document, with its id, resolves. Never on `-12` alone;
 //!   * anything else → the hold stays.
 //!
+//! When the attempts are spent the resolver goes on asking `lastChk` only (our document there →
+//! accepted); sending further is the operator's («Передати ще раз», below — no cap).
+//!
+//! The minimum gap guards a previous attempt that may still be in flight at the tax service. One
+//! that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}` evidence: the
+//! first send's on its reservation, `delivery_reservation::is_never_left_evidence`; a resend's on
+//! its own `transport_trace` row, `transport_trace::RESEND_NEVER_LEFT_ERROR_KIND`) was never in
+//! flight: after such a newest attempt the gap does not apply, online and drain holds alike. Every
+//! earlier attempt was permitted only after the gap from the one before it (or after one that never
+//! left), so none of them can be in flight either.
+//!
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
+//!
+//! ## A transient hold of the drain (slice E2, bd `PRRO_GATE-e69` step 2)
+//!
+//! The drain sends the offline backlog; a link lost in the middle of it (a send that never left, or
+//! a lost answer) holds an OFFLINE document the same way (`record_outcome` stops the register). Such
+//! a DRAIN HOLD — a transient hold whose document is offline-origin and a document of the
+//! register's live `DRAINING` session (`delivery_reservation::DRAIN_HOLD_SQL`, one definition read
+//! here and by the permit) — is this resolver's too, of ANY document type the drain sends (the
+//! session's BEGIN, a sale, a return, service cash, a cash advance, a shift open or a Z issued
+//! offline; not the session's END, an online issuance whose type stays the operator's):
+//!
+//!   * `lastChk` shows the held document → accepted with the tax service's id, the same completion
+//!     ([`accept_with_tax_service_id`], this resolver's actor), then what the operator's «Передати
+//!     ще раз» does after its acceptance and nothing more: part 1's resume
+//!     (`delivery_resume::resume_after_ruling`) — a quiet no-op for a transient hold, which
+//!     escalates no shift. [`converge_after_accept`] runs no convergence arm for an offline
+//!     document: it rests `SENT`, the node `GOING_ONLINE`, and the drain's next tick replays it
+//!     (`lastChk` → `KVT1` → `KVT2` → `ACK`) and delivers the rest of the backlog and the END;
+//!   * `lastChk` shows its predecessor → the resend arm above with the drain's rules: NO seed check
+//!     (the predecessor is proven on the wire by that `lastChk`, as for the operator's resend), the
+//!     cap, the gap (waived after an attempt that never left), not a hold boot restored, the bytes
+//!     check;
+//!   * anything else, or no answer → the hold stays.
+//!
+//! A hold of a DEFINITE refusal is never this resolver's: its SELECT is the transient relation.
 //!
 //! ## The operator's authority beside it (bd `PRRO_GATE-frt` part 3)
 //!
 //! The same door (`stage_send::resend_held`) has a second caller: the operator's «Передати ще раз»
-//! ([`super::delivery_retry`]) for an OFFLINE document the drain holds — the case this resolver
-//! refuses (`OfflineOrigin`). Each resend carries its authority
-//! (`delivery_reservation::ResendAuthority`): this resolver's is exactly its rules above
-//! (`ResendAuthority::held_resolver`, the cap of [`HELD_RESEND_MAX_WIRE_ATTEMPTS`], the seed check,
-//! transient holds of its document types, online origin); the operator's — a person's decision,
-//! recorded at every press — is an offline-origin drain hold of a retried class, no seed check
-//! (the predecessor is proven by `lastChk`, asked with this module's [`decide`]), no cap, the same
-//! minimum gap and the same bytes check. Its acceptance is this module's completion with the tax
-//! service's id ([`accept_with_tax_service_id`]), the operator as the actor. Nothing here changed:
-//! the resolver resends, accepts and refuses exactly as before.
+//! ([`super::delivery_retry`]) for an OFFLINE document the drain holds — a definite refusal's hold,
+//! which this resolver never touches, and a transient one whose attempts the resolver has spent.
+//! Each resend carries its authority (`delivery_reservation::ResendAuthority`): this resolver's is
+//! exactly its rules above (`ResendAuthority::held_resolver`: the cap of
+//! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; transient holds — online ones of its document types with the
+//! seed check, drain holds of any type without it); the operator's — a person's decision, recorded
+//! at every press — is an offline-origin drain hold of a retried class, no seed check (the
+//! predecessor is proven by `lastChk`, asked with this module's [`decide`]), no cap, the same
+//! minimum gap (no never-left waiver) and the same bytes check. Its acceptance is this module's
+//! completion with the tax service's id ([`accept_with_tax_service_id`]), the operator as the
+//! actor.
 //!
 //! ## What an `Accept` does
 //!
@@ -70,7 +108,8 @@
 //! ([`converge_after_accept`]); otherwise the next sale could land first, the `SENT` probe would see
 //! that newer check, take the "superseded" branch, and the accepted document would rest `SENT`
 //! forever (blocking the shift's Z quiescence). The CLI's `resolve-operator-pending` runs the same
-//! [`converge_after_accept`] after an operator `Accepted`.
+//! [`converge_after_accept`] after an operator `Accepted`. For a drain hold, part 1's resume comes
+//! first and the convergence leaves the document to the drain (slice E2, above).
 //!
 //! ## Fences
 //!
@@ -81,9 +120,10 @@
 //!   re-drives an `ERROR_RETRYABLE` sibling. Boot never sends.
 //! * Wire calls run under the register's lease but outside every write transaction (invariant #1).
 //! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
-//!   service in/out and cash advance. Shift documents (their Z closing-cash and shift edges), a
-//!   register whose `node_state` was rebuilt at boot (NC-03, operator-only) and a document without a
-//!   content hash are left to the operator.
+//!   service in/out and cash advance — and, slice E2, a drain hold of any type. ONLINE shift
+//!   documents (their Z closing-cash and shift edges), the session's END, an offline document
+//!   outside the session being delivered, a register whose `node_state` was rebuilt at boot (NC-03,
+//!   operator-only) and a document without a content hash are left to the operator.
 //! * A race with the operator is settled by the completion's own authority CAS (generation + active
 //!   pointer + `PENDING_APPLY`): the second resolution fails and its transaction rolls back.
 
@@ -92,6 +132,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
+use super::delivery_resume::resume_after_ruling;
 use super::held_evidence_probe::{self, HeldEvidence};
 use super::last_chk_probe::{self, ProbeOutcome};
 use super::online_convergence;
@@ -101,7 +142,7 @@ use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
-    CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
+    CompletionResult, OperatorResolution, ResendAuthority, ReservationId, DRAIN_HOLD_SQL,
     HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
 use crate::db::tx::with_immediate;
@@ -340,18 +381,20 @@ async fn resolve_observed(
     probe: &ProbeOutcome,
 ) -> anyhow::Result<HeldOutcome> {
     // Re-read the hold with what the verdict needs: the same predicate the probe used, shared with
-    // the resend permit (`authorize_resend`).
+    // the resend permit (`authorize_resend`), and whether it is a drain hold (the permit's own
+    // `DRAIN_HOLD_SQL`).
     #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
+    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>, bool)> =
         sqlx::query_as(&format!(
             "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
-                    fd.previous_hash \
+                    fd.previous_hash, {DRAIN_HOLD_SQL} \
              {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
         ))
         .bind(fiscal_number)
         .fetch_optional(pool)
         .await?;
-    let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash)) = row else {
+    let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash, drain_hold)) = row
+    else {
         return Ok(HeldOutcome::NotEligible {
             why: "the hold no longer rests",
         });
@@ -361,7 +404,8 @@ async fn resolve_observed(
             why: "the hold changed under the probe",
         });
     }
-    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+    // Slice E2: a drain hold is the resolver's whatever its type; any other hold only of these.
+    if !drain_hold && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
         return Ok(HeldOutcome::NotEligible {
             why: "document type is operator-only in this slice (shift documents and others)",
         });
@@ -431,11 +475,38 @@ async fn resolve_observed(
         });
     }
 
+    if drain_hold {
+        resume_after_drain_hold(pool, fiscal_number).await;
+    }
     let document_state = converge_after_accept(pool, view, fiscal_number, document_id).await?;
     Ok(HeldOutcome::Accepted {
         server_fiscal_no,
         document_state,
     })
+}
+
+/// Slice E2 — after a drain hold's acceptance, what the operator's «Передати ще раз» does after
+/// its acceptance and nothing more: part 1's resume (`delivery_resume::resume_after_ruling`, the
+/// resolver as the actor). A transient hold escalates no shift, so this is its quiet no-op (D1, no
+/// row); it would return a shift a stop had sent to manual reconciliation. The acceptance stands
+/// whatever it answers: a refusal writes its own row, a fault is logged, and
+/// `prro admin resume-delivery` remains.
+async fn resume_after_drain_hold(pool: &SqlitePool, fiscal_number: &str) {
+    let resumed = resume_after_ruling(
+        pool,
+        fiscal_number,
+        Some(HELD_RESOLVER_ACTOR),
+        &crate::services::time_budget::SystemClock,
+    )
+    .await;
+    if let Err(e) = resumed {
+        tracing::warn!(
+            target: "prro::services::reconciliation::held_resolution",
+            fiscal_number,
+            error = %e,
+            "delivery not resumed after the resolver's acceptance — prro admin resume-delivery"
+        );
+    }
 }
 
 /// `HELD_AUTO_RESOLVED.proof`: `lastChk` showed our document.
@@ -455,9 +526,9 @@ async fn resend_arm(
     held_unsigned_xml_sha256: &[u8; 32],
     held_previous_hash: Option<&[u8]>,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
-    // The scope gates (document type, online origin, NC-03) live in the permit itself
-    // (`delivery_reservation::authorize_resend` under the resolver's authority), so every resend
-    // under this authority meets them.
+    // The scope gates (document type and online origin — or a drain hold, slice E2 — and NC-03)
+    // live in the permit itself (`delivery_reservation::authorize_resend` under the resolver's
+    // authority), so every resend under this authority meets them.
     let verdict = stage_send::resend_held(
         pool,
         view.dps,

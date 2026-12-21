@@ -655,6 +655,23 @@ pub const RESTING_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
        AND dr.authorized_generation = ns.delivery_generation \
        AND fd.state = 'SENDING'";
 
+/// "A DRAIN HOLD", as one boolean SELECT column over the aliases of
+/// [`HELD_TRANSIENT_HOLD_FROM_WHERE`] / [`RESTING_HOLD_FROM_WHERE`] (`dr`, `fd`): the held
+/// document is OFFLINE-origin (`offline_fiscal_no` set) and a document of the register's live
+/// offline session, which is `DRAINING` (`ux_offline_active` allows one live session per
+/// register) — a document of the backlog the drain is delivering, whatever its type (the
+/// session's BEGIN, a sale, a return, service cash, a cash advance, a shift open or a Z issued
+/// offline). The session's END is not one (an ONLINE issuance, no session on its row), nor is any
+/// online document. One definition, read by the held resolver's re-read of the hold
+/// (`services::reconciliation::held_resolution`) and by [`authorize_resend`] under the resolver's
+/// authority (bd `PRRO_GATE-e69` step 2, slice E2). Only ever interpolated as this compile-time
+/// constant (no user input).
+pub const DRAIN_HOLD_SQL: &str = "(fd.offline_fiscal_no IS NOT NULL AND EXISTS ( \
+       SELECT 1 FROM offline_sessions os \
+        WHERE os.offline_session_id = fd.offline_session_id \
+          AND os.fiscal_number = dr.fiscal_number \
+          AND os.state = 'DRAINING'))";
+
 /// Whose decision ONE resend of a held document's stored bytes is: the rules its permit checks
 /// ([`authorize_resend`]) and the actor its journal rows carry (`stage_send::resend_held`). Both
 /// send the SAME stored bytes through the same door, mint no reservation and record the attempt
@@ -665,7 +682,14 @@ pub enum ResendAuthority {
     /// TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]), one of the resolver's document types,
     /// ONLINE origin, not a hold boot restored (NC-03), the bytes equal to the first send's, the node
     /// seed equal to the document's `previous_hash`, at most `max_wire_attempts` real attempts in
-    /// total (the first send included), `min_gap_secs` since the newest.
+    /// total (the first send included), `min_gap_secs` since the newest. Slice E2 (bd
+    /// `PRRO_GATE-e69` step 2): a DRAIN HOLD ([`DRAIN_HOLD_SQL`]) is the resolver's too — of any
+    /// document type, offline origin, NO seed check (its predecessor is proven on the wire by the
+    /// `lastChk` that opened the resend arm); the cap, the restored-hold refusal and the bytes check
+    /// as for an online document. For either, the minimum gap does not apply after a newest attempt
+    /// that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}` evidence — the
+    /// reservation's for the first send, the resend's own trace row for a resend): it was never in
+    /// flight.
     HeldResolver {
         max_wire_attempts: i64,
         min_gap_secs: i64,
@@ -814,8 +838,9 @@ pub enum ResendRefused {
     /// boundaries, … stay the operator's).
     #[error("document type {doc_type} is not resent (operator-only)")]
     NotResendableType { doc_type: String },
-    /// Scope (E1a): an offline-origin document's resend is the drain's (slice E2).
-    #[error("offline-origin document: its resend is not in this slice")]
+    /// Scope (the resolver's authority): an offline-origin document that is NOT a drain hold
+    /// ([`DRAIN_HOLD_SQL`] — not a document of the register's session being delivered).
+    #[error("offline-origin document outside the offline session being delivered: not resent")]
     OfflineOrigin,
     /// Scope (the operator's authority): an online document's resend is the resolver's.
     #[error("online document: the operator's resend is for an offline document the drain holds")]
@@ -855,19 +880,23 @@ pub enum ResendRefused {
 ///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
 ///   2. scope: a document type the held resolver resolves
 ///      (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, [`ResendRefused::NotResendableType`]); online
-///      origin ([`ResendRefused::OfflineOrigin`] — E2 lifts this one branch); not a hold that boot
-///      restored around a lost `node_state` row ([`ResendRefused::RestoredHold`]);
+///      origin ([`ResendRefused::OfflineOrigin`]); not a hold that boot restored around a lost
+///      `node_state` row ([`ResendRefused::RestoredHold`]) — slice E2: a DRAIN HOLD
+///      ([`DRAIN_HOLD_SQL`]) passes the first two whatever its type;
 ///   3. `envelope_hash` (of the envelope the caller rebuilt from the stored signed file) equals the
 ///      reservation's stored envelope hash ([`ResendRefused::BytesDiffer`]);
 ///   4. the node seed equals the document's `previous_hash` — the 4-pre check of the first send,
-///      repeated because time has passed ([`ResendRefused::SeedMoved`]);
+///      repeated because time has passed ([`ResendRefused::SeedMoved`]) — not for a drain hold,
+///      whose predecessor the `lastChk` before the resend proved;
 ///   5. the document's real wire attempts (`transport_trace`, `is_probe = 0`, the first send
 ///      included) are fewer than `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
 ///   6. the newest of them started on the wire (or, with no wire start recorded, was created) at
 ///      least `min_gap_secs` ago — the previous attempt may otherwise still be in flight at the tax
-///      service ([`ResendRefused::TooSoon`]).
+///      service ([`ResendRefused::TooSoon`]) — unless that newest attempt provably NEVER LEFT (slice
+///      E2: the first send's reservation evidence, [`is_never_left_evidence`]; a resend's own trace
+///      row, `transport_trace::NewestSend::resend_never_left`): it was never in flight.
 ///
-/// Those are the held resolver's rules ([`ResendAuthority::HeldResolver`], unchanged). Under the
+/// Those are the held resolver's rules ([`ResendAuthority::HeldResolver`]). Under the
 /// operator's authority ([`ResendAuthority::Operator`], bd `PRRO_GATE-frt` part 3) steps 1–2 read:
 /// a resting hold of ANY routing class ([`RESTING_HOLD_FROM_WHERE`], [`ResendRefused::NotHeld`]),
 /// its class one the operator's action sends again (`delivery_retry::RETRIED_CLASSES`,
@@ -910,6 +939,7 @@ pub(crate) async fn authorize_resend(
         String,          // fd.transport_profile_id
         bool,            // restored by the NC-03 boot rebuild
         Option<String>,  // dr.routing_class
+        bool,            // a drain hold (`DRAIN_HOLD_SQL`)
     )> = sqlx::query_as(&format!(
         "SELECT dr.document_id, dr.envelope_hash, dr.dps_protocol_id, \
                 dr.protocol_contract_version, dr.capability_profile_version, \
@@ -920,7 +950,7 @@ pub(crate) async fn authorize_resend(
                          AND a.entity_id = dr.fiscal_number \
                          AND json_extract(a.event_payload_json, '$.restored_reservation_id') \
                              = lower(hex(dr.reservation_id))), \
-                dr.routing_class \
+                dr.routing_class, {DRAIN_HOLD_SQL} \
          {hold} AND dr.reservation_id = ?"
     ))
     .bind(NC03_RESTORED_EVENT)
@@ -943,6 +973,7 @@ pub(crate) async fn authorize_resend(
         transport_profile_id,
         restored,
         routing_class,
+        drain_hold,
     )) = row
     else {
         return Err(ResendRefused::NotHeld);
@@ -950,11 +981,12 @@ pub(crate) async fn authorize_resend(
 
     match authority {
         ResendAuthority::HeldResolver { .. } => {
-            if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+            // E2: a drain hold is the resolver's whatever its type; any other hold only of the
+            // resolver's types and of ONLINE origin (E1a, unchanged).
+            if !drain_hold && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
                 return Err(ResendRefused::NotResendableType { doc_type });
             }
-            if offline_fiscal_no.is_some() {
-                // E1a: an offline document the drain holds is the operator's to send again.
+            if offline_fiscal_no.is_some() && !drain_hold {
                 return Err(ResendRefused::OfflineOrigin);
             }
         }
@@ -987,9 +1019,11 @@ pub(crate) async fn authorize_resend(
         ))
     })?;
 
-    // The resolver's online predecessor check; the operator's re-send of an offline document has
-    // its predecessor proven by the `lastChk` asked just before (`delivery_retry`).
+    // The resolver's online predecessor check; a drain hold resent by the resolver (E2) and the
+    // operator's re-send of an offline document have their predecessor proven by the `lastChk`
+    // asked just before (`held_resolution::decide`).
     if matches!(authority, ResendAuthority::HeldResolver { .. })
+        && !drain_hold
         && node_seed.as_deref() != previous_hash.as_deref()
     {
         return Err(ResendRefused::SeedMoved);
@@ -1019,7 +1053,13 @@ pub(crate) async fn authorize_resend(
         }
     }
     let min_gap_secs = authority.min_gap_secs();
-    let settled = newest.age_secs >= min_gap_secs;
+    // E2: the gap guards a previous attempt that may still be in flight; one that provably never
+    // left was never in flight (the resolver's authority, online and drain holds alike).
+    let settled = newest.age_secs >= min_gap_secs
+        || (matches!(authority, ResendAuthority::HeldResolver { .. })
+            && newest_attempt_never_left(tx, reservation_id, &newest)
+                .await
+                .map_err(ResendRefused::Db)?);
     if !settled {
         return Err(ResendRefused::TooSoon {
             wait_secs: min_gap_secs - newest.age_secs,
@@ -1052,6 +1092,30 @@ pub(crate) async fn authorize_resend(
         wire_attempt: used + 1,
         attempt_no,
     })
+}
+
+/// Slice E2 — did the document's NEWEST real attempt provably never leave (the transport's
+/// `NoResponse{LocalHandshakeFailure}` evidence, [`is_never_left_evidence`])? The first send's
+/// evidence is the reservation's own (the only real send so far: `newest.sends == 1`); a resend
+/// records its evidence on its own `transport_trace` row
+/// (`transport_trace::NewestSend::resend_never_left`), the reservation keeping the first send's.
+/// Counting the document's real sends as this hold's attempts is the cap's own convention; a
+/// newest row it cannot place says "no" (the gap then applies).
+async fn newest_attempt_never_left(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    newest: &crate::db::repositories::transport_trace::NewestSend,
+) -> sqlx::Result<bool> {
+    if newest.sends != 1 {
+        return Ok(newest.resend_never_left);
+    }
+    let evidence: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT evidence_kind, evidence_text FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(evidence.is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref())))
 }
 
 /// [`authorize_resend`] for integration tests (the crate's `*_for_testing` seam pattern): the same

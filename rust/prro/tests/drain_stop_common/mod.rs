@@ -74,6 +74,7 @@ type Latest = (Option<String>, Option<Vec<u8>>);
 
 pub struct TaxService {
     sends: AtomicUsize,
+    last_chks: AtomicUsize,
     pub last_id: Mutex<Option<String>>,
     last_sign: Mutex<Option<Vec<u8>>>,
     previous: Mutex<Option<Latest>>,
@@ -95,6 +96,7 @@ impl TaxService {
     pub fn new() -> Arc<Self> {
         Arc::new(TaxService {
             sends: AtomicUsize::new(0),
+            last_chks: AtomicUsize::new(0),
             last_id: Mutex::new(None),
             last_sign: Mutex::new(None),
             previous: Mutex::new(None),
@@ -171,6 +173,10 @@ impl TaxService {
     }
     pub fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
+    }
+    /// How many times `lastChk` was asked (answered or not).
+    pub fn last_chks(&self) -> usize {
+        self.last_chks.load(Ordering::SeqCst)
     }
     /// Refuse (`-5`) the send `ahead` sends from now (0 = the next one).
     pub fn reject_send_in(&self, ahead: usize) {
@@ -295,6 +301,7 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.last_chks.fetch_add(1, Ordering::SeqCst);
         if self.last_chk_down.load(Ordering::SeqCst) {
             return Err(DpsError::Transport("stub: no link".into()));
         }
