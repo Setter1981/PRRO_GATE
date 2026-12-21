@@ -340,8 +340,11 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    operator's\"); PRRO_GATE-e69, the END-held case, has no design yet",
         condition: "at the end of the settle the register is STOP_MODE over an unresolved \
                     reservation of its OFFLINE_SESSION_END document",
-        admitted: "P5 for that register (the settle stops: nothing in production resolves it)",
-        still_demanded: "P1, P2, P3, P6; P5 for every other register",
+        admitted: "P5 for that register (the settle stops: nothing in production resolves it; \
+                   seen with its shift in manual reconciliation too); P2's end only for a \
+                   document at the server of a request with no answer, whose final replay the \
+                   stopped register answers \"in flight\"",
+        still_demanded: "P1, P3, P6, the rest of P2; P5 for every other register",
     },
     Gap {
         id: "FINDING-4",
@@ -642,6 +645,8 @@ pub struct Case {
     settle_rounds: usize,
     /// Registers a FINDING row masks P5 / P2's end for.
     masked_regs: HashSet<usize>,
+    /// Registers FINDING-5 left stopped over their END.
+    stopped_regs: HashSet<usize>,
 }
 
 impl Case {
@@ -675,6 +680,7 @@ impl Case {
             audit_mark: 0,
             settle_rounds: 0,
             masked_regs: HashSet::new(),
+            stopped_regs: HashSet::new(),
         };
         // The prefix: every shift open online, a float in every drawer.
         for reg in 0..n {
@@ -1427,6 +1433,8 @@ impl Case {
                         // delivered); FINDING-5 does not (the session's documents were).
                         if *finding == "FINDING-1" {
                             self.masked_regs.insert(*reg);
+                        } else {
+                            self.stopped_regs.insert(*reg);
                         }
                         self.findings.insert(finding);
                         self.note(format!("{finding} on r{reg}: {why}"));
@@ -1648,7 +1656,25 @@ impl Case {
                     .find(|d| d.document_id == id)
                     .map(|d| d.doc_type.as_str())
                     .unwrap_or("?");
-                if !matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
+                if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
+                    continue;
+                }
+                // FINDING-5: on a register left stopped over its END, the final replay of a
+                // request with no answer cannot be answered (in flight): its document at the
+                // server is admitted.
+                if self.stopped_regs.contains(&reg) {
+                    let mut of_unanswered = false;
+                    for q in self.w.reqs.iter().filter(|q| q.reg == reg && q.ans == Ans::NoAnswer) {
+                        of_unanswered |= documents_of(self.lane.db(), &r.fn_id, &q.idem)
+                            .await
+                            .iter()
+                            .any(|(d, _, _)| *d == id);
+                    }
+                    if of_unanswered {
+                        continue;
+                    }
+                }
+                {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
                         format!(
