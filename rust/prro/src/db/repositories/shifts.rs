@@ -217,6 +217,17 @@ pub async fn detached_for_fn_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
 ) -> sqlx::Result<Vec<ShiftRow>> {
+    detached_for_fn(&mut **tx, fiscal_number).await
+}
+
+/// [`detached_for_fn_tx`] on any connection — a pool or a plain connection, outside a write
+/// transaction (slice 3 of the design: the drain's "do nothing" guard, the escalation's read
+/// before its transaction — a caller that writes re-checks inside its envelope by the CAS of
+/// the move itself — and the shift release's preconditions). The same query. Read only.
+pub async fn detached_for_fn<'e, E>(exec: E, fiscal_number: &str) -> sqlx::Result<Vec<ShiftRow>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let rows: Vec<ShiftRowColumns> = sqlx::query_as(
         "SELECT shift_id, fiscal_number, serial, state, cash_balance_kop, opened_by_cashier_id \
          FROM shifts \
@@ -228,7 +239,7 @@ pub async fn detached_for_fn_tx(
     )
     .bind(fiscal_number)
     .bind(fiscal_number)
-    .fetch_all(&mut **tx)
+    .fetch_all(exec)
     .await?;
     Ok(rows
         .into_iter()

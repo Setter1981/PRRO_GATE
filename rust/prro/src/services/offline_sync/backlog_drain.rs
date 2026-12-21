@@ -837,7 +837,14 @@ async fn drain_recording<'a>(
     // The shift_state mirror is authoritative here — escalate writes the
     // shift CAS + mirror atomically (apply_shift_transition, RS-3 C1); the
     // SEAM-D-1 mirror-desync concern is a boot-reconstruction path, not this.
-    if ns.shift_state == ShiftState::RequiresManualReconciliation {
+    //
+    // A DETACHED shift (design "a new shift during a long outage", slice 3: a shift closed
+    // offline, not the register's current one) in manual reconciliation stops the register as
+    // a whole too (operator's decision 3: across a shift boundary the register stops until
+    // support). One pool read, only when the current shift is not in manual reconciliation.
+    if ns.shift_state == ShiftState::RequiresManualReconciliation
+        || detached_in_manual_reconciliation(pool, fiscal_number).await?
+    {
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 
@@ -2584,6 +2591,23 @@ pub(crate) enum EscalationOutcome {
 /// set without a current_shift_id) → `BootError::Internal`.  The boot-KVT2
 /// NULL-shift edge (a stray KVT2 on a Closed shift) is handled by the caller
 /// (a distinct no-shift audit) BEFORE calling this helper.
+///
+/// **Detached shifts** (design "a new shift during a long outage", slice 3 — operator's
+/// decision 3: across a shift boundary the register stops as a whole until support): when
+/// this returns, no detached shift of the register (a `CLOSING_LOCAL_PENDING_DRAIN` row that
+/// is not `ns.current_shift_id`) is left in `CLOSING_LOCAL_PENDING_DRAIN` — whichever shift
+/// the failed document belongs to. Each is moved to `REQUIRES_MANUAL_RECONCILIATION` (edge 14,
+/// `apply_detached_shift_transition`, the row only) with the same Critical `event_name` row
+/// the current shift gets (entity = that shift), oldest first:
+///   * in the SAME transaction as the current shift's move, after it;
+///   * when the current shift needs no move (already in manual reconciliation) or cannot be
+///     moved (the no-shift answer), in one transaction of their own — the outcome for the
+///     caller stays what it is without them.
+///
+/// They are read from the pool before any transaction ([`pending_detached_shifts`]) and
+/// re-checked inside it by the CAS of each move (a row no longer
+/// `CLOSING_LOCAL_PENDING_DRAIN` is not moved and gets no row). A register with no detached
+/// shift: exactly the writes and transactions of before (one read more).
 #[allow(clippy::too_many_arguments)] // 8 args — forensic escalation seam (doc/class/position) + the escalate/no-shift event pair
 pub(crate) async fn escalate_fn_to_manual_recon(
     pool: &SqlitePool,
@@ -2596,8 +2620,21 @@ pub(crate) async fn escalate_fn_to_manual_recon(
     no_shift_event: &'static str,
 ) -> Result<EscalationOutcome, BootError> {
     let from_state = ns.shift_state;
+    let detached = pending_detached_shifts(pool, fiscal_number).await?;
     // Idempotent no-op: already escalated (re-ticking convergence / re-boot).
     if from_state == ShiftState::RequiresManualReconciliation {
+        if !detached.is_empty() {
+            escalate_detached_shifts_alone(
+                pool,
+                fiscal_number,
+                detached,
+                failed_doc_id,
+                failure_class,
+                halt_position,
+                event_name,
+            )
+            .await?;
+        }
         return Ok(EscalationOutcome::Escalated);
     }
     // Non-escalatable shift → operator surface WITHOUT a CAS (NEVER a Forbidden
@@ -2633,6 +2670,18 @@ pub(crate) async fn escalate_fn_to_manual_recon(
         )
         .await
         .map_err(BootError::Database)?;
+        if !detached.is_empty() {
+            escalate_detached_shifts_alone(
+                pool,
+                fiscal_number,
+                detached,
+                failed_doc_id,
+                failure_class,
+                halt_position,
+                event_name,
+            )
+            .await?;
+        }
         return Ok(EscalationOutcome::NoEscalatableShift);
     }
     let shift_id: ShiftId = ns
@@ -2673,6 +2722,17 @@ pub(crate) async fn escalate_fn_to_manual_recon(
                     Some(&payload.to_string()),
                 )
                 .await?;
+                // The register's detached shifts move with it, in this transaction.
+                escalate_detached_shifts_tx(
+                    tx,
+                    &fiscal_number_owned,
+                    &detached,
+                    failed_doc_id,
+                    &failure_class_owned,
+                    halt_position,
+                    event_name,
+                )
+                .await?;
             }
             Ok::<shifts::TransitionOutcome, anyhow::Error>(outcome)
         })
@@ -2695,6 +2755,116 @@ pub(crate) async fn escalate_fn_to_manual_recon(
     Ok(EscalationOutcome::Escalated)
 }
 
+/// The register's detached shifts still `CLOSING_LOCAL_PENDING_DRAIN` (oldest first) — the ones a
+/// stop must move ([`escalate_fn_to_manual_recon`]). A pool read, before any transaction.
+async fn pending_detached_shifts(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<Vec<ShiftId>, BootError> {
+    Ok(shifts::detached_for_fn(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+        .into_iter()
+        .filter(|row| row.state == ShiftState::ClosingLocalPendingDrain)
+        .map(|row| row.shift_id)
+        .collect())
+}
+
+/// Whether a detached shift of the register is in `REQUIRES_MANUAL_RECONCILIATION` — the drain
+/// then does nothing for the register (the AUD-K8-1 guard, for every not-closed shift). A pool
+/// read.
+async fn detached_in_manual_reconciliation(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<bool, BootError> {
+    Ok(shifts::detached_for_fn(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+        .iter()
+        .any(|row| row.state == ShiftState::RequiresManualReconciliation))
+}
+
+/// Edge 14 for each of `detached` (oldest first) inside the caller's envelope, each applied move
+/// with its own Critical `event_name` row (entity = that shift; the current shift's payload, its
+/// own state, `detached: true`). A row the CAS finds no longer `CLOSING_LOCAL_PENDING_DRAIN` is
+/// left as it is, with no row. Pure SQL (invariant #1).
+async fn escalate_detached_shifts_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    detached: &[ShiftId],
+    failed_doc_id: DocumentId,
+    failure_class: &str,
+    halt_position: usize,
+    event_name: &'static str,
+) -> anyhow::Result<()> {
+    for &shift_id in detached {
+        let outcome = shift_transition::apply_detached_shift_transition(
+            tx,
+            fiscal_number,
+            shift_id,
+            ShiftState::ClosingLocalPendingDrain,
+            ShiftState::RequiresManualReconciliation,
+        )
+        .await?;
+        if let shifts::TransitionOutcome::Applied = outcome {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "shift_id": hex_lower(shift_id.as_bytes()),
+                "document_id": hex_lower(failed_doc_id.as_bytes()),
+                "failure_class": failure_class,
+                "current_shift_state": ShiftState::ClosingLocalPendingDrain.as_str(),
+                "halt_position": halt_position,
+                "detached": true,
+            });
+            audit_log::append_tx(
+                tx,
+                "shift",
+                &hex_lower(shift_id.as_bytes()),
+                event_name,
+                Severity::Critical,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// [`escalate_detached_shifts_tx`] in one transaction of its own — for the escalation's early
+/// returns, where the current shift needs no move or cannot be moved.
+async fn escalate_detached_shifts_alone(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    detached: Vec<ShiftId>,
+    failed_doc_id: DocumentId,
+    failure_class: &str,
+    halt_position: usize,
+    event_name: &'static str,
+) -> Result<(), BootError> {
+    let fiscal_number_owned = fiscal_number.to_string();
+    let failure_class_owned = failure_class.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            escalate_detached_shifts_tx(
+                tx,
+                &fiscal_number_owned,
+                &detached,
+                failed_doc_id,
+                &failure_class_owned,
+                halt_position,
+                event_name,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number: fiscal_number.to_string(),
+        source,
+    })
+}
+
 /// A pending-drain shift whose ANCHOR lifecycle document is dead, escalated to
 /// `RequiresManualReconciliation` (STOP-O3-1 fix (b); edges 6 / 14, spec §16.7 family 1).
 ///
@@ -2710,9 +2880,16 @@ pub(crate) async fn escalate_fn_to_manual_recon(
 ///   `NotAcceptedOffline` ruling cancels every later offline document of the session, and
 ///   that cohort can contain the shift's own Z or SHIFT_OPEN.
 ///
-/// `Ok(None)` when the shift is not pending-drain, has a live anchor, or `ns` carries no
-/// `current_shift_id` (the `ShiftStateMirrorDrift` class, the scan's to report). Idempotent
-/// through [`escalate_fn_to_manual_recon`].
+/// Besides the current shift, every DETACHED shift (design "a new shift during a long outage",
+/// slice 3: a `CLOSING_LOCAL_PENDING_DRAIN` row that is not the current one) whose closing
+/// document (`SHIFT_CLOSE` / `Z_REPORT`) is dead is an orphan the same way: the register is
+/// escalated as a whole ([`escalate_fn_to_manual_recon`] then moves every not-closed shift),
+/// the first such shift's latest dead closing document being the forensic anchor.
+///
+/// `Ok(None)` when neither the current shift nor a detached one is orphaned: the current shift
+/// is not pending-drain, has a live anchor, or `ns` carries no `current_shift_id` (the
+/// `ShiftStateMirrorDrift` class, the scan's to report). Idempotent through
+/// [`escalate_fn_to_manual_recon`].
 pub(crate) async fn escalate_orphaned_pending_drain_shift(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -2721,6 +2898,51 @@ pub(crate) async fn escalate_orphaned_pending_drain_shift(
     event_name: &'static str,
     no_shift_event: &'static str,
 ) -> Result<Option<EscalationOutcome>, BootError> {
+    let anchor_doc_id = match orphaned_current_shift_anchor(pool, fiscal_number, ns).await? {
+        Some(anchor) => anchor,
+        None => match orphaned_detached_shift_anchor(pool, fiscal_number).await? {
+            Some(anchor) => anchor,
+            None => return Ok(None),
+        },
+    };
+    escalate_fn_to_manual_recon(
+        pool,
+        fiscal_number,
+        ns,
+        anchor_doc_id,
+        failure_class,
+        0,
+        event_name,
+        no_shift_event,
+    )
+    .await
+    .map(Some)
+}
+
+/// The first detached `CLOSING_LOCAL_PENDING_DRAIN` shift (oldest first) whose every closing
+/// document is dead: `Some(its latest dead closing document, or the zero id)`; `None` when
+/// there is no such shift. Pool reads.
+async fn orphaned_detached_shift_anchor(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<Option<DocumentId>, BootError> {
+    for shift_id in pending_detached_shifts(pool, fiscal_number).await? {
+        if let Some(anchor) =
+            dead_anchor_of(pool, fiscal_number, shift_id, "('SHIFT_CLOSE','Z_REPORT')").await?
+        {
+            return Ok(Some(anchor));
+        }
+    }
+    Ok(None)
+}
+
+/// The current shift's orphan check (STOP-O3-1 fix (b)): `Some(anchor)` when it is pending-drain
+/// and every anchor document of it is dead; `None` otherwise.
+async fn orphaned_current_shift_anchor(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    ns: &crate::db::repositories::node_state::NodeStateRow,
+) -> Result<Option<DocumentId>, BootError> {
     let anchor_types: &str = match ns.shift_state {
         ShiftState::OpenedLocalPendingDrain => "('SHIFT_OPEN')",
         ShiftState::ClosingLocalPendingDrain => "('SHIFT_CLOSE','Z_REPORT')",
@@ -2729,6 +2951,17 @@ pub(crate) async fn escalate_orphaned_pending_drain_shift(
     let Some(shift_id) = ns.current_shift_id else {
         return Ok(None);
     };
+    dead_anchor_of(pool, fiscal_number, shift_id, anchor_types).await
+}
+
+/// `None` when `shift_id` has a live document of `anchor_types` (not `ABORTED` / `REJECTED` /
+/// `CANCELLED`); otherwise `Some(the latest dead one, or the zero id when there is none)`.
+async fn dead_anchor_of(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    anchor_types: &str,
+) -> Result<Option<DocumentId>, BootError> {
     let live_anchor_count: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
@@ -2757,22 +2990,12 @@ pub(crate) async fn escalate_orphaned_pending_drain_shift(
     .fetch_optional(pool)
     .await
     .map_err(BootError::Database)?;
-    let anchor_doc_id = dead_anchor
-        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
-        .map(DocumentId::from_bytes)
-        .unwrap_or(DocumentId::from_bytes([0u8; 16]));
-    escalate_fn_to_manual_recon(
-        pool,
-        fiscal_number,
-        ns,
-        anchor_doc_id,
-        failure_class,
-        0,
-        event_name,
-        no_shift_event,
-    )
-    .await
-    .map(Some)
+    Ok(Some(
+        dead_anchor
+            .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+            .map(DocumentId::from_bytes)
+            .unwrap_or(DocumentId::from_bytes([0u8; 16])),
+    ))
 }
 
 /// W9b C4 drain manual-escalation wrapper — preserves the
@@ -2862,6 +3085,9 @@ async fn ensure_and_drain_session_end(
     ns: &node_state::NodeStateRow,
     summary: &mut DrainSummary,
 ) -> Result<(), BootError> {
+    // The END is bound to the register's CURRENT shift — the newest one — never to a detached
+    // shift of the same session (design "a new shift during a long outage", slice 3; pinned by
+    // `tests/shift_detached_drain.rs`).
     let shift_id = match ns.current_shift_id {
         Some(s) => s,
         // No shift bound → this is NOT a B10-eligible offline session: the
@@ -3533,6 +3759,13 @@ where
 ///     re-checks that the session has no documents and takes its
 ///     `OPEN → DRAINING` edge first, all in the same transaction.
 ///
+/// **Detached shifts** (design "a new shift during a long outage", slice 3), for every entry:
+/// after the session is closed and before the current shift's own edge, every detached shift
+/// of the register is checked and closed by edge 13 ([`close_detached_shifts_tx`]); their ids
+/// (oldest first) go into the completion row's payload as `detached_shifts_closed` — the key
+/// is absent when there are none, so that row is byte-for-byte what it was. A detached shift
+/// that cannot be closed rolls the whole envelope back (`BootError::Internal`).
+///
 /// `summary.mark_finalized()` runs **after** the envelope commits
 /// (defensive double-check); the COMPLETED audit payload encodes
 /// `finalized=true` directly to avoid the in-memory/audit-row drift
@@ -3596,7 +3829,9 @@ async fn commit_finalize_envelope(
     // the post-crash recovery finalizes apart from per-tick finalizes
     // (both share the 5-write envelope; only audit shape differs).
     payload["entry_reason"] = serde_json::Value::String(entry.entry_reason_str().to_string());
-    let payload_owned = payload.to_string();
+    // Serialized inside the envelope: the detached shifts it closes are added to it there
+    // (only when there are some — without them the row is exactly what it always was).
+    let mut payload_owned = payload;
     let audit_event_name = entry.audit_event_name();
     // MED-C6-2 fix (2026-05-21): W5 session-lifecycle audit shape for
     // the Draining → Closed transition (matches `OfflineSessionService::
@@ -3698,6 +3933,18 @@ async fn commit_finalize_envelope(
                     sid = session_id_hex_owned,
                 ));
             }
+            // (2b) Design "a new shift during a long outage", slice 3: every DETACHED shift of
+            // the register (closed offline, not the current one) is closed here — edge 13,
+            // its closing drawer stored — oldest first, beside the current shift's own edge.
+            let closed_detached = close_detached_shifts_tx(tx, &fiscal_number_owned).await?;
+            if !closed_detached.is_empty() {
+                payload_owned["detached_shifts_closed"] = serde_json::Value::Array(
+                    closed_detached
+                        .iter()
+                        .map(|id| serde_json::Value::String(hex_lower(id.as_bytes())))
+                        .collect(),
+                );
+            }
             // (3) MED-W9B-1 (2026-05-21): close the pending-drain
             // shift ladder atomically with the mode + session
             // transition.  Only fires if the prereq pass observed
@@ -3751,16 +3998,21 @@ async fn commit_finalize_envelope(
                 audit_event_name,
                 Severity::Info,
                 None,
-                Some(&payload_owned),
+                Some(&payload_owned.to_string()),
             )
             .await?;
             Ok::<(), anyhow::Error>(())
         })
     })
     .await
-    .map_err(|source| BootError::ReconciliationFailed {
-        fiscal_number: fiscal_number.to_string(),
-        source,
+    .map_err(|source| match source.downcast::<DetachedShiftNotClosable>() {
+        // A detached shift the finalize cannot close: structural drift, the same class of
+        // answer as an unexpected state of the current shift; nothing was changed.
+        Ok(refused) => BootError::Internal(refused.0),
+        Err(source) => BootError::ReconciliationFailed {
+            fiscal_number: fiscal_number.to_string(),
+            source,
+        },
     })?;
     // (4) Mark summary finalized AFTER envelope commits.  The typed
     // `mark_finalized()` guard re-runs `finalize_eligibility()` and
@@ -3774,6 +4026,83 @@ async fn commit_finalize_envelope(
         ))
     })?;
     Ok(())
+}
+
+/// A detached shift the finalize cannot close (its text says why): the finalize envelope rolls
+/// back and the drain answers `BootError::Internal` — nothing was changed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct DetachedShiftNotClosable(String);
+
+/// The finalize's close of the register's DETACHED shifts (design "a new shift during a long
+/// outage", slice 3), inside the finalize envelope: every detached row
+/// ([`shifts::detached_for_fn_tx`], oldest first) is checked first, then each is closed by edge
+/// 13 (`apply_detached_shift_transition`, which stores that shift's closing drawer). Returns the
+/// closed shifts, oldest first (empty for a register with no detached shift: one read, no
+/// write).
+///
+/// Each row must be `CLOSING_LOCAL_PENDING_DRAIN` (a detached shift in manual reconciliation
+/// at a finalize is a contradiction — the drain does nothing for such a register), and its
+/// closing document (`Z_REPORT` / `SHIFT_CLOSE` bound to it, not `ABORTED` / `REJECTED` /
+/// `CANCELLED`) must exist, be exactly one, and be `ACK`: "closed" means the tax service has
+/// the Z. A row that fails → [`DetachedShiftNotClosable`]: the whole finalize rolls back, the
+/// session stays as it was, nothing is half-closed. Pure SQL (invariant #1).
+async fn close_detached_shifts_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<Vec<ShiftId>> {
+    let detached = shifts::detached_for_fn_tx(tx, fiscal_number).await?;
+    for row in &detached {
+        let shift_hex = hex_lower(row.shift_id.as_bytes());
+        if row.state != ShiftState::ClosingLocalPendingDrain {
+            return Err(DetachedShiftNotClosable(format!(
+                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
+                 is {state}, not CLOSING_LOCAL_PENDING_DRAIN: a detached shift in manual \
+                 reconciliation is not closed by the drain; nothing was changed",
+                state = row.state.as_str(),
+            ))
+            .into());
+        }
+        let closing: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM fiscal_documents \
+             WHERE fiscal_number = ? AND shift_id = ? \
+               AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') \
+               AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
+        )
+        .bind(fiscal_number)
+        .bind(crate::db::types::DbShiftId(row.shift_id))
+        .fetch_all(&mut **tx)
+        .await?;
+        if closing.len() != 1 || closing[0] != DocState::Ack.as_str() {
+            return Err(DetachedShiftNotClosable(format!(
+                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
+                 has closing document(s) {closing:?}, not exactly one ACK: the tax service does \
+                 not have its Z; nothing was changed"
+            ))
+            .into());
+        }
+    }
+    let mut closed = Vec::with_capacity(detached.len());
+    for row in detached {
+        let outcome = shift_transition::apply_detached_shift_transition(
+            tx,
+            fiscal_number,
+            row.shift_id,
+            ShiftState::ClosingLocalPendingDrain,
+            ShiftState::Closed,
+        )
+        .await?;
+        if !matches!(outcome, shifts::TransitionOutcome::Applied) {
+            return Err(DetachedShiftNotClosable(format!(
+                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
+                 CLOSING_LOCAL_PENDING_DRAIN → CLOSED produced {outcome:?}; nothing was changed",
+                shift_hex = hex_lower(row.shift_id.as_bytes()),
+            ))
+            .into());
+        }
+        closed.push(row.shift_id);
+    }
+    Ok(closed)
 }
 
 /// NotEligible-arm helper: emit `OFFLINE_DRAIN_PARTIAL` audit with the
