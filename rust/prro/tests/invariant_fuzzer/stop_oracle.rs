@@ -496,8 +496,8 @@ pub async fn working(ctx: &FuzzCtx) -> Result<(), String> {
     if !docs.is_empty() {
         not.push(format!("documents (lnd, type, state) {docs:?}"));
     }
-    let shifts: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, state FROM shifts WHERE fiscal_number = ? \
+    let shifts: Vec<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT serial, state FROM shifts WHERE fiscal_number = ? \
          AND state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR')",
     )
     .bind(ctx.fn_id())
