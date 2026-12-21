@@ -496,3 +496,48 @@ pub(crate) fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
         .collect();
     Ok(list)
 }
+
+#[cfg(test)]
+mod tests {
+    //! The guards on a real print queue: the end of a part that the spooler refuses is an
+    //! error, never taken for granted (`EndDocPrinter` succeeding is what makes a job printed).
+
+    use super::*;
+
+    /// The workflow's held test printer (`PRINT_SERVICE_TEST_HELD_PRINTER`): its queue only
+    /// keeps jobs. Without it these tests fail on CI and are skipped elsewhere.
+    fn held_printer() -> Option<String> {
+        match std::env::var("PRINT_SERVICE_TEST_HELD_PRINTER") {
+            Ok(name) if !name.trim().is_empty() => Some(name),
+            _ if std::env::var_os("CI").is_some() => {
+                panic!("PRINT_SERVICE_TEST_HELD_PRINTER must be set on CI (print-service.yml)")
+            }
+            _ => {
+                eprintln!("skipped: no PRINT_SERVICE_TEST_HELD_PRINTER");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_document_the_spooler_refuses_is_an_error() {
+        let Some(name) = held_printer() else { return };
+        let handle = PrinterHandle::open(&name).expect("the held printer opens");
+        // No document was started on this handle: the spooler refuses to end one.
+        let doc = Started {
+            printer: &handle,
+            part: Part::Doc,
+            open: true,
+        };
+        let e = doc.end().unwrap_err();
+        assert_eq!(e.call, "EndDocPrinter", "{e}");
+        assert_ne!(e.code, 0, "{e}");
+        let page = Started {
+            printer: &handle,
+            part: Part::Page,
+            open: true,
+        };
+        let e = page.end().unwrap_err();
+        assert_eq!(e.call, "EndPagePrinter", "{e}");
+    }
+}

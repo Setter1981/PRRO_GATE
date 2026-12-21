@@ -788,7 +788,10 @@ mod tests {
 
     #[test]
     fn every_letters_ink_lies_in_its_own_cell_and_no_two_letters_look_alike() {
-        ink_in_own_cells(&format!("{UKRAINIAN}WMЖШЩЮ@%#&0Q"));
+        // Every Ukrainian letter, both cases; then the widest Latin letters and signs, apart
+        // (Latin `M` is drawn like Cyrillic `М` on purpose).
+        ink_in_own_cells(UKRAINIAN);
+        ink_in_own_cells("WMQ@%#&0");
     }
 
     /// The signs a Ukrainian receipt prints besides letters (the face may lack them: then
@@ -798,6 +801,8 @@ mod tests {
         ink_in_own_cells("₴№€§«»");
     }
 
+    /// Draw `letters` one in every other cell: every pixel of ink is in a cell of a letter,
+    /// every letter leaves ink, and no two of them give the same picture.
     fn ink_in_own_cells(letters: &str) {
         let (cw, ch) = (12, 24);
         let (cmds, at) = letters_in_cells(letters, 48, (cw, ch));
@@ -986,9 +991,45 @@ mod tests {
         assert_eq!(courier, "Courier New");
     }
 
-    /// The end-to-end path: a job drawn by a real driver into a file, through Windows' own
-    /// "Microsoft Print to PDF" printer when this computer has it (a file given to `StartDocW`
-    /// means no dialog — a path of these tests only, never a setting).
+    /// The service's GDI path into a file instead of the port: what a "print to a file" printer
+    /// needs to print without its dialog. These tests only — never a setting.
+    struct IntoFile(String);
+
+    impl Drawer for IntoFile {
+        fn measure(
+            &self,
+            printer: &str,
+            wanted_length: Option<u32>,
+            font: Option<&str>,
+        ) -> Result<Measured, DrawError> {
+            measure(printer, wanted_length, font, Port::NotChecked)
+        }
+
+        fn draw(
+            &self,
+            printer: &str,
+            document: &str,
+            wanted_length: Option<u32>,
+            plan: &Plan,
+            face: &str,
+            go_on: &dyn Fn() -> bool,
+        ) -> Result<u32, DrawError> {
+            draw(
+                printer,
+                document,
+                wanted_length,
+                plan,
+                face,
+                go_on,
+                Output::File(&self.0),
+            )
+        }
+    }
+
+    /// The whole job through a real driver: `print_job` (measure; ask for a page as long as the
+    /// job; measure again; plan; draw) on Windows' own "Microsoft Print to PDF" printer when this
+    /// computer has it, into a file (a file given to `StartDocW` means no dialog). The PDF must
+    /// have as many pages as the plan.
     #[test]
     fn a_job_drawn_through_the_print_to_pdf_driver_into_a_file() {
         let printers = crate::winspool::system_printers().expect("the system's printers");
@@ -1030,21 +1071,44 @@ mod tests {
             margin_left: 0,
             margin_right: 0,
         };
-        let p = plan(&l, &m.page, &grid).unwrap();
         let dir = std::env::temp_dir().join(format!("print-service-pdf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sheet.pdf");
         let path = file.to_string_lossy().to_string();
-        let job = draw(
+        let drawer = IntoFile(path.clone());
+        let done = crate::driver::print_job(
+            &drawer,
             &pdf.name,
             "ps-test-pdf",
+            &l,
+            &grid,
             None,
-            &p,
-            &m.face,
             &|| true,
-            Output::File(&path),
         )
         .expect("drawn into the file");
+        let need = plan(
+            &l,
+            &PageInfo {
+                custom_length: true,
+                ..m.page
+            },
+            &grid,
+        )
+        .unwrap()
+        .length;
+        eprintln!(
+            "Print to PDF: the job needs {need} px; drawn on {:?} (paper {} px): {} pages, \
+             a page as long as the job {}",
+            done.measured.page,
+            done.measured.physical_h,
+            done.pages,
+            if done.pages == 1 && need > m.page.printable_h {
+                "granted"
+            } else {
+                "not granted (or not needed)"
+            }
+        );
+        let job = done.queue_job;
         // The spooler writes the file after EndDoc: wait for it.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let bytes = loop {
@@ -1065,15 +1129,16 @@ mod tests {
             &bytes[..bytes.len().min(16)]
         );
         let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        // Page objects: "/Type /Page" (or without the space), less the one page tree "/Pages".
+        let pages = count(b"/Type /Page") + count(b"/Type/Page")
+            - count(b"/Type /Pages")
+            - count(b"/Type/Pages");
         eprintln!(
-            "Print to PDF: job {job}, {} bytes, {} pages planned; \"/Type /Page\" {} times, \
-             \"/Type/Page\" {} times, the face's name {} times",
+            "Print to PDF: job {job}, {} bytes, {} pages planned, {pages} page objects in the PDF",
             bytes.len(),
-            p.pages,
-            count(b"/Type /Page"),
-            count(b"/Type/Page"),
-            count(m.face.replace(' ', "").as_bytes()) + count(m.face.as_bytes())
+            done.pages,
         );
+        assert_eq!(pages, done.pages as usize, "the PDF's pages and the plan's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

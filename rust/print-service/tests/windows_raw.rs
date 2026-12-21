@@ -8,16 +8,42 @@
 //!   queue, where their document names can be read back.
 //!
 //! Without the variables these tests FAIL when `CI` is set (never a silent skip) and are skipped
-//! with a printed line otherwise. Only one test uses the port, so the tests may run at once.
+//! with a printed line otherwise. The tests that listen on the port take [`PORT`] first, so the
+//! tests may run at once.
 #![cfg(windows)]
 
 mod support;
 
 use std::time::Duration;
 
+use print_contract::{Base, Item};
+use print_service::caps::{Capabilities, Overrides};
+use print_service::render::render;
 use serde_json::{json, Value};
 use support::{job, windows, Service};
 use tokio::io::AsyncReadExt;
+
+/// One test at a time listens behind the test printer's port.
+static PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Listen on the test printer's port and receive the next job Windows sends there.
+async fn receive_one(port: u16) -> tokio::task::JoinHandle<Vec<u8>> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("the test printer's port is free for the test to listen on");
+    tokio::spawn(async move {
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
+            .await
+            .expect("Windows connected to the test printer's port")
+            .unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), conn.read_to_end(&mut got))
+            .await
+            .expect("Windows ended the job's connection")
+            .unwrap();
+        got
+    })
+}
 
 struct TestPrinters {
     printer: String,
@@ -107,21 +133,8 @@ const PRINTER_80MM: &str = "base = \"80mm\"\ncode_page = \"cp1251\"\ndrawer = tr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_reaches_the_windows_printers_port_byte_for_byte() {
     let Some(p) = test_printers() else { return };
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", p.port))
-        .await
-        .expect("the test printer's port is free for the test to listen on");
-    let receiver = tokio::spawn(async move {
-        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
-            .await
-            .expect("Windows connected to the test printer's port")
-            .unwrap();
-        let mut got = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), conn.read_to_end(&mut got))
-            .await
-            .expect("Windows ended the job's connection")
-            .unwrap();
-        got
-    });
+    let _port = PORT.lock().await;
+    let receiver = receive_one(p.port).await;
     let toml = format!(
         "max_wait_ms = 30000\nwrite_timeout_ms = 30000\n{}",
         windows("front", &p.printer, PRINTER_80MM)
@@ -140,6 +153,96 @@ async fn a_job_reaches_the_windows_printers_port_byte_for_byte() {
     assert_eq!(code, 200, "{a}");
     assert_eq!(a["outcome"], "printed", "{a}");
     assert_eq!(svc.printer_state("front").await["state"], "ready");
+}
+
+/// A job of several of the hand-over's pieces (`WritePrinter` is given at most 64 KiB a call):
+/// every byte reaches the port, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_longer_than_one_write_reaches_the_port_whole() {
+    let Some(p) = test_printers() else { return };
+    let _port = PORT.lock().await;
+    let receiver = receive_one(p.port).await;
+    let toml = format!(
+        "max_wait_ms = 30000\nwrite_timeout_ms = 30000\n{}",
+        windows("front", &p.printer, "base = \"80mm\"")
+    );
+    let svc = Service::start(&toml).await;
+    let items = support::big_items(300_000);
+    let want = render(
+        &serde_json::from_value::<Vec<Item>>(items.clone()).unwrap(),
+        &Capabilities::build(Base::Mm80, &Overrides::default()).unwrap(),
+    )
+    .unwrap()
+    .bytes;
+    assert!(want.len() > 4 * 64 * 1024, "{} bytes", want.len());
+    let mut body = job("front", "wait", items);
+    body["wait_ms"] = json!(30000);
+    body["job_id"] = json!(format!("ps-ci-long-{}", std::process::id()));
+    let (code, a) = svc.print(body).await;
+    let got = match receiver.await {
+        Ok(got) => got,
+        Err(e) => panic!("nothing reached the port ({e}); the service answered {a}"),
+    };
+    assert_eq!(got.len(), want.len(), "bytes at the port; the answer: {a}");
+    assert!(got == want, "the bytes at the port differ; the answer: {a}");
+    assert_eq!(code, 200, "{a}");
+}
+
+/// Windows' own default printer for the user the tests run as (`Win32_Printer.Default`).
+fn windows_default_printer() -> Option<String> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Default }).Name",
+        ])
+        .output()
+        .expect("powershell runs");
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Make `printer` Windows' default printer for the user the tests run as.
+fn set_windows_default_printer(printer: &str) {
+    let script = format!(
+        "Get-CimInstance -ClassName Win32_Printer -Filter \"Name='{}'\" | Invoke-CimMethod -MethodName SetDefaultPrinter | Out-Null",
+        printer.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .expect("powershell runs");
+    assert!(
+        out.status.success(),
+        "SetDefaultPrinter failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_system_printer_list_marks_the_systems_default_printer_and_no_other() {
+    let Some(p) = test_printers() else { return };
+    // The runner may have no default printer: then the held test printer is made the default
+    // (the tests' own computer; the service itself never changes it).
+    let default = match windows_default_printer() {
+        Some(d) => d,
+        None => {
+            set_windows_default_printer(&p.held);
+            windows_default_printer().expect("a default printer once one was set")
+        }
+    };
+    let svc = Service::start(&windows("front", &p.printer, "")).await;
+    let (code, v) = svc.get("/v1/system/printers?wait_ms=10000").await;
+    assert_eq!(code, 200, "{v}");
+    let marked: Vec<&str> = v["printers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["default"] == true)
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(marked, [default.as_str()], "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
