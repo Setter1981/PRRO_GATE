@@ -778,6 +778,58 @@ async fn an_offline_hold_outside_the_session_being_delivered_is_not_sent_again()
     assert_eq!(wire_attempts(pool, "offline-sell-2").await, 1);
 }
 
+/// Case 8d. The drain's send of the second sale is answered with an id other than the document's
+/// — an answer the gateway cannot use, its own defect suspected: the reservation records a lost
+/// answer (`TransientRetry`), but the drain stops as for a person (its shift in manual
+/// reconciliation). That is not a drain hold: the resolver sends nothing on the register (as
+/// before slice E2 — `OfflineOrigin`) and touches nothing; «Передати ще раз» is the way out —
+/// sent, accepted, part 1 returns the shift, the drain finishes.
+#[tokio::test]
+async fn a_drain_stop_that_sent_a_shift_to_manual_reconciliation_is_left_to_the_operator() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    online_shift_then_offline_sales(&g, 3).await;
+    let shift = current(pool).await;
+    link_back(&g).await;
+    g.tax.answer_another_id_in(2); // the BEGIN, sale 1; sale 2 answered with another id
+    stop(&g).await;
+    let class: Option<String> = sqlx::query_scalar(
+        "SELECT routing_class FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(class.as_deref(), Some("TransientRetry"), "fixture");
+    assert_eq!(row_state(pool, shift).await, RMR, "fixture: the drain escalated");
+    let_the_window_pass(pool).await;
+    let before = ledger(pool).await;
+    let sends = g.tax.sends();
+    for _ in 0..2 {
+        assert_eq!(
+            resolver_pass(&g).await,
+            HeldOutcome::Kept(KeepReason::ResendNotPermitted {
+                why: ResendRefused::OfflineOrigin.to_string()
+            })
+        );
+    }
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+
+    let report = press(&g).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert!(
+        report
+            .stdout
+            .iter()
+            .any(|l| l.starts_with("ADMIN_RESUME_DELIVERY OK")),
+        "part 1 resumes: {report:?}"
+    );
+    the_drain_finishes(&g).await;
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+}
+
 // ─── 9. the online holds, as before ───────────────────────────────────────────────────
 
 /// An online shift and an online sale whose send is lost on its way (`drop` — not taken): the

@@ -3338,6 +3338,22 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
 async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     use prro::services::reconciliation::held_resolution::HeldOutcome;
     let_the_resend_window_pass(&ctx.pool).await;
+    // Slice E2 coverage: is the resting transient hold a drain hold (offline origin, a document of
+    // the DRAINING session, no shift in manual reconciliation — written out here)?
+    let drain_hold: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 {} AND dr.fiscal_number = ? AND fd.offline_fiscal_no IS NOT NULL \
+           AND EXISTS(SELECT 1 FROM offline_sessions s \
+                       WHERE s.offline_session_id = fd.offline_session_id \
+                         AND s.state = 'DRAINING') \
+           AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                            AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION'))",
+        prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
+    ))
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
     let dps = ctx.new_dps();
     dps.answer_last_chk_from_peer();
     if let Some(first) = script.0.first() {
@@ -3373,6 +3389,10 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
             };
             let after = if resent { " after a resend" } else { "" };
             cover(format!("held: {what}{after}"));
+            if drain_hold {
+                let resent = if resent { " (resent)" } else { "" };
+                cover(format!("drain hold: {what}{resent}"));
+            }
             RealOutcome::Recovered {
                 branch: format!(
                     "held resolver: {:?}; wire attempts {}",

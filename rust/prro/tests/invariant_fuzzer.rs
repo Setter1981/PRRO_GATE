@@ -6380,9 +6380,10 @@ struct HoldFacts {
     doc_type: String,
     /// Online origin (no offline fiscal number).
     online: bool,
-    /// Slice E2 — a drain hold: offline origin, and a document of the register's offline session
-    /// being delivered (`DRAINING`). Written out here, not read from production's predicate. Only
-    /// these and online documents are ever sent again.
+    /// Slice E2 — a drain hold: offline origin, a document of the register's offline session being
+    /// delivered (`DRAINING`), and no shift of the register in manual reconciliation (the drain
+    /// stop escalated none). Written out here, not read from production's predicate. Only these
+    /// and online documents are ever sent again.
     drain_hold: bool,
     /// The document's sends the server has received so far.
     sends: usize,
@@ -6401,6 +6402,9 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
                 fd.previous_hash, \
                 fd.offline_fiscal_no IS NOT NULL AND EXISTS(SELECT 1 FROM offline_sessions s \
                     WHERE s.offline_session_id = fd.offline_session_id AND s.state = 'DRAINING') \
+                AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                    AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION') \
          {} AND dr.fiscal_number = ? LIMIT 1",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))

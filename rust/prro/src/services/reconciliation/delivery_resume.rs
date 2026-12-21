@@ -294,14 +294,32 @@ type SessionDocRow = (Vec<u8>, i64, String, String, bool);
 /// A live document of a shift: its offline session, state, server number.
 type LiveDocRow = (Option<Vec<u8>>, String, Option<String>);
 
-/// D1–D7 (module docs), in that order, on one connection — a pool connection before the
-/// transaction, the write transaction's connection inside it. Reads only.
-pub async fn check(
+/// D1's reads: the register's node row, its current shift and that shift's row, and whether a
+/// shift of the register is in manual reconciliation — the projection, the current shift's row,
+/// or a detached row ([`Self::none`]). Shared, as the one definition of that fact, with the held
+/// resolver (slice E2, `held_resolution::is_drain_hold`: a drain stop that sent a shift to manual
+/// reconciliation leaves its hold to the operator).
+pub(crate) struct ManualReconciliation {
+    node: Option<NodeRow>,
+    current: Option<ShiftId>,
+    current_row: Option<String>,
+    projection_rmr: bool,
+    current_rmr: bool,
+    detached: Vec<ShiftId>,
+}
+
+impl ManualReconciliation {
+    /// No shift of the register is in manual reconciliation (D1's `NOTHING_TO_RESUME`).
+    pub(crate) fn none(&self) -> bool {
+        !self.current_rmr && self.detached.is_empty()
+    }
+}
+
+/// [`ManualReconciliation`] of `fiscal_number`, on one connection. Reads only.
+pub(crate) async fn manual_reconciliation(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
-) -> sqlx::Result<Result<Plan, ResumeRefused>> {
-    // D1 — a shift of the register in manual reconciliation: the projection, the current
-    // shift's row, or a detached row.
+) -> sqlx::Result<ManualReconciliation> {
     let node: Option<NodeRow> = sqlx::query_as(
         "SELECT mode, shift_state, current_shift_id FROM node_state WHERE fiscal_number = ?",
     )
@@ -331,9 +349,36 @@ pub async fn check(
         .filter(|row| row.state == ShiftState::RequiresManualReconciliation)
         .map(|row| row.shift_id)
         .collect();
-    if !current_rmr && detached.is_empty() {
+    Ok(ManualReconciliation {
+        node,
+        current,
+        current_row,
+        projection_rmr,
+        current_rmr,
+        detached,
+    })
+}
+
+/// D1–D7 (module docs), in that order, on one connection — a pool connection before the
+/// transaction, the write transaction's connection inside it. Reads only.
+pub async fn check(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Result<Plan, ResumeRefused>> {
+    // D1 — a shift of the register in manual reconciliation: the projection, the current
+    // shift's row, or a detached row.
+    let reads = manual_reconciliation(&mut *conn, fiscal_number).await?;
+    if reads.none() {
         return Ok(Err(ResumeRefused::NothingToResume));
     }
+    let ManualReconciliation {
+        node,
+        current,
+        current_row,
+        projection_rmr,
+        current_rmr,
+        detached,
+    } = reads;
 
     // D2 — the register's one live offline session is DRAINING (`ux_offline_active` allows one).
     let sessions: Vec<(Vec<u8>, String)> = sqlx::query_as(

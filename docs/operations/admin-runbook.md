@@ -203,9 +203,11 @@ for every document of the backlog: the session's BEGIN, a sale, a return, servic
 opened or closed offline. No one needs to press anything.
 
 **When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
-itself; after the service's three attempts a lost document waits for «Передати ще раз»; a hold
-around which the register's state was rebuilt at the start (NC-03), and the session's END held, wait
-for their rulings. Then first look in the taxpayer's cabinet: does the tax service hold the
+itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
+not use — another number than the document's): the service sends nothing on such a register; after
+the service's three attempts a lost document waits for «Передати ще раз»; a hold around which the
+register's state was rebuilt at the start (NC-03), and the session's END held, wait for their
+rulings. Then first look in the taxpayer's cabinet: does the tax service hold the
 document?
 
 | What you see | What to press |

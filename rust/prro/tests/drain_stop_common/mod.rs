@@ -82,6 +82,7 @@ pub struct TaxService {
     reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
     drop_send: Mutex<Option<usize>>,
+    other_id: Mutex<Option<usize>>,
     last_chk_down: AtomicBool,
     copy_refused: AtomicBool,
     held: Mutex<HashSet<String>>,
@@ -104,6 +105,7 @@ impl TaxService {
             reject_send: Mutex::new(None),
             lose_answer: Mutex::new(None),
             drop_send: Mutex::new(None),
+            other_id: Mutex::new(None),
             last_chk_down: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             held: Mutex::new(HashSet::new()),
@@ -117,6 +119,11 @@ impl TaxService {
     /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
     pub fn drop_send_in(&self, ahead: usize) {
         *self.drop_send.lock().unwrap() = Some(self.sends() + ahead);
+    }
+    /// The send `ahead` sends from now is answered with an id other than the document's (an
+    /// answer the gateway cannot use — its own defect suspected), and NOT taken.
+    pub fn answer_another_id_in(&self, ahead: usize) {
+        *self.other_id.lock().unwrap() = Some(self.sends() + ahead);
     }
     /// The next `lastChk` answers what it answered before the last acceptance (once).
     pub fn lag_once(&self) {
@@ -258,6 +265,12 @@ impl DpsChannel for TaxService {
             return Err(DpsError::Transport(
                 "stub: the request was lost on its way".into(),
             ));
+        }
+        if *self.other_id.lock().unwrap() == Some(n) {
+            return Err(DpsError::ServerFiscalIdMismatch {
+                expected_id: id.clone(),
+                actual_id: format!("{id}-OTHER"),
+            });
         }
         if self.copy_refused.load(Ordering::SeqCst) && self.held.lock().unwrap().contains(&id) {
             // The live shape: `store` = the content hash of the check it holds.
