@@ -98,7 +98,8 @@ fn the_seams_body_without_test_support_is_the_constant_false() {
         "the test-support body reads the switch: {code}"
     );
     assert_eq!(
-        code.matches("fn shift_open_beside_closing_allowed(").count(),
+        code.matches("fn shift_open_beside_closing_allowed(")
+            .count(),
         2,
         "exactly the two bodies"
     );
@@ -121,7 +122,9 @@ fn nothing_but_the_acquire_lane_reads_the_seam() {
         if rel == SEAM_MODULE {
             continue;
         }
-        let n: usize = code_lines(&text).map(|(_, l)| l.matches(SEAM_FN).count()).sum();
+        let n: usize = code_lines(&text)
+            .map(|(_, l)| l.matches(SEAM_FN).count())
+            .sum();
         if n > 0 {
             readers.insert(rel, n);
         }
