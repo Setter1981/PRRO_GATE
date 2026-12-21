@@ -1926,7 +1926,8 @@ mod tests {
     /// system.
     #[test]
     fn a_rename_that_fails_otherwise_fails_at_once() {
-        let others: [(&str, fn() -> std::io::Error); 3] = [
+        type MakeError = fn() -> std::io::Error;
+        let others: [(&str, MakeError); 3] = [
             ("not found", || std::io::ErrorKind::NotFound.into()),
             ("a made-up code", || {
                 std::io::Error::from_raw_os_error(98_765)
