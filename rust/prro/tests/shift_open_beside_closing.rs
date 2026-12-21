@@ -850,11 +850,14 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     let second = projection(pool).await.1.unwrap();
     assert!(issued_offline(&drive(&g, CASHIER_B, "SELL", "b-sell", CASH_SALE).await));
     let at_the_open = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!("TRACE scan with a detached shift, before the drain: {at_the_open:?}");
+    eprintln!("TRACE scan before the drain: {} finding(s)", at_the_open.len());
+    for finding in &at_the_open {
+        trace("before", &format!("{finding:?}"));
+    }
 
     let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
     let probe = return_online_probe::run_tick_for_fn(pool, &*g.tax, FN, &fn_sign).await;
-    eprintln!("TRACE return-online probe: {probe:?}");
+    trace("return-online probe", &format!("{probe:?}"));
     let ctx = det_signing_ctx_for(CASHIER_A);
     let view = RuntimeView {
         dps: &*g.tax,
@@ -863,7 +866,7 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     };
     for tick in 0..3 {
         let ran = g.app.drain_offline_backlog_with(FN, &view).await;
-        eprintln!("TRACE drain tick {tick}: {ran:?}");
+        trace(&format!("drain tick {tick}"), &format!("{ran:?}"));
     }
     let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
         .bind(FN)
@@ -883,13 +886,29 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     .fetch_all(pool)
     .await
     .unwrap();
+    eprintln!("TRACE after the drain: mode {mode}, sessions {sessions:?}");
     eprintln!(
-        "TRACE after the drain: mode {mode}, sessions {sessions:?}, projection {:?}, shift 1 {}, \
-         shift 2 {}, documents {docs:?}",
-        projection(pool).await,
+        "TRACE after the drain: projection {:?}",
+        projection(pool).await
+    );
+    eprintln!(
+        "TRACE after the drain: shift 1 {}, shift 2 {}",
         row_state(pool, first).await,
         row_state(pool, second).await,
     );
+    for (doc_type, state) in &docs {
+        eprintln!("TRACE   document {doc_type} {state}");
+    }
     let after = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!("TRACE scan after the drain: {after:?}");
+    eprintln!("TRACE scan after the drain: {} finding(s)", after.len());
+    for finding in &after {
+        trace("after", &format!("{finding:?}"));
+    }
+}
+
+/// A TRACE line per 200 bytes of `text` (the build server's log keeps 300 per line).
+fn trace(label: &str, text: &str) {
+    for (i, chunk) in text.as_bytes().chunks(200).enumerate() {
+        eprintln!("TRACE {label} [{i}]: {}", String::from_utf8_lossy(chunk));
+    }
 }
