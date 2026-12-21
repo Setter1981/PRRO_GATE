@@ -146,6 +146,7 @@ fn state_file(updates: &UpdateController, phase: Phase, last_result: &str) {
             last_result: Some(last_result.into()),
             updated_at: String::new(),
             failed_package: None,
+            rollback_retries: None,
         },
     )
     .unwrap();
@@ -594,6 +595,7 @@ fn state_file_failed(updates: &UpdateController, body: &[u8]) -> String {
                 detail: "the new program's pre-flight failed: exit 3".into(),
                 at: "2026-12-19T10:00:00+00:00".into(),
             }),
+            rollback_retries: None,
         },
     )
     .unwrap();

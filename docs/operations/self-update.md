@@ -234,7 +234,11 @@ drains them when the link returns (pinned by
    `<program>.previous` (Linux: a hard link, then an atomic rename over the current name;
    Windows: two renames — a running program can be renamed, not overwritten); the checked
    `.new` is renamed into place; state `awaiting_confirmation`. A failure in between undoes
-   what was done (Linux removes the hard link).
+   what was done (Linux removes the hard link). On Windows each rename of the swap, of its
+   undoing and of a rollback is tried again, for some 5 s, while another process holds the
+   file for a moment (the antivirus looking at a just-written or just-started program, a
+   process that has just ended) — a WARN line per retry; any other error, or a hold that
+   lasts, fails as before.
 5. **(e) restart** — see below.
 6. **(f) the new program's start** — it takes the main process lock FIRST (a start awaiting
    confirmation waits for it up to 30 s; a busy lock ends the start with exit 75 and NOTHING
@@ -253,6 +257,21 @@ drains them when the link returns (pinned by
    (`failed_package` — the old program's check does not take it again by itself), CRITICAL
    audit `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed`
    ever restores the old database.**
+   **A rollback stopped by a file is tried again by itself.** When a file operation of the
+   rollback fails — a rename that puts the previous program back, or setting a live database
+   aside or copying the backup into its place (an I/O error: a file held longer than the
+   rename waits) — the start ends with exit 75, "start me again", with an ERROR line
+   (`prro::update`) and one more in the state file's `rollback_retries`. The Windows service
+   ends without reporting "stopped", its restart actions start it again, and that start goes
+   on from where the rollback stopped (`db_restored`: the databases are not restored twice).
+   It checks everything again first, so a retry that cannot go on — a restore that ran out of
+   room has left the live database's name empty — stops with the refusal below. There is no
+   bound of its own: the service manager's schedule (60 s, 60 s, then every 300 s) is the
+   bound. Anything else that stops a rollback — a refusal, a database that is not there, a
+   program in place that cannot be put back, a state file that cannot be read or written, a
+   backup that cannot be restored as it is — ends with 70 and the service stays stopped:
+   somebody has to look. `UPDATE_ROLLED_BACK` is written once, by the start that finishes,
+   with `rollback_retries` in it.
    **Never over a missing database.** While an update or a rollback is not finished (any
    phase but `confirmed`, `rolled_back`, `not_installed`), a start whose main or secure
    database is missing or empty does not go on — the core's start would create an EMPTY
@@ -302,7 +321,10 @@ is one: `{package_sha256, version, why, detail, at}`, `why` being `preflight_fai
 when an install begins replacing the program — the swap — (another package, or the same one
 asked for once more); an install postponed or ended before the swap keeps it. Every
 field of it is optional on reading and `why` is open text, so nothing in it can make the
-file unreadable. **An unreadable state file stops the start** (the program cannot
+file unreadable. Added after it, `rollback_retries` — written only when a rollback was left
+unfinished on a failure that may pass by itself (step (f)): how many starts ended so. It is
+information only; `attempts` still counts the starts of the new program while it awaits
+confirmation. **An unreadable state file stops the start** (the program cannot
 know whether an update awaits confirmation): look at it, and either delete it (no update
 pending) or fix it. Deleting it also forgets a failed package.
 
@@ -316,6 +338,8 @@ phases only for steps before `swapping`. A phase a program does not know, `schem
 field: the U1 reader has no `deny_unknown_fields` and ignores it (pinned by a second golden
 file in `update::state`); a U1 program that rewrites the file drops it — which matters only
 when that program is the one consulting it, and a U1 program does not consult it.
+`rollback_retries` is another (pinned by a test in `update::state`): an older reader ignores
+it, an older program that rewrites the file drops it, and nothing decides by it.
 
 ### The pre-flight contract (FROZEN from U1 on)
 
@@ -339,18 +363,25 @@ its core on them as `serve` does before serving — the process lock beside the 
   hand-over it starts a detached helper of the program now in place, `prro service
   start-again --name <name>`, which waits until the service is stopped and starts it (the
   service manager's restart actions apply to crashes only). Needs nothing beyond the
-  LocalSystem account the service already runs as. When the helper cannot be started, and
-  when a start awaiting the confirmation of an update finds the database busy (exit 75 —
-  "start me again"), the process ends WITHOUT reporting "stopped": the service manager takes
-  that as a failure and its restart actions (`prro service install`: after 60 s, 60 s, then
-  300 s; the count resets after a day without one) start the program in place again. A
-  service that REPORTS "stopped" is never started again by them, whatever its exit code. A
-  crash before the confirmation is brought back by the same actions; each start is one
-  attempt, so the rollback is made by the fourth start — some 7 minutes (60 + 60 + 300 s and
-  the starts) after the first crash. (A helper that starts but then cannot start the service
-  — it never saw it stop within 300 s — leaves it stopped: a known gap.)
+  LocalSystem account the service already runs as. When the helper cannot be started, when
+  a start awaiting the confirmation of an update finds the database busy, and when a start's
+  rollback stops on a file operation that may pass by itself (exit 75 — "start me again";
+  step (f)), the process ends WITHOUT reporting "stopped": the service manager takes that as
+  a failure and its restart actions (`prro service install`: after 60 s, 60 s, then every
+  300 s — the last action repeats; the count resets after a day without one) start the
+  program in place again. Every other failure — a refused rollback, a database that is not
+  there, a config the program refuses (exit 70 or another code) — REPORTS "stopped", and a
+  service that reports "stopped" is never started again by these actions, whatever its exit
+  code: somebody has to look. A crash before the confirmation is brought back by the same
+  actions; each start is one attempt, so the rollback is made by the fourth start — some 7
+  minutes (60 + 60 + 300 s and the starts) after the first crash. (A helper that starts but
+  then cannot start the service — it never saw it stop within 300 s — leaves it stopped: a
+  known gap.)
 * **Console / scheduled task / logon autostart** (`prro serve`): `restart = "respawn"` (the
-  default) starts the program now in place with the same arguments, then exits `0`.
+  default) starts the program now in place with the same arguments, then exits `0`. A start
+  whose rollback stopped on a file that may pass prints the error and exits 75; nothing
+  starts it again here — the next start (by hand, at the next logon) goes on from where the
+  rollback stopped.
 * **systemd or another service manager**: `restart = "exit"` exits with code **75**; the unit
   needs `Restart=on-failure` (or `RestartForceExitStatus=75`).
 
@@ -419,9 +450,17 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 ## Known limits of this slice
 
 * **Windows gap.** Between the two renames of the swap (and of a rollback) the program's name
-  does not exist for a moment. A power loss exactly then leaves no `prro.exe` to start: rename
-  `prro.exe.previous` back to `prro.exe` by hand, and the next start finishes the job from the
-  state file. Linux has no such gap.
+  does not exist for a moment (up to some 5 s while a held file is waited out). A power loss
+  exactly then leaves no `prro.exe` to start: rename `prro.exe.previous` back to `prro.exe` by
+  hand, and the next start finishes the job from the state file. When the second rename
+  fails for good (a file held longer than the rename waits), the program just moved aside is
+  put back under the name: by the swap, the running old program (the install is not done and
+  it serves on); by a rollback, the new program, from `prro.exe.failed` — that start ends
+  "start me again", the service manager starts the new program, and it goes on with the
+  rollback (the databases are not restored twice). Only if that put-back fails as well is the
+  name left empty (a rollback logs it as an ERROR; the swap only its WARN lines): nothing can
+  be started until `prro.exe.previous` is renamed to `prro.exe` by hand, and the next start
+  then finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a
   program put back by hand is confirmed as if it were).
 * The staged release is held in memory: after a restart the next check downloads it again
