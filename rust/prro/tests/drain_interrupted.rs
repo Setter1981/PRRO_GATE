@@ -1375,7 +1375,10 @@ async fn r3_a_half_open_link_is_spaced_by_the_drains_back_off() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert!(register_rows <= 40, "{register_rows} register rows in the hour");
+    assert!(
+        register_rows <= 40,
+        "{register_rows} register rows in the hour"
+    );
 
     // The link fully back: ONLINE by itself within one back-off period (the cap, 30 minutes).
     g.tax.last_chk_down(false);
@@ -1444,8 +1447,15 @@ async fn r4_the_close_reserve_over_a_held_begin() {
         assert_eq!(before.1, free, "fixture: {free} free codes");
         let answer = drive(&g, CASHIER_A, "SELL", "r4-sell", CASH_SALE).await;
         if free < 2 {
-            assert_eq!(answer.code, "OFFLINE_CODE_RESERVE_HELD", "{free}: {answer:?}");
-            assert_eq!(counts().await, before, "{free}: nothing minted, no code taken");
+            assert_eq!(
+                answer.code, "OFFLINE_CODE_RESERVE_HELD",
+                "{free}: {answer:?}"
+            );
+            assert_eq!(
+                counts().await,
+                before,
+                "{free}: nothing minted, no code taken"
+            );
         } else {
             assert_eq!(
                 (answer.status, answer.code.as_str()),
@@ -1508,9 +1518,9 @@ async fn r6_a_crash_in_the_middle_of_a_sale_issued_during_an_interruption() {
     };
     let boot = g
         .app
-        .reconcile_pending_with(prro::services::reconciliation::ReconciliationRuntime::single_fn(
-            view,
-        ))
+        .reconcile_pending_with(
+            prro::services::reconciliation::ReconciliationRuntime::single_fn(view),
+        )
         .await;
     eprintln!("TRACE boot: {boot:?}");
     assert_eq!(g.tax.sends(), sends, "boot sends nothing");
@@ -1520,7 +1530,11 @@ async fn r6_a_crash_in_the_middle_of_a_sale_issued_during_an_interruption() {
         doc_state(pool, "offline-sell-4").await,
         doc_state(pool, "offline-sell-2").await
     );
-    assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING", "the hold untouched");
+    assert_eq!(
+        doc_state(pool, "offline-sell-2").await,
+        "SENDING",
+        "the hold untouched"
+    );
     assert_eq!(
         doc_state(pool, "offline-sell-4").await,
         "OFFLINE_LOCAL_ACK",
