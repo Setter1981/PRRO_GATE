@@ -30,6 +30,7 @@ use crate::services::offline_sync::auto_entry::{AutoEntry, DpsReachability, TcpR
 use crate::services::time_budget::{Clock, SystemClock, TimeBudgetGate};
 use crate::services::write_path::inline;
 use crate::services::write_path::inline_map::codes;
+use crate::services::write_path::shift_beside_closing::BesideClosingSwitch;
 
 /// The inline write-path binding.  Holds an [`App`] (pools + per-FN gate) and
 /// the boot-built [`BindingsRegistry`] (per-FN DPS + signing context); resolves
@@ -53,6 +54,11 @@ pub struct InlineWritePath {
     /// Opens a cashier's staged key when the switch to it falls due at his shift open
     /// (`cashier_keys::opener_key_at_shift_open`). Production: the service's own loader.
     key_loader: Arc<dyn OperatorKeyLoader>,
+    /// TEMPORARY (design "a new shift during a long outage", slice 2; slice 6 removes it) — the
+    /// switch of the test-only seam `write_path::shift_beside_closing`, handed to every
+    /// request's policy. Closed; only a `test-support` build can open it
+    /// ([`Self::with_shift_open_beside_closing`]).
+    beside_closing: BesideClosingSwitch,
 }
 
 impl InlineWritePath {
@@ -80,7 +86,17 @@ impl InlineWritePath {
             clock,
             reachability: None,
             key_loader: Arc::new(crate::runtime::key_loader::JksOperatorKeyLoader),
+            beside_closing: BesideClosingSwitch::default(),
         }
+    }
+
+    /// The same binding with the slice-2 seam OPEN: an offline shift open beside a shift closing
+    /// in the offline drain is admitted (`write_path::shift_beside_closing`). `test-support`
+    /// builds only.
+    #[cfg(feature = "test-support")]
+    pub fn with_shift_open_beside_closing(mut self) -> Self {
+        self.beside_closing = BesideClosingSwitch::opened();
+        self
     }
 
     /// The same binding with another key loader for the switch to a staged key (tests).
@@ -240,11 +256,12 @@ impl InlineWritePath {
         // a config hot-reload (future) takes effect without a rebind.
         // The emergency regime (owner's ruling 2026-12-16): the limits config lifts, so a
         // crossing of one is recorded once (`offline_regime::record_crossings`).
-        let budget_gate = TimeBudgetGate::new(
+        let mut budget_gate = TimeBudgetGate::new(
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         )
         .with_lifted_limits(self.app.config().offline.lifted_limits());
+        budget_gate.beside_closing = self.beside_closing;
         let own_probe = self.endpoint_probe(registry, fn_id);
         let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
             Some(injected) => Some(injected),

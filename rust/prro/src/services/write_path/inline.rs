@@ -1360,6 +1360,13 @@ async fn run_staged(
         .driver_id
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
+    // The slice-2 seam of the design "a new shift during a long outage" (TEMPORARY, slice 6
+    // removes it): may an offline SHIFT_OPEN be admitted beside the register's shift closing in
+    // the offline drain? `false` in every production build. Read ONCE here and handed down: the
+    // close reserve (judges such an open), the cashier-busy check (runs for it), stage_acquire's
+    // guard matrix and its detaching open (Step 5′ / Step 8′).
+    let beside_closing =
+        super::shift_beside_closing::shift_open_beside_closing_allowed(budget_gate.beside_closing);
 
     // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
     // the pre-mint lane: it may change the register's mode, and every gate below reads
@@ -1412,7 +1419,7 @@ async fn run_staged(
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
     // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
     // decision 2 of 2026-12-20): it must leave the code of its own shift's Z.
-    enforce_offline_close_reserve(pool, row, doc_type, false).await?;
+    enforce_offline_close_reserve(pool, row, doc_type, beside_closing).await?;
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
     // Placed in the SAME pre-mint lane as the T2 close-reserve: a NEW ordinary
@@ -1426,8 +1433,9 @@ async fn run_staged(
     // Item 5b — an OFFLINE SHIFT_OPEN by a cashier whose shift is open on another
     // register of this gateway: refused here, row-less, BEFORE the lazy BEGIN / any
     // code / lnd (the tax service would refuse it only at the drain, taking the
-    // session's receipts with it).
-    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command).await? {
+    // session's receipts with it).  The detaching open (behind the slice-2 seam) is judged
+    // too: another cashier may open the next shift (E50), not one busy on another register.
+    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command, beside_closing).await? {
         let fe = FiscalError::CashierShiftOpenElsewhere {
             request_id,
             other_fiscal_number: other.clone(),
@@ -1469,7 +1477,16 @@ async fn run_staged(
     )
     .await?;
 
-    let acq = match stage_acquire::run(pool, pool_secure, driver_id, request_id, command).await {
+    let acq = match stage_acquire::run_with(
+        pool,
+        pool_secure,
+        driver_id,
+        request_id,
+        command,
+        beside_closing,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_e) => {
             // stage_acquire's lease+PREPARED is one tx that rolls back on
@@ -2325,7 +2342,9 @@ async fn session_begin_state_tx(
 /// `CLOSED` / `ERROR` (opening, opened, the pending-drain states, closing, manual
 /// reconciliation — the tax service most likely still has it open), and its current shift
 /// was opened by this cashier.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
-/// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`).
+/// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`) —
+/// or, `beside_closing` (the slice-2 seam), whose own shift is closing in the offline drain:
+/// the detaching open, which another cashier may make (E50) but not one busy elsewhere.
 /// Online the tax service decides (its `-2` "this key opens a shift on another device fn
 /// <N>" is the refused-open path).  A plain read of the other registers' rows: no write
 /// transaction, no cross-register lock — two simultaneous offline opens by one cashier on
@@ -2334,6 +2353,7 @@ async fn cashier_shift_open_elsewhere(
     pool: &SqlitePool,
     row: &InboxRow,
     command: &CanonicalFiscalCommand,
+    beside_closing: bool,
 ) -> Result<Option<String>, FiscalError> {
     if command.doc_type != DocType::ShiftOpen {
         return Ok(None);
@@ -2354,12 +2374,11 @@ async fn cashier_shift_open_elsewhere(
         Ok(None) => return Ok(None),
         Err(e) => return Err(internal("node_state", &e)),
     };
-    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline)
-        || !matches!(
-            ns.shift_state,
-            ShiftState::Created | ShiftState::Closed | ShiftState::Error
-        )
-    {
+    let own_shift_lets_it_open = matches!(
+        ns.shift_state,
+        ShiftState::Created | ShiftState::Closed | ShiftState::Error
+    ) || (beside_closing && ns.shift_state == ShiftState::ClosingLocalPendingDrain);
+    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) || !own_shift_lets_it_open {
         return Ok(None);
     }
     // ordering-justified: `fiscal_number` is node_state's key — a total order.
@@ -2797,6 +2816,10 @@ async fn ensure_offline_session_begin(
     //     (`Opened` / `OpenedLocalPendingDrain`); on a `Closed` shift they are
     //     refused (`ShiftNotOpen`) — so do NOT interpose a BEGIN (the SellWith-
     //     ClosedShift no-op must mint no row).
+    //   - A SHIFT_OPEN on `ClosingLocalPendingDrain` (the detaching open, behind the slice-2
+    //     seam) is left out ON PURPOSE: its session already has its BEGIN — the closing
+    //     shift's Z, issued in that OPEN session, follows it (stage_acquire Step 5′ refuses the
+    //     open otherwise) — so nothing is minted or refused here.
     {
         use crate::db::models::enums::ShiftState;
         let admissible = match command.doc_type {
