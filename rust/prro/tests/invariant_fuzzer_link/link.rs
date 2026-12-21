@@ -1,0 +1,452 @@
+//! The link lane's link: ONE object of the case in front of the realistic simulated tax server.
+//!
+//! **The server** is the one that already exists — `PeerLedger` with `ServerRules::REALISTIC`
+//! (`tests/common/scripted_dps.rs`), one per register over one `KeyShiftRegistry`, each behind its
+//! own `ScriptedDps` with `lastChk` answered from the peer. It lives for the whole case: the
+//! gateway's restarts and kills do not touch it. The lane scripts no answer: a request that reaches
+//! the server is handed to it with an accepting reply, which the server's rules turn into their
+//! own refusal when the document breaks one (the chain check refuses an exact copy `-12` naming the
+//! server's own tip); an online document is given a fresh number, an offline one its own offline
+//! number.
+//!
+//! **The link** decides whether a request arrives and whether its answer comes back. It counts the
+//! case's wire calls (every register, every kind) and, per call, by its state:
+//!
+//! | state | reachability check | `status_rro` | `lastChk` | a document send / a codes request |
+//! |---|---|---|---|---|
+//! | `Up` | yes | the server's answer | the server's answer | reaches the server; its answer comes back |
+//! | `Refused` | no | fails, never left | fails, never left | fails, never left (`scripted_connect_failure_observation`: the transport's `LocalHandshakeFailure`); nothing reaches the server |
+//! | `Silent` | no | no answer | no answer | no answer (`Transport`, the call started); nothing reaches the server |
+//! | `HalfOpen` | yes | the server's answer | no answer | no answer; nothing reaches the server |
+//!
+//! [`LinkChannel::drop_at`] — the link is `Up` until the n-th wire call from now; that call's
+//! request reaches the server iff `took` (for a question `took` means nothing: the answer is lost);
+//! its answer is lost; the link is `Silent` from that call on.
+//!
+//! [`LinkChannel::kill_at`] — at the n-th wire call from now the gateway's process dies at that
+//! call: its request reaches the server iff `took` (and the link lets it), then the call panics
+//! with [`Killed`]. The harness catches the panic at the step's boundary, drops the whole gateway
+//! and boots it again. Why a panic and not the main fuzzer's hang hook (park the call, drop the
+//! step's future): the ingress write path runs in a task DETACHED from the request
+//! (`runtime/ingress/inline_binding.rs`, `fiscalize`), so dropping the request's future leaves the
+//! write path parked in the call, holding the App (and its process lock) — no restart could follow.
+//! The panic unwinds the very future that made the call, the detached task's included (`fiscalize`
+//! resumes the task's panic in the caller): nothing of the dead process runs after that call.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+
+use prro::services::offline_sync::auto_entry::DpsReachability;
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    scripted_observation, CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo,
+    StatusSnapshot,
+};
+use prro::transports::dps::error::DpsError;
+use prro::transports::dps::raw_reply::RawSendObservation;
+
+use crate::common::scripted_dps::{KeyShiftRegistry, PeerLedger, ScriptedDps, ServerRules};
+
+/// The panic payload of a killed process (see [`LinkChannel::kill_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Killed;
+
+/// The state of the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Up,
+    Refused,
+    Silent,
+    HalfOpen,
+}
+
+/// The kind of a wire call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallKind {
+    Send,
+    LastChk,
+    Status,
+    Codes,
+    Other,
+}
+
+/// What the link does with one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Serve,
+    /// No answer; the request reached the server or not.
+    NoAnswer { reaches: bool },
+    /// The connection could not be opened: nothing left.
+    NeverLeft,
+    /// The process dies at this call; the request reached the server or not.
+    Kill { reaches: bool },
+}
+
+#[derive(Debug)]
+struct LinkInner {
+    state: LinkState,
+    calls: usize,
+    drop_at: Option<(usize, bool)>,
+    kill_at: Option<(usize, bool)>,
+    kills: usize,
+    drops: usize,
+}
+
+/// One document's sends as the link saw them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Attempts {
+    /// Every send of it.
+    pub wire: usize,
+    /// Sends that reached the server or whose answer was lost (all but those that could not
+    /// connect) — G3's count.
+    pub delivered_or_lost: usize,
+}
+
+/// One register's server: the realistic peer behind a `ScriptedDps`.
+struct Server {
+    dps: ScriptedDps,
+    peer: Arc<PeerLedger>,
+    next_online: Mutex<u64>,
+}
+
+/// The link and the servers behind it (see the module docs).
+pub struct LinkChannel {
+    inner: Mutex<LinkInner>,
+    servers: HashMap<String, Server>,
+    attempts: Mutex<HashMap<[u8; 32], Attempts>>,
+    /// Calls by kind that the server answered.
+    served: Mutex<HashMap<CallKind, usize>>,
+}
+
+/// `sha256` of a signed document's content (the document's `unsigned_xml_sha256`).
+pub fn content_hash(check_sign: &[u8]) -> Option<[u8; 32]> {
+    let content = prro_crypto::cms::signed_data::extract_econtent(check_sign).ok()?;
+    Some(Sha256::digest(&content).into())
+}
+
+impl LinkChannel {
+    /// The link (up) in front of one realistic server per register of `registers`
+    /// (`(fiscal number, its one cashier)`), the servers sharing one key registry. `pool` is a
+    /// pool of the case's database the servers read the outgoing document from.
+    pub fn new(pool: &SqlitePool, registers: &[(String, String)]) -> Arc<Self> {
+        let keys = KeyShiftRegistry::new();
+        let servers = registers
+            .iter()
+            .map(|(fn_id, cashier)| {
+                let peer = PeerLedger::new(pool.clone(), fn_id.clone());
+                peer.set_server_rules(ServerRules::REALISTIC);
+                peer.share_key_registry(keys.clone());
+                peer.set_primary_signer(cashier);
+                let dps = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
+                    .with_peer(peer.clone());
+                dps.answer_last_chk_from_peer();
+                (
+                    fn_id.clone(),
+                    Server {
+                        dps,
+                        peer,
+                        next_online: Mutex::new(0),
+                    },
+                )
+            })
+            .collect();
+        Arc::new(LinkChannel {
+            inner: Mutex::new(LinkInner {
+                state: LinkState::Up,
+                calls: 0,
+                drop_at: None,
+                kill_at: None,
+                kills: 0,
+                drops: 0,
+            }),
+            servers,
+            attempts: Mutex::new(HashMap::new()),
+            served: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn state(&self) -> LinkState {
+        self.inner.lock().unwrap().state
+    }
+
+    /// `LinkDown(kind)` / `LinkUp`: the link is now `state`; a pending drop is cleared.
+    pub fn set(&self, state: LinkState) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = state;
+        inner.drop_at = None;
+    }
+
+    /// `DropAt{n, took}`: the link is `Up` until the `n`-th wire call from now (1 = the next).
+    pub fn drop_at(&self, n: usize, took: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = LinkState::Up;
+        let at = inner.calls + n.max(1) - 1;
+        inner.drop_at = Some((at, took));
+    }
+
+    /// Whether a drop mark is still waiting for its call.
+    pub fn drop_pending(&self) -> bool {
+        self.inner.lock().unwrap().drop_at.is_some()
+    }
+
+    /// `Kill{n, took}`: the process dies at the `n`-th wire call from now (1 = the next).
+    pub fn kill_at(&self, n: usize, took: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let at = inner.calls + n.max(1) - 1;
+        inner.kill_at = Some((at, took));
+    }
+
+    /// Clear a kill mark that did not fire (the step made fewer calls).
+    pub fn disarm_kill(&self) {
+        self.inner.lock().unwrap().kill_at = None;
+    }
+
+    pub fn kill_armed(&self) -> bool {
+        self.inner.lock().unwrap().kill_at.is_some()
+    }
+
+    /// Wire calls of the case so far.
+    pub fn calls(&self) -> usize {
+        self.inner.lock().unwrap().calls
+    }
+
+    /// Kills / drops that fired so far.
+    pub fn kills(&self) -> usize {
+        self.inner.lock().unwrap().kills
+    }
+
+    pub fn drops(&self) -> usize {
+        self.inner.lock().unwrap().drops
+    }
+
+    /// The reachability check of the automatic offline entry, read from the state.
+    pub fn reachable(&self) -> bool {
+        matches!(self.state(), LinkState::Up | LinkState::HalfOpen)
+    }
+
+    /// The register's server.
+    pub fn peer(&self, fn_id: &str) -> Arc<PeerLedger> {
+        self.servers[fn_id].peer.clone()
+    }
+
+    /// The sends the link saw of the document with content hash `hash`.
+    pub fn attempts(&self, hash: &[u8; 32]) -> Attempts {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(hash)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Calls of `kind` the server answered (the answer may still have been lost at a drop).
+    pub fn served(&self, kind: CallKind) -> usize {
+        self.served
+            .lock()
+            .unwrap()
+            .get(&kind)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn count_served(&self, kind: CallKind) {
+        *self.served.lock().unwrap().entry(kind).or_insert(0) += 1;
+    }
+
+    /// One wire call: count it and decide its fate. The lock is released before the caller acts.
+    fn on_call(&self, kind: CallKind) -> Verdict {
+        let mut inner = self.inner.lock().unwrap();
+        let n = inner.calls;
+        inner.calls += 1;
+        let state = inner.state;
+        if let Some((at, took)) = inner.kill_at {
+            if at == n {
+                inner.kill_at = None;
+                inner.kills += 1;
+                return Verdict::Kill {
+                    reaches: took && passes(state, kind),
+                };
+            }
+        }
+        if let Some((at, took)) = inner.drop_at {
+            if at == n {
+                inner.drop_at = None;
+                inner.drops += 1;
+                inner.state = LinkState::Silent;
+                return Verdict::NoAnswer {
+                    reaches: took && passes(state, kind),
+                };
+            }
+        }
+        match state {
+            LinkState::Up => Verdict::Serve,
+            LinkState::Refused => Verdict::NeverLeft,
+            LinkState::Silent => Verdict::NoAnswer { reaches: false },
+            LinkState::HalfOpen if kind == CallKind::Status => Verdict::Serve,
+            LinkState::HalfOpen => Verdict::NoAnswer { reaches: false },
+        }
+    }
+
+    fn server_of(&self, fn_id: &str) -> Result<&Server, DpsError> {
+        self.servers
+            .get(fn_id)
+            .ok_or_else(|| DpsError::Internal(format!("link: no server for register {fn_id}")))
+    }
+
+    /// The register a signed `fn_sign` names (its content is the fiscal number).
+    fn register_of(fn_sign: &CheckSignBlob) -> Option<String> {
+        let content = prro_crypto::cms::signed_data::extract_econtent(&fn_sign.0).ok()?;
+        String::from_utf8(content).ok()
+    }
+
+    /// Hand the document to its register's server: an accepting reply, turned by the server's
+    /// rules into their refusal when it breaks one.
+    async fn deliver(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        let server = self.server_of(&envelope.rro_fn)?;
+        let id = if envelope.id_offline.is_empty() {
+            let mut next = server.next_online.lock().unwrap();
+            *next += 1;
+            format!("SIM-{}-{}", envelope.rro_fn, *next)
+        } else {
+            envelope.id_offline.clone()
+        };
+        server.dps.push_send(Ok(CheckAck {
+            id,
+            id_sign: vec![],
+            data_sign: vec![0xDE; 64],
+        }));
+        server.dps.send_chk(envelope).await
+    }
+
+    /// One document send through the link.
+    async fn send(&self, envelope: CheckEnvelope) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        let verdict = self.on_call(CallKind::Send);
+        if let Some(hash) = content_hash(&envelope.check_sign) {
+            let mut attempts = self.attempts.lock().unwrap();
+            let a = attempts.entry(hash).or_default();
+            a.wire += 1;
+            if verdict != Verdict::NeverLeft {
+                a.delivered_or_lost += 1;
+            }
+        }
+        match verdict {
+            Verdict::Serve => {
+                self.count_served(CallKind::Send);
+                scripted_observation(self.deliver(envelope).await)
+            }
+            Verdict::NoAnswer { reaches } => {
+                if reaches {
+                    self.count_served(CallKind::Send);
+                    let _ = self.deliver(envelope).await;
+                }
+                scripted_observation(Err(DpsError::Transport(
+                    "link: no answer (the call started)".into(),
+                )))
+            }
+            Verdict::NeverLeft => {
+                prro::transports::dps::grpc::scripted_connect_failure_observation()
+            }
+            Verdict::Kill { reaches } => {
+                if reaches {
+                    self.count_served(CallKind::Send);
+                    let _ = self.deliver(envelope).await;
+                }
+                std::panic::panic_any(Killed)
+            }
+        }
+    }
+
+    /// A question (not a send): `Ok` — ask the server; `Err` — the link's failure.
+    fn question(&self, kind: CallKind) -> Result<(), DpsError> {
+        match self.on_call(kind) {
+            Verdict::Serve => {
+                self.count_served(kind);
+                Ok(())
+            }
+            Verdict::NoAnswer { .. } => Err(DpsError::Transport(
+                "link: no answer (the call started)".into(),
+            )),
+            Verdict::NeverLeft => Err(DpsError::Transport(
+                "link: the connection could not be opened (nothing was sent)".into(),
+            )),
+            Verdict::Kill { .. } => std::panic::panic_any(Killed),
+        }
+    }
+}
+
+/// Whether a request in link state `state` would get to the server at all (a kill or a drop at
+/// that call takes it only if the link let it through).
+fn passes(state: LinkState, kind: CallKind) -> bool {
+    match state {
+        LinkState::Up => true,
+        LinkState::HalfOpen => kind == CallKind::Status,
+        LinkState::Refused | LinkState::Silent => false,
+    }
+}
+
+#[async_trait]
+impl DpsChannel for LinkChannel {
+    async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.send(envelope).await.0
+    }
+
+    async fn send_chk_observed(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        self.send(envelope).await
+    }
+
+    async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.question(CallKind::LastChk)?;
+        let fn_id = Self::register_of(fn_sign)
+            .ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        self.server_of(&fn_id)?.dps.last_chk(fn_sign).await
+    }
+
+    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.question(CallKind::Other)?;
+        Err(DpsError::Transport("link: ping is not modelled".into()))
+    }
+
+    async fn status_rro(&self, fn_sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.question(CallKind::Status)?;
+        let fn_id = Self::register_of(fn_sign)
+            .ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        let server = self.server_of(&fn_id)?;
+        // The server answers from its own state (rule 4); the scripted leaf only says "answered".
+        server.dps.push_status(Ok(StatusSnapshot {
+            open_shift: false,
+            online: true,
+            last_signer: String::new(),
+        }));
+        server.dps.status_rro(fn_sign).await
+    }
+
+    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.question(CallKind::Other)?;
+        Err(DpsError::Transport("link: no operator list".into()))
+    }
+
+    async fn ask_offline_codes(&self, envelope: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        self.question(CallKind::Codes)?;
+        let server = self.server_of(&envelope.rro_fn)?;
+        server.dps.ask_offline_codes(envelope).await
+    }
+}
+
+/// The automatic offline entry's reachability check, read from the link.
+pub struct LinkReach(pub Arc<LinkChannel>);
+
+#[async_trait]
+impl DpsReachability for LinkReach {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        self.0.reachable()
+    }
+}

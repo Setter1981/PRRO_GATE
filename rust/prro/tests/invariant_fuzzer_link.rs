@@ -1,0 +1,283 @@
+//! The invariant fuzzer's LINK lane (bd `PRRO_GATE-1v1`, lane 1): a shop with a bad link and a PC
+//! that restarts. Its own test binary — it shares nothing of the main fuzzer's model or
+//! interpreter: it drives the gateway through the ingress, as a POS does, and the supervisor's real
+//! loops, against the realistic simulated tax server (`PeerLedger` with `ServerRules::REALISTIC`).
+//!
+//! The pieces:
+//! - [`link`] — ONE link object of the case in front of the server (one per register, alive for
+//!   the whole case): its states `Up`, `Refused`, `Silent`, `HalfOpen`, the drop mark (the link
+//!   breaks at the n-th wire call, the request taken or not) and the kill mark (the gateway's
+//!   process dies at the n-th wire call);
+//! - [`gateway`] — one to three registers in one gateway process: the POS's requests through the
+//!   real ingress and write path (the automatic offline entry reading the link), rounds of the
+//!   supervisor's real loops (one minute of every clock each), a clean restart and a kill, each
+//!   followed by the supervisor's own start.
+//!
+//! This file holds the directed tests that prove the plumbing.
+
+#![allow(dead_code)]
+
+mod admin_ui_common;
+mod common;
+mod drain_stop_common;
+
+#[path = "invariant_fuzzer_link/gateway.rs"]
+mod gateway;
+#[path = "invariant_fuzzer_link/link.rs"]
+mod link;
+
+use gateway::{ledger, node_mode, scan, Lane, CASH_SALE, NO_GOODS};
+use link::{CallKind, LinkState};
+
+/// The ledger oracle is clean.
+async fn clean(lane: &Lane, at: &str) {
+    let violations = scan(lane.db()).await;
+    assert!(violations.is_empty(), "{at}: the ledger oracle: {violations:#?}");
+}
+
+/// The documents the server of `fn_id` issued an id for, in its order: `(document id, its id)`.
+fn at_server(lane: &Lane, fn_id: &str) -> Vec<(String, String)> {
+    lane.link
+        .peer(fn_id)
+        .wire_issues()
+        .into_iter()
+        .map(|w| (w.document_id.unwrap_or_default(), w.id))
+        .collect()
+}
+
+/// What the server holds for `fn_id` is the ledger's chain: every document it took is a row of
+/// the ledger in an issued state, once, in the ledger's order; and every `ACK` row is at the server
+/// under the number the ledger records.
+async fn server_is_the_ledgers_chain(lane: &Lane, fn_id: &str, at: &str) {
+    let docs = ledger(lane.db(), fn_id).await;
+    let held = at_server(lane, fn_id);
+    let mut last_lnd = 0;
+    let mut seen = std::collections::HashSet::new();
+    for (doc_id, id) in &held {
+        assert!(seen.insert(doc_id.clone()), "{at}: registered twice: {id}");
+        let doc = docs
+            .iter()
+            .find(|d| &d.document_id == doc_id)
+            .unwrap_or_else(|| panic!("{at}: the server holds {id}, not a row of the ledger"));
+        assert!(
+            !matches!(doc.state.as_str(), "ABORTED" | "CANCELLED" | "REJECTED"),
+            "{at}: the server holds a document the ledger did not issue: {doc:?}"
+        );
+        assert!(doc.lnd > last_lnd, "{at}: out of the ledger's order: {doc:?}");
+        last_lnd = doc.lnd;
+    }
+    for d in docs.iter().filter(|d| d.state == "ACK") {
+        let found = held.iter().find(|(doc_id, _)| doc_id == &d.document_id);
+        let Some((_, id)) = found else {
+            panic!("{at}: an ACK row the server does not hold: {d:?}");
+        };
+        let number = d.server_fiscal_no.clone().or(d.offline_code.clone());
+        assert_eq!(number.as_deref(), Some(id.as_str()), "{at}: the number of {d:?}");
+    }
+}
+
+/// Open register 0's shift online.
+async fn open_online(lane: &mut Lane) {
+    let a = lane
+        .pos(0, "SHIFT_OPEN", "open-1", NO_GOODS)
+        .await
+        .expect("no kill");
+    assert!(a.done() && a.code == "ACK", "{a:?}");
+}
+
+/// A sale of register 0 that must be done.
+async fn sale_done(lane: &mut Lane, idem: &str) -> gateway::Answer {
+    let a = lane
+        .pos(0, "SELL", idem, CASH_SALE)
+        .await
+        .expect("no kill");
+    assert!(a.done(), "{idem}: {a:?}");
+    a
+}
+
+async fn describe(lane: &Lane, fn_id: &str) -> String {
+    let docs: Vec<String> = ledger(lane.db(), fn_id)
+        .await
+        .into_iter()
+        .map(|d| format!("{}:{}:{}", d.lnd, d.doc_type, d.state))
+        .collect();
+    format!("{} {docs:?}", node_mode(lane.db(), fn_id).await)
+}
+
+/// The server lives for the whole case: two documents online; a clean restart (the
+/// supervisor's start) keeps them, a sale after it chains on; a kill at the next send — the
+/// request taken, the process dead — and the next start; rounds after it: the register ONLINE,
+/// every document at the server once, in the ledger's order.
+#[tokio::test]
+async fn plumbing_the_server_survives_steps_restarts_and_kills() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    sale_done(&mut lane, "sale-1").await;
+    assert_eq!(at_server(&lane, &fn_id).len(), 2);
+    server_is_the_ledgers_chain(&lane, &fn_id, "online").await;
+    clean(&lane, "online").await;
+
+    lane.reboot().await;
+    assert_eq!(lane.boots, 2);
+    assert_eq!(at_server(&lane, &fn_id).len(), 2, "kept across the restart");
+    clean(&lane, "after the restart").await;
+    sale_done(&mut lane, "sale-2").await;
+    assert_eq!(at_server(&lane, &fn_id).len(), 3);
+    server_is_the_ledgers_chain(&lane, &fn_id, "after the restart").await;
+
+    lane.link.kill_at(1, true);
+    let killed = lane.pos(0, "SELL", "sale-3", CASH_SALE).await;
+    assert!(killed.is_none(), "the process died: {killed:?}");
+    assert_eq!((lane.kills, lane.boots), (1, 3));
+    assert!(!lane.link.kill_armed());
+    assert_eq!(at_server(&lane, &fn_id).len(), 4, "the request reached the server");
+    eprintln!("after the kill: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "after the kill").await;
+    assert!(lane.ticks(3).await);
+    eprintln!("three rounds later: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "the rounds after the kill").await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
+    server_is_the_ledgers_chain(&lane, &fn_id, "the rounds after the kill").await;
+    assert_eq!(at_server(&lane, &fn_id).len(), 4);
+}
+
+/// A kill mark the step does not reach is cleared after it.
+#[tokio::test]
+async fn plumbing_a_kill_mark_beyond_the_step_is_cleared() {
+    let mut lane = Lane::new(1).await;
+    open_online(&mut lane).await;
+    lane.link.kill_at(6, false);
+    sale_done(&mut lane, "sale-1").await;
+    assert!(!lane.link.kill_armed(), "cleared after the step");
+    assert_eq!(lane.kills, 0);
+}
+
+/// The automatic offline entry reads the link: with the link `Refused` a sale is issued offline
+/// at once; the link up, the rounds (the probe, the drain) deliver the session — its BEGIN, the
+/// sale, its END — in the ledger's order.
+#[tokio::test]
+async fn plumbing_link_down_sells_offline_and_the_rounds_bring_it_back() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    let a = sale_done(&mut lane, "offline-1").await;
+    assert_eq!(a.code, "OFFLINE_LOCAL_ACK", "{a:?}");
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "OFFLINE");
+    assert_eq!(at_server(&lane, &fn_id).len(), 1, "nothing reached the server");
+    clean(&lane, "offline").await;
+
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(3).await);
+    eprintln!("back: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "back").await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
+    assert_eq!(at_server(&lane, &fn_id).len(), 4, "open, BEGIN, sale, END");
+    server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
+}
+
+/// A backlog of three; the drop mark at the third wire call from now (the request taken, its
+/// answer lost): the link is `Up` until then and `Silent` from that call on; the server holds what
+/// reached it; the link up again, the rounds finish the drain — every document once, in order.
+#[tokio::test]
+async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    for i in 1..=3 {
+        sale_done(&mut lane, &format!("offline-{i}")).await;
+    }
+    let calls = lane.link.calls();
+    lane.link.drop_at(3, true);
+    assert_eq!(lane.link.state(), LinkState::Up, "up until the drop");
+    assert!(lane.ticks(1).await);
+    assert!(lane.link.calls() >= calls + 3, "the drop's call was made");
+    assert_eq!(lane.link.drops(), 1);
+    assert_eq!(lane.link.state(), LinkState::Silent, "silent from the drop on");
+    eprintln!("after the drop: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "the drop").await;
+    server_is_the_ledgers_chain(&lane, &fn_id, "the drop").await;
+
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(10).await);
+    eprintln!("back: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "back").await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
+    server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
+    assert_eq!(at_server(&lane, &fn_id).len(), 6, "open, BEGIN, three sales, END");
+}
+
+/// The half-open link: the reachability check says yes, the status question is answered, nothing
+/// else; nothing reaches the server.
+#[tokio::test]
+async fn plumbing_half_open_answers_only_the_status_question() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(&mut lane, "offline-1").await;
+    lane.link.set(LinkState::HalfOpen);
+    assert!(lane.link.reachable());
+    let (status, sends) = (
+        lane.link.served(CallKind::Status),
+        lane.link.served(CallKind::Send),
+    );
+    assert!(lane.ticks(2).await);
+    assert!(lane.link.served(CallKind::Status) > status, "the status answered");
+    assert_eq!(lane.link.served(CallKind::Send), sends, "no send reached the server");
+    assert_eq!(at_server(&lane, &fn_id).len(), 1, "nothing reached the server");
+    assert_eq!(lane.link.state(), LinkState::HalfOpen);
+    eprintln!("half-open: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "half-open").await;
+}
+
+/// A kill at the second wire call of a round: the round's process dies, the next start runs; the
+/// rounds after it finish the drain — every document once, in order.
+#[tokio::test]
+async fn plumbing_a_kill_inside_a_round_starts_the_gateway_again() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    for i in 1..=2 {
+        sale_done(&mut lane, &format!("offline-{i}")).await;
+    }
+    lane.link.set(LinkState::Up);
+    lane.link.kill_at(2, true);
+    assert!(!lane.ticks(1).await, "the round's process died");
+    assert_eq!((lane.kills, lane.boots), (1, 2));
+    eprintln!("after the kill in a round: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "after the kill").await;
+    server_is_the_ledgers_chain(&lane, &fn_id, "after the kill").await;
+    assert!(lane.ticks(10).await);
+    eprintln!("back: {}", describe(&lane, &fn_id).await);
+    clean(&lane, "back").await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
+    server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
+    assert_eq!(at_server(&lane, &fn_id).len(), 5, "open, BEGIN, two sales, END");
+}
+
+/// Three registers in one gateway over one database and one link: each its own server.
+#[tokio::test]
+async fn plumbing_three_registers_one_link_their_own_servers() {
+    let mut lane = Lane::new(3).await;
+    for reg in 0..3 {
+        let a = lane
+            .pos(reg, "SHIFT_OPEN", &format!("open-{reg}"), NO_GOODS)
+            .await
+            .expect("no kill");
+        assert!(a.done(), "{a:?}");
+        let a = lane
+            .pos(reg, "SELL", &format!("sale-{reg}"), CASH_SALE)
+            .await
+            .expect("no kill");
+        assert!(a.done(), "{a:?}");
+    }
+    for fn_id in lane.fns() {
+        assert_eq!(at_server(&lane, &fn_id).len(), 2, "{fn_id}");
+        server_is_the_ledgers_chain(&lane, &fn_id, "three registers").await;
+    }
+    clean(&lane, "three registers").await;
+}

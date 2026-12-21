@@ -1637,6 +1637,8 @@ pub async fn drain_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_i
 #[derive(Debug, Default)]
 pub struct HeldProbeLoopForTesting {
     backoff: HeldProbeBackoff,
+    /// How far this loop's clock is ahead of the process's monotonic clock ([`Self::advance`]).
+    skew: std::time::Duration,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1650,7 +1652,15 @@ impl HeldProbeLoopForTesting {
         fn_ids: &[String],
     ) -> bool {
         let (_keep, shutdown) = watch::channel(false);
-        held_probe_tick(app, registry, fn_ids, &shutdown, &mut self.backoff).await
+        let skew = self.skew;
+        let now = move || tokio::time::Instant::now() + skew;
+        held_probe_tick(app, registry, fn_ids, &shutdown, &mut self.backoff, &now).await
+    }
+
+    /// The loop's clock moves on by `by`: its back-off and its stopped window are judged as if
+    /// that much time had passed between passes (the invariant fuzzer's link lane).
+    pub fn advance(&mut self, by: std::time::Duration) {
+        self.skew += by;
     }
 }
 
@@ -1712,9 +1722,15 @@ fn spawn_held_probe_loop(
                     // The registry in force at this tick, and its registers.
                     let registry = live.current();
                     let fn_ids = registered(&registry);
-                    let any_fast =
-                        held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown, &mut backoff)
-                            .await;
+                    let any_fast = held_probe_tick(
+                        &app,
+                        &registry,
+                        &fn_ids,
+                        &tick_shutdown,
+                        &mut backoff,
+                        &tokio::time::Instant::now,
+                    )
+                    .await;
                     next = held_tick_interval(any_fast);
                 }
             }
@@ -1862,13 +1878,15 @@ fn held_tick_interval(any_fast: bool) -> std::time::Duration {
 }
 
 /// One pass; returns whether any register was inside its stopped window at it (one SELECT per
-/// register).
+/// register). `now` is the loop's clock (`tokio::time::Instant::now` — a `test-support` build's
+/// `HeldProbeLoopForTesting` moves it on by its skew).
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
     backoff: &mut HeldProbeBackoff,
+    now: &(dyn Fn() -> tokio::time::Instant + Sync),
 ) -> bool {
     use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
     let mut any_fast = false;
@@ -1881,7 +1899,7 @@ async fn held_probe_tick(
             crate::db::repositories::node_state::get(app.db(), fn_id).await,
             Ok(Some(ns)) if ns.mode == crate::db::models::enums::NodeMode::StopMode
         );
-        let (fast, due) = backoff.at_pass(fn_id, tokio::time::Instant::now(), stopped);
+        let (fast, due) = backoff.at_pass(fn_id, now(), stopped);
         any_fast |= fast;
         if !due {
             continue;
@@ -1892,7 +1910,7 @@ async fn held_probe_tick(
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
-                backoff.touch(fn_id, tokio::time::Instant::now());
+                backoff.touch(fn_id, now());
                 tracing::warn!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
@@ -1914,7 +1932,7 @@ async fn held_probe_tick(
                 backoff.record(
                     fn_id,
                     held_outcome_backs_off(&resolution.outcome),
-                    tokio::time::Instant::now(),
+                    now(),
                     held_backoff_interval(stopped, fast, HELD_PROBE_TICK_INTERVAL),
                 );
                 tracing::info!(
@@ -1934,15 +1952,10 @@ async fn held_probe_tick(
             }
             Ok(None) => {
                 // No hold rests: nothing to wait out.
-                backoff.record(
-                    fn_id,
-                    false,
-                    tokio::time::Instant::now(),
-                    HELD_PROBE_TICK_INTERVAL,
-                );
+                backoff.record(fn_id, false, now(), HELD_PROBE_TICK_INTERVAL);
             }
             Err(e) => {
-                backoff.touch(fn_id, tokio::time::Instant::now());
+                backoff.touch(fn_id, now());
                 tracing::error!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
@@ -2914,7 +2927,15 @@ mod held_probe_backoff_tests {
                     b.at_pass(f, then, true);
                 }
             }
-            let fast = super::held_probe_tick(&app, &registry, &fns, &shutdown, &mut b).await;
+            let fast = super::held_probe_tick(
+                &app,
+                &registry,
+                &fns,
+                &shutdown,
+                &mut b,
+                &tokio::time::Instant::now,
+            )
+            .await;
             assert_eq!(fast, expect_fast, "{modes:?} long ago: {stopped_long_ago}");
             let wait = if expect_fast { 10 } else { 60 };
             assert_eq!(

@@ -196,6 +196,11 @@ struct Inner {
     backoff_state: tokio::sync::Mutex<
         std::collections::HashMap<String, crate::services::offline_sync::backoff::BackoffState>,
     >,
+    /// What [`Self::backoff_state`]'s clock is ahead of the process's monotonic clock: always
+    /// zero in production; only a `test-support` build moves it
+    /// ([`App::skew_drain_backoff_clock_for_testing`] — the invariant fuzzer's link lane lets the
+    /// drain's back-off pass on its own clock).
+    backoff_skew: std::sync::Mutex<std::time::Duration>,
     /// **RS-3 A4 (2026-06-08)** — the per-`fiscal_number` runtime
     /// serialization gate.  The live write-path worker (A2) and the
     /// stale-`PROCESSING` reaper (B1) hold this across the WHOLE per-FN
@@ -408,6 +413,7 @@ impl App {
                 singleton,
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                backoff_skew: std::sync::Mutex::new(std::time::Duration::ZERO),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
                 updates: std::sync::OnceLock::new(),
@@ -1081,9 +1087,8 @@ impl App {
         deps: &crate::services::reconciliation::RuntimeView<'a>,
     ) -> Result<ScheduledDrainOutcome, BootError> {
         use crate::services::offline_sync::backoff;
-        use std::time::Instant;
 
-        let now = Instant::now();
+        let now = self.backoff_now();
         // Pre-call backoff check: short-held lock during HashMap read.
         {
             let map = self.inner.backoff_state.lock().await;
@@ -1109,7 +1114,7 @@ impl App {
             || summary.held_at_sent() > 0
             || summary.er_redrive_queued() > 0;
         {
-            let now_post = Instant::now();
+            let now_post = self.backoff_now();
             let mut map = self.inner.backoff_state.lock().await;
             let entry = map
                 .entry(fiscal_number.to_string())
@@ -1122,6 +1127,20 @@ impl App {
         }
 
         Ok(ScheduledDrainOutcome::Ran(summary))
+    }
+
+    /// The clock of the drain's back-off: the process's monotonic clock (plus a skew that is zero
+    /// outside a `test-support` build).
+    fn backoff_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + *self.inner.backoff_skew.lock().unwrap()
+    }
+
+    /// The drain's back-off clock moves on by `by` (the invariant fuzzer's link lane: a round of
+    /// the supervisor's loops is a minute of the case's clock, and the drain's back-off must pass
+    /// as it does in a minute). `test-support` builds only; production's skew stays zero.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn skew_drain_backoff_clock_for_testing(&self, by: std::time::Duration) {
+        *self.inner.backoff_skew.lock().unwrap() += by;
     }
 
     /// B1 v1 — run one online-convergence tick for `fiscal_number` UNDER the A4
