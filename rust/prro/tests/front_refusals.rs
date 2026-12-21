@@ -513,7 +513,10 @@ async fn an_asked_stop_ends_every_server_and_is_not_a_death() {
     let served = http(stand.addr(), "GET", &format!("/v1/status/{FN}"), "")
         .await
         .expect("served");
-    assert_eq!(served.body["error_code"], "FN_NOT_PROVISIONED", "{served:?}");
+    assert_eq!(
+        served.body["error_code"], "FN_NOT_PROVISIONED",
+        "{served:?}"
+    );
     assert!(
         fronts.quiesced().now_or_never().is_none(),
         "the servers serve, no refusal in force: not quiesced"

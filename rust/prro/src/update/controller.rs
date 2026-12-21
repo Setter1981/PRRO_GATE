@@ -4447,7 +4447,10 @@ mod tests {
         c.note_waiting(Some(ten), Some(WAITS_FOR_SHIFT));
         let found = lock(&c.waiting).clone().expect("it waits");
         assert_eq!(found.version, ten);
-        assert!(found.since >= before, "another release starts anew: {found:?}");
+        assert!(
+            found.since >= before,
+            "another release starts anew: {found:?}"
+        );
         let (version, since, waits_for) = c.status().waiting.expect("it waits");
         assert_eq!(
             (version.as_str(), waits_for.as_str()),
@@ -4937,7 +4940,11 @@ mod tests {
         c.set_staged(Some(newer));
         let (taken, decision) = c.evaluate().await.unwrap().unwrap();
         assert_eq!(decision, Decision::InstallNow);
-        assert_eq!(taken.release.urgency, Urgency::Urgent, "taken as an urgent one");
+        assert_eq!(
+            taken.release.urgency,
+            Urgency::Urgent,
+            "taken as an urgent one"
+        );
         let rows = waited_rows(&pool).await;
         assert_eq!(rows.len(), 2, "the newer release is reported too: {rows:?}");
         assert_eq!(rows[0]["version"], "9.0.0");
