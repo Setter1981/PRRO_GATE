@@ -94,7 +94,9 @@ use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckEnvelope, DpsCheckType};
 use crate::transports::dps::error::DpsError;
 
-use crate::db::repositories::delivery_reservation::{ResendPermit, ResendRefused, ReservationId};
+use crate::db::repositories::delivery_reservation::{
+    ResendAuthority, ResendPermit, ResendRefused, ReservationId,
+};
 
 use super::error_routing::{
     route_dps_error, AuditEvent, ProbeHint, ProbeReason, RetryClass, RoutingDecision, WireDecision,
@@ -2171,6 +2173,7 @@ enum ResendPre {
         envelope: CheckEnvelope,
         doc: DocumentId,
         doc_type: DocType,
+        lnd: i64,
         own: [u8; 32],
         attempt_no: i32,
         wire_attempt: i64,
@@ -2184,17 +2187,24 @@ fn hex32(bytes: &[u8]) -> String {
 
 /// Slice E1a — send a held document's SAME stored bytes again and return what came of it.
 ///
-/// Caller: the held resolver ONLY (`held_resolution`, under the register's write lease; a
-/// structural pin holds it to one caller), and only when the tax service's latest check is the held
+/// Callers, each with its own [`ResendAuthority`] (a structural pin holds the door to them): the
+/// held resolver (`held_resolution`, by itself, an online document) and the operator's «Передати ще
+/// раз» (`delivery_retry`, an offline document the drain holds, bd `PRRO_GATE-frt` part 3) — both
+/// under the register's write lease, and only when the tax service's latest check is the held
 /// document's predecessor. It never signs and never touches the document or the reservation:
 ///   * **tx A** (`BEGIN IMMEDIATE`): the document's send inputs and its stored `SignedXml`, the
 ///     envelope built from them exactly as the first send built it, the sealed permit
-///     (`delivery_reservation::authorize_resend`: resting transient hold, envelope hash equal to
-///     the first send's, online seed == `previous_hash`, attempts left), a `transport_trace` row
+///     (`delivery_reservation::authorize_resend` under `authority`: the resting hold, envelope hash
+///     equal to the first send's, and the authority's own rules), a `transport_trace` row
 ///     (`is_probe = 0`, the same envelope hash) and `HELD_RESEND_INTENT`. A `BytesDiffer` refusal
 ///     commits one CRITICAL `HELD_RESEND_BYTES_DIFFER` per hold instead, and nothing is sent;
 ///   * **wire** — no transaction open: `submit::resubmit_held` (hash + binding guards again);
-///   * **tx B**: the trace row closed with the answer, and `HELD_RESEND_RESULT`.
+///   * **tx B**: the trace row closed with the answer, and `HELD_RESEND_RESULT` — under the
+///     operator's authority also one CRITICAL `OPERATOR_DELIVERY_RETRY`
+///     (`delivery_retry::OPERATOR_DELIVERY_RETRY_EVENT`).
+///
+/// The rows carry the authority's actor; the operator's say whose authority it was (`authority`).
+/// The resolver's rows are what they were before the operator's authority existed, word for word.
 ///
 /// A crash anywhere leaves the hold exactly as it was (the open trace row is closed by the boot
 /// orphan scanner and still counts as an attempt).
@@ -2202,19 +2212,24 @@ pub(crate) async fn resend_held(
     pool: &SqlitePool,
     dps_channel: &dyn DpsChannel,
     reservation_id: ReservationId,
-    max_wire_attempts: i64,
-    min_gap_secs: i64,
+    authority: &ResendAuthority,
 ) -> anyhow::Result<ResendVerdict> {
+    use crate::services::reconciliation::delivery_retry::OPERATOR_DELIVERY_RETRY_EVENT;
     use crate::services::reconciliation::held_resolution::{
         HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_RESULT_EVENT,
-        HELD_RESOLVER_ACTOR,
     };
     let reservation_hex = hex32(&reservation_id);
+    let actor = authority.actor().map(str::to_string);
+    let operator = matches!(authority, ResendAuthority::Operator { .. });
+    let authority_a = authority.clone();
 
     // ── tx A — permit + trace row + intent audit ──
     let entity = reservation_hex.clone();
+    let actor_a = actor.clone();
     let pre = with_immediate(pool, move |tx| {
         Box::pin(async move {
+            let authority = authority_a;
+            let actor = actor_a;
             let doc_blob: Option<Vec<u8>> = sqlx::query_scalar(
                 "SELECT document_id FROM delivery_reservation WHERE reservation_id = ?",
             )
@@ -2265,8 +2280,7 @@ pub(crate) async fn resend_held(
                 tx,
                 reservation_id,
                 &envelope_hash,
-                max_wire_attempts,
-                min_gap_secs,
+                &authority,
             )
             .await
             {
@@ -2289,21 +2303,23 @@ pub(crate) async fn resend_held(
                     .fetch_one(&mut **tx)
                     .await?;
                     if !recorded {
-                        let payload = serde_json::json!({
+                        let mut payload = serde_json::json!({
                             "reservation_id": entity,
                             "document_id": hex32(doc.as_bytes()),
                             "lnd": inputs.lnd,
                             "rebuilt_envelope_hash": hex32(&envelope_hash),
-                        })
-                        .to_string();
+                        });
+                        if operator {
+                            payload["authority"] = "operator".into();
+                        }
                         audit_log::append_tx(
                             tx,
                             "delivery_reservation",
                             &entity,
                             HELD_RESEND_BYTES_DIFFER_EVENT,
                             Severity::Critical,
-                            Some(HELD_RESOLVER_ACTOR),
-                            Some(&payload),
+                            actor.as_deref(),
+                            Some(&payload.to_string()),
                         )
                         .await?;
                     }
@@ -2321,24 +2337,26 @@ pub(crate) async fn resend_held(
             // The permit already recorded the attempt (its trace row) in this transaction.
             let wire_attempt = permit.wire_attempt();
             let attempt_no = permit.attempt_no();
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "reservation_id": entity,
                 "document_id": hex32(doc.as_bytes()),
                 "lnd": inputs.lnd,
                 "attempt_no": attempt_no,
                 "wire_attempt": wire_attempt,
-                "max_wire_attempts": max_wire_attempts,
+                "max_wire_attempts": authority.max_wire_attempts(),
                 "envelope_hash": hex32(&envelope_hash),
-            })
-            .to_string();
+            });
+            if operator {
+                payload["authority"] = "operator".into();
+            }
             audit_log::append_tx(
                 tx,
                 "delivery_reservation",
                 &entity,
                 HELD_RESEND_INTENT_EVENT,
                 Severity::Warning,
-                Some(HELD_RESOLVER_ACTOR),
-                Some(&payload),
+                actor.as_deref(),
+                Some(&payload.to_string()),
             )
             .await?;
             Ok(ResendPre::Marked {
@@ -2346,6 +2364,7 @@ pub(crate) async fn resend_held(
                 envelope,
                 doc,
                 doc_type: inputs.doc_type,
+                lnd: inputs.lnd,
                 own,
                 attempt_no,
                 wire_attempt,
@@ -2354,12 +2373,13 @@ pub(crate) async fn resend_held(
     })
     .await?;
 
-    let (permit, envelope, doc, doc_type, own, attempt_no, wire_attempt) = match pre {
+    let (permit, envelope, doc, doc_type, lnd, own, attempt_no, wire_attempt) = match pre {
         ResendPre::Marked {
             permit,
             envelope,
             doc,
             doc_type,
+            lnd,
             own,
             attempt_no,
             wire_attempt,
@@ -2368,6 +2388,7 @@ pub(crate) async fn resend_held(
             envelope,
             doc,
             doc_type,
+            lnd,
             own,
             attempt_no,
             wire_attempt,
@@ -2428,7 +2449,7 @@ pub(crate) async fn resend_held(
         ResendVerdict::Accepted { server_fiscal_no } => Some(server_fiscal_no.clone()),
         _ => None,
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "reservation_id": reservation_hex,
         "document_id": hex32(doc.as_bytes()),
         "attempt_no": attempt_no,
@@ -2438,8 +2459,24 @@ pub(crate) async fn resend_held(
         "code": code,
         "store": store,
         "text": text,
-    })
-    .to_string();
+    });
+    // The operator's press that sent something: its own CRITICAL row, written with the result.
+    let operator_row = operator.then(|| {
+        payload["authority"] = "operator".into();
+        serde_json::json!({
+            "reservation_id": reservation_hex,
+            "actor": actor,
+            "lnd": lnd,
+            "doc_type": doc_type.as_str(),
+            "wire_attempt": wire_attempt,
+            "verdict": verdict.as_str(),
+            "server_fiscal_no": server_fiscal_no,
+            "code": code,
+            "text": text,
+        })
+        .to_string()
+    });
+    let payload = payload.to_string();
     let reservation_hex_for_log = reservation_hex.clone();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -2456,10 +2493,22 @@ pub(crate) async fn resend_held(
                 &reservation_hex,
                 HELD_RESEND_RESULT_EVENT,
                 severity,
-                Some(HELD_RESOLVER_ACTOR),
+                actor.as_deref(),
                 Some(&payload),
             )
             .await?;
+            if let Some(row) = &operator_row {
+                audit_log::append_tx(
+                    tx,
+                    "delivery_reservation",
+                    &reservation_hex,
+                    OPERATOR_DELIVERY_RETRY_EVENT,
+                    Severity::Critical,
+                    actor.as_deref(),
+                    Some(row),
+                )
+                .await?;
+            }
             Ok::<_, anyhow::Error>(())
         })
     })

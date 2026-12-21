@@ -403,6 +403,21 @@ pub enum AdminError {
         refusal: Box<crate::services::reconciliation::delivery_resume::ResumeRefused>,
     },
 
+    /// `retry-delivery` («Передати ще раз»): not done
+    /// (`services::reconciliation::delivery_retry::RetryRefused`, its stable code, sentence and
+    /// exit code — 64 a precondition, 65 the tax service's answer, 75 later). Nothing was changed
+    /// but the refusal's journal row, or the rows of the attempt it sent.
+    #[error(
+        "admin: fiscal_number {:?}: retry-delivery not done ({}): {}",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DeliveryRetryRefused {
+        fiscal_number: String,
+        refusal: Box<crate::services::reconciliation::delivery_retry::RetryRefused>,
+    },
+
     /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
     #[error(
         "admin: fiscal_number {fiscal_number:?} current mode is {observed_mode:?}, expected BLOCKED \
@@ -530,6 +545,8 @@ impl AdminError {
             | AdminError::AcceptedCheckUnavailable { .. } => 75,
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
+            // 64 a precondition, 65 the tax service's answer, 75 later (`RetryRefused`).
+            AdminError::DeliveryRetryRefused { refusal, .. } => refusal.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
             | AdminError::ResolutionRefusedAcrossShifts { .. }
@@ -1342,6 +1359,36 @@ pub async fn resume_delivery_by(
             },
             ResumeError::Internal(e) => {
                 AdminError::Infrastructure(format!("resume-delivery: {e:#}"))
+            }
+        })
+}
+
+/// `prro admin retry-delivery --fn <FN>` (and the maintenance page's «Передати ще раз»): send an
+/// offline document the drain holds once more — the same stored bytes, after the tax service's
+/// `lastChk` showed its predecessor
+/// ([`crate::services::reconciliation::delivery_retry::retry_delivery`]); accepted with the tax
+/// service's id, then delivery resumes. A register the database does not know is refused before
+/// anything is written. The caller holds the register's write lease; `dps` and `fn_sign` are the
+/// register's own.
+pub async fn retry_delivery_by(
+    pool: &SqlitePool,
+    dps: &dyn crate::transports::dps::channel::DpsChannel,
+    fn_sign: &crate::transports::dps::dto::CheckSignBlob,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> Result<crate::services::reconciliation::delivery_retry::Retried, AdminError> {
+    use crate::services::reconciliation::delivery_retry::{retry_delivery, RetryError};
+    read_mode(pool, fiscal_number).await?;
+    retry_delivery(pool, dps, fn_sign, fiscal_number, actor, clock)
+        .await
+        .map_err(|e| match e {
+            RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
+                fiscal_number: fiscal_number.to_string(),
+                refusal: Box::new(refusal),
+            },
+            RetryError::Internal(e) => {
+                AdminError::Infrastructure(format!("retry-delivery: {e:#}"))
             }
         })
 }

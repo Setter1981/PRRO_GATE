@@ -363,6 +363,22 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// «Передати ще раз» — send an offline document the drain holds once more: the tax service
+    /// refused it for a cause that is removed now, or its answer was lost and the tax service did
+    /// not get it. The tax service is asked first where its chain ends: our document already there
+    /// — accepted with its id, nothing sent; its predecessor — the SAME stored bytes are sent again
+    /// and, accepted, delivery resumes; anything else — refused, nothing sent. A refusal changes
+    /// nothing. Runs while the service runs (the service does it) or with it stopped. Exit 0 —
+    /// accepted; 64 — not a document this sends again (`DELIVERY_RETRY_*`); 65 — the tax service's
+    /// answer does not allow it (refused again, or its chain ends elsewhere); 75 — try again later.
+    RetryDelivery {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// A′.3 PR-O1 — operator GO_OFFLINE.  Flips node mode ONLINE→OFFLINE and
     /// opens an OFFLINE session atomically (one envelope).  Gated behind
     /// `FULL_OFFLINE_SURFACE_READY`: fails closed until A′.3 O2 lands the
@@ -1464,6 +1480,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ledger_action(
                     &config,
                     ActionRequest::ResumeDelivery { fiscal_number },
+                    None,
+                )
+                .await
+            }
+            AdminCmd::RetryDelivery {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::RetryDelivery { fiscal_number },
                     None,
                 )
                 .await

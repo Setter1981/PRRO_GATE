@@ -87,7 +87,8 @@ use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
-    CompletionResult, OperatorResolution, ReservationId, HELD_TRANSIENT_HOLD_FROM_WHERE,
+    CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
+    HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
 use crate::db::tx::with_immediate;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
@@ -424,12 +425,12 @@ async fn resolve_observed(
 }
 
 /// `HELD_AUTO_RESOLVED.proof`: `lastChk` showed our document.
-const PROOF_LAST_CHK: &str = "last_chk";
+pub(crate) const PROOF_LAST_CHK: &str = "last_chk";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was answered with an id.
-const PROOF_RESEND_ANSWER: &str = "resend_answer";
+pub(crate) const PROOF_RESEND_ANSWER: &str = "resend_answer";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was refused as a duplicate of our document and the
 /// `lastChk` asked right after showed our document, with its id.
-const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
+pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
 
 /// E1a — the resend arm, entered only on `Keep(Predecessor)`. `Ok(Ok((id, proof)))`: accept with
 /// that id; `Ok(Err(reason))`: the hold stays.
@@ -441,13 +442,13 @@ async fn resend_arm(
     held_previous_hash: Option<&[u8]>,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
     // The scope gates (document type, online origin, NC-03) live in the permit itself
-    // (`delivery_reservation::authorize_resend`), so every caller of `resend_held` meets them.
+    // (`delivery_reservation::authorize_resend` under the resolver's authority), so every resend
+    // under this authority meets them.
     let verdict = stage_send::resend_held(
         pool,
         view.dps,
         reservation_id,
-        HELD_RESEND_MAX_WIRE_ATTEMPTS,
-        HELD_RESEND_MIN_GAP_SECS,
+        &ResendAuthority::held_resolver(),
     )
     .await?;
     Ok(match verdict {
@@ -508,7 +509,40 @@ async fn accept_held_with_proof(
     lnd: i64,
     proof: &'static str,
 ) -> Result<CompletionResult, OperatorCompletionError> {
+    accept_with_tax_service_id(
+        pool,
+        fiscal_number,
+        reservation_id,
+        server_fiscal_no,
+        content_sha256,
+        lnd,
+        proof,
+        Some(HELD_RESOLVER_ACTOR),
+        HELD_AUTO_RESOLVED_EVENT,
+    )
+    .await
+}
+
+/// THE acceptance of a held document with the tax service's OWN id (from `lastChk` or the answer
+/// to a resend): the operator-completion orchestrator with `Accepted { server_fiscal_no }`, its
+/// `OPERATOR_COMPLETION` row carrying `actor`, plus one CRITICAL `event` row saying where the id
+/// came from (`proof`), in ONE `BEGIN IMMEDIATE`; any refusal rolls the whole thing back. The held
+/// resolver's (actor [`HELD_RESOLVER_ACTOR`], [`HELD_AUTO_RESOLVED_EVENT`]) and the operator's
+/// «Передати ще раз» (`delivery_retry`) — the same completion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn accept_with_tax_service_id(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    server_fiscal_no: &str,
+    content_sha256: &[u8; 32],
+    lnd: i64,
+    proof: &'static str,
+    actor: Option<&str>,
+    event: &'static str,
+) -> Result<CompletionResult, OperatorCompletionError> {
     let sfn = server_fiscal_no.to_string();
+    let actor_owned = actor.map(str::to_string);
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "reservation_id": hex_lower(&reservation_id),
@@ -526,16 +560,16 @@ async fn accept_held_with_proof(
                 tx,
                 reservation_id,
                 OperatorResolution::Accepted { fiscal_number: sfn },
-                Some(HELD_RESOLVER_ACTOR),
+                actor_owned.as_deref(),
             )
             .await?;
             audit_log::append_tx(
                 tx,
                 "delivery_reservation",
                 &entity,
-                HELD_AUTO_RESOLVED_EVENT,
+                event,
                 Severity::Critical,
-                Some(HELD_RESOLVER_ACTOR),
+                actor_owned.as_deref(),
                 Some(&payload),
             )
             .await

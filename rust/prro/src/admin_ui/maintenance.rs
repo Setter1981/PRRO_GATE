@@ -1,7 +1,8 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
 //! рішення щодо утриманого документа, продовжити передачу (після рішення «прийнято» щодо
-//! документа, на якому зупинилась передача офлайн-документів), офлайн / онлайн, запросити
+//! документа, на якому зупинилась передача офлайн-документів), передати ще раз (офлайн-документ,
+//! на якому зупинилась передача, якого податкова не має), офлайн / онлайн, запросити
 //! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
 //! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
@@ -37,6 +38,12 @@ const RESUME_ACTION: &str = "Продовжити передачу";
 /// What «Продовжити передачу» does — under the button and on its confirmation.
 const RESUME_EXPLAINED: &str = "Податкова прийняла документ, на якому зупинилась передача. Зміни \
      повернуться до стану перед зупинкою, і каса продовжить передавати офлайн-документи.";
+
+/// The button «Передати ще раз» and its confirmation's title (bd `PRRO_GATE-frt` part 3).
+const RETRY_ACTION: &str = "Передати ще раз";
+/// What «Передати ще раз» does — under the button and on its confirmation.
+const RETRY_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий документ \
+     ще раз; якщо податкова прийме — передача продовжиться.";
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -504,6 +511,30 @@ async fn render(
                 ));
             }
         }
+        // «Передати ще раз» — offered exactly when its checks (step 1) pass; nothing otherwise.
+        let retry = {
+            let mut conn = match pool.acquire().await {
+                Ok(c) => c,
+                Err(e) => return internal_error("delivery_retry", &e),
+            };
+            match crate::services::reconciliation::delivery_retry::check(&mut conn, fiscal_number)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_error("delivery_retry", &e),
+            }
+        };
+        if let Ok(hold) = &retry {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
+                 action=\"{base}/retry-delivery\" class=\"row-form\">{csrf}\
+                 <div><button type=\"submit\">{RETRY_ACTION}…</button></div></form>\
+                 <p class=\"small\">Документ № {} ({}). {RETRY_EXPLAINED}</p></div>",
+                hold.lnd,
+                esc(&doc_word(&hold.doc_type)),
+            ));
+        }
         if !any && held.is_empty() {
             body.push_str("<p class=\"empty\">Зараз для цієї каси дій немає.</p>");
         }
@@ -632,6 +663,7 @@ fn request_from_form(
             mac_seed: None,
         },
         "resume-delivery" => ActionRequest::ResumeDelivery { fiscal_number },
+        "retry-delivery" => ActionRequest::RetryDelivery { fiscal_number },
         "go-offline" => ActionRequest::GoOffline {
             fiscal_number,
             reason: text("reason"),
@@ -840,6 +872,16 @@ async fn confirm_page(
         ActionRequest::ResumeDelivery { .. } => {
             (RESUME_ACTION, RESUME_EXPLAINED.to_string(), Vec::new())
         }
+        ActionRequest::RetryDelivery { .. } => (
+            RETRY_ACTION,
+            format!(
+                "Документ {first_held}. Служба спершу запитає в податковій її останній документ: \
+                 якщо цей документ у неї вже є — його буде записано як прийнятий, нічого не \
+                 надсилаючи; якщо останній — попередній документ каси — {RETRY_EXPLAINED} Якщо \
+                 податкова відмовить знову, нічого не зміниться."
+            ),
+            Vec::new(),
+        ),
         ActionRequest::GoOffline { reason, .. } => (
             "Перейти в офлайн",
             format!(
@@ -1057,6 +1099,35 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             (Tone::Ok, s)
         }
         ActionOutcome::DeliveryResumed(r) => (Tone::Ok, resumed_text(r)),
+        ActionOutcome::DeliveryRetried(r) => {
+            let mut s = match r.sent {
+                Some(_) => format!(
+                    "Податкова прийняла документ № {}: фіскальний номер {}.",
+                    r.lnd, r.server_fiscal_no
+                ),
+                None => format!(
+                    "Податкова вже мала документ № {} (фіскальний номер {}) — нічого не \
+                     надсилалося; документ записано як прийнятий.",
+                    r.lnd, r.server_fiscal_no
+                ),
+            };
+            match &r.delivery_resume {
+                None => {}
+                Some(DeliveryResumeOutcome::Resumed(resumed)) => {
+                    s.push(' ');
+                    s.push_str(&resumed_text(resumed));
+                }
+                Some(DeliveryResumeOutcome::Refused(refusal)) => {
+                    s.push_str(" Передачу не продовжено: ");
+                    s.push_str(&resume_refusal_text(refusal));
+                }
+                Some(DeliveryResumeOutcome::Failed(_)) => s.push_str(
+                    " Передачу не продовжено — подробиці в журналі служби; натисніть \
+                     «Продовжити передачу».",
+                ),
+            }
+            (Tone::Ok, s)
+        }
         ActionOutcome::WentOffline(_) => (
             Tone::Ok,
             "Касу переведено в офлайн, відкрито офлайн-сесію.".to_string(),
@@ -1428,6 +1499,7 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::DeliveryResumeRefused { refusal, .. } => {
             format!("{} Нічого не змінено.", resume_refusal_text(refusal))
         }
+        AdminError::DeliveryRetryRefused { refusal, .. } => retry_refusal_text(refusal),
         AdminError::AdoptNotAsked { not_asked, .. } => match not_asked.class {
             crate::services::reconciliation::adopt::NotAskedClass::RefusedByServer => {
                 "ДПС відмовила відповідати: перевірте ключ касира і те, що каса зареєстрована в \
@@ -1475,6 +1547,55 @@ fn resume_refusal_text(refusal: &ResumeRefused) -> String {
             .to_string(),
         ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
              зі станом зміни — зверніться до підтримки."
+            .to_string(),
+    }
+}
+
+/// Why «Передати ще раз» did not send or did not accept, in plain words — one sentence each and
+/// what to do.
+fn retry_refusal_text(
+    refusal: &crate::services::reconciliation::delivery_retry::RetryRefused,
+) -> String {
+    use crate::services::reconciliation::delivery_retry::RetryRefused as R;
+    match refusal {
+        R::NotADrainHold { .. } => "Тут немає офлайн-документа, на якому зупинилась передача і який \
+             чекає рішення, — передавати ще раз нічого. Нічого не надіслано."
+            .to_string(),
+        R::NodeMode { .. } => "Каса не в стопі через утриманий документ (заблоковану касу \
+             перевіряють кнопкою «Перевірити в ДПС»). Нічого не надіслано."
+            .to_string(),
+        R::ClassNotRetried { .. } => "Відповідь податкової на цей документ не з тих, після яких \
+             його передають ще раз (розбіжність ланцюжка підписів має своє рішення). Нічого не \
+             надіслано."
+            .to_string(),
+        R::RestoredHold => "Стан каси відновлено під час запуску навколо цього документа — \
+             зверніться до підтримки. Нічого не надіслано."
+            .to_string(),
+        R::ChainPositionUnknown { .. } => "Останній документ каси в податковій — не той, після \
+             якого йде цей. Перевірте касу в кабінеті платника. Нічого не надіслано."
+            .to_string(),
+        R::RefusedAgain { code, text } => format!(
+            "Податкова знову відмовила: {text}{}. Нічого не змінено.",
+            code.map(|c| format!(" (код {c})")).unwrap_or_default()
+        ),
+        R::NotPermitted { .. } => "Документ не надіслано: збережений документ не збігається з \
+             тим, що надсилався, або його немає — зверніться до підтримки."
+            .to_string(),
+        R::TaxServiceUnavailable { .. } => "Зв'язку з податковою зараз немає. Нічого не \
+             надіслано — спробуйте пізніше."
+            .to_string(),
+        R::TooSoon { wait_secs } => format!(
+            "Попередня спроба ще може бути в дорозі до податкової. Зачекайте {wait_secs} с і \
+             натисніть ще раз. Нічого не надіслано."
+        ),
+        R::NoAnswer { .. } => "Податкова не відповіла. Документ лишається утриманим; натисніть \
+             ще раз пізніше — служба спершу запитає, чи дійшов він."
+            .to_string(),
+        R::CopyNotShown { .. } => "Податкова каже, що вже має цей документ, але її останній \
+             документ — не він. Документ лишається утриманим; натисніть ще раз пізніше."
+            .to_string(),
+        R::NotStored { .. } => "Податкова прийняла документ, але записати це зараз не вдалося. \
+             Натисніть ще раз — служба спершу запитає податкову."
             .to_string(),
     }
 }

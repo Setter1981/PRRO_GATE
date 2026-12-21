@@ -266,6 +266,11 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ACCEPTED_RULING_NOT_CONFIRMED" => {
             "рішення «прийнято» не записано: податкова не підтверджує номер документа"
         }
+        "OPERATOR_DELIVERY_RETRY" => "офлайн-документ передано ще раз (рішення оператора)",
+        "DELIVERY_RETRY_ACCEPTED" => {
+            "податкова прийняла документ, переданий ще раз (або вже мала його)"
+        }
+        "DELIVERY_RETRY_REFUSED" => "документ ще раз не передано (відмова)",
         "OFFLINE_SESSION_OPENED" => "почалася робота офлайн",
         "OFFLINE_SESSION_DRAIN_STARTED" => "почалася передача офлайн-документів",
         "OFFLINE_SESSION_CLOSED" => "робота офлайн завершена",

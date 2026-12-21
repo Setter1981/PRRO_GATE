@@ -160,13 +160,24 @@ pub async fn complete_operator_resolution_as(
     }
 
     // 1b. Slice E1a — no "not accepted" while a RESEND may still be in flight. Only a transient
-    //     hold can be resent; one with a single (first) attempt is ruled exactly as before.
-    //     `Accepted` is not restricted.
+    //     hold can be resent by the resolver — and, since bd `PRRO_GATE-frt` part 3, any hold the
+    //     operator's «Передати ще раз» resent (a definite refusal's too: its
+    //     `OPERATOR_DELIVERY_RETRY` row is the mark); one with a single (first) attempt is ruled
+    //     exactly as before. `Accepted` is not restricted.
     let not_accepted = matches!(
         resolution,
         OperatorResolution::NotAccepted | OperatorResolution::NotAcceptedOffline
     );
-    if not_accepted && routing_class.as_deref() == Some("TransientRetry") {
+    let resent_by_operator = not_accepted
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? AND entity_id = ?)",
+        )
+        .bind(crate::services::reconciliation::delivery_retry::OPERATOR_DELIVERY_RETRY_EVENT)
+        .bind(hex_lower(&reservation_id))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
+    if not_accepted && (routing_class.as_deref() == Some("TransientRetry") || resent_by_operator) {
         let newest = crate::db::repositories::transport_trace::newest_send_tx(tx, doc_id)
             .await
             .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
