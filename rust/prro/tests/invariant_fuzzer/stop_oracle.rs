@@ -273,6 +273,41 @@ fn known_stop(red: &Red) -> Option<&'static str> {
     KNOWN_STOPS.iter().find(|k| (k.masks)(red)).map(|k| k.name)
 }
 
+/// Append `text` to `$CARGO_TARGET_TMPDIR/<file>` (best effort): the build server's runner keeps
+/// only the first 300 characters of a line of the test's output, so the whole failure (the
+/// register's steps) and the lanes' lines are kept here too.
+fn append_to(file: &str, text: &str) {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+/// Raise a red: the whole text to the failures file (one block per red; shrinking writes one per
+/// tried case — the shortest is the minimal one), a one-line panic.
+fn red(short: String, steps: &[String]) -> ! {
+    let lane = with_case(|c| c.lane).unwrap_or("?");
+    append_to(
+        "stop_oracle_failures.txt",
+        &format!(
+            "=== {lane} ({} steps): {short}\n{}",
+            steps.len(),
+            steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("  {i}: {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    );
+    panic!("{short} [{} steps; see stop_oracle_failures.txt]", steps.len());
+}
+
 // ─── The case's record (S1a), the lane's totals ─────────────────────────────────────────────
 
 /// One register's history in the case, as S1a records it.
@@ -367,16 +402,11 @@ impl Drop for Totals {
                 continue;
             }
             let line = t.line(lane);
-            eprintln!("{line}");
-            let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stop_oracle_lanes.txt");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                use std::io::Write as _;
-                let _ = writeln!(f, "{line}");
+            // `TRACE`: the build server's runner keeps the lines that carry it (cut at 300).
+            for part in line.split("; ") {
+                eprintln!("TRACE {lane}: {part}");
             }
+            append_to("stop_oracle_lanes.txt", &line);
         }
     }
 }
@@ -692,7 +722,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                 note = format!(" → stopped: Heals row {row}");
             }
             Class::Never => {
-                let red = Red::Stop {
+                let seen = Red::Stop {
                     kind,
                     leaves: &leaves,
                     row,
@@ -700,7 +730,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                     mode: &mode,
                     shift: &shift,
                 };
-                match known_stop(&red) {
+                match known_stop(&seen) {
                     Some(name) => {
                         note = format!(" → stopped: masked {name}");
                         if let Some(lane) = with_case(|c| c.lane) {
@@ -713,11 +743,14 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                         } else {
                             format!("row {row}")
                         };
-                        panic!(
-                            "S1a: {op_label} stopped register {}: no cause allows it ({kind:?}, \
-                             {row_text}) — leaves consumed {leaves:?}; mode {mode}, shift \
-                             {shift}; the register's steps so far: {:#?}",
-                            w.fn_id, rec.history
+                        red(
+                            format!(
+                                "S1a: {op_label} stopped register {}: no cause allows it \
+                                 ({kind:?}, {row_text}) — leaves consumed {leaves:?}; mode \
+                                 {mode}, shift {shift}",
+                                w.fn_id
+                            ),
+                            &rec.history,
                         );
                     }
                 }
@@ -738,6 +771,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         && matches!(leaves.first(), Some(Leaf::Lost(_)))
         && third_attempt_of_last_send(ctx).await;
     let lane = with_case(|c| c.lane);
+    let (mode_after, shift_after) = node_of(&ctx.pool, ctx.fn_id()).await;
     update_record(&w.fn_id, |r| {
         if matches!(kind, Kind::Crash) || lost {
             r.crashed_or_lost = true;
@@ -767,15 +801,16 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         if attempts_spent {
             r.causes.push(Cause::ResendAttemptsSpent);
         }
-        r.history.push(format!("{op_label} consumed {leaves:?}{note}"));
+        r.history.push(format!(
+            "{op_label} consumed {leaves:?} → {mode_after}/{shift_after}{note}"
+        ));
     });
     // S2, per step: while the case's simulated service mirrors the chain.
     if !diverged(ctx) {
         if let Err(e) = check_service_holds_issued(ctx, false).await {
-            panic!(
-                "S2 after {op_label} on register {}: {e}; the register's steps: {:#?}",
-                ctx.fn_id(),
-                record_of(ctx.fn_id()).history
+            red(
+                format!("S2 after {op_label} on register {}: {e}", ctx.fn_id()),
+                &record_of(ctx.fn_id()).history,
             );
         }
     }
@@ -1306,17 +1341,19 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
             continue;
         }
         if let Err(why) = working(ctx).await {
-            let red = Red::NotWorking {
+            let seen = Red::NotWorking {
                 rec: &rec,
                 why: &why,
             };
-            match known_stop(&red) {
+            match known_stop(&seen) {
                 Some(name) => with_totals(lane, |t| *t.masked.entry(name).or_default() += 1),
-                None => panic!(
-                    "S1b: register {fn_id} owes WORKING (no person's cause in the case) and is not \
-                     after the all-clear settle ({} rounds): {why}; its record: {} Heals debt(s), \
-                     steps: {:#?}",
-                    settle.rounds, rec.debts, rec.history
+                None => red(
+                    format!(
+                        "S1b: register {fn_id} owes WORKING (no person's cause in the case) and \
+                         is not after the all-clear settle ({} rounds): {why}; {} Heals debt(s)",
+                        settle.rounds, rec.debts
+                    ),
+                    &rec.history,
                 ),
             }
         }
@@ -1326,10 +1363,12 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
             continue;
         }
         if let Err(e) = check_service_holds_issued(ctx, true).await {
-            panic!(
-                "S2 at the end (after the all-clear settle) on register {}: {e}; steps: {:#?}",
-                ctx.fn_id(),
-                record_of(ctx.fn_id()).history
+            red(
+                format!(
+                    "S2 at the end (after the all-clear settle) on register {}: {e}",
+                    ctx.fn_id()
+                ),
+                &record_of(ctx.fn_id()).history,
             );
         }
     }
