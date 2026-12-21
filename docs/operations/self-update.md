@@ -451,14 +451,16 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 
 * **Windows gap.** Between the two renames of the swap (and of a rollback) the program's name
   does not exist for a moment (up to some 5 s while a held file is waited out). A power loss
-  exactly then leaves no `prro.exe` to start — and so does a rollback whose SECOND rename
-  fails (`prro.exe.previous`, the old program, held longer than the rename waits): that start
-  ends "start me again", but the service manager finds no program to start, and the gateway
-  stays down. (The swap puts the old program back by itself when its second rename fails; a
-  rollback does not. When the FIRST rename of a rollback fails, the new program is still in
-  place and is started again: it goes on with the rollback.) Either way: rename
-  `prro.exe.previous` to `prro.exe` by hand and start the service; the next start finishes the
-  job from the state file. Linux has no such gap.
+  exactly then leaves no `prro.exe` to start: rename `prro.exe.previous` back to `prro.exe` by
+  hand, and the next start finishes the job from the state file. When the second rename
+  fails for good (a file held longer than the rename waits), the program just moved aside is
+  put back under the name: by the swap, the running old program (the install is not done and
+  it serves on); by a rollback, the new program, from `prro.exe.failed` — that start ends
+  "start me again", the service manager starts the new program, and it goes on with the
+  rollback (the databases are not restored twice). Only if that put-back fails as well is the
+  name left empty (a rollback logs it as an ERROR; the swap only its WARN lines): nothing can
+  be started until `prro.exe.previous` is renamed to `prro.exe` by hand, and the next start
+  then finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a
   program put back by hand is confirmed as if it were).
 * The staged release is held in memory: after a restart the next check downloads it again

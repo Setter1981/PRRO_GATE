@@ -44,6 +44,7 @@
   start-again` giving up when the service never reaches "stopped"), a start that cannot
   start the helper at all, and a hold that outlasts the rename's retries (the rollback then
   ends "start me again" and only the service manager's restart, after 60 s, finishes it).
+  That last one stays a possible nightly check: too slow for this smoke.
 
 .PARAMETER OldExe
   The gateway build that runs first (version N), built with --features test-support.

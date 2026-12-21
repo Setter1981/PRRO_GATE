@@ -1664,16 +1664,48 @@ fn put_previous_back(layout: &Layout) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let _ = std::fs::hard_link(&layout.exe, &failed);
+        rename_patiently(&layout.previous(), &layout.exe)?;
     }
     #[cfg(not(unix))]
-    {
-        if layout.exe.exists() {
-            rename_patiently(&layout.exe, &failed)?;
-        }
-    }
-    rename_patiently(&layout.previous(), &layout.exe)?;
+    put_back_by_renames(&layout.exe, &layout.previous(), &failed, rename_patiently)?;
     state::sync_dir_of(&layout.exe);
     Ok(())
+}
+
+/// Windows' way of putting the previous program back (a running program can be renamed, not
+/// overwritten): the program in place is moved aside to `failed`, then `previous` is renamed
+/// to its name. When that second rename fails (after its retries), the program just moved
+/// aside is put back under the name — a start that ends "start me again"
+/// ([`FailureKind::MayPass`]) must leave a program to be started — and the second rename's own
+/// error is returned unchanged. The files are then as before the rollback moved anything: the
+/// new program under the name, `previous` there, no `failed`; the next start's rollback goes
+/// on from there. Compiled everywhere, the rename given, so the tests drive it on any system.
+#[cfg_attr(unix, allow(dead_code))]
+fn put_back_by_renames(
+    exe: &Path,
+    previous: &Path,
+    failed: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let moved_aside = exe.exists();
+    if moved_aside {
+        rename(exe, failed)?;
+    }
+    let Err(e) = rename(previous, exe) else {
+        return Ok(());
+    };
+    if moved_aside {
+        if let Err(back) = rename(failed, exe) {
+            tracing::error!(
+                target: "prro::update",
+                program = %exe.display(),
+                set_aside = %failed.display(),
+                error = %back,
+                "the program set aside could not be put back under its name: nothing can be started until a program is renamed to it"
+            );
+        }
+    }
+    Err(e)
 }
 
 #[cfg(test)]
@@ -2116,5 +2148,97 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
         assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(std::fs::read(&to).unwrap(), b"the old program");
+    }
+
+    /// The three files as a rollback on Windows finds them: the new program under the name,
+    /// the old one as `.previous`, no `.failed`.
+    fn rollback_files(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let exe = dir.join("prro.exe");
+        let previous = dir.join("prro.exe.previous");
+        let failed = dir.join("prro.exe.failed");
+        std::fs::write(&exe, b"new").unwrap();
+        std::fs::write(&previous, b"old").unwrap();
+        (exe, previous, failed)
+    }
+
+    fn content(p: &Path) -> Option<Vec<u8>> {
+        std::fs::read(p).ok()
+    }
+
+    /// [`put_back_by_renames`] with a real rename that fails — moving nothing — at the calls
+    /// named (counted from 1), each with its own error: the result and the renames asked for.
+    fn put_back_failing_at(
+        (exe, previous, failed): &(PathBuf, PathBuf, PathBuf),
+        fail_at: &[u32],
+    ) -> (std::io::Result<()>, u32) {
+        let mut calls = 0;
+        let r = put_back_by_renames(exe, previous, failed, |from, to| {
+            calls += 1;
+            if fail_at.contains(&calls) {
+                Err(std::io::Error::other(format!("rename {calls} refused")))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+        (r, calls)
+    }
+
+    /// Both renames pass: the new program is kept as `.failed`, the old one is under the name.
+    #[test]
+    fn the_previous_program_is_put_back_and_the_new_one_kept_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[]);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(calls, 2);
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"old"[..]));
+        assert_eq!(content(failed).as_deref(), Some(&b"new"[..]));
+        assert!(!previous.exists());
+    }
+
+    /// The second rename fails (after its retries): the new program is put back under the
+    /// name — never an empty name for a start that must come again — `.previous` is untouched,
+    /// no `.failed` is left, and the second rename's own error is returned.
+    #[test]
+    fn a_second_rename_that_fails_puts_the_new_program_back_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[2]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 2 refused");
+        assert_eq!(calls, 3, "the put-back is the third rename");
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+        assert!(!failed.exists());
+    }
+
+    /// The put-back fails too: the error returned is still the second rename's, not the
+    /// put-back's (the start stays "start me again" with its words).
+    #[test]
+    fn when_the_put_back_fails_too_the_second_renames_error_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[2, 3]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 2 refused");
+        assert_eq!(calls, 3);
+        let (exe, previous, failed) = &files;
+        assert!(!exe.exists());
+        assert_eq!(content(failed).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+    }
+
+    /// The first rename fails: nothing is moved, and its error is returned.
+    #[test]
+    fn a_first_rename_that_fails_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[1]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 1 refused");
+        assert_eq!(calls, 1);
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+        assert!(!failed.exists());
     }
 }
