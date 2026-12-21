@@ -539,6 +539,37 @@ async fn an_asked_stop_ends_every_server_and_is_not_a_death() {
     );
 }
 
+/// The set lists the listeners it bound, in config order — each one's register, address and
+/// name (`ingress:rest:<fn>:<ip>:<port>`) — and finds one by its register.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_set_lists_its_bound_listeners_in_config_order() {
+    let stand = Stand::new().await;
+    let fronts = ListenerFronts::bind(&stand.cfg.listeners, None, None)
+        .await
+        .expect("bind");
+    let names = [
+        format!("ingress:rest:{FN}:127.0.0.1:{}", stand.port),
+        format!("ingress:rest:{FN_UNKNOWN}:127.0.0.1:{}", stand.port_unknown),
+    ];
+    let listed: Vec<(&str, SocketAddr, &str)> = fronts
+        .ports()
+        .iter()
+        .map(|p| (p.fiscal_number.as_str(), p.addr, p.name.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (FN, stand.addr(), names[0].as_str()),
+            (FN_UNKNOWN, stand.addr_unknown(), names[1].as_str()),
+        ]
+    );
+    assert_eq!(
+        fronts.port_for(FN_UNKNOWN).map(|p| p.addr),
+        Some(stand.addr_unknown())
+    );
+    assert!(fronts.port_for("4000000003").is_none());
+}
+
 /// The order of an install's stop, with the production write path behind the fronts:
 ///
 /// 1. until the core serves: `GATEWAY_STARTING`;
