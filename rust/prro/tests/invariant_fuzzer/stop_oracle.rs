@@ -325,6 +325,13 @@ pub struct RegRecord {
     pub armed_unresolved_send: bool,
     /// Every step on the register with what it consumed and the stop it made, for the failure text.
     pub history: Vec<String>,
+    /// The interpreter FORCED the register into a state production cannot make (its
+    /// `OfflineSellDuringGoingOnline` writes `GOING_ONLINE` over a register not stopped,
+    /// `interp::offline_sell_during_going_online`; its `SellWithClosedShift` writes the shift
+    /// `CLOSED`, `FuzzCtx::force_shift_closed`) — the lane's own terminal calls what follows a
+    /// forced-mode artifact (`TerminalVerdict::ArtifactNoResend`). S1b cannot hold production to
+    /// a state it never made: skipped for the register, and counted.
+    pub forced: bool,
 }
 
 struct CaseState {
@@ -341,6 +348,7 @@ struct LaneTotals {
     cases: usize,
     causes: BTreeMap<Cause, usize>,
     diverged: usize,
+    forced: usize,
     masked: BTreeMap<&'static str, usize>,
     rounds: Vec<usize>,
     issued_past_unresolved: usize,
@@ -375,11 +383,14 @@ impl LaneTotals {
         let zero = self.rounds.iter().filter(|r| **r == 0).count();
         format!(
             "stop-oracle lane {lane}: cases {}; diverged (S1b/S2 skipped) {} ({:.1}%); \
+             forced by the interpreter (S1b skipped) {} ({:.1}%); \
              person causes [{}]; known stops {:?}; documents issued past an unresolved send {}; \
              settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}",
             self.cases,
             self.diverged,
             pct(self.diverged),
+            self.forced,
+            pct(self.forced),
             causes.join(", "),
             self.masked,
             self.issued_past_unresolved,
@@ -551,6 +562,7 @@ pub struct Watch {
     fn_id: String,
     stopped_before: bool,
     online_before: bool,
+    mode_before: String,
     sends: usize,
     lasts: usize,
     docs: i64,
@@ -570,6 +582,7 @@ pub async fn watch_begin(ctx: &FuzzCtx) -> Option<Watch> {
         fn_id: ctx.fn_id().to_string(),
         stopped_before: stopped(ctx).await,
         online_before: mode == "ONLINE",
+        mode_before: mode,
         sends: ctx.send_calls(),
         lasts: ctx.last_calls(),
         docs: ctx.observed_doc_count().await,
@@ -772,10 +785,18 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         && third_attempt_of_last_send(ctx).await;
     let lane = with_case(|c| c.lane);
     let (mode_after, shift_after) = node_of(&ctx.pool, ctx.fn_id()).await;
+    let forced = match op {
+        Some(Op::OfflineSellDuringGoingOnline) => {
+            !matches!(w.mode_before.as_str(), "STOP_MODE" | "BLOCKED")
+        }
+        Some(Op::SellWithClosedShift) => true,
+        _ => false,
+    };
     update_record(&w.fn_id, |r| {
         if matches!(kind, Kind::Crash) || lost {
             r.crashed_or_lost = true;
         }
+        r.forced |= forced;
         if r.armed_unresolved_send && minted_on_wire {
             if let Some(lane) = lane {
                 with_totals(lane, |t| t.issued_past_unresolved += 1);
@@ -1316,8 +1337,12 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         .map(|(c, _)| (c.fn_id().to_string(), record_of(c.fn_id())))
         .collect();
     let owes = |fn_id: &str| -> bool {
-        !diverged_regs.contains(fn_id) && records.get(fn_id).is_none_or(|r| r.causes.is_empty())
+        !diverged_regs.contains(fn_id)
+            && records
+                .get(fn_id)
+                .is_none_or(|r| r.causes.is_empty() && !r.forced)
     };
+    let forced = records.values().any(|r| r.forced);
     let settle = Box::pin(all_clear_settle(regs, book, &owes)).await;
     // Rows 19, 20 — a document the service refused `-12` during the settle, on an armed register.
     for ((ctx, _), refused) in regs.iter().zip(&settle.refused_12) {
@@ -1337,7 +1362,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     for (ctx, _) in regs {
         let fn_id = ctx.fn_id();
         let rec = record_of(fn_id);
-        if diverged_regs.contains(fn_id) || !rec.causes.is_empty() {
+        if diverged_regs.contains(fn_id) || !rec.causes.is_empty() || rec.forced {
             continue;
         }
         if let Err(why) = working(ctx).await {
@@ -1383,6 +1408,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         }
         if !diverged_regs.is_empty() {
             t.diverged += 1;
+        }
+        if forced {
+            t.forced += 1;
         }
         t.rounds.push(settle.rounds);
     });
