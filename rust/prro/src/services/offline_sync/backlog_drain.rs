@@ -3073,16 +3073,16 @@ async fn session_end_status(
     .fetch_optional(pool)
     .await
     .map_err(BootError::Database)?;
-    Ok(row.map(|(state, offline_fiscal_no, server_fiscal_no)| {
-        SessionEndStatus {
+    Ok(row.map(
+        |(state, offline_fiscal_no, server_fiscal_no)| SessionEndStatus {
             issued: fiscal_documents::is_issued(
                 &state,
                 offline_fiscal_no,
                 server_fiscal_no.as_deref(),
             ),
             ack: state == DocState::Ack.as_str(),
-        }
-    }))
+        },
+    ))
 }
 
 /// STEP A — mint the END `PREPARED` row directly (bypassing `stage_acquire`,
