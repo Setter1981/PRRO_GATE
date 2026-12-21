@@ -667,12 +667,13 @@ impl App {
         // any offline register, while it is still `OFFLINE` (`settle_unissued_before_stop`); the
         // stop after.
         for fn_cfg in &fns {
-            let held_offline = crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(
-                pool,
-                &fn_cfg.fiscal_number,
-            )
-            .await
-            .map_err(BootError::Database)?;
+            let held_offline =
+                crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(
+                    pool,
+                    &fn_cfg.fiscal_number,
+                )
+                .await
+                .map_err(BootError::Database)?;
             if held_offline {
                 let view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
                 boot_phase::settle_unissued_before_stop(

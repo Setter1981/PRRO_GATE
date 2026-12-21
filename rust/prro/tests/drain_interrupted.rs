@@ -1269,7 +1269,11 @@ async fn r1b_attempts_spent_is_not_a_persons_verdict() {
     }
     let_the_window_pass(pool).await;
     held_pass(&g).await;
-    assert_eq!(wire_attempts(pool, "offline-sell-2").await, 3, "the cap reached");
+    assert_eq!(
+        wire_attempts(pool, "offline-sell-2").await,
+        3,
+        "the cap reached"
+    );
     assert_eq!(node_mode(pool).await, "STOP_MODE");
     interrupted_over_the_hold(&g, "offline-sell-2").await;
     issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
@@ -1333,10 +1337,21 @@ async fn r3_a_half_open_link_is_spaced_by_the_drains_back_off() {
         g.app.advance_drain_backoff_for_testing(FN, minute).await;
         supervisor_probe(&g).await;
         supervisor_drain(&g).await;
-        assert_eq!(node_mode(pool).await, "OFFLINE", "minute {m}: selling offline");
+        assert_eq!(
+            node_mode(pool).await,
+            "OFFLINE",
+            "minute {m}: selling offline"
+        );
         if m % 15 == 0 {
             sold += 1;
-            issue(&g, CASHIER_A, "SELL", &format!("half-open-sell-{sold}"), CASH_SALE).await;
+            issue(
+                &g,
+                CASHIER_A,
+                "SELL",
+                &format!("half-open-sell-{sold}"),
+                CASH_SALE,
+            )
+            .await;
         }
     }
     clean(pool).await;
@@ -1345,14 +1360,13 @@ async fn r3_a_half_open_link_is_spaced_by_the_drains_back_off() {
         7,
         "five cycles in the hour (60, 180, 420, 900, 1860 s): the back-off's schedule"
     );
-    let interrupts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE audit_id > ? AND event_type = ?",
-    )
-    .bind(mark)
-    .bind(INTERRUPTED)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let interrupts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE audit_id > ? AND event_type = ?")
+            .bind(mark)
+            .bind(INTERRUPTED)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     assert_eq!(interrupts, 5, "one interrupt per cycle");
     let register_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_log WHERE audit_id > ? AND entity_type = 'node_state'",
