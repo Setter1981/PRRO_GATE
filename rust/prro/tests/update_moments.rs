@@ -607,6 +607,7 @@ async fn the_start_serves_and_installs_nothing_when_the_rules_or_the_checks_say_
                             detail: "did not come up".into(),
                             at: "2026-12-19T10:00:00+00:00".into(),
                         }),
+                        rollback_retries: None,
                     },
                 )
                 .unwrap();
