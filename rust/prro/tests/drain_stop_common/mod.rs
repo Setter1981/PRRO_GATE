@@ -84,6 +84,7 @@ pub struct TaxService {
     drop_send: Mutex<Option<usize>>,
     other_id: Mutex<Option<usize>>,
     last_chk_down: AtomicBool,
+    last_chk_without_receipt: AtomicBool,
     copy_refused: AtomicBool,
     held: Mutex<HashSet<String>>,
     signs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -107,6 +108,7 @@ impl TaxService {
             drop_send: Mutex::new(None),
             other_id: Mutex::new(None),
             last_chk_down: AtomicBool::new(false),
+            last_chk_without_receipt: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             held: Mutex::new(HashSet::new()),
             signs: Mutex::new(std::collections::HashMap::new()),
@@ -200,6 +202,12 @@ impl TaxService {
     /// `lastChk` cannot be reached (or can again).
     pub fn last_chk_down(&self, down: bool) {
         self.last_chk_down.store(down, Ordering::SeqCst);
+    }
+    /// `lastChk` answers, but not yet with a usable receipt: the latest check's number with an
+    /// empty signed content (or answers in full again, with `false`).
+    pub fn last_chk_without_receipt(&self, without: bool) {
+        self.last_chk_without_receipt
+            .store(without, Ordering::SeqCst);
     }
     /// A document it holds, sent again, is refused `-12` naming its own hash.
     pub fn refuse_copies(&self) {
@@ -330,7 +338,13 @@ impl DpsChannel for TaxService {
                 self.last_sign.lock().unwrap().clone(),
             ),
         };
+        let without_receipt = self.last_chk_without_receipt.load(Ordering::SeqCst);
         match id {
+            Some(id) if without_receipt => Ok(CheckAck {
+                id,
+                id_sign: vec![],
+                data_sign: vec![],
+            }),
             Some(id) => Ok(CheckAck {
                 id,
                 id_sign: vec![],
