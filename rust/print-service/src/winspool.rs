@@ -230,7 +230,7 @@ impl Started<'_> {
             Part::Doc => "EndDocPrinter",
             Part::Page => "EndPagePrinter",
         };
-        if self.end_now() == 0 {
+        if self.end_now() == 0 && call.is_empty() {
             return Err(last_error(call));
         }
         Ok(())
