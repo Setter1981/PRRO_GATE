@@ -3215,6 +3215,57 @@ async fn phase_d_an_unanswered_question_is_settled_by_the_next_replenish_first()
     );
 }
 
+/// 2026-12-21, item 4(d) — the stop oracle's minimal case on the base: `[GoOnline,
+/// OnlineZReport, Replenish(Ambiguous), Reboot]` left the register BLOCKED by the start's tip
+/// guard. Now the lost answer is settled in the same call (`Ambiguous`) or, when the question
+/// after it went unanswered too (`AmbiguousUnasked`), by the START itself with its tip guard's own
+/// `lastChk` — either way the register is not blocked, and the model's re-sync after the start
+/// puts its seed where production's settling put the real one (the harness checks every step).
+#[tokio::test]
+async fn phase_d_the_start_after_a_lost_code_answer_does_not_block_the_register() {
+    for (leaf, trigger) in [
+        (ReplenishLeaf::Ambiguous, "answer_lost"),
+        (ReplenishLeaf::AmbiguousUnasked, "boot_tip_guard"),
+    ] {
+        let ctx = run_harness(
+            &[
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::OnlineZReport(DpsScript::ack_path()),
+                Op::Replenish(leaf),
+                Op::Reboot,
+                Op::OnlineShiftOpen(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_ne!(
+            ctx.read_node_mode().await,
+            prro::db::models::enums::NodeMode::Blocked,
+            "{leaf:?}: the start must not block the register"
+        );
+        let blocks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE entity_id = ? AND event_type = 'TIP_GUARD_STALE_LEDGER'",
+        )
+        .bind(ctx.fn_id())
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(blocks, 0, "{leaf:?}: no tip-guard block");
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.trigger') FROM audit_log \
+             WHERE entity_id = ? AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' \
+             ORDER BY audit_id",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(triggers, vec![trigger.to_string()], "{leaf:?}: settled once");
+    }
+}
+
 /// 2026-12-21 — the model: an answered question moves OUR seed with the peer (no fork, no
 /// outstanding ambiguity); an unanswered one leaves an outstanding ambiguity that the next
 /// replenish settles before its own leaf.

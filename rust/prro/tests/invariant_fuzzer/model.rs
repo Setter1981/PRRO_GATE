@@ -3282,19 +3282,44 @@ impl RefModel {
         .fetch_one(pool)
         .await
         .unwrap();
-        // 2026-12-21 — an outstanding ambiguous code request the fault window settled (a document
-        // accepted inside it lifts it) is settled for the model too; one that is still
-        // outstanding keeps the model's own symbols.
-        if self.pending_t112.is_some()
-            && prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
-                pool,
-                &self.fn_id,
-            )
-            .await
-            .unwrap()
-            .is_none()
-        {
-            self.pending_t112 = None;
+        // 2026-12-21 — an outstanding ambiguous code request the fault window settled is settled
+        // for the model too; one that is still outstanding keeps the model's own symbols. Settled
+        // means: a document accepted inside the window lifted it, or the START settled it with
+        // its tip guard's own `lastChk` (item 4(d)). Processed at the start → the real seed is the
+        // request's hash, a `T112_CONFIRMED_LATE` value no document carries — which the seed
+        // re-derivation above kept on the old marker — so the model's seed is the request's
+        // symbol, exactly where its own settling (`apply_replenish`) would have put it.
+        if let Some(pending) = self.pending_t112 {
+            let still_outstanding =
+                prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+                    pool,
+                    &self.fn_id,
+                )
+                .await
+                .unwrap()
+                .is_some();
+            if !still_outstanding {
+                let confirmed_late_seed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM node_state n \
+                      WHERE n.fiscal_number = ?1 \
+                        AND n.last_known_unsigned_xml_sha256 IS NOT NULL \
+                        AND NOT EXISTS(SELECT 1 FROM fiscal_documents d \
+                                        WHERE d.fiscal_number = ?1 \
+                                          AND d.unsigned_xml_sha256 = n.last_known_unsigned_xml_sha256) \
+                        AND EXISTS(SELECT 1 FROM chain_seed_transitions w \
+                                    WHERE w.fiscal_number = ?1 \
+                                      AND w.source = 'T112_CONFIRMED_LATE' \
+                                      AND w.new_seed = n.last_known_unsigned_xml_sha256))",
+                )
+                .bind(&self.fn_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if confirmed_late_seed {
+                    self.seed = Some(pending.request);
+                }
+                self.pending_t112 = None;
+            }
         }
 
         // B10 — re-derive the boundary-doc flags from the real ledger.  Without

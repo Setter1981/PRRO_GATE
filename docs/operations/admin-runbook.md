@@ -782,6 +782,12 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
     `"outcome": "not_processed"`; nothing else changes;
   - no answer, or anything else → nothing is written and the request WAITS FOR ITS CHECK: the
     register's status says `CODES_REQUEST_PENDING_CHECK` («очікує перевірки»);
+- a restart while it waits: the start's tip guard asks the tax service's latest check anyway, and
+  settles the request with that very answer before it judges the tip — processed, the guard passes
+  (no `TIP_GUARD_STALE_LEDGER` block for this cause any more); unanswered, the guard defers as for
+  any unanswered question and the request keeps waiting. A register an earlier version BLOCKED for
+  this cause (`MISMATCH`) is lifted the same way by the next start's recheck of the block, or by
+  «Перевірити в ДПС» / `prro admin recheck-tip`;
 - while it waits, every next code request asks first and is sent only once that is settled;
   otherwise it is refused `CODES_REQUEST_PENDING_CLEAR` — nothing signed or sent, nothing written
   (`prro admin request-offline-codes`: exit as for a failed request; try again later). The

@@ -3058,6 +3058,15 @@ pub async fn run_boot_tip_guard(
 
     match outcome {
         returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
+            // 2026-12-21 — an outstanding lost code-request answer is settled with THIS answer
+            // first (processed → our seed is the request's hash and the verdict below is ours).
+            crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+                pool,
+                fiscal_number,
+                &returned,
+                crate::services::offline_sync::offline_code_replenish::TRIGGER_BOOT_TIP_GUARD,
+            )
+            .await;
             // DPS returned a check: whether it is our tip is decided in ONE place,
             // shared with the operator's `admin recheck-tip` (`tip_consistency`).
             match tip_consistency(pool, fiscal_number, &returned).await? {

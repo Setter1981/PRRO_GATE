@@ -28,7 +28,9 @@
 //!    ([`outstanding_ambiguity`]).
 //! 8. While an ambiguity is outstanding, every later request settles it FIRST (step 2c, before
 //!    the new request is built on a seed that may be stale) and is refused
-//!    (`CODES_REQUEST_PENDING_CLEAR`, nothing signed, nothing sent) if it cannot.
+//!    (`CODES_REQUEST_PENDING_CLEAR`, nothing signed, nothing sent) if it cannot. The start
+//!    settles it too, with the answer its tip guard (and the recheck of a block) already asked
+//!    for ([`settle_with_latest_check`]), before that answer is judged.
 //!
 //! ## Invariant preservation
 //!
@@ -94,6 +96,22 @@ const TRIGGER_ANSWER_LOST: &str = "answer_lost";
 const TRIGGER_BEFORE_REQUEST: &str = "before_request";
 /// … by the service's automatic tick (`auto_replenish`), on its own.
 const TRIGGER_SERVICE_TICK: &str = "service_tick";
+/// … by the start's tip guard, with the answer to its own `lastChk` (`boot_phase`).
+pub const TRIGGER_BOOT_TIP_GUARD: &str = "boot_tip_guard";
+/// … by the recheck of a tip-guard block (the start's, or the operator's), with the answer to its
+/// own `lastChk` (`tip_block`).
+pub const TRIGGER_TIP_RECHECK: &str = "tip_recheck";
+
+/// How [`clear_locked`] learns the tax service's latest check.
+enum Question<'a> {
+    /// Ask it now: `lastChk`, signed with a fresh `rro_fn_sign` of the register's key.
+    Ask {
+        dps: &'a dyn DpsChannel,
+        sign_ctx: &'a SigningContext,
+    },
+    /// Already asked by the caller: its answer.
+    Answered { id: &'a str, data_sign: &'a [u8] },
+}
 
 /// Record a code request the tax service did not accept, on the register's `node_state`
 /// entity. A plain append: these paths store nothing, so there is no transaction to join.
@@ -466,11 +484,14 @@ async fn refuse_before_the_wire(
 ///   `T112_CONFIRMED_LATE`), the Info row `outcome: "processed"`. No codes: none arrived;
 /// - the tip is the seed it was built on → the Info row `outcome: "not_processed"`, nothing else;
 /// - anything else, no answer, unreadable content → nothing written.
+///
+/// `question`: ask now, or the answer a caller already holds (the start's tip guard and the
+/// recheck of its block — one question, one answer, so the clear and the guard can never judge
+/// two different answers).
 #[allow(clippy::too_many_arguments)]
 async fn clear_locked(
     pool: &SqlitePool,
-    dps: &dyn DpsChannel,
-    sign_ctx: &SigningContext,
+    question: Question<'_>,
     fiscal_number: &str,
     ambiguity: &Ambiguity,
     seed_now: Option<[u8; 32]>,
@@ -482,35 +503,42 @@ async fn clear_locked(
             "the chain seed has moved since the request was made".to_string(),
         ));
     }
-    // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
-    let fn_sign = match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number)
-    {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok(ClearOutcome::StillOutstanding(format!(
-                "the register's signature for the question could not be built: {e:?}"
-            )))
-        }
-    };
-    let (tip, last_chk_id): (Option<[u8; 32]>, Option<String>) = match dps.last_chk(&fn_sign).await
-    {
-        Ok(ack) => {
-            match crate::services::reconciliation::boot_phase::last_chk_content_hash(&ack.data_sign)
-            {
-                Some(hash) => (Some(hash), Some(ack.id)),
-                None => {
+    // The latest check: `(id, signed content)`, `None` = the tax service holds no check.
+    let latest: Option<(String, Vec<u8>)> = match question {
+        Question::Answered { id, data_sign } => Some((id.to_string(), data_sign.to_vec())),
+        Question::Ask { dps, sign_ctx } => {
+            // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
+            let fn_sign =
+                match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(ClearOutcome::StillOutstanding(format!(
+                            "the register's signature for the question could not be built: {e:?}"
+                        )))
+                    }
+                };
+            match dps.last_chk(&fn_sign).await {
+                Ok(ack) => Some((ack.id, ack.data_sign)),
+                Err(DpsError::NotFound) => None,
+                Err(e) => {
                     return Ok(ClearOutcome::StillOutstanding(format!(
-                        "the tax service's latest check {} carries no readable content",
-                        ack.id
+                        "the tax service's latest check could not be read: {e}"
                     )))
                 }
             }
         }
-        Err(DpsError::NotFound) => (None, None),
-        Err(e) => {
-            return Ok(ClearOutcome::StillOutstanding(format!(
-                "the tax service's latest check could not be read: {e}"
-            )))
+    };
+    let (tip, last_chk_id): (Option<[u8; 32]>, Option<String>) = match latest {
+        None => (None, None),
+        Some((id, data_sign)) => {
+            match crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign) {
+                Some(hash) => (Some(hash), Some(id)),
+                None => {
+                    return Ok(ClearOutcome::StillOutstanding(format!(
+                        "the tax service's latest check {id} carries no readable content"
+                    )))
+                }
+            }
         }
     };
     let payload = |outcome: &str| {
@@ -642,8 +670,7 @@ pub async fn clear_ambiguity(
         .ok_or(ReplenishError::NodeStateMissing)?;
     clear_locked(
         pool,
-        dps,
-        sign_ctx,
+        Question::Ask { dps, sign_ctx },
         fiscal_number,
         &ambiguity,
         ns.last_known_unsigned_xml_sha256,
@@ -652,6 +679,81 @@ pub async fn clear_ambiguity(
     )
     .await
     .map(Some)
+}
+
+/// Item 4(d) — the START settles an outstanding ambiguity with the answer it already has: the
+/// boot tip guard and the recheck of its block call this with their own `lastChk` answer, right
+/// BEFORE they judge it (`tip_consistency`). One question, one answer — no second `lastChk` at
+/// boot, and no window in which the clear's question fails while the guard's succeeds and blocks.
+///
+/// `outcome`: the probe's answer. Only a returned check (`Match` / `Mismatch`) carries one; any
+/// other outcome settles nothing (the guard then defers or judges as it does today). The same
+/// rule as every clear ([`clear_locked`]): processed → the seed, the witness and the Info row, in
+/// one transaction, and the guard then finds the tax service's tip to be ours; not processed →
+/// the Info row, and the guard judges as usual; anything else → nothing written. The refusals
+/// before the wire apply (an undelivered backlog, a document in flight: nothing written — an
+/// offline backlog chained past the request is a later slice's).
+///
+/// Runs under the caller's reconcile guard (the start, the operator's recheck); the write is a
+/// compare-and-set on the seed the request was built on, outside any wire call (invariant #1).
+/// Never sends anything. A failure is logged and swallowed: the guard then judges as it did
+/// before this existed.
+pub async fn settle_with_latest_check(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    outcome: &crate::services::reconciliation::last_chk_probe::ProbeOutcome,
+    trigger: &'static str,
+) {
+    use crate::services::reconciliation::last_chk_probe::ProbeOutcome;
+    let (id, data_sign): (&str, &[u8]) = match outcome {
+        ProbeOutcome::Match { ack } => (&ack.id, &ack.data_sign),
+        ProbeOutcome::Mismatch {
+            actual_id,
+            data_sign,
+        } => (actual_id, data_sign),
+        _ => return,
+    };
+    let settled = async {
+        let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+        else {
+            return Ok(None);
+        };
+        refuse_before_the_wire(pool, fiscal_number).await?;
+        let ns = node_state::get(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+            .ok_or(ReplenishError::NodeStateMissing)?;
+        clear_locked(
+            pool,
+            Question::Answered { id, data_sign },
+            fiscal_number,
+            &ambiguity,
+            ns.last_known_unsigned_xml_sha256,
+            trigger,
+            RequestedBy::Service,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    match settled {
+        Ok(Some(ClearOutcome::Processed { .. })) => tracing::warn!(
+            fiscal_number,
+            trigger,
+            "a lost code-request answer: the tax service processed the request — the chain seed \
+             follows it"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            fiscal_number,
+            trigger,
+            %error,
+            "a lost code-request answer could not be settled with this answer; it stays \
+             outstanding"
+        ),
+    }
 }
 
 // ── Service ─────────────────────────────────────────────────────────────────
@@ -806,8 +908,7 @@ impl OfflineCodeReplenishService {
         {
             match clear_locked(
                 pool,
-                dps,
-                sign_ctx,
+                Question::Ask { dps, sign_ctx },
                 fiscal_number,
                 &ambiguity,
                 seed_now,
@@ -1006,8 +1107,7 @@ impl OfflineCodeReplenishService {
                 return Err(
                     match clear_locked(
                         pool,
-                        dps,
-                        sign_ctx,
+                        Question::Ask { dps, sign_ctx },
                         fiscal_number,
                         &ambiguity,
                         seed_now,

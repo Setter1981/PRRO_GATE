@@ -142,8 +142,9 @@ Every mover that leaves no issued document behind writes its witness in the SAME
    latest check (`lastChk`, the tip computed as the boot tip guard computes it,
    `boot_phase::last_chk_content_hash`) IS that request: to `sha256(request_xml)` by a CAS on the
    seed the request was built on, witness source `T112_CONFIRMED_LATE`, no codes
-   (`offline_code_replenish::clear_ambiguity`; asked in the same call, and before every later
-   request while the ambiguity is outstanding);
+   (`offline_code_replenish::clear_ambiguity`; asked in the same call, before every later
+   request while the ambiguity is outstanding, by the automatic tick, and at the START with the
+   boot tip guard's / the block recheck's own `lastChk` answer, `settle_with_latest_check`);
 5. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
    `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`);
 6. **operator MacReseed** (`complete_operator_pending`, guard-B) — to the operator's seed, with a
