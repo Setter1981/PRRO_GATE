@@ -69,11 +69,14 @@ pub const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quan
 /// own hash, as the test server answers an exact copy; the link cut, every send going to a real
 /// gRPC channel whose connection is closed before the handshake (a send that never left). It keeps
 /// every envelope it got, and the order it accepted documents in.
+/// What `lastChk` answers: the latest check's number and its signed bytes.
+type Latest = (Option<String>, Option<Vec<u8>>);
+
 pub struct TaxService {
     sends: AtomicUsize,
     pub last_id: Mutex<Option<String>>,
     last_sign: Mutex<Option<Vec<u8>>>,
-    previous: Mutex<Option<(Option<String>, Option<Vec<u8>>)>>,
+    previous: Mutex<Option<Latest>>,
     lag_once: AtomicBool,
     reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,

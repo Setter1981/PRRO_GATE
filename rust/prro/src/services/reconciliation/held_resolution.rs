@@ -46,6 +46,20 @@
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
 //!
+//! ## The operator's authority beside it (bd `PRRO_GATE-frt` part 3)
+//!
+//! The same door (`stage_send::resend_held`) has a second caller: the operator's «Передати ще раз»
+//! ([`super::delivery_retry`]) for an OFFLINE document the drain holds — the case this resolver
+//! refuses (`OfflineOrigin`). Each resend carries its authority
+//! (`delivery_reservation::ResendAuthority`): this resolver's is exactly its rules above
+//! (`ResendAuthority::held_resolver`, the cap of [`HELD_RESEND_MAX_WIRE_ATTEMPTS`], the seed check,
+//! transient holds of its document types, online origin); the operator's — a person's decision,
+//! recorded at every press — is an offline-origin drain hold of a retried class, no seed check
+//! (the predecessor is proven by `lastChk`, asked with this module's [`decide`]), no cap, the same
+//! minimum gap and the same bytes check. Its acceptance is this module's completion with the tax
+//! service's id ([`accept_with_tax_service_id`]), the operator as the actor. Nothing here changed:
+//! the resolver resends, accepts and refuses exactly as before.
+//!
 //! ## What an `Accept` does
 //!
 //! It runs the SAME orchestrator the CLI uses —
