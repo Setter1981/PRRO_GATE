@@ -340,6 +340,12 @@ fn issued_offline(a: &Answer) -> bool {
     a.status_and_code() == (200, "OFFLINE_LOCAL_ACK")
 }
 
+/// Drive a document that must be issued offline (a fixture step).
+async fn issue(g: &Gateway, cashier: &str, command: &str, idem: &str, payload: &str) {
+    let answer = drive(g, cashier, command, idem, payload).await;
+    assert!(issued_offline(&answer), "{command} {idem}: {answer:?}");
+}
+
 // ─── probes ──────────────────────────────────────────────────────────────────
 
 async fn go_offline(g: &Gateway, codes: usize) {
@@ -472,10 +478,16 @@ async fn set_mode(pool: &SqlitePool, mode: NodeMode) {
 async fn shift_closing_in_the_drain(g: &Gateway, codes: usize, sale: bool) -> ShiftId {
     go_offline(g, codes).await;
     let open = drive(g, CASHIER_A, "SHIFT_OPEN", "a-open-1", NO_GOODS).await;
-    assert!(issued_offline(&open), "fixture: shift 1 opens offline: {open:?}");
+    assert!(
+        issued_offline(&open),
+        "fixture: shift 1 opens offline: {open:?}"
+    );
     if sale {
         let sell = drive(g, CASHIER_A, "SELL", "a-sell-1", CASH_SALE).await;
-        assert!(issued_offline(&sell), "fixture: a sale in shift 1: {sell:?}");
+        assert!(
+            issued_offline(&sell),
+            "fixture: a sale in shift 1: {sell:?}"
+        );
     }
     let z = drive(g, CASHIER_A, "Z_REPORT", "a-z-1", NO_GOODS).await;
     assert!(issued_offline(&z), "fixture: shift 1's offline Z: {z:?}");
@@ -498,16 +510,29 @@ async fn with_the_seam_closed_a_shift_open_beside_a_closing_shift_is_refused_as_
     let before = footprint(pool).await;
 
     let offline = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
-    assert_eq!(offline.status_and_code(), (422, CLOSING_IN_FLIGHT), "{offline:?}");
+    assert_eq!(
+        offline.status_and_code(),
+        (422, CLOSING_IN_FLIGHT),
+        "{offline:?}"
+    );
     assert_eq!(footprint(pool).await, before, "nothing minted offline");
 
     set_mode(pool, NodeMode::Online).await;
     let online = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open-online", NO_GOODS).await;
-    assert_eq!(online.status_and_code(), (422, CLOSING_IN_FLIGHT), "{online:?}");
+    assert_eq!(
+        online.status_and_code(),
+        (422, CLOSING_IN_FLIGHT),
+        "{online:?}"
+    );
     assert_eq!(footprint(pool).await, before, "nothing minted online");
-    assert_eq!(row_state(pool, closing).await, "CLOSING_LOCAL_PENDING_DRAIN");
+    assert_eq!(
+        row_state(pool, closing).await,
+        "CLOSING_LOCAL_PENDING_DRAIN"
+    );
     assert!(detached(pool).await.is_empty());
-    assert!(audit_rows(pool, DETACHED_AUDIT, &hex(closing)).await.is_empty());
+    assert!(audit_rows(pool, DETACHED_AUDIT, &hex(closing))
+        .await
+        .is_empty());
 }
 
 // ─── the seam open: the detaching open ───────────────────────────────────────
@@ -605,17 +630,36 @@ async fn with_the_seam_open_the_detaching_open_is_refused_unless_the_node_is_off
 
     set_mode(pool, NodeMode::GoingOnline).await;
     let draining = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open-going-online", NO_GOODS).await;
-    assert_eq!(draining.status_and_code(), (503, "NODE_GOING_ONLINE"), "{draining:?}");
-    assert_eq!(footprint(pool).await, before, "nothing minted while the drain runs");
+    assert_eq!(
+        draining.status_and_code(),
+        (503, "NODE_GOING_ONLINE"),
+        "{draining:?}"
+    );
+    assert_eq!(
+        footprint(pool).await,
+        before,
+        "nothing minted while the drain runs"
+    );
 
     set_mode(pool, NodeMode::GoingOffline).await;
-    let going_offline = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open-going-offline", NO_GOODS).await;
+    let going_offline = drive(
+        &g,
+        CASHIER_B,
+        "SHIFT_OPEN",
+        "b-open-going-offline",
+        NO_GOODS,
+    )
+    .await;
     assert_eq!(
         going_offline.status_and_code(),
         (422, CLOSING_IN_FLIGHT),
         "{going_offline:?}"
     );
-    assert_eq!(footprint(pool).await, before, "nothing minted while GOING_OFFLINE");
+    assert_eq!(
+        footprint(pool).await,
+        before,
+        "nothing minted while GOING_OFFLINE"
+    );
     assert!(detached(pool).await.is_empty());
 }
 
@@ -626,8 +670,20 @@ async fn with_the_seam_open_the_detaching_open_is_refused_unless_the_node_is_off
 async fn with_the_seam_open_a_cashier_busy_on_another_register_cannot_open_the_next_shift() {
     let g = gateway(Seam::Open, false).await;
     let pool = g.app.db();
-    let busy = drive_on(&g, FN_OTHER, CASHIER_B, "SHIFT_OPEN", "other-open", NO_GOODS).await;
-    assert_eq!(busy.status_and_code(), (200, "ACK"), "fixture: B's shift on FN_OTHER");
+    let busy = drive_on(
+        &g,
+        FN_OTHER,
+        CASHIER_B,
+        "SHIFT_OPEN",
+        "other-open",
+        NO_GOODS,
+    )
+    .await;
+    assert_eq!(
+        busy.status_and_code(),
+        (200, "ACK"),
+        "fixture: B's shift on FN_OTHER"
+    );
     shift_closing_in_the_drain(&g, 12, false).await;
     let before = footprint(pool).await;
 
@@ -657,16 +713,27 @@ async fn with_the_seam_open_too_few_codes_refuse_the_detaching_open_until_codes_
     let before = footprint(pool).await;
 
     let refused = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
-    assert_eq!(refused.status_and_code(), (503, TOO_FEW_FOR_SHIFT), "{refused:?}");
+    assert_eq!(
+        refused.status_and_code(),
+        (503, TOO_FEW_FOR_SHIFT),
+        "{refused:?}"
+    );
     assert!(
         refused.message.contains("holds 1 offline code") && refused.message.contains("needs 2"),
         "{refused:?}"
     );
-    assert_eq!(footprint(pool).await, before, "nothing minted, no code drawn");
+    assert_eq!(
+        footprint(pool).await,
+        before,
+        "nothing minted, no code drawn"
+    );
 
     seed_codes(&g, "MORE", 1).await;
     let opened = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
-    assert!(issued_offline(&opened), "the same request opens it: {opened:?}");
+    assert!(
+        issued_offline(&opened),
+        "the same request opens it: {opened:?}"
+    );
     assert_eq!(detached(pool).await.len(), 1);
 }
 
@@ -679,17 +746,18 @@ async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_sh
     let g = gateway(Seam::Open, true).await;
     let pool = g.app.db();
     go_offline(&g, 12).await;
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SHIFT_OPEN", "a-open", NO_GOODS).await));
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "a-open", NO_GOODS).await;
     let (_, first) = projection(pool).await;
     let first = first.unwrap();
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SERVICE_IN", "a-in", &service_in(50_000)).await));
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SELL", "a-sell", CASH_SALE).await));
-    assert!(issued_offline(
-        &drive(&g, CASHIER_A, "SERVICE_OUT", "a-out", &service_out(20_000)).await
-    ));
-    assert!(issued_offline(&drive(&g, CASHIER_A, "Z_REPORT", "a-z", NO_GOODS).await));
+    issue(&g, CASHIER_A, "SERVICE_IN", "a-in", &service_in(50_000)).await;
+    issue(&g, CASHIER_A, "SELL", "a-sell", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SERVICE_OUT", "a-out", &service_out(20_000)).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "a-z", NO_GOODS).await;
     let first_opening = row_of(pool, first).await.1;
-    assert_eq!(first_opening, 0, "shift 1 opened with nothing (no earlier shift)");
+    assert_eq!(
+        first_opening, 0,
+        "shift 1 opened with nothing (no earlier shift)"
+    );
     let drawer = 50_000 + 1_500 - 20_000;
 
     let open = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
@@ -729,10 +797,10 @@ async fn with_the_seam_open_under_reset_the_next_shift_opens_with_nothing() {
     let g = gateway(Seam::Open, false).await;
     let pool = g.app.db();
     go_offline(&g, 12).await;
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SHIFT_OPEN", "a-open", NO_GOODS).await));
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SERVICE_IN", "a-in", &service_in(50_000)).await));
-    assert!(issued_offline(&drive(&g, CASHIER_A, "SELL", "a-sell", CASH_SALE).await));
-    assert!(issued_offline(&drive(&g, CASHIER_A, "Z_REPORT", "a-z", NO_GOODS).await));
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "a-open", NO_GOODS).await;
+    issue(&g, CASHIER_A, "SERVICE_IN", "a-in", &service_in(50_000)).await;
+    issue(&g, CASHIER_A, "SELL", "a-sell", CASH_SALE).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "a-z", NO_GOODS).await;
 
     let open = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
     assert!(issued_offline(&open), "{open:?}");
@@ -763,7 +831,9 @@ async fn with_the_seam_open_the_24_hour_count_starts_again_at_the_detaching_open
     .unwrap()
     .rows_affected();
     assert_eq!(moved, 1);
-    let before = compute_budgets_for_fn(pool, &SystemClock, FN).await.unwrap();
+    let before = compute_budgets_for_fn(pool, &SystemClock, FN)
+        .await
+        .unwrap();
     assert!(
         before.shift_seconds.is_some_and(|s| s >= 30 * 3600 - 120),
         "the closing shift's count: {before:?}"
@@ -771,13 +841,18 @@ async fn with_the_seam_open_the_24_hour_count_starts_again_at_the_detaching_open
 
     let open = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
     assert!(issued_offline(&open), "{open:?}");
-    let after = compute_budgets_for_fn(pool, &SystemClock, FN).await.unwrap();
+    let after = compute_budgets_for_fn(pool, &SystemClock, FN)
+        .await
+        .unwrap();
     assert!(
         after.shift_seconds.is_some_and(|s| s < 3600),
         "the new shift's count starts at its own open: {after:?}"
     );
     let sell = drive(&g, CASHIER_B, "SELL", "b-sell", CASH_SALE).await;
-    assert!(issued_offline(&sell), "not past 24 h in the new shift: {sell:?}");
+    assert!(
+        issued_offline(&sell),
+        "not past 24 h in the new shift: {sell:?}"
+    );
 }
 
 /// The closing shift's Z must be in the register's OPEN offline session — the session the new
@@ -831,7 +906,11 @@ async fn with_the_seam_open_the_detaching_open_needs_the_projections_row_closing
     let before = footprint(pool).await;
 
     let open = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
-    assert_eq!(open.status_and_code(), (500, "SHIFT_INVARIANT_VIOLATION"), "{open:?}");
+    assert_eq!(
+        open.status_and_code(),
+        (500, "SHIFT_INVARIANT_VIOLATION"),
+        "{open:?}"
+    );
     assert_eq!(footprint(pool).await, before, "nothing minted");
 }
 
@@ -850,11 +929,14 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     let g = gateway(Seam::Open, false).await;
     let pool = g.app.db();
     let first = shift_closing_in_the_drain(&g, 12, true).await;
-    assert!(issued_offline(&drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await));
+    issue(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
     let second = projection(pool).await.1.unwrap();
-    assert!(issued_offline(&drive(&g, CASHIER_B, "SELL", "b-sell", CASH_SALE).await));
+    issue(&g, CASHIER_B, "SELL", "b-sell", CASH_SALE).await;
     let at_the_open = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!("TRACE scan before the drain: {} finding(s)", at_the_open.len());
+    eprintln!(
+        "TRACE scan before the drain: {} finding(s)",
+        at_the_open.len()
+    );
     for finding in &at_the_open {
         trace("before", &format!("{finding:?}"));
     }

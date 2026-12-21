@@ -2377,7 +2377,8 @@ async fn cashier_shift_open_elsewhere(
     let own_shift_lets_it_open = matches!(
         ns.shift_state,
         ShiftState::Created | ShiftState::Closed | ShiftState::Error
-    ) || (beside_closing && ns.shift_state == ShiftState::ClosingLocalPendingDrain);
+    ) || (beside_closing
+        && ns.shift_state == ShiftState::ClosingLocalPendingDrain);
     if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) || !own_shift_lets_it_open {
         return Ok(None);
     }

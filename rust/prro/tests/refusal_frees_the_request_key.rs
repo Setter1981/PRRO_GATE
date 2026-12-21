@@ -679,7 +679,11 @@ async fn a_codes_too_few_for_the_shift_refusal_frees_the_key_and_the_open_is_iss
     reg.seed_codes("SHIFT-A", 2).await;
     let body = command_body("SHIFT_OPEN", "idem-too-few");
     refused_twice_and_the_key_is_free(&reg, &body, "idem-too-few", 503, TOO_FEW_FOR_SHIFT).await;
-    assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 0, "no BEGIN minted");
+    assert_eq!(
+        reg.docs("OFFLINE_SESSION_BEGIN").await,
+        0,
+        "no BEGIN minted"
+    );
     assert_eq!(reg.docs("SHIFT_OPEN").await, 0, "no shift open minted");
     let free: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \

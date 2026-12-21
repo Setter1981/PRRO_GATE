@@ -62,6 +62,12 @@ fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .filter(|(_, l)| !l.trim_start().starts_with("//"))
 }
 
+/// The first line of a fn.
+fn is_fn_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("pub fn ") || line.starts_with("fn ")
+}
+
 /// Whitespace collapsed to single spaces.
 fn collapsed(text: &str) -> String {
     code_lines(text)
@@ -150,7 +156,7 @@ fn only_test_support_code_opens_the_switch() {
             // The enclosing fn, and the attribute right above it (doc comments skipped).
             let fn_line = (0..=i)
                 .rev()
-                .find(|&j| lines[j].trim_start().starts_with("pub fn ") || lines[j].trim_start().starts_with("fn "))
+                .find(|&j| is_fn_line(lines[j]))
                 .unwrap_or_else(|| panic!("{rel}:{}: no enclosing fn", i + 1));
             let attr = (0..fn_line)
                 .rev()

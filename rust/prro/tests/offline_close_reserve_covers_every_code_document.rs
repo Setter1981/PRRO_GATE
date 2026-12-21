@@ -551,7 +551,11 @@ async fn today_an_offline_shift_open_on_one_code_is_not_issued() {
         Some((1, 3)),
         "one code cannot carry the BEGIN, the open and its Z: {story}"
     );
-    assert_eq!(free_codes(app.db()).await, 1, "the code is not spent: {story}");
+    assert_eq!(
+        free_codes(app.db()).await,
+        1,
+        "the code is not spent: {story}"
+    );
     assert_eq!(
         docs(app.db()).await,
         Vec::<String>::new(),
