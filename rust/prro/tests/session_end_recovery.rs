@@ -13,6 +13,18 @@
 //! The rule every case holds (`assert_closed_only_over_an_ack_end`): the session is `CLOSED` and
 //! the register `ONLINE` only when the END is `ACK`; the END reaches the tax service at most once
 //! (nothing is sent twice, nothing at boot). Made-up register and cashier.
+//!
+//! What each case does (the END's state → what follows):
+//! * `PREPARED` (its signing failed; the process died in it) → the next tick signs and sends it,
+//!   then the crash-recovery finalize closes the session;
+//! * `SENDING` (the process died during its call) → the next tick sends nothing and stops the
+//!   register (shift in manual reconciliation); a restart holds the crashed call (`STOP_MODE`);
+//! * `SENT` (its confirmation lost) → the next tick sends nothing and stops the register;
+//! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`);
+//! * refused → the END's own tick puts the shift in manual reconciliation;
+//! * `ACK` → closed in the same tick (control).
+//!
+//! Before bd `PRRO_GATE-y84` the first three were closed over by the next drain tick.
 
 mod common;
 
@@ -723,7 +735,11 @@ async fn assert_a_prepared_end_is_sent_then_closed(g: &Gateway, case: &str) {
         "the next tick signs and sends the END, then closes"
     );
     assert_eq!(
-        (after_tick.completed, after_tick.recovered, after_tick.partial),
+        (
+            after_tick.completed,
+            after_tick.recovered,
+            after_tick.partial
+        ),
         (0, 1, 0),
         "closed by the crash-recovery finalize"
     );
