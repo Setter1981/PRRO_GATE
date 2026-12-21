@@ -182,8 +182,8 @@ pub(crate) fn resend_never_left(
         binding: port_binding.clone(),
         envelope_hash: EnvelopeHash(envelope_hash),
     };
-    let cols =
-        prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence).to_columns();
+    let cols = prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence)
+        .to_columns();
     crate::db::repositories::delivery_reservation::is_never_left_evidence(
         Some(cols.kind),
         cols.text.as_deref(),
