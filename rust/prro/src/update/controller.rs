@@ -5045,6 +5045,7 @@ mod tests {
                 last_result: None,
                 updated_at: String::new(),
                 failed_package: None,
+                rollback_retries: None,
             },
         )
         .unwrap();
