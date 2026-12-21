@@ -206,10 +206,9 @@ mod service_end_tests {
             service_end(&Err(failed(FailureKind::NeedsAPerson)), never),
             ServiceEnd::Stopped(70)
         );
-        assert_eq!(
-            StartFailure::from(words.to_string()).kind,
-            FailureKind::NeedsAPerson
-        );
+        let person = StartFailure::from(words.to_string());
+        assert_eq!(person.kind, FailureKind::NeedsAPerson);
+        assert_eq!(person.to_string(), words, "shown as its words");
     }
 }
 
