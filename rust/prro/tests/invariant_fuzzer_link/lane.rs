@@ -445,27 +445,30 @@ pub const REACH: &[&str] = &[
 pub fn print_stats(title: &str) {
     let guard = STATS.lock().unwrap();
     let Some(s) = guard.as_ref() else {
-        eprintln!("LINK LANE {title}: no case ran");
+        eprintln!("TRACE LINK LANE {title}: no case ran");
         return;
     };
-    eprintln!("LINK LANE {title}: {} cases", s.cases);
+    eprintln!("TRACE LINK LANE {title}: {} cases", s.cases);
     for name in REACH {
-        eprintln!("  reach {:>5}  {name}", s.reach.get(name).copied().unwrap_or(0));
+        eprintln!(
+            "TRACE   reach {:>5}  {name}",
+            s.reach.get(name).copied().unwrap_or(0)
+        );
     }
     let max = s.settle.iter().copied().max().unwrap_or(0);
     let bucket = |lo: usize, hi: usize| s.settle.iter().filter(|r| **r > lo && **r <= hi).count();
     eprintln!(
-        "  settle rounds: max {max}; <=2: {}, <=8: {}, <=30: {}, <=90: {}",
+        "TRACE   settle rounds: max {max}; <=2: {}, <=8: {}, <=30: {}, <=90: {}",
         s.settle.iter().filter(|r| **r <= 2).count(),
         bucket(2, 8),
         bucket(8, 30),
         bucket(30, 90),
     );
     for (what, n) in &s.provisional {
-        eprintln!("  PROVISIONAL {n:>5}  {what}");
+        eprintln!("TRACE   PROVISIONAL {n:>5}  {what}");
     }
     for (what, n) in &s.findings {
-        eprintln!("  masked {n:>5}  {what}");
+        eprintln!("TRACE   masked {n:>5}  {what}");
     }
 }
 
@@ -548,16 +551,24 @@ impl Case {
         case
     }
 
+    /// A property failed: its name and what was seen, the step, the case op by op and the trace
+    /// (every line marked `TRACE` so a filtered log keeps it).
     fn fail(&self, property: &str, what: String) -> ! {
         let from = self.trace.len().saturating_sub(40);
+        let ops: Vec<String> = self
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| format!("TRACE   op {i:>2}: {op:?}"))
+            .collect();
         panic!(
-            "{property} — {what}\n  at step {} of {}: {:?}\n  the case: {:?}\n  the trace (last \
-             40):\n    {}",
+            "\nTRACE {property} — {what}\nTRACE at step {} of {}: {:?}\nTRACE the case:\n{}\nTRACE \
+             the trace (last 40):\nTRACE   {}",
             self.step,
             self.ops.len(),
             self.ops.get(self.step),
-            self.ops,
-            self.trace[from..].join("\n    "),
+            ops.join("\n"),
+            self.trace[from..].join("\nTRACE   "),
         );
     }
 
