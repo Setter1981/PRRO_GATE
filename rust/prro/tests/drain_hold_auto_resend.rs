@@ -72,17 +72,22 @@ fn assert_kept(outcome: &HeldOutcome, reason: fn(&KeepReason) -> bool) {
 async fn last_proof(pool: &SqlitePool) -> (String, Option<String>) {
     let resolved = rows(pool, HELD_AUTO_RESOLVED_EVENT).await;
     let last = resolved.last().expect("an automatic resolution");
-    (last.2["proof"].as_str().unwrap().to_string(), last.1.clone())
+    (
+        last.2["proof"].as_str().unwrap().to_string(),
+        last.1.clone(),
+    )
 }
 
 /// The state of the register's document of `doc_type` (one of it).
 async fn doc_state_of(pool: &SqlitePool, doc_type: &str) -> String {
-    sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = ?")
-        .bind(FN)
-        .bind(doc_type)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = ?",
+    )
+    .bind(FN)
+    .bind(doc_type)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// The offline number of the register's document of `doc_type` (one of it).
@@ -118,7 +123,11 @@ fn assert_sent_twice_with_the_same_bytes(g: &Gateway, id: &str) {
     let both = g.tax.sent_with(id);
     assert_eq!(both.len(), 2, "sent twice in all");
     assert_eq!(both[0].check_sign, both[1].check_sign, "the same bytes");
-    assert_eq!(both[0].wire_hash(), both[1].wire_hash(), "the same envelope");
+    assert_eq!(
+        both[0].wire_hash(),
+        both[1].wire_hash(),
+        "the same envelope"
+    );
 }
 
 /// One press of «Передати ще раз» through the service's runner (part 3's action).
@@ -235,8 +244,16 @@ async fn a_send_that_never_left_in_the_middle_of_the_drain_is_sent_again_by_the_
         ),
         "fixture: the send never left"
     );
-    assert_eq!(doc_state(pool, "offline-sell-3").await, "SENDING", "fixture");
-    assert_eq!(row_state(pool, shift).await, "OPENED", "fixture: no escalation");
+    assert_eq!(
+        doc_state(pool, "offline-sell-3").await,
+        "SENDING",
+        "fixture"
+    );
+    assert_eq!(
+        row_state(pool, shift).await,
+        "OPENED",
+        "fixture: no escalation"
+    );
     let first_send = held_envelope_hash(pool).await;
     g.tax.cut_link(0, None); // the link returns
 
@@ -246,7 +263,11 @@ async fn a_send_that_never_left_in_the_middle_of_the_drain_is_sent_again_by_the_
     assert_eq!(g.tax.sends(), sends + 1, "one send, at once");
     let id = offline_number(pool, "offline-sell-3").await;
     let resent = g.tax.sent_with(&id);
-    assert_eq!(resent.len(), 1, "the stub got it once (the first send never left)");
+    assert_eq!(
+        resent.len(),
+        1,
+        "the stub got it once (the first send never left)"
+    );
     assert_eq!(
         resent[0].wire_hash().to_vec(),
         first_send,
@@ -390,8 +411,7 @@ async fn a_lost_answer_on_the_session_begin_the_tax_service_took_is_accepted_wit
 /// Case 3c. A shift opened offline: its open taken, the answer lost (new in slice E2); the
 /// finalize opens the shift.
 #[tokio::test]
-async fn a_lost_answer_on_an_offline_shift_open_the_tax_service_took_is_accepted_without_a_send()
-{
+async fn a_lost_answer_on_an_offline_shift_open_the_tax_service_took_is_accepted_without_a_send() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     go_offline(&g, 10).await;
@@ -582,7 +602,9 @@ async fn resends_that_never_left_wait_no_gap_and_the_cap_still_holds() {
 
     for attempt in 2..=3 {
         let outcome = resolver_pass(&g).await;
-        assert_kept(&outcome, |r| matches!(r, KeepReason::ResendUnanswered { .. }));
+        assert_kept(&outcome, |r| {
+            matches!(r, KeepReason::ResendUnanswered { .. })
+        });
         assert_eq!(wire_attempts(pool, "offline-sell-2").await, attempt);
     }
     assert_eq!(
@@ -631,7 +653,9 @@ async fn after_three_attempts_the_resolver_keeps_asking_and_the_operator_deliver
         let_the_window_pass(pool).await;
         g.tax.drop_send_in(0); // lost again
         let outcome = resolver_pass(&g).await;
-        assert_kept(&outcome, |r| matches!(r, KeepReason::ResendUnanswered { .. }));
+        assert_kept(&outcome, |r| {
+            matches!(r, KeepReason::ResendUnanswered { .. })
+        });
         assert_eq!(wire_attempts(pool, "offline-sell-2").await, attempt);
     }
     for _ in 0..2 {
@@ -802,7 +826,11 @@ async fn a_drain_stop_that_sent_a_shift_to_manual_reconciliation_is_left_to_the_
     .await
     .unwrap();
     assert_eq!(class.as_deref(), Some("TransientRetry"), "fixture");
-    assert_eq!(row_state(pool, shift).await, RMR, "fixture: the drain escalated");
+    assert_eq!(
+        row_state(pool, shift).await,
+        RMR,
+        "fixture: the drain escalated"
+    );
     let_the_window_pass(pool).await;
     let before = ledger(pool).await;
     let sends = g.tax.sends();

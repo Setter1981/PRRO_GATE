@@ -296,9 +296,9 @@ type LiveDocRow = (Option<Vec<u8>>, String, Option<String>);
 
 /// D1's reads: the register's node row, its current shift and that shift's row, and whether a
 /// shift of the register is in manual reconciliation — the projection, the current shift's row,
-/// or a detached row ([`Self::none`]). Shared, as the one definition of that fact, with the held
-/// resolver (slice E2, `held_resolution::is_drain_hold`: a drain stop that sent a shift to manual
-/// reconciliation leaves its hold to the operator).
+/// or a detached row ([`ManualReconciliation::none`]). Shared, as the one definition of that fact,
+/// with the held resolver (slice E2, `held_resolution::is_drain_hold`: a drain stop that sent a
+/// shift to manual reconciliation leaves its hold to the operator).
 pub(crate) struct ManualReconciliation {
     node: Option<NodeRow>,
     current: Option<ShiftId>,

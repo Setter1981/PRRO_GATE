@@ -74,9 +74,9 @@
 //!     ще раз» does after its acceptance and nothing more: part 1's resume
 //!     (`delivery_resume::resume_after_ruling`) — for a drain hold always its quiet no-op (D1: no
 //!     shift in manual reconciliation, by the definition). [`converge_after_accept`] runs no
-//!     convergence arm for an offline
-//!     document: it rests `SENT`, the node `GOING_ONLINE`, and the drain's next tick replays it
-//!     (`lastChk` → `KVT1` → `KVT2` → `ACK`) and delivers the rest of the backlog and the END;
+//!     convergence arm for an offline document: it rests `SENT`, the node `GOING_ONLINE`, and the
+//!     drain's next tick replays it (`lastChk` → `KVT1` → `KVT2` → `ACK`) and delivers the rest of
+//!     the backlog and the END;
 //!   * `lastChk` shows its predecessor → the resend arm above with the drain's rules: NO seed check
 //!     (the predecessor is proven on the wire by that `lastChk`, as for the operator's resend), the
 //!     cap, the gap (waived after an attempt that never left), not a hold boot restored, the bytes
@@ -129,8 +129,9 @@
 //! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
 //!   service in/out and cash advance — and, slice E2, a drain hold of any type. ONLINE shift
 //!   documents (their Z closing-cash and shift edges), the session's END, an offline document
-//!   outside the session being delivered, a register whose `node_state` was rebuilt at boot (NC-03,
-//!   operator-only) and a document without a content hash are left to the operator.
+//!   outside the session being delivered or under a drain stop that escalated a shift, a register
+//!   whose `node_state` was rebuilt at boot (NC-03, operator-only) and a document without a content
+//!   hash are left to the operator.
 //! * A race with the operator is settled by the completion's own authority CAS (generation + active
 //!   pointer + `PENDING_APPLY`): the second resolution fails and its transaction rolls back.
 

@@ -667,13 +667,12 @@ pub enum ResendAuthority {
     /// seed equal to the document's `previous_hash`, at most `max_wire_attempts` real attempts in
     /// total (the first send included), `min_gap_secs` since the newest. Slice E2 (bd
     /// `PRRO_GATE-e69` step 2): a DRAIN HOLD (`held_resolution::is_drain_hold`) is the resolver's
-    /// too — of any
-    /// document type, offline origin, NO seed check (its predecessor is proven on the wire by the
-    /// `lastChk` that opened the resend arm); the cap, the restored-hold refusal and the bytes check
-    /// as for an online document. For either, the minimum gap does not apply after a newest attempt
-    /// that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}` evidence — the
-    /// reservation's for the first send, the resend's own trace row for a resend): it was never in
-    /// flight.
+    /// too — of any document type, offline origin, NO seed check (its predecessor is proven on the
+    /// wire by the `lastChk` that opened the resend arm); the cap, the restored-hold refusal and the
+    /// bytes check as for an online document. For either, the minimum gap does not apply after a
+    /// newest attempt that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}`
+    /// evidence — the reservation's for the first send, the resend's own trace row for a resend):
+    /// it was never in flight.
     HeldResolver {
         max_wire_attempts: i64,
         min_gap_secs: i64,
@@ -1106,7 +1105,8 @@ async fn newest_attempt_never_left(
     .bind(&reservation_id[..])
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(evidence.is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref())))
+    Ok(evidence
+        .is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref())))
 }
 
 /// [`authorize_resend`] for integration tests (the crate's `*_for_testing` seam pattern): the same
