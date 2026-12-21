@@ -497,7 +497,7 @@ impl Drop for Totals {
 
 thread_local! {
     static CASE: RefCell<Option<CaseState>> = const { RefCell::new(None) };
-    static TOTALS: RefCell<Totals> = RefCell::new(Totals(BTreeMap::new()));
+    static TOTALS: RefCell<Totals> = const { RefCell::new(Totals(BTreeMap::new())) };
 }
 
 /// A lane's case: the stop oracle runs while this lives (a lane's test body holds one for the
@@ -1173,7 +1173,7 @@ impl Truthful {
     async fn answer(&self, check_sign: &[u8]) -> Result<CheckAck, DpsError> {
         use sha2::{Digest, Sha256};
         let bytes: [u8; 32] = Sha256::digest(check_sign).into();
-        let rows: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        let rows: Vec<OnTheWire> = sqlx::query_as(
             "SELECT lower(hex(document_id)), previous_hash, unsigned_xml_sha256 \
              FROM fiscal_documents WHERE fiscal_number = ? AND state = 'SENDING'",
         )
@@ -1218,6 +1218,9 @@ impl Truthful {
         }
     }
 }
+
+/// `(document_id hex, previous_hash, unsigned_xml_sha256)` of the register's `SENDING` row.
+type OnTheWire = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
