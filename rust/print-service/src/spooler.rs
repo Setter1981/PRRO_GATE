@@ -403,7 +403,7 @@ impl Drop for InFlightToken {
 }
 
 /// Why a blocking call gave no result.
-enum Stopped {
+pub(crate) enum Stopped {
     /// The bound ran out (the call may still be running).
     TimedOut,
     /// The call panicked.
@@ -411,7 +411,7 @@ enum Stopped {
 }
 
 /// Run `f` on the blocking pool within `bound`; `token` is held by the call until it returns.
-async fn off_runtime<T: Send + 'static>(
+pub(crate) async fn off_runtime<T: Send + 'static>(
     token: InFlightToken,
     bound: Duration,
     f: impl FnOnce() -> T + Send + 'static,

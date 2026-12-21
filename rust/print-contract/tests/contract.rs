@@ -1,8 +1,9 @@
 //! The JSON shapes of the contract, as another program sees them.
 
 use print_contract::{
-    reason, Align, Base, Item, JobAnswer, Method, Mode, Outcome, PrintRequest, PrinterRef, Size,
-    SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS, SCHEMA_VERSION,
+    reason, Align, Base, DriverPage, Item, JobAnswer, Method, Mode, Outcome, PrintRequest,
+    PrinterRef, PrinterStatus, Size, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
+    SCHEMA_VERSION,
 };
 use serde_json::json;
 
@@ -167,6 +168,7 @@ fn answers_leave_out_what_is_not_there() {
         character: None,
         skipped: vec![],
         duplicate: false,
+        pages: None,
     };
     assert_eq!(
         serde_json::to_value(&a).unwrap(),
@@ -186,6 +188,55 @@ fn answers_leave_out_what_is_not_there() {
         json!({"schema_version": 1, "outcome": "printed", "job_id": "j1",
                "skipped": [{"index": 4, "kind": "cut"}], "duplicate": true})
     );
+}
+
+#[test]
+fn a_windows_driver_answer_says_its_pages_and_its_state_the_drivers_page() {
+    let a: JobAnswer = serde_json::from_value(json!({
+        "schema_version": 1, "outcome": "printed", "job_id": "j1", "pages": 3
+    }))
+    .unwrap();
+    assert_eq!(a.pages, Some(3));
+    let none: JobAnswer = serde_json::from_value(json!({
+        "schema_version": 1, "outcome": "printed", "job_id": "j1"
+    }))
+    .unwrap();
+    assert_eq!(none.pages, None);
+    let st: PrinterStatus = serde_json::from_value(json!({
+        "schema_version": 1, "name": "front", "method": "windows_driver", "state": "ready",
+        "queued": 0,
+        "capabilities": {"base": "80mm", "chars_per_line": 48, "code_page": "unicode",
+                         "code_page_number": 0, "cut": "none", "qr": "native", "drawer": false},
+        "page": {"printable_width_px": 576, "printable_height_px": 3200, "printable_width_mm": 72.1,
+                 "dpi_x": 203, "dpi_y": 203, "cell_width_px": 12, "cell_height_px": 24,
+                 "font": "Consolas", "font_height_px": 22}
+    }))
+    .unwrap();
+    let page = st.page.clone().unwrap();
+    assert_eq!(
+        page,
+        DriverPage {
+            printable_width_px: 576,
+            printable_height_px: 3200,
+            printable_width_mm: 72.1,
+            dpi_x: 203,
+            dpi_y: 203,
+            cell_width_px: 12,
+            cell_height_px: 24,
+            font: "Consolas".into(),
+            font_height_px: 22,
+        }
+    );
+    // Another method's state has no page; an unknown field of the page is refused.
+    let mut v = serde_json::to_value(&st).unwrap();
+    v.as_object_mut().unwrap().remove("page");
+    let other: PrinterStatus = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(other.page, None);
+    assert!(serde_json::to_value(&other).unwrap().get("page").is_none());
+    v["page"] = serde_json::to_value(&page).unwrap();
+    v["page"]["scale"] = json!(100);
+    let err = serde_json::from_value::<PrinterStatus>(v).unwrap_err();
+    assert!(err.to_string().contains("unknown field"), "{err}");
 }
 
 #[test]

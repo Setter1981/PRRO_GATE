@@ -610,13 +610,15 @@ fn refusal_payload(fiscal_number: &str, refusal: &ReleaseRefused) -> serde_json:
 /// `requested_by` is the senior cashier whose Z triggers it (the audit's actor); the caller
 /// holds the register's write lease. `Err(Refused)` — refused, a WARNING
 /// `SHIFT_RELEASE_REFUSED` row written, nothing else changed. `Err(Internal)` — a database
-/// fault; the transaction (if reached) rolled back.
+/// fault; the transaction (if reached) rolled back. The aborted session's `aborted_at` is
+/// `clock`'s now — the write path's gate clock, the one the offline limits are judged by.
 pub async fn release_after_ruling(
     pool: &SqlitePool,
     fiscal_number: &str,
     requested_by: &str,
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
+    clock: &dyn crate::services::time_budget::Clock,
 ) -> Result<Released, ReleaseError> {
     // (1) The read-only preconditions.
     let facts = {
@@ -674,6 +676,7 @@ pub async fn release_after_ruling(
     let actor = requested_by.to_string();
     let expected_owned = expected.clone();
     let id_owned = dps_last_chk_id.clone();
+    let now = clock.now_utc();
     let outcome = with_immediate(pool, move |tx| {
         Box::pin(async move {
             let facts = match check(tx, &fn_owned).await? {
@@ -710,12 +713,13 @@ pub async fn release_after_ruling(
             if let Some((session_id, from)) = facts.session {
                 let reason_abort = "shift released after the operator's ruling: no document \
                                     of the session reached the tax service";
-                let aborted = offline_sessions::transition_state(
+                let aborted = offline_sessions::transition_state_at(
                     tx,
                     session_id,
                     from,
                     OfflineSessionState::Aborted,
                     Some(reason_abort),
+                    now,
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("abort the offline session: {e}"))?;

@@ -1498,7 +1498,8 @@ pub async fn go_offline(
 
 /// [`go_offline`] for a caller that is not the operator: the same gate and the same
 /// machinery, recorded under `audit_event` instead of `ADMIN_GO_OFFLINE` (the automatic
-/// entry on an outage, `services::offline_sync::auto_entry`).
+/// entry on an outage, `services::offline_sync::auto_entry`). The session's `opened_at` is the
+/// wall clock, like the App's drain that later closes it (`App::drain_offline_backlog_*`).
 pub(crate) async fn go_offline_as(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1511,16 +1512,26 @@ pub(crate) async fn go_offline_as(
 }
 
 /// [`go_offline`] with `actor` in the actor column of its `ADMIN_GO_OFFLINE` row (`None` — the
-/// command line).
+/// command line), the session's `opened_at` stamped from `clock` (the operator actions' clock,
+/// the one their monthly-limit refusal reads).
 pub async fn go_offline_by(
     pool: &SqlitePool,
     fiscal_number: &str,
     reason: &str,
     actor: Option<&str>,
+    clock: &dyn crate::services::time_budget::Clock,
 ) -> Result<GoOfflineOutcome, AdminError> {
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_offline_inner(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE", actor).await
+    go_offline_inner_at(
+        pool,
+        clock,
+        fiscal_number,
+        reason,
+        "ADMIN_GO_OFFLINE",
+        actor,
+    )
+    .await
 }
 
 /// The operator's go-offline (`operator_actions`, both entrances — the command line and the
@@ -1613,8 +1624,32 @@ pub(crate) async fn refuse_go_offline_past_month_limit(
 ///      otherwise reject with `NoActiveSession`).
 ///   3. Emit `OFFLINE_SESSION_OPENED` (W5 parity) + `ADMIN_GO_OFFLINE`
 ///      Critical audit rows.
+///
+/// The session's `opened_at` is the wall clock here; [`go_offline_inner_at`] takes it from the
+/// caller's clock.
 async fn go_offline_inner(
     pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+    audit_event: &'static str,
+    actor: Option<&str>,
+) -> Result<GoOfflineOutcome, AdminError> {
+    go_offline_inner_at(
+        pool,
+        &crate::services::time_budget::SystemClock,
+        fiscal_number,
+        reason,
+        audit_event,
+        actor,
+    )
+    .await
+}
+
+/// [`go_offline_inner`] stamping the new session's `opened_at` from `clock` — the anchor of the
+/// 36 h session limit and of the 168 h month, judged against that same clock's now.
+async fn go_offline_inner_at(
+    pool: &SqlitePool,
+    clock: &dyn crate::services::time_budget::Clock,
     fiscal_number: &str,
     reason: &str,
     audit_event: &'static str,
@@ -1635,7 +1670,7 @@ async fn go_offline_inner(
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
     let session_id = crate::db::models::ids::OfflineSessionId::new();
-    let opened_at = chrono::Utc::now().to_rfc3339();
+    let opened_at = clock.now_utc().to_rfc3339();
     let id_hex = crate::services::write_path::types::hex_encode_lower(session_id.as_bytes());
     let id_hex_ret = id_hex.clone();
     let actor_owned = actor.map(str::to_string);

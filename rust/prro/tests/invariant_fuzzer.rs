@@ -50,6 +50,9 @@ mod reality;
 // report, printed through the reprint route's builder, against the signed XML.
 #[path = "invariant_fuzzer/print_oracle.rs"]
 mod print_oracle;
+// The time axis (PRRO_GATE-91b): the model's own derivation of the 24 h / 36 h / 168 h limits.
+#[path = "invariant_fuzzer/time_model.rs"]
+mod time_model;
 
 use slice3::S3Op;
 
@@ -5928,6 +5931,15 @@ async fn run_harness_multi_s3(
     let mut st = CrashState::default();
     for (fn_idx, op) in ops {
         let idx = fn_idx % pairs.len(); // the strategy emits small indices; stay total
+        if let S3Op::Core(Op::AdvanceClock(seconds)) = op {
+            // PRRO_GATE-91b — the clock is the case's (one gateway): every register's time moves.
+            pairs[0].0.advance_clock(*seconds);
+            for (ctx_j, model_j) in pairs.iter_mut() {
+                model_j.time.advance(*seconds);
+                time_checks(ctx_j, model_j, &format!("{op:?}")).await;
+            }
+            continue;
+        }
         if matches!(op, S3Op::Core(Op::Reboot | Op::RepeatReboot)) {
             // A process reboot revives EVERY tenant: the interpreter's Reboot runs PER-FN
             // boot reconciliation (mirroring prod, where App::boot iterates the fn set), so
@@ -6044,7 +6056,190 @@ async fn run_harness_multi_s3(
 /// - the ruling's superseded document, and the per-document facts the release predicate reads.
 ///
 /// A new op runs through [`ext_step`].
+///
+/// PRRO_GATE-91b — the time axis rides on every step: `AdvanceClock` moves the case's clock and
+/// the model's (time passes whatever the process does — before every gate below), a composition
+/// crash of a request past a time limit is not driven (production refuses the request before any
+/// stage runs), and after a step that ran, [`time_after_step`] folds it into the model's time
+/// axis and holds production's budgets and crossing rows to it.
 async fn s3_step(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    if let S3Op::Core(Op::AdvanceClock(seconds)) = step {
+        ctx.advance_clock(*seconds);
+        model.time.advance(*seconds);
+        time_checks(ctx, model, &format!("{step:?}")).await;
+        return Some(oracle::OpClass::ExpectedNoMutation);
+    }
+    if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
+        if model
+            .time_would_refuse(prro::db::models::enums::DocType::Sell)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let before = TimeBefore::of(model, s3);
+    let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
+    if class.is_some() {
+        time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
+    }
+    class
+}
+
+// ── PRRO_GATE-91b — the time axis around every step ──
+
+/// What [`time_after_step`] needs from before a step.
+struct TimeBefore {
+    session: Option<prro::db::models::enums::OfflineSessionState>,
+    session_hex: Option<String>,
+}
+
+impl TimeBefore {
+    fn of(model: &RefModel, s3: &slice3::S3Model) -> Self {
+        Self {
+            session: model.session,
+            session_hex: s3.session_hex.clone(),
+        }
+    }
+}
+
+/// Is a session in a state the 168 h month counts up to now (OPENING / OPEN / DRAINING)?
+fn session_active(state: Option<prro::db::models::enums::OfflineSessionState>) -> bool {
+    use prro::db::models::enums::OfflineSessionState as S;
+    matches!(state, Some(S::Opening | S::Open | S::Draining))
+}
+
+/// After a step that ran: fold it into the model's time axis — every document it minted was
+/// stamped at the clock's now (its type adopted), a session it opened opened at now, the active
+/// session it ended (closed by the drain, aborted by the release) ended at now, and the current
+/// shift's SHIFT_OPEN is adopted — then [`time_checks`].
+async fn time_after_step(
+    ctx: &interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &slice3::S3Model,
+    before: &TimeBefore,
+    label: &str,
+) {
+    let now = model.time.now;
+    let new: Vec<i64> = model
+        .docs
+        .keys()
+        .copied()
+        .filter(|lnd| !model.time.docs.contains_key(lnd))
+        .collect();
+    for lnd in new {
+        let doc_type: Option<prro::db::types::DbDocType> = sqlx::query_scalar(
+            "SELECT doc_type FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+        )
+        .bind(ctx.fn_id())
+        .bind(lnd)
+        .fetch_optional(&ctx.pool)
+        .await
+        .expect("read a new document's type");
+        if let Some(doc_type) = doc_type {
+            model.time.docs.insert(lnd, (now, doc_type.0));
+        }
+    }
+    if session_active(before.session) && !session_active(model.session) {
+        if let Some(last) = model.time.sessions.last_mut() {
+            if last.ended_at.is_none() {
+                last.ended_at = Some(now);
+            }
+        }
+    }
+    if s3.session_hex.is_some() && s3.session_hex != before.session_hex {
+        model.time.sessions.push(time_model::Session {
+            opened_at: now,
+            ended_at: None,
+        });
+    }
+    model.time.shift_anchor = sqlx::query_scalar(
+        "SELECT fd.lnd FROM fiscal_documents fd \
+         JOIN node_state ns ON ns.current_shift_id = fd.shift_id \
+         WHERE ns.fiscal_number = ? AND fd.doc_type = 'SHIFT_OPEN' \
+         ORDER BY fd.lnd LIMIT 1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("read the current shift's SHIFT_OPEN");
+    time_checks(ctx, model, label).await;
+}
+
+/// The time axis's oracle after a step: the case's clock is the model's; production's three
+/// budgets (`time_budget::compute_budgets_for_fn` — the 24 h shift, the OPEN session, the Kyiv
+/// month with its gaps) are exactly the model's own derivation; and the audit rows of the
+/// crossings of a lifted limit are exactly the crossings the model recorded (once each).
+async fn time_checks(ctx: &interp::FuzzCtx, model: &RefModel, label: &str) {
+    let clock_now = prro::services::time_budget::Clock::now_utc(ctx.clock());
+    assert_eq!(
+        clock_now, model.time.now,
+        "time axis on {label}: the case's clock and the model's disagree"
+    );
+    let real =
+        prro::services::time_budget::compute_budgets_for_fn(&ctx.pool, ctx.clock(), ctx.fn_id())
+            .await
+            .expect("production's budgets");
+    let derived = model
+        .time
+        .derived(model.session, &model.docs, &model.offline_origin_lnds);
+    assert_eq!(
+        (real.shift_seconds, real.session_seconds, real.month_seconds),
+        derived,
+        "time axis on {label}: production's budgets (shift, session, month — left) are not the \
+         model's derivation (right); now {}, sessions {:?}, shift anchor {:?}, session {:?}",
+        model.time.now,
+        model.time.sessions,
+        model.time.shift_anchor,
+        model.session
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE \
+         (event_type = ? AND entity_type = 'offline_session' AND entity_id IN \
+            (SELECT lower(hex(offline_session_id)) FROM offline_sessions WHERE fiscal_number = ?)) \
+         OR (event_type = ? AND entity_type = 'fn' AND entity_id = ?)",
+    )
+    .bind(time_model::SESSION_CROSSING_EVENT)
+    .bind(ctx.fn_id())
+    .bind(time_model::MONTH_CROSSING_EVENT)
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("count the crossing rows");
+    assert_eq!(
+        usize::try_from(rows).unwrap(),
+        model.time.crossings.len(),
+        "time axis on {label}: production wrote {rows} crossing row(s) of a lifted limit, the \
+         model recorded {:?} (lifted {:?})",
+        model.time.crossings,
+        model.time.lifted
+    );
+}
+
+/// The write path's answer against the time gate the model predicts for the step: refused
+/// naming exactly the predicted limit, or — predicted admitted — never refused for a limit.
+fn time_refusal_check(real: &interp::RealOutcome, predicted: Option<&'static str>, label: &str) {
+    let answered = match real {
+        interp::RealOutcome::Refused(answer) => time_model::ALL_CODES
+            .iter()
+            .copied()
+            .find(|code| answer.contains(*code)),
+        _ => None,
+    };
+    assert_eq!(
+        answered, predicted,
+        "time axis on {label}: production refused for the limit {answered:?}, the model \
+         predicts {predicted:?} — production answered {real:?}"
+    );
+}
+
+/// The steps of [`s3_step`] past the time axis.
+async fn s3_step_inner(
     ctx: &mut interp::FuzzCtx,
     model: &mut RefModel,
     s3: &mut slice3::S3Model,
@@ -6085,7 +6280,14 @@ async fn s3_step(
     // offline register before `GoOffline`); the slice-3 model mirrors the gate's full predicate
     // (`S3Model::offline_z_quiescence`): its pass 1 finalizes the leading KVT2 run, refused or
     // not, and a refusal mints nothing — that step runs as a slice-3 op (`ext_step`).
-    if matches!(op, Op::OfflineZReport) && !st.dead_until_reboot {
+    // PRRO_GATE-91b — a due automatic Z is the shift's Z (`RefModel::auto_z_equivalent`): it meets
+    // the same Z gate (an offline one: the quiescence below; an online one: the current shift's
+    // receipts lent to the online Z's quiescence check).
+    let z_equivalent = match op {
+        Op::AutoZTick => model.auto_z_equivalent().flatten(),
+        other => Some(other.clone()),
+    };
+    if matches!(z_equivalent, Some(Op::OfflineZReport)) && !st.dead_until_reboot {
         if let Some((finalized, blocked)) = s3.offline_z_quiescence(model) {
             for lnd in finalized {
                 model.docs.insert(lnd, DocState::Ack);
@@ -6097,7 +6299,11 @@ async fn s3_step(
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
-    if slice3::offline_begin_refused_under_fence(model, op) && !st.dead_until_reboot {
+    // (Unless the time limits refuse it first: the time gate runs before the BEGIN step.)
+    if slice3::offline_begin_refused_under_fence(model, z_equivalent.as_ref().unwrap_or(op))
+        && !st.dead_until_reboot
+        && model.time_refusal_for(op).is_none()
+    {
         return ext_step_checked(ctx, model, s3, step, st).await;
     }
     let boundaries_before = slice3::boundary_rows(ctx).await;
@@ -6105,7 +6311,7 @@ async fn s3_step(
     let session_before = s3.session_hex.clone();
     let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
     // The online Z's quiescence is the current shift's (`slice3::lend_earlier_shift_receipts`).
-    let lent = slice3::lend_earlier_shift_receipts(model, op);
+    let lent = slice3::lend_earlier_shift_receipts(model, z_equivalent.as_ref().unwrap_or(op));
     let class = harness_step(ctx, model, op, st).await;
     slice3::give_back_earlier_shift_receipts(model, &lent);
     if class.is_some() {
@@ -6553,14 +6759,17 @@ async fn ext_step(
         // or S3-F2 fix 2, an offline register's first document under the S7-2 fence (the BEGIN
         // step, `OFFLINE_SESSION_BEGIN_PENDING`). The Z gate runs first in production.
         S3Op::Core(op) => {
-            let z_gate = matches!(op, Op::OfflineZReport)
+            let z_gate = matches!(op, Op::OfflineZReport | Op::AutoZTick)
                 && s3
                     .offline_z_quiescence(model)
                     .is_some_and(|(_, blocked)| blocked);
-            let code = if z_gate {
-                "Z_QUIESCENCE_PENDING"
-            } else {
-                "OFFLINE_SESSION_BEGIN_PENDING"
+            // PRRO_GATE-91b — the automatic Z runs the same quiescence pass BEFORE it mints its
+            // row, and reports the shift not due rather than refusing (`auto_z.rs` 2b); past the
+            // gate its Z is refused like any other (`Escalated` names the code).
+            let code = match (z_gate, matches!(op, Op::AutoZTick)) {
+                (true, true) => "NotDue",
+                (true, false) => "Z_QUIESCENCE_PENDING",
+                (false, _) => "OFFLINE_SESSION_BEGIN_PENDING",
             };
             let real = interp::run_op(ctx, op).await;
             assert!(
@@ -6835,6 +7044,13 @@ async fn harness_step(
     } else {
         None
     };
+    // PRRO_GATE-91b — the row a `DuplicateIdemKey` replays meets the time gate as its own document
+    // type (the interpreter's last issued row; handed over, the model keeps no rows).
+    if matches!(op, Op::DuplicateIdemKey) {
+        model.time.replay_doc = ctx
+            .last_row_operation_type()
+            .and_then(|t| prro::db::models::enums::DocType::from_sql_str(&t));
+    }
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -6888,6 +7104,9 @@ async fn harness_step(
             }
             _ => model.apply(op),
         };
+    // PRRO_GATE-91b — the time gate's answer is exactly the model's (refused for the predicted
+    // limit, or not refused for any limit).
+    time_refusal_check(&real, model.time.refusal, &format!("{op:?}"));
 
     let class = oracle::classify(&expected);
     match class {
@@ -7180,7 +7399,10 @@ async fn harness_step(
                     );
                 }
             }
-            if matches!(op, Op::OnlineZReport(_) | Op::OfflineZReport) {
+            if matches!(
+                op,
+                Op::OnlineZReport(_) | Op::OfflineZReport | Op::AutoZTick
+            ) {
                 if let Err(d) = oracle::check_latest_z_aggregation(&ctx.pool, ctx.fn_id()).await {
                     panic!("Z aggregation oracle on {op:?}: {d:?}");
                 }
@@ -7809,12 +8031,18 @@ fn drive(ops: &[Op], offline: bool) {
 /// (prod's `cash_carry_settings` row through `FuzzCtx::set_cash_carry`, the model's
 /// `RefModel::with_cash_carry`); otherwise prod's default, RESET (no row, `carries_cash = false`).
 fn drive_in_mode(ops: &[Op], offline: bool, carry: bool) {
+    drive_in_regime(ops, offline, carry, time_model::Lifted::default());
+}
+
+/// PRRO_GATE-91b — [`drive_in_mode`] under the case's emergency regime (`lifted`: which offline
+/// limits config lifts), on both sides (`FuzzCtx::set_lifted`, `RefModel::with_lifted`).
+fn drive_in_regime(ops: &[Op], offline: bool, carry: bool, lifted: time_model::Lifted) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, mut model) = if offline {
+        let (mut ctx, mut model) = if offline {
             (
                 interp::FuzzCtx::new_offline_open_shift(3).await,
                 RefModel::new_offline_open_shift(3),
@@ -7829,7 +8057,8 @@ fn drive_in_mode(ops: &[Op], offline: bool, carry: bool) {
             ctx.set_cash_carry().await;
             model = model.with_cash_carry();
         }
-        run_harness(ops, ctx, model).await;
+        ctx.set_lifted(lifted);
+        run_harness(ops, ctx, model.with_lifted(lifted)).await;
     });
 }
 
@@ -7838,12 +8067,18 @@ fn drive_in_mode(ops: &[Op], offline: bool, carry: bool) {
 /// OFFLINE-open (3 codes, the capstone sizing) and tenant 1 online-open, so the interleave
 /// crosses the offline lane (sessions, codes, drains) against online traffic.
 fn drive_multi(ops: &[(usize, Op)], mixed: bool) {
+    drive_multi_in_regime(ops, mixed, time_model::Lifted::default());
+}
+
+/// PRRO_GATE-91b — [`drive_multi`] under the case's emergency regime (both registers: one
+/// gateway, one config).
+fn drive_multi_in_regime(ops: &[(usize, Op)], mixed: bool, lifted: time_model::Lifted) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let (a, ma) = if mixed {
+        let (mut a, ma) = if mixed {
             (
                 interp::FuzzCtx::new_offline_open_shift(3).await,
                 RefModel::new_offline_open_shift(3),
@@ -7854,9 +8089,14 @@ fn drive_multi(ops: &[(usize, Op)], mixed: bool) {
                 RefModel::new_online_open_shift(),
             )
         };
+        a.set_lifted(lifted);
         let b = a.sibling_online_open_shift("4000000002").await;
         let mb = RefModel::new_online_open_shift().for_fn("4000000002");
-        run_harness_multi(ops, vec![(a, ma), (b, mb)]).await;
+        run_harness_multi(
+            ops,
+            vec![(a, ma.with_lifted(lifted)), (b, mb.with_lifted(lifted))],
+        )
+        .await;
     });
 }
 
@@ -8012,17 +8252,19 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// The fuzzer from an ONLINE-seeded fixture.
+    /// The fuzzer from an ONLINE-seeded fixture.  PRRO_GATE-91b: every lane runs on the case's
+    /// clock with the limits ON, under an emergency regime drawn per case (after the ops, so the
+    /// corpus's ops decode as before).
     #[test]
-    fn harness_online_seeded(ops in strategy::op_sequence()) {
-        drive(&ops, false);
+    fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        drive_in_regime(&ops, false, false, lifted);
     }
 
     /// The fuzzer from an OFFLINE-seeded fixture — REQUIRED: the AUD-K8-1 /
     /// drain / manual-recon lane only exists offline (the teeth live here).
     #[test]
-    fn harness_offline_seeded(ops in strategy::op_sequence()) {
-        drive(&ops, true);
+    fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        drive_in_regime(&ops, true, false, lifted);
     }
 
     /// Migration 052 — the fuzzer on a register whose cash mode is CARRY (the two lanes above,
@@ -8030,8 +8272,12 @@ proptest! {
     /// chosen per case.  It shares this block's corpus file, so every committed seed — most of
     /// them found while the carry was the only behaviour — replays here in that mode too.
     #[test]
-    fn harness_carry_seeded(ops in strategy::op_sequence(), offline in any::<bool>()) {
-        drive_in_mode(&ops, offline, true);
+    fn harness_carry_seeded(
+        ops in strategy::op_sequence(),
+        offline in any::<bool>(),
+        lifted in strategy::lifted(),
+    ) {
+        drive_in_regime(&ops, offline, true, lifted);
     }
 }
 
@@ -8050,15 +8296,21 @@ proptest! {
 
     /// TWO online tenants on one App/database, generatively interleaved.
     #[test]
-    fn harness_multi_fn_online_seeded(ops in strategy::multi_fn_op_sequence()) {
-        drive_multi(&ops, false);
+    fn harness_multi_fn_online_seeded(
+        ops in strategy::multi_fn_op_sequence(),
+        lifted in strategy::lifted(),
+    ) {
+        drive_multi_in_regime(&ops, false, lifted);
     }
 
     /// OFFLINE tenant 0 against ONLINE tenant 1 — the interleave crosses sessions, codes and
     /// drains against online traffic (the lane where every slice-2a unscoped read used to lie).
     #[test]
-    fn harness_multi_fn_mixed_seeded(ops in strategy::multi_fn_op_sequence()) {
-        drive_multi(&ops, true);
+    fn harness_multi_fn_mixed_seeded(
+        ops in strategy::multi_fn_op_sequence(),
+        lifted in strategy::lifted(),
+    ) {
+        drive_multi_in_regime(&ops, true, lifted);
     }
 }
 
@@ -8094,12 +8346,21 @@ async fn run_s3_case(scenario: slice3::Scenario, ops: &[S3Op]) -> interp::FuzzCt
 }
 
 fn drive_s3(scenario: slice3::Scenario, ops: &[S3Op]) {
+    drive_s3_in_regime(scenario, ops, time_model::Lifted::default());
+}
+
+/// PRRO_GATE-91b — [`drive_s3`] under the case's emergency regime.
+fn drive_s3_in_regime(scenario: slice3::Scenario, ops: &[S3Op], lifted: time_model::Lifted) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let _ = run_s3_case(scenario, ops).await;
+        let (mut ctx, model, s3) = s3_fixture(scenario).await;
+        ctx.set_lifted(lifted);
+        let mut steps = scenario.prefix();
+        steps.extend_from_slice(ops);
+        let _ = run_harness_s3(&steps, ctx, model.with_lifted(lifted), s3).await;
     });
 }
 
@@ -8122,18 +8383,26 @@ fn drive_s3_carry(scenario: slice3::Scenario, ops: &[S3Op]) {
 /// Two registers on one App / database: tenant 0 offline (its session, codes), tenant 1 online
 /// (with codes, so it can go offline too), both with the cashier roles.
 fn drive_s3_multi(ops: &[(usize, S3Op)]) {
+    drive_s3_multi_in_regime(ops, time_model::Lifted::default());
+}
+
+/// PRRO_GATE-91b — [`drive_s3_multi`] under the case's emergency regime (both registers).
+fn drive_s3_multi_in_regime(ops: &[(usize, S3Op)], lifted: time_model::Lifted) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let a = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
-        let ma = RefModel::new_offline_open_shift(slice3::S3_CODES);
+        let mut a = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        a.set_lifted(lifted);
+        let ma = RefModel::new_offline_open_shift(slice3::S3_CODES).with_lifted(lifted);
         let mut sa = s3_model_for(&a).await;
         sa.roles = slice3::seed_roles(&a).await;
         let b = a.sibling_online_open_shift("4000000002").await;
         slice3::seed_codes(&b, slice3::S3_CODES).await;
-        let mut mb = RefModel::new_online_open_shift().for_fn("4000000002");
+        let mut mb = RefModel::new_online_open_shift()
+            .for_fn("4000000002")
+            .with_lifted(lifted);
         mb.codes_issued = slice3::S3_CODES;
         let mut sb = s3_model_for(&b).await;
         sb.roles = slice3::seed_roles(&b).await;
@@ -8166,8 +8435,8 @@ proptest! {
     /// register the operator ruled on), then a flat stream over the existing alphabet plus
     /// `GoOffline` and `ZBy`.
     #[test]
-    fn harness_slice3(case in slice3::s3_case()) {
-        drive_s3(case.0, &case.1);
+    fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
+        drive_s3_in_regime(case.0, &case.1, lifted);
     }
 }
 
@@ -8184,8 +8453,11 @@ proptest! {
     /// The slice-3 alphabet across two registers on one database: a register going offline,
     /// draining, going offline again or releasing its shift must not touch the other one.
     #[test]
-    fn harness_slice3_multi_fn(ops in slice3::s3_multi_sequence()) {
-        drive_s3_multi(&ops);
+    fn harness_slice3_multi_fn(
+        ops in slice3::s3_multi_sequence(),
+        lifted in strategy::lifted(),
+    ) {
+        drive_s3_multi_in_regime(&ops, lifted);
     }
 }
 
@@ -8316,6 +8588,48 @@ fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
         .await;
         assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
         assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
+/// PRRO_GATE-91b part 1 — the release aborts the ruled register's offline session at the write
+/// path's gate clock's now (`shift_release::release_after_ruling`, `aborted_at` — the end the 168 h
+/// month counts the session up to), not at the wall clock's. RED when the release stamps
+/// `Utc::now()` again.
+#[test]
+fn slice3_the_release_aborts_the_session_at_the_gate_clocks_now() {
+    s3_rt().block_on(async {
+        let (ctx, model, s3) = s3_fixture(slice3::Scenario::Ruled).await;
+        let mut ctx = run_harness_s3(&slice3::Scenario::Ruled.prefix(), ctx, model, s3).await;
+        let clock = prro::services::time_budget::FixedClock::from_rfc3339("2026-06-11T07:45:00Z");
+        let gate = prro::services::time_budget::TimeBudgetGate::new(
+            &clock,
+            prro::services::time_budget::EnforcementToggles {
+                shift_24h: false,
+                session_36h: false,
+                month_168h: false,
+            },
+        );
+        let out = slice3::z_by_with_gate(
+            &mut ctx,
+            &mut slice3::S3Model::default(),
+            true,
+            &DpsScript::ack_path(),
+            gate,
+        )
+        .await;
+        assert!(matches!(out, interp::RealOutcome::Doc(_)), "{out:?}");
+        let aborted: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT aborted_at FROM offline_sessions WHERE fiscal_number = ? AND state = 'ABORTED'",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            aborted,
+            vec![Some("2026-06-11T07:45:00+00:00".to_string())],
+            "the release aborted the one session at the gate clock's now"
+        );
     });
 }
 
@@ -11306,11 +11620,35 @@ async fn reality_fixture(
 /// Run a reality case: every step under the full per-op stack, the cross-register mint-bleed
 /// check around it, then the two-phase terminal (settle every register, one whole-DB scan).
 async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
+    run_reality_in_regime(case, n, time_model::Lifted::default()).await
+}
+
+/// PRRO_GATE-91b — [`run_reality`] under the case's emergency regime (every register: one
+/// gateway, one config).
+async fn run_reality_in_regime(
+    case: &reality::RealityCase,
+    n: usize,
+    lifted: time_model::Lifted,
+) -> RealityRun {
     let (mut regs, mut world, book) = reality_fixture(n, &case.0).await;
+    for reg in regs.iter_mut() {
+        reg.ctx.set_lifted(lifted);
+        reg.model.time.lifted = lifted;
+    }
     let mut st = CrashState::default();
     let mut refusals = Vec::new();
     let mut plans = Vec::new();
     for op in &case.1 {
+        // PRRO_GATE-91b — one gateway, one clock: every register's time moves.
+        if let reality::ROp::AdvanceClock(seconds) = op {
+            regs[0].ctx.advance_clock(*seconds);
+            for reg in regs.iter_mut() {
+                reg.model.time.advance(*seconds);
+                time_checks(&reg.ctx, &reg.model, &format!("reality {op:?}")).await;
+            }
+            plans.push("clock advanced");
+            continue;
+        }
         let r = op.reg(n);
         let mut bystanders = Vec::with_capacity(n);
         for (j, reg) in regs.iter().enumerate() {
@@ -11400,6 +11738,8 @@ async fn reality_step(
 ) -> &'static str {
     let who = match op {
         reality::ROp::Doc { who, .. } => reg.real.resolve(*who),
+        // PRRO_GATE-91b — the automatic Z signs as the shift's opener (`auto_z.rs`).
+        reality::ROp::AutoZTick { .. } => reg.real.resolve(reality::Who::Opener),
         _ => reg.real.primary.to_string(),
     };
     reg.ctx.set_cashier(&who);
@@ -11615,7 +11955,16 @@ async fn reality_drain_halts(
 }
 
 fn drive_reality(case: &reality::RealityCase, n: usize) -> Vec<String> {
-    s3_rt().block_on(async { run_reality(case, n).await.refusals })
+    drive_reality_in_regime(case, n, time_model::Lifted::default())
+}
+
+/// PRRO_GATE-91b — [`drive_reality`] under the case's emergency regime.
+fn drive_reality_in_regime(
+    case: &reality::RealityCase,
+    n: usize,
+    lifted: time_model::Lifted,
+) -> Vec<String> {
+    s3_rt().block_on(async { run_reality_in_regime(case, n, lifted).await.refusals })
 }
 
 proptest! {
@@ -11633,8 +11982,8 @@ proptest! {
     /// server: shift opens, sales / returns / service cash and Z by the opener and by others,
     /// offline sessions and their drains, from closed and open starts.
     #[test]
-    fn harness_reality(case in reality::case()) {
-        let _ = drive_reality(&case, reality_registers());
+    fn harness_reality(case in reality::case(), lifted in strategy::lifted()) {
+        let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
     }
 }
 
@@ -11686,11 +12035,14 @@ fn reality_generator_emits_every_step_and_start() {
                 }
                 reality::ROp::GoOffline { .. } => "go offline",
                 reality::ROp::GoOnline { .. } => "go online",
+                // PRRO_GATE-91b — the time steps.
+                reality::ROp::AdvanceClock(_) => "advance the clock",
+                reality::ROp::AutoZTick { .. } => "automatic Z",
             };
             seen.insert(step);
         }
     }
-    assert_eq!(seen.len(), 12, "every step and start drawn: {seen:?}");
+    assert_eq!(seen.len(), 14, "every step and start drawn: {seen:?}");
 }
 
 /// The generative lane meets what it exists for: within a deterministic batch of cases the
@@ -12519,5 +12871,236 @@ fn generator_emits_every_basket_and_taxed_receipts_after_one() {
         taxed_receipt_seqs >= 20,
         "taxed receipts are too rare for the print oracle to see an excise row: \
          {taxed_receipt_seqs} sequences of 2000"
+    );
+}
+
+// ── PRRO_GATE-91b — the time axis, directed ──────────────────────────────────────────────────
+//
+// Every case below runs through the FULL harness (the model's time gate against production's
+// answer, production's budgets against the model's derivation, the crossing rows), so each one
+// is a directed seed of the generative lanes' oracle, not a separate assertion set.
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+
+/// The two copies of the clock's start agree, and the model's month is Kyiv's (00:00 Kyiv = 21:00
+/// UTC in summer, 22:00 UTC in winter).
+#[test]
+fn time_axis_clock_start_and_the_model_month() {
+    assert_eq!(interp::CLOCK_START, time_model::CLOCK_START);
+    let at = time_model::at;
+    let (lo, hi) = time_model::kyiv_month(at("2026-06-20T00:00:00Z"));
+    assert_eq!(lo, at("2026-05-31T21:00:00Z"));
+    assert_eq!(hi, at("2026-06-30T21:00:00Z"));
+    assert_eq!(
+        time_model::kyiv_month_key(at("2026-06-30T21:30:00Z")),
+        "2026-07"
+    );
+    let (lo, hi) = time_model::kyiv_month(at("2026-12-31T21:59:59Z"));
+    assert_eq!(lo, at("2026-11-30T22:00:00Z"));
+    assert_eq!(hi, at("2026-12-31T22:00:00Z"));
+}
+
+/// The generators reach every time step and every regime (a generator that never moves the clock
+/// gives the time oracle no teeth): every kind of advance and the automatic Z, in the core lane.
+#[test]
+fn generator_emits_every_time_step_and_regime() {
+    let mut runner = TestRunner::deterministic();
+    let strat = strategy::op_sequence();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..512 {
+        for op in strat.new_tree(&mut runner).unwrap().current() {
+            match op {
+                Op::AdvanceClock(s) if s < 3_000 => seen.insert("minutes"),
+                Op::AdvanceClock(s) if s <= 4_200 => seen.insert("about an hour"),
+                Op::AdvanceClock(s) if s <= 90_000 => seen.insert("about a day"),
+                Op::AdvanceClock(s) if s <= 144_000 => seen.insert("36-40 h"),
+                Op::AdvanceClock(_) => seen.insert("days"),
+                Op::AutoZTick => seen.insert("automatic Z"),
+                _ => false,
+            };
+        }
+    }
+    assert_eq!(seen.len(), 6, "every time step drawn: {seen:?}");
+    let regimes = strategy::lifted();
+    let mut lifted = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        let l = regimes.new_tree(&mut runner).unwrap().current();
+        lifted.insert((l.session_36h, l.month_168h));
+    }
+    assert_eq!(lifted.len(), 4, "every regime drawn: {lifted:?}");
+}
+
+/// The offline fixture's session opened 12 h before the clock's start: a day later it is past
+/// 36 h — an offline sale, return, service cash and cash advance are refused for the session,
+/// nothing minted; the offline Z still passes (the close is never blocked).
+#[test]
+fn time_axis_an_offline_session_past_36h_refuses_all_but_the_close() {
+    drive(
+        &[
+            Op::AdvanceClock(DAY),
+            Op::OfflineSell,
+            Op::OfflineReturn,
+            Op::OfflineServiceIn,
+            Op::OfflineServiceOut,
+            Op::OfflineEpz,
+            Op::OfflineZReport,
+        ],
+        true,
+    );
+}
+
+/// The 24 h shift limit: a shift opened by its SHIFT_OPEN, a day on, refuses a sale and service
+/// cash online; the automatic Z closes it; the next shift sells again.
+#[test]
+fn time_axis_a_shift_past_24h_refuses_receipts_and_the_auto_z_closes_it() {
+    drive(
+        &[
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::AdvanceClock(23 * HOUR),
+            Op::AutoZTick,
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::AdvanceClock(HOUR),
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineServiceIn(DpsScript::ack_path()),
+            Op::OnlineEpz(DpsScript::ack_path()),
+            Op::AutoZTick,
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::ack_path()),
+        ],
+        false,
+    );
+}
+
+/// The offline automatic Z: an offline shift opened in the session, past 24 h with the 36 h limit
+/// lifted, is closed by its offline Z.
+#[test]
+fn time_axis_the_auto_z_closes_an_offline_shift() {
+    s3_rt().block_on(async {
+        let lifted = time_model::Lifted {
+            session_36h: true,
+            month_168h: true,
+        };
+        let (mut ctx, model, s3) = s3_fixture(slice3::Scenario::OfflinePlain).await;
+        ctx.set_lifted(lifted);
+        let steps: Vec<S3Op> = [Op::OfflineZReport, Op::GoOnline(DpsScript::ack_path())]
+            .into_iter()
+            .map(S3Op::Core)
+            .chain([S3Op::GoOffline])
+            .chain(
+                [
+                    Op::OfflineShiftOpen,
+                    Op::AdvanceClock(25 * HOUR),
+                    Op::AutoZTick,
+                    Op::OfflineSell,
+                ]
+                .into_iter()
+                .map(S3Op::Core),
+            )
+            .collect();
+        let ctx = run_harness_s3(&steps, ctx, model.with_lifted(lifted), s3).await;
+        let zs = z_rows(&ctx).await;
+        assert_eq!(zs.len(), 2, "the offline Z and the automatic one: {zs:?}");
+    });
+}
+
+/// The emergency regime: past a LIFTED 36 h limit an offline sale is admitted and the crossing is
+/// written once (a second sale writes no second row); the 24 h limit is never lifted.
+#[test]
+fn time_axis_a_lifted_limit_admits_and_records_the_crossing_once() {
+    let lifted = time_model::Lifted {
+        session_36h: true,
+        month_168h: true,
+    };
+    let steps: Vec<S3Op> = [
+        Op::AdvanceClock(30 * HOUR),
+        Op::OfflineSell,
+        Op::OfflineSell,
+        Op::AdvanceClock(7 * DAY),
+        Op::OfflineReturn,
+        Op::OfflineSell,
+    ]
+    .into_iter()
+    .map(S3Op::Core)
+    .collect();
+    drive_s3_in_regime(slice3::Scenario::OfflinePlain, &steps, lifted);
+}
+
+/// The 168 h month with the session limit lifted only: a week offline refuses the sale for the
+/// month.
+#[test]
+fn time_axis_a_week_offline_refuses_for_the_month() {
+    drive_in_regime(
+        &[Op::AdvanceClock(7 * DAY), Op::OfflineSell],
+        true,
+        false,
+        time_model::Lifted {
+            session_36h: true,
+            month_168h: false,
+        },
+    );
+}
+
+/// The gap between two offline sessions with no receipt registered online in it counts toward
+/// the month (Order 317, V.10): a week online with no sale between the sessions refuses the next
+/// session's sale for the month; one online sale in the gap stops it counting.
+#[test]
+fn time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_online() {
+    let lane = |sale_in_the_gap: bool| {
+        let mut steps = vec![
+            S3Op::GoOffline,
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+            S3Op::Core(Op::AdvanceClock(HOUR)),
+        ];
+        if sale_in_the_gap {
+            steps.push(S3Op::Core(Op::OnlineSell(DpsScript::ack_path())));
+        }
+        steps.extend([
+            S3Op::Core(Op::AdvanceClock(7 * DAY)),
+            S3Op::GoOffline,
+            S3Op::Core(Op::OfflineSell),
+        ]);
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+    };
+    lane(false);
+    lane(true);
+}
+
+/// The Kyiv month boundary (30 June 21:00 UTC): an offline session open across it counts in July
+/// only from 00:00 Kyiv — the case the UTC month would count from June.
+#[test]
+fn time_axis_the_month_turns_at_kyiv_midnight() {
+    drive_in_regime(
+        &[
+            Op::AdvanceClock(21 * DAY + 9 * HOUR + 30 * 60),
+            Op::OfflineSell,
+            Op::AdvanceClock(3 * HOUR),
+            Op::OfflineSell,
+        ],
+        true,
+        false,
+        time_model::Lifted {
+            session_36h: true,
+            month_168h: false,
+        },
+    );
+}
+
+/// ONLINE is judged by the 24 h limit only: after a week offline drained, the register sells
+/// online although its month is past 168 h.
+#[test]
+fn time_axis_an_online_register_past_168h_still_sells() {
+    drive_in_regime(
+        &[
+            Op::AdvanceClock(7 * DAY),
+            Op::GoOnline(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineServiceIn(DpsScript::ack_path()),
+        ],
+        true,
+        false,
+        time_model::Lifted::default(),
     );
 }
