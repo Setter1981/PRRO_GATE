@@ -707,7 +707,7 @@ mod tests {
             .contains("detached_shifts"));
         let new = Register {
             detached_shifts: Some(2),
-            ..old.clone()
+            ..old
         };
         let text = serde_json::to_string(&new).unwrap();
         assert!(text.contains("\"detached_shifts\":2"), "{text}");
