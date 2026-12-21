@@ -596,8 +596,28 @@ async fn snap(g: &Gateway) -> Snap {
         halted: count(pool, "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL").await,
     };
     eprintln!("TRACE snap: {s:?}");
+    // What the ledger oracle says at this moment (recorded, not asserted: a held END rests
+    // SENDING by design, and the oracle has no check about sessions).
+    let oracle = prro::db::invariant_scan::scan(pool).await.unwrap();
+    eprintln!("TRACE oracle: {oracle:?}");
     s
 }
+
+/// `(session, mode, shift_state, END state, END wire attempts)`.
+type Shape<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, usize);
+
+fn shape(s: &Snap) -> Shape<'_> {
+    (
+        s.session.as_str(),
+        s.mode.as_str(),
+        s.shift_state.as_str(),
+        s.end_state.as_deref(),
+        s.end_wires,
+    )
+}
+
+const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
+const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
 
 /// The session's content documents (everything but the END), `lnd` order: `type:state`.
 async fn content_docs(pool: &SqlitePool) -> Vec<String> {
@@ -647,13 +667,14 @@ async fn assert_content_delivered(g: &Gateway) {
     );
 }
 
-/// After the END's fault: one more drain tick, then the restart — the rule after each.
+/// After the END's fault: one more drain tick, then the restart; the rule after each (both are
+/// looked at before either is judged, so a failing case still shows what the restart did).
 async fn follow(g: &Gateway) -> (Snap, Snap) {
     let _ = drain_tick(g).await;
     let after_tick = snap(g).await;
-    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
     restart(g).await;
     let after_restart = snap(g).await;
+    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
     assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
     (after_tick, after_restart)
 }
@@ -669,24 +690,39 @@ async fn control_an_ack_end_closes_the_session_in_the_same_tick() {
     drain_tick(&g).await.expect("the drain tick");
     assert_content_delivered(&g).await;
     let s = snap(&g).await;
-    assert_eq!(
-        (
-            s.session.as_str(),
-            s.mode.as_str(),
-            s.shift_state.as_str(),
-            s.end_state.as_deref(),
-            s.end_wires,
-            s.completed,
-            s.recovered,
-        ),
-        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1, 1, 0)
-    );
+    assert_eq!(shape(&s), ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1));
+    assert_eq!((s.completed, s.recovered), (1, 0), "the normal finalize");
     let (after_tick, after_restart) = follow(&g).await;
     assert_eq!(after_tick, s, "a later tick changes nothing");
     assert_eq!(after_restart, s, "a restart changes nothing");
 }
 
 // ─── 1. the END PREPARED: not signed ─────────────────────────────────────────
+
+/// A `PREPARED` END (the fixture's tick left it so) after the next tick and the restart: the
+/// next tick signs it, sends it (its first and only send) and, the END `ACK`, closes the
+/// session by the crash-recovery finalize — the shift's open delivered (edge 5). The restart
+/// changes nothing.
+async fn assert_a_prepared_end_is_sent_then_closed(g: &Gateway) {
+    let s = snap(g).await;
+    assert_eq!(
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, Some("PREPARED"), 0),
+        "fixture: the END minted, not signed"
+    );
+    let (after_tick, after_restart) = follow(g).await;
+    assert_eq!(
+        shape(&after_tick),
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1),
+        "the next tick signs and sends the END, then closes"
+    );
+    assert_eq!(
+        (after_tick.completed, after_tick.recovered),
+        (0, 1),
+        "closed by the crash-recovery finalize"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
+}
 
 /// The END is minted but its signing fails (the drain returns the error): the END rests
 /// `PREPARED`, the session `DRAINING`.
@@ -697,13 +733,7 @@ async fn an_end_whose_signing_failed_is_not_closed_over() {
     let first = drain_tick_with(&g, Signer::Fails).await;
     assert!(first.is_err(), "the tick reports the failed signing");
     assert_content_delivered(&g).await;
-    let s = snap(&g).await;
-    assert_eq!(
-        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
-        ("DRAINING", Some("PREPARED"), 0),
-        "fixture"
-    );
-    follow(&g).await;
+    assert_a_prepared_end_is_sent_then_closed(&g).await;
 }
 
 /// The process dies while the END is signed: the END rests `PREPARED`, the session `DRAINING`.
@@ -713,19 +743,16 @@ async fn an_end_whose_signing_the_process_died_in_is_not_closed_over() {
     offline_session_ready_to_drain(&g).await;
     drain_tick_that_crashes(&g, Signer::Crashes).await;
     assert_content_delivered(&g).await;
-    let s = snap(&g).await;
-    assert_eq!(
-        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
-        ("DRAINING", Some("PREPARED"), 0),
-        "fixture"
-    );
-    follow(&g).await;
+    assert_a_prepared_end_is_sent_then_closed(&g).await;
 }
 
 // ─── 2. the END SENDING: the process died during the call ───────────────────
 
 /// The process dies during the END's call (after the intent marker): the END rests `SENDING`.
-/// Then one more drain tick (the drain went on without a restart), then the restart.
+/// Then one more drain tick (the drain went on without a restart): the tick does not send it
+/// again — the END is neither `PREPARED` nor `SIGNED`, so the session END's step stops the
+/// register (the shift in manual reconciliation, edge 6); the restart's boot pass then holds the
+/// crashed call (`STOP_MODE`). Nothing is sent twice.
 #[tokio::test]
 async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
     let g = gateway().await;
@@ -735,14 +762,31 @@ async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
     assert_content_delivered(&g).await;
     let s = snap(&g).await;
     assert_eq!(
-        (s.session.as_str(), s.end_state.as_deref(), s.end_wires),
-        ("DRAINING", Some("SENDING"), 1),
-        "fixture"
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, Some("SENDING"), 1),
+        "fixture: the process died during the END's call"
     );
-    follow(&g).await;
+    let (after_tick, after_restart) = follow(&g).await;
+    assert_eq!(
+        shape(&after_tick),
+        ("DRAINING", "GOING_ONLINE", RMR, Some("SENDING"), 1),
+        "the next tick stops the register, sends nothing"
+    );
+    assert_eq!(
+        (after_tick.recovered, after_tick.halted),
+        (0, 1),
+        "no finalize; the stop's row"
+    );
+    assert_eq!(
+        shape(&after_restart),
+        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+        "the restart holds the crashed call"
+    );
 }
 
-/// The same crash, then the restart straight away (the real order after a crash), then a tick.
+/// The same crash, then the restart straight away (the real order after a crash), then a tick:
+/// the boot pass holds the crashed call (`STOP_MODE`, the END `SENDING`), the held-document
+/// resolver leaves an END to the operator, the drain does not run while the register is stopped.
 #[tokio::test]
 async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() {
     let g = gateway().await;
@@ -752,73 +796,117 @@ async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() 
     assert_content_delivered(&g).await;
     restart(&g).await;
     let after_restart = snap(&g).await;
-    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
     let _ = drain_tick(&g).await;
     let after_tick = snap(&g).await;
+    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
     assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
+    assert_eq!(
+        shape(&after_restart),
+        ("DRAINING", "STOP_MODE", OLPD, Some("SENDING"), 1),
+        "the restart holds the crashed call"
+    );
+    assert_eq!(after_tick, after_restart, "the stopped register's tick does nothing");
 }
 
 // ─── 3. the link dropped before the tax service took the END ────────────────
 
+/// The END's tick and what follows, for a fault the END's own tick already answers with a stop
+/// or a hold: the shape after that tick, and the same after the next tick and the restart.
+async fn assert_held_as_it_was(g: &Gateway, recorded: usize, expected: Shape<'_>) {
+    let first = drain_tick(g).await;
+    eprintln!("TRACE the END's tick: {first:?}");
+    assert_content_delivered(g).await;
+    let s = snap(g).await;
+    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_eq!(shape(&s), expected, "after the END's tick");
+    assert_eq!(
+        (s.end_recorded, s.recovered, s.halted),
+        (recorded, 0, 1),
+        "what the tax service holds; no finalize; the stop's row"
+    );
+    let (after_tick, after_restart) = follow(g).await;
+    assert_eq!(after_tick, s, "the next tick changes nothing");
+    assert_eq!(after_restart, s, "the restart changes nothing");
+}
+
+/// The link drops before the tax service takes the END: the call is held (`STOP_MODE`, the END
+/// `SENDING`), the shift in manual reconciliation.
 #[tokio::test]
 async fn an_end_whose_send_failed_on_the_link_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::TransportNotRecorded);
-    let first = drain_tick(&g).await;
-    eprintln!("TRACE first tick: {first:?}");
-    assert_content_delivered(&g).await;
-    let s = snap(&g).await;
-    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
-    assert_eq!((s.end_wires, s.end_recorded), (1, 0), "fixture");
-    follow(&g).await;
+    assert_held_as_it_was(
+        &g,
+        0,
+        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+    )
+    .await;
 }
 
 // ─── 4. the END sent and taken, the answer lost ─────────────────────────────
 
-/// The tax service takes the END; the answer to the send is lost.
+/// The tax service takes the END; the answer to the send is lost: the same hold as a dropped
+/// link (the gateway cannot tell them apart).
 #[tokio::test]
 async fn an_end_whose_send_answer_was_lost_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::AnswerLost);
-    let first = drain_tick(&g).await;
-    eprintln!("TRACE first tick: {first:?}");
-    assert_content_delivered(&g).await;
-    let s = snap(&g).await;
-    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
-    assert_eq!((s.end_wires, s.end_recorded), (1, 1), "fixture");
-    follow(&g).await;
+    assert_held_as_it_was(
+        &g,
+        1,
+        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+    )
+    .await;
 }
 
-/// The tax service takes the END and answers; the `lastChk` that confirms it is lost.
+/// The tax service takes the END and answers; the `lastChk` that confirms it is lost: the END
+/// rests `SENT`, the session `DRAINING`. The next tick does not send it again — the END is
+/// neither `PREPARED` nor `SIGNED`, so the session END's step stops the register (the shift in
+/// manual reconciliation); the restart changes nothing.
 #[tokio::test]
 async fn an_end_whose_confirmation_was_lost_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.lose_last_chk_after_send(END_SEND);
     let first = drain_tick(&g).await;
-    eprintln!("TRACE first tick: {first:?}");
+    eprintln!("TRACE the END's tick: {first:?}");
     assert_content_delivered(&g).await;
     let s = snap(&g).await;
-    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
-    assert_eq!((s.end_wires, s.end_recorded), (1, 1), "fixture");
-    assert_ne!(s.end_state.as_deref(), Some("ACK"), "fixture: not confirmed");
-    follow(&g).await;
+    assert_eq!(
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, Some("SENT"), 1),
+        "fixture: the END taken, its confirmation lost"
+    );
+    assert_eq!(s.end_recorded, 1, "fixture");
+    let (after_tick, after_restart) = follow(&g).await;
+    assert_eq!(
+        shape(&after_tick),
+        ("DRAINING", "GOING_ONLINE", RMR, Some("SENT"), 1),
+        "the next tick stops the register, sends nothing"
+    );
+    assert_eq!(
+        (after_tick.recovered, after_tick.halted),
+        (0, 1),
+        "no finalize; the stop's row"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }
 
 // ─── 5. the END refused ──────────────────────────────────────────────────────
 
+/// A definite refusal of the END: the END `REJECTED`, the shift in manual reconciliation, the
+/// register still `GOING_ONLINE` (the drain's manual-reconciliation guard keeps it from running).
 #[tokio::test]
 async fn a_refused_end_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::Refuse);
-    let first = drain_tick(&g).await;
-    eprintln!("TRACE first tick: {first:?}");
-    assert_content_delivered(&g).await;
-    let s = snap(&g).await;
-    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
-    assert_eq!((s.end_wires, s.end_recorded), (1, 0), "fixture");
-    follow(&g).await;
+    assert_held_as_it_was(
+        &g,
+        0,
+        ("DRAINING", "GOING_ONLINE", RMR, Some("REJECTED"), 1),
+    )
+    .await;
 }
