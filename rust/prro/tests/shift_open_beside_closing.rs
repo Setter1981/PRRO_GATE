@@ -770,6 +770,11 @@ async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_sh
         "the closing shift's drawer"
     );
     assert_ne!(opening, first_opening);
+    let scan = prro::db::invariant_scan::scan(pool).await.unwrap();
+    eprintln!("TRACE carry scan: {} finding(s)", scan.len());
+    for finding in &scan {
+        trace("carry", &format!("{finding:?}"));
+    }
 
     // The drain's close of shift 1 (slice 3) stores its closing drawer with slice 1's detached
     // edge 13 — the same number.
@@ -789,6 +794,14 @@ async fn with_the_seam_open_under_carry_the_next_shift_opens_with_the_closing_sh
     .unwrap();
     assert!(matches!(moved, TransitionOutcome::Applied), "{moved:?}");
     assert_eq!(row_of(pool, first).await.1, opening, "the same drawer");
+    let closed = prro::db::invariant_scan::scan(pool).await.unwrap();
+    eprintln!(
+        "TRACE carry scan, shift 1 closed: {} finding(s)",
+        closed.len()
+    );
+    for finding in &closed {
+        trace("carry closed", &format!("{finding:?}"));
+    }
 }
 
 /// RESET (the default): the new shift opens with nothing, whatever the closing shift's drawer.
