@@ -1863,7 +1863,9 @@ impl RefModel {
             .filter(|lnd| live(self.docs.get(lnd)))
             .collect();
         let derived = match closing.as_slice() {
-            [z] if self.offline_origin_lnds.contains(z) => Some(ShiftState::ClosingLocalPendingDrain),
+            [z] if self.offline_origin_lnds.contains(z) => {
+                Some(ShiftState::ClosingLocalPendingDrain)
+            }
             [] => match opened_at.filter(|open| live(self.docs.get(open))) {
                 Some(open) if self.offline_origin_lnds.contains(&open) => {
                     Some(ShiftState::OpenedLocalPendingDrain)

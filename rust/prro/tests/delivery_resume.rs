@@ -1373,7 +1373,11 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
 
     let refused = resume(&g).await;
     match &refused {
-        Err(ResumeError::Refused(ResumeRefused::DocumentNotDeliverable { doc_type, state, .. })) => {
+        Err(ResumeError::Refused(ResumeRefused::DocumentNotDeliverable {
+            doc_type,
+            state,
+            ..
+        })) => {
             assert_eq!(doc_type, "OFFLINE_SESSION_END");
             assert_eq!(state, &end_state);
         }
@@ -1461,7 +1465,11 @@ async fn d7_a_stop_record_that_disagrees_or_is_not_the_drains_refuses_the_resume
         let ruled = rule_accepted_confirmed(&g).await;
         match &ruled.delivery_resume {
             Some(DeliveryResumeOutcome::Refused(r)) => {
-                assert_eq!(r.code(), "DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH", "{event}: {r:?}")
+                assert_eq!(
+                    r.code(),
+                    "DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH",
+                    "{event}: {r:?}"
+                )
             }
             other => panic!("{event}: {other:?}"),
         }
@@ -1673,7 +1681,11 @@ async fn the_page_offers_the_button_exactly_when_the_check_passes_and_the_reason
         "{}",
         ruled.body
     );
-    assert!(ruled.body.contains("Продовжити передачу…"), "{}", ruled.body);
+    assert!(
+        ruled.body.contains("Продовжити передачу…"),
+        "{}",
+        ruled.body
+    );
     assert!(ruled.body.contains(EXPLAINED), "{}", ruled.body);
 
     let action = format!("{path}/resume-delivery");
@@ -1776,7 +1788,10 @@ async fn a_failing_detached_move_rolls_back_the_current_shifts_move() {
     let audits = audit_total(pool).await;
 
     let failed = resume(&g).await;
-    assert!(matches!(failed, Err(ResumeError::Internal(_))), "{failed:?}");
+    assert!(
+        matches!(failed, Err(ResumeError::Internal(_))),
+        "{failed:?}"
+    );
     assert_eq!(
         row_state(pool, second).await,
         RMR,
