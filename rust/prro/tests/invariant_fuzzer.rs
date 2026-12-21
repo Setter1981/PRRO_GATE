@@ -780,6 +780,9 @@ fn generator_emits_both_replenish_leaves() {
     // side, so a dropped arm costs nothing visible and quietly removes the only generative source
     // of a peer-ahead chain fork.
     let mut ambiguous = 0usize;
+    // 2026-12-21 — the fourth leaf: the answer lost AND the question after it unanswered, the only
+    // generative source of an OUTSTANDING ambiguity that a later replenish settles first.
+    let mut unasked = 0usize;
     for _ in 0..2000 {
         let seq = strat.new_tree(&mut runner).unwrap().current();
         for op in &seq {
@@ -787,14 +790,18 @@ fn generator_emits_both_replenish_leaves() {
                 Op::Replenish(ReplenishLeaf::Granted) => granted += 1,
                 Op::Replenish(ReplenishLeaf::ServerReject) => rejected += 1,
                 Op::Replenish(ReplenishLeaf::Ambiguous) => ambiguous += 1,
+                Op::Replenish(ReplenishLeaf::AmbiguousUnasked) => unasked += 1,
                 _ => {}
             }
         }
     }
+    // Floors lowered 60 -> 45 when the fourth leaf was appended (2026-12-21): `prop_oneof!` splits
+    // the weight evenly, so the per-leaf count falls by a quarter (~97 -> ~73 expected). 45 keeps
+    // both teeth — a dropped arm gives 0, a halved weight lands near 36, under the floor.
     assert!(
-        ambiguous >= 60,
-        "the ambiguous T=112 leaf is under-emitted ({ambiguous} over 2000 seqs) — bd \
-         PRRO_GATE-2ds loses its generative coverage silently"
+        ambiguous >= 45 && unasked >= 45,
+        "an ambiguous T=112 leaf is under-emitted (asked={ambiguous}, unasked={unasked} over \
+         2000 seqs) — bd PRRO_GATE-2ds loses its generative coverage silently"
     );
     // Density floor, same reasoning as the UnknownStatus lanes: a dropped arm gives 0 and a halved
     // weight roughly halves the count, so a floor well below the expected value still trips hard.
@@ -804,7 +811,7 @@ fn generator_emits_both_replenish_leaves() {
     // would have RED-ed on a healthy generator. 60 keeps both teeth — a dropped arm still gives 0,
     // and a halved weight lands near 48, under the floor.
     assert!(
-        granted >= 60 && rejected >= 60,
+        granted >= 45 && rejected >= 45,
         "Replenish under-emitted (granted={granted}, reject={rejected} over 2000 seqs) — the \
          appended arm is dropped or severely skewed (anti-silent-zero)"
     );
@@ -2847,8 +2854,10 @@ async fn phase_d_ambiguous_t112_strands_us_behind_and_the_named_seed_recovers() 
         .peer_tip_hex()
         .expect("an accepted send moves the peer onto that document");
 
-    // 2 — the ambiguous replenish. Client-side: a refusal, nothing persisted.
-    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    // 2 — the ambiguous replenish. Client-side: a refusal, nothing persisted. (2026-12-21: the
+    //     trap needs the question after the lost answer to go unanswered too — `AmbiguousUnasked`;
+    //     an answered one settles the request at once, `phase_d_an_answered_question_...`.)
+    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
     assert!(
         matches!(out, interp::RealOutcome::Refused(_)),
         "a lost reply must persist NOTHING — the codes, the seed advance and the witness all ride \
@@ -2921,8 +2930,8 @@ async fn phase_d_a_granted_replenish_heals_the_ambiguous_fork() {
     let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     let agreed_tip = ctx.peer_tip_hex().expect("an accepted send moves the peer");
 
-    // 1 — the fork.
-    let _ = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    // 1 — the fork (the question after the lost answer unanswered too, 2026-12-21).
+    let _ = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
     assert_ne!(
         ctx.peer_tip_hex().as_deref(),
         Some(agreed_tip.as_str()),
@@ -3053,7 +3062,8 @@ fn phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish() {
     let mut model = RefModel::new_online_open_shift();
     let before = model.peer_tip;
 
-    let out = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    // 2026-12-21: the fork is the unanswered leaf's (an answered question settles it at once).
+    let out = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
     assert_eq!(
         out,
         ExpectedOutcome::Replenish { granted: false },
@@ -3075,7 +3085,7 @@ fn phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish() {
 
     // The trap: a second fork must not reuse the first one's symbol.
     model.codes_issued = 0; // what the harness's post-replenish re-sync does
-    let _ = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
     assert_ne!(
         model.peer_tip, first,
         "a second ambiguous replenish must mint a DISTINCT tip — reusing the first reads as 'the \
@@ -3102,11 +3112,126 @@ async fn phase_d_model_and_harness_agree_across_an_ambiguous_replenish() {
             Op::OnlineSell(DpsScript::ack_path()),
             Op::Replenish(ReplenishLeaf::Ambiguous),
             Op::Replenish(ReplenishLeaf::Granted),
+            // 2026-12-21 — and across an UNANSWERED one, settled by the next replenish first.
+            Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
+            Op::Replenish(ReplenishLeaf::Granted),
         ],
         ctx,
         model,
     )
     .await;
+}
+
+/// 2026-12-21 — the lost answer is ASKED about in the same call: the simulated tax service's
+/// latest check is the request it processed, so production advances the seed to the request's
+/// hash with its witness and no codes. The peer and our side agree again — the run is NOT marked
+/// diverged — and the next document goes through with the derived `-12` armed.
+///
+/// *Tooth:* the ambiguous arm asking nothing (today's `AmbiguousUnasked`) leaves our seed behind
+/// the peer and the next send earns a hold — the last assertion REDs.
+#[tokio::test]
+async fn phase_d_an_answered_question_settles_the_lost_answer_and_leaves_no_fork() {
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+    ctx.peer_enable_derived_rejects();
+    let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    let agreed_tip = ctx.peer_tip_hex().expect("an accepted send moves the peer");
+
+    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    assert!(
+        matches!(&out, interp::RealOutcome::Refused(r) if r.contains("AnswerLostConfirmedLate")),
+        "no codes arrived, the request is confirmed processed: {out:?}"
+    );
+    let ours = ctx.read_seed().await.map(|s| hex_of_slice(&s));
+    assert_ne!(
+        ours.as_deref(),
+        Some(agreed_tip.as_str()),
+        "our seed followed the request"
+    );
+    assert_eq!(ours, ctx.peer_tip_hex(), "both sides on the request's hash");
+    assert!(
+        ctx.peer_diverged().is_none(),
+        "an answered question leaves no fork: {:?}",
+        ctx.peer_diverged()
+    );
+    let confirmed_late: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chain_seed_transitions \
+         WHERE fiscal_number = ? AND source = 'T112_CONFIRMED_LATE'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(confirmed_late, 1, "the witness of the late confirmation");
+
+    let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    assert!(
+        ctx.active_held_reservation().await.is_none(),
+        "the next document chains onto the tip the tax service holds — no -12. peer_tip={:?} \
+         our_seed={:?}",
+        ctx.peer_tip_hex(),
+        ctx.read_seed().await.map(|s| hex_of_slice(&s))
+    );
+}
+
+/// 2026-12-21 — an UNANSWERED question leaves the ambiguity outstanding; the next replenish — any
+/// leaf — settles it FIRST: here a server refusal, so the seed moves (to the request it settled)
+/// with no codes. Through the full harness: the model predicts the settling and the harness's
+/// replenish oracle accepts a seed that moved without a grant only because the model said so.
+#[tokio::test]
+async fn phase_d_an_unanswered_question_is_settled_by_the_next_replenish_first() {
+    let ctx = interp::FuzzCtx::new_online_open_shift().await;
+    let model = RefModel::new_online_open_shift();
+    let ctx = run_harness(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
+            Op::Replenish(ReplenishLeaf::ServerReject),
+            Op::Replenish(ReplenishLeaf::Granted),
+            Op::OnlineSell(DpsScript::ack_path()),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+    let settled: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(event_payload_json, '$.trigger') FROM audit_log \
+         WHERE entity_id = ? AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' ORDER BY audit_id",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        settled,
+        vec!["before_request".to_string()],
+        "settled once, by the replenish after it"
+    );
+}
+
+/// 2026-12-21 — the model: an answered question moves OUR seed with the peer (no fork, no
+/// outstanding ambiguity); an unanswered one leaves an outstanding ambiguity that the next
+/// replenish settles before its own leaf.
+#[test]
+fn phase_d_model_settles_an_ambiguity_before_the_next_replenish() {
+    let mut model = RefModel::new_online_open_shift();
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    assert_eq!(model.seed, model.peer_tip, "asked at once: both sides on the request");
+    assert!(model.pending_t112.is_none());
+
+    let before = model.seed;
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+    assert_eq!(model.seed, before, "unanswered: our side did not move");
+    let pending = model.pending_t112.expect("outstanding");
+    assert_eq!(model.peer_tip, Some(pending.request), "the peer re-based");
+
+    let out = model.apply(&Op::Replenish(ReplenishLeaf::ServerReject));
+    assert_eq!(out, ExpectedOutcome::Replenish { granted: false });
+    assert_eq!(
+        model.seed,
+        Some(pending.request),
+        "settled first: the seed is the request's"
+    );
+    assert!(model.pending_t112.is_none());
 }
 
 /// bd `PRRO_GATE-h7b` — a GRANTED replenish is impossible on a tip DPS has never accepted, and the
@@ -7105,6 +7230,9 @@ async fn harness_step(
     // (pre-O2: Op::Crash → Fault → check_differential Ok(()) → the FaultOrRecovery
     // arm resync'd, silently adopting the real DB).  A wire-reached Crash
     // (RealOutcome::Crashed) and every Reboot stay Fault.
+    // 2026-12-21 — the model's own seed before the op: a settled lost code-request answer moves
+    // the seed WITHOUT a grant, and only the model's prediction can say it should have.
+    let model_seed_before = model.seed;
     let expected = match (op, &real) {
             // O2: an offline-node crash completes as a real offline sell.  With
             // B10 it may interpose a BEGIN (→ `Recovered`, two-doc) or not (→
@@ -7140,10 +7268,15 @@ async fn harness_step(
             let granted = matches!(&real, interp::RealOutcome::Replenished { .. });
             let seed_after = ctx.read_seed().await;
             let seed_moved = seed_after.as_deref() != prior_tip.as_deref();
+            // 2026-12-21 — or the model settled a lost answer as processed (no codes, the seed
+            // moved to the request): predicted, not tolerated.
+            let model_moved_it = model.seed != model_seed_before;
             assert_eq!(
-                seed_moved, granted,
-                "replenish {op:?}: the chain seed must move IFF DPS granted codes \
-                     (granted={granted}, seed_moved={seed_moved})"
+                seed_moved,
+                granted || model_moved_it,
+                "replenish {op:?}: the chain seed must move IFF DPS granted codes or the model \
+                     settled a lost answer as processed (granted={granted}, \
+                     model_moved_it={model_moved_it}, seed_moved={seed_moved})"
             );
             // The load-bearing half: a replenish allocates NO lnd.  This is what makes the
             // witness's `lnd_at_write` ordering frame (migration 040) meaningful — a doc that

@@ -450,7 +450,8 @@ mod pins {
         let ctx = crate::run_harness(
             &[
                 Op::OnlineSell(DpsScript::ack_path()),
-                Op::Replenish(ReplenishLeaf::Ambiguous),
+                // 2026-12-21: unanswered — an answered question settles the request at once.
+                Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
                 Op::Reboot,
                 Op::Replenish(ReplenishLeaf::Granted),
                 Op::Reboot,

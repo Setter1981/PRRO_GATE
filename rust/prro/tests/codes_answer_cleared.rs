@@ -556,6 +556,8 @@ async fn a_lost_answer_the_tax_service_processed_is_cleared_at_once_and_the_next
     let tax = TaxService::new(pool);
     assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
     let h1 = seed(pool).await.expect("the receipt moved the seed");
+    // (The write path asks `lastChk` itself for a receipt; only the delta is this request's.)
+    let asked_before = tax.lasts();
 
     tax.push_codes(lost());
     let result = request_codes(&app, &tax, 1).await;
@@ -572,7 +574,11 @@ async fn a_lost_answer_the_tax_service_processed_is_cleared_at_once_and_the_next
     assert_eq!(w[0].0, hs.to_vec());
     assert_eq!(w[0].1, "T112_CONFIRMED_LATE");
     assert_eq!(codes(pool).await, 0, "no codes: none arrived");
-    assert_eq!(tax.lasts(), 1, "the tax service was asked once");
+    assert_eq!(
+        tax.lasts() - asked_before,
+        1,
+        "the tax service was asked once"
+    );
 
     let ambiguous = rows(pool, AMBIGUOUS).await;
     assert_eq!(ambiguous.len(), 1);
@@ -630,11 +636,12 @@ async fn a_lost_answer_the_tax_service_did_not_process_is_cleared_and_nothing_mo
     assert_eq!(cleared[0].1["outcome"], "not_processed");
 
     // Settled: the next request is simply sent, without asking again.
+    let asked_before = tax.lasts();
     tax.push_codes(granted(0, 10));
     request_codes(&app, &tax, 2)
         .await
         .expect("the next request goes out and is granted");
-    assert_eq!(tax.lasts(), 1, "no second question");
+    assert_eq!(tax.lasts(), asked_before, "no second question");
     assert_eq!(codes(pool).await, 10);
     assert!(xml_of(&tax.code_request(1)).contains(&format!("<MAC>{}</MAC>", hex(&h1))));
 }

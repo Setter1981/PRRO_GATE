@@ -105,6 +105,21 @@ pub enum ExpectedOutcome {
     Replenish { granted: bool },
 }
 
+/// The model's mirror of an outstanding ambiguous code request (`RefModel::pending_t112`) — what
+/// production's settling of it reads, in the model's own symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingT112 {
+    /// The seed the request was built on (production's `built_on_seed`).
+    pub built_on: Option<[u8; 32]>,
+    /// The request's symbol — the peer's tip once it processed it.
+    pub request: [u8; 32],
+    /// The newest accepted document then (production's `accepted_lnd`).
+    pub accepted_lnd: Option<i64>,
+    /// Is the peer's LATEST CHECK (what `lastChk` answers) still the request? It stops being so
+    /// when the peer takes anything else; a `-12` that only DECLARES a tip does not change it.
+    pub peer_latest_is_request: bool,
+}
+
 /// Deterministic in-memory ledger predictor for one `fiscal_number`.
 #[derive(Debug, Clone)]
 pub struct RefModel {
@@ -305,6 +320,11 @@ pub struct RefModel {
     /// from the harness (spec §8.3 — the peer is ENVIRONMENT state with no ledger row to re-derive
     /// it from).
     pub peer_unknown: bool,
+
+    /// 2026-12-21 — an `AmbiguousUnasked` code request whose answer was lost and whose question
+    /// got no answer either: production's OUTSTANDING ambiguity
+    /// (`offline_code_replenish::outstanding_ambiguity`), which the next replenish settles first.
+    pub pending_t112: Option<PendingT112>,
 
     /// CS-3 S7-2 — is the FN's **active-reservation fence** raised?  This is a STRICTLY WIDER
     /// predicate than `held_reservation.is_some()` and the two must not be conflated:
@@ -716,6 +736,7 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -752,6 +773,7 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -790,6 +812,7 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -826,6 +849,7 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -1270,6 +1294,14 @@ impl RefModel {
     fn peer_accepts(&mut self, tip: [u8; 32]) {
         self.peer_seen.insert(tip);
         self.peer_tip = Some(tip);
+        // 2026-12-21 — the peer's latest check is no longer the outstanding request once it takes
+        // anything else. A `-12` only NAMES its tip (`DPS_RECOVERY_TIP`): it takes nothing, and
+        // its latest check stays what it was.
+        if let Some(pending) = self.pending_t112.as_mut() {
+            if tip != pending.request && tip != DPS_RECOVERY_TIP {
+                pending.peer_latest_is_request = false;
+            }
+        }
     }
 
     /// Peer-tip axis PHASE C (spec §8.3) — ADOPT the peer's tip from the harness.
@@ -1281,12 +1313,19 @@ impl RefModel {
     /// would have derived that peer state itself.  Between faults the mirror is fully independent,
     /// which is where its teeth are.
     pub fn sync_peer_tip(&mut self, class: ModelTipClass, peer_saw_our_tip: bool) {
+        // A hand-over, not a mover: whether the peer's latest check is still an outstanding code
+        // request is read off the class — a document tip means it took one since; a non-document
+        // tip is the request (or a tip a `-12` only declared, which leaves the latest check).
+        let latest_was_request = self.pending_t112.map(|p| p.peer_latest_is_request);
         match class {
             ModelTipClass::Genesis => self.peer_tip = None,
             ModelTipClass::Doc(lnd) => self.peer_accepts(synth_unsigned_hash(lnd)),
             ModelTipClass::NonDoc => {
                 self.peer_accepts(synth_unsigned_hash(ADOPTED_NON_DOC_ORDINAL))
             }
+        }
+        if let (Some(pending), Some(was)) = (self.pending_t112.as_mut(), latest_was_request) {
+            pending.peer_latest_is_request = was && matches!(class, ModelTipClass::NonDoc);
         }
         // bd `PRRO_GATE-h7b` — the `seen` question is handed over for the same reason the tip is:
         // it is a fact about the environment, and across a fault window the model cannot re-derive
@@ -1558,6 +1597,22 @@ impl RefModel {
             // mirroring prod's ordering is what turned an internal disagreement into the finding.
             return ExpectedOutcome::Replenish { granted: false };
         }
+        // 2026-12-21 — an OUTSTANDING ambiguity (an earlier `AmbiguousUnasked`) is settled FIRST,
+        // before the request is built (production's step 2c, `clear_locked`), mirroring its rule:
+        // a document accepted since lifts it; the seed moved since, or a peer whose latest check is
+        // no longer that request → refused `CODES_REQUEST_PENDING_CLEAR`, nothing sent, nothing
+        // moved; else the request was processed → the seed advances to it (no codes), then the
+        // leaf plays on that seed.
+        if let Some(pending) = self.pending_t112 {
+            if self.newest_accepted_lnd() > pending.accepted_lnd {
+                self.pending_t112 = None;
+            } else if self.seed != pending.built_on || !pending.peer_latest_is_request {
+                return ExpectedOutcome::Replenish { granted: false };
+            } else {
+                self.seed = Some(pending.request);
+                self.pending_t112 = None;
+            }
+        }
         // bd `PRRO_GATE-h7b` — DPS chain-checks the T=112 request, so a leaf is an INTENT, not a
         // fact. On a `<MAC>` it has never accepted it answers `-12` and its tip does not move (live
         // probe, 2026-08-01); on a STALE-but-seen one it accepts and re-bases (the [N=1] H2
@@ -1565,7 +1620,12 @@ impl RefModel {
         let tip_is_foreign = self
             .seed
             .is_some_and(|seed| !self.peer_seen.contains(&seed));
-        if tip_is_foreign && matches!(leaf, ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous) {
+        if tip_is_foreign
+            && matches!(
+                leaf,
+                ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous | ReplenishLeaf::AmbiguousUnasked
+            )
+        {
             return ExpectedOutcome::Replenish { granted: false };
         }
         match leaf {
@@ -1595,14 +1655,49 @@ impl RefModel {
             // comes from a namespace of its own (`AMBIGUOUS_T112_BASE`), so it can never collide
             // with a granted replenish's — see `ambiguous_t112_count` for why reusing that counter
             // is a trap.
+            //
+            // 2026-12-21 — and the same call now ASKS: the simulated tax service's latest check is
+            // the request, so production advances the seed to its hash with its witness — a
+            // granted request without codes. Both sides land on the one fresh symbol; no fork.
             ReplenishLeaf::Ambiguous => {
                 self.ambiguous_t112_count += 1;
-                self.peer_accepts(synth_unsigned_hash(
-                    AMBIGUOUS_T112_BASE - self.ambiguous_t112_count,
-                ));
+                let request = synth_unsigned_hash(AMBIGUOUS_T112_BASE - self.ambiguous_t112_count);
+                self.peer_accepts(request);
+                self.seed = Some(request);
+                ExpectedOutcome::Replenish { granted: false }
+            }
+            // The former `Ambiguous`: the question after the lost answer got no answer either —
+            // nothing on our side, the peer re-based, and the ambiguity is OUTSTANDING.
+            ReplenishLeaf::AmbiguousUnasked => {
+                let built_on = self.seed;
+                let accepted_lnd = self.newest_accepted_lnd();
+                self.ambiguous_t112_count += 1;
+                let request = synth_unsigned_hash(AMBIGUOUS_T112_BASE - self.ambiguous_t112_count);
+                self.peer_accepts(request);
+                self.pending_t112 = Some(PendingT112 {
+                    built_on,
+                    request,
+                    accepted_lnd,
+                    peer_latest_is_request: true,
+                });
                 ExpectedOutcome::Replenish { granted: false }
             }
         }
+    }
+
+    /// The newest document the tax service has accepted (`SENT` … `ACK`) — production's
+    /// `offline_code_replenish::newest_accepted_lnd`, over the model's own documents.
+    fn newest_accepted_lnd(&self) -> Option<i64> {
+        self.docs
+            .iter()
+            .filter(|(_, st)| {
+                matches!(
+                    st,
+                    DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+                )
+            })
+            .map(|(lnd, _)| *lnd)
+            .max()
     }
 
     /// L6 — X-report (поточний звіт): a pure read.  ALWAYS `NoMutation` — the
@@ -3187,6 +3282,20 @@ impl RefModel {
         .fetch_one(pool)
         .await
         .unwrap();
+        // 2026-12-21 — an outstanding ambiguous code request the fault window settled (a document
+        // accepted inside it lifts it) is settled for the model too; one that is still
+        // outstanding keeps the model's own symbols.
+        if self.pending_t112.is_some()
+            && prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+                pool,
+                &self.fn_id,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        {
+            self.pending_t112 = None;
+        }
 
         // B10 — re-derive the boundary-doc flags from the real ledger.  Without
         // this a crash+reboot over a session that already minted a DocType=9

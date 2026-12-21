@@ -103,11 +103,18 @@ impl CryptoProvider for AttachedCmsCrypto {
     }
 }
 
-/// Like `det_signing_ctx` (same test session and profile), but signing with [`AttachedCmsCrypto`].
+/// Like `det_signing_ctx` (same operator and profile), but signing with [`AttachedCmsCrypto`] —
+/// and with the committed test certificate in its session, so the register can sign its own
+/// question to the tax service (`build_fn_sign`): the replenish service asks the latest check
+/// after a lost answer (`offline_code_replenish::clear_ambiguity`, 2026-12-21).
 pub fn attached_signing_ctx() -> SigningContext {
     SigningContext {
         provider: Arc::new(AttachedCmsCrypto) as Arc<dyn CryptoProvider>,
-        session: SigningSession::new_for_test("operator-1".into(), [0u8; 32], vec![]),
+        session: SigningSession::new_for_test(
+            "operator-1".into(),
+            [7u8; 32],
+            TEST_CERT_DER.to_vec(),
+        ),
         profile: CmsProfile::Dstu4145WithGost34311Pb,
     }
 }

@@ -3407,6 +3407,88 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     }
 }
 
+/// 2026-12-21 — the simulated tax service as a code request meets it now that the replenish
+/// service ASKS after a lost answer (`offline_code_replenish::clear_ambiguity`). `lastChk` is the
+/// server's own latest check (`answer_last_chk_from_peer`) — what the settling of an outstanding
+/// ambiguity reads — except for the one question that follows a lost `AmbiguousUnasked` answer,
+/// which gets no answer. For `Ambiguous` the server has PROCESSED the request by the time it is
+/// asked: its tip and its latest check are the request (`converge_to` at ask time, the real hash
+/// of the content it received), so production's question finds it there. Every other call goes to
+/// the simulated server unchanged.
+struct CodeRequestServer {
+    inner: Arc<ScriptedDps>,
+    peer: Arc<PeerLedger>,
+    leaf: ReplenishLeaf,
+    /// The request's answer was lost (a transport error came back).
+    lost: std::sync::atomic::AtomicBool,
+    /// `sha256(request_xml)` of the last request the server received.
+    request_hash: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl prro::transports::dps::channel::DpsChannel for CodeRequestServer {
+    async fn send_chk(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.send_chk(envelope).await
+    }
+    async fn send_chk_observed(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> (
+        Result<CheckAck, DpsError>,
+        prro::transports::dps::raw_reply::RawSendObservation,
+    ) {
+        self.inner.send_chk_observed(envelope).await
+    }
+    async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        if self.leaf == ReplenishLeaf::AmbiguousUnasked && self.lost.load(Ordering::SeqCst) {
+            return Err(DpsError::Transport(
+                "fuzzer: the question after the lost answer got no answer either".into(),
+            ));
+        }
+        self.inner.last_chk(fn_sign).await
+    }
+    async fn ping(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.ping(envelope).await
+    }
+    async fn status_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::StatusSnapshot, DpsError> {
+        self.inner.status_rro(fn_sign).await
+    }
+    async fn info_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::RroInfo, DpsError> {
+        self.inner.info_rro(fn_sign).await
+    }
+    async fn ask_offline_codes(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<prro::transports::dps::dto::OfflineCodesResponse, DpsError> {
+        let hash = prro_crypto::cms::signed_data::extract_econtent(&envelope.check_sign)
+            .ok()
+            .map(|content| sha2::Sha256::digest(&content).to_vec());
+        *self.request_hash.lock().unwrap() = hash.clone();
+        let answer = self.inner.ask_offline_codes(envelope).await;
+        if matches!(answer, Err(DpsError::Transport(_))) {
+            self.lost.store(true, Ordering::SeqCst);
+            if self.leaf == ReplenishLeaf::Ambiguous {
+                if let Some(tip) = hash {
+                    self.peer.converge_to(Some(tip));
+                }
+            }
+        }
+        answer
+    }
+}
+
 /// T=112 offline-code replenish — drives the REAL `OfflineCodeReplenishService`.
 ///
 /// This op exists because bd `PRRO_GATE-hpc` gave the standalone replenish real production seed
@@ -3446,8 +3528,13 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
     // recognised the tip.
     let our_tip = ctx.read_seed().await;
     let tip_is_foreign = !ctx.peer_has_seen(our_tip.as_deref());
+    // 2026-12-21 — the replenish service asks the server's latest check (after a lost answer, and
+    // before a request while an earlier loss is outstanding): answered from the server's own ledger.
+    dps.answer_last_chk_from_peer();
     match leaf {
-        ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous if tip_is_foreign => {
+        ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous | ReplenishLeaf::AmbiguousUnasked
+            if tip_is_foreign =>
+        {
             let store = ctx.peer_tip_hex().unwrap_or_else(|| hex_lower(&[0u8; 32]));
             dps.push_ask_codes(Err(prro::transports::dps::error::DpsError::Server {
                 code: -12,
@@ -3470,7 +3557,7 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
         }
         // PHASE D (bd PRRO_GATE-2ds): the reply is lost in transport. Client-side indistinguishable
         // from any other failed replenish — the difference is entirely on the peer, below.
-        ReplenishLeaf::Ambiguous => {
+        ReplenishLeaf::Ambiguous | ReplenishLeaf::AmbiguousUnasked => {
             dps.push_ask_codes(Err(prro::transports::dps::error::DpsError::Transport(
                 "fuzzer: T=112 reply lost after DPS processed the request".into(),
             )))
@@ -3480,10 +3567,17 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
     // PHASE D peer mover below needs the concrete call log to tell a pre-wire refusal from a lost
     // reply.
     let spy = Arc::clone(&dps);
+    let server = Arc::new(CodeRequestServer {
+        inner: dps,
+        peer: Arc::clone(&ctx.peer),
+        leaf,
+        lost: std::sync::atomic::AtomicBool::new(false),
+        request_hash: std::sync::Mutex::new(None),
+    });
     let svc =
         prro::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService::new(
             ctx.app.clone(),
-            dps,
+            Arc::clone(&server) as Arc<dyn DpsChannel>,
             // A real attached CMS, so the tax service's `lastChk` can hand the request back with
             // readable content (the start's tip guard matches it by content).
             Arc::new(crate::attached_crypto::attached_signing_ctx()),
@@ -3552,16 +3646,39 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
             // reject did not — DPS refused and its tip holds. Nor did a `-12` on a foreign tip:
             // the live probe recorded that DPS refuses it WITHOUT moving (bd PRRO_GATE-h7b), and a
             // peer that re-based there would HEAL a fork reality leaves open.
-            let dps_processed_it =
-                matches!(leaf, ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous)
-                    && !tip_is_foreign;
-            if reached_dps && dps_processed_it {
-                ctx.peer_advance_without_us(
-                    ambiguous_replenish_tip(seq),
-                    "T=112 processed by DPS while our side persisted nothing — its chain re-based, \
-                     ours did not (bd PRRO_GATE-2ds for the lost reply; bd PRRO_GATE-2fr for the \
-                     post-wire fence refusal)",
-                );
+            let dps_processed_it = matches!(
+                leaf,
+                ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous | ReplenishLeaf::AmbiguousUnasked
+            ) && !tip_is_foreign;
+            let lost = server.lost.load(Ordering::SeqCst);
+            match leaf {
+                // 2026-12-21 — processed, and the question found it there: the server moved at ask
+                // time (`CodeRequestServer`) and production followed it. No fork.
+                ReplenishLeaf::Ambiguous if lost => {}
+                // Processed, the question unanswered: the server's chain re-based onto the real
+                // request (production can settle it later only against that real hash), ours did
+                // not — the former `Ambiguous`.
+                ReplenishLeaf::AmbiguousUnasked if lost && dps_processed_it => {
+                    let request = server
+                        .request_hash
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("the code request carries readable content");
+                    ctx.peer_advance_without_us(
+                        request,
+                        "T=112 processed by DPS, the reply AND the question after it lost — its \
+                         chain re-based, ours did not until it is settled (2026-12-21)",
+                    );
+                }
+                _ if reached_dps && dps_processed_it && !lost => {
+                    ctx.peer_advance_without_us(
+                        ambiguous_replenish_tip(seq),
+                        "T=112 processed by DPS while our side persisted nothing — its chain \
+                         re-based, ours did not (bd PRRO_GATE-2fr for the post-wire refusal)",
+                    );
+                }
+                _ => {}
             }
             RealOutcome::Refused(format!("{e:?}"))
         }
