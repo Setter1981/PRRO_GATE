@@ -477,6 +477,24 @@ impl Lane {
         drain_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.set_phase("held");
         held.tick(&gw.app, &gw.registry, fns).await;
+        // The online-convergence loop (interval 60 s, no back-off: due every round) — not in the
+        // design's list of a round's loops, added because production runs it: without it an online
+        // document left `SENT` by a lost `lastChk` after its acceptance never reaches `ACK`.
+        self.link.set_phase("convergence");
+        for fn_id in fns {
+            let Some(b) = gw.registry.get(fn_id) else {
+                continue;
+            };
+            let Ok(sign) = build_fn_sign(&b.sign_ctx.session, fn_id) else {
+                continue;
+            };
+            let view = RuntimeView {
+                dps: b.dps.as_ref(),
+                signing_ctx: &b.sign_ctx,
+                fn_sign: &sign,
+            };
+            let _ = gw.app.converge_online_for_fn(fn_id, &view).await;
+        }
         self.link.set_phase("idle");
     }
 }

@@ -51,7 +51,7 @@ fn harness(
     let config = ProptestConfig {
         cases: fuzz_cases(),
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(file))),
-        max_shrink_iters: 128,
+        max_shrink_iters: 48,
         ..ProptestConfig::default()
     };
     let mut runner = TestRunner::new(config);
