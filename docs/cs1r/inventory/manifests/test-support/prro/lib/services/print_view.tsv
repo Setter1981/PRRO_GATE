@@ -12,6 +12,7 @@ test-support	prro	prro	services::print_view::tests::an_unreadable_refusal_names_
 test-support	prro	prro	services::print_view::tests::error_codes_are_stable	false
 test-support	prro	prro	services::print_view::tests::every_header_field_is_the_documents_the_papers_or_on_the_list	false
 test-support	prro	prro	services::print_view::tests::payment_class_is_cash_only_for_code_zero	false
+test-support	prro	prro	services::print_view::tests::recorded_letters_are_the_only_source_of_a_document_that_has_them	false
 test-support	prro	prro	services::print_view::tests::signed_ts_parses_into_its_local_fields	false
 test-support	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their_wording_others_the_stored_rate	false
 test-support	prro	prro	services::print_view::tests::the_excise_guard_and_the_printed_levy_row_agree_on_every_rate	false

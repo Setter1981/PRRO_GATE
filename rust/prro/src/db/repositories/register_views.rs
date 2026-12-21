@@ -382,6 +382,8 @@ pub struct DocumentView {
     pub unsigned_xml_sha256: Option<Vec<u8>>,
     /// The Z report's number (`None` for every other kind).
     pub z_report_number: Option<i64>,
+    /// The header the document was issued under (`document_header_snapshots`, migration 056).
+    pub header_snapshot_id: Option<i64>,
 }
 
 type DocRow = (
@@ -400,6 +402,7 @@ type DocRow = (
     Option<String>,
     Option<Vec<u8>>,
     Option<i64>,
+    Option<i64>,
 );
 
 fn doc_select() -> String {
@@ -408,7 +411,7 @@ fn doc_select() -> String {
                 NULLIF(fd.server_fiscal_no, ''), {OFFLINE_CODE_SQL}, \
                 fd.offline_fiscal_no IS NOT NULL, fd.payload_json, \
                 fd.signing_config_snapshot_id, fd.shift_id, fd.signed_by_cashier_id, \
-                fd.unsigned_xml_sha256, fd.z_report_number \
+                fd.unsigned_xml_sha256, fd.z_report_number, fd.header_snapshot_id \
          FROM fiscal_documents fd"
     )
 }
@@ -430,6 +433,7 @@ fn doc_from_row(r: DocRow) -> Option<DocumentView> {
         signed_by_cashier_id: r.12,
         unsigned_xml_sha256: r.13,
         z_report_number: r.14,
+        header_snapshot_id: r.15,
     })
 }
 

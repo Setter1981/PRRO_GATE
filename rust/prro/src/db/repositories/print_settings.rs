@@ -3,9 +3,10 @@
 //! block, the footer text.
 //!
 //! Read by [`get`] only, which answers the defaults when the register has no row (the print page
-//! works before anyone opens the settings): `services::print_view::register_print` (THE register
-//! profile of every printed form — the admin print page and the print block alike) and the admin
-//! UI. Written by [`upsert`] only, inside the caller's `BEGIN IMMEDIATE` transaction (the admin
+//! works before anyone opens the settings): `services::print_view`'s one profile mapping (THE
+//! register profile of every printed form — the admin print page and the print block alike; a
+//! stored document under its own header, `document_register_print`, an X / period report under
+//! today's, `register_print`) and the admin UI. Written by [`upsert`] only, inside the caller's `BEGIN IMMEDIATE` transaction (the admin
 //! settings page, with its audit row).
 
 use prro_print::{Paper, RegisterProfile};

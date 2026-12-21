@@ -201,6 +201,17 @@ pub enum Violation {
     /// and scope (only a `SOLD` mark is admitted over another). (`RELEASED` / `SEEDED` marks
     /// naming no document is the table's own CHECK.)
     ExciseMarkMismatch { mark_id: i64, what: String },
+    /// HS-1 (the header snapshot, migration 056) — a document that names no header snapshot
+    /// (`header_snapshot_id` NULL): the place that minted it did not pin the header it was
+    /// issued under. Reported by [`documents_without_header_snapshot`], NOT by [`scan`] (see
+    /// there why).
+    DocumentWithoutHeaderSnapshot { document_id_hex: String },
+    /// HS-2 — a document whose header snapshot is not one of ITS register's: another register's,
+    /// or a row that does not exist.
+    HeaderSnapshotNotOfItsRegister {
+        document_id_hex: String,
+        what: String,
+    },
 }
 
 fn hex32_opt(b: &Option<Vec<u8>>) -> String {
@@ -739,7 +750,48 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
 
     excise_stamp_ledger(pool, &mut out).await?;
 
+    // HS-2 (migration 056). A document's header snapshot is one of its own register's.
+    let foreign_header: Vec<(String, String)> = sqlx::query_as(
+        "SELECT lower(hex(fd.document_id)), \
+                CASE WHEN s.id IS NULL \
+                     THEN 'header snapshot ' || fd.header_snapshot_id || ' does not exist' \
+                     ELSE 'header snapshot ' || s.id || ' is of register ' || s.fn END \
+         FROM fiscal_documents fd \
+         LEFT JOIN document_header_snapshots s ON s.id = fd.header_snapshot_id \
+         WHERE fd.header_snapshot_id IS NOT NULL \
+           AND (s.id IS NULL OR s.fn <> fd.fiscal_number)",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (document_id_hex, what) in foreign_header {
+        out.push(Violation::HeaderSnapshotNotOfItsRegister {
+            document_id_hex,
+            what,
+        });
+    }
+
     Ok(out)
+}
+
+/// HS-1 (migration 056) — every document names the header it was issued under: the documents
+/// with `header_snapshot_id` NULL ([`Violation::DocumentWithoutHeaderSnapshot`]); empty = clean.
+///
+/// Its own call, not part of [`scan`]: the scan's own tests and other frozen tests (the CS-1
+/// provenance set, `docs/cs1r/`) build synthetic ledgers by raw `INSERT` without a header and
+/// assert that [`scan`] finds nothing, so HS-1 inside it would fail them while proving nothing
+/// about production. It runs where every document is minted by the production write path: the
+/// invariant fuzzer's oracle (`check_mirrors`) and the header snapshot's own tests.
+pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE header_snapshot_id IS NULL ORDER BY fiscal_number, lnd",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(document_id_hex,)| Violation::DocumentWithoutHeaderSnapshot { document_id_hex })
+        .collect())
 }
 
 /// ES-1 / ES-2 — the excise stamp ledger (`excise_stamp_marks`, migration 055) against the
