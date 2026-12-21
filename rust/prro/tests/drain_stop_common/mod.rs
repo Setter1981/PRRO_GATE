@@ -54,8 +54,7 @@ pub const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
 pub const CLPD: &str = "CLOSING_LOCAL_PENDING_DRAIN";
 pub const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 
-pub const NO_GOODS: &str =
-    r#"{"direction":"SALE","totals":{"sale_kopecks":0,"return_kopecks":0}}"#;
+pub const NO_GOODS: &str = r#"{"direction":"SALE","totals":{"sale_kopecks":0,"return_kopecks":0}}"#;
 pub const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":1500,"return_kopecks":0}}"#;
 
 // ─── the tax service ──────────────────────────────────────────────────────────

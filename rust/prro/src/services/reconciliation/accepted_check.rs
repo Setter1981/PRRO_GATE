@@ -25,6 +25,7 @@
 
 use sqlx::SqlitePool;
 
+use crate::app::BootError;
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -32,7 +33,6 @@ use crate::db::repositories::delivery_reservation::ReservationId;
 use crate::services::offline_sync::kvt2_confirm::{
     self, Kvt2ConfirmOutcome, Kvt2ConfirmSource, Kvt2ConfirmStructuralReason,
 };
-use crate::app::BootError;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;

@@ -62,7 +62,10 @@ async fn a_wrong_number_after_a_definite_refusal_is_refused_then_the_right_one_r
     let said = wrong.stderr.join("\n");
     assert!(said.contains("ACCEPTED_NOT_CONFIRMED"), "{said}");
     assert!(said.contains("\"DPS-TYPO-1\""), "the typed number: {said}");
-    assert!(said.contains(&shown), "the tax service's last document: {said}");
+    assert!(
+        said.contains(&shown),
+        "the tax service's last document: {said}"
+    );
     assert_eq!(ledger(pool).await, before, "nothing changed");
     assert_eq!(
         audit_since(pool, mark).await,
@@ -112,7 +115,11 @@ async fn after_a_lost_answer_a_wrong_number_is_refused_and_the_taken_one_accepte
     link_back(&g).await;
     g.tax.lose_answer_in(1); // the BEGIN, the first sale ← taken, its answer lost
     stop(&g).await;
-    assert_eq!(row_state(pool, shift).await, "OPENED", "fixture: no escalation");
+    assert_eq!(
+        row_state(pool, shift).await,
+        "OPENED",
+        "fixture: no escalation"
+    );
     let taken = g.tax.last_id.lock().unwrap().clone().expect("taken");
     let channel = open_channel(&g, runner(&g)).await;
     let rid = pending_reservation_hex(pool).await;
@@ -171,7 +178,10 @@ async fn when_the_tax_service_cannot_be_asked_the_ruling_waits() {
 
     g.tax.last_chk_down(false);
     let later = rule(&g, &rid, &id).await;
-    assert_eq!(later.exit_code, 0, "the link back, the ruling passes: {later:?}");
+    assert_eq!(
+        later.exit_code, 0,
+        "the link back, the ruling passes: {later:?}"
+    );
     channel.close().await;
 }
 
