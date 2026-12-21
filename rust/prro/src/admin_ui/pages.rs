@@ -790,7 +790,11 @@ fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -
     out.push_str("</dl>");
     // Shifts closed offline whose Z the tax service has not received yet, after which the next
     // shift was opened (design "a new shift during a long outage") — only when there are any.
-    out.push_str(&detached_shifts_line(s.detached_shifts, "<p class=\"sub\">", "</p>"));
+    out.push_str(&detached_shifts_line(
+        s.detached_shifts,
+        "<p class=\"sub\">",
+        "</p>",
+    ));
     out.push_str(&attention_html(v, s));
     out.push_str("</section>");
     out

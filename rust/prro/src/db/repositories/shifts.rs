@@ -504,7 +504,8 @@ where
 /// The order in which a register's not-closed rows `s` are taken when ONE of them must name the
 /// register's shift ([`unclosed_shift_state_for_fn`]): the current shift first, then the newest.
 /// Total — `rowid` is unique.
-pub const UNCLOSED_SHIFT_ORDER: &str = "(s.shift_id IS (SELECT n.current_shift_id FROM node_state n \
+pub const UNCLOSED_SHIFT_ORDER: &str =
+    "(s.shift_id IS (SELECT n.current_shift_id FROM node_state n \
      WHERE n.fiscal_number = s.fiscal_number)) DESC, s.rowid DESC";
 
 /// W5 — same as [`get`] but takes `&mut WriteTxConn<'_>` so stage 1

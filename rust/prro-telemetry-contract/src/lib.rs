@@ -746,7 +746,11 @@ mod tests {
         }
         let read: RegisterBefore = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            (read.ordinal, read.shift_state.as_str(), read.free_offline_codes),
+            (
+                read.ordinal,
+                read.shift_state.as_str(),
+                read.free_offline_codes
+            ),
             (1, "OPENED_LOCAL_PENDING_DRAIN", 5)
         );
 

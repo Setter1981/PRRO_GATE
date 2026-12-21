@@ -99,7 +99,10 @@ pub struct DetachedShifts {
 }
 
 /// Read the detached shifts of `fiscal_number`.
-pub async fn detached_shifts(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<DetachedShifts> {
+pub async fn detached_shifts(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<DetachedShifts> {
     let rows = crate::db::repositories::shifts::detached_for_fn(pool, fiscal_number).await?;
     let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     Ok(DetachedShifts {

@@ -546,7 +546,11 @@ async fn two_shifts(g: &Gateway) -> (ShiftId, ShiftId) {
     let second = current(pool).await;
     issue(g, CASHIER_B, "SELL", "b-sell-2", CASH_SALE).await;
     assert_ne!(first, second);
-    assert_eq!(detached(pool).await, vec![first], "fixture: shift 1 detached");
+    assert_eq!(
+        detached(pool).await,
+        vec![first],
+        "fixture: shift 1 detached"
+    );
     assert_eq!(
         projection(pool).await,
         (OLPD.to_string(), Some(second)),
@@ -813,15 +817,9 @@ async fn the_opener_of_a_detached_shift_in_manual_reconciliation_still_has_a_shi
         .await
         .unwrap());
     assert!(cashier_keys::register_shift_open(pool, FN).await.unwrap());
-    let removed = cashier_keys::remove_cashier(
-        pool,
-        g.app.db_secure(),
-        FN,
-        CASHIER_A,
-        Lease::Held,
-        None,
-    )
-    .await;
+    let removed =
+        cashier_keys::remove_cashier(pool, g.app.db_secure(), FN, CASHIER_A, Lease::Held, None)
+            .await;
     assert!(
         matches!(
             removed,
@@ -1053,7 +1051,10 @@ async fn the_update_ledger_lists_a_register_with_a_detached_shift_once() {
         prro::update::manifest::Urgency::Normal,
         &Snapshot::of(0, 0, ledger),
     );
-    assert_eq!(decision, Decision::WaitForShiftsToClose(vec![FN.to_string()]));
+    assert_eq!(
+        decision,
+        Decision::WaitForShiftsToClose(vec![FN.to_string()])
+    );
     assert_eq!(
         decision.reason().as_deref(),
         Some(format!("a normal update waits for every shift to close; open on: {FN}").as_str())
@@ -1218,7 +1219,10 @@ fn status_json(s: &prro::runtime::ingress::dto::StatusResponse) -> serde_json::V
     serde_json::to_value(s).unwrap()
 }
 
-async fn status_of(pool: &SqlitePool, fiscal_number: &str) -> prro::runtime::ingress::dto::StatusResponse {
+async fn status_of(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> prro::runtime::ingress::dto::StatusResponse {
     prro::runtime::ingress::server::build_status_at(
         pool,
         fiscal_number,
@@ -1290,7 +1294,12 @@ async fn the_status_of_a_register_without_a_detached_shift_is_unchanged() {
     assert_eq!(s.detached_shifts, 0);
     let text = serde_json::to_string(&s).unwrap();
     assert!(!text.contains("detached_shifts"), "{text}");
-    let mut keys: Vec<String> = status_json(&s).as_object().unwrap().keys().cloned().collect();
+    let mut keys: Vec<String> = status_json(&s)
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     keys.sort();
     let mut expected = vec![
         "schema_version",
@@ -1394,6 +1403,11 @@ async fn the_admin_pages_show_the_detached_shift_line_only_when_there_is_one() {
     for path in &pages {
         let r = send(&stand.router, get(path, Some(&cookie))).await;
         assert_eq!(r.status.as_u16(), 200, "{path}: {}", r.body);
-        assert_eq!(r.body.matches(DETACHED_LINE).count(), 1, "{path}: {}", r.body);
+        assert_eq!(
+            r.body.matches(DETACHED_LINE).count(),
+            1,
+            "{path}: {}",
+            r.body
+        );
     }
 }
