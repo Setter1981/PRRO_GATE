@@ -223,6 +223,65 @@ pub enum RealOutcome {
     },
 }
 
+// ─── The case's clock (PRRO_GATE-91b) ───────────────────────────────────────
+
+/// The clock's start: the fixtures' business time (the model keeps its own copy,
+/// `time_model::CLOCK_START`; the harness asserts the two agree).
+pub const CLOCK_START: &str = "2026-06-09T12:00:00Z";
+
+/// The ONE clock of a case: a [`FixedClock`](prro::services::time_budget::FixedClock) behind a
+/// lock, shared by every register of the case (a sibling ctx clones the `Arc`) and moved only by
+/// [`Op::AdvanceClock`]. Every gate, drain, go-offline and automatic Z of the case reads it —
+/// deterministic, never the wall clock.
+#[derive(Debug)]
+pub struct FuzzClock(std::sync::Mutex<prro::services::time_budget::FixedClock>);
+
+impl FuzzClock {
+    fn start() -> Self {
+        Self(std::sync::Mutex::new(
+            prro::services::time_budget::FixedClock::from_rfc3339(CLOCK_START),
+        ))
+    }
+
+    /// The clock moves on by `seconds`.
+    pub fn advance(&self, seconds: i64) {
+        let mut clock = self.0.lock().unwrap();
+        *clock = clock.advance(seconds);
+    }
+}
+
+impl prro::services::time_budget::Clock for FuzzClock {
+    fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+        prro::services::time_budget::Clock::now_utc(&*self.0.lock().unwrap())
+    }
+}
+
+/// The time limits of a case as production configures them: the toggles and the lifted limits
+/// of an `[offline]` config (`OfflineCfg::enforcement_toggles` / `lifted_limits`) for the case's
+/// emergency regime — limits ON unless the regime lifts the 36 h / 168 h ones.
+#[derive(Debug, Clone, Copy)]
+pub struct FuzzLimits {
+    pub toggles: prro::services::time_budget::EnforcementToggles,
+    pub lifted: prro::services::offline_regime::LiftedLimits,
+}
+
+impl FuzzLimits {
+    /// From the case's regime, through production's own config reading.
+    pub fn of(lifted: crate::time_model::Lifted) -> Self {
+        let cfg = prro::config::OfflineCfg {
+            emergency_regime: lifted.session_36h && lifted.month_168h,
+            enforce_offline_session_36h: (lifted.session_36h && !lifted.month_168h)
+                .then_some(false),
+            enforce_offline_month_168h: (lifted.month_168h && !lifted.session_36h).then_some(false),
+            ..prro::config::OfflineCfg::default()
+        };
+        Self {
+            toggles: cfg.enforcement_toggles(),
+            lifted: cfg.lifted_limits(),
+        }
+    }
+}
+
 // ─── Race state threaded through `run_op` ───────────────────────────────────
 
 /// Per-`fiscal_number` interpreter state.  Holds the live pools, the signing
@@ -290,6 +349,11 @@ pub struct FuzzCtx {
     /// BEGIN is signed with the shift opener's key (`inline::begin_signer`). `None` for every
     /// other lane: the no-policy gate, unchanged.
     register_keys: Option<Arc<prro::runtime::bindings::BindingsRegistry>>,
+    /// PRRO_GATE-91b — the case's ONE clock (shared with every sibling register).
+    clock: Arc<FuzzClock>,
+    /// PRRO_GATE-91b — the case's time limits (limits ON; the emergency regime lifts the
+    /// offline ones), shared with every sibling register.
+    limits: FuzzLimits,
 }
 
 impl FuzzCtx {
@@ -326,6 +390,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
+            clock: Arc::new(FuzzClock::start()),
+            limits: FuzzLimits::of(crate::time_model::Lifted::default()),
         }
     }
 
@@ -368,6 +434,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
+            clock: Arc::clone(&self.clock),
+            limits: self.limits,
         }
     }
 
@@ -409,6 +477,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
+            clock: Arc::clone(&self.clock),
+            limits: self.limits,
         }
     }
 
@@ -447,6 +517,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
+            clock: Arc::clone(&self.clock),
+            limits: self.limits,
         }
     }
 
@@ -490,14 +562,58 @@ impl FuzzCtx {
         self.register_keys = Some(keys);
     }
 
-    /// The write-path gate every `inline::run` of this ctx gets: the no-policy gate, with the
-    /// register's loaded keys when the reality lane handed them over.
-    fn budget_gate(&self) -> prro::services::time_budget::TimeBudgetGate<'_> {
-        let gate = prro::services::time_budget::system_gate();
+    /// The write-path gate every `inline::run` of this ctx gets, as production builds it
+    /// (`inline_binding.rs`): the case's clock, the toggles and the lifted limits of the case's
+    /// `[offline]` config (limits ON) — and the register's loaded keys when the reality lane
+    /// handed them over. No automatic entry (the fuzzer drives the mode itself).
+    pub fn budget_gate(&self) -> prro::services::time_budget::TimeBudgetGate<'_> {
+        let gate = prro::services::time_budget::TimeBudgetGate::new(
+            self.clock.as_ref(),
+            self.limits.toggles,
+        )
+        .with_lifted_limits(self.limits.lifted);
         match self.register_keys.as_ref().and_then(|r| r.get(&self.fn_id)) {
             Some(keys) => gate.with_register_keys(keys),
             None => gate,
         }
+    }
+
+    /// PRRO_GATE-91b — the case's clock.
+    pub fn clock(&self) -> &FuzzClock {
+        &self.clock
+    }
+
+    /// The case's clock as a handle of its own (for a gate that must not borrow the ctx).
+    pub fn clock_handle(&self) -> Arc<FuzzClock> {
+        Arc::clone(&self.clock)
+    }
+
+    /// The case's time limits.
+    pub fn limits(&self) -> FuzzLimits {
+        self.limits
+    }
+
+    /// PRRO_GATE-91b — the clock moves on (every register of the case shares it).
+    pub fn advance_clock(&self, seconds: i64) {
+        self.clock.advance(seconds);
+    }
+
+    /// PRRO_GATE-91b — the case's emergency regime (set before the first op, on the primary; a
+    /// sibling made after it shares it).
+    pub fn set_lifted(&mut self, lifted: crate::time_model::Lifted) {
+        self.limits = FuzzLimits::of(lifted);
+    }
+
+    /// The clock's now as every inbox row of the case carries it (`business_ts`), in the
+    /// fixtures' `...Z` form.
+    pub fn now_ts(&self) -> String {
+        prro::services::time_budget::Clock::now_utc(self.clock.as_ref())
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    /// The operation type of the row a `DuplicateIdemKey` replays (the last issued one).
+    pub fn last_row_operation_type(&self) -> Option<String> {
+        self.last_row.as_ref().map(|r| r.operation_type.clone())
     }
 
     /// Fixture variant used by the cleanup test: keep all DB tempdirs under a
@@ -528,6 +644,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
+            clock: Arc::new(FuzzClock::start()),
+            limits: FuzzLimits::of(crate::time_model::Lifted::default()),
         }
     }
 
@@ -558,6 +676,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
+            clock: Arc::new(FuzzClock::start()),
+            limits: FuzzLimits::of(crate::time_model::Lifted::default()),
         }
     }
 
@@ -594,6 +714,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
+            clock: Arc::new(FuzzClock::start()),
+            limits: FuzzLimits::of(crate::time_model::Lifted::default()),
         }
     }
 
@@ -628,6 +750,8 @@ impl FuzzCtx {
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
+            clock: Arc::new(FuzzClock::start()),
+            limits: FuzzLimits::of(crate::time_model::Lifted::default()),
         }
     }
 
@@ -785,7 +909,15 @@ impl FuzzCtx {
     /// key, so a multi-FN pin can hand the SAME key to two FNs and assert the namespacing.
     /// Identical to the generated `OnlineSell` arm in every other respect.
     pub async fn run_sell_with_idem(&mut self, idem: &str, script: &DpsScript) -> RealOutcome {
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, idem, "SELL").await;
+        let row = seed_inbox_keyed(
+            &self.pool,
+            &self.fn_id,
+            &self.cashier,
+            idem,
+            "SELL",
+            &self.now_ts(),
+        )
+        .await;
         let dps = self.new_dps();
         load_script(&dps, script);
         let guard = self.gate.clone().lock_owned().await;
@@ -822,7 +954,15 @@ impl FuzzCtx {
         block: tokio::sync::oneshot::Receiver<()>,
     ) -> RealOutcome {
         let idem = self.next_idem();
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await;
+        let row = seed_inbox_keyed(
+            &self.pool,
+            &self.fn_id,
+            &self.cashier,
+            &idem,
+            "SELL",
+            &self.now_ts(),
+        )
+        .await;
         let dps = self.new_dps();
         load_script(&dps, &DpsScript::ack_path());
         dps.hang_send(reached, block);
@@ -974,9 +1114,18 @@ impl FuzzCtx {
     /// `SELL_PAYLOAD` (through `seed_inbox_keyed`, as before the basket existed) for
     /// [`Basket::Plain`].
     async fn seed_inbox_check(&self, idem: &str, operation_type: &str) -> InboxRow {
+        let now = self.now_ts();
         match self.basket {
             Basket::Plain => {
-                seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, idem, operation_type).await
+                seed_inbox_keyed(
+                    &self.pool,
+                    &self.fn_id,
+                    &self.cashier,
+                    idem,
+                    operation_type,
+                    &now,
+                )
+                .await
             }
             basket => {
                 seed_inbox_keyed_payload(
@@ -987,6 +1136,7 @@ impl FuzzCtx {
                     operation_type,
                     basket_payload(basket),
                     Some(TOTAL_KOP),
+                    &now,
                 )
                 .await
             }
@@ -1043,6 +1193,7 @@ impl FuzzCtx {
             operation_type,
             TAXABLE_PAYLOAD,
             Some(TOTAL_KOP),
+            &self.now_ts(),
         )
         .await
     }
@@ -1097,6 +1248,7 @@ impl FuzzCtx {
             "SHIFT_OPEN",
             SHIFT_OPEN_PAYLOAD,
             None,
+            &self.now_ts(),
         )
         .await
     }
@@ -1113,6 +1265,7 @@ impl FuzzCtx {
             "Z_REPORT",
             Z_WIRE_INTENT,
             None,
+            &self.now_ts(),
         )
         .await
     }
@@ -1130,6 +1283,7 @@ impl FuzzCtx {
             "SERVICE_IN",
             SERVICE_IN_PAYLOAD,
             None, // no total_sum_kop for service-io (not a SELL/RETURN)
+            &self.now_ts(),
         )
         .await
     }
@@ -1146,6 +1300,7 @@ impl FuzzCtx {
             "SERVICE_OUT",
             SERVICE_OUT_PAYLOAD,
             None,
+            &self.now_ts(),
         )
         .await
     }
@@ -1162,6 +1317,7 @@ impl FuzzCtx {
             "CASH_ADVANCE_EPZ",
             EPZ_PAYLOAD,
             None,
+            &self.now_ts(),
         )
         .await
     }
@@ -1947,6 +2103,66 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
             ctx.set_basket(*basket).await;
             RealOutcome::Refused(format!("basket {basket:?}: no request, nothing minted"))
         }
+        // PRRO_GATE-91b — the clock moves; no request reaches the gateway.
+        Op::AdvanceClock(seconds) => {
+            ctx.advance_clock(*seconds);
+            RealOutcome::Refused(format!(
+                "clock advanced {seconds} s: no request, nothing minted"
+            ))
+        }
+        Op::AutoZTick => auto_z_tick(ctx).await,
+    }
+}
+
+/// PRRO_GATE-91b — the automatic Z's tick for the register: production's own entry
+/// (`App::auto_z_close_over_limit_for_fn`, the supervisor's per-register call) with the case's
+/// clock, over the register's tax-service stub answering the clean link (`[Ack, Ack]`). A due
+/// shift (open, at or past 24 h) gets its Z through the write path, online or offline by the
+/// node's mode — reported like the Z ops (`Recovered` when its session's BEGIN was interposed);
+/// anything else is reported as a refusal naming production's outcome (`NotDue`, `Escalated`).
+async fn auto_z_tick(ctx: &mut FuzzCtx) -> RealOutcome {
+    use prro::services::write_path::AutoZOutcome;
+    let shift: Option<Vec<u8>> = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT current_shift_id FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(ctx.fn_id.as_str())
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap()
+    .flatten();
+    let begin_before = begin_doc_count(ctx).await;
+    let dps = ctx.new_dps();
+    load_script(&dps, &DpsScript::ack_path());
+    let clock = Arc::clone(&ctx.clock);
+    let outcome = {
+        let view = ctx.view(&dps);
+        ctx.app
+            .auto_z_close_over_limit_for_fn(&ctx.fn_id, clock.as_ref(), &view)
+            .await
+    };
+    match outcome {
+        Ok(AutoZOutcome::Issued | AutoZOutcome::ScheduledIssued) => {
+            if begin_doc_count(ctx).await > begin_before {
+                return RealOutcome::Recovered {
+                    branch: "b10_lazy_begin_interposed".into(),
+                };
+            }
+            // The auto-Z's own deterministic request id: `sha256("autoz-<fn>-<shift hex>")[..16]`
+            // (`auto_z.rs`), mirrored here to read its document back.
+            let shift_hex: String = shift
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let key = format!("autoz-{}-{shift_hex}", ctx.fn_id);
+            let digest = Sha256::digest(key.as_bytes());
+            let mut rid = [0u8; 16];
+            rid.copy_from_slice(&digest[..16]);
+            RealOutcome::Doc(ctx.observe_doc_by_request_id(&rid).await)
+        }
+        Ok(other) => RealOutcome::Refused(format!("auto-Z: {other:?}")),
+        Err(e) => RealOutcome::Refused(format!("auto-Z: {e:#}")),
     }
 }
 
@@ -2825,6 +3041,7 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
         "SELL",
         &converted.payload_json,
         Some(total_sale_kop),
+        &ctx.now_ts(),
     )
     .await;
     let dps = ctx.new_dps();
@@ -2947,6 +3164,7 @@ async fn paid_receipt(
         command_type,
         &converted.payload_json,
         Some(declared_kop),
+        &ctx.now_ts(),
     )
     .await;
     let dps = ctx.new_dps();
@@ -3623,7 +3841,9 @@ async fn go_online(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
 
     let guard = drain_test_guard();
     let view = ctx.view(&dps);
-    let drain = backlog_drain::drain(&guard, &ctx.pool, &view, &ctx.fn_id).await;
+    let drain =
+        backlog_drain::drain_with_clock(&guard, &ctx.pool, &view, &ctx.fn_id, ctx.clock.as_ref())
+            .await;
     RealOutcome::Recovered {
         branch: format!(
             "tick={tick:?} drain={}",
@@ -3647,7 +3867,9 @@ async fn drain_op(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     load_drain_script(&dps, script, backlog); // one send/last per cohort doc
     let guard = drain_test_guard();
     let view = ctx.view(&dps);
-    match backlog_drain::drain(&guard, &ctx.pool, &view, &ctx.fn_id).await {
+    match backlog_drain::drain_with_clock(&guard, &ctx.pool, &view, &ctx.fn_id, ctx.clock.as_ref())
+        .await
+    {
         Ok(s) => RealOutcome::Recovered {
             branch: format!(
                 "drain ok(backlog={},acked={})",
@@ -3681,7 +3903,9 @@ pub async fn settle_drain_tick(ctx: &mut FuzzCtx) -> RealOutcome {
     }
     let guard = drain_test_guard();
     let view = ctx.view(&dps);
-    match backlog_drain::drain(&guard, &ctx.pool, &view, &ctx.fn_id).await {
+    match backlog_drain::drain_with_clock(&guard, &ctx.pool, &view, &ctx.fn_id, ctx.clock.as_ref())
+        .await
+    {
         Ok(s) => RealOutcome::Recovered {
             branch: format!(
                 "settle_drain ok(backlog={},acked={})",
@@ -4241,6 +4465,7 @@ async fn seed_inbox_keyed(
     cashier: &str,
     idem: &str,
     operation_type: &str,
+    business_ts: &str,
 ) -> InboxRow {
     seed_inbox_keyed_payload(
         pool,
@@ -4250,10 +4475,15 @@ async fn seed_inbox_keyed(
         operation_type,
         SELL_PAYLOAD,
         Some(TOTAL_KOP),
+        business_ts,
     )
     .await
 }
 
+/// PRRO_GATE-91b — `business_ts` (and `received_at`) is the case's clock's now
+/// ([`FuzzCtx::now_ts`]): the SHIFT_OPEN's anchors the 24 h limit, a receipt's places it in a
+/// gap between offline sessions.
+#[allow(clippy::too_many_arguments)]
 async fn seed_inbox_keyed_payload(
     pool: &SqlitePool,
     fn_id: &str,
@@ -4262,6 +4492,7 @@ async fn seed_inbox_keyed_payload(
     operation_type: &str,
     payload_json: &str,
     total_sum_kop: Option<i64>,
+    business_ts: &str,
 ) -> InboxRow {
     let req_id = RequestId::new();
     let request_id: [u8; 16] = *req_id.as_bytes();
@@ -4279,7 +4510,7 @@ async fn seed_inbox_keyed_payload(
             correlation_id: None,
             signed_by_cashier_id: Some(cashier.into()),
             driver_id: Some(DRIVER.into()),
-            business_ts: Some("2026-06-09T12:00:00Z".into()),
+            business_ts: Some(business_ts.into()),
             total_sum_kop,
         },
     )
@@ -4295,10 +4526,10 @@ async fn seed_inbox_keyed_payload(
         payload_json: payload_json.into(),
         payload_sha256_canonical,
         correlation_id: None,
-        received_at: "2026-06-09T12:00:00Z".into(),
+        received_at: business_ts.into(),
         signed_by_cashier_id: Some(cashier.into()),
         driver_id: Some(DRIVER.into()),
-        business_ts: Some("2026-06-09T12:00:00Z".into()),
+        business_ts: Some(business_ts.into()),
         total_sum_kop,
     }
 }

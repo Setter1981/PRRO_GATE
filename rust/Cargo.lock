@@ -2026,6 +2026,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "print-contract",
+ "qrcode",
  "reqwest",
  "serde",
  "serde_json",

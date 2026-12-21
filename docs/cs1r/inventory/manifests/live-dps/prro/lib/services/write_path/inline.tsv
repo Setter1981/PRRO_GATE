@@ -17,4 +17,5 @@ live-dps	prro	prro	services::write_path::inline::tests::terminal_sent_is_in_flig
 live-dps	prro	prro	services::write_path::inline::tests::terminalise_aborts_sell_on_olpd_shift_without_escalation	false
 live-dps	prro	prro	services::write_path::inline::tests::terminalise_aborts_shift_open_and_escalates_olpd_orphan_to_rmr	false
 live-dps	prro	prro	services::write_path::inline::tests::terminalise_aborts_z_report_and_escalates_clpd_orphan_to_rmr	false
+live-dps	prro	prro	services::write_path::inline::tests::the_begins_time_without_a_session_time_is_the_gate_clocks	false
 live-dps	prro	prro	services::write_path::inline::tests::transport_error_returns_hold	false

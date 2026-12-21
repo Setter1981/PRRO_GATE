@@ -26,11 +26,34 @@
 //!
 //! How the service reaches a printer is its **method** ([`Method`]): `escpos_tcp` (a network
 //! printer), `file` (a folder, for tests), `windows_raw` (a printer of the Windows print system,
-//! by its Windows name: the same ESC/POS bytes go through its print queue as they are). The
-//! caller never sees the difference: the same job, the same answers. A method the service's build
-//! does not have is refused when the service starts (`windows_raw` works only on Windows);
-//! `windows_driver` (the printer's Windows driver draws the page) is named here and not in this
-//! version.
+//! by its Windows name: the same ESC/POS bytes go through its print queue as they are),
+//! `windows_driver` (a printer of the Windows print system whose Windows driver draws the page:
+//! the service draws the job's text and QR codes on the driver's page — any printer with a
+//! Windows driver, whatever its command language). The caller never sees the difference: the
+//! same job, the same answers. A method the service's build does not have is refused when the
+//! service starts (`windows_raw` and `windows_driver` work only on Windows).
+//!
+//! ## `windows_driver`: the driver draws the page
+//!
+//! The job is laid out on the same character grid as for the other methods (same wrapping,
+//! same pairs, same rules); the service asks the driver for its printable width and resolution
+//! and chooses the character cell so that exactly the printer's `chars_per_line` fit it (a cell
+//! twice as high as it is wide), draws each line in a monospace font with every character in its
+//! own cell, bold and double sizes included, rules as lines across the grid, and QR codes as
+//! whole-pixel squares (its own encoding, error correction M, the text's UTF-8 bytes). It asks
+//! the driver for a page as long as the job; a driver that keeps its own page length gets the
+//! job on as many pages as it takes — never a line cut through, none lost or printed twice — and
+//! the answer says how many (`pages`). No dialog is ever shown, the system's default printer is
+//! never used or changed, and a printer whose port would ask for a file name is refused.
+//!
+//! Differences from the methods that send printer commands: text is not limited to a code page
+//! (control characters and characters beyond U+FFFF are still refused, `char_not_in_code_page`);
+//! `qr` is always available; `cut` and `drawer` are the driver's business (its own "cut at the
+//! end of the document" setting) and are reported in `skipped`; the capabilities show
+//! `"code_page": "unicode"`, `"code_page_number": 0`. The printer's state carries what the
+//! driver said of its page and the font Windows gave ([`DriverPage`]). A QR code that turns out
+//! too big for the driver's page at print time (the page was narrower than at acceptance) fails
+//! the job with `bad_item`.
 //!
 //! A printer may also be described right in the request ([`PrinterRef::Inline`]) — only when the
 //! service's settings allow it (`allow_inline_printer = true`, off by default); otherwise such a
@@ -67,9 +90,9 @@
 //!
 //! `GET /v1/system/printers` lists the printers the operating system knows (on Windows: its local
 //! printers and the printer connections of the user the service runs as), so that a setup page
-//! can offer "choose the printer" for a `windows_raw` entry: each with its `name` (what goes into
-//! the settings' `printer = "…"`), its `driver`, its `port` and whether it is the system's
-//! `default`. On a build without such a list the answer is `{"supported": false, "printers": []}`.
+//! can offer "choose the printer" for a `windows_raw` or `windows_driver` entry: each with its
+//! `name` (what goes into the settings' `printer = "…"`), its `driver`, its `port` and whether it
+//! is the system's `default`. On a build without such a list the answer is `{"supported": false, "printers": []}`.
 //! The wait is bounded like every route (`?wait_ms=`, clamped to the service's maximum); a list
 //! that did not come in time is an [`ErrorAnswer`] `device_timeout`, a print system that did not
 //! answer one `device_connect`.
@@ -104,11 +127,15 @@
 //!   a repeated `job_id` in `queue` mode, `printed` is the hand-over itself. The document name the
 //!   Windows queue shows is the job's `job_id` (never its text), so a person looking at the queue
 //!   can tell jobs apart.
+//! * `windows_driver` — the same as `windows_raw`: the Windows print queue took the whole drawn
+//!   document (`EndDoc` succeeded), and in `wait` mode the job is then watched in the queue the
+//!   same way. The answer also says how many pages the drawing took (`pages`).
 //!
 //! A `failed` job is **not** retried by the service. To print again, send a new request. For
-//! `windows_raw`, a `device_timeout` means the service stopped waiting for the Windows queue; if
-//! the queue had already begun taking the job, it may still take and print it later — look at the
-//! Windows queue before sending the job again.
+//! `windows_raw` and `windows_driver`, a `device_timeout` means the service stopped waiting for
+//! the Windows queue; if the queue had already begun taking the job, it may still take and print
+//! it later — look at the Windows queue before sending the job again. A document the service had
+//! begun is always ended, never cancelled: what was drawn or written of it may still print.
 //!
 //! ## Job ids — against a network retry only
 //!
@@ -168,17 +195,18 @@
 //! | `inline_printer_off` | refused | a printer described in the request, while the settings do not allow it |
 //! | `bad_printer` | refused | a printer described in the request is not valid (method, address, capabilities) |
 //! | `unknown_item` | refused | an item `kind` this version does not know |
-//! | `bad_item` | refused | an item's fields are not valid (for example `rule.ch` of two characters, an empty `qr.data`) |
-//! | `char_not_in_code_page` | refused | a character the printer's code page does not have |
+//! | `bad_item` | refused | an item's fields are not valid (for example `rule.ch` of two characters, an empty `qr.data`; for `windows_driver`, a QR code too big for the page even with the smallest modules — `failed` when that is found only at print time) |
+//! | `char_not_in_code_page` | refused | a character the printer's code page does not have (for `windows_driver`: a control character or one beyond U+FFFF) |
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
-//! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, the Windows print spooler does not answer, a Windows queue that would not start the document) |
-//! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed — the part already given may still print) |
+//! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
+//! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
 //!
-//! For `windows_raw` the `reason_text` of a failure (and the printer's `last_error`) names the
-//! Windows call that failed and carries the Windows error number and its text.
+//! For `windows_raw` and `windows_driver` the `reason_text` of a failure (and the printer's
+//! `last_error`) names the Windows call that failed and carries the Windows error number and its
+//! text.
 //!
 //! ## Example
 //!
@@ -336,7 +364,8 @@ pub enum Method {
     /// A printer of the Windows print system, by its Windows name: the service's ESC/POS bytes
     /// go through its print queue as they are (data type `RAW`). Windows only.
     WindowsRaw,
-    /// A printer of the Windows print system whose driver draws the page — not in this version.
+    /// A printer of the Windows print system whose driver draws the page: the service draws the
+    /// job's text and QR codes on the driver's page. Windows only.
     WindowsDriver,
 }
 
@@ -498,6 +527,10 @@ pub struct JobAnswer {
     /// `true` when this request repeated an accepted `job_id`: nothing new was printed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub duplicate: bool,
+    /// `windows_driver` only, once the job was handed to the Windows queue: the pages its drawing
+    /// took (1 when the driver gave a page as long as the job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -530,9 +563,10 @@ pub enum State {
 pub struct Capabilities {
     pub base: Base,
     pub chars_per_line: u16,
-    /// `cp866`, `cp1125` or `cp1251`.
+    /// `cp866`, `cp1125` or `cp1251`; `unicode` for `windows_driver` (the driver draws the
+    /// letters).
     pub code_page: String,
-    /// The number the printer knows that code page by (`ESC t n`).
+    /// The number the printer knows that code page by (`ESC t n`); 0 for `windows_driver`.
     pub code_page_number: u8,
     pub cut: Cut,
     pub qr: Qr,
@@ -557,6 +591,32 @@ pub struct PrinterStatus {
     pub last_error_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_printed_at: Option<String>,
+    /// `windows_driver` only, once its driver has been asked (a look or a job): its page and
+    /// the grid and font the service draws on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<DriverPage>,
+}
+
+/// What a `windows_driver` printer's driver said of its page at the last look or job, and the
+/// character grid and font the service chose on it — the numbers the test sheet prints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverPage {
+    /// The printable area the driver reports, in its pixels.
+    pub printable_width_px: u32,
+    pub printable_height_px: u32,
+    /// The printable width in millimetres (one decimal).
+    pub printable_width_mm: f64,
+    /// The driver's resolution, dots per inch.
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+    /// One character's cell, in pixels: `chars_per_line` cells fill the grid.
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    /// The font face Windows gave (as Windows names it: what is drawn, not only what was asked).
+    pub font: String,
+    /// The font's height, in pixels (a little less than the cell's).
+    pub font_height_px: u32,
 }
 
 /// `GET /v1/printers`: every printer's last known state, without a fresh look.
@@ -581,7 +641,8 @@ pub struct SystemPrinterList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemPrinter {
-    /// The printer's name, as the settings' `printer = "…"` of a `windows_raw` entry names it.
+    /// The printer's name, as the settings' `printer = "…"` of a `windows_raw` or
+    /// `windows_driver` entry names it.
     pub name: String,
     /// Its driver's name.
     pub driver: String,

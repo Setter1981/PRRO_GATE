@@ -1,13 +1,15 @@
 name: print-service
 
 # The print service (rust/print-contract, rust/print-service): a general product, separate from
-# the gateway. Its Windows output method (`windows_raw`: the service's ESC/POS bytes through a
-# Windows printer's print queue, src/winspool.rs) is compiled on Windows only, so the
-# workspace's Linux jobs neither build nor lint it. This workflow does, and its Windows leg tests
-# the real path with no hardware: it creates two printers with Windows' built-in
-# "Generic / Text Only" driver on Standard TCP/IP ports (protocol RAW) to 127.0.0.1, and the
-# test (tests/windows_raw.rs) itself listens behind the first one and receives what Windows
-# sends; nothing listens behind the second, so its jobs stay in its queue.
+# the gateway. Its Windows output methods (`windows_raw`: the service's ESC/POS bytes through a
+# Windows printer's print queue, src/winspool.rs; `windows_driver`: the service draws the page
+# on the printer's driver, src/wingdi.rs) are compiled on Windows only, so the workspace's Linux
+# jobs neither build nor lint them. This workflow does, and its Windows leg tests the real path
+# with no hardware: it creates two printers with Windows' built-in "Generic / Text Only" driver
+# on Standard TCP/IP ports (protocol RAW) to 127.0.0.1, and the test (tests/windows_raw.rs)
+# itself listens behind the first one and receives what Windows sends; nothing listens behind
+# the second, so its jobs stay in its queue (tests/windows_driver.rs draws its jobs there). The
+# drawing itself is checked on pixels of a memory bitmap (src/wingdi.rs's tests).
 # NOT a required check: path-filtered, runs only when the print service changes.
 # workflow_dispatch: to run it on a branch with no pull request (a canary of the Windows code).
 on:
@@ -100,9 +102,26 @@ jobs:
           Add-Printer -Name $env:PRINT_SERVICE_TEST_HELD_PRINTER -DriverName $driver -PortName 'print-service-held-port'
           Get-Printer | Format-Table -AutoSize Name, DriverName, PortName, PrinterStatus | Out-String -Width 200 | Write-Host
           Get-PrinterPort | Where-Object { $_.Name -like 'print-service-*' } | Format-List * | Out-String -Width 200 | Write-Host
+      # windows_driver: which drivers the runner has. One that renders the page — Windows' own
+      # "Microsoft Print To PDF" — is used by the end-to-end test in src/wingdi.rs (a file given
+      # to StartDocW, no dialog: a path of the tests only); without it that test says so.
+      - name: Printer drivers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        continue-on-error: true
+        run: |
+          Get-PrinterDriver | Format-Table -AutoSize Name, PrinterEnvironment, MajorVersion | Out-String -Width 200 | Write-Host
+          $pdf = 'Microsoft Print To PDF'
+          if ((Get-PrinterDriver -Name $pdf -ErrorAction SilentlyContinue) -and -not (Get-Printer | Where-Object { $_.DriverName -eq $pdf })) {
+            try { Add-Printer -Name $pdf -DriverName $pdf -PortName 'PORTPROMPT:' } catch { Write-Host "Add-Printer ${pdf}: $_" }
+          }
+          Get-Printer | Format-Table -AutoSize Name, DriverName, PortName | Out-String -Width 200 | Write-Host
       # --no-fail-fast: one run shows every failing test file, not only the first.
+      # --show-output: what the Windows tests found (the drivers' pages, the queues) is in the
+      # log for passing tests too.
       - name: cargo test
-        run: cargo test -p print-contract -p print-service --locked --no-fail-fast
+        run: cargo test -p print-contract -p print-service --locked --no-fail-fast -- --show-output
       # What the Windows queues held when something failed (the service never removes a job).
       - name: Windows queues after a failure
         if: failure() && runner.os == 'Windows'

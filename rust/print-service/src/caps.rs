@@ -97,6 +97,22 @@ impl Capabilities {
         Ok(caps)
     }
 
+    /// A printer whose Windows driver draws the page (`windows_driver`): the base's width, or
+    /// its own `chars_per_line`; QR always (the service draws it); no cut and no drawer of the
+    /// service's own — the driver cuts and opens a drawer by its own settings, so such items are
+    /// skipped and reported. The code page is not used (the driver draws any letter).
+    pub fn for_driver(base: Base, chars_per_line: Option<u16>) -> Result<Capabilities, String> {
+        let o = Overrides {
+            chars_per_line,
+            ..Overrides::default()
+        };
+        let mut caps = Capabilities::build(base, &o)?;
+        caps.cut = Cut::None;
+        caps.qr = Qr::Native;
+        caps.drawer = false;
+        Ok(caps)
+    }
+
     pub fn to_wire(&self) -> print_contract::Capabilities {
         print_contract::Capabilities {
             base: self.base,
