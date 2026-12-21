@@ -21,10 +21,11 @@
 //! * D3 `NODE_MODE` — the node is not `GOING_ONLINE`;
 //! * D4 `DELIVERY_PENDING` — a reservation in flight or awaiting the ruling (the shift release's
 //!   P3, [`shift_release::delivery_pending`]);
-//! * D5 `DOCUMENT_NOT_DELIVERABLE` — a document of the session is neither `ACK` nor in the
-//!   drain's own cohort ([`fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd`] — the
-//!   one list of the states the drain carries on from), or was ruled out by a
-//!   `NotAcceptedOffline` ruling (`chain_superseded_at`);
+//! * D5 `DOCUMENT_NOT_DELIVERABLE` — a document of the session (or the session's END, found by
+//!   its per-session request id: its row carries no session) is neither `ACK` nor in the drain's
+//!   own cohort ([`fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd`] — the one list
+//!   of the states the drain carries on from; the END, an online issuance, is never in it), or
+//!   was ruled out by a `NotAcceptedOffline` ruling (`chain_superseded_at`);
 //! * D6 `SHIFT_NOT_RESTORABLE` — for every shift in manual reconciliation the state before the
 //!   stop is DERIVED from the ledger and must be derivable: a detached shift →
 //!   `CLOSING_LOCAL_PENDING_DRAIN` (exactly one live closing document, a document of the draining
@@ -64,7 +65,7 @@ use crate::db::repositories::shifts::{self, TransitionOutcome};
 use crate::db::repositories::{audit_log, fiscal_documents};
 use crate::db::tx::with_immediate;
 use crate::db::types::{DbOfflineSessionId, DbShiftId};
-use crate::services::offline_sync::backlog_drain::DRAIN_STOP_EVENT;
+use crate::services::offline_sync::backlog_drain::{self, DRAIN_STOP_EVENT};
 use crate::services::shift::transition;
 use crate::services::time_budget::Clock;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
@@ -391,6 +392,25 @@ pub async fn check(
                 ruled_out,
             }));
         }
+    }
+    // …and the session's END, which its row does not bind to the session (an online issuance,
+    // `offline_session_id` NULL): found as the drain finds it, by its per-session request id. It
+    // is never in the cohort, so by the same rule only `ACK` passes — a refused or held END must
+    // not be resumed over (the crash-recovery finalize would close the session without it).
+    let end_request_id = backlog_drain::session_end_request_id(fiscal_number, session_id);
+    let end: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT lnd, doc_type, state FROM fiscal_documents WHERE request_id = ?",
+    )
+    .bind(end_request_id.as_bytes().as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((lnd, doc_type, state)) = end.filter(|(_, _, state)| state != "ACK") {
+        return Ok(Err(ResumeRefused::DocumentNotDeliverable {
+            lnd,
+            doc_type,
+            state,
+            ruled_out: false,
+        }));
     }
 
     // D6 — the state before the stop, derived for every shift in manual reconciliation: the

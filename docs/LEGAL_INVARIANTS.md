@@ -268,6 +268,20 @@ Every Manual landing → Critical audit + forensic snapshot capture (§8.1) + �
 не прийняла — касир перевидає їх онлайн. Z рахує лише прийняте ДПС. Звичайний касир, будь-який інший
 запит чи інший шлях зі стану не виводять (spec M3b §3.5 / §4.5 / §15 Q2 amendment).
 
+**Другий вузький вихід — «продовжити передачу» (operator decision 2026-12-21, bd `PRRO_GATE-frt`).**
+Якщо дренаж зупинила ВИЗНАЧЕНА відмова ДПС (усі незакриті зміни каси — у `RequiresManualReconciliation`,
+утриманий документ чекає рішення) і оператор визнав утриманий документ `Accepted`, відкочувати нічого:
+зміни повертаються до станів перед зупинкою (поточна — `Opened` / `OpenedLocalPendingDrain` /
+`ClosingLocalPendingDrain`, кожна відокремлена — `ClosingLocalPendingDrain`) однією транзакцією, і
+наступний такт дренажу продовжує сам (`services::reconciliation::delivery_resume`). Стан перед зупинкою
+виводиться з книги документів і звіряється із записом зупинки дренажу (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`);
+fail-closed за кожною передумовою (сесія `DRAINING`, вузол `GOING_ONLINE`, жодного відкритого утримання,
+кожен документ сесії `ACK` або з когорти дренажу) — інакше відмова з кодом і WARNING
+`DELIVERY_RESUME_REFUSED`; CRITICAL `DELIVERY_RESUMED_AFTER_STOP`. Режим, сесія, документи, сид і
+утримання не змінюються; перевірка рішення — повтор утриманого документа дренажем проти `lastChk` ДПС.
+Робить це сам крок після рішення `Accepted` (`resolve-operator-pending`), команда `prro admin
+resume-delivery` і сторінка обслуговування — одна реалізація; жоден інший запит, стан чи шлях.
+
 ### INV-20 — Канал подання чека є частиною фіскального маршруту і повинен бути в аудиті
 Кожен фіскальний документ повинен мати записаний `submission_channel`, `backend_profile_id`, `transport_profile_id`.
 

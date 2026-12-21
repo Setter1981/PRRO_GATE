@@ -12,6 +12,7 @@
 |---|---|
 | FN entered STOP_MODE (Tier 2 auto-escalation) | `prro admin reset-stop-mode` після root-cause resolution |
 | FN `BLOCKED` by the boot tip guard (`TIP_GUARD_STALE_LEDGER`, divergence `MISMATCH`) and the DPS's latest check may be our own tip (e.g. after a request for offline codes) | first restart the service — it re-checks the tip by itself and lifts the block when the DPS confirms our tip (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`); the same check without a start, service stopped: `prro admin recheck-tip --config <path> --fn <FN>`; a real divergence stays `BLOCKED` either way (see `BACKUP_RESTORE_RUNBOOK.md` §3) |
+| The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -136,6 +137,44 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked | retry when it answers |
 | `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
 | `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
+| `SHIFT_RELEASE_DETACHED_SHIFT_PRESENT` | the register has a shift closed offline before the current one and not closed yet (a detached shift) — the current shift is not released while it stays | escalate (support) |
+
+### 3.4 A drain stop ruled `Accepted` — delivery resumes (`resume-delivery`)
+
+**Symptom**: the drain was refused on an offline document (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`, one
+row per shift), the register went `STOP_MODE`, every not-closed shift `REQUIRES_MANUAL_RECONCILIATION`,
+the document held for a ruling — and the tax service DOES hold the document (the operator sees it in
+the tax service's cabinet under a fiscal number).
+
+**Steps** (operator decision 2026-12-21, bd `PRRO_GATE-frt`):
+1. The ruling: `prro admin resolve-operator-pending ... --resolution accepted --accepted-fiscal-number
+   <the number in the cabinet>` (or «Прийнято ДПС…» on the maintenance page). The ruling's own
+   post-step resumes delivery: every shift returns to its state before the stop (the current one to
+   `OPENED` / `OPENED_LOCAL_PENDING_DRAIN` / `CLOSING_LOCAL_PENDING_DRAIN`, each detached one to
+   `CLOSING_LOCAL_PENDING_DRAIN`), a CRITICAL `DELIVERY_RESUMED_AFTER_STOP` row lists them, and the
+   command prints `ADMIN_RESUME_DELIVERY OK …` after the ruling's line. Nothing else changes.
+2. The next drain tick confirms the held document against the tax service's latest check (no
+   re-send), delivers the rest and the END, and the register goes `ONLINE`.
+3. If the resume was refused (the ruling stands; its stderr — or the page — says why, one WARNING
+   `DELIVERY_RESUME_REFUSED` row) or the service stopped before it: `prro admin resume-delivery
+   --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
+   the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
+4. If the number was wrong (the tax service's latest check is another document), the drain does not
+   go on: every tick halts on the replay with `KVT2_CONFIRM_STRUCTURAL_DRIFT` (`LASTCHK_ID_MISMATCH`),
+   sends nothing, and the register stays `GOING_ONLINE` (every sale refused) — escalate (support).
+
+**Refusals** (nothing changes but one WARNING `DELIVERY_RESUME_REFUSED` row naming the code; on the
+ruling's post-step `NOTHING_TO_RESUME` writes nothing):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `DELIVERY_RESUME_NOTHING_TO_RESUME` | no shift of the register is in manual reconciliation (e.g. a lost answer, which never escalates a shift) | nothing to do |
+| `DELIVERY_RESUME_NOT_A_DRAIN_STOP` | the register has no offline session being delivered — the stop was not the drain's | escalate (support) |
+| `DELIVERY_RESUME_NODE_MODE` | the register is not `GOING_ONLINE` (still `STOP_MODE`: the held document is not ruled; or `BLOCKED`) | rule first (`resolve-operator-pending`) / lift the block |
+| `DELIVERY_RESUME_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
+| `DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE` | a document of the session is in a state the drain cannot carry on from (e.g. ruled `not-accepted-offline`: that is the rollback path, §3.3) | escalate (support) |
+| `DELIVERY_RESUME_SHIFT_NOT_RESTORABLE` | a shift's state before the stop cannot be derived from its documents | escalate (support) |
+| `DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH` | the journal's record of the stop disagrees with the derived state, or the shift was escalated by something other than the drain | escalate (support) |
 
 ---
 

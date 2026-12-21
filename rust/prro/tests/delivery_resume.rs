@@ -1262,6 +1262,60 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
     .await;
 }
 
+/// D5 for the session's END: every content document delivered, then the END — an online
+/// issuance, its row bound to no session — refused by the tax service; the drain escalates the
+/// register over it (`session_end_not_sent`). A resume would let the next tick's crash-recovery
+/// finalize close the session without its END: refused `DOCUMENT_NOT_DELIVERABLE`, naming it;
+/// nothing changed but the Warning row.
+#[tokio::test]
+async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    let shift = current(pool).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.reject_send_in(3); // the BEGIN, the two sales, the END ← refused
+    let ran = drain_tick(&g).await;
+    let end_state: String = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    eprintln!(
+        "TRACE after the END's refusal: tick {ran:?}, END {end_state}, mode {}",
+        node_mode(pool).await
+    );
+    assert_eq!(row_state(pool, shift).await, RMR, "fixture: escalated over the END");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, "ACK", "fixture");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture: no hold for an online END");
+    assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+
+    let refused = resume(&g).await;
+    match &refused {
+        Err(ResumeError::Refused(ResumeRefused::DocumentNotDeliverable { doc_type, state, .. })) => {
+            assert_eq!(doc_type, "OFFLINE_SESSION_END");
+            assert_eq!(state, &end_state);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_refused_changing_nothing(
+        &g,
+        refused,
+        "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
+        &before,
+        audits,
+    )
+    .await;
+}
+
 /// D6: the current shift's state before the stop cannot be derived — its SHIFT_OPEN no longer
 /// live. CRAFTED ledger (the online SHIFT_OPEN set `REJECTED` by hand before the ruling; the
 /// write path never leaves an open shift without its opening document). The ruling's post-step is
