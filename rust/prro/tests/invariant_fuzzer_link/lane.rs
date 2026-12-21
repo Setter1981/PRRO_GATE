@@ -713,7 +713,11 @@ impl Case {
         self.lane.link.set_phase("idle");
         let ans = classify(answer.as_ref());
         if let Some(a) = &answer {
-            if lane_bug_code(&a.code) {
+            // The cash floor reads the OPEN shift's drawer: with no shift open (as the witness
+            // knows it) it reads 0, and its refusal is the closed shift's, not the lane's bug.
+            let cash_floor = matches!(a.code.as_str(), "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE");
+            let shift_open = self.w.regs[reg].shift == Shift::Open;
+            if lane_bug_code(&a.code) && (shift_open || !cash_floor) {
                 panic!(
                     "\nTRACE LANE BUG: a cash floor or a payment guard refused {command}: {a:?}\n\
                      TRACE the trace:\nTRACE   {}",
