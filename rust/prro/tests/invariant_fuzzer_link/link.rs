@@ -108,6 +108,33 @@ pub struct Attempts {
     pub delivered_or_lost: usize,
 }
 
+/// What happened to one wire call, for the lane's reach counters (`fn_id` from the envelope or
+/// the `fn_sign`; `hash` the content hash of a sent document; `phase` what the gateway was doing,
+/// as the lane last named it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkEvent {
+    pub kind: CallKind,
+    pub fate: Fate,
+    pub fn_id: Option<String>,
+    pub hash: Option<[u8; 32]>,
+    pub phase: &'static str,
+}
+
+/// A wire call's fate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The server answered and the answer came back.
+    Served,
+    /// The answer was lost at a drop mark (the request taken or not).
+    Dropped,
+    /// No answer (`Silent` / `HalfOpen`).
+    Unanswered,
+    /// The connection could not be opened.
+    NeverLeft,
+    /// The process died at this call.
+    Killed,
+}
+
 /// One register's server: the realistic peer behind a `ScriptedDps`.
 struct Server {
     dps: ScriptedDps,
@@ -122,6 +149,10 @@ pub struct LinkChannel {
     attempts: Mutex<HashMap<[u8; 32], Attempts>>,
     /// Calls by kind that the server answered.
     served: Mutex<HashMap<CallKind, usize>>,
+    /// What the gateway is doing, as the lane names it (for the events).
+    phase: Mutex<&'static str>,
+    /// Every call's fate since the lane last took them.
+    events: Mutex<Vec<LinkEvent>>,
 }
 
 /// `sha256` of a signed document's content (the document's `unsigned_xml_sha256`).
@@ -168,7 +199,19 @@ impl LinkChannel {
             servers,
             attempts: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
+            phase: Mutex::new("start"),
+            events: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Name what the gateway is doing now (a POS request, a loop's pass, a start).
+    pub fn set_phase(&self, phase: &'static str) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    /// The calls' fates since the last call of this.
+    pub fn take_events(&self) -> Vec<LinkEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
     }
 
     pub fn state(&self) -> LinkState {
@@ -259,8 +302,22 @@ impl LinkChannel {
         *self.served.lock().unwrap().entry(kind).or_insert(0) += 1;
     }
 
-    /// One wire call: count it and decide its fate. The lock is released before the caller acts.
-    fn on_call(&self, kind: CallKind) -> Verdict {
+    /// One wire call: count it, decide its fate and log it. The lock is released before the
+    /// caller acts.
+    fn on_call(&self, kind: CallKind, fn_id: Option<String>, hash: Option<[u8; 32]>) -> Verdict {
+        let (verdict, fate) = self.decide(kind);
+        let phase = *self.phase.lock().unwrap();
+        self.events.lock().unwrap().push(LinkEvent {
+            kind,
+            fate,
+            fn_id,
+            hash,
+            phase,
+        });
+        verdict
+    }
+
+    fn decide(&self, kind: CallKind) -> (Verdict, Fate) {
         let mut inner = self.inner.lock().unwrap();
         let n = inner.calls;
         inner.calls += 1;
@@ -269,9 +326,8 @@ impl LinkChannel {
             if at == n {
                 inner.kill_at = None;
                 inner.kills += 1;
-                return Verdict::Kill {
-                    reaches: took && passes(state, kind),
-                };
+                let reaches = took && passes(state, kind);
+                return (Verdict::Kill { reaches }, Fate::Killed);
             }
         }
         if let Some((at, took)) = inner.drop_at {
@@ -279,17 +335,16 @@ impl LinkChannel {
                 inner.drop_at = None;
                 inner.drops += 1;
                 inner.state = LinkState::Silent;
-                return Verdict::NoAnswer {
-                    reaches: took && passes(state, kind),
-                };
+                let reaches = took && passes(state, kind);
+                return (Verdict::NoAnswer { reaches }, Fate::Dropped);
             }
         }
         match state {
-            LinkState::Up => Verdict::Serve,
-            LinkState::Refused => Verdict::NeverLeft,
-            LinkState::Silent => Verdict::NoAnswer { reaches: false },
-            LinkState::HalfOpen if kind == CallKind::Status => Verdict::Serve,
-            LinkState::HalfOpen => Verdict::NoAnswer { reaches: false },
+            LinkState::Up => (Verdict::Serve, Fate::Served),
+            LinkState::Refused => (Verdict::NeverLeft, Fate::NeverLeft),
+            LinkState::Silent => (Verdict::NoAnswer { reaches: false }, Fate::Unanswered),
+            LinkState::HalfOpen if kind == CallKind::Status => (Verdict::Serve, Fate::Served),
+            LinkState::HalfOpen => (Verdict::NoAnswer { reaches: false }, Fate::Unanswered),
         }
     }
 
@@ -326,8 +381,9 @@ impl LinkChannel {
 
     /// One document send through the link.
     async fn send(&self, envelope: CheckEnvelope) -> (Result<CheckAck, DpsError>, RawSendObservation) {
-        let verdict = self.on_call(CallKind::Send);
-        if let Some(hash) = content_hash(&envelope.check_sign) {
+        let hash = content_hash(&envelope.check_sign);
+        let verdict = self.on_call(CallKind::Send, Some(envelope.rro_fn.clone()), hash);
+        if let Some(hash) = hash {
             let mut attempts = self.attempts.lock().unwrap();
             let a = attempts.entry(hash).or_default();
             a.wire += 1;
@@ -362,9 +418,10 @@ impl LinkChannel {
         }
     }
 
-    /// A question (not a send): `Ok` — ask the server; `Err` — the link's failure.
-    fn question(&self, kind: CallKind) -> Result<(), DpsError> {
-        match self.on_call(kind) {
+    /// A question (not a send) about register `fn_id`: `Ok` — ask the server; `Err` — the link's
+    /// failure.
+    fn question(&self, kind: CallKind, fn_id: Option<String>) -> Result<(), DpsError> {
+        match self.on_call(kind, fn_id, None) {
             Verdict::Serve => {
                 self.count_served(kind);
                 Ok(())
@@ -404,21 +461,23 @@ impl DpsChannel for LinkChannel {
     }
 
     async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
-        self.question(CallKind::LastChk)?;
-        let fn_id = Self::register_of(fn_sign)
-            .ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        let fn_id = Self::register_of(fn_sign);
+        self.question(CallKind::LastChk, fn_id.clone())?;
+        let fn_id =
+            fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
         self.server_of(&fn_id)?.dps.last_chk(fn_sign).await
     }
 
-    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
-        self.question(CallKind::Other)?;
+    async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.question(CallKind::Other, Some(envelope.rro_fn))?;
         Err(DpsError::Transport("link: ping is not modelled".into()))
     }
 
     async fn status_rro(&self, fn_sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
-        self.question(CallKind::Status)?;
-        let fn_id = Self::register_of(fn_sign)
-            .ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        let fn_id = Self::register_of(fn_sign);
+        self.question(CallKind::Status, fn_id.clone())?;
+        let fn_id =
+            fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
         let server = self.server_of(&fn_id)?;
         // The server answers from its own state (rule 4); the scripted leaf only says "answered".
         server.dps.push_status(Ok(StatusSnapshot {
@@ -429,13 +488,13 @@ impl DpsChannel for LinkChannel {
         server.dps.status_rro(fn_sign).await
     }
 
-    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
-        self.question(CallKind::Other)?;
+    async fn info_rro(&self, fn_sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.question(CallKind::Other, Self::register_of(fn_sign))?;
         Err(DpsError::Transport("link: no operator list".into()))
     }
 
     async fn ask_offline_codes(&self, envelope: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
-        self.question(CallKind::Codes)?;
+        self.question(CallKind::Codes, Some(envelope.rro_fn.clone()))?;
         let server = self.server_of(&envelope.rro_fn)?;
         server.dps.ask_offline_codes(envelope).await
     }

@@ -285,6 +285,7 @@ impl Lane {
                 InlineWritePath::new_with_clock(app.clone(), registry.clone(), self.clock.clone())
                     .with_reachability(Arc::new(LinkReach(self.link.clone()))),
             );
+            self.link.set_phase("boot");
             let started = guarded(boot_reconciliation(&app, &registry)).await;
             match started {
                 Ok(outcome) => {
@@ -387,6 +388,61 @@ impl Lane {
         true
     }
 
+    /// An operator action through the service's ONE action runner (as `prro admin …` and the
+    /// admin page run it): its report.
+    async fn act(&mut self, name: &'static str, action: prro::operator_actions::ActionRequest) -> Option<String> {
+        self.link.set_phase("operator");
+        self.run(move |lane| {
+            async move {
+                let gw = lane.gw();
+                let runner = prro::operator_actions::ActionRunner::in_service(
+                    gw.app.clone(),
+                    prro::runtime::bindings::RegistryHandle::fixed(gw.registry.clone()),
+                );
+                let parsed = action.parse().expect("a well-formed operator action");
+                let result = runner
+                    .run_in_service(parsed, prro::operator_actions::Entry::ControlChannel)
+                    .await;
+                format!("{:?}", prro::operator_actions::report(name, &result))
+            }
+            .boxed_local()
+        })
+        .await
+    }
+
+    /// «Передати ще раз» for register `reg` (the operator's `retry-delivery`).
+    pub async fn press_retry(&mut self, reg: usize) -> Option<String> {
+        let fiscal_number = self.registers[reg].fn_id.clone();
+        self.act(
+            "retry-delivery",
+            prro::operator_actions::ActionRequest::RetryDelivery { fiscal_number },
+        )
+        .await
+    }
+
+    /// The operator's ruling on register `reg`'s pending reservation `reservation_hex`
+    /// (`accepted` with the tax service's number, or `not-accepted`).
+    pub async fn rule(
+        &mut self,
+        reg: usize,
+        reservation_hex: &str,
+        resolution: &str,
+        number: Option<String>,
+    ) -> Option<String> {
+        let fiscal_number = self.registers[reg].fn_id.clone();
+        self.act(
+            "resolve-operator-pending",
+            prro::operator_actions::ActionRequest::ResolveOperatorPending {
+                fiscal_number,
+                reservation_id: reservation_hex.to_string(),
+                resolution: resolution.to_string(),
+                accepted_fiscal_number: number,
+                mac_seed: None,
+            },
+        )
+        .await
+    }
+
     /// One round (see the module docs): every clock moves 60 s, then the probe, the drain and the
     /// held probe, each for every register.
     async fn round(&self, fns: &[String]) {
@@ -405,6 +461,7 @@ impl Lane {
         .execute(gw.app.db())
         .await
         .expect("the trace's clock moves");
+        self.link.set_phase("probe");
         for fn_id in fns {
             let Some(b) = gw.registry.get(fn_id) else {
                 continue;
@@ -416,8 +473,11 @@ impl Lane {
                 return_online_probe::run_tick_for_fn(gw.app.db(), b.dps.as_ref(), fn_id, &sign)
                     .await;
         }
+        self.link.set_phase("drain");
         drain_tick_for_testing(&gw.app, &gw.registry, fns).await;
+        self.link.set_phase("held");
         held.tick(&gw.app, &gw.registry, fns).await;
+        self.link.set_phase("idle");
     }
 }
 
@@ -537,6 +597,23 @@ async fn seed_register(app: &App, register: &Register) {
     .execute(app.db())
     .await
     .unwrap();
+    // The register keeps its cash across shifts (migration 052, CARRY): the lane's float stays in
+    // the drawer, so no cash floor can refuse a return or a service cash-out.
+    let carried = fn_id.to_string();
+    prro::db::tx::with_immediate(app.db(), move |tx| {
+        Box::pin(async move {
+            prro::db::repositories::cash_carry_settings::upsert(
+                tx,
+                &carried,
+                prro::db::repositories::cash_carry_settings::CashCarryMode::Carry,
+                "2026-12-21T00:00:00Z",
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .expect("the register's cash mode CARRY");
     let codes: Vec<String> = (0..CODES).map(|i| format!("LINK-{fn_id}-{i}")).collect();
     prro::admin::seed_dps_offline_codes(app.db(), fn_id, &codes)
         .await

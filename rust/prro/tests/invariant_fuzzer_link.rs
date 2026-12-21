@@ -23,11 +23,73 @@ mod drain_stop_common;
 
 #[path = "invariant_fuzzer_link/gateway.rs"]
 mod gateway;
+#[path = "invariant_fuzzer_link/lane.rs"]
+mod lane;
 #[path = "invariant_fuzzer_link/link.rs"]
 mod link;
 
 use gateway::{ledger, node_mode, scan, Lane, CASH_SALE, NO_GOODS};
 use link::{CallKind, LinkState};
+use proptest::prelude::*;
+use proptest::test_runner::{FileFailurePersistence, TestRunner};
+
+/// The case count: `FUZZ_CASES` (the fuzzer's knob: PR 256, nightly 4096), default 256.
+fn fuzz_cases() -> u32 {
+    std::env::var("FUZZ_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256)
+}
+
+/// Run the lane over `strategy`'s cases (`(registers, ops)`), its regressions in `file`; print
+/// the lane's statistics at the end, pass or fail.
+fn harness(
+    title: &str,
+    strategy: impl Strategy<Value = (usize, Vec<lane::Op>)>,
+    file: &'static str,
+) {
+    let config = ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(file))),
+        max_shrink_iters: 128,
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let result = runner.run(&strategy, |(regs, ops)| {
+        lane::run_case(regs, &ops);
+        Ok(())
+    });
+    lane::print_stats(title);
+    if let Err(e) = result {
+        panic!("{title}: {e}");
+    }
+}
+
+/// The link lane, one register.
+#[test]
+fn harness_link() {
+    harness(
+        "harness_link",
+        lane::case(1).prop_map(|ops| (1, ops)),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.regressions"
+        ),
+    );
+}
+
+/// The link lane, two or three registers in one gateway, one link.
+#[test]
+fn harness_link_multi_fn() {
+    harness(
+        "harness_link_multi_fn",
+        (2..=3usize).prop_flat_map(|regs| lane::case(regs).prop_map(move |ops| (regs, ops))),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.multi.regressions"
+        ),
+    );
+}
 
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
