@@ -111,9 +111,9 @@ impl ProbeOutcome {
                 actual_id,
                 data_sign,
             } => (actual_id.as_str(), data_sign.as_slice()),
-            Self::TransportRetry { .. }
-            | Self::DecodeEscalate { .. }
-            | Self::Unexpected { .. } => return false,
+            Self::TransportRetry { .. } | Self::DecodeEscalate { .. } | Self::Unexpected { .. } => {
+                return false
+            }
         };
         id.trim().is_empty() && data_sign.is_empty()
     }

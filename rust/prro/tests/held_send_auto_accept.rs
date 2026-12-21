@@ -3871,7 +3871,11 @@ async fn g3_a_document_with_a_predecessor_is_kept_when_the_tax_service_holds_not
     for (shape, nothing) in no_document_answers() {
         tax.script_last(nothing);
         let r = resolve(&app, &tax).await.expect("a hold rests");
-        assert_eq!(r.outcome, HeldOutcome::Kept(KeepReason::NoChecks), "{shape}");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::NoChecks),
+            "{shape}"
+        );
         assert_hold_untouched(&app, 2, res).await;
     }
     assert_eq!(tax.sends(), sends_before, "nothing sent");
@@ -3962,7 +3966,11 @@ async fn g5_no_predecessor_recorded_but_an_earlier_issued_document_is_kept() {
     for (shape, nothing) in no_document_answers() {
         tax.script_last(nothing);
         let r = resolve(&app, &tax).await.expect("a hold rests");
-        assert_eq!(r.outcome, HeldOutcome::Kept(KeepReason::NoChecks), "{shape}");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::NoChecks),
+            "{shape}"
+        );
         assert_hold_untouched(&app, 2, res).await;
     }
     assert_eq!(tax.sends(), sends_before, "nothing sent");
@@ -4099,7 +4107,11 @@ async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
         let_the_window_pass(app.db()).await;
         tax.script_last(nothing);
         let r = resolve(&app, &tax).await.expect("a hold rests");
-        assert_eq!(r.outcome, HeldOutcome::Kept(KeepReason::NoChecks), "{shape}");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::NoChecks),
+            "{shape}"
+        );
         assert_eq!(tax.sends(), sends_before, "{shape}: nothing sent");
         assert_eq!(
             audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
