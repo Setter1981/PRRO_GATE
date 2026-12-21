@@ -87,11 +87,15 @@ pub enum CallKind {
 enum Verdict {
     Serve,
     /// No answer; the request reached the server or not.
-    NoAnswer { reaches: bool },
+    NoAnswer {
+        reaches: bool,
+    },
     /// The connection could not be opened: nothing left.
     NeverLeft,
     /// The process dies at this call; the request reached the server or not.
-    Kill { reaches: bool },
+    Kill {
+        reaches: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -181,8 +185,9 @@ impl LinkChannel {
                 peer.set_server_rules(ServerRules::REALISTIC);
                 peer.share_key_registry(keys.clone());
                 peer.set_primary_signer(cashier);
-                let dps = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
-                    .with_peer(peer.clone());
+                let dps =
+                    ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
+                        .with_peer(peer.clone());
                 dps.answer_last_chk_from_peer();
                 (
                     fn_id.clone(),
@@ -312,12 +317,7 @@ impl LinkChannel {
 
     /// Calls of `kind` the server answered (the answer may still have been lost at a drop).
     pub fn served(&self, kind: CallKind) -> usize {
-        self.served
-            .lock()
-            .unwrap()
-            .get(&kind)
-            .copied()
-            .unwrap_or(0)
+        self.served.lock().unwrap().get(&kind).copied().unwrap_or(0)
     }
 
     fn count_served(&self, kind: CallKind) {
@@ -408,7 +408,10 @@ impl LinkChannel {
     }
 
     /// One document send through the link.
-    async fn send(&self, envelope: CheckEnvelope) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+    async fn send(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
         let hash = content_hash(&envelope.check_sign);
         let verdict = self.on_call(CallKind::Send, Some(envelope.rro_fn.clone()), hash);
         if let Some(hash) = hash {
@@ -521,7 +524,10 @@ impl DpsChannel for LinkChannel {
         Err(DpsError::Transport("link: no operator list".into()))
     }
 
-    async fn ask_offline_codes(&self, envelope: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+    async fn ask_offline_codes(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> Result<OfflineCodesResponse, DpsError> {
         self.question(CallKind::Codes, Some(envelope.rro_fn.clone()))?;
         let server = self.server_of(&envelope.rro_fn)?;
         server.dps.ask_offline_codes(envelope).await

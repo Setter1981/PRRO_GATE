@@ -398,7 +398,11 @@ impl Lane {
 
     /// An operator action through the service's ONE action runner (as `prro admin …` and the
     /// admin page run it): its report.
-    async fn act(&mut self, name: &'static str, action: prro::operator_actions::ActionRequest) -> Option<String> {
+    async fn act(
+        &mut self,
+        name: &'static str,
+        action: prro::operator_actions::ActionRequest,
+    ) -> Option<String> {
         self.link.set_phase("operator");
         self.run(move |lane| {
             async move {
@@ -500,7 +504,13 @@ impl Lane {
 }
 
 /// The wire body of one POS request.
-pub fn request_body(fn_id: &str, cashier: &str, command: &str, idem: &str, payload: &str) -> String {
+pub fn request_body(
+    fn_id: &str,
+    cashier: &str,
+    command: &str,
+    idem: &str,
+    payload: &str,
+) -> String {
     format!(
         r#"{{"schema_version":"1.0","fiscal_number":"{fn_id}","command_type":"{command}","idempotency_key":"{idem}","cashier_id":"{cashier}","department":null,"return_check_number":null,"payload":{payload}}}"#
     )

@@ -94,7 +94,10 @@ fn harness_link_multi_fn() {
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;
-    assert!(violations.is_empty(), "{at}: the ledger oracle: {violations:#?}");
+    assert!(
+        violations.is_empty(),
+        "{at}: the ledger oracle: {violations:#?}"
+    );
 }
 
 /// The documents the server of `fn_id` issued an id for, in its order: `(document id, its id)`.
@@ -125,7 +128,10 @@ async fn server_is_the_ledgers_chain(lane: &Lane, fn_id: &str, at: &str) {
             !matches!(doc.state.as_str(), "ABORTED" | "CANCELLED" | "REJECTED"),
             "{at}: the server holds a document the ledger did not issue: {doc:?}"
         );
-        assert!(doc.lnd > last_lnd, "{at}: out of the ledger's order: {doc:?}");
+        assert!(
+            doc.lnd > last_lnd,
+            "{at}: out of the ledger's order: {doc:?}"
+        );
         last_lnd = doc.lnd;
     }
     for d in docs.iter().filter(|d| d.state == "ACK") {
@@ -134,7 +140,11 @@ async fn server_is_the_ledgers_chain(lane: &Lane, fn_id: &str, at: &str) {
             panic!("{at}: an ACK row the server does not hold: {d:?}");
         };
         let number = d.server_fiscal_no.clone().or(d.offline_code.clone());
-        assert_eq!(number.as_deref(), Some(id.as_str()), "{at}: the number of {d:?}");
+        assert_eq!(
+            number.as_deref(),
+            Some(id.as_str()),
+            "{at}: the number of {d:?}"
+        );
     }
 }
 
@@ -149,10 +159,7 @@ async fn open_online(lane: &mut Lane) {
 
 /// A sale of register 0 that must be done.
 async fn sale_done(lane: &mut Lane, idem: &str) -> gateway::Answer {
-    let a = lane
-        .pos(0, "SELL", idem, CASH_SALE)
-        .await
-        .expect("no kill");
+    let a = lane.pos(0, "SELL", idem, CASH_SALE).await.expect("no kill");
     assert!(a.done(), "{idem}: {a:?}");
     a
 }
@@ -193,7 +200,11 @@ async fn plumbing_the_server_survives_steps_restarts_and_kills() {
     assert!(killed.is_none(), "the process died: {killed:?}");
     assert_eq!((lane.kills, lane.boots), (1, 3));
     assert!(!lane.link.kill_armed());
-    assert_eq!(at_server(&lane, &fn_id).len(), 4, "the request reached the server");
+    assert_eq!(
+        at_server(&lane, &fn_id).len(),
+        4,
+        "the request reached the server"
+    );
     eprintln!("after the kill: {}", describe(&lane, &fn_id).await);
     clean(&lane, "after the kill").await;
     assert!(lane.ticks(3).await);
@@ -227,7 +238,11 @@ async fn plumbing_link_down_sells_offline_and_the_rounds_bring_it_back() {
     let a = sale_done(&mut lane, "offline-1").await;
     assert_eq!(a.code, "OFFLINE_LOCAL_ACK", "{a:?}");
     assert_eq!(node_mode(lane.db(), &fn_id).await, "OFFLINE");
-    assert_eq!(at_server(&lane, &fn_id).len(), 1, "nothing reached the server");
+    assert_eq!(
+        at_server(&lane, &fn_id).len(),
+        1,
+        "nothing reached the server"
+    );
     clean(&lane, "offline").await;
 
     lane.link.set(LinkState::Up);
@@ -260,7 +275,11 @@ async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
     assert!(lane.ticks(1).await);
     assert!(lane.link.calls() >= calls + 2, "the drop's call was made");
     assert_eq!(lane.link.drops(), 1);
-    assert_eq!(lane.link.state(), LinkState::Silent, "silent from the drop on");
+    assert_eq!(
+        lane.link.state(),
+        LinkState::Silent,
+        "silent from the drop on"
+    );
     eprintln!("after the drop: {}", describe(&lane, &fn_id).await);
     clean(&lane, "the drop").await;
     server_is_the_ledgers_chain(&lane, &fn_id, "the drop").await;
@@ -287,7 +306,11 @@ async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
         probe.join("\nTRACE "),
     );
     server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
-    assert_eq!(at_server(&lane, &fn_id).len(), 6, "open, BEGIN, three sales, END");
+    assert_eq!(
+        at_server(&lane, &fn_id).len(),
+        6,
+        "open, BEGIN, three sales, END"
+    );
 }
 
 /// The half-open link: the reachability check says yes, the status question is answered, nothing
@@ -306,9 +329,20 @@ async fn plumbing_half_open_answers_only_the_status_question() {
         lane.link.served(CallKind::Send),
     );
     assert!(lane.ticks(2).await);
-    assert!(lane.link.served(CallKind::Status) > status, "the status answered");
-    assert_eq!(lane.link.served(CallKind::Send), sends, "no send reached the server");
-    assert_eq!(at_server(&lane, &fn_id).len(), 1, "nothing reached the server");
+    assert!(
+        lane.link.served(CallKind::Status) > status,
+        "the status answered"
+    );
+    assert_eq!(
+        lane.link.served(CallKind::Send),
+        sends,
+        "no send reached the server"
+    );
+    assert_eq!(
+        at_server(&lane, &fn_id).len(),
+        1,
+        "nothing reached the server"
+    );
     assert_eq!(lane.link.state(), LinkState::HalfOpen);
     eprintln!("half-open: {}", describe(&lane, &fn_id).await);
     clean(&lane, "half-open").await;
@@ -329,7 +363,10 @@ async fn plumbing_a_kill_inside_a_round_starts_the_gateway_again() {
     lane.link.kill_at(2, true);
     assert!(!lane.ticks(1).await, "the round's process died");
     assert_eq!((lane.kills, lane.boots), (1, 2));
-    eprintln!("after the kill in a round: {}", describe(&lane, &fn_id).await);
+    eprintln!(
+        "after the kill in a round: {}",
+        describe(&lane, &fn_id).await
+    );
     clean(&lane, "after the kill").await;
     server_is_the_ledgers_chain(&lane, &fn_id, "after the kill").await;
     assert!(lane.ticks(10).await);
@@ -337,7 +374,11 @@ async fn plumbing_a_kill_inside_a_round_starts_the_gateway_again() {
     clean(&lane, "back").await;
     assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE");
     server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
-    assert_eq!(at_server(&lane, &fn_id).len(), 5, "open, BEGIN, two sales, END");
+    assert_eq!(
+        at_server(&lane, &fn_id).len(),
+        5,
+        "open, BEGIN, two sales, END"
+    );
 }
 
 /// Three registers in one gateway over one database and one link: each its own server.

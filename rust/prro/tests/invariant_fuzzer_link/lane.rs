@@ -136,25 +136,45 @@ impl Kind {
 /// One step of a case (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    Doc { reg: usize, kind: Kind },
-    ShiftOpen { reg: usize },
-    ZReport { reg: usize },
-    Replay { reg: usize, i: usize },
+    Doc {
+        reg: usize,
+        kind: Kind,
+    },
+    ShiftOpen {
+        reg: usize,
+    },
+    ZReport {
+        reg: usize,
+    },
+    Replay {
+        reg: usize,
+        i: usize,
+    },
     LinkDown(Down),
     LinkUp,
     Blink(Down),
-    DropAt { n: usize, took: bool },
+    DropAt {
+        n: usize,
+        took: bool,
+    },
     /// The lane's extension of the design's link table: the link is `Up` until the `n`-th wire
     /// call from now, which cannot open its connection (never left); `Refused` from then on. Under
     /// the table alone no send can ever be never-left while the gateway thinks the tax service
     /// reachable (`Refused` makes the reachability check say no first), so two of §6's items — a
     /// never-left drain send, a never-left online sale re-issued offline — would be unreachable.
-    RefuseAt { n: usize },
-    Kill { n: usize, took: bool },
+    RefuseAt {
+        n: usize,
+    },
+    Kill {
+        n: usize,
+        took: bool,
+    },
     Reboot,
     Ticks(usize),
     /// The register's latest request sent again (a `Replay` of the last one).
-    ReplayLast { reg: usize },
+    ReplayLast {
+        reg: usize,
+    },
 }
 
 impl Op {
@@ -167,7 +187,11 @@ impl Op {
 }
 
 fn down() -> impl Strategy<Value = Down> {
-    prop_oneof![Just(Down::Refused), Just(Down::Silent), Just(Down::HalfOpen)]
+    prop_oneof![
+        Just(Down::Refused),
+        Just(Down::Silent),
+        Just(Down::HalfOpen)
+    ]
 }
 
 fn kind() -> impl Strategy<Value = Kind> {
@@ -323,7 +347,8 @@ pub const KNOWN_GAPS: &[Gap] = &[
         id: "G3",
         decision: "the resolver's cap (HELD_RESEND_MAX_WIRE_ATTEMPTS)",
         condition: "the held document's sends the link delivered or lost number 3 or more",
-        admitted: "P5: the lane presses «Передати ще раз» once per round until WORKING, link Up; P6",
+        admitted:
+            "P5: the lane presses «Передати ще раз» once per round until WORKING, link Up; P6",
         still_demanded: "P5's bound; P2",
     },
     Gap {
@@ -403,7 +428,8 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    the INV-21 guards, ConvertError::CashInsufficient) when the drawer has moved \
                    since (seen: no shift open any more), instead of being answered from the \
                    ledger with the document it made",
-        condition: "a replay of a request of command RETURN / SERVICE_OUT / CASH_ADVANCE_EPZ whose \
+        condition:
+            "a replay of a request of command RETURN / SERVICE_OUT / CASH_ADVANCE_EPZ whose \
                     own document is issued (answered done, or not answered and issued since), \
                     answered CASH_INSUFFICIENT or CASH_INSUFFICIENT_IN_LEASE",
         admitted: "P3 for that replay only (the witness keeps what it had)",
@@ -484,13 +510,15 @@ async fn active_hold(pool: &SqlitePool, fn_id: &str) -> Option<Hold> {
     .fetch_optional(pool)
     .await
     .unwrap();
-    row.map(|(reservation_hex, document_id, doc_type, online, hash)| Hold {
-        reservation_hex,
-        document_id,
-        doc_type,
-        online,
-        hash,
-    })
+    row.map(
+        |(reservation_hex, document_id, doc_type, online, hash)| Hold {
+            reservation_hex,
+            document_id,
+            doc_type,
+            online,
+            hash,
+        },
+    )
 }
 
 async fn live_sessions(pool: &SqlitePool, fn_id: &str) -> i64 {
@@ -537,8 +565,11 @@ async fn documents_of(pool: &SqlitePool, fn_id: &str, idem: &str) -> Vec<(String
     .unwrap();
     rows.into_iter()
         .map(|(id, state, offline, sfn)| {
-            let issued =
-                prro::db::repositories::fiscal_documents::is_issued(&state, offline, sfn.as_deref());
+            let issued = prro::db::repositories::fiscal_documents::is_issued(
+                &state,
+                offline,
+                sfn.as_deref(),
+            );
             (id, state, issued)
         })
         .collect()
@@ -859,7 +890,10 @@ impl Case {
         if let Some(a) = &answer {
             // The cash floor reads the OPEN shift's drawer: with no shift open (as the witness
             // knows it) it reads 0, and its refusal is the closed shift's, not the lane's bug.
-            let cash_floor = matches!(a.code.as_str(), "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE");
+            let cash_floor = matches!(
+                a.code.as_str(),
+                "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE"
+            );
             // Only to tell the lane's bug from a shift that is not open in fact (the witness may
             // believe it open while production put it in manual reconciliation): the ledger.
             let shift_state: String =
@@ -869,7 +903,10 @@ impl Case {
                     .await
                     .unwrap();
             let shift_open = self.w.regs[reg].shift == Shift::Open
-                && matches!(shift_state.as_str(), "OPENED" | "OPENED_LOCAL_PENDING_DRAIN");
+                && matches!(
+                    shift_state.as_str(),
+                    "OPENED" | "OPENED_LOCAL_PENDING_DRAIN"
+                );
             if cash_floor && !shift_open {
                 self.note(format!(
                     "the cash floor refused r{reg} {command} with the shift {shift_state}"
@@ -954,7 +991,8 @@ impl Case {
                 let reissued_before = self.count_audit("SEND_NEVER_LEFT_REISSUED").await;
                 let ans = self.request(reg, kind.command(), kind.payload()).await;
                 if self.count_audit("SEND_NEVER_LEFT_REISSUED").await > reissued_before {
-                    self.reach.insert("a never-left online sale re-issued offline");
+                    self.reach
+                        .insert("a never-left online sale re-issued offline");
                     if let Some(last) = self.w.reqs.last_mut() {
                         last.reissued = true;
                     }
@@ -1019,7 +1057,9 @@ impl Case {
             Op::DropAt { n, took } => self.lane.link.drop_at(*n, *took),
             Op::RefuseAt { n } => self.lane.link.refuse_at(*n),
             Op::ReplayLast { reg } => {
-                if let Some(idx) = (0..self.w.reqs.len()).rev().find(|&k| self.w.reqs[k].reg == *reg)
+                if let Some(idx) = (0..self.w.reqs.len())
+                    .rev()
+                    .find(|&k| self.w.reqs[k].reg == *reg)
                 {
                     self.replay(idx).await;
                 }
@@ -1062,7 +1102,8 @@ impl Case {
                     let r = &mut self.w.regs[reg];
                     r.halfopen_rounds += 1;
                     if r.halfopen_rounds >= 60 && r.halfopen_backlog {
-                        self.reach.insert("HalfOpen for >= 60 rounds over a backlog");
+                        self.reach
+                            .insert("HalfOpen for >= 60 rounds over a backlog");
                     }
                 }
             }
@@ -1112,7 +1153,9 @@ impl Case {
         let before = self.w.reqs[idx].ans.clone();
         if let Some(finding) = self.p3_answer_is_the_truth(idx, Some(&ans)).await {
             self.findings.insert(finding);
-            self.note(format!("{finding}: the replay of r{reg} {command} answered {ans:?}"));
+            self.note(format!(
+                "{finding}: the replay of r{reg} {command} answered {ans:?}"
+            ));
             // FINDING-4 masks the replay's answer, not the truth: the request's document is
             // issued, and P2's end holds it at the server once.
             if !matches!(before, Ans::Done { .. }) {
@@ -1192,7 +1235,8 @@ impl Case {
                     } else if offline && position == 1 {
                         self.reach.insert("drop: a drained document at position 1");
                     } else if offline {
-                        self.reach.insert("drop: a drained document at position >= 2");
+                        self.reach
+                            .insert("drop: a drained document at position >= 2");
                     }
                 }
                 _ => {}
@@ -1298,13 +1342,19 @@ impl Case {
                 let Some(doc_id) = issue.document_id.clone() else {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
-                        format!("{}: the server issued {} for a document it could not name", r.fn_id, issue.id),
+                        format!(
+                            "{}: the server issued {} for a document it could not name",
+                            r.fn_id, issue.id
+                        ),
                     );
                 };
                 let Some(doc) = docs.iter().find(|d| d.document_id == doc_id) else {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
-                        format!("{}: the server holds {} ({doc_id}), not a row of the ledger", r.fn_id, issue.id),
+                        format!(
+                            "{}: the server holds {} ({doc_id}), not a row of the ledger",
+                            r.fn_id, issue.id
+                        ),
                     );
                 };
                 if not_issued(&doc.state) {
@@ -1322,7 +1372,10 @@ impl Case {
                 if doc.lnd <= last {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
-                        format!("{}: the server's order is not the ledger's: {doc:?} after lnd {last}", r.fn_id),
+                        format!(
+                            "{}: the server's order is not the ledger's: {doc:?} after lnd {last}",
+                            r.fn_id
+                        ),
                     );
                 }
                 last = doc.lnd;
@@ -1333,7 +1386,11 @@ impl Case {
     /// P3 — an answer is the truth. `replayed`: the answer of a replay of request `idx` (`None`:
     /// its first answer, already recorded). `Some(finding)`: a FINDING row's exact condition
     /// held and masked what would have failed.
-    async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) -> Option<&'static str> {
+    async fn p3_answer_is_the_truth(
+        &self,
+        idx: usize,
+        replayed: Option<&Ans>,
+    ) -> Option<&'static str> {
         let req = &self.w.reqs[idx];
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
@@ -1347,13 +1404,19 @@ impl Case {
         let now = replayed.unwrap_or(&req.ans);
         if let Ans::Refused(code) = now {
             if replayed.is_none() || !matches!(req.ans, Ans::Done { .. }) {
-                if !issued.is_empty() && replayed.is_some() && replay_refused_by_cash_floor(req.command, now) {
+                if !issued.is_empty()
+                    && replayed.is_some()
+                    && replay_refused_by_cash_floor(req.command, now)
+                {
                     return Some("FINDING-4");
                 }
                 if !issued.is_empty() {
                     self.fail(
                         "P3 (an answer is the truth)",
-                        format!("{} answered refused ({code}) but a document of it is issued: {docs:?}", req.idem),
+                        format!(
+                            "{} answered refused ({code}) but a document of it is issued: {docs:?}",
+                            req.idem
+                        ),
                     );
                 }
                 let at_server: Vec<String> = self
@@ -1381,15 +1444,22 @@ impl Case {
                 }
                 other => self.fail(
                     "P3 (an answer is the truth)",
-                    format!("{} was done ({doc}); its replay answered {other:?}", req.idem),
+                    format!(
+                        "{} was done ({doc}); its replay answered {other:?}",
+                        req.idem
+                    ),
                 ),
             }
         }
-        if let (Some(Ans::Done { doc, .. }), Ans::Refused(_) | Ans::NoAnswer) = (replayed, &req.ans) {
+        if let (Some(Ans::Done { doc, .. }), Ans::Refused(_) | Ans::NoAnswer) = (replayed, &req.ans)
+        {
             if issued.len() == 1 && &issued[0].0 != doc {
                 self.fail(
                     "P3 (an answer is the truth)",
-                    format!("{} replayed done with {doc}, but its document is {}", req.idem, issued[0].0),
+                    format!(
+                        "{} replayed done with {doc}, but its document is {}",
+                        req.idem, issued[0].0
+                    ),
                 );
             }
         }
@@ -1409,7 +1479,12 @@ impl Case {
         }
         let now = self.gaps(reg).await;
         let link_up = self.lane.link.state() == LinkState::Up;
-        let idem = self.w.reqs.last().map(|r| r.idem.clone()).unwrap_or_default();
+        let idem = self
+            .w
+            .reqs
+            .last()
+            .map(|r| r.idem.clone())
+            .unwrap_or_default();
         // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
         // unanswered request whose own send made the hold — only where G1's cause can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
@@ -1726,7 +1801,10 @@ impl Case {
                 if n != 1 {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
-                        format!("{}: a done receipt {doc} is at the server {n} times", r.fn_id),
+                        format!(
+                            "{}: a done receipt {doc} is at the server {n} times",
+                            r.fn_id
+                        ),
                     );
                 }
             }
@@ -1748,7 +1826,12 @@ impl Case {
                 // server is admitted.
                 if self.stopped_regs.contains(&reg) {
                     let mut of_unanswered = false;
-                    for q in self.w.reqs.iter().filter(|q| q.reg == reg && q.ans == Ans::NoAnswer) {
+                    for q in self
+                        .w
+                        .reqs
+                        .iter()
+                        .filter(|q| q.reg == reg && q.ans == Ans::NoAnswer)
+                    {
                         of_unanswered |= documents_of(self.lane.db(), &r.fn_id, &q.idem)
                             .await
                             .iter()
