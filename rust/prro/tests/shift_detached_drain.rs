@@ -11,8 +11,8 @@
 //!   register with EVERY not-closed shift in manual reconciliation (operator's decision 3), one
 //!   Critical row per shift.
 //! * The `NotAcceptedOffline` ruling is refused while a detached shift exists (both entrances:
-//!   the command line and the admin page); the `Accepted` ruling is not changed — pinned as a
-//!   characterisation: the register stays stopped until support.
+//!   the command line and the admin page). (After an `Accepted` ruling the shifts return and the
+//!   drain carries on — "resume delivery", `tests/delivery_resume.rs`.)
 //! * The drain does nothing while a detached shift is in manual reconciliation; the release after
 //!   a ruling is refused while one exists; boot SW-2 sees a detached orphan; a boot of a register
 //!   holding detached shifts moves none of them.
@@ -1062,7 +1062,7 @@ async fn a_reject_of_the_current_shifts_document_stops_every_shift() {
     assert_stopped_as_a_whole(5, "b-sell-2", None).await;
 }
 
-// ─── 5. NotAcceptedOffline refused; 6. Accepted — a characterisation ────────
+// ─── 5. NotAcceptedOffline refused ───────────────────────────────────────────
 
 /// `NotAcceptedOffline` on a register stopped across a shift boundary — whichever shift the
 /// held document is in — is refused with its own answer (exit 65, the reason named), and
@@ -1102,50 +1102,6 @@ async fn a_not_accepted_offline_ruling_is_refused_while_a_detached_shift_exists(
         );
         assert_eq!(node_mode(pool).await, "STOP_MODE");
     }
-}
-
-/// CHARACTERISATION (operator's decision 3 — "stopped until support"; the way out across a
-/// shift boundary is a separate design awaiting the operator's decision): the `Accepted` ruling
-/// is not changed. On a register stopped across a shift boundary it is carried out and the node
-/// leaves the stop, but every shift stays in manual reconciliation, and the next drain tick
-/// does nothing (sends nothing, writes nothing).
-#[tokio::test]
-async fn characterisation_an_accepted_ruling_across_shifts_leaves_every_shift_in_manual_reconciliation(
-) {
-    let g = gateway(Seam::Open, false).await;
-    let pool = g.app.db();
-    let (first, second) = stopped_across_shifts(&g, 2).await;
-    let rid = pending_reservation(pool).await;
-
-    let ruled = prro::admin::resolve_operator_pending(
-        pool,
-        FN,
-        rid,
-        OperatorResolution::Accepted {
-            fiscal_number: "DPS-ACCEPTED-1".into(),
-        },
-    )
-    .await
-    .expect("the Accepted ruling is carried out");
-    eprintln!("TRACE ruled: {ruled:?}");
-    assert_ne!(
-        node_mode(pool).await,
-        "STOP_MODE",
-        "the node leaves the stop"
-    );
-    assert_eq!(row_state(pool, first).await, RMR);
-    assert_eq!(row_state(pool, second).await, RMR);
-
-    let mode = node_mode(pool).await;
-    let sends = g.tax.sends();
-    let audits = audit_total(pool).await;
-    let summary = drain_tick(&g).await.expect("the next tick");
-    assert_eq!(summary.backlog_size_before(), 0, "the drain does nothing");
-    assert_eq!(g.tax.sends(), sends, "nothing is sent");
-    assert_eq!(audit_total(pool).await, audits, "nothing is written");
-    assert_eq!(node_mode(pool).await, mode);
-    assert_eq!(row_state(pool, first).await, RMR);
-    assert_eq!(row_state(pool, second).await, RMR);
 }
 
 /// Both entrances of the ruling refuse it alike — the command line (exit 65, the reason on
