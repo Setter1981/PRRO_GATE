@@ -1,5 +1,6 @@
 test-support	prro	prro	update::apply::tests::a_backup_the_state_file_names_is_never_removed	false
 test-support	prro	prro	update::apply::tests::a_confirmed_update_prunes_its_old_backups	false
+test-support	prro	prro	update::apply::tests::a_first_rename_that_fails_moves_nothing	false
 test-support	prro	prro	update::apply::tests::a_missing_backups_folder_is_nothing_to_prune_an_unlistable_one_is_an_error	false
 test-support	prro	prro	update::apply::tests::a_missing_database_is_refused_naming_what_is_set_aside_beside_it	false
 test-support	prro	prro	update::apply::tests::a_prune_that_fails_changes_no_outcome	false
@@ -7,9 +8,12 @@ test-support	prro	prro	update::apply::tests::a_rename_held_for_a_moment_is_tried
 test-support	prro	prro	update::apply::tests::a_rename_held_for_good_fails_with_its_last_error_after_the_bounded_tries	false
 test-support	prro	prro	update::apply::tests::a_rename_that_fails_otherwise_fails_at_once	false
 test-support	prro	prro	update::apply::tests::a_rename_that_passes_at_once_is_done_at_once	false
+test-support	prro	prro	update::apply::tests::a_second_rename_that_fails_puts_the_new_program_back_under_its_name	false
 test-support	prro	prro	update::apply::tests::an_install_asks_room_for_each_database_twice_and_the_margin	false
 test-support	prro	prro	update::apply::tests::nothing_is_pruned_while_the_state_file_cannot_be_read	false
 test-support	prro	prro	update::apply::tests::only_the_windows_held_file_codes_are_held_and_only_on_windows	false
 test-support	prro	prro	update::apply::tests::the_incoming_program_keeps_the_extension	false
 test-support	prro	prro	update::apply::tests::the_newest_three_backups_of_each_database_are_kept	false
+test-support	prro	prro	update::apply::tests::the_previous_program_is_put_back_and_the_new_one_kept_as_failed	false
 test-support	prro	prro	update::apply::tests::the_real_rename_moves_a_file_and_fails_at_once_on_a_missing_one	false
+test-support	prro	prro	update::apply::tests::when_the_put_back_fails_too_the_second_renames_error_is_returned	false
