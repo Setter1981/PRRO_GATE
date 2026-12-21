@@ -18,7 +18,10 @@
 //!
 //! * **Step 1 — the checks** ([`check`], reads only; a refusal writes one WARNING
 //!   [`RETRY_REFUSED_EVENT`] row and nothing else): T1 `NOT_A_DRAIN_HOLD` — the register's live
-//!   offline session is `DRAINING` and the node's active reservation (current generation,
+//!   offline session is the drain hold's (`DRAINING`, or `OPEN` after an interrupted drain —
+//!   `held_resolution::DRAIN_HOLD_SESSION_STATES`, bd `PRRO_GATE-e69` step 3; the action runner
+//!   restores the classic stop first on an interrupted register) and the node's active
+//!   reservation (current generation,
 //!   `OUTCOME_OBSERVED` + `PENDING_APPLY`) is an OFFLINE document of that session resting `SENDING`
 //!   (the session's END and every online document are refused here); T2 `NODE_MODE` — the node is
 //!   `STOP_MODE` (a `BLOCKED` register has `recheck-tip`); T3 `CLASS_NOT_RETRIED` — the hold's

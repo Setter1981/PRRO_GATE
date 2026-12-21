@@ -873,7 +873,9 @@ pub enum ResendRefused {
 ///      repeated because time has passed ([`ResendRefused::SeedMoved`]) — not for a drain hold,
 ///      whose predecessor the `lastChk` before the resend proved;
 ///   5. the document's real wire attempts (`transport_trace`, `is_probe = 0`, the first send
-///      included) are fewer than `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
+///      included) that MAY have reached the tax service — bd `PRRO_GATE-e69` step 3: not those
+///      that provably never left (`attempts_that_may_have_left`) — are fewer than
+///      `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
 ///   6. the newest of them started on the wire (or, with no wire start recorded, was created) at
 ///      least `min_gap_secs` ago — the previous attempt may otherwise still be in flight at the tax
 ///      service ([`ResendRefused::TooSoon`]) — unless that newest attempt provably NEVER LEFT (slice

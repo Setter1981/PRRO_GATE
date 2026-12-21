@@ -45,7 +45,10 @@
 //!   * anything else → the hold stays.
 //!
 //! When the attempts are spent the resolver goes on asking `lastChk` only (our document there →
-//! accepted); sending further is the operator's («Передати ще раз», below — no cap).
+//! accepted); sending further is the operator's («Передати ще раз», below — no cap). Since bd
+//! `PRRO_GATE-e69` step 3 an attempt that provably NEVER LEFT (the evidence below) is not counted
+//! against the cap — nothing of it reached the tax service: the cap is three attempts that MAY
+//! have reached it (`delivery_reservation::authorize_resend`).
 //!
 //! The minimum gap guards a previous attempt that may still be in flight at the tax service. One
 //! that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}` evidence: the
@@ -63,7 +66,8 @@
 //! The drain sends the offline backlog; a link lost in the middle of it (a send that never left, or
 //! a lost answer) holds an OFFLINE document the same way (`record_outcome` stops the register), and
 //! escalates no shift. Such a DRAIN HOLD — a transient hold whose document is offline-origin and a
-//! document of the register's live `DRAINING` session, the stop over it having sent no shift to
+//! document of the register's live session (`DRAINING`; `OPEN` after an interrupted drain — the
+//! section below), the stop over it having sent no shift to
 //! manual reconciliation ([`is_drain_hold`], one definition read here and by the permit) — is this
 //! resolver's too, of ANY document type the drain sends (the session's BEGIN, a sale, a return,
 //! service cash, a cash advance, a shift open or a Z issued offline; not the session's END, an
@@ -89,6 +93,25 @@
 //! it is resolved exactly as before slice E2 (an offline document of the types above accepted from
 //! `lastChk`, never sent again), and nothing is sent on a register with a shift in manual
 //! reconciliation.
+//!
+//! ## While the tax service cannot be asked (bd `PRRO_GATE-e69` step 3)
+//!
+//! The register sells offline while the tax service cannot be asked; once it answers, today's
+//! rules apply unchanged. A pass whose `lastChk` could not be asked (a transport-level no-answer)
+//! does nothing by itself and spends no attempt: it REPORTS it
+//! ([`HeldResolution::last_chk_not_asked`]), and the supervisor's held-probe tick interrupts the
+//! drain stopped over its hold (`offline_sync::drain_interrupt::interrupt`: `STOP_MODE →
+//! OFFLINE`, the session `DRAINING → OPEN`; already interrupted → nothing). `prro admin
+//! check-held` does not interrupt. A pass whose `lastChk` WAS answered, over a drain interrupted
+//! with this hold, first restores the classic stop (`drain_interrupt::restore_stop`, its own short
+//! transaction) and then runs everything below exactly as it is: accepted → the completion takes
+//! the register `STOP_MODE → GOING_ONLINE` and the drain's own `OPEN → DRAINING` follows; a
+//! resend with no answer leaves the classic stop (the next pass that cannot ask interrupts
+//! again); anything the tax service answers that does not heal (an unknown tip, a definite
+//! refusal of the resend, the attempts spent) leaves the register stopped, as before. A drain hold
+//! is a document of the register's live session `DRAINING` or `OPEN`
+//! ([`DRAIN_HOLD_SESSION_STATES`]): an offline document rests `SENDING` under an `OPEN` session
+//! only after an interrupt.
 //!
 //! ## The operator's authority beside it (bd `PRRO_GATE-frt` part 3)
 //!

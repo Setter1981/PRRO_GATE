@@ -197,10 +197,33 @@ document is already there → it
 is recorded as accepted with the tax service's number (a CRITICAL `HELD_AUTO_RESOLVED` row, actor
 `system:held-resolver`), nothing is sent; the one before it is there → the SAME stored document is
 sent again — at once if the previous attempt never left the computer, else after the resend window
-of that attempt — at most THREE attempts in all, the first send included. Accepted → the drain
+of that attempt — at most THREE attempts in all, the first send included (an attempt that never
+left the computer is not counted: nothing of it reached the tax service). Accepted → the drain
 carries on by itself, the END is sent, the session closes, the register is back `ONLINE`. This is so
 for every document of the backlog: the session's BEGIN, a sale, a return, service cash, a shift
 opened or closed offline. No one needs to press anything.
+
+**While the tax service cannot be asked, the register sells offline** (bd `PRRO_GATE-e69` step 3):
+the link drops in the middle of the drain and stays down. Instead of a register refusing every sale
+until the link is back, the service's loops interrupt the drain: the register goes back to `OFFLINE`,
+its offline session to `OPEN` again (a WARNING `OFFLINE_DRAIN_INTERRUPTED` row: the cause, the mode
+it came from, the held document if any) and the cashier SELLS OFFLINE as before the link came back —
+in the same offline session, the receipts numbered and chained after the last one issued, the 36-hour
+limit counted from the session's own start and the offline codes as always. Two causes:
+`lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
+document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
+service's question about it gets no answer. What the cashier sees: sales accepted offline. What
+support sees: the status page's attention `DELIVERY_HELD_SELLING_OFFLINE` while a document is held
+(the register sells, one document waits for the tax service), `OFFLINE` mode, the interrupt's row.
+While a document is held the return-online probe leaves the register alone and `prro admin go-online`
+is refused (`DELIVERY_HELD`, exit 64; on the page: «Документ каси чекає на передачу до ДПС…») — only
+the held document's resolution takes the register back. Once the tax service answers, the service
+first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row, `by` = the resolver /
+the operator / boot) and today's rules apply unchanged: the document there → accepted; the one
+before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
+below. A restart in this state puts the classic stop back at boot (nothing is sent; the register sells
+offline again after the first question that gets no answer). An operator's own drain and
+`check-held` never interrupt.
 
 **When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
 itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
@@ -215,7 +238,12 @@ document?
 | The tax service HOLDS it (a number in the cabinet) | `accepted` with that number (§3.4) — checked with the tax service first |
 | It does NOT hold it: it refused for a cause outside the document that support has removed (the register's or the cashier's key registration, a block lifted), or the answer was lost / the link dropped, it never got it and the service's own three attempts are spent | **«Передати ще раз»** / `prro admin retry-delivery --config <path> --fn <FN>` |
 | The refusal is the chain mismatch (`-12`) | `mac-reseed` (its own ruling) |
-| Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound |
+| Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound — INCLUDING the receipts sold while the drain was interrupted (they chain after the document given up) |
+
+On a register selling offline over a held document (above), «Передати ще раз» and every ruling first
+put the classic stop back (`OFFLINE_DRAIN_INTERRUPT_ENDED`, `by: operator`) and then work exactly as on
+a stopped register; an action that is refused or gets no answer leaves the register stopped (the
+service interrupts again once its own question gets no answer).
 
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
 latest document first. Already ours — the document is recorded as accepted with the tax service's
@@ -272,6 +300,9 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_PARTIAL` | Info | Some docs held; finalize NotEligible per `DocsHeldAtSent`/`DocsHeldAtKvt1`/`DocsErRedriveQueued` reason |
 | `OFFLINE_DRAIN_KVT2_ADVANCED` | Info | Per-doc Envelope 1a/1b/1a-replay advance (Sent/Kvt1 → Kvt2) |
 | `STAGE_FINALIZE_ACK` | Info | Per-doc Envelope 2 (Kvt2 → Ack terminal) |
+| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain: the register back to `OFFLINE`, the session `DRAINING → OPEN` (§3.5) |
+| `OFFLINE_DRAIN_INTERRUPT_ENDED` | Info | The tax service answers (or an operator acts, or boot): the classic stop restored over the held document (§3.5) |
+| `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
 
 ---
 
@@ -290,7 +321,7 @@ After any Hold outcome on FN-A, per-FN backoff schedules next drain tick:
 
 **Per-FN isolation**: Backoff on FN-A не torcha FN-B.  Healthy FNs continue normal drain cadence.
 
-**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately.
+**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) clears it too: once the probe brings the register back, the first scheduled drain tick runs at once.
 
 **30min cap rationale**: aligns з 36h offline cap window (cert.NotAfter-2160min) — ~72 retries fit, sufficient coverage without operator alert spam.
 

@@ -902,10 +902,11 @@ async fn b8_a_restart_in_the_interrupted_state_restores_the_stop_then_the_resolv
 /// the codes run out.
 #[tokio::test]
 async fn b9_the_offline_limits_still_bite_while_interrupted() {
-    // The codes: five — the BEGIN and three sales took four; one sale more, then none.
+    // The codes: six — the BEGIN and three sales took four; one sale more, and the last code is
+    // the close's reserve (T2): the next sale refused.
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
-    held_second_sale(&g, 5, sale_lost_on_its_way).await;
+    held_second_sale(&g, 6, sale_lost_on_its_way).await;
     let opened_before: String =
         sqlx::query_scalar("SELECT opened_at FROM offline_sessions WHERE fiscal_number = ?")
             .bind(FN)
@@ -921,7 +922,8 @@ async fn b9_the_offline_limits_still_bite_while_interrupted() {
             .unwrap();
     assert_eq!(opened_after, opened_before, "the session's own start");
     issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
-    let _ = refused_sale(&g, "offline-sell-5").await;
+    let refused = refused_sale(&g, "offline-sell-5").await;
+    assert_eq!(refused.code, "OFFLINE_CODE_RESERVE_HELD", "{refused:?}");
     clean(pool).await;
 
     // The 36 hours, counted from the session's start.

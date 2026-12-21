@@ -64,8 +64,10 @@
 //!   handles SENT → Kvt1 advance pre-W12, but spec §6 I4 mandates
 //!   that drain itself owns the rediscovery path.
 //! - **TransientRetry-stranded pending-drain shifts (HIGH-C4-8,
-//!   2026-05-21)**: a doc that hits `RetryClass::TransientRetry`
-//!   during C4 drain moves OFFLINE_LOCAL_ACK → Sending →
+//!   2026-05-21; historical — since the CS-3 S7-1 cutover a transient
+//!   send outcome is HELD `SENDING` + STOP, never `ErrorRetryable`; see
+//!   "A link lost in the middle of the drain" below)**: a doc that hits
+//!   `RetryClass::TransientRetry` during C4 drain moves OFFLINE_LOCAL_ACK → Sending →
 //!   ErrorRetryable (via stage_send Pattern B routing).  C4 sibling-
 //!   continue is correct (non-manual-recon), but the doc exits the
 //!   C4 OFFLINE_LOCAL_ACK-only scan while the shift remains in
@@ -102,6 +104,33 @@
 //!
 //! Tests in `tests/backlog_drain_types.rs` (Commit 2) lock all four
 //! invariants at the API boundary.
+//!
+//! ## A link lost in the middle of the drain (bd `PRRO_GATE-e69`, today)
+//!
+//! What the drain does when the tax service stops answering mid-delivery — and what it leaves to
+//! others:
+//!
+//! - **A send with no answer** (a lost answer, a send that never left, `-3`): `record_outcome`
+//!   holds the document `SENDING` under an `OUTCOME_OBSERVED` + `PENDING_APPLY` reservation and
+//!   stops the register (`STOP_MODE`). The document leaves the cohort; it does NOT go to
+//!   `ERROR_RETRYABLE` and is NOT retried by the next tick (the drain skips a register in
+//!   `STOP_MODE`). The held resolver (`reconciliation::held_resolution`, slice E2) accepts it
+//!   from `lastChk` or sends the same bytes again; the supervisor's held-probe tick interrupts
+//!   the drain while that `lastChk` cannot be asked (`drain_interrupt`).
+//! - **A `SENT` / `KVT1` head whose `lastChk` could not be asked** (a transport-level no-answer):
+//!   held as before (`HoldFnDrain`, the `consecutive_holds` counter, Tier 1 / Tier 2), and
+//!   REPORTED in the summary (`DrainSummary::held_because_lastchk_not_asked`). The drain decides
+//!   nothing about the register's mode: the supervisor's scheduled drain tick interrupts the drain
+//!   on that report (`drain_interrupt`: the register `OFFLINE`, the session `OPEN` again, the
+//!   drain back-off cleared) — the register sells offline while the tax service cannot be asked;
+//!   the return-online probe brings it back, and the drain resumes with that document's replay.
+//!   An answer that does not show the document yet is not this: it stays the hold, as before.
+//!   An explicit drain (the operator's) does not interrupt.
+//! - **An unresolved delivery reservation rests** when the drain would start (a hold under an
+//!   interrupted drain, the register put to `GOING_ONLINE` by hand): the tick is skipped
+//!   (`OFFLINE_DRAIN_SKIPPED_HOLD_RESTS`) before the `OPEN → DRAINING` CAS — its send would meet
+//!   the S7-2 fence and escalate a shift. Only the hold's completion takes such a register to
+//!   `GOING_ONLINE`.
 
 use crate::app::BootError;
 use crate::db::models::enums::{DocState, NodeMode, OfflineSessionState, Severity, ShiftState};
@@ -1207,10 +1236,13 @@ async fn drain_recording<'a>(
         //     would wedge forever per M2-N2a).
         //   - transient / retryable (HoldFnDrain, ERROR_RETRYABLE,
         //     probe-required `Failed{manual_recon:false}`) → halt the chain
-        //     for THIS tick only, NO Manual; the doc stays in the cohort and
-        //     retries next tick — preserving the §6.5 retry budget + REC-1
-        //     tier degradation (a transient blip must NOT escalate to Manual
-        //     on the first hold).
+        //     for THIS tick only, NO Manual — preserving the §6.5 retry budget
+        //     + REC-1 tier degradation (a transient blip must NOT escalate to
+        //     Manual on the first hold).  A HoldFnDrain / ERROR_RETRYABLE doc
+        //     stays in the cohort and is re-probed next tick.  A SEND with no
+        //     answer is NOT retried next tick: `record_outcome` holds it
+        //     `SENDING` (out of the cohort) and stops the register; the held
+        //     resolver owns it (bd `PRRO_GATE-e69`, module docs).
         match verdict {
             DocVerdict::Advanced => {
                 // ACK predecessor — the strict chain may advance to lnd+1.
@@ -1282,9 +1314,12 @@ async fn drain_recording<'a>(
                 class,
                 manual_recon: false,
             } => {
-                // Transient/retryable (ERROR_RETRYABLE / probe-required):
-                // halt the chain THIS tick, NO Manual; the doc stays in the
-                // cohort and retries next tick (ER class-guard / re-probe).
+                // Transient/retryable (ERROR_RETRYABLE / probe-required, or a
+                // send with no answer): halt the chain THIS tick, NO Manual.
+                // An ER / probe-required doc stays in the cohort (ER class-guard
+                // / re-probe next tick); a send with no answer is HELD by
+                // `record_outcome` (`SENDING`, the register `STOP_MODE`) — not
+                // retried by the drain, the held resolver's (module docs).
                 // Already recorded as a per-doc failure by `process_one_doc`.
                 let _ = class;
                 break;
