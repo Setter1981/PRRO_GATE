@@ -1931,6 +1931,18 @@ pub async fn run_stuck_doc_guard(pool: &SqlitePool, fiscal_number: &str) -> anyh
     Ok(stuck.len())
 }
 
+/// An NC-03 payload with `shifts_not_closed` added when there is a list (more than one row not
+/// closed); unchanged otherwise.
+fn with_shifts_not_closed(
+    mut payload: serde_json::Value,
+    list: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    if let (Some(list), Some(map)) = (list, payload.as_object_mut()) {
+        map.insert("shifts_not_closed".to_string(), list.clone());
+    }
+    payload
+}
+
 /// NC-03 recovery — reconstruct a LOST `node_state` row from the surviving ledger.
 ///
 /// (external-critic FT, adjudicated 2026-06-11; AUD-L6-1 2026-06-14; SEAM-D-1 2026-06-12.)
@@ -1993,9 +2005,26 @@ pub(crate) async fn reconstruct_lost_node_state(
             }),
             None => serde_json::Value::Null,
         };
+    // Design "a new shift during a long outage", slice 4: with more than one row not closed (a
+    // detached shift beside the current one — closed offline, not yet delivered), EVERY such row
+    // is listed, oldest first, under `shifts_not_closed`: the operator reconciles them all. The
+    // key is absent otherwise, so the payload of a register without a detached shift is
+    // byte-identical to what it was.
+    let not_closed = crate::db::repositories::shifts::not_closed_shifts_for_fn(pool, fiscal_number)
+        .await?;
+    let shifts_not_closed = (not_closed.len() > 1).then(|| {
+        serde_json::Value::Array(
+            not_closed
+                .iter()
+                .map(|(id_bytes, state)| {
+                    serde_json::json!({ "shift_id": hex_lower(id_bytes), "state": state })
+                })
+                .collect(),
+        )
+    });
     let fn_owned = fiscal_number.to_string();
     // The branch-(a) BLOCKED payload — kept byte-identical (existing NC-03 tests pin it).
-    let blocked_payload = serde_json::json!({
+    let blocked_payload = with_shifts_not_closed(serde_json::json!({
         "fiscal_number": fiscal_number,
         "branch": "a-block",
         "recovered_next_lnd": next_lnd,
@@ -2005,7 +2034,7 @@ pub(crate) async fn reconstruct_lost_node_state(
         "surviving_open_shift": surviving_open_shift.clone(),
         "rationale":
             "node_state row LOST while the fiscal_documents ledger SURVIVED — LND allocator + MAC seed reconstructed from the ledger; node BLOCKED (no silent bootstrap, no trading until an operator clears the block). If surviving_open_shift is non-null, the operator MUST reconcile that shift before clearing the block — it is surfaced here, NOT auto-recovered.",
-    });
+    }), shifts_not_closed.as_ref());
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             node_state::upsert_initial_tx(
@@ -2069,7 +2098,7 @@ pub(crate) async fn reconstruct_lost_node_state(
                         stopped,
                         "NC-03 restore: node_state row vanished mid-bootstrap for FN {fn_owned}"
                     );
-                    let restore_payload = serde_json::json!({
+                    let restore_payload = with_shifts_not_closed(serde_json::json!({
                         "fiscal_number": fn_owned,
                         "branch": "a-block-reservation-restored",
                         "recovered_next_lnd": next_lnd,
@@ -2080,7 +2109,7 @@ pub(crate) async fn reconstruct_lost_node_state(
                         "restored_generation": gen,
                         "rationale":
                             "node_state row LOST while the ledger AND a live delivery reservation SURVIVED — allocator + MAC seed reconstructed, and the reservation's authority (generation + active pointer) restored so operator completion can resolve it; node STOP_MODE (not trading) pending operator resolution.",
-                    });
+                    }), shifts_not_closed.as_ref());
                     audit_log::append_tx(
                         tx,
                         "node_state",

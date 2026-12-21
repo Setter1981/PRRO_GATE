@@ -950,13 +950,9 @@ pub(super) async fn observe(
     .bind(fiscal_number)
     .fetch_optional(&mut *conn)
     .await?;
-    let unclosed_shift: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM shifts \
-         WHERE fiscal_number = ? AND state NOT IN ('CLOSED','ERROR') LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let unclosed_shift: Option<String> =
+        crate::db::repositories::shifts::unclosed_shift_state_for_fn(&mut *conn, fiscal_number)
+            .await?;
     Ok(Local {
         node,
         block,

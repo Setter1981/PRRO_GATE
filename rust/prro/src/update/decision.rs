@@ -201,11 +201,21 @@ pub async fn read_ledger(pool: &SqlitePool) -> sqlx::Result<Ledger> {
     let reissues: i64 = sqlx::query_scalar(REISSUE_PENDING_SQL)
         .fetch_one(pool)
         .await?;
-    // The same rule as `shifts::unclosed_shift_state_for_fn`, for every register at once.
-    let shifts: Vec<(String, String)> = sqlx::query_as(
-        "SELECT fiscal_number, state FROM shifts WHERE state NOT IN ('CLOSED', 'ERROR') \
-         ORDER BY fiscal_number",
-    )
+    // The same rule as `shifts::unclosed_shift_state_for_fn`, for every register at once: ONE
+    // entry per register with a shift not closed, its state the current shift's when that is not
+    // closed, else the newest not-closed row's (a register may hold a DETACHED shift — closed
+    // offline, not yet delivered — beside its current one; design "a new shift during a long
+    // outage").
+    let shifts: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT r.fiscal_number, r.state FROM shifts r \
+         WHERE r.state NOT IN ('CLOSED', 'ERROR') \
+           AND r.rowid = (SELECT s.rowid FROM shifts s \
+                          WHERE s.fiscal_number = r.fiscal_number \
+                            AND s.state NOT IN ('CLOSED', 'ERROR') \
+                          ORDER BY {} LIMIT 1) \
+         ORDER BY r.fiscal_number",
+        crate::db::repositories::shifts::UNCLOSED_SHIFT_ORDER
+    ))
     .fetch_all(pool)
     .await?;
     Ok(Ledger {
