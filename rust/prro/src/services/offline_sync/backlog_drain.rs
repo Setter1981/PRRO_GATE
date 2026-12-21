@@ -939,6 +939,36 @@ async fn drain_recording<'a>(
                 .map_err(BootError::Database)?
         {
             let mut recovery_summary = DrainSummary::new(fiscal_number.to_string(), 0);
+            // bd PRRO_GATE-y84 — the predicate above counts the session's own documents; its
+            // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
+            // that predicate. An END that was minted and is not ACK (not signed, the process died
+            // during its call, its confirmation lost, …) is not a close the tax service
+            // confirmed: it goes through the normal tick's END step (adopted by its request id:
+            // signed and sent if PREPARED / SIGNED, any other state the stop), and the session
+            // is finalized only if that END is now ACK — else PARTIAL, as the normal tick's
+            // finalize, and the session stays DRAINING. A session with no END minted (none is
+            // without a current shift) is finalized as before.
+            if session_end_minted_not_ack(pool, fiscal_number, session_id).await? {
+                ensure_and_drain_session_end(
+                    pool,
+                    deps,
+                    fiscal_number,
+                    session_id,
+                    &ns,
+                    &mut recovery_summary,
+                    clock,
+                )
+                .await?;
+                if session_end_minted_not_ack(pool, fiscal_number, session_id).await? {
+                    if let FinalizeEligibility::NotEligible { reason } =
+                        recovery_summary.finalize_eligibility()
+                    {
+                        emit_partial(pool, fiscal_number, session_id, &recovery_summary, &reason)
+                            .await?;
+                    }
+                    return Ok(recovery_summary);
+                }
+            }
             commit_finalize_envelope_at(
                 pool,
                 fiscal_number,
@@ -3008,6 +3038,24 @@ fn session_end_request_id(
     crate::db::models::ids::RequestId::from_bytes(r)
 }
 
+/// Whether the END of offline session `session_id` was minted and is not `ACK` — found by its
+/// request id ([`session_end_request_id`]), as [`ensure_and_drain_session_end`] finds it. Every
+/// state but `ACK` counts, a refused one too: none of them is a close the tax service confirmed.
+async fn session_end_minted_not_ack(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> Result<bool, BootError> {
+    let request_id = session_end_request_id(fiscal_number, session_id);
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE request_id = ?")
+            .bind(request_id.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await
+            .map_err(BootError::Database)?;
+    Ok(state.is_some_and(|s| s != DocState::Ack.as_str()))
+}
+
 /// STEP A — mint the END `PREPARED` row directly (bypassing `stage_acquire`,
 /// which rejects under GoingOnline).  Returns the synthetic `RequestId`.
 /// The END's `business_ts` is the wall clock here (the unit tests' entry); the drain mints
@@ -3488,7 +3536,9 @@ enum FinalizeEntry {
     /// docs already in `Ack`.  Prior drain tick committed
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
-    /// the same 5-write envelope with distinct audit shape.
+    /// the same 5-write envelope with distinct audit shape — and, when
+    /// the session's END was minted, only once that END is `Ack`
+    /// (bd PRRO_GATE-y84; the END step runs first in that tick).
     CrashRecovery,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
