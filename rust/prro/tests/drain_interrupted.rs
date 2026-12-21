@@ -1115,34 +1115,6 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     .unwrap();
     assert!(!stuck(pool).await, "clean again");
 
-    // Review round R5 — not a transient hold.
-    let set_class = |class: &'static str| {
-        sqlx::query(
-            "UPDATE delivery_reservation SET routing_class = ? \
-             WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
-        )
-        .bind(class)
-        .bind(FN)
-        .execute(pool)
-    };
-    set_class("TerminalReject").await.unwrap();
-    assert!(stuck(pool).await, "not a transient hold: stuck");
-    set_class("TransientRetry").await.unwrap();
-    assert!(!stuck(pool).await, "clean again");
-
-    // R5 — a shift of the register in manual reconciliation.
-    let shift = current(pool).await;
-    let set_shift = |state: &'static str| {
-        sqlx::query("UPDATE shifts SET state = ? WHERE shift_id = ?")
-            .bind(state)
-            .bind(shift.as_bytes().to_vec())
-            .execute(pool)
-    };
-    set_shift(RMR).await.unwrap();
-    assert!(stuck(pool).await, "a shift in manual reconciliation: stuck");
-    set_shift("OPENED").await.unwrap();
-    assert!(!stuck(pool).await, "clean again");
-
     // Its session not OPEN.
     sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE fiscal_number = ?")
         .bind(FN)
@@ -1196,6 +1168,52 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
         .await
         .unwrap();
         assert!(stuck(pool).await, "{mark}: stuck");
+    }
+
+    // R5 — holds production never interrupts, put OFFLINE over an OPEN session by hand: a hold
+    // that is not transient (an unreadable `-4` answer, `ProbeRequired`); a transient hold whose
+    // drain stop sent the shift to manual reconciliation (an answer with another number).
+    for case in ["not_transient", "manual_reconciliation"] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog_of_three(&g, 10).await;
+        match case {
+            "not_transient" => g.tax.reject_send_with(2, -4),
+            _ => g.tax.answer_another_id_in(2),
+        }
+        stop(&g).await;
+        let (class, shift_rmr): (Option<String>, bool) = sqlx::query_as(
+            "SELECT dr.routing_class, EXISTS(SELECT 1 FROM shifts \
+                     WHERE fiscal_number = dr.fiscal_number AND state = ?) \
+             FROM delivery_reservation dr WHERE dr.fiscal_number = ? \
+               AND dr.apply_state = 'PENDING_APPLY'",
+        )
+        .bind(RMR)
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        match case {
+            "not_transient" => {
+                assert_ne!(class.as_deref(), Some("TransientRetry"), "fixture");
+                assert!(!shift_rmr, "fixture");
+            }
+            _ => {
+                assert_eq!(class.as_deref(), Some("TransientRetry"), "fixture");
+                assert!(shift_rmr, "fixture");
+            }
+        }
+        sqlx::query("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?")
+            .bind(FN)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE offline_sessions SET state = 'OPEN' WHERE fiscal_number = ?")
+            .bind(FN)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(stuck(pool).await, "{case}: stuck");
     }
 }
 
