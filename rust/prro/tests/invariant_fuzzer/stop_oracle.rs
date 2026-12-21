@@ -1040,6 +1040,27 @@ pub async fn check_service_holds_issued(ctx: &FuzzCtx, at_end: bool) -> Result<(
                 ));
             }
         }
+        // An issued offline document of a CLOSED session is delivered by the ledger's own count
+        // (the drain closes a session only once its cohort is through).
+        let closed: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.state \
+             FROM fiscal_documents fd JOIN offline_sessions s \
+               ON s.offline_session_id = fd.offline_session_id \
+             WHERE fd.fiscal_number = ? AND s.state = 'CLOSED' \
+               AND fd.state IN ('OFFLINE_LOCAL_ACK', 'SENT', 'KVT1', 'KVT2', 'ACK')",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .expect("the documents of the closed sessions");
+        for (doc, lnd, doc_type, state) in &closed {
+            if !held.contains_key(doc.as_str()) {
+                return Err(format!(
+                    "document {doc} (lnd {lnd}, {doc_type}, {state}) of a CLOSED offline session \
+                     is not at the tax service"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1544,6 +1565,21 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
             });
         }
     }
+    // S2, the end half — before S1b, so a document the ledger lost is named as what it is.
+    for (ctx, _) in regs {
+        if diverged_regs.contains(ctx.fn_id()) {
+            continue;
+        }
+        if let Err(e) = check_service_holds_issued(ctx, true).await {
+            red(
+                format!(
+                    "S2 at the end (after the all-clear settle) on register {}: {e}",
+                    ctx.fn_id()
+                ),
+                &record_of(ctx.fn_id()).history,
+            );
+        }
+    }
     for (ctx, _) in regs {
         let fn_id = ctx.fn_id();
         let rec = record_of(fn_id);
@@ -1572,20 +1608,6 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
                     &rec.history,
                 ),
             }
-        }
-    }
-    for (ctx, _) in regs {
-        if diverged_regs.contains(ctx.fn_id()) {
-            continue;
-        }
-        if let Err(e) = check_service_holds_issued(ctx, true).await {
-            red(
-                format!(
-                    "S2 at the end (after the all-clear settle) on register {}: {e}",
-                    ctx.fn_id()
-                ),
-                &record_of(ctx.fn_id()).history,
-            );
         }
     }
     let mut causes: BTreeSet<Cause> = BTreeSet::new();
