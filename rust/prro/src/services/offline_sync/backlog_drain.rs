@@ -3934,17 +3934,8 @@ async fn commit_finalize_envelope(
                 ));
             }
             // (2b) Design "a new shift during a long outage", slice 3: every DETACHED shift of
-            // the register (closed offline, not the current one) is closed here — edge 13,
-            // its closing drawer stored — oldest first, beside the current shift's own edge.
-            let closed_detached = close_detached_shifts_tx(tx, &fiscal_number_owned).await?;
-            if !closed_detached.is_empty() {
-                payload_owned["detached_shifts_closed"] = serde_json::Value::Array(
-                    closed_detached
-                        .iter()
-                        .map(|id| serde_json::Value::String(hex_lower(id.as_bytes())))
-                        .collect(),
-                );
-            }
+            // the register is closed here (edge 13), named in the completion row.
+            close_detached_shifts_tx(tx, &fiscal_number_owned, &mut payload_owned).await?;
             // (3) MED-W9B-1 (2026-05-21): close the pending-drain
             // shift ladder atomically with the mode + session
             // transition.  Only fires if the prereq pass observed
@@ -4039,9 +4030,10 @@ struct DetachedShiftNotClosable(String);
 /// The finalize's close of the register's DETACHED shifts (design "a new shift during a long
 /// outage", slice 3), inside the finalize envelope: every detached row
 /// ([`shifts::detached_for_fn_tx`], oldest first) is checked first, then each is closed by edge
-/// 13 (`apply_detached_shift_transition`, which stores that shift's closing drawer). Returns the
-/// closed shifts, oldest first (empty for a register with no detached shift: one read, no
-/// write).
+/// 13 (`apply_detached_shift_transition`, which stores that shift's closing drawer), before the
+/// current shift's own edge. The closed shifts' ids (oldest first) are added to
+/// `completion_payload` — the envelope's completion row — as `detached_shifts_closed`; with no
+/// detached shift the key is not added (one read, no write: the row is what it always was).
 ///
 /// Each row must be `CLOSING_LOCAL_PENDING_DRAIN` (a detached shift in manual reconciliation
 /// at a finalize is a contradiction — the drain does nothing for such a register), and its
@@ -4052,7 +4044,8 @@ struct DetachedShiftNotClosable(String);
 async fn close_detached_shifts_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
-) -> anyhow::Result<Vec<ShiftId>> {
+    completion_payload: &mut serde_json::Value,
+) -> anyhow::Result<()> {
     let detached = shifts::detached_for_fn_tx(tx, fiscal_number).await?;
     for row in &detached {
         let shift_hex = hex_lower(row.shift_id.as_bytes());
@@ -4102,9 +4095,13 @@ async fn close_detached_shifts_tx(
             ))
             .into());
         }
-        closed.push(row.shift_id);
+        let id_hex = hex_lower(row.shift_id.as_bytes());
+        closed.push(serde_json::Value::String(id_hex));
     }
-    Ok(closed)
+    if !closed.is_empty() {
+        completion_payload["detached_shifts_closed"] = serde_json::Value::Array(closed);
+    }
+    Ok(())
 }
 
 /// NotEligible-arm helper: emit `OFFLINE_DRAIN_PARTIAL` audit with the
