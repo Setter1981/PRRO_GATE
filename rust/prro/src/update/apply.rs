@@ -1928,7 +1928,9 @@ mod tests {
     fn a_rename_that_fails_otherwise_fails_at_once() {
         let others: [(&str, fn() -> std::io::Error); 3] = [
             ("not found", || std::io::ErrorKind::NotFound.into()),
-            ("a made-up code", || std::io::Error::from_raw_os_error(98_765)),
+            ("a made-up code", || {
+                std::io::Error::from_raw_os_error(98_765)
+            }),
             ("no code", || std::io::Error::other("refused")),
         ];
         for windows in [true, false, cfg!(windows)] {
@@ -1945,7 +1947,11 @@ mod tests {
                     |_| pauses += 1,
                 )
                 .unwrap_err();
-                assert_eq!(e.to_string(), error().to_string(), "{what}, windows {windows}");
+                assert_eq!(
+                    e.to_string(),
+                    error().to_string(),
+                    "{what}, windows {windows}"
+                );
                 assert_eq!((calls, pauses), (1, 0), "{what}, windows {windows}");
             }
         }
