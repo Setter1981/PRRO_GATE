@@ -730,7 +730,10 @@ async fn a_qr_too_big_for_the_drivers_page_is_refused_at_once_or_fails_when_foun
     assert_eq!(code, 502, "{a}");
     assert_eq!(a["outcome"], "failed", "{a}");
     assert_eq!(a["reason_code"], "bad_item", "{a}");
-    assert!(a["reason_text"].as_str().unwrap().contains("177 modules"), "{a}");
+    assert!(
+        a["reason_text"].as_str().unwrap().contains("177 modules"),
+        "{a}"
+    );
     // Now the page is known: refused before it is queued, naming the item.
     let (code, a) = print(&f.app, &job("wait", "q2", qr)).await;
     assert_eq!(code, 400, "{a}");
@@ -787,7 +790,15 @@ fn a_port_that_asks_for_a_file_name_is_refused() {
         let why = prompting_port(port).unwrap_or_else(|| panic!("{port:?} was taken"));
         assert!(why.contains("asks for a file name"), "{why}");
     }
-    for port in ["USB001", "IP_192.0.2.10", "COM1:", "LPT1:", "nul:", "print-service-test-port", ""] {
+    for port in [
+        "USB001",
+        "IP_192.0.2.10",
+        "COM1:",
+        "LPT1:",
+        "nul:",
+        "print-service-test-port",
+        "",
+    ] {
         assert_eq!(prompting_port(port), None, "{port:?}");
     }
 }

@@ -113,7 +113,9 @@ fn the_printer_address_and_dir_keys_belong_to_their_methods() {
     let t = refused_on_windows(&format!("{ONE_PRINTER}printer = \"POS-80\"\n"));
     assert!(t.contains("printer #1 (\"front\")"), "{t}");
     assert!(
-        t.contains("printer is for method \"windows_raw\" or \"windows_driver\", not \"escpos_tcp\""),
+        t.contains(
+            "printer is for method \"windows_raw\" or \"windows_driver\", not \"escpos_tcp\""
+        ),
         "{t}"
     );
     let file = "[[printer]]\nname = \"a\"\nmethod = \"file\"\ndir = \"/var/out\"\nbase = \"58mm\"\nprinter = \"POS-80\"\n";
@@ -326,7 +328,10 @@ fn windows_driver_works_only_on_windows() {
 fn this_build_refuses_windows_driver_at_start() {
     let t = refused(DRIVER_PRINTER);
     assert!(t.contains("printer #1 (\"front\")"), "{t}");
-    assert!(t.contains("\"windows_driver\" works only on Windows"), "{t}");
+    assert!(
+        t.contains("\"windows_driver\" works only on Windows"),
+        "{t}"
+    );
 }
 
 /// This build, at start: the Windows build takes `windows_driver`.
@@ -339,14 +344,15 @@ fn this_build_accepts_windows_driver_at_start() {
 
 #[test]
 fn the_keys_of_the_other_methods_are_refused_for_windows_driver_and_its_own_for_them() {
+    const ESCPOS: &str = "\"escpos_tcp\", \"file\" or \"windows_raw\"";
     for (key, value, owners) in [
         ("address", "\"192.0.2.10:9100\"", "\"escpos_tcp\""),
         ("dir", "\"/var/out\"", "\"file\""),
-        ("code_page", "\"cp1251\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
-        ("code_page_number", "46", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
-        ("cut", "\"partial\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
-        ("qr", "\"native\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
-        ("drawer", "true", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+        ("code_page", "\"cp1251\"", ESCPOS),
+        ("code_page_number", "46", ESCPOS),
+        ("cut", "\"partial\"", ESCPOS),
+        ("qr", "\"native\"", ESCPOS),
+        ("drawer", "true", ESCPOS),
     ] {
         let t = refused_on_windows(&format!("{DRIVER_PRINTER}{key} = {value}\n"));
         assert!(t.contains("printer #1 (\"front\")"), "{key}: {t}");

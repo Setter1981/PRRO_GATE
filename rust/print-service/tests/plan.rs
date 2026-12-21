@@ -104,7 +104,10 @@ fn modules_of(rects: &[Cmd], n: u32, qx: u32, qy: u32, mx: u32, my: u32) -> Vec<
         let Cmd::Rect { x, y, w, h } = *r else {
             panic!("not a rectangle among the QR's: {r:?}")
         };
-        assert!(x >= qx && y >= qy, "{r:?} is outside the QR at ({qx}, {qy})");
+        assert!(
+            x >= qx && y >= qy,
+            "{r:?} is outside the QR at ({qx}, {qy})"
+        );
         assert_eq!((x - qx) % mx, 0, "{r:?} does not start on a module");
         assert_eq!(w % mx, 0, "{r:?} is not whole modules wide");
         assert_eq!((y - qy) % my, 0, "{r:?} does not start on a row");
@@ -338,7 +341,14 @@ fn golden_plan_58mm_203dpi() {
         text(0, 48, 12, 24, false, "Хліб"),
         rect(0, 81, 384, 2),
         rect(0, 85, 384, 2),
-        text(0, 96, 12, 24, false, &format!("Хліб{}25.00", " ".repeat(23))),
+        text(
+            0,
+            96,
+            12,
+            24,
+            false,
+            &format!("Хліб{}25.00", " ".repeat(23)),
+        ),
     ];
     assert_eq!(p.cmds[..5], head[..]);
     // The QR: version 1 (21 modules), module 5 (the 58 mm default), centred: (384 − 105) / 2;
@@ -372,7 +382,14 @@ fn golden_plan_80mm_203dpi() {
         text(0, 48, 12, 24, false, "Хліб"),
         rect(0, 81, 576, 2),
         rect(0, 85, 576, 2),
-        text(0, 96, 12, 24, false, &format!("Хліб{}25.00", " ".repeat(39))),
+        text(
+            0,
+            96,
+            12,
+            24,
+            false,
+            &format!("Хліб{}25.00", " ".repeat(39)),
+        ),
     ];
     assert_eq!(p.cmds[..5], head[..]);
     let code = qr_matrix("1").unwrap();
@@ -484,7 +501,9 @@ fn margins_and_a_chars_per_line_override_move_and_size_the_grid() {
 // ── pages ────────────────────────────────────────────────────────────────────
 
 fn long_receipt(lines: usize) -> Vec<Item> {
-    (0..lines).map(|i| text_item(&format!("line {i}"))).collect()
+    (0..lines)
+        .map(|i| text_item(&format!("line {i}")))
+        .collect()
 }
 
 /// The texts of `cmds` in order, and the pages they are on.
@@ -509,7 +528,10 @@ fn a_long_receipt_on_a_page_as_long_as_the_job_has_no_page_break() {
     assert!(!p.cmds.contains(&Cmd::PageBreak));
     assert_eq!(p.pages, 1);
     assert_eq!(p.length, 120 * 24);
-    assert_eq!(p.cmds.last(), Some(&text(0, 119 * 24, 12, 24, false, "line 119")));
+    assert_eq!(
+        p.cmds.last(),
+        Some(&text(0, 119 * 24, 12, 24, false, "line 119"))
+    );
 }
 
 #[test]
@@ -518,10 +540,7 @@ fn a_long_receipt_on_short_pages_goes_on_page_by_page_without_losing_or_repeatin
     // 590 px hold 24 lines of 24 px (576); the 25th would straddle the page's end.
     let p = plan(&l, &page(W80, 590, 203, false), &grid(48)).unwrap();
     assert_eq!(p.pages, 5);
-    assert_eq!(
-        p.cmds.iter().filter(|c| **c == Cmd::PageBreak).count(),
-        4
-    );
+    assert_eq!(p.cmds.iter().filter(|c| **c == Cmd::PageBreak).count(), 4);
     let got = texts_by_page(&p.cmds);
     let want: Vec<(u32, String)> = (0..120)
         .map(|i| (i / 24 + 1, format!("line {i}")))
@@ -633,7 +652,10 @@ fn a_qr_wider_than_the_grid_gets_smaller_modules_and_one_that_cannot_fit_is_refu
     let data = "x".repeat(500);
     let code = qr_matrix(&data).unwrap();
     let n = code.width;
-    assert!(n * 16 > W58, "the test needs a QR wider than 58 mm paper at size 16");
+    assert!(
+        n * 16 > W58,
+        "the test needs a QR wider than 58 mm paper at size 16"
+    );
     let cmds = one_qr(&data, Some(16), &page(W58, 3000, 203, false), &grid(32)).unwrap();
     let (qx, qy, mx, my) = module_of(&cmds, n);
     assert_eq!(mx, W58 / n);
@@ -654,7 +676,13 @@ fn a_qr_wider_than_the_grid_gets_smaller_modules_and_one_that_cannot_fit_is_refu
     assert_eq!((r.code, r.item_index), (reason::BAD_ITEM, Some(0)));
     assert!(r.text.contains("177 modules"), "{}", r.text);
     // On a paged printer the QR fits one page too: smaller modules on a short page.
-    let cmds = one_qr(&data, Some(6), &page(W80, (n + 8) * 4, 203, false), &grid(48)).unwrap();
+    let cmds = one_qr(
+        &data,
+        Some(6),
+        &page(W80, (n + 8) * 4, 203, false),
+        &grid(48),
+    )
+    .unwrap();
     assert_eq!(module_of(&cmds, n).2, 4);
 }
 
@@ -688,8 +716,8 @@ fn the_qr_is_the_items_text_in_byte_mode_error_correction_m() {
     }
     // Why byte mode is chosen by hand: left to itself the encoder puts these UTF-8 bytes in its
     // Kanji mode, and a phone would read Japanese characters instead of the text.
-    let auto = QrCode::with_error_correction_level("ВВВВВВВВВВВВВВВВ".as_bytes(), EcLevel::M)
-        .unwrap();
+    let auto =
+        QrCode::with_error_correction_level("ВВВВВВВВВВВВВВВВ".as_bytes(), EcLevel::M).unwrap();
     let w = auto.width();
     let auto: Vec<Vec<bool>> = (0..w)
         .map(|y| (0..w).map(|x| auto[(x, y)] == Color::Dark).collect())
