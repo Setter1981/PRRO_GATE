@@ -13,7 +13,8 @@
 | FN entered STOP_MODE (Tier 2 auto-escalation) | `prro admin reset-stop-mode` після root-cause resolution |
 | FN `BLOCKED` by the boot tip guard (`TIP_GUARD_STALE_LEDGER`, divergence `MISMATCH`) and the DPS's latest check may be our own tip (e.g. after a request for offline codes) | first restart the service — it re-checks the tip by itself and lifts the block when the DPS confirms our tip (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`); the same check without a start, service stopped: `prro admin recheck-tip --config <path> --fn <FN>`; a real divergence stays `BLOCKED` either way (see `BACKUP_RESTORE_RUNBOOK.md` §3) |
 | The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — the number is checked with the tax service first (exit 65 `ACCEPTED_NOT_CONFIRMED`: not the number it holds; exit 75: ask later), then delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
-| The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
+| The link dropped in the middle of the drain (a lost answer, a send that never left) | nothing at first — the service heals it by itself once the link is back: it asks the tax service, accepts the document if the tax service has it, else sends the same document again (at most three attempts in all); the drain then carries on (§3.5) |
+| The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got, after the service's own three attempts) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -186,12 +187,31 @@ ruling's post-step `NOTHING_TO_RESUME` writes nothing):
 ### 3.5 A drain stop — which tool when (`retry-delivery`, «Передати ще раз»)
 
 **Symptom**: the drain stopped on an offline document (the register `STOP_MODE`, the document held
-for a ruling). First look in the taxpayer's cabinet: does the tax service hold the document?
+for a ruling).
+
+**What heals by itself** (bd `PRRO_GATE-e69` step 2, slice E2): when the link drops in the middle of
+the drain — the answer is lost, or the send never left the computer — the service keeps asking the
+tax service (every 10 s for the first 10 minutes of the stop, then every minute; while the link is
+down a question gets no answer, nothing else is done and no attempt is spent). Once it answers: the
+document is already there → it
+is recorded as accepted with the tax service's number (a CRITICAL `HELD_AUTO_RESOLVED` row, actor
+`system:held-resolver`), nothing is sent; the one before it is there → the SAME stored document is
+sent again — at once if the previous attempt never left the computer, else after the resend window
+of that attempt — at most THREE attempts in all, the first send included. Accepted → the drain
+carries on by itself, the END is sent, the session closes, the register is back `ONLINE`. This is so
+for every document of the backlog: the session's BEGIN, a sale, a return, service cash, a shift
+opened or closed offline. No one needs to press anything.
+
+**When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
+itself; after the service's three attempts a lost document waits for «Передати ще раз»; a hold
+around which the register's state was rebuilt at the start (NC-03), and the session's END held, wait
+for their rulings. Then first look in the taxpayer's cabinet: does the tax service hold the
+document?
 
 | What you see | What to press |
 |---|---|
 | The tax service HOLDS it (a number in the cabinet) | `accepted` with that number (§3.4) — checked with the tax service first |
-| It does NOT hold it: it refused for a cause outside the document that support has removed (the register's or the cashier's key registration, a block lifted), or the answer was lost / the link dropped and it never got it | **«Передати ще раз»** / `prro admin retry-delivery --config <path> --fn <FN>` |
+| It does NOT hold it: it refused for a cause outside the document that support has removed (the register's or the cashier's key registration, a block lifted), or the answer was lost / the link dropped, it never got it and the service's own three attempts are spent | **«Передати ще раз»** / `prro admin retry-delivery --config <path> --fn <FN>` |
 | The refusal is the chain mismatch (`-12`) | `mac-reseed` (its own ruling) |
 | Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound |
 

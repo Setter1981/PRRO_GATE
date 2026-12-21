@@ -95,12 +95,15 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   `PREPARED → SIGNED → ENCRYPTED → SENDING → SENT → KVT1 → KVT2 → ACK`. `SENDING` is the ADR-M3-A9
   intent marker written BEFORE the wire send (boot recovers `Sending → ErrorRetryable` with ZERO
   re-sends — boot never sends). The only resend is the held resolver's (slice E1a,
-  `held_resolution.rs`): the SAME stored bytes, only when `lastChk` shows the held document's
-  predecessor, at most three wire attempts per document in total; the test server refuses an exact
-  copy of a document it holds with `-12` naming its own hash, and acceptance still needs the id
-  from `lastChk` or the answer. M3b Pattern C adds `OFFLINE_LOCAL_ACK` (durable offline
-  commit, precedes drain). Non-happy terminals: `REJECTED`, `CANCELLED`, `ERROR_RETRYABLE`,
-  `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued). An online
+  `held_resolution.rs`; since slice E2 also for an offline document the drain holds after a lost
+  answer or a send that never left): the SAME stored bytes, only when `lastChk` shows the held
+  document's predecessor, at most three wire attempts per document in total by itself; the
+  operator's «Передати ще раз» (`delivery_retry.rs`) sends through the same door with no cap. The
+  test server refuses an exact copy of a document it holds with `-12` naming its own hash, and
+  acceptance still needs the id from `lastChk` or the answer. M3b Pattern C adds
+  `OFFLINE_LOCAL_ACK` (durable offline commit, precedes drain). Non-happy terminals: `REJECTED`,
+  `CANCELLED`, `ERROR_RETRYABLE`, `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal,
+  never issued). An online
   sale/return/service-cash whose send provably never left (`NoResponse{LocalHandshakeFailure}`)
   goes `SENDING → ABORTED` (register not stopped; the reservation stays `SUBMITTED_UNKNOWN`, the
   scan accepts it only with that evidence) and the same request is re-issued offline under a
