@@ -498,7 +498,7 @@ fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
                 text,
             } => {
                 let fb = font_box(*cell_w, *cell_h);
-                let key = (*bold, fb.w, fb.h);
+                let key = (*bold, 0, 0);
                 let f = match fonts.iter().find(|(k, _)| *k == key) {
                     Some((_, f)) => f.0,
                     None => {
