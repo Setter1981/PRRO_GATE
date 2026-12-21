@@ -168,5 +168,6 @@ pub async fn record_not_confirmed(
         actor,
         Some(&payload.to_string()),
     )
-    .await
+    .await?;
+    Ok(())
 }
