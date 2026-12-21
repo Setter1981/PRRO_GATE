@@ -963,7 +963,7 @@ pub(crate) async fn authorize_resend(
     // E2: whether the hold is a drain hold — the resolver's one definition
     // (`held_resolution::is_drain_hold`); read only under its authority.
     let drain_hold = match authority {
-        ResendAuthority::HeldResolver { .. } => is_drain_hold(&mut **tx, reservation_id)
+        ResendAuthority::HeldResolver { .. } => is_drain_hold(tx, reservation_id)
             .await
             .map_err(ResendRefused::Db)?,
         ResendAuthority::Operator { .. } => false,
