@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use prro::app::App;
@@ -495,6 +496,44 @@ async fn a_refusal_answers_every_route_of_every_listener_and_records_nothing() {
     assert_eq!(a.body["error_code"], "FN_NOT_PROVISIONED", "{a:?}");
     assert_eq!(a.retry_after, None, "{a:?}");
     assert_eq!(stand.count("SELECT COUNT(*) FROM ingress_inbox").await, 0);
+}
+
+/// A stop the owner ASKED for (`stop_servers`) is not a listener's death. While the servers
+/// serve with no refusal in force, a core behind them can still be reached — the set is not
+/// quiesced — and nothing died. Asked to stop, every server ends: the port answers nothing any
+/// more, the set is quiesced, and `died` stays unresolved — a round's fronts task waits on it to
+/// tell a listener that stopped serving BY ITSELF (a loop death) from its own shutdown.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asked_stop_ends_every_server_and_is_not_a_death() {
+    let stand = Stand::new().await;
+    let fronts = ListenerFronts::bind(&stand.cfg.listeners, None, None)
+        .await
+        .expect("bind");
+    fronts.open();
+    let served = http(stand.addr(), "GET", &format!("/v1/status/{FN}"), "")
+        .await
+        .expect("served");
+    assert_eq!(served.body["error_code"], "FN_NOT_PROVISIONED", "{served:?}");
+    assert!(
+        fronts.quiesced().now_or_never().is_none(),
+        "the servers serve, no refusal in force: not quiesced"
+    );
+    assert!(fronts.died().now_or_never().is_none(), "nothing died");
+
+    fronts.stop_servers();
+    tokio::time::timeout(Duration::from_secs(10), fronts.quiesced())
+        .await
+        .expect("asked to stop, every server ends");
+    assert!(
+        http(stand.addr(), "GET", &format!("/v1/status/{FN}"), "")
+            .await
+            .is_none(),
+        "nothing serves the port any more"
+    );
+    assert!(
+        fronts.died().now_or_never().is_none(),
+        "a stop that was asked for is not a death"
+    );
 }
 
 /// The order of an install's stop, with the production write path behind the fronts:

@@ -4404,6 +4404,59 @@ mod tests {
         looping.await.unwrap().unwrap();
     }
 
+    /// "Since" is the moment the loop first found THIS release waiting: the same release that
+    /// keeps waiting — whatever for — keeps it; another release found waiting starts its own.
+    /// It is shown to the second, so two looks within one second cannot tell the two apart:
+    /// the first moment is set an hour back in the controller's record, not waited for.
+    #[test]
+    fn the_same_release_keeps_its_since_and_another_one_starts_anew() {
+        let (_dir, c) = controller(false);
+        let (tx, rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        let nine: Version = "9.0.0".parse().unwrap();
+        let ten: Version = "10.0.0".parse().unwrap();
+        let an_hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        let first = an_hour_ago.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        *lock(&c.waiting) = Some(Waiting {
+            version: nine,
+            since: an_hour_ago,
+            waits_for: WAITS_FOR_SHIFT,
+        });
+
+        // The same release, still waiting — now for a document: the same "since".
+        c.note_waiting(Some(nine), Some(WAITS_FOR_DOCUMENT));
+        assert_eq!(
+            c.status().waiting,
+            Some((
+                "9.0.0".to_string(),
+                first.clone(),
+                WAITS_FOR_DOCUMENT.to_string()
+            )),
+            "the same release keeps the moment it was first found waiting"
+        );
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .map(|n| (n.since.clone(), n.waits_for.clone())),
+            Some((first.clone(), WAITS_FOR_DOCUMENT.to_string())),
+            "and the status route shows it"
+        );
+
+        // Another release found waiting: its own "since", from this look.
+        let before = chrono::Utc::now();
+        c.note_waiting(Some(ten), Some(WAITS_FOR_SHIFT));
+        let found = lock(&c.waiting).clone().expect("it waits");
+        assert_eq!(found.version, ten);
+        assert!(found.since >= before, "another release starts anew: {found:?}");
+        let (version, since, waits_for) = c.status().waiting.expect("it waits");
+        assert_eq!(
+            (version.as_str(), waits_for.as_str()),
+            ("10.0.0", WAITS_FOR_SHIFT)
+        );
+        assert_ne!(since, first, "not the moment of the release before it");
+        assert_eq!(rx.borrow().as_ref().map(|n| n.since.clone()), Some(since));
+    }
+
     // ─── slice G part 2: WHEN a release installs ───
 
     async fn manifest_requests(server: &wiremock::MockServer) -> usize {
@@ -4870,6 +4923,33 @@ mod tests {
         );
     }
 
+    /// Reported once PER RELEASE: a newer release that takes over a long wait (the wait is of
+    /// an update pending, which a newer release inherits) is reported too — once — and the
+    /// release reported before it is not reported again.
+    #[tokio::test]
+    async fn a_newer_release_inheriting_a_long_wait_is_reported_once_too() {
+        let (_dir, c, pool) = waiting_for(4, enabled()).await;
+        c.evaluate().await.unwrap();
+        assert_eq!(waited_rows(&pool).await.len(), 1);
+
+        let mut newer = staged(Urgency::Normal);
+        newer.release.version = "9.1.0".parse().unwrap();
+        c.set_staged(Some(newer));
+        let (taken, decision) = c.evaluate().await.unwrap().unwrap();
+        assert_eq!(decision, Decision::InstallNow);
+        assert_eq!(taken.release.urgency, Urgency::Urgent, "taken as an urgent one");
+        let rows = waited_rows(&pool).await;
+        assert_eq!(rows.len(), 2, "the newer release is reported too: {rows:?}");
+        assert_eq!(rows[0]["version"], "9.0.0");
+        assert_eq!(rows[1]["version"], "9.1.0");
+        assert_eq!(rows[1]["code"], "V9_1_0");
+        assert_eq!(rows[1]["days"], 4, "the inherited wait");
+
+        // Looked at again: neither is reported a second time.
+        c.evaluate().await.unwrap();
+        assert_eq!(waited_rows(&pool).await.len(), 2);
+    }
+
     /// `escalate_after_days = 0`: never.
     #[tokio::test]
     async fn escalate_after_zero_days_never_escalates() {
@@ -4962,6 +5042,50 @@ mod tests {
         c.set_confirm_pending(true);
         c.confirm_if_pending(&pool).await.unwrap();
         assert_eq!(since_in(&pool).await, None, "installed: the wait ends");
+    }
+
+    /// A check that stages a release keeps its signed files beside the package, as fetched —
+    /// the `.sig2` with them: the next start of the program (a new controller over the same
+    /// folders, nothing staged in its memory) verifies them again and asks for the install
+    /// before it serves. Without them every restart would leave the release to the loop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_staged_by_a_check_is_installed_by_the_next_start() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (dir, c, pool) = sourced(&server, public).await;
+        publish_normal(&server, &pkcs8, "0.2.0", b"package two").await;
+        c.check().await.unwrap();
+        assert_eq!(
+            c.staged().map(|s| s.release.version.to_string()).as_deref(),
+            Some("0.2.0")
+        );
+        let (_, _, second) = super::super::staged_release::load(
+            &super::super::staged_release::dir_in(&c.layout().staging_dir),
+        )
+        .expect("the signed files are kept");
+        assert!(!second.is_empty(), "the second signature file is kept too");
+
+        let next = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                ..UpdatesCfg::default()
+            },
+            c.layout().clone(),
+            rooted(public),
+            dir.path().join("prro.toml"),
+        );
+        next.allow_install_at_start(true);
+        assert!(
+            next.install_at_start(&pool).await,
+            "{:?}",
+            next.status().last_result
+        );
+        assert_eq!(
+            next.take_install_request()
+                .map(|s| s.release.version.to_string())
+                .as_deref(),
+            Some("0.2.0")
+        );
     }
 
     async fn since_in(pool: &sqlx::SqlitePool) -> Option<String> {
