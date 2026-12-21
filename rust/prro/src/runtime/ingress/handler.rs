@@ -256,6 +256,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // reachable so the shift is never wedged un-closable for lack of a code).
         // RETRYABLE 503: the operator seeds codes and the SAME op retries.
         | "OFFLINE_CODE_RESERVE_HELD"
+        // The same reserve for an offline SHIFT_OPEN: it would leave the shift's Z no code
+        // (operator's decision 2 of 2026-12-20).  Nothing minted.  RETRYABLE 503.
+        | "OFFLINE_CODES_TOO_FEW_FOR_SHIFT"
         // The tax service cannot be reached and the register may not work offline now
         // (automatic offline entry not possible).  Nothing minted.  RETRYABLE 503.
         | "DPS_UNREACHABLE"
@@ -1186,6 +1189,21 @@ async fn handle_command_unobserved(
                     &rid_hex,
                     code,
                     format!("node refused fiscalization ({code})"),
+                ),
+                // Operator's decision 2 of 2026-12-20 — the offline open would leave its Z no code.
+                FiscalError::OfflineCodesTooFewForShift {
+                    free_codes,
+                    codes_needed,
+                    ..
+                } => err(
+                    &rid_hex,
+                    "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
+                    format!(
+                        "offline shift open refused: the register holds {free_codes} offline \
+                         code(s), opening the shift offline needs {codes_needed} (the open, its \
+                         Z, and the offline session BEGIN while it is not issued); the same \
+                         request is carried out once codes arrive"
+                    ),
                 ),
                 FiscalError::ZSurfaceNotReady { .. } => err(
                     &rid_hex,

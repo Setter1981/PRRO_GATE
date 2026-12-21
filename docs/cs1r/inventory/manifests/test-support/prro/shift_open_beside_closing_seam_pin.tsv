@@ -1,0 +1,3 @@
+test-support	prro	prro::shift_open_beside_closing_seam_pin	nothing_but_the_acquire_lane_reads_the_seam	false
+test-support	prro	prro::shift_open_beside_closing_seam_pin	only_test_support_code_opens_the_switch	false
+test-support	prro	prro::shift_open_beside_closing_seam_pin	the_seams_body_without_test_support_is_the_constant_false	false
