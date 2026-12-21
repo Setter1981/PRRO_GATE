@@ -189,7 +189,9 @@ where
         })?
     };
     // Self-update (f)(g): BEFORE anything binds or any migration runs.
-    let start = apply::on_start(&layout, &lock).await.map_err(start_failed)?;
+    let start = apply::on_start(&layout, &lock)
+        .await
+        .map_err(start_failed)?;
     if start == StartAction::RolledBack {
         return Ok(hand_over);
     }

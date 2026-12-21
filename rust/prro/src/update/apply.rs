@@ -1099,7 +1099,9 @@ pub async fn on_start(
                 .map_err(|e| format!("{}: {e}", layout.exe.display()))?;
             // Without the package's hash nothing can be decided: fail closed.
             let Some(package_sha256) = st.package_sha256.clone() else {
-                return Err(unreadable(&path, "a `swapping` state without `package_sha256`").into());
+                return Err(
+                    unreadable(&path, "a `swapping` state without `package_sha256`").into(),
+                );
             };
             let swapped = package_sha256 == current;
             let _ = std::fs::remove_file(layout.incoming());
@@ -1310,7 +1312,9 @@ pub async fn rollback(
         let (Some(main_backup), Some(secure_backup)) =
             (st.backup_main.clone(), st.backup_secure.clone())
         else {
-            return Err("the rollback has no pre-update backup to restore".to_string().into());
+            return Err("the rollback has no pre-update backup to restore"
+                .to_string()
+                .into());
         };
         // Review R2-1 (b): every fiscal fact a rollback must never lose is compared; a fact
         // that cannot be read on the live side REFUSES too.

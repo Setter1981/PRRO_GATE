@@ -2751,8 +2751,7 @@ async fn a_rollback_stopped_by_a_file_that_may_pass_is_finished_by_the_next_star
     let serve =
         || prro::update::serve::serve_gateway(&stand.config, async {}, serve_options(&stand));
     let restored_sets = || {
-        [&stand.layout.db_path, &stand.layout.secure_db_path]
-            .map(|db| set_aside_beside(db).len())
+        [&stand.layout.db_path, &stand.layout.secure_db_path].map(|db| set_aside_beside(db).len())
     };
 
     let r = serve().await;
