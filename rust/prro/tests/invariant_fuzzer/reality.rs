@@ -148,12 +148,21 @@ pub enum ROp {
     GoOffline { reg: u8 },
     /// The register comes back: the return-online probe, then the drain (the clean link).
     GoOnline { reg: u8 },
+    /// PRRO_GATE-91b — the clock moves on (every register's: one gateway, one clock).
+    AdvanceClock(i64),
+    /// PRRO_GATE-91b — the automatic Z's tick for register `reg` (a due shift is closed by its Z,
+    /// signed as the shift's opener — `auto_z.rs` recovers the signer from the SHIFT_OPEN).
+    AutoZTick { reg: u8 },
 }
 
 impl ROp {
     pub fn reg(&self, n: usize) -> usize {
         let r = match self {
-            ROp::Doc { reg, .. } | ROp::GoOffline { reg } | ROp::GoOnline { reg } => *reg,
+            ROp::Doc { reg, .. }
+            | ROp::GoOffline { reg }
+            | ROp::GoOnline { reg }
+            | ROp::AutoZTick { reg } => *reg,
+            ROp::AdvanceClock(_) => 0,
         };
         usize::from(r) % n
     }
@@ -198,13 +207,31 @@ fn burst() -> impl Strategy<Value = Vec<ROp>> {
     (0..60u8).prop_flat_map(|reg| prop::collection::vec(step(reg), 1..=6))
 }
 
-/// A reality case for up to 9 registers (the starts beyond the case's count are ignored).
+/// A reality case for up to 9 registers (the starts beyond the case's count are ignored). The
+/// time steps (PRRO_GATE-91b) are put between the drawn steps by a pure function of them
+/// (`strategy::with_time`: no draw of their own, so every seed decodes to the steps it did, plus
+/// the time steps); an automatic Z goes to the register of the step it precedes.
 pub fn case() -> impl Strategy<Value = RealityCase> {
     (
         prop::collection::vec(prop::option::of(0..4u8), 9),
         prop::collection::vec(burst(), 1..=8),
     )
-        .prop_map(|(starts, bursts)| (starts, bursts.into_iter().flatten().collect()))
+        .prop_map(|(starts, bursts)| {
+            let steps = bursts.into_iter().flatten().collect();
+            let steps = crate::strategy::with_time(steps, |next: &ROp, op| match op {
+                Op::AdvanceClock(seconds) => ROp::AdvanceClock(seconds),
+                _ => ROp::AutoZTick {
+                    reg: match *next {
+                        ROp::Doc { reg, .. }
+                        | ROp::GoOffline { reg }
+                        | ROp::GoOnline { reg }
+                        | ROp::AutoZTick { reg } => reg,
+                        ROp::AdvanceClock(_) => 0,
+                    },
+                },
+            });
+            (starts, steps)
+        })
 }
 
 /// The starts actually used for `n` registers: a cashier holds at most one open shift on the
@@ -564,6 +591,50 @@ pub fn plan(
         },
         ROp::GoOnline { .. } => plan_drain(world, r, reg, model),
         ROp::Doc { kind, .. } => plan_doc(world, r, reg, model, s3, kind, who),
+        ROp::AutoZTick { .. } => plan_auto_z(world, r, model, who),
+        ROp::AdvanceClock(_) => {
+            unreachable!("reality lane: the clock is moved by the driver, not planned per register")
+        }
+    }
+}
+
+/// PRRO_GATE-91b — the automatic Z on register `r`, signed as the shift's opener (`opener`): not
+/// due — nothing; due online — the shift's Z on the wire (taken when the server's rules take a Z
+/// by the opener); due offline — the shift's offline Z, minted locally by the opener (the drain
+/// presents it later).
+fn plan_auto_z(world: &ServerWorld, r: usize, model: &RefModel, opener: &str) -> Plan {
+    let op = S3Op::Core(Op::AutoZTick);
+    match model.auto_z_equivalent() {
+        None => Plan::Core {
+            op,
+            kind: None,
+            wire: None,
+        },
+        Some(None) => {
+            Plan::Skip("an automatic Z due on a register in a mode the model does not predict")
+        }
+        Some(Some(z @ Op::OnlineZReport(_))) => {
+            if !mints(model, &z) {
+                return Plan::Core {
+                    op,
+                    kind: Some(RKind::Z),
+                    wire: None,
+                };
+            }
+            match world.verdict(r, DocKind::Z, opener, false) {
+                None => Plan::Core {
+                    op,
+                    kind: Some(RKind::Z),
+                    wire: Some((DocKind::Z, opener.to_string(), None)),
+                },
+                Some(_) => Plan::Skip("an automatic Z the tax server refuses (not modelled)"),
+            }
+        }
+        Some(Some(_)) => Plan::Core {
+            op,
+            kind: Some(RKind::Z),
+            wire: None,
+        },
     }
 }
 

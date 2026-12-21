@@ -757,12 +757,16 @@ async fn shift_doc_count(ctx: &FuzzCtx, shift_id: &[u8]) -> i64 {
     .expect("count the held shift's documents")
 }
 
-/// `GoOffline` — production's entry. `Ok(session hex)` when it went offline.
+/// `GoOffline` — production's entry (the operator's door, `go_offline_by` with no actor — the
+/// library door's machinery and audit row), its session stamped from the case's clock.
+/// `Ok(session hex)` when it went offline.
 pub async fn go_offline(ctx: &FuzzCtx) -> Result<String, String> {
-    prro::admin::go_offline(
+    prro::admin::go_offline_by(
         &ctx.pool,
         ctx.fn_id(),
         "fuzz: the tax service is unreachable",
+        None,
+        ctx.clock(),
     )
     .await
     .map(|o| o.offline_session_id)
@@ -801,14 +805,11 @@ pub async fn z_by(
     senior: bool,
     script: &DpsScript,
 ) -> RealOutcome {
-    z_by_with_gate(
-        ctx,
-        s3,
-        senior,
-        script,
-        prro::services::time_budget::system_gate(),
-    )
-    .await
+    let clock = ctx.clock_handle();
+    let limits = ctx.limits();
+    let gate = prro::services::time_budget::TimeBudgetGate::new(clock.as_ref(), limits.toggles)
+        .with_lifted_limits(limits.lifted);
+    z_by_with_gate(ctx, s3, senior, script, gate).await
 }
 
 /// [`z_by`] through a write path judged by `budget_gate` (its clock is the one the release stamps
@@ -852,6 +853,8 @@ pub async fn z_by_with_gate(
     let payload = "{}";
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let payload_sha256_canonical: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    // PRRO_GATE-91b — the row's time is the case's clock's now, like every other row's.
+    let now = ctx.now_ts();
     inbox::insert(
         &ctx.pool,
         &NewInboxEntry {
@@ -865,7 +868,7 @@ pub async fn z_by_with_gate(
             correlation_id: None,
             signed_by_cashier_id: Some(cashier.into()),
             driver_id: Some("drv-test".into()),
-            business_ts: Some("2026-06-09T12:00:00Z".into()),
+            business_ts: Some(now.clone()),
             total_sum_kop: None,
         },
     )
@@ -881,10 +884,10 @@ pub async fn z_by_with_gate(
         payload_json: payload.into(),
         payload_sha256_canonical,
         correlation_id: None,
-        received_at: "2026-06-09T12:00:00Z".into(),
+        received_at: now.clone(),
         signed_by_cashier_id: Some(cashier.into()),
         driver_id: Some("drv-test".into()),
-        business_ts: Some("2026-06-09T12:00:00Z".into()),
+        business_ts: Some(now),
         total_sum_kop: None,
     };
     // The interpreter's gate is its own test-local mutex (not the App's); ops run strictly one
@@ -1111,14 +1114,17 @@ fn scenario() -> impl Strategy<Value = Scenario> {
 pub fn s3_case() -> impl Strategy<Value = (Scenario, Vec<S3Op>)> {
     (scenario(), prop::collection::vec(s3_op(), 1..=8)).prop_map(|(scenario, steps)| {
         let steps = crate::strategy::with_baskets(steps, |_, b| S3Op::Core(Op::Basket(b)));
+        let steps = crate::strategy::with_time(steps, |_, op| S3Op::Core(op));
         (scenario, steps)
     })
 }
 
 /// The multi-register slice-3 stream: each intent routed to one of two registers (a basket to the
-/// register of the step it precedes).
+/// register of the step it precedes, and so a time step).
 pub fn s3_multi_sequence() -> impl Strategy<Value = Vec<(usize, S3Op)>> {
     prop::collection::vec((0..2usize, s3_op()), 1..=10).prop_map(|steps| {
-        crate::strategy::with_baskets(steps, |(r, _), b| (*r, S3Op::Core(Op::Basket(b))))
+        let steps =
+            crate::strategy::with_baskets(steps, |(r, _), b| (*r, S3Op::Core(Op::Basket(b))));
+        crate::strategy::with_time(steps, |(r, _), op| (*r, S3Op::Core(op)))
     })
 }
