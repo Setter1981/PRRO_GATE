@@ -51,8 +51,9 @@ use super::restore::DatabaseKind;
 /// `rust/prro/Cargo.toml`), `git ls-tree --name-only 21d46d16 rust/prro/migrations/`.
 ///
 /// A set, not "everything up to 055": 003–024 were squashed into the baseline, 049 / 051 / 053
-/// are unused or reserved, and a later migration may still take one of those numbers — it is
-/// then above the floor and needs its way back like any other.
+/// were unused or reserved in 0.2.1, and a later migration may still take one of those numbers —
+/// it is then above the floor and needs its way back like any other (053, the detached shifts'
+/// index, is the first: `migrations-undo/053_shifts_detached_closing.sql`).
 pub const FLOOR_0_2_1: &[i64] = &[
     1, 2, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
     47, 48, 50, 52, 54, 55,
