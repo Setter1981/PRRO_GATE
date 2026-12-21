@@ -234,7 +234,11 @@ drains them when the link returns (pinned by
    `<program>.previous` (Linux: a hard link, then an atomic rename over the current name;
    Windows: two renames — a running program can be renamed, not overwritten); the checked
    `.new` is renamed into place; state `awaiting_confirmation`. A failure in between undoes
-   what was done (Linux removes the hard link).
+   what was done (Linux removes the hard link). On Windows each rename of the swap, of its
+   undoing and of a rollback is tried again, for some 5 s, while another process holds the
+   file for a moment (the antivirus looking at a just-written or just-started program, a
+   process that has just ended) — a WARN line per retry; any other error, or a hold that
+   lasts, fails as before.
 5. **(e) restart** — see below.
 6. **(f) the new program's start** — it takes the main process lock FIRST (a start awaiting
    confirmation waits for it up to 30 s; a busy lock ends the start with exit 75 and NOTHING
@@ -419,9 +423,9 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 ## Known limits of this slice
 
 * **Windows gap.** Between the two renames of the swap (and of a rollback) the program's name
-  does not exist for a moment. A power loss exactly then leaves no `prro.exe` to start: rename
-  `prro.exe.previous` back to `prro.exe` by hand, and the next start finishes the job from the
-  state file. Linux has no such gap.
+  does not exist for a moment (up to some 5 s while a held file is waited out). A power loss
+  exactly then leaves no `prro.exe` to start: rename `prro.exe.previous` back to `prro.exe` by
+  hand, and the next start finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a
   program put back by hand is confirmed as if it were).
 * The staged release is held in memory: after a restart the next check downloads it again
