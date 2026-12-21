@@ -185,6 +185,7 @@ fn base_state(layout: &Layout, staged: &Staged, from: Version) -> UpdateState {
             .ok()
             .flatten()
             .and_then(|s| s.failed_package),
+        rollback_retries: None,
     }
 }
 
@@ -959,6 +960,89 @@ pub enum StartAction {
     RolledBack,
 }
 
+/// Why a start's update side ([`on_start`], [`rollback`]) does not let the program start: the
+/// words for the operator (unchanged), and of which [`FailureKind`] it is — the two end the
+/// start differently (`update::serve::start_failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFailure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+/// The two kinds of [`StartFailure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// A rollback stopped on a FILE OPERATION of its own that failed with an I/O error —
+    /// putting the previous program back, or restoring a database (setting the live file aside,
+    /// copying the backup into place). Such a failure may pass by itself: on Windows a file
+    /// another process holds longer than the rename waits (the antivirus, a process still being
+    /// torn down). The start ends "start me again" (exit 75) and the next start goes on from
+    /// where the rollback stopped — after checking everything again first (the databases there,
+    /// the program in place, the fiscal facts), so a retry that cannot go on stops as
+    /// [`FailureKind::NeedsAPerson`]. No bound of its own: the service manager's restart
+    /// schedule is the bound (`prro service install`: after 60 s, 60 s, then every 300 s — the
+    /// last action repeats; the count resets after a day without a failure). Each such end is
+    /// counted in the state file (`rollback_retries`).
+    MayPass,
+    /// Everything else: a refusal (`rollback_refused`, a program in place that cannot be told
+    /// from the new one or put back), a database that is not there, a state file that cannot
+    /// be read or written, a backup that cannot be restored as it is. Somebody has to look:
+    /// exit 70, the service reports "stopped" and stays stopped. The default — every `String`
+    /// error becomes one ([`From`]): when in doubt, a person.
+    NeedsAPerson,
+}
+
+impl From<String> for StartFailure {
+    fn from(message: String) -> Self {
+        Self {
+            kind: FailureKind::NeedsAPerson,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A file operation of the rollback failed ([`FailureKind::MayPass`]): counted in the state
+/// file (`rollback_retries`; the state is otherwise left as it is — the next start goes on from
+/// it), logged, and the failure that ends the start for the service manager to start it again.
+fn rollback_unfinished(layout: &Layout, st: &mut UpdateState, message: String) -> StartFailure {
+    let retries = st.rollback_retries.unwrap_or(0).saturating_add(1);
+    st.rollback_retries = Some(retries);
+    store_or_log(layout, st);
+    tracing::error!(
+        target: "prro::update",
+        error = %message,
+        unfinished = retries,
+        "the rollback did not finish; the gateway ends for the service manager to start it again (exit 75), and the next start goes on from where the rollback stopped"
+    );
+    StartFailure {
+        kind: FailureKind::MayPass,
+        message,
+    }
+}
+
+/// The restore of one database failed: a file operation (an I/O error — setting the live file
+/// aside, copying the backup into place) may pass by itself; a backup that cannot be restored
+/// as it is (missing, not intact, of another kind or of a newer program, unreadable, a
+/// set-aside name already taken) needs a person, and so does anything else.
+fn restore_failed(
+    layout: &Layout,
+    st: &mut UpdateState,
+    what: &str,
+    e: crate::db::restore::RestoreError,
+) -> StartFailure {
+    let message = format!("rollback: restoring the {what} database: {e}");
+    match e {
+        crate::db::restore::RestoreError::Io { .. } => rollback_unfinished(layout, st, message),
+        _ => message.into(),
+    }
+}
+
 fn unreadable(path: &Path, e: impl std::fmt::Display) -> String {
     format!(
         "the update state file {} is unreadable ({e}); the program does not start without \
@@ -968,7 +1052,8 @@ fn unreadable(path: &Path, e: impl std::fmt::Display) -> String {
 }
 
 /// The start-up side (module docs). `Err` — do not start (a state file that cannot be read,
-/// or a rollback that could not put the databases back).
+/// or a rollback that could not put the databases back); its [`FailureKind`] says whether a
+/// later start may get past it by itself.
 ///
 /// `held` is the proof that the caller holds the main process lock (review B2): the state is
 /// read and changed only by the one process that owns the databases, never by a second
@@ -976,7 +1061,7 @@ fn unreadable(path: &Path, e: impl std::fmt::Display) -> String {
 pub async fn on_start(
     layout: &Layout,
     held: &crate::runtime::singleton::PidLock,
-) -> Result<StartAction, String> {
+) -> Result<StartAction, StartFailure> {
     let path = layout.state_file();
     let Some(mut st) = state::load(&path).map_err(|e| unreadable(&path, e))? else {
         return Ok(StartAction::Proceed);
@@ -993,7 +1078,8 @@ pub async fn on_start(
             "an update rollback was REFUSED ({}); the program does not start until the \
              operator decides — see docs/operations/self-update.md, \"rollback refused\"",
             st.last_result.clone().unwrap_or_default()
-        )),
+        )
+        .into()),
         Phase::Quiescing | Phase::BackedUp | Phase::PreflightPassed => {
             let _ = std::fs::remove_file(layout.incoming());
             st.last_result = Some(format!(
@@ -1013,10 +1099,9 @@ pub async fn on_start(
                 .map_err(|e| format!("{}: {e}", layout.exe.display()))?;
             // Without the package's hash nothing can be decided: fail closed.
             let Some(package_sha256) = st.package_sha256.clone() else {
-                return Err(unreadable(
-                    &path,
-                    "a `swapping` state without `package_sha256`",
-                ));
+                return Err(
+                    unreadable(&path, "a `swapping` state without `package_sha256`").into(),
+                );
             };
             let swapped = package_sha256 == current;
             let _ = std::fs::remove_file(layout.incoming());
@@ -1060,7 +1145,7 @@ async fn awaiting(
     layout: &Layout,
     mut st: UpdateState,
     held: &crate::runtime::singleton::PidLock,
-) -> Result<StartAction, String> {
+) -> Result<StartAction, StartFailure> {
     st.attempts += 1;
     if st.attempts > MAX_START_ATTEMPTS {
         let reason = format!(
@@ -1194,18 +1279,23 @@ pub async fn confirm(layout: &Layout, pool: &SqlitePool) -> Result<bool, String>
 /// chain with the tax service. A live ledger whose facts cannot be read at all — a start that
 /// failed on a damaged database — is NOT rolled back either: a fact that cannot be compared
 /// refuses the rollback the same way (`rollback_refused`).
+///
+/// A file operation of its own that fails (putting the previous program back, restoring a
+/// database — an I/O error) is [`FailureKind::MayPass`]: the next start goes on from the state
+/// file. Every other `Err` is [`FailureKind::NeedsAPerson`].
 pub async fn rollback(
     layout: &Layout,
     mut st: UpdateState,
     reason: &str,
     _held: &crate::runtime::singleton::PidLock,
-) -> Result<(), String> {
+) -> Result<(), StartFailure> {
     if st.phase == Phase::Confirmed {
         return Err(format!(
             "{} is confirmed: it may have served requests, so the old database is not \
              restored",
             st.to_version
-        ));
+        )
+        .into());
     }
     let path = layout.state_file();
     tracing::error!(target: "prro::update", %reason, "rolling the update back");
@@ -1222,7 +1312,9 @@ pub async fn rollback(
         let (Some(main_backup), Some(secure_backup)) =
             (st.backup_main.clone(), st.backup_secure.clone())
         else {
-            return Err("the rollback has no pre-update backup to restore".into());
+            return Err("the rollback has no pre-update backup to restore"
+                .to_string()
+                .into());
         };
         // Review R2-1 (b): every fiscal fact a rollback must never lose is compared; a fact
         // that cannot be read on the live side REFUSES too.
@@ -1261,7 +1353,7 @@ pub async fn rollback(
                     pool.close().await;
                 }
                 tracing::error!(target: "prro::update", %refusal, "ROLLBACK REFUSED");
-                return Err(refusal);
+                return Err(refusal.into());
             }
         }
         // Unique within the second (review N4): two rollbacks in one second never collide.
@@ -1271,22 +1363,28 @@ pub async fn rollback(
             &uuid::Uuid::now_v7().simple().to_string()[24..]
         );
         use crate::db::restore::{restore_one, DatabaseKind};
-        restore_one(&main_backup, &st.db_path, DatabaseKind::Main, &stamp)
-            .await
-            .map_err(|e| format!("rollback: restoring the main database: {e}"))?;
-        restore_one(
+        let restored = restore_one(&main_backup, &st.db_path, DatabaseKind::Main, &stamp).await;
+        if let Err(e) = restored {
+            return Err(restore_failed(layout, &mut st, "main", e));
+        }
+        let restored = restore_one(
             &secure_backup,
             &st.secure_db_path,
             DatabaseKind::Secure,
             &stamp,
         )
-        .await
-        .map_err(|e| format!("rollback: restoring the secure database: {e}"))?;
+        .await;
+        if let Err(e) = restored {
+            return Err(restore_failed(layout, &mut st, "secure", e));
+        }
         st.db_restored = true;
         state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
     }
     if layout.previous().exists() {
-        put_previous_back(layout).map_err(|e| format!("rollback: the previous program: {e}"))?;
+        if let Err(e) = put_previous_back(layout) {
+            let message = format!("rollback: the previous program: {e}");
+            return Err(rollback_unfinished(layout, &mut st, message));
+        }
     }
     st.phase = Phase::RolledBack;
     st.last_result = Some(format!("rolled back to {}: {reason}", st.from_version));
@@ -1311,6 +1409,8 @@ pub async fn rollback(
             &serde_json::json!({
                 "from_version": st.from_version, "to_version": st.to_version,
                 "attempts": st.attempts, "reason": reason,
+                // One row however many starts it took (`null` — at the first).
+                "rollback_retries": st.rollback_retries,
             }),
         )
         .await;
@@ -1564,16 +1664,48 @@ fn put_previous_back(layout: &Layout) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let _ = std::fs::hard_link(&layout.exe, &failed);
+        rename_patiently(&layout.previous(), &layout.exe)?;
     }
     #[cfg(not(unix))]
-    {
-        if layout.exe.exists() {
-            rename_patiently(&layout.exe, &failed)?;
-        }
-    }
-    rename_patiently(&layout.previous(), &layout.exe)?;
+    put_back_by_renames(&layout.exe, &layout.previous(), &failed, rename_patiently)?;
     state::sync_dir_of(&layout.exe);
     Ok(())
+}
+
+/// Windows' way of putting the previous program back (a running program can be renamed, not
+/// overwritten): the program in place is moved aside to `failed`, then `previous` is renamed
+/// to its name. When that second rename fails (after its retries), the program just moved
+/// aside is put back under the name — a start that ends "start me again"
+/// ([`FailureKind::MayPass`]) must leave a program to be started — and the second rename's own
+/// error is returned unchanged. The files are then as before the rollback moved anything: the
+/// new program under the name, `previous` there, no `failed`; the next start's rollback goes
+/// on from there. Compiled everywhere, the rename given, so the tests drive it on any system.
+#[cfg_attr(unix, allow(dead_code))]
+fn put_back_by_renames(
+    exe: &Path,
+    previous: &Path,
+    failed: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let moved_aside = exe.exists();
+    if moved_aside {
+        rename(exe, failed)?;
+    }
+    let Err(e) = rename(previous, exe) else {
+        return Ok(());
+    };
+    if moved_aside {
+        if let Err(back) = rename(failed, exe) {
+            tracing::error!(
+                target: "prro::update",
+                program = %exe.display(),
+                set_aside = %failed.display(),
+                error = %back,
+                "the program set aside could not be put back under its name: nothing can be started until a program is renamed to it"
+            );
+        }
+    }
+    Err(e)
 }
 
 #[cfg(test)]
@@ -1656,6 +1788,7 @@ mod tests {
                 last_result: None,
                 updated_at: String::new(),
                 failed_package: None,
+                rollback_retries: None,
             },
         )
         .unwrap();
@@ -2015,5 +2148,97 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
         assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(std::fs::read(&to).unwrap(), b"the old program");
+    }
+
+    /// The three files as a rollback on Windows finds them: the new program under the name,
+    /// the old one as `.previous`, no `.failed`.
+    fn rollback_files(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let exe = dir.join("prro.exe");
+        let previous = dir.join("prro.exe.previous");
+        let failed = dir.join("prro.exe.failed");
+        std::fs::write(&exe, b"new").unwrap();
+        std::fs::write(&previous, b"old").unwrap();
+        (exe, previous, failed)
+    }
+
+    fn content(p: &Path) -> Option<Vec<u8>> {
+        std::fs::read(p).ok()
+    }
+
+    /// [`put_back_by_renames`] with a real rename that fails — moving nothing — at the calls
+    /// named (counted from 1), each with its own error: the result and the renames asked for.
+    fn put_back_failing_at(
+        (exe, previous, failed): &(PathBuf, PathBuf, PathBuf),
+        fail_at: &[u32],
+    ) -> (std::io::Result<()>, u32) {
+        let mut calls = 0;
+        let r = put_back_by_renames(exe, previous, failed, |from, to| {
+            calls += 1;
+            if fail_at.contains(&calls) {
+                Err(std::io::Error::other(format!("rename {calls} refused")))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+        (r, calls)
+    }
+
+    /// Both renames pass: the new program is kept as `.failed`, the old one is under the name.
+    #[test]
+    fn the_previous_program_is_put_back_and_the_new_one_kept_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[]);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(calls, 2);
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"old"[..]));
+        assert_eq!(content(failed).as_deref(), Some(&b"new"[..]));
+        assert!(!previous.exists());
+    }
+
+    /// The second rename fails (after its retries): the new program is put back under the
+    /// name — never an empty name for a start that must come again — `.previous` is untouched,
+    /// no `.failed` is left, and the second rename's own error is returned.
+    #[test]
+    fn a_second_rename_that_fails_puts_the_new_program_back_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[2]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 2 refused");
+        assert_eq!(calls, 3, "the put-back is the third rename");
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+        assert!(!failed.exists());
+    }
+
+    /// The put-back fails too: the error returned is still the second rename's, not the
+    /// put-back's (the start stays "start me again" with its words).
+    #[test]
+    fn when_the_put_back_fails_too_the_second_renames_error_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[2, 3]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 2 refused");
+        assert_eq!(calls, 3);
+        let (exe, previous, failed) = &files;
+        assert!(!exe.exists());
+        assert_eq!(content(failed).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+    }
+
+    /// The first rename fails: nothing is moved, and its error is returned.
+    #[test]
+    fn a_first_rename_that_fails_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = rollback_files(dir.path());
+        let (r, calls) = put_back_failing_at(&files, &[1]);
+        assert_eq!(r.unwrap_err().to_string(), "rename 1 refused");
+        assert_eq!(calls, 1);
+        let (exe, previous, failed) = &files;
+        assert_eq!(content(exe).as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(previous).as_deref(), Some(&b"old"[..]));
+        assert!(!failed.exists());
     }
 }
