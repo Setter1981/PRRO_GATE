@@ -1223,6 +1223,14 @@ async fn drain_recording<'a>(
                     )
                     .await?;
                 }
+                // bd `PRRO_GATE-e69` step 3 — the head's `lastChk` could NOT BE ASKED (a
+                // transport-level no-answer): after what is recorded above, the drain is
+                // interrupted — the register sells offline again in the same session while the
+                // tax service cannot be asked (`drain_interrupt`). An answer that does not show
+                // the document yet stays the hold above, exactly as before.
+                if lastchk_could_not_be_asked(class, projection) {
+                    interrupt_drain(pool, fiscal_number).await?;
+                }
                 break;
             }
             DocVerdict::Failed {
@@ -1434,6 +1442,39 @@ pub enum HoldFnDrainProjection {
     /// next-tick ER cohort dispatch + bounded Pattern B redrive.
     /// Exclusive to `SentNotFoundDowngrade` outcome.
     ErRedriveQueued,
+}
+
+/// bd `PRRO_GATE-e69` step 3 — a hold of a `SENT` / `KVT1` head whose `lastChk` could not be
+/// asked: the transport-level no-answer (`Kvt2ConfirmHoldReason::DpsTransport` →
+/// [`FailureClass::Transport`]). Every other hold class is an ANSWER (a server status, an
+/// authorization refusal, an undecodable reply, a receipt not usable yet) and is not this.
+fn lastchk_could_not_be_asked(class: FailureClass, projection: HoldFnDrainProjection) -> bool {
+    class == FailureClass::Transport
+        && matches!(
+            projection,
+            HoldFnDrainProjection::HeldAtSent | HoldFnDrainProjection::HeldAtKvt1
+        )
+}
+
+/// The drain's interrupt (`drain_interrupt::interrupt`, cause `lastchk_unreachable`). A failed
+/// condition changes nothing and leaves the hold as today; it is logged by its name.
+async fn interrupt_drain(pool: &SqlitePool, fiscal_number: &str) -> Result<(), BootError> {
+    use crate::services::offline_sync::drain_interrupt::{self, Cause};
+    match drain_interrupt::interrupt(pool, fiscal_number, Cause::LastChkUnreachable).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(refused)) => {
+            tracing::info!(
+                fiscal_number,
+                condition = refused.code(),
+                "drain not interrupted: {refused:?}"
+            );
+            Ok(())
+        }
+        Err(source) => Err(BootError::ReconciliationFailed {
+            fiscal_number: fiscal_number.to_string(),
+            source,
+        }),
+    }
 }
 
 /// Map `RetryClass` → "is this a manual-recon-class outcome for
