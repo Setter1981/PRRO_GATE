@@ -7,13 +7,15 @@
 //! hung printer never delays another.
 //!
 //! Modules: [`config`] (the settings file), [`caps`] and [`codepage`] (what a printer can do),
-//! [`render`] (layout and ESC/POS bytes), [`device`] (the output seam: `escpos_tcp`, `file`),
-//! [`spooler`] (`windows_raw`: the Windows print queue, everything but the Windows calls),
-//! `winspool` (the Windows calls; Windows only), [`printers`] (queues and workers), [`api`] (the
-//! routes). Operator's guide: `docs/operations/print-service.md`.
+//! [`render`] (the layout every method prints, and its ESC/POS bytes), [`device`] (the output
+//! seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
+//! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
+//! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
+//! everything but the drawing calls), `wingdi` (those calls; Windows only), [`printers`] (queues
+//! and workers), [`api`] (the routes). Operator's guide: `docs/operations/print-service.md`.
 //!
 //! The output methods differ by operating system and are compiled per platform; the core
-//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool`.
+//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool` and `wingdi`.
 
 #![deny(unsafe_code)]
 
@@ -22,11 +24,15 @@ pub mod caps;
 pub mod codepage;
 pub mod config;
 pub mod device;
+pub mod driver;
 pub mod plan;
 pub mod printers;
 pub mod render;
 pub mod spooler;
 pub mod time;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod wingdi;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winspool;

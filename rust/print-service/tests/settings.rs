@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
 use print_service::codepage::CodePage;
-use print_service::config::{Platform, Target};
+use print_service::config::{DriverSettings, Platform, Target};
 use print_service::Settings;
 
 const ONE_PRINTER: &str = r#"
@@ -113,14 +113,14 @@ fn the_printer_address_and_dir_keys_belong_to_their_methods() {
     let t = refused_on_windows(&format!("{ONE_PRINTER}printer = \"POS-80\"\n"));
     assert!(t.contains("printer #1 (\"front\")"), "{t}");
     assert!(
-        t.contains("printer is for method \"windows_raw\", not \"escpos_tcp\""),
+        t.contains("printer is for method \"windows_raw\" or \"windows_driver\", not \"escpos_tcp\""),
         "{t}"
     );
     let file = "[[printer]]\nname = \"a\"\nmethod = \"file\"\ndir = \"/var/out\"\nbase = \"58mm\"\nprinter = \"POS-80\"\n";
     let t = refused_on_windows(file);
     assert!(t.contains("printer #1 (\"a\")"), "{t}");
     assert!(
-        t.contains("printer is for method \"windows_raw\", not \"file\""),
+        t.contains("printer is for method \"windows_raw\" or \"windows_driver\", not \"file\""),
         "{t}"
     );
 }
@@ -251,16 +251,173 @@ fn an_unknown_method_is_refused_naming_the_entry() {
 
 #[test]
 fn the_windows_method_is_not_in_this_version() {
-    // The Windows driver drawing the page (windows_driver) is named and not in this version; the
-    // first version's unreleased plain "windows" is no method any more.
-    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
-    assert!(t.contains("printer #1 (\"front\")"), "{t}");
-    assert!(t.contains("\"windows_driver\""), "{t}");
-    assert!(t.contains("not in this version"), "{t}");
-    let t = refused_on_windows(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
-    assert!(t.contains("not in this version"), "{t}");
+    // The first version's unreleased plain "windows" is no method: there are two ways to print on
+    // Windows, and two names (windows_raw, windows_driver).
     let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
     assert!(t.contains("unknown method \"windows\""), "{t}");
+    assert!(t.contains("windows_raw, windows_driver"), "{t}");
+    let t = refused_on_windows(&ONE_PRINTER.replace("escpos_tcp", "windows"));
+    assert!(t.contains("unknown method \"windows\""), "{t}");
+}
+
+/// The windows_driver example of docs/operations/print-service.md, kept in step with it.
+const DRIVER_PRINTER: &str = r#"
+[[printer]]
+name = "front"
+method = "windows_driver"
+printer = "Receipt printer"
+base = "80mm"
+font = "Consolas"
+margin_left_mm = 2.5
+"#;
+
+#[test]
+fn a_windows_driver_printer_is_named_by_its_windows_name_with_its_font_and_margins() {
+    let s = Settings::from_toml_on(DRIVER_PRINTER, Platform::Windows).unwrap();
+    let p = &s.printers[0];
+    assert_eq!(p.method, Method::WindowsDriver);
+    assert_eq!(
+        p.target,
+        Target::WindowsDriver(DriverSettings {
+            printer: "Receipt printer".into(),
+            font: Some("Consolas".into()),
+            margin_left: 25,
+            margin_right: 0,
+        })
+    );
+    // The base's width; QR always (the service draws it); cut and drawer are the driver's.
+    assert_eq!(p.caps.chars_per_line, 48);
+    assert_eq!(p.caps.qr, Qr::Native);
+    assert_eq!(p.caps.cut, Cut::None);
+    assert!(!p.caps.drawer);
+
+    // The fewest settings: no font (the usual faces), no margins; a chars_per_line of its own.
+    let few = "[[printer]]\nname = \"a\"\nmethod = \"windows_driver\"\nprinter = \"P\"\nbase = \"58mm\"\nchars_per_line = 30\nmargin_right_mm = 3\n";
+    let s = Settings::from_toml_on(few, Platform::Windows).unwrap();
+    let p = &s.printers[0];
+    assert_eq!(
+        p.target,
+        Target::WindowsDriver(DriverSettings {
+            printer: "P".into(),
+            font: None,
+            margin_left: 0,
+            margin_right: 30,
+        })
+    );
+    assert_eq!(p.caps.chars_per_line, 30);
+}
+
+#[test]
+fn windows_driver_works_only_on_windows() {
+    let t = Settings::from_toml_on(DRIVER_PRINTER, Platform::Other("linux"))
+        .unwrap_err()
+        .0;
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("method \"windows_driver\" works only on Windows (this build is for linux)"),
+        "{t}"
+    );
+}
+
+/// This build, at start: a build for another platform refuses `windows_driver`.
+#[cfg(not(windows))]
+#[test]
+fn this_build_refuses_windows_driver_at_start() {
+    let t = refused(DRIVER_PRINTER);
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("\"windows_driver\" works only on Windows"), "{t}");
+}
+
+/// This build, at start: the Windows build takes `windows_driver`.
+#[cfg(windows)]
+#[test]
+fn this_build_accepts_windows_driver_at_start() {
+    let s = Settings::from_toml(DRIVER_PRINTER).unwrap();
+    assert_eq!(s.printers[0].method, Method::WindowsDriver);
+}
+
+#[test]
+fn the_keys_of_the_other_methods_are_refused_for_windows_driver_and_its_own_for_them() {
+    for (key, value, owners) in [
+        ("address", "\"192.0.2.10:9100\"", "\"escpos_tcp\""),
+        ("dir", "\"/var/out\"", "\"file\""),
+        ("code_page", "\"cp1251\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+        ("code_page_number", "46", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+        ("cut", "\"partial\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+        ("qr", "\"native\"", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+        ("drawer", "true", "\"escpos_tcp\", \"file\" or \"windows_raw\""),
+    ] {
+        let t = refused_on_windows(&format!("{DRIVER_PRINTER}{key} = {value}\n"));
+        assert!(t.contains("printer #1 (\"front\")"), "{key}: {t}");
+        let want = format!("{key} is for method {owners}, not \"windows_driver\"");
+        assert!(t.contains(&want), "{key}: want {want:?} in {t:?}");
+        assert!(t.contains("by its own settings"), "{key}: {t}");
+    }
+    for (key, value) in [
+        ("font", "\"Consolas\""),
+        ("margin_left_mm", "1"),
+        ("margin_right_mm", "1.5"),
+    ] {
+        let t = refused_on_windows(&format!("{WINDOWS_PRINTER}{key} = {value}\n"));
+        let want = format!("{key} is for method \"windows_driver\", not \"windows_raw\"");
+        assert!(t.contains(&want), "{key}: want {want:?} in {t:?}");
+        let t = refused(&format!("{ONE_PRINTER}{key} = {value}\n"));
+        let want = format!("{key} is for method \"windows_driver\", not \"escpos_tcp\"");
+        assert!(t.contains(&want), "{key}: want {want:?} in {t:?}");
+    }
+}
+
+#[test]
+fn a_windows_driver_printers_name_font_and_margins_are_checked() {
+    let driver = |extra: &str| {
+        format!("[[printer]]\nname = \"front\"\nmethod = \"windows_driver\"\nbase = \"80mm\"\n{extra}")
+    };
+    let t = refused_on_windows(&driver(""));
+    assert!(t.contains("needs printer = "), "{t}");
+    let t = refused_on_windows(&driver("printer = \" \"\n"));
+    assert!(t.contains("is empty"), "{t}");
+    let t = refused_on_windows(&driver("printer = \"P\\u0007\"\n"));
+    assert!(t.contains("control character"), "{t}");
+    let long = "x".repeat(32);
+    for (font, want) in [
+        ("", "is empty"),
+        ("  ", "is empty"),
+        ("Cons\\u0000olas", "control character"),
+        (long.as_str(), "longer than 31"),
+    ] {
+        let t = refused_on_windows(&driver(&format!("printer = \"P\"\nfont = \"{font}\"\n")));
+        assert!(t.contains("printer #1 (\"front\")"), "{font:?}: {t}");
+        assert!(t.contains(want), "{font:?}: want {want:?} in {t}");
+    }
+    // 31 characters is Windows' most: taken.
+    let ok = driver(&format!("printer = \"P\"\nfont = \"{}\"\n", "x".repeat(31)));
+    assert!(Settings::from_toml_on(&ok, Platform::Windows).is_ok());
+    for (key, value) in [
+        ("margin_left_mm", "10.5"),
+        ("margin_right_mm", "-1"),
+        ("margin_left_mm", "nan"),
+        ("margin_right_mm", "inf"),
+    ] {
+        let t = refused_on_windows(&driver(&format!("printer = \"P\"\n{key} = {value}\n")));
+        assert!(t.contains("printer #1 (\"front\")"), "{key} = {value}: {t}");
+        assert!(t.contains(&format!("{key} = ")), "{key} = {value}: {t}");
+        assert!(t.contains("outside 0..=10"), "{key} = {value}: {t}");
+    }
+    for (value, tenths) in [("0", 0u16), ("10", 100), ("2.5", 25), ("0.04", 0)] {
+        let s = Settings::from_toml_on(
+            &driver(&format!("printer = \"P\"\nmargin_left_mm = {value}\n")),
+            Platform::Windows,
+        )
+        .unwrap();
+        let Target::WindowsDriver(d) = &s.printers[0].target else {
+            panic!("{:?}", s.printers[0].target)
+        };
+        assert_eq!(d.margin_left, tenths, "{value}");
+    }
+    // The characters per line are held to the same range as every printer's.
+    let t = refused_on_windows(&driver("printer = \"P\"\nchars_per_line = 8\n"));
+    assert!(t.contains("chars_per_line 8"), "{t}");
 }
 
 #[test]

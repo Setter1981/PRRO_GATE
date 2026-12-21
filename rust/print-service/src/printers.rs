@@ -1,6 +1,7 @@
 //! The printers: one bounded queue and one worker task per printer.
 //!
-//! A job is accepted with its bytes already laid out. The worker sends one job at a time to its
+//! A job is accepted already laid out: its bytes, or — for a printer whose driver draws the page —
+//! its layout ([`Payload`]). The worker sends one job at a time to its
 //! device; a failed job is not retried and does not stop the worker. A printer that hangs holds
 //! only its own worker: every printer has its own. The queues, and the memory of recent job ids,
 //! live in memory only — a restart drops them.
@@ -13,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use print_contract::{
-    reason, InlinePrinter, Method, Outcome, PrinterStatus, State, SystemPrinter, SCHEMA_VERSION,
+    reason, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem, State,
+    SystemPrinter, SCHEMA_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -21,7 +23,8 @@ use tokio::task::JoinHandle;
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, PrinterSettings, Settings, Target};
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, Unavailable};
-use crate::render::Refusal;
+use crate::driver::{Drawer, WindowsDriver};
+use crate::render::{self, Layout, Refusal};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::time::rfc3339;
 
@@ -48,9 +51,35 @@ impl JobStatus {
     }
 }
 
+/// What a queued job carries to its device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    /// The printer's own commands (ESC/POS bytes).
+    Bytes(Vec<u8>),
+    /// The job's layout, for a device that draws it (`windows_driver`).
+    Drawing(Layout),
+}
+
+impl Payload {
+    /// The bytes of the job, for the log (a drawing has none of its own).
+    fn len(&self) -> usize {
+        match self {
+            Payload::Bytes(b) => b.len(),
+            Payload::Drawing(_) => 0,
+        }
+    }
+}
+
+/// A job made ready for a printer at acceptance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    pub payload: Payload,
+    pub skipped: Vec<SkippedItem>,
+}
+
 struct Job {
     id: String,
-    bytes: Vec<u8>,
+    payload: Payload,
     status: watch::Sender<JobStatus>,
 }
 
@@ -87,6 +116,8 @@ pub struct Printer {
     pub name: String,
     pub method: Method,
     pub caps: Capabilities,
+    /// Where its jobs go, as the settings say.
+    pub target: Target,
     device: Arc<dyn Device>,
     queue: mpsc::Sender<Job>,
     /// Jobs accepted and not finished (the one in hand included).
@@ -95,13 +126,34 @@ pub struct Printer {
 }
 
 impl Printer {
+    /// Make a job ready for this printer, laid out with `caps` (the printer's own, or a
+    /// described printer's): ESC/POS bytes, or — for a printer whose driver draws the page — the
+    /// layout, checked against the page the driver last gave. A job that cannot be printed is
+    /// refused here, before it is queued.
+    pub fn prepare(&self, items: &[Item], caps: &Capabilities) -> Result<Prepared, Refusal> {
+        if self.method == Method::WindowsDriver {
+            let layout = render::drawing_layout(items, caps)?;
+            self.device.check(&layout)?;
+            Ok(Prepared {
+                skipped: layout.skipped.clone(),
+                payload: Payload::Drawing(layout),
+            })
+        } else {
+            let r = render::render(items, caps)?;
+            Ok(Prepared {
+                payload: Payload::Bytes(r.bytes),
+                skipped: r.skipped,
+            })
+        }
+    }
+
     /// Queue a job. A `job_id` from the caller that is among the last [`RECENT_JOBS`] accepted
     /// jobs of this printer is not queued again: the first job is followed instead.
     pub fn submit(
         &self,
         job_id: &str,
         from_caller: bool,
-        bytes: Vec<u8>,
+        payload: Payload,
     ) -> Result<Accepted, NotAccepted> {
         let mut inner = self.inner.lock().expect("printer state");
         if from_caller {
@@ -120,7 +172,7 @@ impl Printer {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let job = Job {
             id: job_id.to_string(),
-            bytes,
+            payload,
             status: tx,
         };
         match self.queue.try_send(job) {
@@ -149,6 +201,13 @@ impl Printer {
 
     /// The last known state, without looking at the device.
     pub fn status(&self) -> PrinterStatus {
+        let mut capabilities = self.caps.to_wire();
+        if self.method == Method::WindowsDriver {
+            // The driver draws the letters: no code page of the service's own.
+            capabilities.code_page = "unicode".into();
+            capabilities.code_page_number = 0;
+        }
+        let page = self.device.page();
         let inner = self.inner.lock().expect("printer state");
         PrinterStatus {
             schema_version: SCHEMA_VERSION,
@@ -156,10 +215,11 @@ impl Printer {
             method: self.method,
             state: inner.state,
             queued: self.pending.load(Ordering::SeqCst),
-            capabilities: self.caps.to_wire(),
+            capabilities,
             last_error: inner.last_error.clone(),
             last_error_at: inner.last_error_at.map(rfc3339),
             last_printed_at: inner.last_printed_at.map(rfc3339),
+            page,
         }
     }
 
@@ -215,7 +275,7 @@ impl Printer {
             }
         }
         self.pending.fetch_sub(1, Ordering::SeqCst);
-        let bytes = job.bytes.len();
+        let bytes = job.payload.len();
         match result {
             Ok(Handover::Taken) => {
                 tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", bytes, ms, "job");
@@ -225,6 +285,10 @@ impl Printer {
                 tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", queue_job, bytes, ms, "job");
                 job.status
                     .send_replace(JobStatus::Printed(Handover::Queued(queue_job)));
+            }
+            Ok(h @ Handover::Drawn { queue_job, pages }) => {
+                tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", queue_job, pages, ms, "job");
+                job.status.send_replace(JobStatus::Printed(h));
             }
             Err(e) => {
                 tracing::warn!(printer = %self.name, job_id = %job.id, outcome = "failed", reason = e.code, bytes, ms, "job");
@@ -248,14 +312,17 @@ async fn worker(p: Arc<Printer>, mut rx: mpsc::Receiver<Job>, mut stop: watch::R
             },
         };
         let started = Instant::now();
-        let result = p.device.print(&job.id, &job.bytes).await;
+        let result = match &job.payload {
+            Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
+            Payload::Drawing(layout) => p.device.draw(&job.id, layout).await,
+        };
         p.finish(job, result, started.elapsed().as_millis() as u64);
     }
     rx.close();
     let mut dropped = 0usize;
     while let Ok(job) = rx.try_recv() {
         p.pending.fetch_sub(1, Ordering::SeqCst);
-        tracing::info!(printer = %p.name, job_id = %job.id, outcome = "dropped_at_stop", bytes = job.bytes.len(), ms = 0u64, "job");
+        tracing::info!(printer = %p.name, job_id = %job.id, outcome = "dropped_at_stop", bytes = job.payload.len(), ms = 0u64, "job");
         dropped += 1;
     }
     if dropped > 0 {
@@ -290,13 +357,25 @@ pub struct Registry {
 
 impl Registry {
     /// Build the printers of the settings and start their workers, with this build's print
-    /// system ([`crate::spooler::system`]). Must run inside the Tokio runtime.
+    /// system ([`crate::spooler::system`]) and driver seam ([`crate::driver::system`]). Must run
+    /// inside the Tokio runtime.
     pub fn start(settings: &Settings) -> Arc<Registry> {
         Registry::start_with(settings, crate::spooler::system())
     }
 
-    /// [`Registry::start`] with the given print system (`None`: a build without one).
+    /// [`Registry::start`] with the given print system (`None`: a build without one) and this
+    /// build's driver seam.
     pub fn start_with(settings: &Settings, spooler: Option<Arc<dyn Spooler>>) -> Arc<Registry> {
+        Registry::start_with_drawer(settings, spooler, crate::driver::system())
+    }
+
+    /// [`Registry::start`] with the given print system and driver seam (`windows_driver`
+    /// printers need both).
+    pub fn start_with_drawer(
+        settings: &Settings,
+        spooler: Option<Arc<dyn Spooler>>,
+        drawer: Option<Arc<dyn Drawer>>,
+    ) -> Arc<Registry> {
         let limits = Limits {
             max_wait: settings.max_wait,
             queue_len: settings.queue_len,
@@ -310,7 +389,8 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, spooler.as_ref());
+                let systems = (spooler.as_ref(), drawer.as_ref());
+                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, systems);
                 workers.push(handle);
                 p
             })
@@ -402,7 +482,7 @@ impl Registry {
             target: Target::Tcp(d.address.clone()),
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None);
+        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, (None, None));
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -458,7 +538,7 @@ fn spawn_printer(
     ps: &PrinterSettings,
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
-    spooler: Option<&Arc<dyn Spooler>>,
+    (spooler, drawer): (Option<&Arc<dyn Spooler>>, Option<&Arc<dyn Drawer>>),
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
         Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
@@ -474,12 +554,27 @@ fn spawn_printer(
                  Windows printer {name:?}"
             ))),
         },
+        Target::WindowsDriver(d) => match (spooler, drawer) {
+            (Some(s), Some(dr)) => Arc::new(WindowsDriver::new(
+                d.clone(),
+                &ps.caps,
+                s.clone(),
+                dr.clone(),
+                limits.write_timeout,
+            )),
+            _ => Arc::new(Unavailable::new(format!(
+                "method \"windows_driver\" works only on Windows: this build cannot reach the \
+                 Windows printer {:?}",
+                d.printer
+            ))),
+        },
     };
     let (tx, rx) = mpsc::channel(limits.queue_len);
     let p = Arc::new(Printer {
         name: ps.name.clone(),
         method: ps.method,
         caps: ps.caps.clone(),
+        target: ps.target.clone(),
         device,
         queue: tx,
         pending: AtomicUsize::new(0),

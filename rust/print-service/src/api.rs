@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::device::Handover;
+use crate::config::Target;
 use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry};
 use crate::render::{self, Refusal};
 
@@ -82,6 +82,7 @@ fn answer(outcome: Outcome, job_id: String) -> JobAnswer {
         character: None,
         skipped: Vec::new(),
         duplicate: false,
+        pages: None,
     }
 }
 
@@ -228,30 +229,36 @@ async fn follow(
         mut status,
         duplicate,
     } = accepted;
-    let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>) {
+    // The outcome as known now; the pages of a drawn job once it was handed over.
+    let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>, Option<u32>) {
         match s {
-            JobStatus::Pending => (Outcome::Queued, None),
-            JobStatus::Printed(_) => (Outcome::Printed, None),
-            JobStatus::Failed(e) => (Outcome::Failed, Some((e.code.to_string(), e.text.clone()))),
+            JobStatus::Pending => (Outcome::Queued, None, None),
+            JobStatus::Printed(h) => (Outcome::Printed, None, h.pages()),
+            JobStatus::Failed(e) => (
+                Outcome::Failed,
+                Some((e.code.to_string(), e.text.clone())),
+                None,
+            ),
         }
     };
     // A wait-mode answer about a job in a print queue of the system: what the queue shows.
     let mut queue_text = None;
-    let (outcome, failure) = match mode {
-        Mode::Queue if !duplicate => (Outcome::Queued, None),
+    let (outcome, failure, pages) = match mode {
+        Mode::Queue if !duplicate => (Outcome::Queued, None, None),
         Mode::Queue => now(&status.borrow()),
         Mode::Wait => {
             let deadline = tokio::time::Instant::now() + wait;
             match wait_final(&mut status, wait).await {
-                Some(JobStatus::Printed(Handover::Queued(queue_job))) => {
+                Some(JobStatus::Printed(h)) if h.queue_job().is_some() => {
+                    let queue_job = h.queue_job().unwrap_or_default();
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let (outcome, text) = printer.follow(queue_job, left).await;
                     tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job, outcome = ?outcome, "followed in the print queue");
                     queue_text = text;
-                    (outcome, None)
+                    (outcome, None, h.pages())
                 }
                 Some(s) => now(&s),
-                None => (Outcome::AcceptedNotFinished, None),
+                None => (Outcome::AcceptedNotFinished, None, None),
             }
         }
     };
@@ -275,6 +282,7 @@ async fn follow(
     }
     a.skipped = skipped;
     a.duplicate = duplicate;
+    a.pages = pages;
     job_response(a)
 }
 
@@ -339,11 +347,11 @@ async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesReject
             Err(r) => return refused("-", job_id, r, started),
         },
     };
-    let rendered = match render::render(&req.items, &caps) {
+    let prepared = match printer.prepare(&req.items, &caps) {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started),
     };
-    let accepted = match printer.submit(&job_id, from_caller, rendered.bytes) {
+    let accepted = match printer.submit(&job_id, from_caller, prepared.payload) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, &printer);
@@ -357,7 +365,7 @@ async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesReject
         accepted,
         req.mode,
         wait,
-        rendered.skipped,
+        prepared.skipped,
         started,
     )
     .await
@@ -456,26 +464,43 @@ async fn test_sheet(
         );
         return refused(&name, job_id, r, started);
     };
-    let items = render::test_sheet(&printer.name, printer.method, &printer.caps);
-    let rendered = match render::render(&items, &printer.caps) {
+    let mut wait = clamp_wait(&reg, wait_ms);
+    let items = match &printer.target {
+        // The sheet tells what the driver says of its page: ask it now, within the wait.
+        Target::WindowsDriver(d) => {
+            let asked = Instant::now();
+            let st = printer.look(wait).await;
+            wait = wait.saturating_sub(asked.elapsed());
+            let why = st
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "the driver did not answer in time".into());
+            let page = match (&st.state, &st.page) {
+                (print_contract::State::Ready, Some(p)) => Ok(p),
+                _ => Err(why.as_str()),
+            };
+            crate::driver::test_sheet(&printer.name, &printer.caps, d, page)
+        }
+        _ => render::test_sheet(&printer.name, printer.method, &printer.caps),
+    };
+    let prepared = match printer.prepare(&items, &printer.caps) {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started),
     };
-    let accepted = match printer.submit(&job_id, false, rendered.bytes) {
+    let accepted = match printer.submit(&job_id, false, prepared.payload) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, &printer);
             return refused(&printer.name, job_id, r, started);
         }
     };
-    let wait = clamp_wait(&reg, wait_ms);
     follow(
         &printer,
         job_id,
         accepted,
         Mode::Wait,
         wait,
-        rendered.skipped,
+        prepared.skipped,
         started,
     )
     .await
