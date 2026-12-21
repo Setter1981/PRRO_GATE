@@ -57,7 +57,7 @@ use prro::transports::dps::raw_reply::RawSendObservation;
 
 use crate::common::scripted_dps::{PeerLedger, ScriptedDps, SignatureBook};
 use crate::interp::FuzzCtx;
-use crate::op::{OperatorResolutionKind, Op, PeerTruth, ReplenishLeaf, WireResponse};
+use crate::op::{Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, WireResponse};
 use crate::slice3::S3Op;
 
 // ─── The planner's table (design §2) ────────────────────────────────────────────────────────
@@ -263,24 +263,24 @@ const KNOWN_STOPS: &[KnownStop] = &[
         },
     },
     KnownStop {
-    // FINDING-1 — rows 3 / 16 / 17 (`Heals`): a register's FIRST document whose send crashed or
-    // whose answer was lost while the tax service did not take it rests held for ever. The held
-    // resolver's `lastChk` finds no check at all (`ProbeOutcome::NotFound` →
-    // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the held
-    // document's predecessor opens the resend arm — a genesis document has none. Minimal case
-    // (harness_online_seeded): `[CrashSend(NotTook)]` → the lane's settle reboots → STOP_MODE
-    // over the SELL `SENDING`, for every round of the all-clear settle.
-    name: "FINDING-1",
-    masks: |red| {
-        matches!(
-            red,
-            Red::NotWorking {
-                rec,
-                why,
-                genesis_hold: true,
-            } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
-        )
-    },
+        // FINDING-1 — rows 3 / 16 / 17 (`Heals`): a register's FIRST document whose send crashed or
+        // whose answer was lost while the tax service did not take it rests held for ever. The held
+        // resolver's `lastChk` finds no check at all (`ProbeOutcome::NotFound` →
+        // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the held
+        // document's predecessor opens the resend arm — a genesis document has none. Minimal case
+        // (harness_online_seeded): `[CrashSend(NotTook)]` → the lane's settle reboots → STOP_MODE
+        // over the SELL `SENDING`, for every round of the all-clear settle.
+        name: "FINDING-1",
+        masks: |red| {
+            matches!(
+                red,
+                Red::NotWorking {
+                    rec,
+                    why,
+                    genesis_hold: true,
+                } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
+            )
+        },
     },
     KnownStop {
         // FINDING-2 — row 8 (`Never`): a DEFINITE refusal of an online SHIFT_OPEN leaves the
@@ -372,7 +372,10 @@ fn red(short: String, steps: &[String]) -> ! {
                 .join("\n")
         ),
     );
-    panic!("{short} [{} steps; see stop_oracle_failures.txt]", steps.len());
+    panic!(
+        "{short} [{} steps; see stop_oracle_failures.txt]",
+        steps.len()
+    );
 }
 
 // ─── The case's record (S1a), the lane's totals ─────────────────────────────────────────────
@@ -447,12 +450,8 @@ impl LaneTotals {
                 }
             })
             .collect();
-        let bucket = |lo: usize, hi: usize| {
-            self.rounds
-                .iter()
-                .filter(|r| **r > lo && **r <= hi)
-                .count()
-        };
+        let bucket =
+            |lo: usize, hi: usize| self.rounds.iter().filter(|r| **r > lo && **r <= hi).count();
         let zero = self.rounds.iter().filter(|r| **r == 0).count();
         format!(
             "stop-oracle lane {lane}: cases {}; diverged (S1b/S2 skipped) {} ({:.1}%); \
@@ -695,7 +694,10 @@ enum Layout {
 fn consumed(script: &[WireResponse], layout: Layout, sends: usize, lasts: usize) -> Vec<Leaf> {
     let ack_pairs = matches!(script, [WireResponse::Ack, WireResponse::Ack, ..]);
     let (send_q, last_q): (Vec<WireResponse>, Vec<WireResponse>) = match layout {
-        Layout::Drain if ack_pairs => (vec![WireResponse::Ack; sends], vec![WireResponse::Ack; lasts]),
+        Layout::Drain if ack_pairs => (
+            vec![WireResponse::Ack; sends],
+            vec![WireResponse::Ack; lasts],
+        ),
         Layout::Drain if matches!(script.first(), Some(WireResponse::Reject)) => {
             (vec![WireResponse::Reject], Vec::new())
         }
@@ -745,7 +747,9 @@ fn kind_of_op(op: &Op, online: bool) -> (Kind, Vec<WireResponse>, Layout) {
         Op::OfflineShiftOpen | Op::OfflineZReport if online => {
             (Kind::ShiftDoc, Vec::new(), Layout::Plain)
         }
-        Op::OnlineShiftOpen(s) | Op::OnlineZReport(s) => (Kind::ShiftDoc, s.0.clone(), Layout::Plain),
+        Op::OnlineShiftOpen(s) | Op::OnlineZReport(s) => {
+            (Kind::ShiftDoc, s.0.clone(), Layout::Plain)
+        }
         Op::AutoZTick if online => (Kind::ShiftDoc, ack, Layout::Plain),
         Op::Drain(s) | Op::GoOnline(s) => (Kind::Delivery, s.0.clone(), Layout::Drain),
         Op::RepeatDrain | Op::GoOnlineWithoutBacklog => (Kind::Delivery, Vec::new(), Layout::Drain),
@@ -770,7 +774,12 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
     let (kind, leaves, op_label, op) = match &step {
         Step::S3(S3Op::Core(op)) => {
             let (kind, script, layout) = kind_of_op(op, w.online_before);
-            (kind, consumed(&script, layout, sends, lasts), format!("{op:?}"), Some(op))
+            (
+                kind,
+                consumed(&script, layout, sends, lasts),
+                format!("{op:?}"),
+                Some(op),
+            )
         }
         Step::S3(other) => (Kind::Quiet, Vec::new(), format!("{other:?}"), None),
         Step::Reality {
@@ -861,7 +870,9 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         }
     }
     // The record's flags (row 17, 19, 20, 23) — whatever the step did to the stop.
-    let lost = leaves.iter().any(|l| matches!(l, Leaf::Lost(_) | Leaf::Timeout));
+    let lost = leaves
+        .iter()
+        .any(|l| matches!(l, Leaf::Lost(_) | Leaf::Timeout));
     let took = leaves.contains(&Leaf::Lost(PeerTruth::Took))
         || matches!(op, Some(Op::CrashSend(PeerTruth::Took)));
     let refused_12 = leaves.contains(&Leaf::BadHashPrev);
@@ -955,8 +966,8 @@ async fn genesis_hold(ctx: &FuzzCtx) -> bool {
     .fetch_one(&ctx.pool)
     .await
     .expect("the register's hold");
-    let holds_nothing = crate::oracle::wire_log(&ctx.pool, ctx.fn_id())
-        .is_none_or(|(_, issues)| issues.is_empty());
+    let holds_nothing =
+        crate::oracle::wire_log(&ctx.pool, ctx.fn_id()).is_none_or(|(_, issues)| issues.is_empty());
     held_genesis && holds_nothing
 }
 
@@ -1138,9 +1149,10 @@ impl Truthful {
             None => {
                 let peer = PeerLedger::lookup(&ctx.pool, ctx.fn_id())
                     .expect("the register's simulated tax service");
-                let dps = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
-                    .with_peer(Arc::clone(&peer))
-                    .with_document_id(TAX_SERVICE_ID);
+                let dps =
+                    ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
+                        .with_peer(Arc::clone(&peer))
+                        .with_document_id(TAX_SERVICE_ID);
                 (dps, peer)
             }
         };
@@ -1171,7 +1183,11 @@ impl Truthful {
         .expect("the document on the wire");
         if let [(doc, prev, own)] = rows.as_slice() {
             let this_doc = |d: &Option<String>| d.as_deref() == Some(doc.as_str());
-            let holds = self.peer.wire_issues().iter().any(|i| this_doc(&i.document_id))
+            let holds = self
+                .peer
+                .wire_issues()
+                .iter()
+                .any(|i| this_doc(&i.document_id))
                 && self
                     .peer
                     .wire_sends()
@@ -1330,8 +1346,11 @@ impl OperatorKeyLoader for LoopKeys {
             Some(book) => crate::reality::signing_ctx(book, operator_id),
             None => crate::common::det_signing_ctx_for(operator_id),
         };
-        ctx.session =
-            SigningSession::new_for_test(operator_id.to_string(), [7u8; 32], LOOP_CERT_DER.to_vec());
+        ctx.session = SigningSession::new_for_test(
+            operator_id.to_string(),
+            [7u8; 32],
+            LOOP_CERT_DER.to_vec(),
+        );
         Ok(ctx)
     }
 }
@@ -1427,7 +1446,8 @@ pub async fn all_clear_settle(
     book: Option<&SignatureBook>,
     owes: &dyn Fn(&str) -> bool,
 ) -> AllClear {
-    let refused: Vec<Arc<AtomicUsize>> = regs.iter().map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let refused: Vec<Arc<AtomicUsize>> =
+        regs.iter().map(|_| Arc::new(AtomicUsize::new(0))).collect();
     let ctx0 = regs[0].0;
     let app = &ctx0.app;
     let fns: Vec<String> = regs.iter().map(|(c, _)| c.fn_id().to_string()).collect();
