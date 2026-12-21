@@ -249,14 +249,16 @@ async fn follow(
         Mode::Wait => {
             let deadline = tokio::time::Instant::now() + wait;
             match wait_final(&mut status, wait).await {
-                Some(JobStatus::Printed(h)) if h.queue_job().is_some() => {
-                    let queue_job = h.queue_job().unwrap_or_default();
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let (outcome, text) = printer.follow(queue_job, left).await;
-                    tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job, outcome = ?outcome, "followed in the print queue");
-                    queue_text = text;
-                    (outcome, None, h.pages())
-                }
+                Some(JobStatus::Printed(h)) => match h.queue_job() {
+                    Some(queue_job) => {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let (outcome, text) = printer.follow(queue_job, left).await;
+                        tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job, outcome = ?outcome, "followed in the print queue");
+                        queue_text = text;
+                        (outcome, None, h.pages())
+                    }
+                    None => (Outcome::Printed, None, h.pages()),
+                },
                 Some(s) => now(&s),
                 None => (Outcome::AcceptedNotFinished, None, None),
             }

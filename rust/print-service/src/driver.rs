@@ -297,7 +297,7 @@ fn draw_failure(printer: &str, e: DrawError) -> DeviceError {
         DrawError::Failed { step, error } => {
             let code = reason_for_draw_step(step);
             let part = if code == reason::DEVICE_WRITE {
-                "; the document was ended, so what was drawn of it may still print"
+                "; the document was not cancelled: what was drawn of it may still print"
             } else {
                 ""
             };

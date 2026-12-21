@@ -637,7 +637,7 @@ mod tests {
                 _selected: selected,
                 _bitmap: bitmap,
                 dc,
-                bits: bits.cast(),
+                bits: bits as *const u8,
                 w,
                 h,
             }
