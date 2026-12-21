@@ -3,28 +3,33 @@
 //!
 //! Every case drives a whole offline session through the REAL ingress core (`handle_command`),
 //! the production binding and write path, over a stub tax service: the register goes offline,
-//! a cashier opens a shift and sells offline, the link returns, and the drain delivers the
-//! session's documents (BEGIN, the shift's open, the sale — every one `ACK`). Then the END — the
+//! a cashier sells offline (in a shift opened offline, or one opened online before), the link
+//! returns, and the drain delivers the session's documents (every one `ACK`). Then the END — the
 //! online document the drain mints and sends last — meets a fault, and the gateway is followed
 //! through one more drain tick and a "restart" (the boot reconciliation, the held-document
 //! resolver's pass and a drain tick, as the supervisor runs them; the same `App`, not a new
 //! process).
 //!
-//! The rule every case holds (`assert_closed_only_over_an_ack_end`): the session is `CLOSED` and
-//! the register `ONLINE` only when the END is `ACK`; the END reaches the tax service at most once
-//! (nothing is sent twice, nothing at boot). Made-up register and cashier.
+//! The rule every case holds (`assert_closed_only_over_an_issued_end`): the session is `CLOSED`
+//! and the register `ONLINE` only when the END is ISSUED — the tax service took it (its server
+//! fiscal number is stamped at `Sending → Sent`), so its offline session is closed there too;
+//! the END reaches the tax service at most once (nothing is sent twice, nothing at boot).
+//! Made-up register and cashier.
 //!
 //! What each case does (the END's state → what follows):
 //! * `PREPARED` (its signing failed; the process died in it) → the next tick signs and sends it,
 //!   then the crash-recovery finalize closes the session;
 //! * `SENDING` (the process died during its call) → the next tick sends nothing and stops the
 //!   register (shift in manual reconciliation); a restart holds the crashed call (`STOP_MODE`);
-//! * `SENT` (its confirmation lost) → the next tick sends nothing and stops the register;
 //! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`);
 //! * refused → the END's own tick puts the shift in manual reconciliation;
+//! * `SENT` (taken, its confirmation lost) → the next tick closes the session (issued; the
+//!   KNOWN GAP pinned in `offline_session_begin_and_restart_drain.rs`, confirmed later by the
+//!   online convergence) — unchanged here;
 //! * `ACK` → closed in the same tick (control).
 //!
-//! Before bd `PRRO_GATE-y84` the first three were closed over by the next drain tick.
+//! Before bd `PRRO_GATE-y84` the `PREPARED` and `SENDING` cases were closed over by the next
+//! drain tick too.
 
 mod common;
 
@@ -405,6 +410,11 @@ const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quantity
 
 /// Drive a document that must be issued offline (a fixture step).
 async fn issue_offline(g: &Gateway, command: &str, idem: &str, payload: &str) {
+    issue(g, command, idem, payload, "OFFLINE_LOCAL_ACK").await;
+}
+
+/// Drive a document through the ingress; it must end in `expected` (a fixture step).
+async fn issue(g: &Gateway, command: &str, idem: &str, payload: &str, expected: &str) {
     let body = format!(
         r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"{command}","idempotency_key":"{idem}","cashier_id":"{CASHIER}","department":null,"return_check_number":null,"payload":{payload}}}"#
     );
@@ -429,7 +439,7 @@ async fn issue_offline(g: &Gateway, command: &str, idem: &str, payload: &str) {
     };
     assert_eq!(
         (status, code.as_str()),
-        (200, "OFFLINE_LOCAL_ACK"),
+        (200, expected),
         "fixture: {command} {idem}"
     );
 }
@@ -438,9 +448,24 @@ fn fn_sign() -> CheckSignBlob {
     CheckSignBlob(vec![0xAB, 0xCD])
 }
 
-/// The register offline: a shift opened offline and a cash sale, every document of the session
-/// `OFFLINE_LOCAL_ACK`; then the link is back (`GOING_ONLINE`). Nothing has been sent yet.
-async fn offline_session_ready_to_drain(g: &Gateway) {
+/// Where the session's shift was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shift {
+    /// Opened offline, in the session (`OPENED_LOCAL_PENDING_DRAIN` until the drain).
+    OpenedOffline,
+    /// Opened online before the link was lost (`OPENED` throughout).
+    OpenedOnline,
+}
+
+/// The register offline with a cash sale (and, for [`Shift::OpenedOffline`], the shift's open),
+/// every document of the session `OFFLINE_LOCAL_ACK`; then the link is back (`GOING_ONLINE`).
+/// Nothing of the session has been sent yet. Returns how many sends the drain makes before the
+/// END's: the BEGIN, [the open,] the sale.
+async fn offline_session_ready_to_drain_in(g: &Gateway, shift: Shift) -> usize {
+    if shift == Shift::OpenedOnline {
+        issue(g, "SHIFT_OPEN", "open-1", NO_GOODS, "ACK").await;
+    }
+    let sent_before = g.tax.sends();
     prro::admin::go_offline(g.app.db(), FN, "the link is lost")
         .await
         .expect("GO_OFFLINE");
@@ -448,12 +473,27 @@ async fn offline_session_ready_to_drain(g: &Gateway) {
     prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
         .await
         .expect("seed codes");
-    issue_offline(g, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    if shift == Shift::OpenedOffline {
+        issue_offline(g, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    }
     issue_offline(g, "SELL", "sell-1", CASH_SALE).await;
     let probe = return_online_probe::run_tick_for_fn(g.app.db(), &*g.tax, FN, &fn_sign()).await;
     assert!(probe.is_ok(), "{probe:?}");
     assert_eq!(node_mode(g.app.db()).await, "GOING_ONLINE", "fixture");
-    assert_eq!(g.tax.sends(), 0, "fixture: nothing sent yet");
+    assert_eq!(
+        g.tax.sends(),
+        sent_before,
+        "fixture: nothing of the session sent yet"
+    );
+    match shift {
+        Shift::OpenedOffline => END_SEND,
+        Shift::OpenedOnline => END_SEND - 1,
+    }
+}
+
+/// [`offline_session_ready_to_drain_in`] a shift opened offline.
+async fn offline_session_ready_to_drain(g: &Gateway) {
+    offline_session_ready_to_drain_in(g, Shift::OpenedOffline).await;
 }
 
 /// One drain tick, as the supervisor's drain runs it, with the drain's signer `signer`.
@@ -551,6 +591,8 @@ struct Snap {
     shift_state: String,
     shift_row: String,
     end_state: Option<String>,
+    /// The END carries a server fiscal number: issued (online document, D3).
+    end_issued: bool,
     end_wires: usize,
     end_recorded: usize,
     completed: i64,
@@ -584,8 +626,8 @@ async fn snap(g: &Gateway, when: &str) -> Snap {
             .unwrap(),
         None => "<none>".into(),
     };
-    let end: Option<(i64, String)> = sqlx::query_as(
-        "SELECT lnd, state FROM fiscal_documents \
+    let end: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT lnd, state, server_fiscal_no FROM fiscal_documents \
          WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
     )
     .bind(FN)
@@ -593,15 +635,19 @@ async fn snap(g: &Gateway, when: &str) -> Snap {
     .await
     .unwrap();
     let (end_wires, end_recorded) = match &end {
-        Some((lnd, _)) => g.tax.of_lnd(*lnd),
+        Some((lnd, _, _)) => g.tax.of_lnd(*lnd),
         None => (0, 0),
     };
+    let end_issued = end
+        .as_ref()
+        .is_some_and(|(_, _, sfn)| sfn.as_deref().is_some_and(|n| !n.is_empty()));
     let s = Snap {
         session,
         mode: node_mode(pool).await,
         shift_state,
         shift_row,
-        end_state: end.map(|(_, s)| s),
+        end_state: end.map(|(_, s, _)| s),
+        end_issued,
         end_wires,
         end_recorded,
         completed: count(pool, "OFFLINE_DRAIN_COMPLETED").await,
@@ -648,18 +694,18 @@ async fn content_docs(pool: &SqlitePool) -> Vec<String> {
     .collect()
 }
 
-/// The rule: the session is closed (and the register online) only over an `ACK` END, and the
-/// END reaches the tax service at most once.
-fn assert_closed_only_over_an_ack_end(s: &Snap, when: &str) {
-    let end_ack = s.end_state.as_deref() == Some("ACK");
+/// The rule: the session is closed (and the register online) only over an ISSUED END (the tax
+/// service took it, so its offline session is closed there too), and the END reaches the tax
+/// service at most once.
+fn assert_closed_only_over_an_issued_end(s: &Snap, when: &str) {
     assert!(
-        s.session != "CLOSED" || end_ack,
-        "{when}: the session is CLOSED while its END is {:?}: {s:?}",
+        s.session != "CLOSED" || s.end_issued,
+        "{when}: the session is CLOSED while its END is {:?}, not issued: {s:?}",
         s.end_state
     );
     assert!(
-        s.mode != "ONLINE" || end_ack,
-        "{when}: the register is ONLINE while the END is {:?}: {s:?}",
+        s.mode != "ONLINE" || s.end_issued,
+        "{when}: the register is ONLINE while the END is {:?}, not issued: {s:?}",
         s.end_state
     );
     assert!(
@@ -670,11 +716,13 @@ fn assert_closed_only_over_an_ack_end(s: &Snap, when: &str) {
 }
 
 /// The content documents of the session are delivered (the fixture's precondition for every
-/// case): BEGIN, open and sale `ACK`.
+/// case): BEGIN, the shift's open and the sale `ACK` (the open first when it was made online).
 async fn assert_content_delivered(g: &Gateway) {
+    let mut docs = content_docs(g.app.db()).await;
+    docs.sort();
     assert_eq!(
-        content_docs(g.app.db()).await,
-        ["OFFLINE_SESSION_BEGIN:ACK", "SHIFT_OPEN:ACK", "SELL:ACK"]
+        docs,
+        ["OFFLINE_SESSION_BEGIN:ACK", "SELL:ACK", "SHIFT_OPEN:ACK"]
             .map(String::from)
             .to_vec(),
         "fixture: every document of the session ACK"
@@ -688,8 +736,8 @@ async fn follow(g: &Gateway, case: &str) -> (Snap, Snap) {
     let after_tick = snap(g, &format!("{case}, after the next tick")).await;
     restart(g).await;
     let after_restart = snap(g, &format!("{case}, after the restart")).await;
-    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
-    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
+    assert_closed_only_over_an_issued_end(&after_tick, "after the next drain tick");
+    assert_closed_only_over_an_issued_end(&after_restart, "after the restart");
     (after_tick, after_restart)
 }
 
@@ -773,22 +821,26 @@ async fn an_end_whose_signing_the_process_died_in_is_not_closed_over() {
 /// The process dies during the END's call (after the intent marker): the END rests `SENDING`.
 /// Then one more drain tick (the drain went on without a restart): the tick does not send it
 /// again — the END is neither `PREPARED` nor `SIGNED`, so the session END's step stops the
-/// register (the shift in manual reconciliation, edge 6); the restart's boot pass then holds the
-/// crashed call (`STOP_MODE`). Nothing is sent twice.
-#[tokio::test]
-async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
+/// register (the shift in manual reconciliation: edge 6 from `OPENED_LOCAL_PENDING_DRAIN`, 15 from
+/// `OPENED`); the restart's boot pass then holds the crashed call (`STOP_MODE`). Nothing is sent
+/// twice.
+async fn assert_died_sending_then_stopped(shift: Shift, case: &str) {
     let g = gateway().await;
-    offline_session_ready_to_drain(&g).await;
-    g.tax.fault_in(END_SEND, WireFault::Crash);
+    let end_send = offline_session_ready_to_drain_in(&g, shift).await;
+    let shift_before = match shift {
+        Shift::OpenedOffline => OLPD,
+        Shift::OpenedOnline => "OPENED",
+    };
+    g.tax.fault_in(end_send, WireFault::Crash);
     drain_tick_that_crashes(&g, Signer::Works).await;
     assert_content_delivered(&g).await;
-    let s = snap(&g, "2a died sending, the END's tick").await;
+    let s = snap(&g, &format!("{case}, the END's tick")).await;
     assert_eq!(
         shape(&s),
-        ("DRAINING", "GOING_ONLINE", OLPD, Some("SENDING"), 1),
+        ("DRAINING", "GOING_ONLINE", shift_before, Some("SENDING"), 1),
         "fixture: the process died during the END's call"
     );
-    let (after_tick, after_restart) = follow(&g, "2a died sending").await;
+    let (after_tick, after_restart) = follow(&g, case).await;
     assert_eq!(
         shape(&after_tick),
         ("DRAINING", "GOING_ONLINE", RMR, Some("SENDING"), 1),
@@ -806,6 +858,18 @@ async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
     );
 }
 
+#[tokio::test]
+async fn an_end_the_process_died_sending_is_not_closed_over_by_the_next_tick() {
+    assert_died_sending_then_stopped(Shift::OpenedOffline, "2a died sending").await;
+}
+
+/// The same over a shift opened online before the outage: the finalize has no shift edge to
+/// take there, so only the END check keeps the session open.
+#[tokio::test]
+async fn an_end_the_process_died_sending_over_a_shift_opened_online_is_not_closed_over() {
+    assert_died_sending_then_stopped(Shift::OpenedOnline, "2c died sending, online shift").await;
+}
+
 /// The same crash, then the restart straight away (the real order after a crash), then a tick:
 /// the boot pass holds the crashed call (`STOP_MODE`, the END `SENDING`), the held-document
 /// resolver leaves an END to the operator, the drain does not run while the register is stopped.
@@ -820,8 +884,8 @@ async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() 
     let after_restart = snap(&g, "2b died sending, after the restart").await;
     let _ = drain_tick(&g).await;
     let after_tick = snap(&g, "2b died sending, after the next tick").await;
-    assert_closed_only_over_an_ack_end(&after_restart, "after the restart");
-    assert_closed_only_over_an_ack_end(&after_tick, "after the next drain tick");
+    assert_closed_only_over_an_issued_end(&after_restart, "after the restart");
+    assert_closed_only_over_an_issued_end(&after_tick, "after the next drain tick");
     assert_eq!(
         shape(&after_restart),
         ("DRAINING", "STOP_MODE", OLPD, Some("SENDING"), 1),
@@ -842,7 +906,7 @@ async fn assert_held_as_it_was(g: &Gateway, case: &str, recorded: usize, expecte
     eprintln!("TRACE {case}, the END's tick: {first:?}");
     assert_content_delivered(g).await;
     let s = snap(g, &format!("{case}, the END's tick")).await;
-    assert_closed_only_over_an_ack_end(&s, "after the END's tick");
+    assert_closed_only_over_an_issued_end(&s, "after the END's tick");
     assert_eq!(shape(&s), expected, "after the END's tick");
     assert_eq!(
         (s.end_recorded, s.recovered, s.partial, s.halted),
@@ -878,12 +942,14 @@ async fn an_end_whose_send_answer_was_lost_is_not_closed_over() {
     assert_held_as_it_was(&g, "4a answer lost", 1, held).await;
 }
 
-/// The tax service takes the END and answers; the `lastChk` that confirms it is lost: the END
-/// rests `SENT`, the session `DRAINING`. The next tick does not send it again — the END is
-/// neither `PREPARED` nor `SIGNED`, so the session END's step stops the register (the shift in
-/// manual reconciliation); the restart changes nothing.
+/// The tax service takes the END and answers with its number; the `lastChk` that confirms it is
+/// lost: the END rests `SENT` — ISSUED (its server fiscal number stamped), so the tax service's
+/// offline session is closed. UNCHANGED by bd `PRRO_GATE-y84` (the KNOWN GAP pinned in
+/// `offline_session_begin_and_restart_drain.rs`): the next tick's crash-recovery finalize closes
+/// the session over it, nothing is sent again; the restart's boot (the register `ONLINE`) takes
+/// the END on to `KVT1` by `lastChk`, without a send.
 #[tokio::test]
-async fn an_end_whose_confirmation_was_lost_is_not_closed_over() {
+async fn an_end_taken_whose_confirmation_was_lost_is_closed_as_issued() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.lose_last_chk_after_send(END_SEND);
@@ -896,19 +962,27 @@ async fn an_end_whose_confirmation_was_lost_is_not_closed_over() {
         ("DRAINING", "GOING_ONLINE", OLPD, Some("SENT"), 1),
         "fixture: the END taken, its confirmation lost"
     );
-    assert_eq!((s.end_recorded, s.partial), (1, 1), "fixture");
+    assert_eq!(
+        (s.end_issued, s.end_recorded, s.partial),
+        (true, 1, 1),
+        "fixture"
+    );
     let (after_tick, after_restart) = follow(&g, "4b confirmation lost").await;
     assert_eq!(
         shape(&after_tick),
-        ("DRAINING", "GOING_ONLINE", RMR, Some("SENT"), 1),
-        "the next tick stops the register, sends nothing"
+        ("CLOSED", "ONLINE", "OPENED", Some("SENT"), 1),
+        "the next tick closes the session over the issued END"
     );
     assert_eq!(
-        (after_tick.recovered, after_tick.partial, after_tick.halted),
-        (0, 2, 1),
-        "no finalize: PARTIAL and the stop's row"
+        (after_tick.recovered, after_tick.halted),
+        (1, 0),
+        "the crash-recovery finalize; no stop"
     );
-    assert_eq!(after_restart, after_tick, "the restart changes nothing");
+    assert_eq!(
+        shape(&after_restart),
+        ("CLOSED", "ONLINE", "OPENED", Some("KVT1"), 1),
+        "the restart's boot takes the END on, sends nothing"
+    );
 }
 
 // ─── 5. the END refused ──────────────────────────────────────────────────────
