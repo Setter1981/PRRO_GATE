@@ -957,6 +957,162 @@ async fn a_clear_under_an_undelivered_offline_backlog_is_refused_as_a_request_is
     assert_eq!(tax.code_request_count(), 1);
 }
 
+// ─── 9: the start (2026-12-21, item 4(d)) ───
+
+/// The start, as the service runs it: boot reconciliation and the boot tip guard, with the
+/// register's key and `tax` as its tax service.
+async fn start(app: &App, tax: &TaxService) {
+    use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+    let ctx = signing_ctx();
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax,
+        signing_ctx: &ctx,
+        fn_sign: &fn_sign,
+    }))
+    .await
+    .expect("the start reconciles");
+}
+
+async fn mode(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The answer is lost after the tax service processed the request, the question right after it
+/// goes unanswered, and the machine is restarted before any next request: the start's tip guard
+/// meets the tax service's latest check — the request, not our tip. The outstanding ambiguity is
+/// settled with that very answer BEFORE the guard decides: the seed is the request's hash, the
+/// witness is written, the guard passes, the register is not blocked, and the next online
+/// document is accepted. (The fuzzer's `[GoOnline, OnlineZReport, Replenish(Ambiguous), Reboot]`,
+/// whose loss the base could not settle.)
+#[tokio::test]
+async fn after_a_restart_the_start_settles_the_lost_answer_and_the_register_trades() {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+
+    tax.push_codes(lost());
+    tax.push_last(no_answer());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    let hs = hash_of_content(&tax.code_request(0));
+    assert!(rows(pool, CLEARED).await.is_empty(), "outstanding before the start");
+
+    start(&app, &tax).await;
+
+    assert_eq!(mode(pool).await, "ONLINE", "not blocked");
+    assert!(rows(pool, "TIP_GUARD_STALE_LEDGER").await.is_empty());
+    assert_eq!(rows(pool, "TIP_GUARD_OK").await.len(), 1, "the guard passed");
+    assert_eq!(seed(pool).await, Some(hs), "the seed is the request's hash");
+    assert_eq!(
+        witnesses(pool).await,
+        vec![(hs.to_vec(), "T112_CONFIRMED_LATE".to_string())]
+    );
+    let cleared = rows(pool, CLEARED).await;
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert_eq!(cleared[0].1["outcome"], "processed");
+    assert_eq!(cleared[0].1["trigger"], "boot_tip_guard");
+    assert_eq!(
+        issue_receipt(&app, &tax, 2).await,
+        DocState::Ack,
+        "the next online document is accepted"
+    );
+}
+
+/// The same restart with the start's own question unanswered: the guard defers as it does for
+/// any unanswered probe (it does not block on a tip it could not read), the ambiguity stays
+/// outstanding, and the next request settles it first and goes out.
+#[tokio::test]
+async fn a_start_whose_question_goes_unanswered_defers_and_the_next_request_settles() {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+    let h1 = seed(pool).await;
+
+    tax.push_codes(lost());
+    tax.push_last(no_answer());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    let hs = hash_of_content(&tax.code_request(0));
+
+    tax.push_last(no_answer());
+    start(&app, &tax).await;
+
+    assert_eq!(mode(pool).await, "ONLINE", "not blocked");
+    assert!(rows(pool, "TIP_GUARD_STALE_LEDGER").await.is_empty());
+    assert_eq!(seed(pool).await, h1, "nothing moved");
+    assert!(rows(pool, CLEARED).await.is_empty(), "still outstanding");
+
+    tax.push_codes(granted(0, 10));
+    request_codes(&app, &tax, 2)
+        .await
+        .expect("settled first, then granted");
+    assert_eq!(witnesses(pool).await[0], (hs.to_vec(), "T112_CONFIRMED_LATE".to_string()));
+    assert_eq!(codes(pool).await, 10);
+}
+
+/// A register the start BLOCKED for this very cause before this version (a tip MISMATCH while
+/// its lost answer was outstanding, the seed unchanged) — the state built by hand — is lifted at
+/// the next start: the recheck of the block settles the ambiguity with its own answer first, and
+/// then finds the tax service's latest check to be our tip.
+#[tokio::test]
+async fn a_register_blocked_by_a_lost_answer_before_is_lifted_at_the_next_start() {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+
+    tax.push_codes(lost());
+    tax.push_last(no_answer());
+    assert!(request_codes(&app, &tax, 1).await.is_err());
+    let hs = hash_of_content(&tax.code_request(0));
+    // The block the start of an earlier version left: mode BLOCKED, its MISMATCH row.
+    sqlx::query("UPDATE node_state SET mode = 'BLOCKED' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+    prro::db::repositories::audit_log::append(
+        pool,
+        "node_state",
+        FN,
+        "TIP_GUARD_STALE_LEDGER",
+        prro::db::models::enums::Severity::Critical,
+        None,
+        Some(
+            &serde_json::json!({
+                "fiscal_number": FN,
+                "divergence": "MISMATCH",
+                "expected_server_fiscal_no": "SFN-1",
+                "dps_last_chk_id": "T112-1",
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    start(&app, &tax).await;
+
+    assert_eq!(mode(pool).await, "ONLINE", "the block is lifted");
+    assert_eq!(seed(pool).await, Some(hs));
+    assert_eq!(
+        witnesses(pool).await,
+        vec![(hs.to_vec(), "T112_CONFIRMED_LATE".to_string())]
+    );
+    let cleared = rows(pool, CLEARED).await;
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert_eq!(cleared[0].1["trigger"], "tip_recheck");
+    assert_eq!(issue_receipt(&app, &tax, 2).await, DocState::Ack);
+}
+
 // ─── 8: what the status says ───
 
 /// The register's status says a request waits for its check while the ambiguity is outstanding
