@@ -380,15 +380,15 @@ async fn a_long_job_asks_for_a_page_as_long_as_itself_and_is_one_page_when_the_d
         physical_h: 1040,
         face: "Lucida Console".into(),
     };
-    assert_eq!(wanted_length(2400, &first), 3073);
-    assert_eq!(d.wanted, Some(3073));
+    assert_eq!(wanted_length(2400, &first), 3074);
+    assert_eq!(d.wanted, Some(3074));
     let measures = f.drawer.get(|s| s.measures.clone());
     let font = Some("Lucida Console".to_string());
     assert_eq!(
         measures,
         [
             ("Receipt printer".to_string(), None, font.clone()),
-            ("Receipt printer".to_string(), Some(3073), font)
+            ("Receipt printer".to_string(), Some(3074), font)
         ]
     );
     assert!(!d.plan.cmds.contains(&Cmd::PageBreak));
@@ -408,7 +408,7 @@ async fn a_long_job_on_a_driver_that_keeps_its_page_goes_on_its_pages_and_the_an
     // 1000 px hold 41 lines of 24: 41 + 41 + 18.
     assert_eq!(a["pages"], 3, "{a}");
     let d = f.drawer.get(|s| s.drawn[0].clone());
-    assert_eq!(d.wanted, Some(3073), "the length was asked");
+    assert_eq!(d.wanted, Some(3074), "the length was asked");
     assert_eq!(d.plan, want_plan(&items, page(1000, false)));
     assert_eq!(d.plan.pages, 3);
     let want: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
@@ -758,8 +758,8 @@ fn the_length_asked_holds_the_job_and_the_drivers_margins_and_is_at_most_the_lon
         physical_h: 1040,
         face: "Consolas".into(),
     };
-    // (2400 + 40) px at 203 dpi = 305.30 mm → 3053 tenths, and 2 mm.
-    assert_eq!(wanted_length(2400, &m), 3073);
+    // (2400 + 40) px at 203 dpi = 3053.005 tenths of a millimetre → 3054, and 2 mm.
+    assert_eq!(wanted_length(2400, &m), 3074);
     assert_eq!(wanted_length(0, &m), 51 + 20);
     assert_eq!(wanted_length(1_000_000, &m), LONGEST_PAPER);
     assert_eq!(LONGEST_PAPER, 32767);
