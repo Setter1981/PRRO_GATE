@@ -240,8 +240,27 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
 
 /// `KNOWN_STOPS` — findings (production contradicting a row of the table), each masked under its
 /// NARROWEST condition so the suite stays green while the finding is open. Every entry is a
-/// finding of the report. Empty until the triage enters one.
-const KNOWN_STOPS: &[KnownStop] = &[];
+/// finding of the report.
+const KNOWN_STOPS: &[KnownStop] = &[KnownStop {
+    // FINDING-1 — rows 3 / 16 / 17 (`Heals`): a register's FIRST document whose send crashed or
+    // whose answer was lost while the tax service did not take it rests held for ever. The held
+    // resolver's `lastChk` finds no check at all (`ProbeOutcome::NotFound` →
+    // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the held
+    // document's predecessor opens the resend arm — a genesis document has none. Minimal case
+    // (harness_online_seeded): `[CrashSend(NotTook)]` → the lane's settle reboots → STOP_MODE
+    // over the SELL `SENDING`, for every round of the all-clear settle.
+    name: "FINDING-1",
+    masks: |red| {
+        matches!(
+            red,
+            Red::NotWorking {
+                rec,
+                why,
+                genesis_hold: true,
+            } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
+        )
+    },
+}];
 
 /// One masked finding: its name and the condition it masks (an S1a red: the step's kind, leaves
 /// and row; an S1b red: the register's record and what is not WORKING).
@@ -266,6 +285,9 @@ pub enum Red<'a> {
     NotWorking {
         rec: &'a RegRecord,
         why: &'a str,
+        /// The register rests a hold of a document with no predecessor (the register's first
+        /// document: `previous_hash` NULL) and its simulated service holds no document at all.
+        genesis_hold: bool,
     },
 }
 
@@ -351,6 +373,9 @@ struct LaneTotals {
     forced: usize,
     masked: BTreeMap<&'static str, usize>,
     rounds: Vec<usize>,
+    /// Cases whose settle did not bring every owing register to WORKING (a fixed point or
+    /// [`MAX_ROUNDS`]): red, or a known stop.
+    unreached: usize,
     issued_past_unresolved: usize,
 }
 
@@ -385,7 +410,7 @@ impl LaneTotals {
             "stop-oracle lane {lane}: cases {}; diverged (S1b/S2 skipped) {} ({:.1}%); \
              forced by the interpreter (S1b skipped) {} ({:.1}%); \
              person causes [{}]; known stops {:?}; documents issued past an unresolved send {}; \
-             settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}",
+             settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}, not reached: {}",
             self.cases,
             self.diverged,
             pct(self.diverged),
@@ -399,6 +424,7 @@ impl LaneTotals {
             bucket(2, 8),
             bucket(8, 30),
             bucket(30, 90),
+            self.unreached,
         )
     }
 }
@@ -852,6 +878,24 @@ async fn third_attempt_of_last_send(ctx: &FuzzCtx) -> bool {
     attempts >= prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS
 }
 
+/// FINDING-1's signature: a hold rests over a document with no predecessor, and the register's
+/// simulated service holds no document.
+async fn genesis_hold(ctx: &FuzzCtx) -> bool {
+    let held_genesis: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_reservation dr \
+           JOIN fiscal_documents fd ON fd.document_id = dr.document_id \
+          WHERE dr.fiscal_number = ? AND dr.state = 'OUTCOME_OBSERVED' \
+            AND dr.apply_state = 'PENDING_APPLY' AND fd.previous_hash IS NULL)",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("the register's hold");
+    let holds_nothing = crate::oracle::wire_log(&ctx.pool, ctx.fn_id())
+        .is_none_or(|(_, issues)| issues.is_empty());
+    held_genesis && holds_nothing
+}
+
 /// Has the lane marked the register's case diverged (the peer's ledger is not the truth)?
 fn diverged(ctx: &FuzzCtx) -> bool {
     ctx.peer_diverged().is_some()
@@ -948,6 +992,42 @@ pub const ROUND_SECS: i64 = 60;
 
 /// Design §1 — at most this many rounds.
 pub const MAX_ROUNDS: usize = 90;
+
+/// Rounds with nothing moved after which the settle has reached a fixed point (with every
+/// register's drain back-off over): the held resend's minimum gap
+/// (`held_resolution::HELD_RESEND_MIN_GAP_SECS`) in rounds, and one more.
+const STABLE_ROUNDS: usize =
+    (prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS / ROUND_SECS)
+        as usize
+        + 2;
+
+/// What the loops write, over the case's registers: their node rows, documents, sessions,
+/// reservations, and the wire log's length.
+async fn fingerprint(regs: &[(&FuzzCtx, bool)]) -> String {
+    let mut out = String::new();
+    for (ctx, _) in regs {
+        let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT \
+               (SELECT mode || '/' || shift_state FROM node_state WHERE fiscal_number = ?1), \
+               (SELECT group_concat(lnd || ':' || state, ',') FROM fiscal_documents \
+                 WHERE fiscal_number = ?1), \
+               (SELECT group_concat(state, ',') FROM offline_sessions WHERE fiscal_number = ?1), \
+               (SELECT group_concat(state || '/' || COALESCE(apply_state, ''), ',') \
+                  FROM delivery_reservation WHERE fiscal_number = ?1)",
+        )
+        .bind(ctx.fn_id())
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("the settle's fingerprint");
+        out.push_str(&format!("{row:?}|"));
+    }
+    let wire: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transport_trace")
+        .fetch_one(&regs[0].0.pool)
+        .await
+        .expect("the wire log's length");
+    out.push_str(&wire.to_string());
+    out
+}
 
 /// The all-clear tax service of one register: the register's own simulated service (its peer,
 /// its rules, its wire log — `ScriptedDps::twin_for`) answering every question from its own
@@ -1262,6 +1342,8 @@ pub async fn all_clear_settle(
     let mut drain_due: HashMap<String, i64> = HashMap::new();
     let mut sim: i64 = 0;
     let mut rounds = 0;
+    let mut last_seen = String::new();
+    let mut unchanged = 0usize;
     let reached = loop {
         let mut all = true;
         for (ctx, _) in regs {
@@ -1274,6 +1356,19 @@ pub async fn all_clear_settle(
             break true;
         }
         if rounds == MAX_ROUNDS {
+            break false;
+        }
+        // A fixed point: nothing the loops write moved for long enough that every wait they
+        // keep has run out (the resend's minimum gap; every register's drain back-off) — the
+        // rounds left would see the same state at the same gates.
+        let seen = fingerprint(regs).await;
+        if seen == last_seen {
+            unchanged += 1;
+        } else {
+            unchanged = 0;
+            last_seen = seen;
+        }
+        if unchanged >= STABLE_ROUNDS && drain_due.values().all(|due| sim >= *due) {
             break false;
         }
         if registry.is_none() {
@@ -1366,9 +1461,11 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
             continue;
         }
         if let Err(why) = working(ctx).await {
+            let genesis_hold = genesis_hold(ctx).await;
             let seen = Red::NotWorking {
                 rec: &rec,
                 why: &why,
+                genesis_hold,
             };
             match known_stop(&seen) {
                 Some(name) => with_totals(lane, |t| *t.masked.entry(name).or_default() += 1),
@@ -1412,7 +1509,11 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
         if forced {
             t.forced += 1;
         }
-        t.rounds.push(settle.rounds);
+        if settle.reached {
+            t.rounds.push(settle.rounds);
+        } else {
+            t.unreached += 1;
+        }
     });
 }
 
