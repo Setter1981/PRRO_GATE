@@ -157,6 +157,43 @@ async fn the_test_sheet_of_the_held_printer_reaches_its_queue() {
     assert_eq!(a["skipped"][0]["kind"], "cut", "{a}");
 }
 
+/// A printer whose port asks for a file name (Windows' own "Microsoft Print to PDF", on
+/// `PORTPROMPT:`) is refused, saying so — no dialog, nothing in its queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_printer_whose_port_asks_for_a_file_name_is_refused_not_printed_to() {
+    let Some(p) = test_printers() else { return };
+    let svc = Service::start(&driver("front", &p.printer)).await;
+    let (_, list) = svc.get("/v1/system/printers?wait_ms=10000").await;
+    let Some(pdf) = list["printers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["port"] == "PORTPROMPT:")
+        .and_then(|e| e["name"].as_str())
+        .map(String::from)
+    else {
+        eprintln!("no printer on PORTPROMPT: here ({list}); only tests/driver.rs shows it");
+        return;
+    };
+    let svc = Service::start(&driver("pdf", &pdf)).await;
+    let job_id = format!("ps-ci-prompt-{}", std::process::id());
+    let mut body = job("pdf", "wait", json!([{"kind": "text", "text": "x"}]));
+    body["job_id"] = json!(job_id);
+    let (code, a) = svc.print(body).await;
+    eprintln!("the job to {pdf:?}: {a}");
+    assert_eq!(code, 502, "{a}");
+    assert_eq!(a["reason_code"], "device_connect", "{a}");
+    let t = a["reason_text"].as_str().unwrap();
+    assert!(t.contains("PORTPROMPT: asks for a file name"), "{t}");
+    let jobs = queue_jobs(&pdf);
+    assert!(
+        !jobs.iter().any(|(d, _)| *d == job_id),
+        "{job_id} is in the queue of {pdf:?}: {jobs:?}"
+    );
+    let (_, v) = svc.get("/v1/printers/pdf/status?wait_ms=10000").await;
+    assert_eq!(v["state"], "unreachable", "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_windows_printer_is_failed_with_the_spoolers_reason() {
     let name = format!("print-service no such printer {}", std::process::id());
