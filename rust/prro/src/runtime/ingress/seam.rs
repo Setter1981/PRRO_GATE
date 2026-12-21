@@ -209,6 +209,24 @@ pub enum FiscalError {
         code: &'static str,
     },
 
+    /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted (operator's
+    /// decision 2 of 2026-12-20): after the open takes its own offline code — and the session
+    /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the code the
+    /// shift's Z needs. The close reserve every offline document inside a shift is held to
+    /// (`inline::enforce_offline_close_reserve`), with the same notion of a usable code.
+    /// `free_codes` — the usable codes the register holds; `codes_needed` — what the open needs.
+    /// → `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, retryable like `OFFLINE_CODE_RESERVE_HELD`: the
+    /// refusal frees the request's key, and once codes arrive the same request is carried out.
+    #[error(
+        "offline shift open refused: {free_codes} offline codes held, {codes_needed} needed; \
+         request_id={request_id:02x?}"
+    )]
+    OfflineCodesTooFewForShift {
+        request_id: [u8; 16],
+        free_codes: i64,
+        codes_needed: i64,
+    },
+
     /// RS-3 A2 (A1Z gate): a live Z (`Z_REPORT` / `SHIFT_CLOSE`) was submitted
     /// while the full Z fiscalization surface is not yet implemented
     /// (`z_builder::FULL_Z_SURFACE_READY == false`, until W4-Z2 completes the
