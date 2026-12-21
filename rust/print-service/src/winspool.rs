@@ -521,23 +521,26 @@ mod tests {
 
     #[test]
     fn the_end_of_a_document_the_spooler_refuses_is_an_error() {
+        // A handle the spooler never gave (null): it refuses to end anything on it. (Ending a
+        // document that was never started on a real handle it accepts — seen on the CI runner.)
+        let refused = PrinterHandle(ptr::null_mut());
+        for (part, call) in [(Part::Doc, "EndDocPrinter"), (Part::Page, "EndPagePrinter")] {
+            let started = Started {
+                printer: &refused,
+                part,
+                open: true,
+            };
+            let e = started.end().unwrap_err();
+            assert_eq!(e.call, call, "{e}");
+            assert_ne!(e.code, 0, "{e}");
+        }
+        // The same ends on a real printer, with a whole document: accepted.
         let Some(name) = held_printer() else { return };
         let handle = PrinterHandle::open(&name).expect("the held printer opens");
-        // No document was started on this handle: the spooler refuses to end one.
-        let doc = Started {
-            printer: &handle,
-            part: Part::Doc,
-            open: true,
-        };
-        let e = doc.end().unwrap_err();
-        assert_eq!(e.call, "EndDocPrinter", "{e}");
-        assert_ne!(e.code, 0, "{e}");
-        let page = Started {
-            printer: &handle,
-            part: Part::Page,
-            open: true,
-        };
-        let e = page.end().unwrap_err();
-        assert_eq!(e.call, "EndPagePrinter", "{e}");
+        let (doc, job) = start_doc(&handle, "ps-ci-guard").expect("a document started");
+        assert!(job > 0);
+        let page = start_page(&handle).expect("a page started");
+        page.end().expect("the page ended");
+        doc.end().expect("the document ended");
     }
 }

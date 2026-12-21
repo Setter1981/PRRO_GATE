@@ -26,11 +26,29 @@ use tokio::io::AsyncReadExt;
 /// One test at a time listens behind the test printer's port.
 static PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Listen on the test printer's port. A test before may have left the port's last connection
+/// lingering a while (Windows then refuses a plain bind: "only one usage of each socket
+/// address"): the address is taken for reuse, and tried again for a minute.
+async fn listen(port: u16) -> tokio::net::TcpListener {
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        match socket.bind(addr) {
+            Ok(()) => return socket.listen(16).expect("listening on the test printer's port"),
+            Err(e) if std::time::Instant::now() < until => {
+                eprintln!("the test printer's port is not free yet ({e}); trying again");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("the test printer's port is free for the test to listen on: {e}"),
+        }
+    }
+}
+
 /// Listen on the test printer's port and receive the next job Windows sends there.
 async fn receive_one(port: u16) -> tokio::task::JoinHandle<Vec<u8>> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("the test printer's port is free for the test to listen on");
+    let listener = listen(port).await;
     tokio::spawn(async move {
         let (mut conn, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
             .await
