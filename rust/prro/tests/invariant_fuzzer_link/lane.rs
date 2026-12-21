@@ -832,6 +832,7 @@ impl Case {
     }
 
     /// The link changed during the step (from `was`).
+    #[allow(clippy::needless_range_loop)]
     async fn link_changed(&mut self, was: LinkState, gaps_before: &[Gaps]) {
         self.w.rounds_since_change = 0;
         let now = self.lane.link.state();
@@ -1015,7 +1016,7 @@ impl Case {
                 format!("invariant_scan is not clean {at}: {violations:#?}"),
             );
         }
-        for e in &self.lane.start_errors {
+        if let Some(e) = self.lane.start_errors.first() {
             self.fail(
                 "P1 (the ledger)",
                 format!("a start's boot reconciliation failed: {e}"),
