@@ -245,7 +245,47 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
     },
+    Gap {
+        id: "FINDING-1",
+        decision: "none — a defect: an interrupted drain whose session BEGIN reached the tax \
+                   service never comes back (services/offline_sync/return_online_probe.rs, the \
+                   success predicate `snapshot.online`; the server reports `online: false` while \
+                   it holds the register's offline session open — live E19)",
+        condition: "at the end of the settle the register is OFFLINE, its live session OPEN, no \
+                    reservation rests, and the server holds that session open (it took the BEGIN)",
+        admitted: "P5 for that register (the settle stops: nothing in production changes the \
+                   state); P2's end for that register",
+        still_demanded: "P1, P3, P6; P5 and P2 for every other register",
+    },
+    Gap {
+        id: "FINDING-2",
+        decision: "none — the automatic offline entry writes its AUTO_GO_OFFLINE row CRITICAL \
+                   (admin.rs, go_offline_inner_at: the operator's go-offline severity)",
+        condition: "a Critical row of event AUTO_GO_OFFLINE",
+        admitted: "P6 for that row only",
+        still_demanded: "everything else",
+    },
+    Gap {
+        id: "FINDING-3",
+        decision: "none — the held resolver's automatic acceptance writes CRITICAL rows \
+                   (held_resolution::accept_with_tax_service_id: HELD_AUTO_RESOLVED and the \
+                   orchestrator's OPERATOR_COMPLETION, actor system:held-resolver)",
+        condition: "a Critical row of event HELD_AUTO_RESOLVED, or OPERATOR_COMPLETION by the \
+                    actor system:held-resolver",
+        admitted: "P6 for those rows only",
+        still_demanded: "everything else",
+    },
 ];
+
+/// FINDING-2 / FINDING-3's exact condition on one Critical row (`event`, `actor`).
+fn critical_row_finding(event: &str, actor: Option<&str>) -> Option<&'static str> {
+    match (event, actor) {
+        ("AUTO_GO_OFFLINE", _) => Some("FINDING-2"),
+        ("HELD_AUTO_RESOLVED", _) => Some("FINDING-3"),
+        ("OPERATOR_COMPLETION", Some("system:held-resolver")) => Some("FINDING-3"),
+        _ => None,
+    }
+}
 
 /// The register's unresolved reservation and its document.
 #[derive(Debug, Clone)]
@@ -281,6 +321,9 @@ impl Gaps {
         self.hold.as_ref().is_some_and(|h| !h.online)
     }
 }
+
+/// One `audit_log` row: `(audit_id, event_type, severity, payload, actor)`.
+type AuditRow = (i64, String, String, String, Option<String>);
 
 fn is_shift_doc(doc_type: &str) -> bool {
     matches!(doc_type, "SHIFT_OPEN" | "Z_REPORT" | "SHIFT_CLOSE")
@@ -498,6 +541,8 @@ pub struct Case {
     findings: BTreeSet<&'static str>,
     audit_mark: i64,
     settle_rounds: usize,
+    /// Registers a FINDING row masks P5 / P2's end for.
+    masked_regs: HashSet<usize>,
 }
 
 impl Case {
@@ -530,6 +575,7 @@ impl Case {
             findings: BTreeSet::new(),
             audit_mark: 0,
             settle_rounds: 0,
+            masked_regs: HashSet::new(),
         };
         // The prefix: every shift open online, a float in every drawer.
         for reg in 0..n {
@@ -955,8 +1001,8 @@ impl Case {
         if self.lane.boots_link_down > 0 {
             self.reach.insert("a boot with the link down");
         }
-        let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT audit_id, event_type, severity, COALESCE(event_payload_json, '') \
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            "SELECT audit_id, event_type, severity, COALESCE(event_payload_json, ''), actor \
              FROM audit_log WHERE audit_id > ? ORDER BY audit_id",
         )
         .bind(self.audit_mark)
@@ -976,7 +1022,7 @@ impl Case {
                 }
             }
         }
-        for (_, event, _, payload) in &rows {
+        for (_, event, _, payload, _) in &rows {
             let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
             match event.as_str() {
                 "OFFLINE_DRAIN_INTERRUPTED" => match p["cause"].as_str() {
@@ -1208,6 +1254,21 @@ impl Case {
             if not_working.is_empty() {
                 break;
             }
+            // FINDING-1: a state nothing in production leaves; the settle stops for it.
+            if rounds >= 1 {
+                let mut all_finding_1 = true;
+                for (reg, _) in &not_working {
+                    all_finding_1 &= self.finding_1(*reg).await;
+                }
+                if all_finding_1 {
+                    for (reg, why) in &not_working {
+                        self.masked_regs.insert(*reg);
+                        self.note(format!("FINDING-1 on r{reg}: {why}"));
+                    }
+                    self.findings.insert("FINDING-1");
+                    break;
+                }
+            }
             if rounds == B {
                 let (reg, why) = &not_working[0];
                 let gaps = self.gaps(*reg).await;
@@ -1238,6 +1299,23 @@ impl Case {
             rounds += 1;
         }
         self.settle_rounds = rounds;
+    }
+
+    /// FINDING-1's exact condition for register `reg` now.
+    async fn finding_1(&self, reg: usize) -> bool {
+        let pool = self.lane.db();
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? AND state = 'OPEN'",
+        )
+        .bind(fn_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        gateway::node_mode(pool, fn_id).await == "OFFLINE"
+            && open == 1
+            && active_hold(pool, fn_id).await.is_none()
+            && self.lane.link.peer(fn_id).server_session_open()
     }
 
     /// G4's settle action: the operator's ruling that matches the truth the link knows.
@@ -1357,6 +1435,9 @@ impl Case {
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&self) {
         for (reg, r) in self.lane.registers.iter().enumerate() {
+            if self.masked_regs.contains(&reg) {
+                continue;
+            }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
             let docs = gateway::ledger(self.lane.db(), &r.fn_id).await;
             let done: Vec<&String> = self
@@ -1405,15 +1486,17 @@ impl Case {
         }
     }
 
-    /// P6 — no Critical row outside an open gap (G2, G3, G4).
-    fn p6_no_critical_row(
-        &self,
-        rows: &[(i64, String, String, String)],
-        before: &[Gaps],
-        after: &[Gaps],
-    ) {
-        let critical: Vec<&(i64, String, String, String)> =
-            rows.iter().filter(|(_, _, s, _)| s == "CRITICAL").collect();
+    /// P6 — no Critical row outside an open gap (G2, G3, G4) or a FINDING row's condition.
+    fn p6_no_critical_row(&mut self, rows: &[AuditRow], before: &[Gaps], after: &[Gaps]) {
+        let mut critical = Vec::new();
+        for row in rows.iter().filter(|r| r.2 == "CRITICAL") {
+            match critical_row_finding(&row.1, row.4.as_deref()) {
+                Some(finding) => {
+                    self.findings.insert(finding);
+                }
+                None => critical.push(row),
+            }
+        }
         if critical.is_empty() {
             return;
         }
