@@ -25,6 +25,10 @@
 /// a document here from the tax service's latest document (`prro admin adopt-register`).
 pub mod adopt;
 pub mod boot_phase;
+/// "Resume delivery" after the operator's `Accepted` ruling on the held document of an offline
+/// drain's stop: the register's shifts back to their states before the stop, one transaction
+/// (`prro admin resume-delivery`, the maintenance page, and the ruling's own post-step).
+pub mod delivery_resume;
 /// May this register be taken off the tax service's books? — READ-ONLY
 /// (`prro admin check-before-deregistration`): nothing written, nothing sent but two questions.
 pub mod deregistration_check;

@@ -1983,11 +1983,19 @@ pub async fn delivered_chain_tip_unsigned_xml_sha256(
 /// needs `server_fiscal_no` to decide between the lastChk pre-flight
 /// short-circuit (replay) and the full wire-send (pure-offline) path.
 /// Read in the same SELECT — single round-trip vs N+1 reads per doc.
-pub async fn list_drain_candidates_for_fn_ordered_by_lnd(
-    pool: &SqlitePool,
+///
+/// **One set, two readers.** Generic over the executor so the same query is the drain's
+/// cohort (a pool) and `services::reconciliation::delivery_resume`'s answer to "can the drain
+/// carry on from this document?" (a pool connection, then the write transaction's) — the
+/// state list above is written once, here.
+pub async fn list_drain_candidates_for_fn_ordered_by_lnd<'e, E>(
+    pool: E,
     fn_id: &str,
     session_id: OfflineSessionId,
-) -> sqlx::Result<Vec<DocumentRow>> {
+) -> sqlx::Result<Vec<DocumentRow>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let db_session_id = DbOfflineSessionId(session_id);
     let rows = sqlx::query!(
         r#"SELECT document_id    as "document_id: DbDocumentId",

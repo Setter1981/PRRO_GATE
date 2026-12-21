@@ -348,6 +348,21 @@ enum AdminCmd {
         mac_seed: Option<String>,
     },
 
+    /// Resume delivery after the operator's `Accepted` ruling on the held document of an offline
+    /// drain's stop: the register's shifts return to their states before the stop (derived from
+    /// the ledger, cross-checked with the stop's journal row), in one transaction, and the next
+    /// drain tick carries on. Nothing else changes; no call to the tax service. An `Accepted`
+    /// ruling does it by itself — this command is for when that step was refused or failed. Runs
+    /// while the service runs (the service does it) or with it stopped. Exit 0 — resumed; 64 —
+    /// refused (`DELIVERY_RESUME_*`, nothing changed but the refusal's journal row).
+    ResumeDelivery {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// A′.3 PR-O1 — operator GO_OFFLINE.  Flips node mode ONLINE→OFFLINE and
     /// opens an OFFLINE session atomically (one envelope).  Gated behind
     /// `FULL_OFFLINE_SURFACE_READY`: fails closed until A′.3 O2 lands the
@@ -1438,6 +1453,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         accepted_fiscal_number,
                         mac_seed,
                     },
+                    None,
+                )
+                .await
+            }
+            AdminCmd::ResumeDelivery {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::ResumeDelivery { fiscal_number },
                     None,
                 )
                 .await

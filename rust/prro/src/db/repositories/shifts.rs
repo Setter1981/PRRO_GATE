@@ -52,12 +52,17 @@ pub struct ShiftRow {
 ///   else.  (Edge 15 — `Opened → RequiresManualReconciliation` — added M2-N2a
 ///   for the strict-sequential drain-reject of an offline-origin predecessor on
 ///   a plain `Opened` shift; same class as 6 / 14.)
-/// - **No whitelist edge LEAVES `RequiresManualReconciliation`.**  The one way
-///   out is the seam [`release_from_manual_reconciliation_tx`] (the senior
-///   cashier's Z after the operator's `NotAcceptedOffline` ruling, operator
-///   decision 2026-12-09; and the boot recovery of a shift whose online Z / close
-///   the tax service definitively refused, operator decision 2026-12-13) —
-///   deliberately not an edge here.
+/// - **No whitelist edge LEAVES `RequiresManualReconciliation`.**  The ways
+///   out are operator-only seams, deliberately not edges here: seam #3
+///   [`release_from_manual_reconciliation_tx`] (the senior cashier's Z after the
+///   operator's `NotAcceptedOffline` ruling, operator decision 2026-12-09; and the
+///   boot recovery of a shift whose online Z / close the tax service definitively
+///   refused, operator decision 2026-12-13); seam #4
+///   [`resume_from_manual_reconciliation_tx`] with, for a detached shift,
+///   [`release_detached_from_manual_reconciliation_tx`] (after the operator's
+///   `Accepted` ruling on the held document of an offline drain's stop, the shifts
+///   return to their states before the stop — "resume delivery", operator decision
+///   2026-12-21).
 ///
 /// The 14 edges (#N matches spec §4.1 numbering):
 ///   1.  Created → Opening                      (online SHIFT_OPEN ingress)
@@ -145,6 +150,62 @@ pub async fn release_from_manual_reconciliation_tx(
         "UPDATE shifts SET state = 'OPENED' \
          WHERE shift_id = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
     )
+    .bind(DbShiftId(shift_id))
+    .execute(&mut **tx)
+    .await?;
+    if res.rows_affected() == 1 {
+        return Ok(TransitionOutcome::Applied);
+    }
+    Ok(match get_tx(tx, shift_id).await? {
+        Some(row) => TransitionOutcome::Conflict {
+            observed: row.state,
+        },
+        None => TransitionOutcome::NotFound,
+    })
+}
+
+/// Operator-only seam #4 (operator decision 2026-12-21, "resume delivery"): return the
+/// register's CURRENT shift out of [`ShiftState::RequiresManualReconciliation`] to the state it
+/// had before an offline drain's stop — [`ShiftState::Opened`],
+/// [`ShiftState::OpenedLocalPendingDrain`] or [`ShiftState::ClosingLocalPendingDrain`] — after
+/// the operator's `Accepted` ruling on the held document of that stop.
+///
+/// Contract — NOT routed through the [`allowed_transition`] whitelist (the 18 edges are not
+/// widened; like seam #3 [`release_from_manual_reconciliation_tx`], this seam has its own
+/// contract):
+/// - the ONLY source is `REQUIRES_MANUAL_RECONCILIATION`; the ONLY targets are the three states
+///   above (any other `to` → `Forbidden`, nothing written); the UPDATE is CAS-guarded on
+///   `(shift_id, state = 'REQUIRES_MANUAL_RECONCILIATION')`;
+/// - transaction-bound (`WriteTxConn`): the caller owns the envelope, the `node_state`
+///   projection mirror and the precondition that the row is the register's current shift
+///   (`services::shift::transition::resume_current_shift_after_stop`, its ONE caller), and the
+///   proof that `to` is the state before the stop
+///   (`services::reconciliation::delivery_resume`, which derives it from the ledger and
+///   cross-checks it with the drain's stop record).
+///
+/// Returns `Applied` (one row moved), `Forbidden { from, to }`, `Conflict { observed }` (the row
+/// is in another state) or `NotFound`.
+pub async fn resume_from_manual_reconciliation_tx(
+    tx: &mut WriteTxConn<'_>,
+    shift_id: ShiftId,
+    to: ShiftState,
+) -> sqlx::Result<TransitionOutcome> {
+    if !matches!(
+        to,
+        ShiftState::Opened
+            | ShiftState::OpenedLocalPendingDrain
+            | ShiftState::ClosingLocalPendingDrain
+    ) {
+        return Ok(TransitionOutcome::Forbidden {
+            from: ShiftState::RequiresManualReconciliation,
+            to,
+        });
+    }
+    let res = sqlx::query(
+        "UPDATE shifts SET state = ? \
+         WHERE shift_id = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
+    )
+    .bind(to.as_str())
     .bind(DbShiftId(shift_id))
     .execute(&mut **tx)
     .await?;

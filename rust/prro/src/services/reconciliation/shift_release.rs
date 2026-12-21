@@ -304,6 +304,24 @@ const RULED_OUT_SQL: &str = "( state IN ('CANCELLED','ABORTED') \
        OR (state = 'REQUIRES_MANUAL_RECONCILIATION' AND offline_fiscal_no IS NOT NULL \
            AND chain_superseded_at IS NOT NULL AND COALESCE(server_fiscal_no, '') = '') )";
 
+/// P3: the register has a delivery reservation in flight (`RESERVED_NOT_STARTED` /
+/// `CALL_STARTED`) or awaiting the operator's ruling (`PENDING_APPLY`). The one check, shared
+/// with `delivery_resume` (its D4). Reads only.
+pub(crate) async fn delivery_pending(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    let reservation: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM delivery_reservation WHERE fiscal_number = ? \
+           AND (state IN ('RESERVED_NOT_STARTED','CALL_STARTED') OR apply_state = 'PENDING_APPLY') \
+         LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(reservation.is_some())
+}
+
 /// P1–P8 and P10, in that order, on one connection (a pool connection before the network
 /// check, the write transaction's connection inside it). Reads only.
 async fn check(
@@ -354,15 +372,7 @@ async fn check(
     }
 
     // P3 — no active and no pending-apply delivery reservation.
-    let reservation: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM delivery_reservation WHERE fiscal_number = ? \
-           AND (state IN ('RESERVED_NOT_STARTED','CALL_STARTED') OR apply_state = 'PENDING_APPLY') \
-         LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if reservation.is_some() {
+    if delivery_pending(&mut *conn, fiscal_number).await? {
         return Ok(Err(ReleaseRefused::DeliveryPending));
     }
 

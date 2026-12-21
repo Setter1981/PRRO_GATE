@@ -257,6 +257,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",
+        // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
+        // offline drain stopped at, the shifts return to their states before the stop.
+        "DELIVERY_RESUMED_AFTER_STOP" => {
+            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
+        }
+        "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
         "OFFLINE_SESSION_OPENED" => "почалася робота офлайн",
         "OFFLINE_SESSION_DRAIN_STARTED" => "почалася передача офлайн-документів",
         "OFFLINE_SESSION_CLOSED" => "робота офлайн завершена",

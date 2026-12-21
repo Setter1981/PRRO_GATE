@@ -1,6 +1,8 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
-//! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди, прийняти касу
+//! рішення щодо утриманого документа, продовжити передачу (після рішення «прийнято» щодо
+//! документа, на якому зупинилась передача офлайн-документів), офлайн / онлайн, запросити
+//! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
 //! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
 //!
@@ -28,6 +30,13 @@ use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
+use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
+
+/// The button «Продовжити передачу» and its confirmation's title.
+const RESUME_ACTION: &str = "Продовжити передачу";
+/// What «Продовжити передачу» does — under the button and on its confirmation.
+const RESUME_EXPLAINED: &str = "Податкова прийняла документ, на якому зупинилась передача. Зміни \
+     повернуться до стану перед зупинкою, і каса продовжить передавати офлайн-документи.";
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -462,6 +471,39 @@ async fn render(
                  <div><button type=\"submit\">Повернутися онлайн…</button></div></form></div>"
             ));
         }
+        // «Продовжити передачу» — offered exactly when its checks pass; when they refuse, the
+        // reason instead of the button; nothing when there is nothing to resume.
+        let resume = {
+            let mut conn = match pool.acquire().await {
+                Ok(c) => c,
+                Err(e) => return internal_error("delivery_resume", &e),
+            };
+            match crate::services::reconciliation::delivery_resume::check(&mut conn, fiscal_number)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return internal_error("delivery_resume", &e),
+            }
+        };
+        match &resume {
+            Ok(_) => {
+                any = true;
+                body.push_str(&format!(
+                    "<div class=\"card\"><h3>{RESUME_ACTION}</h3><form method=\"post\" \
+                     action=\"{base}/resume-delivery\" class=\"row-form\">{csrf}\
+                     <div><button type=\"submit\">{RESUME_ACTION}…</button></div></form>\
+                     <p class=\"small\">{RESUME_EXPLAINED}</p></div>"
+                ));
+            }
+            Err(ResumeRefused::NothingToResume) => {}
+            Err(refusal) => {
+                any = true;
+                body.push_str(&format!(
+                    "<div class=\"card\"><h3>{RESUME_ACTION}</h3><p>{}</p></div>",
+                    esc(&resume_refusal_text(refusal))
+                ));
+            }
+        }
         if !any && held.is_empty() {
             body.push_str("<p class=\"empty\">Зараз для цієї каси дій немає.</p>");
         }
@@ -589,6 +631,7 @@ fn request_from_form(
             accepted_fiscal_number: opt("accepted_fiscal_number"),
             mac_seed: None,
         },
+        "resume-delivery" => ActionRequest::ResumeDelivery { fiscal_number },
         "go-offline" => ActionRequest::GoOffline {
             fiscal_number,
             reason: text("reason"),
@@ -794,6 +837,9 @@ async fn confirm_page(
             }
             ("Рішення щодо утриманого документа", what, fields)
         }
+        ActionRequest::ResumeDelivery { .. } => {
+            (RESUME_ACTION, RESUME_EXPLAINED.to_string(), Vec::new())
+        }
         ActionRequest::GoOffline { reason, .. } => (
             "Перейти в офлайн",
             format!(
@@ -993,8 +1039,24 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     " Підтвердити документ у ДПС зараз не вдалося — служба зробить це сама.",
                 );
             }
+            match &o.delivery_resume {
+                None => {}
+                Some(DeliveryResumeOutcome::Resumed(r)) => {
+                    s.push(' ');
+                    s.push_str(&resumed_text(r));
+                }
+                Some(DeliveryResumeOutcome::Refused(refusal)) => {
+                    s.push_str(" Передачу не продовжено: ");
+                    s.push_str(&resume_refusal_text(refusal));
+                }
+                Some(DeliveryResumeOutcome::Failed(_)) => s.push_str(
+                    " Передачу не продовжено — подробиці в журналі служби; натисніть \
+                     «Продовжити передачу» ще раз.",
+                ),
+            }
             (Tone::Ok, s)
         }
+        ActionOutcome::DeliveryResumed(r) => (Tone::Ok, resumed_text(r)),
         ActionOutcome::WentOffline(_) => (
             Tone::Ok,
             "Касу переведено в офлайн, відкрито офлайн-сесію.".to_string(),
@@ -1351,6 +1413,9 @@ fn refusal_text(e: &AdminError) -> String {
             "Отримати коди не вдалося — спробуйте пізніше.".to_string()
         }
         AdminError::AdoptRefused { refusal, .. } => adopt_refusal_text(refusal),
+        AdminError::DeliveryResumeRefused { refusal, .. } => {
+            format!("{} Нічого не змінено.", resume_refusal_text(refusal))
+        }
         AdminError::AdoptNotAsked { not_asked, .. } => match not_asked.class {
             crate::services::reconciliation::adopt::NotAskedClass::RefusedByServer => {
                 "ДПС відмовила відповідати: перевірте ключ касира і те, що каса зареєстрована в \
@@ -1360,6 +1425,45 @@ fn refusal_text(e: &AdminError) -> String {
             _ => "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string(),
         },
         other => format!("Не виконано: {other}"),
+    }
+}
+
+/// A resume carried out, in plain words.
+fn resumed_text(r: &crate::services::reconciliation::delivery_resume::Resumed) -> String {
+    format!(
+        "Передачу продовжено: зміни повернуто до стану перед зупинкою ({}); офлайн-документів \
+         до передачі: {}.",
+        r.shifts.len(),
+        r.documents_to_deliver
+    )
+}
+
+/// Why delivery was not resumed, in plain words — one sentence each.
+fn resume_refusal_text(refusal: &ResumeRefused) -> String {
+    match refusal {
+        ResumeRefused::NothingToResume => {
+            "Жодна зміна каси не чекає ручної звірки — продовжувати нічого.".to_string()
+        }
+        ResumeRefused::NotADrainStop { .. } => "Касу зупинено не під час передачі \
+             офлайн-документів — тут передачу не продовжити, зверніться до підтримки."
+            .to_string(),
+        ResumeRefused::NodeMode { .. } => "Спершу ухваліть рішення щодо утриманого документа \
+             (або зніміть блокування) — тоді передачу можна буде продовжити."
+            .to_string(),
+        ResumeRefused::DeliveryPending => {
+            "Документ ще відправляється або чекає рішення — спершу завершіть його.".to_string()
+        }
+        ResumeRefused::DocumentNotDeliverable { lnd, doc_type, .. } => format!(
+            "Документ № {lnd} ({}) у стані, з якого передачу не продовжити, — зверніться до \
+             підтримки.",
+            doc_word(doc_type)
+        ),
+        ResumeRefused::ShiftNotRestorable { .. } => "Стан зміни перед зупинкою не вдається \
+             визначити з її документів — зверніться до підтримки."
+            .to_string(),
+        ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
+             зі станом зміни — зверніться до підтримки."
+            .to_string(),
     }
 }
 
@@ -1577,6 +1681,7 @@ mod tests {
             cancelled_cohort_count,
             orphaned_shift_escalated: false,
             document_state_after: None,
+            delivery_resume: None,
         })
     }
 

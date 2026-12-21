@@ -2998,6 +2998,11 @@ async fn dead_anchor_of(
     ))
 }
 
+/// The Critical row the drain's stop writes per shift it moves to manual reconciliation
+/// (entity `shift`; payload `current_shift_state` — the shift's state BEFORE the stop). Read
+/// back by `reconciliation::delivery_resume` as the stop's evidence.
+pub(crate) const DRAIN_STOP_EVENT: &str = "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL";
+
 /// W9b C4 drain manual-escalation wrapper — preserves the
 /// `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` event.  Caller (drain loop) returns
 /// the current summary IMMEDIATELY after (subsequent backlog docs are NOT
@@ -3017,7 +3022,7 @@ async fn escalate_drain_to_manual(
         failed_doc_id,
         failure_class,
         halt_position,
-        "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL",
+        DRAIN_STOP_EVENT,
         "OFFLINE_DRAIN_HALTED_NO_ESCALATABLE_SHIFT",
     )
     .await?

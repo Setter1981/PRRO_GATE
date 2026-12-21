@@ -1,7 +1,7 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
-//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
+//! `resume-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
 //! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
 //!
@@ -84,6 +84,12 @@ pub enum ActionRequest {
         #[serde(default)]
         mac_seed: Option<String>,
     },
+    /// After the operator's `Accepted` ruling on the held document of an offline drain's stop:
+    /// the register's shifts back to their states before the stop
+    /// (`services::reconciliation::delivery_resume`).
+    ResumeDelivery {
+        fiscal_number: String,
+    },
     GoOffline {
         fiscal_number: String,
         reason: String,
@@ -126,6 +132,7 @@ impl ActionRequest {
             Self::RecheckTip { .. } => "recheck-tip",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::ResumeDelivery { .. } => "resume-delivery",
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
@@ -140,6 +147,7 @@ impl ActionRequest {
             | Self::RecheckTip { fiscal_number }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::ResumeDelivery { fiscal_number }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
@@ -176,6 +184,9 @@ impl ActionRequest {
                     mac_seed.as_deref(),
                 )?,
             },
+            Self::ResumeDelivery { fiscal_number } => {
+                OperatorAction::ResumeDelivery { fiscal_number }
+            }
             Self::GoOffline {
                 fiscal_number,
                 reason,
@@ -300,6 +311,9 @@ pub enum OperatorAction {
         reservation_id: ReservationId,
         resolution: OperatorResolution,
     },
+    ResumeDelivery {
+        fiscal_number: String,
+    },
     GoOffline {
         fiscal_number: String,
         reason: String,
@@ -343,6 +357,7 @@ impl OperatorAction {
             Self::RecheckTip { .. } => "recheck-tip",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::ResumeDelivery { .. } => "resume-delivery",
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
@@ -357,6 +372,7 @@ impl OperatorAction {
             | Self::RecheckTip { fiscal_number }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::ResumeDelivery { fiscal_number }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
@@ -375,6 +391,8 @@ pub enum ActionOutcome {
     TipRechecked(RecheckTipOutcome),
     HeldChecked(CheckHeldOutcome),
     PendingResolved(ResolveOutcome),
+    /// `resume-delivery`: the register's shifts back to their states before the drain's stop.
+    DeliveryResumed(crate::services::reconciliation::delivery_resume::Resumed),
     WentOffline(GoOfflineOutcome),
     WentOnline(GoOnlineOutcome),
     CodesRequested(ReplenishOutcome),
@@ -521,8 +539,26 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                         .to_string(),
                 );
             }
+            // bd `PRRO_GATE-frt` — the ruling's post-step; the ruling itself stands (exit 0).
+            use crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome;
+            match &o.delivery_resume {
+                None => {}
+                Some(DeliveryResumeOutcome::Resumed(resumed)) => {
+                    r.stdout.push(resumed.report_line())
+                }
+                Some(DeliveryResumeOutcome::Refused(refusal)) => r.stderr.push(format!(
+                    "prro admin resolve-operator-pending: delivery not resumed ({}): {}",
+                    refusal.code(),
+                    refusal.message()
+                )),
+                Some(DeliveryResumeOutcome::Failed(why)) => r.stderr.push(format!(
+                    "prro admin resolve-operator-pending: delivery not resumed ({why}) — the \
+                     ruling stands; run prro admin resume-delivery"
+                )),
+            }
             r
         }
+        ActionOutcome::DeliveryResumed(resumed) => ok(vec![resumed.report_line()]),
         ActionOutcome::WentOffline(o) => ok(vec![format!(
             "ADMIN_GO_OFFLINE OK fiscal_number={} offline_session_id={}",
             o.fiscal_number, o.offline_session_id
@@ -1048,6 +1084,12 @@ impl ActionRunner {
                         .await;
                 }
                 Ok(ActionOutcome::PendingResolved(outcome))
+            }
+            OperatorAction::ResumeDelivery { fiscal_number } => {
+                let _lease = self.lease(fiscal_number).await?;
+                admin::resume_delivery_by(pool, fiscal_number, actor, self.clock.as_ref())
+                    .await
+                    .map(ActionOutcome::DeliveryResumed)
             }
             OperatorAction::RequestOfflineCodes {
                 fiscal_number,

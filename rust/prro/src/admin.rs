@@ -356,6 +356,20 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resume-delivery`: a precondition failed
+    /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
+    /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
+    #[error(
+        "admin: fiscal_number {:?}: resume-delivery refused ({}): {} (nothing was changed)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DeliveryResumeRefused {
+        fiscal_number: String,
+        refusal: Box<crate::services::reconciliation::delivery_resume::ResumeRefused>,
+    },
+
     /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
     #[error(
         "admin: fiscal_number {fiscal_number:?} current mode is {observed_mode:?}, expected BLOCKED \
@@ -476,7 +490,8 @@ impl AdminError {
             | AdminError::NoSubmittedTip(_)
             | AdminError::NoOperatorKey(_)
             | AdminError::CashierChangeRefused(_)
-            | AdminError::AdoptRefused { .. } => 64,
+            | AdminError::AdoptRefused { .. }
+            | AdminError::DeliveryResumeRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. } => 75,
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
@@ -529,6 +544,10 @@ pub struct ResolveOutcome {
     /// bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the document's state once the
     /// convergence ran (`ACK` when it reached the end; `None` when no convergence was attempted).
     pub document_state_after: Option<String>,
+    /// bd `PRRO_GATE-frt` — after an `Accepted` ruling, "resume delivery" (the register's shifts
+    /// back to their states before an offline drain's stop): resumed, refused, or failed. `None`
+    /// — not an `Accepted` ruling, or nothing to resume (no shift in manual reconciliation).
+    pub delivery_resume: Option<crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
 }
 
 impl ResolveOutcome {
@@ -1129,6 +1148,7 @@ pub async fn resolve_operator_pending_by(
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
+    let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
@@ -1200,6 +1220,50 @@ pub async fn resolve_operator_pending_by(
         }
     };
 
+    // (4) bd `PRRO_GATE-frt` — after an `Accepted` ruling, "resume delivery": the held document
+    // of an offline drain's stop is ruled, so the register's shifts return to their states before
+    // the stop and the next drain tick carries on (`delivery_resume`, the ONE implementation the
+    // command `resume-delivery` and the maintenance page call too). Own transaction, AFTER the
+    // ruling committed: a refusal or a fault never turns the committed ruling into an error — it
+    // is logged, recorded (a refusal: one `DELIVERY_RESUME_REFUSED` row; nothing to resume —
+    // no shift in manual reconciliation, as after a lost answer — writes nothing) and returned.
+    let delivery_resume = if accepted {
+        use crate::services::reconciliation::delivery_resume::{
+            resume_after_ruling, DeliveryResumeOutcome, ResumeError,
+        };
+        match resume_after_ruling(
+            pool,
+            fiscal_number,
+            actor,
+            &crate::services::time_budget::SystemClock,
+        )
+        .await
+        {
+            Ok(None) => None,
+            Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
+            Err(ResumeError::Refused(refusal)) => {
+                tracing::warn!(
+                    fiscal_number,
+                    code = refusal.code(),
+                    "operator completion: delivery not resumed after the Accepted ruling — {}",
+                    refusal.message()
+                );
+                Some(DeliveryResumeOutcome::Refused(refusal))
+            }
+            Err(ResumeError::Internal(e)) => {
+                tracing::error!(
+                    fiscal_number,
+                    error = %format!("{e:#}"),
+                    "operator completion: delivery resume failed — the ruling stands; run prro \
+                     admin resume-delivery"
+                );
+                Some(DeliveryResumeOutcome::Failed(format!("{e:#}")))
+            }
+        }
+    } else {
+        None
+    };
+
     let mode_target = match result.mode_target {
         ModeTarget::Online => "ONLINE",
         ModeTarget::GoingOnline => "GOING_ONLINE",
@@ -1215,7 +1279,33 @@ pub async fn resolve_operator_pending_by(
         cancelled_cohort_count: result.cancelled_cohort.len(),
         orphaned_shift_escalated,
         document_state_after: None,
+        delivery_resume,
     })
+}
+
+/// `prro admin resume-delivery --fn <FN>` (and the maintenance page's «Продовжити передачу»):
+/// after the operator's `Accepted` ruling on the held document of an offline drain's stop, the
+/// register's shifts return to their states before the stop
+/// ([`crate::services::reconciliation::delivery_resume::resume_delivery`]). A register the
+/// database does not know is refused before anything is written; a refusal leaves one
+/// `DELIVERY_RESUME_REFUSED` row. The caller holds the register's write lease.
+pub async fn resume_delivery_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> Result<crate::services::reconciliation::delivery_resume::Resumed, AdminError> {
+    use crate::services::reconciliation::delivery_resume::{resume_delivery, ResumeError};
+    read_mode(pool, fiscal_number).await?;
+    resume_delivery(pool, fiscal_number, actor, clock)
+        .await
+        .map_err(|e| match e {
+            ResumeError::Refused(refusal) => AdminError::DeliveryResumeRefused {
+                fiscal_number: fiscal_number.to_string(),
+                refusal: Box::new(refusal),
+            },
+            ResumeError::Internal(e) => AdminError::Infrastructure(format!("resume-delivery: {e:#}")),
+        })
 }
 
 /// bd `PRRO_GATE-6bj` step 2 — [`resolve_operator_pending`] followed, for an `Accepted` ruling, by
@@ -4167,6 +4257,7 @@ mod tests {
             cancelled_cohort_count: 0,
             orphaned_shift_escalated: false,
             document_state_after: after.map(str::to_string),
+            delivery_resume: None,
         }
     }
 
