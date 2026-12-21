@@ -35,9 +35,10 @@ use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_conf
 use prro::db::types::DbShiftId;
 use prro::runtime::ingress::seam::FiscalOutcome;
 use prro::services::reconciliation::held_resolution::{
-    self, Decision, HeldOutcome, HeldResolution, KeepReason, HELD_AUTO_RESOLVED_EVENT,
-    HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_MAX_WIRE_ATTEMPTS,
-    HELD_RESEND_MIN_GAP_SECS, HELD_RESEND_RESULT_EVENT, HELD_RESOLVER_ACTOR,
+    self, Decision, HeldOutcome, HeldPredecessor, HeldResolution, KeepReason,
+    HELD_AUTO_RESOLVED_EVENT, HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT,
+    HELD_RESEND_MAX_WIRE_ATTEMPTS, HELD_RESEND_MIN_GAP_SECS, HELD_RESEND_RESULT_EVENT,
+    HELD_RESOLVER_ACTOR,
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
@@ -869,12 +870,27 @@ async fn t3_a_foreign_unreadable_empty_or_failed_latest_check_keeps_the_hold() {
             },
         ),
         (Ok(ack("", ours)), KeepReason::NoFiscalId),
-        (Err(DpsError::NotFound), KeepReason::NoChecks),
     ];
     for (answer, expected) in cases {
         tax.script_last(answer);
         let r = resolve(&app, &tax).await.expect("a hold rests");
         assert_eq!(r.outcome, HeldOutcome::Kept(expected));
+        assert_hold_untouched(&app, 1, res).await;
+    }
+    // "No document at all" (both shapes): this sale is the register's FIRST document, so the
+    // answer earns the resend arm (g1), which sends nothing this soon after the first send. For a
+    // document with a predecessor it keeps the hold as `NoChecks` (g3).
+    for (shape, nothing) in no_document_answers() {
+        tax.script_last(nothing);
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::ResendTooSoon { .. })
+            ),
+            "{shape}: {:?}",
+            r.outcome
+        );
         assert_hold_untouched(&app, 1, res).await;
     }
     for failure in [
@@ -4233,6 +4249,12 @@ fn decide_table() {
         ),
         (ProbeOutcome::NotFound, Decision::Keep(KeepReason::NoChecks)),
         (
+            ProbeOutcome::Match {
+                ack: ack("", vec![]),
+            },
+            Decision::Keep(KeepReason::NoChecks),
+        ),
+        (
             ProbeOutcome::TransportRetry { reason: "t".into() },
             Decision::Keep(KeepReason::Indeterminate { reason: "t".into() }),
         ),
@@ -4251,18 +4273,37 @@ fn decide_table() {
     ];
     for (probe, expected) in rows {
         assert_eq!(
-            held_resolution::decide(&h, Some(&p), &probe),
+            held_resolution::decide(&h, &HeldPredecessor::Hash(p.to_vec()), &probe),
             expected,
             "probe {probe:?}"
         );
     }
     // Genesis (no predecessor): the predecessor's content is foreign.
-    assert_eq!(
-        held_resolution::decide(&h, None, &mismatch("ID-PREV", attached_cms(prev))),
-        Decision::Keep(KeepReason::Foreign {
-            actual_id: "ID-PREV".into()
-        })
-    );
+    for no_hash in [HeldPredecessor::Nothing, HeldPredecessor::Unknown] {
+        assert_eq!(
+            held_resolution::decide(&h, &no_hash, &mismatch("ID-PREV", attached_cms(prev))),
+            Decision::Keep(KeepReason::Foreign {
+                actual_id: "ID-PREV".into()
+            })
+        );
+    }
+    // "No document of this register", in both shapes: the first document's predecessor; for a
+    // document with history before it (a ledger that contradicts itself included) — NoChecks.
+    for nothing in [
+        ProbeOutcome::NotFound,
+        ProbeOutcome::Match {
+            ack: ack("", vec![]),
+        },
+    ] {
+        assert_eq!(
+            held_resolution::decide(&h, &HeldPredecessor::Nothing, &nothing),
+            Decision::Keep(KeepReason::NoChecksBeforeFirst)
+        );
+        assert_eq!(
+            held_resolution::decide(&h, &HeldPredecessor::Unknown, &nothing),
+            Decision::Keep(KeepReason::NoChecks)
+        );
+    }
 }
 
 /// T11 — the code request's chain link, read from its content. Only a T=112 request with a full

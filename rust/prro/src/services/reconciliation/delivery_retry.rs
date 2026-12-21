@@ -29,9 +29,9 @@
 //!   around a lost `node_state` row (NC-03).
 //! * **Step 2 — where the tax service's chain ends**: the automatic resolver's own question and
 //!   classification (`last_chk_probe::probe` + `held_resolution::decide`). Our document already
-//!   there → nothing is sent, the document is accepted with the tax service's id; its predecessor →
-//!   step 3; no answer → "ask later", nothing written above Info; anything else → refused
-//!   `CHAIN_POSITION_UNKNOWN`, nothing sent.
+//!   there → nothing is sent, the document is accepted with the tax service's id; its predecessor
+//!   (for the register's first document: no document at all) → step 3; no answer → "ask later",
+//!   nothing written above Info; anything else → refused `CHAIN_POSITION_UNKNOWN`, nothing sent.
 //! * **Step 3 — the re-send** through the EXISTING door, `stage_send::resend_held`, under the
 //!   operator's authority (`ResendAuthority::Operator`): the same stored bytes (checked against the
 //!   first send's envelope hash), no seed check, no cap of three, the minimum gap kept. The door
@@ -66,8 +66,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
 use super::held_resolution::{
-    self, decide, Decision, KeepReason, NC03_RESTORED_EVENT, PROOF_LAST_CHK, PROOF_RESEND_ANSWER,
-    PROOF_RESEND_DUPLICATE_REFUSAL,
+    self, decide, held_predecessor, Decision, KeepReason, NC03_RESTORED_EVENT, PROOF_LAST_CHK,
+    PROOF_RESEND_ANSWER, PROOF_RESEND_DUPLICATE_REFUSAL,
 };
 use super::last_chk_probe;
 use crate::db::models::enums::Severity;
@@ -473,11 +473,12 @@ pub async fn retry_delivery(
         Err(refusal) => return Err(refuse(pool, fiscal_number, actor, refusal).await),
     };
     let own = hold.unsigned_xml_sha256;
-    let previous = hold.previous_hash.clone();
+    let predecessor =
+        held_predecessor(pool, fiscal_number, hold.lnd, hold.previous_hash.clone()).await?;
 
     // Step 2 — where the tax service's chain ends: the resolver's own question and verdict.
     let probe = last_chk_probe::probe(dps, fn_sign, "").await;
-    match decide(&own, previous.as_deref(), &probe) {
+    match decide(&own, &predecessor, &probe) {
         Decision::Accept { server_fiscal_no } => {
             return accept(
                 pool,
@@ -491,7 +492,7 @@ pub async fn retry_delivery(
             )
             .await
         }
-        Decision::Keep(KeepReason::Predecessor { .. }) => {}
+        Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {}
         Decision::Keep(KeepReason::Indeterminate { reason }) => {
             return Err(RetryError::Refused(RetryRefused::TaxServiceUnavailable {
                 reason,
@@ -533,7 +534,7 @@ pub async fn retry_delivery(
         ResendVerdict::AlreadyHeld => {
             let sent = Some(wire_attempts(pool, hold.document_id).await?);
             let again = last_chk_probe::probe(dps, fn_sign, "").await;
-            match decide(&own, previous.as_deref(), &again) {
+            match decide(&own, &predecessor, &again) {
                 Decision::Accept { server_fiscal_no } => {
                     accept(
                         pool,
@@ -696,7 +697,9 @@ fn shown(reason: &KeepReason) -> String {
         KeepReason::NoFiscalId => {
             "its latest check is this document, but without a fiscal number".to_string()
         }
-        KeepReason::NoChecks => "it has no check of this register".to_string(),
+        KeepReason::NoChecks | KeepReason::NoChecksBeforeFirst => {
+            "it has no check of this register".to_string()
+        }
         KeepReason::Predecessor { actual_id } => {
             format!("its latest check is {actual_id}, the document before this one")
         }

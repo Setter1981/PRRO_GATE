@@ -17,7 +17,8 @@
 //! * **No `send_chk` here, ever.** A document past `CALL_STARTED` must not be blindly re-sent; a
 //!   probe is a READ, and this module must never grow a write. (Slice E1a: the resolver,
 //!   [`super::held_resolution`], may send the SAME stored bytes again — only when this probe shows
-//!   the held document's predecessor, at most three wire attempts per document in total. Not here.)
+//!   the held document's predecessor (for the register's first document: that the tax service holds
+//!   none), at most three wire attempts per document in total. Not here.)
 //! * **No node-mode change.** `STOP_MODE` stays. The FN is still stopped; what changes is that the
 //!   operator now has a fact instead of a guess.
 //!
@@ -41,8 +42,8 @@
 //! contract, and it belongs to its own change.
 //!
 //! So the verdicts here are stated in terms of what CAN be known without it:
-//!   * `NotFound` — DPS has no last check for this FN at all. Strong evidence our document never
-//!     landed;
+//!   * no document of this FN at all ([`ProbeOutcome::holds_no_document`]: `NotFound`, or an OK
+//!     with neither id nor content). Strong evidence our document never landed;
 //!   * `Mismatch { actual_id }` — DPS holds SOME check; the id is recorded so an operator can look
 //!     it up. It is NOT evidence either way about ours;
 //!   * transport / decode / unexpected — nothing learned; recorded as such and retried next tick.
@@ -88,8 +89,9 @@ pub struct HeldEvidence {
 }
 
 /// The verdicts this probe can honestly reach. Deliberately NOT a re-export of [`ProbeOutcome`]:
-/// `Match` is unreachable here (there is no expected id to match against — see the module docs), and
-/// a type that can express it would invite a caller to handle a case that cannot occur.
+/// `Match` proves nothing here (there is no expected id to match against — see the module docs: it
+/// is only an answer without an id), and a type that can express it would invite a caller to read
+/// it as "ours".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldVerdict {
     /// DPS reports no last check for this FN. Strong evidence our document never landed.
@@ -160,10 +162,12 @@ pub async fn run_tick_for_fn_observed(
     };
 
     // The wire call, OUTSIDE any transaction (invariant #1). The expected id is empty on purpose:
-    // there is none — see the module docs. `Match` is therefore unreachable, and the mapping below
-    // says so rather than silently folding it into another verdict.
+    // there is none — see the module docs. `Match` is therefore only an answer without an id: "no
+    // document of this register" when its content is empty too (`holds_no_document`), else some
+    // check the service gave no id for.
     let outcome = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
     let verdict = match &outcome {
+        nothing if nothing.holds_no_document() => HeldVerdict::PeerHasNoChecks,
         ProbeOutcome::NotFound => HeldVerdict::PeerHasNoChecks,
         ProbeOutcome::Mismatch { actual_id, .. } => HeldVerdict::PeerHoldsOther {
             actual_id: actual_id.clone(),

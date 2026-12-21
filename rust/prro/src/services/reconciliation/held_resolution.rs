@@ -30,7 +30,8 @@
 //!
 //! ## The resend arm (slice E1a)
 //!
-//! When the latest check is the held document's PREDECESSOR — and only then — the tax service shows
+//! When the latest check is the held document's PREDECESSOR (for the register's first document: no
+//! check at all, below) — and only then — the tax service shows
 //! that it does not hold the document, so the resolver sends the SAME stored bytes again
 //! ([`crate::services::write_path::stage_send::resend_held`]): at most
 //! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`] wire attempts per document in total, the first send included,
@@ -57,6 +58,17 @@
 //! flight: after such a newest attempt the gap does not apply, online and drain holds alike. Every
 //! earlier attempt was permitted only after the gap from the one before it (or after one that never
 //! left), so none of them can be in flight either.
+//!
+//! ### The register's first document
+//!
+//! A held document may have NO predecessor: its `previous_hash` is `NULL` (its signed XML carries an
+//! empty `<MAC></MAC>`) and the ledger holds no document issued before it ([`HeldPredecessor`]).
+//! What the tax service shows before it is "no document of this register" — `NotFound`, or the real
+//! service's OK with neither id nor content ([`ProbeOutcome::holds_no_document`]) — and for exactly
+//! that document the answer leads where "the predecessor" leads: the resend arm, with every rule
+//! above. For a document that has history before it, "no document" is a contradiction a person must
+//! see: the hold stays ([`KeepReason::NoChecks`]). An ONLINE shift document — the first one of a
+//! new register in life — is still not this resolver's, first or not (the scope below).
 //!
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
@@ -176,6 +188,7 @@ use crate::db::repositories::delivery_reservation::{
     CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
     HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
+use crate::db::repositories::fiscal_documents;
 use crate::db::tx::with_immediate;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 
@@ -325,8 +338,13 @@ pub enum KeepReason {
     Unreadable { actual_id: String },
     /// Ours by content, but with no id — there is no server fiscal number to stamp.
     NoFiscalId,
-    /// The tax service has no check of this register.
+    /// The tax service has no check of this register, although this register's own chain has a
+    /// document before the held one: a contradiction, for a person.
     NoChecks,
+    /// The tax service has no check of this register, and the held document is the register's
+    /// FIRST ([`HeldPredecessor::Nothing`]): for it "nothing" is the predecessor — not taken, or
+    /// the tax service lags.
+    NoChecksBeforeFirst,
     /// The probe failed (transport, decode, an unexpected error such as `-4`): nothing learnt.
     Indeterminate { reason: String },
     /// E1a: the latest check was the predecessor; the resend got no answer.
@@ -346,19 +364,65 @@ pub enum KeepReason {
     ResendTooSoon { wait_secs: i64 },
 }
 
+/// What stands before the held document in the register's own chain ([`held_predecessor`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldPredecessor {
+    /// Its recorded `previous_hash` (P).
+    Hash(Vec<u8>),
+    /// Nothing: no `previous_hash`, and the ledger holds no document issued before it — the
+    /// register's FIRST document.
+    Nothing,
+    /// No `previous_hash`, although the ledger holds an earlier issued document: a contradiction,
+    /// never read as "first".
+    Unknown,
+}
+
+impl HeldPredecessor {
+    fn is(&self, hash: &[u8; 32]) -> bool {
+        matches!(self, Self::Hash(p) if p.as_slice() == hash.as_slice())
+    }
+}
+
+/// What stands before the held document `lnd` of `fiscal_number`, from its stored `previous_hash`
+/// (`NULL` at genesis, where the signed XML carries an empty `<MAC></MAC>`) and the ledger. Asked
+/// under the register's write lease, so nothing is issued in between. Reads only.
+pub(crate) async fn held_predecessor(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    lnd: i64,
+    previous_hash: Option<Vec<u8>>,
+) -> sqlx::Result<HeldPredecessor> {
+    if let Some(hash) = previous_hash {
+        return Ok(HeldPredecessor::Hash(hash));
+    }
+    if fiscal_documents::exists_issued_before(pool, fiscal_number, lnd).await? {
+        return Ok(HeldPredecessor::Unknown);
+    }
+    Ok(HeldPredecessor::Nothing)
+}
+
 /// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
-/// `held_previous_hash` its chain predecessor (P, `None` at genesis).
+/// `predecessor` what stands before it in the register's own chain.
 pub fn decide(
     held_unsigned_xml_sha256: &[u8; 32],
-    held_previous_hash: Option<&[u8]>,
+    predecessor: &HeldPredecessor,
     probe: &ProbeOutcome,
 ) -> Decision {
+    // The tax service holds no document of this register: exactly what it holds BEFORE the
+    // register's first document. For any other document — a contradiction.
+    if probe.holds_no_document() {
+        return Decision::Keep(match predecessor {
+            HeldPredecessor::Nothing => KeepReason::NoChecksBeforeFirst,
+            HeldPredecessor::Hash(_) | HeldPredecessor::Unknown => KeepReason::NoChecks,
+        });
+    }
     let (id, data_sign) = match probe {
         ProbeOutcome::Match { ack } => (ack.id.as_str(), ack.data_sign.as_slice()),
         ProbeOutcome::Mismatch {
             actual_id,
             data_sign,
         } => (actual_id.as_str(), data_sign.as_slice()),
+        // Answered above (`holds_no_document`).
         ProbeOutcome::NotFound => return Decision::Keep(KeepReason::NoChecks),
         ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
             return Decision::Keep(KeepReason::Indeterminate {
@@ -385,7 +449,7 @@ pub fn decide(
                 server_fiscal_no: id.to_string(),
             }
         }
-    } else if held_previous_hash == Some(theirs.as_slice()) {
+    } else if predecessor.is(&theirs) {
         Decision::Keep(KeepReason::Predecessor {
             actual_id: id.to_string(),
         })
@@ -550,12 +614,14 @@ async fn resolve_observed(
         .map_err(|_| anyhow::anyhow!("document_id != 16 bytes"))?;
     let document_id = DocumentId::from_bytes(doc_arr);
 
-    let (server_fiscal_no, proof) = match decide(&h, previous_hash.as_deref(), probe) {
+    let predecessor = held_predecessor(pool, fiscal_number, evidence.lnd, previous_hash).await?;
+    let (server_fiscal_no, proof) = match decide(&h, &predecessor, probe) {
         Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
-        // E1a: the tax service shows its latest check is our predecessor — it does not hold the
-        // held document. Only this reason earns a resend.
-        Decision::Keep(KeepReason::Predecessor { .. }) => {
-            match resend_arm(pool, view, reservation_id, &h, previous_hash.as_deref()).await? {
+        // E1a: the tax service shows its latest check is our predecessor — or, for the register's
+        // first document, that it holds none: it does not hold the held document. Only this earns
+        // a resend.
+        Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {
+            match resend_arm(pool, view, reservation_id, &h, &predecessor).await? {
                 Ok(accepted) => accepted,
                 Err(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
             }
@@ -597,18 +663,21 @@ async fn resolve_observed(
 
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
 /// over a DRAIN hold that ended in a verdict for a person: the tax service's latest check is
-/// neither the held document nor its predecessor (a foreign tip), or cannot be read (bd
+/// neither the held document nor its predecessor (a foreign tip), it holds no document at all of a
+/// register with history, or its answer cannot be read (bd
 /// `PRRO_GATE-e69` step 3, review round R1). A definite refusal of a resend is already recorded
 /// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
 /// by [`hold_needs_a_person`].
 pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
 
 /// The reasons a pass keeps a hold for a PERSON (review round R1): a foreign tip, an unreadable
-/// answer — and the same shown by the `lastChk` asked after a resend refused as a copy. Not "the
-/// attempts are spent" (nothing was refused), not a lagging or missing answer.
+/// answer, "no document" about a register with history — and the same shown by the `lastChk` asked
+/// after a resend refused as a copy. Not "the attempts are spent" (nothing was refused), not a
+/// lagging or missing answer. (The real service's "no document" is an empty OK, which was marked as
+/// unreadable before it had a name; it stays marked.)
 fn needs_a_person(reason: &KeepReason) -> bool {
     match reason {
-        KeepReason::Foreign { .. } | KeepReason::Unreadable { .. } => true,
+        KeepReason::Foreign { .. } | KeepReason::Unreadable { .. } | KeepReason::NoChecks => true,
         KeepReason::DuplicateNotShown { after } => needs_a_person(after),
         _ => false,
     }
@@ -713,14 +782,14 @@ pub(crate) const PROOF_RESEND_ANSWER: &str = "resend_answer";
 /// `lastChk` asked right after showed our document, with its id.
 pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
 
-/// E1a — the resend arm, entered only on `Keep(Predecessor)`. `Ok(Ok((id, proof)))`: accept with
-/// that id; `Ok(Err(reason))`: the hold stays.
+/// E1a — the resend arm, entered only on `Keep(Predecessor)` or `Keep(NoChecksBeforeFirst)`.
+/// `Ok(Ok((id, proof)))`: accept with that id; `Ok(Err(reason))`: the hold stays.
 async fn resend_arm(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     reservation_id: ReservationId,
     held_unsigned_xml_sha256: &[u8; 32],
-    held_previous_hash: Option<&[u8]>,
+    predecessor: &HeldPredecessor,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
     // The scope gates (document type and online origin — or a drain hold, slice E2 — and NC-03)
     // live in the permit itself (`delivery_reservation::authorize_resend` under the resolver's
@@ -738,7 +807,7 @@ async fn resend_arm(
             // The refusal names our document as the tax service's tip, but carries no id. Ask
             // `lastChk` once more; only our document, with its id, resolves.
             let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
-            match decide(held_unsigned_xml_sha256, held_previous_hash, &again) {
+            match decide(held_unsigned_xml_sha256, predecessor, &again) {
                 Decision::Accept { server_fiscal_no } => {
                     Ok((server_fiscal_no, PROOF_RESEND_DUPLICATE_REFUSAL))
                 }
