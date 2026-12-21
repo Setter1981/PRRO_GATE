@@ -165,6 +165,31 @@ pub(crate) async fn resubmit_held(
     Ok(wire(channel, envelope).await)
 }
 
+/// Slice E2 — did a resend's request provably never leave? The first send's rule
+/// (`delivery_reservation::is_never_left_evidence`) over the evidence the first send would record
+/// for the same observation: the transport-minted reply mapped as [`submit_authorized`] maps it
+/// (`map_send_reply`), as `Started` evidence over the same binding and envelope hash, its evidence
+/// leaf's columns (`EvidenceDiscriminant::to_columns`, as `stage_send::run` reads them). Pure: the
+/// caller (`stage_send::resend_held`) records the answer on the resend's own trace row.
+pub(crate) fn resend_never_left(
+    observation: &RawSendObservation,
+    doc_type: DocType,
+    port_binding: &DpsProtocolBinding,
+    envelope_hash: [u8; 32],
+) -> bool {
+    let evidence = SubmissionEvidence::Started {
+        response: map_send_reply(observation.evidence(), doc_type),
+        binding: port_binding.clone(),
+        envelope_hash: EnvelopeHash(envelope_hash),
+    };
+    let cols =
+        prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence).to_columns();
+    crate::db::repositories::delivery_reservation::is_never_left_evidence(
+        Some(cols.kind),
+        cols.text.as_deref(),
+    )
+}
+
 /// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern): its answer.
 /// Production code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
 /// `tests/s7_p2_2_sole_seam.rs`).

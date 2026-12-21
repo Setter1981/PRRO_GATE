@@ -2164,30 +2164,6 @@ fn resend_attempt_completion(
     }
 }
 
-/// Slice E2 — did a resend's request provably never leave? The first send's rule
-/// (`delivery_reservation::is_never_left_evidence`) over the evidence the first send would record
-/// for the same observation: the transport-minted reply mapped as `submit_authorized` maps it
-/// (`shadow_map::map_send_reply`), its evidence leaf's columns
-/// (`EvidenceDiscriminant::to_columns`, as `stage_send::run` reads them).
-fn resend_never_left(
-    observation: &crate::transports::dps::raw_reply::RawSendObservation,
-    doc_type: DocType,
-    binding: &prro_domain::delivery::DpsProtocolBinding,
-    envelope_hash: [u8; 32],
-) -> bool {
-    let evidence = prro_domain::delivery::SubmissionEvidence::Started {
-        response: super::shadow_map::map_send_reply(observation.evidence(), doc_type),
-        binding: binding.clone(),
-        envelope_hash: prro_domain::delivery::EnvelopeHash(envelope_hash),
-    };
-    let cols = prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence)
-        .to_columns();
-    crate::db::repositories::delivery_reservation::is_never_left_evidence(
-        Some(cols.kind),
-        cols.text.as_deref(),
-    )
-}
-
 /// What the resend's first transaction came to. Built once per resend and moved once out of the
 /// transaction, so the size of `Marked` costs nothing worth a box.
 #[allow(clippy::large_enum_variant)]
@@ -2430,7 +2406,12 @@ pub(crate) async fn resend_held(
     let (answer, never_left) =
         match super::submit::resubmit_held(dps_channel, &binding, permit, envelope).await {
             Ok((answer, observation)) => {
-                let never_left = resend_never_left(&observation, doc_type, &binding, envelope_hash);
+                let never_left = super::submit::resend_never_left(
+                    &observation,
+                    doc_type,
+                    &binding,
+                    envelope_hash,
+                );
                 (answer, never_left)
             }
             // Unreachable by construction (the envelope was just rebuilt and hash-checked in tx A;
