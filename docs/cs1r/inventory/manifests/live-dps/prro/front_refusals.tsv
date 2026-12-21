@@ -1,3 +1,5 @@
 live-dps	prro	prro::front_refusals	a_refusal_answers_every_route_of_every_listener_and_records_nothing	false
+live-dps	prro	prro::front_refusals	an_asked_stop_ends_every_server_and_is_not_a_death	false
 live-dps	prro	prro::front_refusals	an_install_refuses_new_requests_and_lets_the_one_inside_finish	false
+live-dps	prro	prro::front_refusals	the_set_lists_its_bound_listeners_in_config_order	false
 live-dps	prro	prro::front_refusals	the_status_route_shows_a_pending_restart_only_while_one_is_published	false

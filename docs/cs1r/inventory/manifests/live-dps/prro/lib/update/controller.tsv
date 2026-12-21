@@ -8,11 +8,13 @@ live-dps	prro	prro	update::controller::tests::a_failing_or_hanging_second_file_c
 live-dps	prro	prro	update::controller::tests::a_malformed_second_file_is_reported_refused_where_required_will_refuse	false
 live-dps	prro	prro	update::controller::tests::a_manifest_cannot_switch_the_ban_off	false
 live-dps	prro	prro	update::controller::tests::a_manifest_the_old_rule_refuses_is_refused_whatever_the_second_file_says	false
+live-dps	prro	prro	update::controller::tests::a_newer_release_inheriting_a_long_wait_is_reported_once_too	false
 live-dps	prro	prro	update::controller::tests::a_newer_release_replaces_the_staged_one	false
 live-dps	prro	prro	update::controller::tests::a_normal_release_waiting_three_days_installs_as_an_urgent_one_reported_once	false
 live-dps	prro	prro	update::controller::tests::a_pending_confirmation_over_a_foreign_phase_refuses_to_serve	false
 live-dps	prro	prro	update::controller::tests::a_release_not_accepted_by_todays_rule_is_never_asked_for_a_second_file	false
 live-dps	prro	prro	update::controller::tests::a_release_staged_before_the_start_is_installed_before_serving	false
+live-dps	prro	prro	update::controller::tests::a_release_staged_by_a_check_is_installed_by_the_next_start	false
 live-dps	prro	prro	update::controller::tests::a_release_with_another_package_is_taken	false
 live-dps	prro	prro	update::controller::tests::a_replay_and_a_package_that_is_not_the_manifests_are_audited_refused	false
 live-dps	prro	prro	update::controller::tests::a_replayed_manifest_is_refused_before_its_second_file_is_asked	false
@@ -57,6 +59,7 @@ live-dps	prro	prro	update::controller::tests::the_operators_retry_takes_a_failed
 live-dps	prro	prro	update::controller::tests::the_production_root_never_installs_a_release_of_throwaway_keys	false
 live-dps	prro	prro	update::controller::tests::the_production_trust_observes_against_the_compiled_in_root	false
 live-dps	prro	prro	update::controller::tests::the_same_key_twice_is_reported_not_enough_1_where_required_will_refuse	false
+live-dps	prro	prro	update::controller::tests::the_same_release_keeps_its_since_and_another_one_starts_anew	false
 live-dps	prro	prro	update::controller::tests::the_second_file_of_a_release_with_enough_signatures_is_asked_and_audited_once	false
 live-dps	prro	prro	update::controller::tests::the_status_and_the_refusals_say_what_the_release_waits_for	false
 live-dps	prro	prro	update::controller::tests::the_status_lines_name_the_mode_and_what_waits	false
