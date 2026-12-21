@@ -37,6 +37,9 @@ macro_rules! str_enum {
         }
 
         impl $name {
+            /// Every variant, in declaration order (generated: a new variant is in it).
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
             /// The stored TEXT literal for this variant (byte-identical to the
             /// pre-move representation).
             pub fn as_str(&self) -> &'static str {

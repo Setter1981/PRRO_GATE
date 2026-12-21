@@ -25,12 +25,15 @@
 //!    **exhaustive (no `_`)**: when RS-3 adds real failure variants
 //!    (`DpsRejected`, …) this stops compiling, forcing an explicit decision
 //!    NOT to delete a durable row for a genuine fiscal failure.
-//!    *Pre-RS-3 caveat (review round-2 Med-2):* the NEW row is COMMITTED
-//!    before the seam call, and there is no worker/reaper yet — so a crash
-//!    or a failed release between the insert and the delete leaks a NEW row
-//!    that wedges its `idempotency_key` at `202 IN_PROGRESS` forever.  The
-//!    closing fix is the RS-3 `acquire_lease` worker + a stale-NEW reaper
-//!    (tracked); pre-RS-3 a failed release is at least traced out-of-band.
+//!    *Caveat (review round-2 Med-2):* the NEW row is COMMITTED before the
+//!    seam call, so a crash or a failed release between the insert and the
+//!    delete leaves a NEW row that answers its `idempotency_key`
+//!    `202 IN_PROGRESS` until the inbox reaper
+//!    (`services::reconciliation::inbox_reaper`, the boot sweep and the runtime
+//!    tick) turns it into `REJECTED`; a failed release is audited / traced.
+//!    The production write path's own refusals that create nothing release
+//!    their row themselves (`inline_binding`, PRRO_GATE-91d) — this handler's
+//!    release stays the `NotImplemented` one.
 //!
 //! 2. **Z (`ZReport`/`ShiftClose`) is NOT pre-aggregated through
 //!    [`convert`].** The ledger Z-aggregation
@@ -1107,15 +1110,15 @@ async fn handle_command_unobserved(
                     )
                 }
 
-                // RS-3 real fiscal failures.  Unlike `NotImplemented` (where
-                // nothing durable happened, so the NEW row is RELEASED to let
-                // a retry re-attempt), these come back AFTER `fiscalize` has
-                // taken the per-FN lease (the inbox row is already PROCESSING,
-                // not NEW) and written whatever durable state the persistence
-                // pin requires.  The handler therefore does NOT release the
-                // row (a `WHERE status='NEW'` delete would no-op anyway) and
-                // does NOT re-audit (the underlying cause is audited inside
-                // `fiscalize`) — it only translates the typed refusal to its
+                // RS-3 real fiscal failures.  These come back after `fiscalize`
+                // has settled the inbox row itself: a refusal that recorded
+                // something TERMINALISED it (`REJECTED`, with its audit row) or,
+                // when a document's truth is unknown, left it `PROCESSING` for
+                // recovery; one that created nothing RELEASED it (the still-`NEW`
+                // row deleted with an Info audit row by the production binding,
+                // PRRO_GATE-91d — the same request sent again is a first
+                // request).  The handler therefore does NOT release the row and
+                // does NOT re-audit — it only translates the typed refusal to its
                 // HTTP envelope.
                 FiscalError::ShiftNotOpen { .. } => err(
                     &rid_hex,

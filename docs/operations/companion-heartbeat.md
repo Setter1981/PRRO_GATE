@@ -114,7 +114,8 @@ An `updated_at` in the future (clock set back) counts as fresh.
 | `updated_at` | string | When this file was written. |
 | `rss_bytes` | integer or `null` | Resident memory of the writing process, `null` when not cheaply available. For the tee this is **1C's** process (the tee lives in it). |
 | `host` | object, optional | Where the component runs (section 7). Every field in it is optional and may be `null`. |
-| `counters` | object, string → unsigned integer | Free-form names (section 7). Counts are cumulative since (`pid`, `started_at`): a change of either is a **reset**, not a decrease. Names documented as current values (gauges) are not counts. |
+| `counters` | object, string → unsigned integer | Free-form names (section 7). Counts are cumulative since (`pid`, `started_at`): a change of either is a **reset**, not a decrease — unless `counters_since` says otherwise. Names documented as current values (gauges) are not counts. |
+| `counters_since` | string, optional | `install`: the counts are cumulative since the component was installed — kept across its restarts — and a value lower than the one before means they were reset (counted from zero). Absent: since (`pid`, `started_at`), as above. The gateway forwards it as written (cut at 32 characters) and reads nothing by it; the collector chooses its day rule by it. |
 | `last_errors` | array, ≤ 20 | The newest 20 errors, **oldest first, newest last**. Each: `at` (string), `kind` (string), `text` (string). |
 
 - Timestamps: RFC 3339, UTC, to the second, `Z` suffix — `2026-12-11T10:01:00Z`.
@@ -193,9 +194,17 @@ Counters:
 | `retries` | count | POSTs that repeated an unanswered or still-in-progress command. |
 | `gateway_5xx` | count | Gateway answers with HTTP 5xx. |
 | `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed` | count | Failed writes of the state file, the journal, this file. |
+| `counters_writes_failed` | count | Failed writes of the counters file (below). |
 | `passes` | count | Passes over the spool folder. |
 | `spool_lines_pending` | **gauge** | Complete spool lines not dealt with yet — how far the mirror is behind the tee. |
 | `stopped` | **gauge** | `0` while running, `1` in the last file of a mirror that ended by itself. |
+
+With a heartbeat folder the mirror keeps its counters in its state folder
+(`webcheck-mirror.counters.json`, beside `--state`), loaded at start and rewritten whole (a
+temporary file, then a rename) with every heartbeat and before it, so its counts are since its
+installation and its heartbeat says `"counters_since": "install"`. A missing or unreadable
+counters file is a start from zero, said in the log (the service's daily log; on a console
+`run` only an unreadable file is said, on stderr). The gauges are not carried over.
 
 Error kinds:
 

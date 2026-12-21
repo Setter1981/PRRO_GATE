@@ -4,8 +4,11 @@
 //! per-address rate (429) → free-disk guard (503) → declared size (413) → body read with a cap
 //! and a timeout (413 / 408) → gunzip with a cap (413 / 415 / 400) → JSON + schema (400) →
 //! under the write lock: database cap (evict raw / cases, else 503) → key + secret (401) →
-//! already seen (200, nothing written) → the installation's daily quota (429) → one
-//! transaction. The answer to a gateway is only ever the configured [`Advice`].
+//! a repeat (200, nothing written — a report numbered not above the last accepted one whose
+//! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
+//! the installation's daily quota (429) → one transaction. The answer to a gateway is only
+//! ever the configured [`Advice`]. A refused report is logged with its reason, its number and
+//! the install id's first 8 characters.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,9 +39,10 @@ pub enum Refuse {
     Internal,
 }
 
-impl IntoResponse for Refuse {
-    fn into_response(self) -> Response {
-        let (code, text) = match self {
+impl Refuse {
+    /// The status and the reason, as answered.
+    pub fn status_and_reason(&self) -> (StatusCode, &'static str) {
+        match self {
             Refuse::BadRequest(why) => (StatusCode::BAD_REQUEST, why),
             Refuse::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Refuse::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too large"),
@@ -50,7 +54,50 @@ impl IntoResponse for Refuse {
             Refuse::TooMany => (StatusCode::TOO_MANY_REQUESTS, "later"),
             Refuse::Later => (StatusCode::SERVICE_UNAVAILABLE, "later"),
             Refuse::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
-        };
+        }
+    }
+}
+
+/// What a request was, as far as it had been read when it was refused — for the log line that
+/// says why: a gateway retries a refused report, and one refused for itself is set aside after
+/// three answers, so the reason must be findable here.
+#[derive(Debug, Default)]
+struct Known {
+    /// The install id's first 8 characters.
+    install: Option<String>,
+    seq: Option<u64>,
+    /// The JSON reader's own words, when the body did not read as a report.
+    detail: Option<String>,
+}
+
+fn log_refused_report(r: &Refuse, k: &Known) {
+    let (status, why) = r.status_and_reason();
+    tracing::warn!(
+        status = status.as_u16(),
+        why,
+        seq = k.seq,
+        install = k.install.as_deref().unwrap_or("?"),
+        detail = k.detail.as_deref().unwrap_or(""),
+        "report refused"
+    );
+}
+
+/// The envelope's `install_id` (first 8 characters) and `seq` of a body that is JSON but not a
+/// report this collector reads.
+fn envelope_of(json: &[u8], k: &mut Known) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return;
+    };
+    k.seq = v.get("seq").and_then(serde_json::Value::as_u64);
+    k.install = v
+        .get("install_id")
+        .and_then(serde_json::Value::as_str)
+        .map(crate::names::short_id);
+}
+
+impl IntoResponse for Refuse {
+    fn into_response(self) -> Response {
+        let (code, text) = self.status_and_reason();
         let mut resp = (code, text).into_response();
         if matches!(
             code,
@@ -88,7 +135,8 @@ pub async fn pulse(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    match handle(&st, peer, &headers, body, Kind::Pulse).await {
+    let mut known = Known::default();
+    match handle(&st, peer, &headers, body, Kind::Pulse, &mut known).await {
         Ok(()) => Json(advice(&st)).into_response(),
         Err(r) => r.into_response(),
     }
@@ -100,9 +148,13 @@ pub async fn report(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    match handle(&st, peer, &headers, body, Kind::Report).await {
+    let mut known = Known::default();
+    match handle(&st, peer, &headers, body, Kind::Report, &mut known).await {
         Ok(()) => Json(advice(&st)).into_response(),
-        Err(r) => r.into_response(),
+        Err(r) => {
+            log_refused_report(&r, &known);
+            r.into_response()
+        }
     }
 }
 
@@ -128,6 +180,7 @@ async fn handle(
     headers: &HeaderMap,
     body: Body,
     kind: Kind,
+    known: &mut Known,
 ) -> Result<(), Refuse> {
     let l = &st.cfg.limits;
     if !ip_allowed(st, client_ip(st, peer.map(|c| c.0), headers)) {
@@ -164,12 +217,23 @@ async fn handle(
     };
     let parsed = match kind {
         Kind::Pulse => Parsed::Pulse(parse(&json)?),
-        Kind::Report => Parsed::Report(Box::new(parse(&json)?)),
+        Kind::Report => match serde_json::from_slice::<Report>(&json) {
+            Ok(r) => Parsed::Report(Box::new(r)),
+            Err(e) => {
+                envelope_of(&json, known);
+                known.detail = Some(e.to_string().chars().take(300).collect());
+                return Err(Refuse::BadRequest("bad json"));
+            }
+        },
     };
     let (install_id, schema) = match &parsed {
         Parsed::Pulse(p) => (p.install_id.clone(), p.schema_version),
         Parsed::Report(r) => (r.install_id.clone(), r.schema_version),
     };
+    if let Parsed::Report(r) = &parsed {
+        known.install = Some(crate::names::short_id(&r.install_id));
+        known.seq = Some(r.seq);
+    }
     if !schema_ok(schema) {
         return Err(Refuse::BadRequest("schema version"));
     }
@@ -193,13 +257,25 @@ async fn handle(
         .await
         .map_err(internal)?
         .ok_or(Refuse::Unauthorized)?;
+    let mut arrival = store::Arrival::New;
     if let Parsed::Report(r) = &parsed {
-        if identity == crate::auth::Identity::Known
-            && store::report_seen(&mut tx, &install_id, r.seq)
+        if identity == crate::auth::Identity::Known {
+            let (last_seq, last_period_to) = store::last_report(&mut tx, &install_id)
                 .await
-                .map_err(internal)?
-        {
-            return Ok(()); // a repeat: delivered before, nothing to write
+                .map_err(internal)?;
+            let seen = store::report_seen(&mut tx, &install_id, r.seq)
+                .await
+                .map_err(internal)?;
+            arrival = store::arrival(
+                r.seq,
+                &r.period.to,
+                last_seq,
+                last_period_to.as_deref(),
+                seen,
+            );
+            if arrival == store::Arrival::Repeat {
+                return Ok(()); // a repeat: delivered before, nothing to write
+            }
         }
     }
     if !take_daily_quota(
@@ -221,9 +297,11 @@ async fn handle(
         Parsed::Pulse(p) => store::apply_pulse(&mut tx, p, now)
             .await
             .map_err(internal)?,
-        Parsed::Report(r) => store::apply_report(&mut tx, st, r, &json, wire.len(), now)
-            .await
-            .map_err(internal)?,
+        Parsed::Report(r) => {
+            store::apply_arrived_report(&mut tx, st, r, &json, wire.len(), now, arrival)
+                .await
+                .map_err(internal)?
+        }
     }
     tx.commit().await.map_err(internal)?;
     Ok(())

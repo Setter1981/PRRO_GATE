@@ -49,20 +49,23 @@ jobs:
         # member now carries a fmt leg, no silent blanks. prro-print (receipt layout,
         # slice L) joined with its first commit; prro-release-trust (the self-update's trust
         # check, moved out of prro, slice K1) too; and prro-updater (the update service, K2).
-        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -p prro-release-trust -p prro-updater -- --check
+        # prro_escpos and prro_escpos_daemon were removed 2026-12-20 (output to a device is
+        # the separate print service, print-contract / print-service, both in the list).
+        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -p prro-release-trust -p prro-updater -p print-contract -p print-service -- --check
       - name: cargo clippy (-D warnings, crate-scoped)
         working-directory: rust
         # --features test-support: builds the integration test targets
         # that consume the W2 ReconcileGuard test seam. Production
         # builds never enable this feature.
         run: cargo clippy -p prro --all-targets --no-deps --features test-support --locked -- -D warnings
-      - name: cargo clippy prro_crypto + prro_escpos (-D warnings)
+      - name: cargo clippy prro_crypto (-D warnings)
         working-directory: rust
-        # Lint-debt pass CRY-4 (2026-06-11) zeroed both crates; this gate
-        # keeps them clean. Deliberate allows live at the source (core/mod.rs
-        # explicit-index CT loops; fixture-mirror fields) — do not silence
-        # new lints here, fix or justify them in code.
-        run: cargo clippy -p prro_crypto -p prro_escpos --all-targets --no-deps --locked -- -D warnings
+        # Lint-debt pass CRY-4 (2026-06-11) zeroed prro_crypto (and the then
+        # prro_escpos, removed 2026-12-20); this gate keeps it clean. Deliberate
+        # allows live at the source (core/mod.rs explicit-index CT loops;
+        # fixture-mirror fields) — do not silence new lints here, fix or justify
+        # them in code.
+        run: cargo clippy -p prro_crypto --all-targets --no-deps --locked -- -D warnings
 
       - name: cargo clippy prro-domain + prro-testkit (-D warnings)
         working-directory: rust
@@ -84,11 +87,12 @@ jobs:
         # (2026-07-16), so it joins the required gate now.
         run: cargo clippy -p prro_sidecar --all-targets --no-deps --locked -- -D warnings
 
-      - name: cargo clippy prro_crypto_v2 + maria304_driver + prro_escpos_daemon (-D warnings)
+      - name: cargo clippy prro_crypto_v2 + maria304_driver (-D warnings)
         working-directory: rust
         # Lint-debt pass (2026-07-16): the last three CS-1R R1.3-excluded crates
-        # join the required gate, closing contract §12 (every member×dimension cell
-        # is now filled — no silent clippy blank).
+        # joined the required gate, closing contract §12 (every member×dimension cell
+        # filled — no silent clippy blank). The third, prro_escpos_daemon, was
+        # removed 2026-12-20; the two left are linted here.
         #   * prro_crypto_v2      — CT-sensitive clean-room DSTU-4145 core. Its
         #                           pre-existing findings are GRANDFATHERED via a
         #                           crate-root `#![allow(...)]` block (src/lib.rs):
@@ -99,9 +103,7 @@ jobs:
         #   * maria304_driver     — `too_many_lines` on dispatch_prepare fixed with
         #                           a scoped `#[allow]` (cohesive protocol dispatch)
         #                           + a trailing-comma test-fmt fix.
-        #   * prro_escpos_daemon  — test-only byte-str lint fixed cleanly
-        #                           (&[b'\n'] → b"\n"), behaviour-identical.
-        run: cargo clippy -p prro_crypto_v2 -p maria304_driver -p prro_escpos_daemon --all-targets --no-deps --locked -- -D warnings
+        run: cargo clippy -p prro_crypto_v2 -p maria304_driver --all-targets --no-deps --locked -- -D warnings
 
       - name: cargo clippy prro-print + prro-release-trust (-D warnings)
         working-directory: rust
@@ -117,3 +119,10 @@ jobs:
         # which switch on prro-release-trust's `test-support` (a dev-dependency feature); in the
         # leg above that would change which of the shared crate's cfg-gated code is linted.
         run: cargo clippy -p prro-updater --all-targets --no-deps --locked -- -D warnings
+
+      - name: cargo clippy print-contract + print-service (-D warnings)
+        working-directory: rust
+        # The print service (printing epic, slice P1): the wire contract (serde only) and the
+        # service that puts a job on paper. Neither depends on the gateway. Clean under
+        # `-D warnings --all-targets` from their first commit.
+        run: cargo clippy -p print-contract -p print-service --all-targets --no-deps --locked -- -D warnings

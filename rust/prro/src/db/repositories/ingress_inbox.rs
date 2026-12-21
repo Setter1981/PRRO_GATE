@@ -119,6 +119,20 @@ pub async fn delete_new_by_request_id(
     Ok(res.rows_affected())
 }
 
+/// The tx-bound twin of [`delete_new_by_request_id`], for the release of a refused request's
+/// row recorded in the SAME transaction as its audit row
+/// (`services::write_path::inline::release_refused_request`, PRRO_GATE-91d). **GUARDED
+/// `WHERE status = 'NEW'`:** a `PROCESSING` / `DONE` / `REJECTED` row is never deleted — the
+/// lease (`NEW → PROCESSING`) is taken in the transaction that mints the document, so only a
+/// request that minted nothing can match. Returns whether a row was deleted.
+pub async fn delete_new_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> sqlx::Result<bool> {
+    let res = sqlx::query("DELETE FROM ingress_inbox WHERE request_id = ? AND status = 'NEW'")
+        .bind(&request_id[..])
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 pub async fn insert(pool: &SqlitePool, n: &NewInboxEntry) -> anyhow::Result<InboxInsertOutcome> {
     let n = n.clone();
     with_immediate(pool, move |conn| {

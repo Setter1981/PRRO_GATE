@@ -186,9 +186,17 @@ Counters: `match`, `diverged`, `rehearsed`, `not_mirrored` and `not_mirrored.<CO
 `retries`, `gateway_5xx`; `spool_lines_pending` (complete spool lines not dealt with yet — how far
 behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed`;
 `passes`; `stopped`; while shifts are compared (`--follow`, the service), from the start:
-`shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed`. Every counter is
-the process's own, from `started_at`: a restart starts them over (the gateway sees a new `pid`
-/ `started_at`); a shift compared before a restart is not compared, nor counted, again.
+`shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed`;
+`counters_writes_failed`. The counters count since the installation: they are kept in the state
+folder, `webcheck-mirror.counters.json` beside `--state` — loaded at start, rewritten whole (a
+temporary file, then a rename) with every heartbeat and before it — and the heartbeat says
+`"counters_since": "install"`. So a restart starts nothing over, and what the mirror did after
+its last heartbeat before it stopped (the shift's comparison at the Z, minutes before the PC is
+switched off) is in its first heartbeat of the next start. A missing counters file (the first
+start) or one that cannot be read is a start from zero, said in the service's log («counters
+since installation: …»; on a console `run`, an unreadable one is said on stderr). The current
+values `spool_lines_pending` and `stopped` are not carried over. A shift compared before a
+restart is not compared, nor counted, again.
 
 Why a call diverged or was not mirrored, by counter: `not_mirrored.<CODE>` (the translator's
 code), `diverged.<CODE>` (the gateway's error code of the refused step, e.g.
@@ -334,12 +342,12 @@ cargo build --release      # target\release\prro-webcheck-mirror.exe on Windows
 ```
 
 **Which build is running.** `prro-webcheck-mirror --version` prints
-`prro-webcheck-mirror 0.2.1+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
+`prro-webcheck-mirror 0.2.2+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
 short hash of the git commit it was built from (`.dirty` appended when the package's files
 differed from that commit; `+unknown` when built without git or outside a checkout), and the
-target triple. The heartbeat's `version` carries the same `0.2.1+9ae4cc5e` — the field the
+target triple. The heartbeat's `version` carries the same `0.2.2+9ae4cc5e` — the field the
 gateway forwards to the collector as it is (cut at 64 characters) — and `host.target` the triple;
-the service's first log line ends with `; build 0.2.1+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
+the service's first log line ends with `; build 0.2.2+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
 build time by `build.rs` (plain std, no network; it asks `git` if there is one).
 
 ## Verified / not verified
