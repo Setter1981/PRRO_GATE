@@ -997,3 +997,84 @@ async fn a_refused_end_is_not_closed_over() {
     let stopped = ("DRAINING", "GOING_ONLINE", RMR, Some("REJECTED"), 1);
     assert_held_as_it_was(&g, "5 refused", 0, stopped).await;
 }
+
+// ─── 7. no END minted: the process died after the last content ACK ──────────
+
+/// A TEST-ONLY trigger standing in for the process dying at the END's mint: the mint's
+/// transaction does not commit — exactly what a death before its COMMIT leaves (no END row, no
+/// inbox row, the `lnd` not taken). There is no other point to stop at: between the last content
+/// document's ACK and the mint the drain makes no call to the tax service or the signer.
+const THE_END_MINT_DIES: &str = "CREATE TRIGGER test_the_end_mint_dies \
+     BEFORE INSERT ON fiscal_documents WHEN NEW.doc_type = 'OFFLINE_SESSION_END' \
+     BEGIN SELECT RAISE(ABORT, 'test: the process dies before the END is minted'); END";
+
+/// Every content document of the session `ACK`, the END never minted (the process died before
+/// its mint), the session `DRAINING`, the register `GOING_ONLINE`. Through the real path; only
+/// the death is the trigger above, removed again before anything else runs.
+async fn content_delivered_end_never_minted(g: &Gateway, case: &str) {
+    let pool = g.app.db();
+    offline_session_ready_to_drain(g).await;
+    sqlx::query(THE_END_MINT_DIES).execute(pool).await.unwrap();
+    let died = drain_tick(g).await;
+    assert!(died.is_err(), "fixture: the END's mint did not commit");
+    sqlx::query("DROP TRIGGER test_the_end_mint_dies")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_content_delivered(g).await;
+    let s = snap(g, &format!("{case}, the content's tick")).await;
+    assert_eq!(
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, None, 0),
+        "fixture: every content document ACK, no END"
+    );
+    assert_eq!(g.tax.sends(), END_SEND, "fixture: the content sent, no more");
+}
+
+/// The next tick mints the END the session never got, signs and sends it (its first and only
+/// send) and, the END `ACK`, closes the session by the crash-recovery finalize — the shift's
+/// open delivered (edge 5). The restart changes nothing. (Before `PRRO_GATE-y84` case 7 the
+/// tick closed the session with no END: the tax service kept a session with a BEGIN and no END.)
+#[tokio::test]
+async fn a_session_whose_end_was_never_minted_gets_it_before_it_closes() {
+    let g = gateway().await;
+    content_delivered_end_never_minted(&g, "7a no END").await;
+    let (after_tick, after_restart) = follow(&g, "7a no END").await;
+    assert_eq!(
+        shape(&after_tick),
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1),
+        "the next tick mints, signs and sends the END, then closes"
+    );
+    assert_eq!(
+        (
+            after_tick.completed,
+            after_tick.recovered,
+            after_tick.partial
+        ),
+        (0, 1, 0),
+        "closed by the crash-recovery finalize"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
+}
+
+/// The same, but the link drops at the END's send on that tick: the call is held (`STOP_MODE`,
+/// the END `SENDING`, the shift in manual reconciliation), the session stays `DRAINING`; the
+/// restart changes nothing. The END is sent once.
+#[tokio::test]
+async fn a_session_whose_end_was_never_minted_stays_draining_when_its_send_fails() {
+    let g = gateway().await;
+    content_delivered_end_never_minted(&g, "7b no END, its send fails").await;
+    g.tax.fault_in(0, WireFault::TransportNotRecorded);
+    let (after_tick, after_restart) = follow(&g, "7b no END, its send fails").await;
+    assert_eq!(
+        shape(&after_tick),
+        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+        "the call held, the session open"
+    );
+    assert_eq!(
+        (after_tick.recovered, after_tick.partial, after_tick.halted),
+        (0, 1, 1),
+        "no finalize: PARTIAL and the stop's row"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
+}
