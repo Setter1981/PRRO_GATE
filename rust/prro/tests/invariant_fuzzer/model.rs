@@ -330,6 +330,11 @@ pub struct RefModel {
     /// SHIFT_OPEN is then refused before anything is minted.
     pub cashier_busy_elsewhere: bool,
 
+    /// PRRO_GATE-91b — the register's time axis: the clock, the stamps the offline / shift
+    /// limits are computed from, the emergency regime and the crossings it recorded
+    /// (`time_model`). The write path's time gate is predicted from it (`judge_time`).
+    pub time: crate::time_model::TimeModel,
+
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
     /// `sync_fence_active`) scopes its SQL to THIS fn: with two FNs on one database an unscoped
@@ -538,10 +543,150 @@ impl RefModel {
         self
     }
 
+    /// PRRO_GATE-91b — the case's emergency regime (the twin of `FuzzCtx::set_lifted`).
+    pub fn with_lifted(mut self, lifted: crate::time_model::Lifted) -> Self {
+        self.time.lifted = lifted;
+        self
+    }
+
+    /// PRRO_GATE-91b — the write path's pre-mint lane for a request of document `doc`, from the
+    /// offline close reserve on (`inline::run_staged`: the automatic entry — off in the fuzzer —,
+    /// the close reserve, then the time limits): `Some(code)` when the time limits refuse it.
+    ///
+    /// - only the documents a passed limit stops reach the gate
+    ///   (`time_model::refused_past_a_limit`, the model's own table);
+    /// - the close reserve refuses first, with its own code — not the time gate's;
+    /// - an ONLINE register is judged by the 24 h limit only (Law 265/95 art. 5: the 36 h and
+    ///   168 h limits are on offline work);
+    /// - the shift, then the session, then the month (`time_model::verdict`); a lifted limit
+    ///   never refuses;
+    /// - admitted past a LIFTED limit, the crossing is recorded once (per session / per Kyiv
+    ///   month) — with the budgets the gate judged, so an ONLINE register records none.
+    ///
+    /// The refusal is kept in `time.refusal` for the harness, which holds production's answer to
+    /// it.
+    pub fn judge_time(&mut self, doc: DocType) -> Option<&'static str> {
+        use crate::time_model::{
+            kyiv_month_key, verdict, Crossing, MONTH_LIMIT_SECONDS, SESSION_LIMIT_SECONDS,
+        };
+        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses() {
+            return None;
+        }
+        let shift = self.time.shift_seconds();
+        let (session, month) = if self.mode == NodeMode::Online {
+            (None, None)
+        } else {
+            (
+                self.time.session_seconds(self.session),
+                Some(
+                    self.time
+                        .month_seconds(&self.docs, &self.offline_origin_lnds),
+                ),
+            )
+        };
+        if let Some(code) = verdict(shift, session, month, self.time.lifted) {
+            self.time.refusal = Some(code);
+            return Some(code);
+        }
+        if self.time.lifted.session_36h && session.is_some_and(|s| s >= SESSION_LIMIT_SECONDS) {
+            let open = self.time.sessions.len().saturating_sub(1);
+            self.time.crossings.insert(Crossing::Session(open));
+        }
+        if self.time.lifted.month_168h && month.is_some_and(|s| s >= MONTH_LIMIT_SECONDS) {
+            let key = kyiv_month_key(self.time.now);
+            self.time.crossings.insert(Crossing::Month(key));
+        }
+        None
+    }
+
+    /// Would the time limits refuse a request of `doc` now? [`Self::judge_time`] on a copy:
+    /// nothing recorded.
+    pub fn time_would_refuse(&self, doc: DocType) -> Option<&'static str> {
+        self.clone().judge_time(doc)
+    }
+
+    /// Would the time limits refuse `op`'s request now (see [`Self::time_would_refuse`])?
+    pub fn time_refusal_for(&self, op: &Op) -> Option<&'static str> {
+        self.time_judged_doc(op)
+            .and_then(|doc| self.time_would_refuse(doc))
+    }
+
+    /// The offline close reserve's refusal of an ordinary document (`inline::
+    /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z, an
+    /// OPEN session, and too few free codes ([`Self::offline_close_reserve_held`]).
+    fn close_reserve_refuses(&self) -> bool {
+        matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline)
+            && matches!(
+                self.shift_state,
+                ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+            )
+            && self.session == Some(OfflineSessionState::Open)
+            && self.offline_close_reserve_held()
+    }
+
+    /// The document an op's request brings to the time gate, the gates before it passed
+    /// (`None`: it reaches no time gate, or an earlier refusal the model predicts stops it). The
+    /// ops whose interpreter arm forces a state first (`SellWithClosedShift`,
+    /// `OfflineSellDuringGoingOnline`) judge in their own arms, after the force.
+    fn time_judged_doc(&self, op: &Op) -> Option<DocType> {
+        use crate::op::Stage;
+        match op {
+            Op::OnlineSell(_)
+            | Op::OfflineSell
+            | Op::Crash(Stage::Send | Stage::Kvt1)
+            | Op::CrashSend(_) => Some(DocType::Sell),
+            Op::OnlineReturn(_) | Op::OfflineReturn => Some(DocType::Return),
+            // The service cash and cash advance arms send a request only on the node mode of
+            // their lane (the interpreter refuses them otherwise, before the write path).
+            Op::OnlineServiceIn(_) if self.mode == NodeMode::Online => Some(DocType::ServiceIn),
+            Op::OfflineServiceIn if self.mode == NodeMode::Offline => Some(DocType::ServiceIn),
+            Op::OnlineServiceOut(_) if self.mode == NodeMode::Online => Some(DocType::ServiceOut),
+            Op::OfflineServiceOut if self.mode == NodeMode::Offline => Some(DocType::ServiceOut),
+            Op::OnlineEpz(_) if self.mode == NodeMode::Online => Some(DocType::CashAdvanceEpz),
+            Op::OfflineEpz if self.mode == NodeMode::Offline => Some(DocType::CashAdvanceEpz),
+            // The interpreter refuses the probe off-line, the conversion refuses the violations —
+            // both before the write path.
+            Op::L5Probe(L5Kind::Valid) if self.mode == NodeMode::Online => Some(DocType::Sell),
+            Op::PaidSell(_) if paid_refusal(op, self.drawer_as_read()).is_none() => {
+                Some(DocType::Sell)
+            }
+            Op::PaidReturn(_) if paid_refusal(op, self.drawer_as_read()).is_none() => {
+                Some(DocType::Return)
+            }
+            Op::DuplicateIdemKey => self.time.replay_doc,
+            _ => None,
+        }
+    }
+
+    /// PRRO_GATE-91b — what the automatic Z does on this register now, as the op the write path
+    /// then runs (`write_path::auto_z`): `None` — not due (no closable shift — OPENED /
+    /// OPENED_LOCAL_PENDING_DRAIN —, or the shift under 24 h: a shift with no SHIFT_OPEN document
+    /// has no age); due — the shift's Z, dispatched by the node's mode like every request
+    /// (`inline::run`). `Some(None)`: due on a node in another mode, which the model does not
+    /// predict.
+    pub fn auto_z_equivalent(&self) -> Option<Option<Op>> {
+        if !matches!(
+            self.shift_state,
+            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+        ) {
+            return None;
+        }
+        let age = self.time.shift_seconds()?;
+        if age < crate::time_model::SHIFT_LIMIT_SECONDS {
+            return None;
+        }
+        Some(match self.mode {
+            NodeMode::Online => Some(Op::OnlineZReport(DpsScript::ack_path())),
+            NodeMode::Offline => Some(Op::OfflineZReport),
+            _ => None,
+        })
+    }
+
     /// Fixture: an ONLINE node with an open shift, no offline session, genesis
     /// seed, lnd counting from 1.
     pub fn new_online_open_shift() -> Self {
         Self {
+            time: crate::time_model::TimeModel::online(),
             seed: None,
             next_lnd: 1,
             shift_state: ShiftState::Opened,
@@ -576,6 +721,7 @@ impl RefModel {
     /// Fixture: ONLINE node with no open shift.
     pub fn new_online_closed_shift() -> Self {
         Self {
+            time: crate::time_model::TimeModel::online(),
             seed: None,
             next_lnd: 1,
             shift_state: ShiftState::Closed,
@@ -612,6 +758,7 @@ impl RefModel {
     /// fixture, spec §5 — there is no `go_offline` op).
     pub fn new_offline_open_shift(codes: i64) -> Self {
         Self {
+            time: crate::time_model::TimeModel::offline_fixture(),
             seed: None,
             next_lnd: 1,
             shift_state: ShiftState::Opened,
@@ -646,6 +793,7 @@ impl RefModel {
     /// Fixture: OFFLINE node with no open shift and an OPEN offline session.
     pub fn new_offline_closed_shift(codes: i64) -> Self {
         Self {
+            time: crate::time_model::TimeModel::offline_fixture(),
             seed: None,
             next_lnd: 1,
             shift_state: ShiftState::Closed,
@@ -863,7 +1011,26 @@ impl RefModel {
 
     /// Apply one op, mutating the model and returning the predicted outcome.
     pub fn apply(&mut self, op: &Op) -> ExpectedOutcome {
+        // PRRO_GATE-91b — a request past a time limit is refused row-less before anything is
+        // minted (`inline::enforce_time_budgets`, in the pre-mint lane after the close reserve).
+        self.time.refusal = None;
+        if let Some(doc) = self.time_judged_doc(op) {
+            if self.judge_time(doc).is_some() {
+                return ExpectedOutcome::NoMutation;
+            }
+        }
         match op {
+            // The clock moves; nothing reaches the gateway.
+            Op::AdvanceClock(seconds) => {
+                self.time.advance(*seconds);
+                ExpectedOutcome::NoMutation
+            }
+            // The automatic Z (`App::auto_z_close_over_limit_for_fn`): the shift's Z when due.
+            Op::AutoZTick => match self.auto_z_equivalent() {
+                None => ExpectedOutcome::NoMutation,
+                Some(Some(z)) => self.apply(&z),
+                Some(None) => ExpectedOutcome::Fault,
+            },
             // T=112 replenish — no doc, no lnd; the seed and the code pool move (bd hpc).
             Op::Replenish(leaf) => self.apply_replenish(*leaf),
             // A "sell" outcome is determined by the NODE MODE, not the op name —
@@ -985,10 +1152,16 @@ impl RefModel {
                 if !matches!(self.mode, NodeMode::StopMode | NodeMode::Blocked) {
                     self.mode = NodeMode::GoingOnline;
                 }
+                // The sale then meets the time gate on the forced mode (before the dispatcher's
+                // refusal) — judged for the refusal code and the crossings it records.
+                self.judge_time(DocType::Sell);
                 ExpectedOutcome::NoMutation
             }
             Op::SellWithClosedShift => {
                 self.shift_state = ShiftState::Closed;
+                // The time gate runs before the shift guard: judged on the closed shift (its
+                // SHIFT_OPEN still anchors `node_state.current_shift_id`).
+                self.judge_time(DocType::Sell);
                 ExpectedOutcome::NoMutation
             }
             // A true replay (re-runs an already-DONE row) — no fiscal mutation.
@@ -1451,6 +1624,11 @@ impl RefModel {
     /// nondeterministic crash recoveries (wire-reached `Crashed`, MAC-recovery)
     /// stay `Fault`; this is the ONE narrow predictable slice (spec §9 / U2/O2).
     pub fn predict_crash_completed_sell(&mut self) -> ExpectedOutcome {
+        // PRRO_GATE-91b — the completed sell passed the time gate first.
+        self.time.refusal = None;
+        if self.judge_time(DocType::Sell).is_some() {
+            return ExpectedOutcome::NoMutation;
+        }
         self.apply_sell(&DpsScript(Vec::new()), false)
     }
 
@@ -2837,10 +3015,12 @@ impl RefModel {
             })
             .collect();
 
-        // offline session + codes ← real.
+        // offline session + codes ← real.  PRRO_GATE-91b: on the fuzzer's fixed clock two
+        // sessions opened with no time between them carry the SAME `opened_at` — the newest is
+        // the one inserted last (`rowid`).
         self.session = sqlx::query_scalar::<_, prro::db::types::DbOfflineSessionState>(
             "SELECT state FROM offline_sessions WHERE fiscal_number = ? \
-             ORDER BY opened_at DESC LIMIT 1",
+             ORDER BY opened_at DESC, rowid DESC LIMIT 1",
         )
         .bind(&self.fn_id)
         .fetch_optional(pool)
