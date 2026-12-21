@@ -1510,7 +1510,9 @@ pub async fn all_clear_settle(
                 .unwrap_or(0);
             drain_due.insert(f.clone(), sim + wait);
         }
-        HeldProbeLoopForTesting::default().tick(app, reg, &fns).await;
+        HeldProbeLoopForTesting::default()
+            .tick(app, reg, &fns)
+            .await;
         convergence_tick_for_testing(app, reg, &fns).await;
     };
     AllClear {
@@ -1525,7 +1527,11 @@ pub fn model_shift_open(shift: prro::db::models::enums::ShiftState) -> bool {
     use prro::db::models::enums::ShiftState as S;
     matches!(
         shift,
-        S::Opening | S::OpenedLocalPendingDrain | S::Opened | S::ClosingLocalPendingDrain | S::Closing
+        S::Opening
+            | S::OpenedLocalPendingDrain
+            | S::Opened
+            | S::ClosingLocalPendingDrain
+            | S::Closing
     )
 }
 
@@ -1580,8 +1586,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
                 if r.armed_unresolved_send {
                     r.causes.push(Cause::ForkAfterUnresolvedSend);
                 }
-                r.history
-                    .push(format!("all-clear settle: the service refused {refused} send(s) -12"));
+                r.history.push(format!(
+                    "all-clear settle: the service refused {refused} send(s) -12"
+                ));
             });
         }
     }
@@ -1686,7 +1693,11 @@ mod directed {
                 &Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::Took)),
             )
             .await;
-            assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode, "fixture: held");
+            assert_eq!(
+                ctx.read_node_mode().await,
+                NodeMode::StopMode,
+                "fixture: held"
+            );
             assert!(working(&ctx).await.is_err(), "fixture: not working");
             let settle = settle_one(&ctx).await;
             assert!(settle.reached, "{settle:?}: {:?}", working(&ctx).await);
@@ -1709,7 +1720,11 @@ mod directed {
                 &Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
             )
             .await;
-            assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode, "fixture: held");
+            assert_eq!(
+                ctx.read_node_mode().await,
+                NodeMode::StopMode,
+                "fixture: held"
+            );
             let sends = ctx.send_calls();
             let settle = settle_one(&ctx).await;
             assert!(settle.reached, "{settle:?}: {:?}", working(&ctx).await);
@@ -1726,8 +1741,15 @@ mod directed {
         rt().block_on(async {
             let mut ctx = FuzzCtx::new_offline_open_shift(3).await;
             let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
-            assert_eq!(ctx.read_node_mode().await, NodeMode::Offline, "fixture: offline");
-            assert!(ctx.undrained_offline_backlog().await > 0, "fixture: a backlog");
+            assert_eq!(
+                ctx.read_node_mode().await,
+                NodeMode::Offline,
+                "fixture: offline"
+            );
+            assert!(
+                ctx.undrained_offline_backlog().await > 0,
+                "fixture: a backlog"
+            );
             let settle = settle_one(&ctx).await;
             assert!(settle.reached, "{settle:?}: {:?}", working(&ctx).await);
             assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
@@ -1750,7 +1772,11 @@ mod directed {
                 &Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
             )
             .await;
-            assert_eq!(ctx.read_ledger().await.get(&1), Some(&DocState::Sent), "fixture");
+            assert_eq!(
+                ctx.read_ledger().await.get(&1),
+                Some(&DocState::Sent),
+                "fixture"
+            );
             assert_eq!(ctx.read_node_mode().await, NodeMode::Online, "fixture");
             let settle = settle_one(&ctx).await;
             assert!(settle.reached, "{settle:?}: {:?}", working(&ctx).await);
@@ -1781,7 +1807,10 @@ mod directed {
     fn the_table_classifies_by_the_step_and_its_leaves() {
         let rec = RegRecord::default();
         let lost = Leaf::Lost(PeerTruth::NotTook);
-        assert_eq!(classify(Kind::OnlineDoc, &[Leaf::Reject], &rec), (Class::Never, 2));
+        assert_eq!(
+            classify(Kind::OnlineDoc, &[Leaf::Reject], &rec),
+            (Class::Never, 2)
+        );
         assert_eq!(classify(Kind::OnlineDoc, &[lost], &rec), (Class::Heals, 3));
         assert_eq!(
             classify(Kind::OnlineDoc, &[Leaf::Ack, Leaf::NotFound], &rec),
@@ -1795,7 +1824,10 @@ mod directed {
             classify(Kind::Delivery, &[Leaf::Ack, Leaf::Ack, Leaf::Reject], &rec),
             (Class::Person(Cause::DeliveryRefused), 11)
         );
-        assert_eq!(classify(Kind::Delivery, &[Leaf::Internal], &rec), (Class::Heals, 15));
+        assert_eq!(
+            classify(Kind::Delivery, &[Leaf::Internal], &rec),
+            (Class::Heals, 15)
+        );
         assert_eq!(classify(Kind::Reboot, &[], &rec), (Class::Never, 17));
         let crashed = RegRecord {
             crashed_or_lost: true,
