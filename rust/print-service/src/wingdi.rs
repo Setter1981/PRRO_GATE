@@ -542,6 +542,7 @@ fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
                 }
             }
             Cmd::Rect { x, y, w, h } => {
+                let w = &(*w - 1);
                 // SAFETY: `dc` is live; BLACKNESS fills the rectangle without a brush.
                 let ok =
                     unsafe { PatBlt(dc, *x as i32, *y as i32, *w as i32, *h as i32, BLACKNESS) };
