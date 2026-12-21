@@ -2517,8 +2517,9 @@ fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing:
 ///     session there is no offline shift to protect and no BEGIN to reserve for;
 ///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
 ///
-/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sent, Kvt1, Kvt2, Ack}`
-/// (the ISSUED set — the code is already consumed).  EVERYTHING else — `None`
+/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sending, Sent, Kvt1, Kvt2, Ack}`
+/// (the ISSUED set — the code is already consumed; `Sending`: a BEGIN held under an interrupted
+/// drain, bd `PRRO_GATE-e69` step 3).  EVERYTHING else — `None`
 /// AND terminal-FAILED (Aborted/Rejected/Cancelled/RMR, which
 /// `ensure_offline_session_begin` RE-mints) — counts as MISSING, so its code is
 /// reserved (residual-hole #1).  This mirrors that helper's admit set verbatim.
@@ -2605,13 +2606,16 @@ async fn enforce_offline_close_reserve(
         return Ok(());
     };
 
-    // BEGIN "present" iff it rests in the ISSUED set (code already consumed).
-    // None + terminal-FAILED both count as MISSING (residual-hole #1): the BEGIN
-    // seam re-mints those, so their code must be reserved.
+    // BEGIN "present" iff it rests in the ISSUED set (code already consumed) — `SENDING`
+    // included: the drain moves an issued BEGIN `OFFLINE_LOCAL_ACK → SENDING`, and a BEGIN held
+    // there under an interrupted drain (bd `PRRO_GATE-e69` step 3, review round R4) must not be
+    // reserved a second time. None + terminal-FAILED both count as MISSING (residual-hole #1):
+    // the BEGIN seam re-mints those, so their code must be reserved.
     let begin_present = matches!(
         begin_state,
         Some(
             DocState::OfflineLocalAck
+                | DocState::Sending
                 | DocState::Sent
                 | DocState::Kvt1
                 | DocState::Kvt2

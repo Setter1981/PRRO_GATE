@@ -103,15 +103,6 @@ pub fn on_advance(state: &mut BackoffState, now: Instant) {
     state.next_eligible = now;
 }
 
-/// bd `PRRO_GATE-e69` step 3 — forget `fn_id`'s back-off: its next drain tick is eligible at
-/// once (as for a register never held). Called by the supervisor when it interrupts the drain:
-/// the interrupt starts a new stretch, and the holds of the old one must not keep the drain
-/// waiting (up to 30 minutes, every sale refused `NODE_GOING_ONLINE`) after the return-online
-/// probe brings the register back.
-pub fn forget(backoff_map: &mut HashMap<String, BackoffState>, fn_id: &str) {
-    backoff_map.remove(fn_id);
-}
-
 /// **REC-2 backoff lookup**: returns `Some(until)` if `fn_id` is
 /// currently within its backoff window (caller skips drain тіку);
 /// `None` if fresh entry OR window has elapsed (caller runs drain).

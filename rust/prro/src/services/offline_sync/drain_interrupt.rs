@@ -36,6 +36,12 @@
 //!   drain (`held_resolution::is_drain_hold`, whose live session is `OPEN` or `DRAINING`: an
 //!   offline document rests `SENDING` under an `OPEN` session only after an interrupt) and not
 //!   one boot restored around a lost `node_state` row (NC-03);
+//! * I6 `HOLD_NEEDS_A_PERSON` (review round R1) — the tax service has never answered about THIS
+//!   hold with a verdict for a person: a foreign tip or an unreadable answer (the resolver's
+//!   `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its bytes (the resend's
+//!   `HELD_RESEND_RESULT` row, verdict `Refused`) — `held_resolution::hold_needs_a_person`.
+//!   Such an answer is final for the hold: the register stays stopped for a person. "The
+//!   attempts are spent" is not such a verdict (nothing was refused);
 //! * I5 `MODE` — the node is `GOING_ONLINE`, or `STOP_MODE` WITH such a hold (a stop without one
 //!   has another cause — 50 holds, a sent document the tax service does not know, boot — and is
 //!   not touched).
@@ -55,20 +61,29 @@
 //!   tick held because the `lastChk` of a `SENT` / `KVT1` head could not be asked
 //!   (`DrainSummary::held_because_lastchk_not_asked`; a transport-level no-answer, NOT an answer
 //!   that does not show the document yet) — cause [`Cause::LastChkUnreachable`], under the App
-//!   reconcile mutex (`App::interrupt_drain`), and then that register's drain back-off is
-//!   cleared (the interrupt starts a new stretch);
+//!   reconcile mutex AND the register's write lease, in that order (`App::interrupt_drain`). The
+//!   drain's back-off is NOT cleared: the supervisor's return-online probe tick leaves a register
+//!   alone while its scheduled drain is not due (review round R3), so a half-open link cycles at
+//!   the drain back-off's pace and the register sells offline between the cycles;
 //! * the supervisor's held-probe tick, when the resolver's pass reports that the `lastChk` of a
 //!   resting hold could not be asked (`HeldResolution::last_chk_not_asked`) — cause
 //!   [`Cause::HeldLastChkUnreachable`], under the register's write lease.
+//!
+//! Every caller of [`interrupt`] holds the register's write lease (review round R2): the
+//! offline gates of a sale (the close's code reserve, the 36-hour limit) run before its
+//! acquire, under the lease, and rely on nothing moving the register INTO `OFFLINE` meanwhile.
 //!
 //! An operator's own drain and `prro admin check-held` do not interrupt: a person is there.
 //! [`restore_stop`] is called where the classic stop is needed: by the resolver's pass when
 //! `lastChk` was answered (before slice E2's logic, unchanged after it), by the operator's
 //! «Передати ще раз» and rulings before they run (`operator_actions`), and by boot before its
-//! per-register loop (boot only ever sees the classic stop). A sale cannot interleave badly: under
-//! `GOING_ONLINE` and `STOP_MODE` every sale is refused, the resolver's and the operator's calls
-//! run under the register's write lease (which every sale takes), and each move is one
-//! `BEGIN IMMEDIATE` with a CAS on the mode it read.
+//! per-register loop (boot only ever sees the classic stop) — after it has settled, while the
+//! register is still `OFFLINE`, the documents not issued yet of a sale the process died in the
+//! middle of (`boot_phase::settle_unissued_before_stop`, review round R6). A sale cannot
+//! interleave badly: every interrupt runs under the register's write lease (which every sale
+//! holds from its first gate to its last write), and each move is one `BEGIN IMMEDIATE` with a
+//! CAS on the mode it read; boot's `restore_stop` moves towards `STOP_MODE`, which a sale's
+//! acquire refuses in its own transaction.
 //!
 //! While a hold rests under the interrupt, the register issues offline: the three fence checks of
 //! offline issuance (and the session BEGIN's own "issued?" check) let through exactly the case of
@@ -91,7 +106,9 @@ use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbOfflineSessionId, DbOfflineSessionState};
 use crate::services::offline_sync::backlog_drain::session_end_request_id;
 use crate::services::reconciliation::delivery_resume::manual_reconciliation;
-use crate::services::reconciliation::held_resolution::{is_drain_hold, NC03_RESTORED_EVENT};
+use crate::services::reconciliation::held_resolution::{
+    hold_needs_a_person, is_drain_hold, NC03_RESTORED_EVENT,
+};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 
 /// The Warning row of an interrupt (entity `node_state`, the register).
@@ -131,6 +148,8 @@ pub enum NotInterrupted {
     ReservationNotADrainHold,
     /// I4 — the hold is one boot restored around a lost `node_state` row (NC-03).
     RestoredHold,
+    /// I6 — the tax service has answered about this hold with a verdict for a person.
+    HoldNeedsAPerson,
     /// I5 — the node's mode allows no interrupt.
     Mode { mode: String },
 }
@@ -144,6 +163,7 @@ impl NotInterrupted {
             Self::ManualReconciliation => "MANUAL_RECONCILIATION",
             Self::ReservationNotADrainHold => "RESERVATION_NOT_A_DRAIN_HOLD",
             Self::RestoredHold => "RESTORED_HOLD",
+            Self::HoldNeedsAPerson => "HOLD_NEEDS_A_PERSON",
             Self::Mode { .. } => "MODE",
         }
     }
@@ -285,6 +305,11 @@ pub async fn interrupt(
                 .await?;
                 if restored {
                     return Ok(Err(NotInterrupted::RestoredHold));
+                }
+                // I6 — the tax service has not answered about this hold with a verdict for a
+                // person (review round R1): such an answer is final for the hold.
+                if hold_needs_a_person(tx, reservation_id).await? {
+                    return Ok(Err(NotInterrupted::HoldNeedsAPerson));
                 }
                 Some((reservation_id, document))
             } else {

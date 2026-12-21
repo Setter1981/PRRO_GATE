@@ -1588,15 +1588,13 @@ async fn drain_tick(
 }
 
 /// bd `PRRO_GATE-e69` step 3 — one of the supervisor's loops interrupts a drain
-/// (`App::interrupt_drain`, under that loop's lock); on an interrupt the register's drain
-/// back-off is cleared (`App::forget_drain_backoff`): the interrupt starts a new stretch, and once
-/// the return-online probe brings the register back its first scheduled drain tick runs at once.
-/// A refused condition changes nothing and is logged by its name; a fault is logged, never
-/// propagated (the loops' F1 contract).
+/// (`App::interrupt_drain`, under the register's write lease). The drain's back-off is left as
+/// it is (review round R3): the return-online probe tick waits for it ([`probe_tick`]). A refused
+/// condition changes nothing and is logged by its name; a fault is logged, never propagated (the
+/// loops' F1 contract).
 async fn interrupt_after_tick(app: &App, fn_id: &str, cause: DrainInterruptCause) {
     match app.interrupt_drain(fn_id, cause).await {
         Ok(Ok(interrupted)) => {
-            app.forget_drain_backoff(fn_id).await;
             tracing::warn!(
                 target: "prro::runtime::supervisor",
                 fiscal_number = fn_id,
@@ -2541,6 +2539,14 @@ async fn probe_tick(
         let Some(b) = registry.get(fn_id) else {
             continue;
         };
+        // bd `PRRO_GATE-e69` step 3, review round R3 — a register whose scheduled drain is not
+        // due (its back-off window is open) is neither asked nor moved: leaving `OFFLINE`, where
+        // it sells, for `GOING_ONLINE`, where it does not, is of no use before the drain may run.
+        // So after an interrupted drain the cycles of a half-open link follow the drain's own
+        // back-off, and the register sells offline in between.
+        if !app.drain_due(fn_id).await {
+            continue;
+        }
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
