@@ -4005,15 +4005,17 @@ async fn commit_finalize_envelope(
         })
     })
     .await
-    .map_err(|source| match source.downcast::<DetachedShiftNotClosable>() {
-        // A detached shift the finalize cannot close: structural drift, the same class of
-        // answer as an unexpected state of the current shift; nothing was changed.
-        Ok(refused) => BootError::Internal(refused.0),
-        Err(source) => BootError::ReconciliationFailed {
-            fiscal_number: fiscal_number.to_string(),
-            source,
+    .map_err(
+        |source| match source.downcast::<DetachedShiftNotClosable>() {
+            // A detached shift the finalize cannot close: structural drift, the same class of
+            // answer as an unexpected state of the current shift; nothing was changed.
+            Ok(refused) => BootError::Internal(refused.0),
+            Err(source) => BootError::ReconciliationFailed {
+                fiscal_number: fiscal_number.to_string(),
+                source,
+            },
         },
-    })?;
+    )?;
     // (4) Mark summary finalized AFTER envelope commits.  The typed
     // `mark_finalized()` guard re-runs `finalize_eligibility()` and
     // would Err if anything changed mid-envelope — but we already
@@ -5112,5 +5114,572 @@ mod w12_control_surface_tests {
                 }
             }
         }
+    }
+}
+
+// ─── Design "a new shift during a long outage", slice 3: detached shifts ─────
+//
+// CRAFTED ledgers (rows inserted by hand, the private seams called directly) for what the write
+// path cannot reach once the drain's guard and the escalation hold: a finalize over a detached
+// shift it may not close, the escalation's early returns and its atomicity across the shift
+// boundary. The flows through the real write path: `tests/shift_detached_drain.rs`.
+
+#[cfg(test)]
+mod detached_shift_tests {
+    use super::*;
+    use crate::db::models::ids::OfflineSessionId;
+    use crate::db::repositories::node_state::NodeStateRow;
+    use crate::db::types::{DbOfflineSessionId, DbShiftId};
+
+    const FN: &str = "1234567891";
+    const EV: &str = "TEST_ESCALATE_MANUAL";
+    const EV_NO: &str = "TEST_ESCALATE_NO_SHIFT";
+
+    async fn fresh_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = crate::db::open_pool(&dir.path().join("detached.db"))
+            .await
+            .expect("open_pool runs migrations");
+        sqlx::query(
+            "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+             VALUES (?, '12345678', 'test')",
+        )
+        .bind(FN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (dir, pool)
+    }
+
+    /// A shift row of FN in `state`, its stored cash `cash_kop` (the opening while not closed).
+    async fn seed_shift(pool: &sqlx::SqlitePool, state: &str, cash_kop: i64) -> ShiftId {
+        let shift_id = ShiftId::new();
+        sqlx::query(
+            "INSERT INTO shifts(shift_id, fiscal_number, serial, state, \
+                open_mode, cash_balance_kop, opened_by_cashier_id) \
+             VALUES (?, ?, 1, ?, 'OFFLINE', ?, 'test-cashier')",
+        )
+        .bind(DbShiftId(shift_id))
+        .bind(FN)
+        .bind(state)
+        .bind(cash_kop)
+        .execute(pool)
+        .await
+        .unwrap();
+        shift_id
+    }
+
+    async fn seed_node(
+        pool: &sqlx::SqlitePool,
+        mode: &str,
+        shift_state: &str,
+        current: Option<ShiftId>,
+    ) -> NodeStateRow {
+        sqlx::query(
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, current_shift_id, next_lnd) \
+             VALUES (?, ?, ?, ?, 100)",
+        )
+        .bind(FN)
+        .bind(mode)
+        .bind(shift_state)
+        .bind(current.map(DbShiftId))
+        .execute(pool)
+        .await
+        .unwrap();
+        node(pool).await
+    }
+
+    async fn node(pool: &sqlx::SqlitePool) -> NodeStateRow {
+        node_state::get(pool, FN).await.unwrap().unwrap()
+    }
+
+    async fn seed_session(pool: &sqlx::SqlitePool) -> OfflineSessionId {
+        let session_id = OfflineSessionId::new();
+        sqlx::query(
+            "INSERT INTO offline_sessions(offline_session_id, fiscal_number, state, opened_at, \
+                drained_at) \
+             VALUES (?, ?, 'DRAINING', '2026-12-21T00:00:00Z', '2026-12-21T00:00:01Z')",
+        )
+        .bind(DbOfflineSessionId(session_id))
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+        session_id
+    }
+
+    /// A closing document (`doc_type`) of `shift` in `state`, outside any offline session.
+    async fn seed_closing_doc(
+        pool: &sqlx::SqlitePool,
+        lnd: i64,
+        shift: ShiftId,
+        doc_type: &str,
+        state: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
+                state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+                payload_json, payload_sha256_canonical, shift_id) \
+             VALUES (?, ?, ?, ?, ?, ?, 'b1', 't1', 'OFFLINE', '2026-12-21T00:00:00Z', '{}', ?, ?)",
+        )
+        .bind(DocumentId::new().as_bytes().to_vec())
+        .bind(DocumentId::new().as_bytes().to_vec())
+        .bind(FN)
+        .bind(lnd)
+        .bind(doc_type)
+        .bind(state)
+        .bind(vec![0u8; 32])
+        .bind(DbShiftId(shift))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn shift_state(pool: &sqlx::SqlitePool, id: ShiftId) -> String {
+        sqlx::query_scalar("SELECT state FROM shifts WHERE shift_id = ?")
+            .bind(DbShiftId(id))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn session_state(pool: &sqlx::SqlitePool, id: OfflineSessionId) -> String {
+        sqlx::query_scalar("SELECT state FROM offline_sessions WHERE offline_session_id = ?")
+            .bind(DbOfflineSessionId(id))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Every audit row: `(event_type, entity_id)`, oldest first.
+    async fn audit(pool: &sqlx::SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT event_type, entity_id FROM audit_log ORDER BY audit_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn payload_of(pool: &sqlx::SqlitePool, event: &str) -> serde_json::Value {
+        let raw: String = sqlx::query_scalar(
+            // ordering-justified: `audit_id` is the AUTOINCREMENT primary key — a total order.
+            "SELECT event_payload_json FROM audit_log WHERE event_type = ? \
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn hex(id: ShiftId) -> String {
+        hex_lower(id.as_bytes())
+    }
+
+    fn acked(n: usize) -> DrainSummary {
+        let mut summary = DrainSummary::new(FN.to_string(), n);
+        for i in 0..n {
+            summary.record_doc_advanced(
+                &W12ConfirmOutcome::Acked {
+                    server_fiscal_no: format!("DPS-{i}"),
+                },
+                false,
+            );
+        }
+        summary
+    }
+
+    async fn escalate(pool: &sqlx::SqlitePool) -> Result<EscalationOutcome, BootError> {
+        let ns = node(pool).await;
+        escalate_fn_to_manual_recon(
+            pool,
+            FN,
+            &ns,
+            DocumentId::from_bytes([0x42; 16]),
+            "test_class",
+            3,
+            EV,
+            EV_NO,
+        )
+        .await
+    }
+
+    // ── the finalize ──
+
+    /// A register GOING_ONLINE with a draining session; the current shift 2
+    /// `OPENED_LOCAL_PENDING_DRAIN`; a detached shift 1 in `detached_state` whose closing
+    /// documents are `closing` (`(doc_type, state)`).
+    async fn finalize_fixture(
+        pool: &sqlx::SqlitePool,
+        detached_state: &str,
+        closing: &[(&str, &str)],
+    ) -> (NodeStateRow, OfflineSessionId, ShiftId, ShiftId) {
+        let first = seed_shift(pool, detached_state, 700).await;
+        for (i, (doc_type, state)) in closing.iter().enumerate() {
+            seed_closing_doc(pool, 10 + i as i64, first, doc_type, state).await;
+        }
+        let second = seed_shift(pool, "OPENED_LOCAL_PENDING_DRAIN", 700).await;
+        let ns = seed_node(
+            pool,
+            "GOING_ONLINE",
+            "OPENED_LOCAL_PENDING_DRAIN",
+            Some(second),
+        )
+        .await;
+        let session = seed_session(pool).await;
+        (ns, session, first, second)
+    }
+
+    /// A finalize that must fail: nothing is written — the session DRAINING, the node
+    /// GOING_ONLINE, no shift moved, no audit row — and the answer is `Internal` naming why.
+    async fn assert_finalize_refused(
+        detached_state: &str,
+        closing: &[(&str, &str)],
+        expected: &str,
+    ) {
+        let (_dir, pool) = fresh_pool().await;
+        let (ns, session, first, second) = finalize_fixture(&pool, detached_state, closing).await;
+        let mut summary = acked(1);
+        let err = commit_finalize_envelope(
+            &pool,
+            FN,
+            session,
+            &ns,
+            &mut summary,
+            FinalizeEntry::NormalEligible,
+        )
+        .await
+        .expect_err("the finalize must refuse");
+        match &err {
+            BootError::Internal(msg) => assert!(msg.contains(expected), "{msg}"),
+            other => panic!("expected Internal, got {other:?}"),
+        }
+        assert_eq!(session_state(&pool, session).await, "DRAINING");
+        assert_eq!(node(&pool).await.mode, NodeMode::GoingOnline);
+        assert_eq!(
+            node(&pool).await.shift_state,
+            ShiftState::OpenedLocalPendingDrain
+        );
+        assert_eq!(shift_state(&pool, first).await, detached_state);
+        assert_eq!(
+            shift_state(&pool, second).await,
+            "OPENED_LOCAL_PENDING_DRAIN"
+        );
+        assert!(audit(&pool).await.is_empty(), "{:?}", audit(&pool).await);
+        assert!(!summary.finalized());
+    }
+
+    /// A detached shift in manual reconciliation beside a current shift that is not, at a
+    /// finalize: a contradiction — refused (the state check, before the CAS of the move).
+    #[tokio::test]
+    async fn a_finalize_over_a_detached_shift_in_manual_reconciliation_fails_and_changes_nothing() {
+        assert_finalize_refused(
+            "REQUIRES_MANUAL_RECONCILIATION",
+            &[("Z_REPORT", "ACK")],
+            "is REQUIRES_MANUAL_RECONCILIATION, not CLOSING_LOCAL_PENDING_DRAIN",
+        )
+        .await;
+    }
+
+    /// "Closed" means the tax service has the Z: a detached shift whose Z is not `ACK`, has no
+    /// live Z, or has two closing documents is not closed — the whole finalize refused.
+    #[tokio::test]
+    async fn a_finalize_over_a_detached_shift_whose_z_is_not_one_ack_fails_and_changes_nothing() {
+        let not_exactly_one_ack = "not exactly one ACK";
+        for closing in [
+            &[("Z_REPORT", "OFFLINE_LOCAL_ACK")][..],
+            &[("Z_REPORT", "SENT")][..],
+            &[][..],
+            &[("Z_REPORT", "CANCELLED")][..],
+            &[("Z_REPORT", "ACK"), ("SHIFT_CLOSE", "ACK")][..],
+        ] {
+            assert_finalize_refused("CLOSING_LOCAL_PENDING_DRAIN", closing, not_exactly_one_ack)
+                .await;
+        }
+    }
+
+    /// Every entry of the finalize closes a detached shift whose one live Z is `ACK` (a dead Z
+    /// beside it does not count): edge 13 with its closing drawer stored, the id named in the
+    /// entry's completion row, the current shift's own edge as before.
+    #[tokio::test]
+    async fn every_finalize_entry_closes_a_detached_shift_whose_z_is_ack() {
+        for entry in [
+            FinalizeEntry::NormalEligible,
+            FinalizeEntry::CrashRecovery,
+            FinalizeEntry::EmptySession,
+        ] {
+            let (_dir, pool) = fresh_pool().await;
+            let (ns, session, first, second) = finalize_fixture(
+                &pool,
+                "CLOSING_LOCAL_PENDING_DRAIN",
+                &[("Z_REPORT", "CANCELLED"), ("Z_REPORT", "ACK")],
+            )
+            .await;
+            let mut summary = acked(if matches!(entry, FinalizeEntry::NormalEligible) {
+                1
+            } else {
+                0
+            });
+            commit_finalize_envelope(&pool, FN, session, &ns, &mut summary, entry)
+                .await
+                .unwrap_or_else(|e| panic!("{entry:?}: {e:?}"));
+            assert_eq!(shift_state(&pool, first).await, "CLOSED", "{entry:?}");
+            let drawer: i64 =
+                sqlx::query_scalar("SELECT cash_balance_kop FROM shifts WHERE shift_id = ?")
+                    .bind(DbShiftId(first))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(drawer, 700, "{entry:?}: its opening, no cash document");
+            let current_after = if matches!(entry, FinalizeEntry::EmptySession) {
+                "OPENED_LOCAL_PENDING_DRAIN"
+            } else {
+                "OPENED"
+            };
+            assert_eq!(shift_state(&pool, second).await, current_after, "{entry:?}");
+            assert_eq!(session_state(&pool, session).await, "CLOSED", "{entry:?}");
+            let row = payload_of(&pool, entry.audit_event_name()).await;
+            assert_eq!(
+                row["detached_shifts_closed"],
+                serde_json::json!([hex(first)]),
+                "{entry:?}: {row}"
+            );
+        }
+    }
+
+    /// No detached shift: the completion row is exactly what it always was — no
+    /// `detached_shifts_closed` key at all — and the finalize writes its two rows only.
+    #[tokio::test]
+    async fn a_finalize_without_a_detached_shift_writes_the_completion_row_as_before() {
+        let (_dir, pool) = fresh_pool().await;
+        let current = seed_shift(&pool, "OPENED_LOCAL_PENDING_DRAIN", 0).await;
+        let ns = seed_node(
+            &pool,
+            "GOING_ONLINE",
+            "OPENED_LOCAL_PENDING_DRAIN",
+            Some(current),
+        )
+        .await;
+        let session = seed_session(&pool).await;
+        let mut summary = acked(2);
+        commit_finalize_envelope(
+            &pool,
+            FN,
+            session,
+            &ns,
+            &mut summary,
+            FinalizeEntry::NormalEligible,
+        )
+        .await
+        .unwrap();
+        let row = payload_of(&pool, "OFFLINE_DRAIN_COMPLETED").await;
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "advanced_to_ack",
+            "advanced_to_kvt1",
+            "advanced_via_lastchk_replay",
+            "backlog_size_before",
+            "entry_reason",
+            "er_redrive_queued",
+            "finalized",
+            "fiscal_number",
+            "held_at_kvt1",
+            "held_at_sent",
+            "outcome",
+            "per_doc_failures",
+            "session_id",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "{row}");
+        let events: Vec<String> = audit(&pool).await.into_iter().map(|(e, _)| e).collect();
+        assert_eq!(
+            events,
+            vec!["OFFLINE_SESSION_CLOSED", "OFFLINE_DRAIN_COMPLETED"]
+        );
+        assert_eq!(shift_state(&pool, current).await, "OPENED");
+    }
+
+    // ── the escalation ──
+
+    /// The escalation moves every detached shift still closing with the current one, in its
+    /// transaction: one Critical row per shift, the current one's first, then the detached ones
+    /// oldest first. A second call finds nothing to move and writes nothing.
+    #[tokio::test]
+    async fn the_escalation_moves_every_detached_shift_with_the_current_one() {
+        let (_dir, pool) = fresh_pool().await;
+        let first = seed_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN", 0).await;
+        let second = seed_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN", 0).await;
+        let third = seed_shift(&pool, "OPENED_LOCAL_PENDING_DRAIN", 0).await;
+        seed_node(
+            &pool,
+            "STOP_MODE",
+            "OPENED_LOCAL_PENDING_DRAIN",
+            Some(third),
+        )
+        .await;
+
+        let outcome = escalate(&pool).await.unwrap();
+        assert!(matches!(outcome, EscalationOutcome::Escalated));
+        for id in [first, second, third] {
+            assert_eq!(
+                shift_state(&pool, id).await,
+                "REQUIRES_MANUAL_RECONCILIATION"
+            );
+        }
+        assert_eq!(
+            node(&pool).await.shift_state,
+            ShiftState::RequiresManualReconciliation
+        );
+        let rows = audit(&pool).await;
+        assert_eq!(
+            rows,
+            vec![
+                (EV.to_string(), hex(third)),
+                (EV.to_string(), hex(first)),
+                (EV.to_string(), hex(second)),
+            ]
+        );
+        let detached_row = payload_of(&pool, EV).await;
+        assert_eq!(detached_row["detached"], true, "{detached_row}");
+        assert_eq!(detached_row["shift_id"], hex(second), "{detached_row}");
+
+        let again = escalate(&pool).await.unwrap();
+        assert!(matches!(again, EscalationOutcome::Escalated));
+        assert_eq!(audit(&pool).await, rows, "a second call writes nothing");
+    }
+
+    /// Atomic across the shift boundary: when a detached shift's move fails, the current shift's
+    /// move rolls back with it — no ledger where only one moved, no row written.
+    #[tokio::test]
+    async fn the_escalation_is_one_transaction_across_the_shift_boundary() {
+        let (_dir, pool) = fresh_pool().await;
+        let first = seed_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN", 0).await;
+        let second = seed_shift(&pool, "OPENED_LOCAL_PENDING_DRAIN", 0).await;
+        seed_node(
+            &pool,
+            "STOP_MODE",
+            "OPENED_LOCAL_PENDING_DRAIN",
+            Some(second),
+        )
+        .await;
+        sqlx::raw_sql(&format!(
+            "CREATE TRIGGER test_detached_move_fails BEFORE UPDATE OF state ON shifts \
+             WHEN OLD.shift_id = X'{}' BEGIN SELECT RAISE(ABORT, 'test: the move fails'); END;",
+            hex(first)
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let err = escalate(&pool).await;
+        assert!(err.is_err(), "{:?}", err.map(|_| ()));
+        assert_eq!(
+            shift_state(&pool, second).await,
+            "OPENED_LOCAL_PENDING_DRAIN"
+        );
+        assert_eq!(
+            node(&pool).await.shift_state,
+            ShiftState::OpenedLocalPendingDrain
+        );
+        assert_eq!(
+            shift_state(&pool, first).await,
+            "CLOSING_LOCAL_PENDING_DRAIN"
+        );
+        assert!(audit(&pool).await.is_empty(), "{:?}", audit(&pool).await);
+    }
+
+    /// Early return 1: the current shift already in manual reconciliation — the detached shift
+    /// still closing is moved all the same, in a transaction of its own, with its row; the
+    /// answer stays `Escalated`. Again: nothing.
+    #[tokio::test]
+    async fn with_the_current_shift_already_stopped_a_detached_shift_is_moved_all_the_same() {
+        let (_dir, pool) = fresh_pool().await;
+        let first = seed_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN", 0).await;
+        let second = seed_shift(&pool, "REQUIRES_MANUAL_RECONCILIATION", 0).await;
+        seed_node(
+            &pool,
+            "STOP_MODE",
+            "REQUIRES_MANUAL_RECONCILIATION",
+            Some(second),
+        )
+        .await;
+
+        let outcome = escalate(&pool).await.unwrap();
+        assert!(matches!(outcome, EscalationOutcome::Escalated));
+        assert_eq!(
+            shift_state(&pool, first).await,
+            "REQUIRES_MANUAL_RECONCILIATION"
+        );
+        let rows = audit(&pool).await;
+        assert_eq!(rows, vec![(EV.to_string(), hex(first))]);
+        let again = escalate(&pool).await.unwrap();
+        assert!(matches!(again, EscalationOutcome::Escalated));
+        assert_eq!(audit(&pool).await, rows, "a second call writes nothing");
+    }
+
+    /// Early return 2: no escalatable current shift (a stale pointer on a closed shift, or none):
+    /// the no-shift row as before, the detached shift still closing moved all the same with its
+    /// row; the answer stays `NoEscalatableShift`.
+    #[tokio::test]
+    async fn with_no_escalatable_current_shift_a_detached_shift_is_moved_all_the_same() {
+        for stale_pointer in [true, false] {
+            let (_dir, pool) = fresh_pool().await;
+            let first = seed_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN", 0).await;
+            let current = if stale_pointer {
+                Some(seed_shift(&pool, "CLOSED", 0).await)
+            } else {
+                None
+            };
+            seed_node(&pool, "STOP_MODE", "CLOSED", current).await;
+
+            let outcome = escalate(&pool).await.unwrap();
+            assert!(matches!(outcome, EscalationOutcome::NoEscalatableShift));
+            assert_eq!(
+                shift_state(&pool, first).await,
+                "REQUIRES_MANUAL_RECONCILIATION"
+            );
+            if let Some(closed) = current {
+                assert_eq!(shift_state(&pool, closed).await, "CLOSED");
+            }
+            let events: Vec<(String, String)> = audit(&pool).await;
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0].0, EV_NO);
+            assert_eq!(events[1], (EV.to_string(), hex(first)));
+        }
+    }
+
+    /// No detached shift: the escalation writes exactly what it always wrote — one row for a
+    /// moved current shift, none when it is already stopped, the no-shift row when it cannot be
+    /// moved.
+    #[tokio::test]
+    async fn with_no_detached_shift_the_escalation_writes_what_it_always_wrote() {
+        let (_dir, pool) = fresh_pool().await;
+        let current = seed_shift(&pool, "OPENED_LOCAL_PENDING_DRAIN", 0).await;
+        seed_node(
+            &pool,
+            "STOP_MODE",
+            "OPENED_LOCAL_PENDING_DRAIN",
+            Some(current),
+        )
+        .await;
+        let moved = escalate(&pool).await.unwrap();
+        assert!(matches!(moved, EscalationOutcome::Escalated));
+        assert_eq!(audit(&pool).await, vec![(EV.to_string(), hex(current))]);
+        let again = escalate(&pool).await.unwrap();
+        assert!(matches!(again, EscalationOutcome::Escalated));
+        assert_eq!(audit(&pool).await.len(), 1, "already stopped: nothing");
+
+        let (_dir2, pool2) = fresh_pool().await;
+        seed_node(&pool2, "STOP_MODE", "CLOSED", None).await;
+        let outcome = escalate(&pool2).await.unwrap();
+        assert!(matches!(outcome, EscalationOutcome::NoEscalatableShift));
+        let events: Vec<String> = audit(&pool2).await.into_iter().map(|(e, _)| e).collect();
+        assert_eq!(events, vec![EV_NO.to_string()]);
     }
 }
