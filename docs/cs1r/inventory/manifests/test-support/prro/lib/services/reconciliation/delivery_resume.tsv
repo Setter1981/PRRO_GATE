@@ -1,0 +1,2 @@
+test-support	prro	prro	services::reconciliation::delivery_resume::tests::every_refusal_says_what_stops_the_resume	false
+test-support	prro	prro	services::reconciliation::delivery_resume::tests::the_report_line_names_every_shift	false
