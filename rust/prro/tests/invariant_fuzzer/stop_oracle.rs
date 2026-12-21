@@ -1739,6 +1739,23 @@ mod directed {
         });
     }
 
+    /// S1a on its own, without a lane's model in front of it: a definite refusal of an online
+    /// sale must not stop the register (row 2, `Never`). In the lanes the model's own mode
+    /// prediction (`U1 D2`) meets such a stop first; here only S1a stands.
+    #[test]
+    fn s1a_holds_a_refused_online_sale_to_row_2() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            let op = Op::OnlineSell(DpsScript::send_then_reject());
+            let step = S3Op::Core(op.clone());
+            let watch = watch_begin(&ctx).await;
+            let _ = interp::run_op(&mut ctx, &op).await;
+            watch_end(watch, &ctx, Step::S3(&step)).await;
+            assert!(!stopped(&ctx).await, "a refused sale stops nothing");
+        });
+    }
+
     /// The table is exact on the rows the design names by example.
     #[test]
     fn the_table_classifies_by_the_step_and_its_leaves() {
