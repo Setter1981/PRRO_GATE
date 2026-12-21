@@ -1643,7 +1643,12 @@ pub struct HeldProbeLoopForTesting {
 impl HeldProbeLoopForTesting {
     /// One held-probe pass over `fn_ids`, as the loop runs it (no shutdown pending). Returns
     /// whether some register was inside its stopped window.
-    pub async fn tick(&mut self, app: &App, registry: &BindingsRegistry, fn_ids: &[String]) -> bool {
+    pub async fn tick(
+        &mut self,
+        app: &App,
+        registry: &BindingsRegistry,
+        fn_ids: &[String],
+    ) -> bool {
         let (_keep, shutdown) = watch::channel(false);
         held_probe_tick(app, registry, fn_ids, &shutdown, &mut self.backoff).await
     }

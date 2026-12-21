@@ -36,9 +36,7 @@ async fn supervisor_drain(g: &Gateway) {
 /// (no back-off carried from an earlier pass: the minutes between passes have gone by).
 async fn held_pass(g: &Gateway) {
     let mut held_loop = HeldProbeLoopForTesting::default();
-    held_loop
-        .tick(&g.app, &g.registry, &[FN.to_string()])
-        .await;
+    held_loop.tick(&g.app, &g.registry, &[FN.to_string()]).await;
 }
 
 /// `(unsigned_xml_sha256, previous_hash, offline_session_id)` of the document of request `idem`.
@@ -168,7 +166,11 @@ async fn held_second_sale(g: &Gateway, codes: usize, how: fn(&TaxService)) {
     backlog_of_three(g, codes).await;
     how(&g.tax);
     stop(g).await;
-    assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING", "fixture");
+    assert_eq!(
+        doc_state(pool, "offline-sell-2").await,
+        "SENDING",
+        "fixture"
+    );
     assert_eq!(session_states(pool).await, vec!["DRAINING"], "fixture");
     clean(pool).await;
 }
@@ -336,7 +338,11 @@ async fn a2_the_replays_last_chk_answered_not_yet_holds_as_before() {
     clean(pool).await;
     let asked = g.tax.last_chks();
     supervisor_drain(&g).await;
-    assert_eq!(g.tax.last_chks(), asked, "the back-off engaged: the tick skipped");
+    assert_eq!(
+        g.tax.last_chks(),
+        asked,
+        "the back-off engaged: the tick skipped"
+    );
     assert!(audit_rows(pool, INTERRUPTED).await.is_empty());
     let refused = refused_sale(&g, "offline-sell-4").await;
     assert_eq!(refused.code, "NODE_GOING_ONLINE", "{refused:?}");
@@ -386,12 +392,13 @@ async fn a3_each_condition_of_the_interrupt_refuses_by_its_name() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     begin_sent_not_yet_confirmed(&g).await;
-    let session: Vec<u8> =
-        sqlx::query_scalar("SELECT offline_session_id FROM offline_sessions WHERE fiscal_number = ?")
-            .bind(FN)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let session: Vec<u8> = sqlx::query_scalar(
+        "SELECT offline_session_id FROM offline_sessions WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let session_hex: String = session.iter().map(|b| format!("{b:02x}")).collect();
     let end_key = format!("b10-end-{FN}-{session_hex}");
     // The END's request id is sha256(key)[..16]: planted as a rejected END row.

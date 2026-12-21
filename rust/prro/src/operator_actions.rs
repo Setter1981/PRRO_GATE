@@ -1494,7 +1494,10 @@ async fn register_known(pool: &SqlitePool, fiscal_number: &str) -> Result<bool, 
 /// a resting drain hold (`drain_interrupt::restore_stop`, under the caller's lease), then run
 /// unchanged. A refused or unanswered action leaves the classic stop; the resolver's next pass
 /// interrupts again if the tax service cannot be asked.
-async fn restore_stop_for_operator(pool: &SqlitePool, fiscal_number: &str) -> Result<(), AdminError> {
+async fn restore_stop_for_operator(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<(), AdminError> {
     crate::services::offline_sync::drain_interrupt::restore_stop(pool, fiscal_number, "operator")
         .await
         .map(|_| ())

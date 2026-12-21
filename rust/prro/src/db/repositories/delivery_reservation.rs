@@ -1118,8 +1118,8 @@ async fn attempts_that_may_have_left(
     .bind(&reservation_id[..])
     .fetch_optional(&mut **tx)
     .await?;
-    let first_never_left = first
-        .is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref()));
+    let first_never_left =
+        first.is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref()));
     Ok(sends - resends_never_left - i64::from(first_never_left))
 }
 

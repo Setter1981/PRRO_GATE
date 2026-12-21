@@ -186,7 +186,10 @@ async fn resting_drain_hold(
 }
 
 /// The node's mode, on the caller's connection (`None` without a `node_state` row).
-async fn node_mode(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Result<Option<String>> {
+async fn node_mode(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
         .bind(fiscal_number)
         .fetch_optional(&mut *conn)
@@ -265,7 +268,8 @@ pub async fn interrupt(
             }
             // I4 — an unresolved reservation is the resting hold of a drain, not a restored one.
             let hold = if delivery_reservation::fn_fence_active_tx(tx, fiscal_number).await? {
-                let Some((reservation_id, document)) = resting_drain_hold(tx, fiscal_number).await?
+                let Some((reservation_id, document)) =
+                    resting_drain_hold(tx, fiscal_number).await?
                 else {
                     return Ok(Err(NotInterrupted::ReservationNotADrainHold));
                 };
@@ -412,5 +416,7 @@ pub async fn restore_stop(
 /// itself).
 pub async fn hold_rests_offline_now(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
     let mut conn = pool.acquire().await?;
-    Ok(hold_rests_offline(&mut conn, fiscal_number).await?.is_some())
+    Ok(hold_rests_offline(&mut conn, fiscal_number)
+        .await?
+        .is_some())
 }

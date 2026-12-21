@@ -2926,26 +2926,28 @@ async fn ensure_offline_session_begin(
             .bind(&fn_owned)
             .fetch_optional(&mut **tx)
             .await?;
-            let fenced = crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
-                tx, &fn_owned,
-            )
-            .await?;
-            let begin_held_offline = match crate::services::offline_sync::drain_interrupt::hold_rests_offline(
-                tx, &fn_owned,
-            )
-            .await?
-            {
-                Some((_, held_document)) => sqlx::query_scalar::<_, bool>(
-                    "SELECT doc_type = 'OFFLINE_SESSION_BEGIN' AND offline_session_id = ? \
-                     FROM fiscal_documents WHERE document_id = ?",
+            let fenced =
+                crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
+                    tx, &fn_owned,
                 )
-                .bind(crate::db::types::DbOfflineSessionId(session_id))
-                .bind(held_document)
-                .fetch_optional(&mut **tx)
+                .await?;
+            let begin_held_offline =
+                match crate::services::offline_sync::drain_interrupt::hold_rests_offline(
+                    tx, &fn_owned,
+                )
                 .await?
-                .unwrap_or(false),
-                None => false,
-            };
+                {
+                    Some((_, held_document)) => sqlx::query_scalar::<_, bool>(
+                        "SELECT doc_type = 'OFFLINE_SESSION_BEGIN' AND offline_session_id = ? \
+                     FROM fiscal_documents WHERE document_id = ?",
+                    )
+                    .bind(crate::db::types::DbOfflineSessionId(session_id))
+                    .bind(held_document)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .unwrap_or(false),
+                    None => false,
+                };
             Ok(Some((
                 session_id,
                 st,
