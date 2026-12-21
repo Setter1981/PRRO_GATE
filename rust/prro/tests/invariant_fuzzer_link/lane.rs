@@ -276,6 +276,18 @@ pub const KNOWN_GAPS: &[Gap] = &[
         still_demanded: "everything else",
     },
     Gap {
+        id: "FINDING-5",
+        decision: "G2's P5 part (G2 still demands P5): a session END whose send got no answer \
+                   holds the register in STOP_MODE for a person — the held resolver leaves the \
+                   END to the operator (services/reconciliation/held_resolution.rs, scope: \
+                   \"not the session's END, an online issuance whose type stays the \
+                   operator's\"); PRRO_GATE-e69, the END-held case, has no design yet",
+        condition: "at the end of the settle the register is STOP_MODE over an unresolved \
+                    reservation of its OFFLINE_SESSION_END document",
+        admitted: "P5 for that register (the settle stops: nothing in production resolves it)",
+        still_demanded: "P1, P2, P3, P6; P5 for every other register",
+    },
+    Gap {
         id: "FINDING-4",
         decision: "none — a defect: the replay of a RETURN / SERVICE_OUT / cash advance that WAS \
                    issued is refused by the pre-inbox cash floor (runtime/ingress/convert.rs, \
@@ -1321,18 +1333,27 @@ impl Case {
             if not_working.is_empty() {
                 break;
             }
-            // FINDING-1: a state nothing in production leaves; the settle stops for it.
-            if rounds >= 1 {
-                let mut all_finding_1 = true;
+            // FINDING-1 / FINDING-5: states nothing in production leaves; the settle stops for
+            // them (after G4_WAIT rounds of Up, so a register that heals by itself has).
+            if rounds >= G4_WAIT {
+                let mut masked: Vec<(usize, &'static str)> = Vec::new();
                 for (reg, _) in &not_working {
-                    all_finding_1 &= self.finding_1(*reg).await;
-                }
-                if all_finding_1 {
-                    for (reg, why) in &not_working {
-                        self.masked_regs.insert(*reg);
-                        self.note(format!("FINDING-1 on r{reg}: {why}"));
+                    if self.finding_1(*reg).await {
+                        masked.push((*reg, "FINDING-1"));
+                    } else if self.finding_5(*reg).await {
+                        masked.push((*reg, "FINDING-5"));
                     }
-                    self.findings.insert("FINDING-1");
+                }
+                if masked.len() == not_working.len() {
+                    for ((reg, finding), (_, why)) in masked.iter().zip(&not_working) {
+                        // FINDING-1 admits P2's end for the register too (its backlog is never
+                        // delivered); FINDING-5 does not (the session's documents were).
+                        if *finding == "FINDING-1" {
+                            self.masked_regs.insert(*reg);
+                        }
+                        self.findings.insert(finding);
+                        self.note(format!("{finding} on r{reg}: {why}"));
+                    }
                     break;
                 }
             }
@@ -1384,6 +1405,16 @@ impl Case {
             && open == 1
             && active_hold(pool, fn_id).await.is_none()
             && self.lane.link.peer(fn_id).server_session_open()
+    }
+
+    /// FINDING-5's exact condition for register `reg` now.
+    async fn finding_5(&self, reg: usize) -> bool {
+        let pool = self.lane.db();
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        gateway::node_mode(pool, fn_id).await == "STOP_MODE"
+            && active_hold(pool, fn_id)
+                .await
+                .is_some_and(|h| h.doc_type == "OFFLINE_SESSION_END")
     }
 
     /// G4's settle action: the operator's ruling that matches the truth the link knows.
