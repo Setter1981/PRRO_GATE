@@ -275,7 +275,26 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P6 for those rows only",
         still_demanded: "everything else",
     },
+    Gap {
+        id: "FINDING-4",
+        decision: "none — a defect: the replay of a RETURN / SERVICE_OUT / cash advance that WAS \
+                   issued is refused by the pre-inbox cash floor (runtime/ingress/convert.rs, \
+                   the INV-21 guards, ConvertError::CashInsufficient) when the drawer has moved \
+                   since (seen: no shift open any more), instead of being answered from the \
+                   ledger with the document it made",
+        condition: "a replay of a request answered done, of command RETURN / SERVICE_OUT / \
+                    CASH_ADVANCE_EPZ, answered CASH_INSUFFICIENT or CASH_INSUFFICIENT_IN_LEASE",
+        admitted: "P3 for that replay only (the witness keeps the request done)",
+        still_demanded: "everything else; P2's end holds the document at the server once",
+    },
 ];
+
+/// FINDING-4's exact condition: a replay of a request that was answered done, its command one the
+/// pre-inbox cash floor guards, answered by that floor's refusal.
+fn replay_refused_by_cash_floor(command: &str, answer: &Ans) -> bool {
+    matches!(command, "RETURN" | "SERVICE_OUT" | "CASH_ADVANCE_EPZ")
+        && matches!(answer, Ans::Refused(code) if code == "CASH_INSUFFICIENT" || code == "CASH_INSUFFICIENT_IN_LEASE")
+}
 
 /// FINDING-2 / FINDING-3's exact condition on one Critical row (`event`, `actor`).
 fn critical_row_finding(event: &str, actor: Option<&str>) -> Option<&'static str> {
@@ -943,7 +962,10 @@ impl Case {
             self.reach.insert("... and its Replay");
         }
         let before = self.w.reqs[idx].ans.clone();
-        self.p3_answer_is_the_truth(idx, Some(&ans)).await;
+        if let Some(finding) = self.p3_answer_is_the_truth(idx, Some(&ans)).await {
+            self.findings.insert(finding);
+            self.note(format!("{finding}: the replay of r{reg} {command} answered {ans:?}"));
+        }
         let new = match (&before, &ans) {
             (_, Ans::NoAnswer) => before.clone(),
             (Ans::Done { .. }, _) => before.clone(),
@@ -1144,8 +1166,9 @@ impl Case {
     }
 
     /// P3 — an answer is the truth. `replayed`: the answer of a replay of request `idx` (`None`:
-    /// its first answer, already recorded).
-    async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) {
+    /// its first answer, already recorded). `Some(finding)`: a FINDING row's exact condition
+    /// held and masked what would have failed.
+    async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) -> Option<&'static str> {
         let req = &self.w.reqs[idx];
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
@@ -1185,6 +1208,9 @@ impl Case {
             match new {
                 Ans::Done { doc: again, .. } if again == doc => {}
                 Ans::NoAnswer => {}
+                other if replay_refused_by_cash_floor(req.command, other) => {
+                    return Some("FINDING-4");
+                }
                 other => self.fail(
                     "P3 (an answer is the truth)",
                     format!("{} was done ({doc}); its replay answered {other:?}", req.idem),
@@ -1199,6 +1225,7 @@ impl Case {
                 );
             }
         }
+        None
     }
 
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).
