@@ -6378,8 +6378,12 @@ struct HoldFacts {
     doc: String,
     lnd: i64,
     doc_type: String,
-    /// Online origin (no offline fiscal number): only these are ever sent again.
+    /// Online origin (no offline fiscal number).
     online: bool,
+    /// Slice E2 — a drain hold: offline origin, and a document of the register's offline session
+    /// being delivered (`DRAINING`). Written out here, not read from production's predicate. Only
+    /// these and online documents are ever sent again.
+    drain_hold: bool,
     /// The document's sends the server has received so far.
     sends: usize,
     /// The server holds the document (it issued it a fiscal id).
@@ -6392,16 +6396,19 @@ struct HoldFacts {
 /// The register's resolvable hold, if one rests (see [`HoldFacts`]).
 async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, i64, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+    let row: Option<(String, i64, String, bool, Option<Vec<u8>>, bool)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.offline_fiscal_no IS NULL, \
-                fd.previous_hash {} AND dr.fiscal_number = ? LIMIT 1",
+                fd.previous_hash, \
+                fd.offline_fiscal_no IS NOT NULL AND EXISTS(SELECT 1 FROM offline_sessions s \
+                    WHERE s.offline_session_id = fd.offline_session_id AND s.state = 'DRAINING') \
+         {} AND dr.fiscal_number = ? LIMIT 1",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(ctx.fn_id())
     .fetch_optional(&ctx.pool)
     .await
     .expect("read the resolvable hold");
-    let (doc, lnd, doc_type, online, prev) = row?;
+    let (doc, lnd, doc_type, online, prev, drain_hold) = row?;
     let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
     // The server's latest check is the document (or code request) it holds as its tip — what
     // its `lastChk` shows (the resolver's view of it, `interp::ServerWithContent`).
@@ -6422,27 +6429,30 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
         lnd,
         doc_type,
         online,
+        drain_hold,
     })
 }
 
-/// Lost answer (audit row 10, F10) — one held-resolver pass held to slice E1a's rules against
-/// the simulated tax server (the per-op oracle already holds "resend only by identical bytes, at
-/// most one fiscal id per document"), for a hold of a kind the resolver acts on:
+/// Lost answer (audit row 10, F10) — one held-resolver pass held to slices E1a's and E2's rules
+/// against the simulated tax server (the per-op oracle already holds "resend only by identical
+/// bytes, at most one fiscal id per document"), for a hold of a kind the resolver acts on — an
+/// online document of the kinds below, or (E2) a drain hold of any kind:
 ///   1. a pass sends at most once, and a document goes out at most three times in all;
-///   2. an offline-origin document is never sent again (it is the drain's);
+///   2. an offline-origin document that is not a drain hold is never sent again;
 ///   3. no acceptance the server cannot show: an accepted document is one the server holds;
 ///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
-///      shows it — `lastChk` does not lag, E5);
+///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold rests `SENT` (or on),
+///      the drain's to take on;
 ///   5. the server shows the predecessor and attempts remain → exactly one resend;
-///   6. a resend's answer decides: an id → accepted (`ACK`); a lost answer → the hold stays.
+///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays.
 async fn held_resolve_checks(
     ctx: &interp::FuzzCtx,
     script: &DpsScript,
     before: Option<HoldFacts>,
     real: &interp::RealOutcome,
 ) {
-    // The kinds slice E1a resolves (its module documentation); a shift document's hold is the
-    // operator's, and nothing here holds the pass to anything for it.
+    // The kinds slice E1a resolves online (its module documentation); an online shift document's
+    // hold is the operator's, and nothing here holds the pass to anything for it.
     const RESOLVABLE: [&str; 5] = [
         "SELL",
         "RETURN",
@@ -6451,7 +6461,7 @@ async fn held_resolve_checks(
         "CASH_ADVANCE_EPZ",
     ];
     let Some(h) = before else { return };
-    if !RESOLVABLE.contains(&h.doc_type.as_str()) {
+    if !h.drain_hold && !RESOLVABLE.contains(&h.doc_type.as_str()) {
         return;
     }
     let max = prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS;
@@ -6469,10 +6479,10 @@ async fn held_resolve_checks(
         Some(DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack)
     );
     let label = format!(
-        "held resolver {script:?} on lnd {} ({}, online origin {}; before: {} sends, server holds \
-         it {}, shows its predecessor {}; after: {sent} sends, server holds it {issued}, state \
-         {state:?}) answered {real:?}",
-        h.lnd, h.doc_type, h.online, h.sends, h.issued, h.predecessor_shown
+        "held resolver {script:?} on lnd {} ({}, online origin {}, drain hold {}; before: {} \
+         sends, server holds it {}, shows its predecessor {}; after: {sent} sends, server holds it \
+         {issued}, state {state:?}) answered {real:?}",
+        h.lnd, h.doc_type, h.online, h.drain_hold, h.sends, h.issued, h.predecessor_shown
     );
     assert!(
         sent <= h.sends + 1,
@@ -6482,10 +6492,11 @@ async fn held_resolve_checks(
         sent as i64 <= max,
         "1. more than {max} wire attempts for one document — {label}"
     );
-    if !h.online {
+    if !h.online && !h.drain_hold {
         assert_eq!(
             sent, h.sends,
-            "2. an offline-origin document sent again — {label}"
+            "2. an offline-origin document outside the session being delivered sent again — \
+             {label}"
         );
     }
     if accepted {
@@ -6494,17 +6505,22 @@ async fn held_resolve_checks(
             "3. accepted a document the server does not hold — {label}"
         );
     }
-    if !h.online {
+    if !h.online && !h.drain_hold {
         return;
     }
+    // Accepted by the pass: online, converged to `ACK`; a drain hold, `SENT` or on (the drain's).
+    let resolved = if h.drain_hold {
+        accepted
+    } else {
+        state == Some(DocState::Ack)
+    };
     if h.issued {
         assert_eq!(
             sent, h.sends,
             "4. sent again a document the server holds — {label}"
         );
-        assert_eq!(
-            state,
-            Some(DocState::Ack),
+        assert!(
+            resolved,
             "4. the server shows the held document and the pass did not accept it — {label}"
         );
     }
@@ -6518,7 +6534,7 @@ async fn held_resolve_checks(
     if sent == h.sends + 1 {
         match script.0.first() {
             Some(WireResponse::Ack) => assert!(
-                state == Some(DocState::Ack) && issued,
+                resolved && issued,
                 "6. the resend was answered with an id and the document is not accepted — {label}"
             ),
             Some(WireResponse::LostWithPeer(_)) => assert_eq!(
