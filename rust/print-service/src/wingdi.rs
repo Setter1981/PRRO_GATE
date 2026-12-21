@@ -534,7 +534,7 @@ fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
                         ptr::null(),
                         units.as_ptr(),
                         units.len() as u32,
-                        advances.as_ptr(),
+                        advances.get(units.len()).map_or(ptr::null(), |a| a as *const i32),
                     )
                 };
                 if ok == 0 {
