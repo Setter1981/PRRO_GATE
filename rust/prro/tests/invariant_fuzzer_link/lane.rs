@@ -1516,15 +1516,30 @@ impl Case {
         let r = &self.w.regs[reg];
         let demanded = self.w.rounds_since_change >= K || !r.in_delivery_at_change;
         if demanded {
+            // What production recorded about the register's holds, newest first.
+            let recent: Vec<String> = sqlx::query_scalar(
+                "SELECT event_type || ' ' || substr(COALESCE(event_payload_json, ''), 1, 220) \
+                 FROM audit_log \
+                 WHERE (entity_id = ?1 OR instr(COALESCE(event_payload_json, ''), ?1) > 0) \
+                   AND (event_type LIKE 'HELD%' OR event_type LIKE 'OFFLINE_DRAIN%' \
+                        OR event_type LIKE 'DELIVERY%') \
+                 ORDER BY audit_id DESC LIMIT 6",
+            )
+            .bind(&self.lane.registers[reg].fn_id)
+            .fetch_all(self.lane.db())
+            .await
+            .unwrap_or_default();
             self.fail(
                 "P4 (with the link down the register sells)",
                 format!(
                     "register {reg}: a document asked with the link {:?}, {} whole rounds after it \
-                     changed (in delivery then: {}), answered {ans:?}; no gap open (before: {before:?}; \
-                     now: {now:?})",
+                     changed (in delivery then: {}), answered {ans:?}; no gap open\nTRACE   the \
+                     hold now: {:?}\nTRACE   {}",
                     self.lane.link.state(),
                     self.w.rounds_since_change,
                     r.in_delivery_at_change,
+                    now.hold.as_ref().map(|h| (&h.doc_type, h.online)),
+                    recent.join("\nTRACE   "),
                 ),
             );
         }
