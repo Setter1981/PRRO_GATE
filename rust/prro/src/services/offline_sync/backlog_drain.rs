@@ -206,6 +206,10 @@ pub struct DrainSummary {
     er_redrive_queued: usize,
     per_doc_failures: Vec<(DocumentId, String)>,
     finalized: bool,
+    /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
+    /// head could not be asked (a transport-level no-answer). Reported only: the drain decides
+    /// nothing about the register's mode; the supervisor's scheduled tick reads it.
+    held_because_lastchk_not_asked: bool,
 }
 
 impl DrainSummary {
@@ -223,7 +227,22 @@ impl DrainSummary {
             er_redrive_queued: 0,
             per_doc_failures: Vec::new(),
             finalized: false,
+            held_because_lastchk_not_asked: false,
         }
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — record that the tick was held because the head's `lastChk`
+    /// could not be asked.
+    fn record_held_because_lastchk_not_asked(&mut self) {
+        self.held_because_lastchk_not_asked = true;
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
+    /// head could not be asked (a transport-level no-answer, not an answer that does not show
+    /// the document yet). The supervisor's scheduled drain tick interrupts the drain on it
+    /// (`drain_interrupt`); the drain itself does not.
+    pub fn held_because_lastchk_not_asked(&self) -> bool {
+        self.held_because_lastchk_not_asked
     }
 
     /// Record a successful per-doc advancement.  Routing is governed
@@ -1048,6 +1067,33 @@ async fn drain_recording<'a>(
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 
+    // ─── Step 3b: no unresolved delivery reservation rests (bd `PRRO_GATE-e69` step 3) ──
+    // A held document (a drain hold resting under an interrupted drain — the probe and the
+    // operator's go-online never take such a register to GOING_ONLINE, only the hold's
+    // completion does) must be resolved before the drain sends anything: its send would meet
+    // the S7-2 fence inside `stage_send`, fail as a manual-recon class and ESCALATE a shift.
+    // Skipped before the OPEN → DRAINING CAS, nothing written but the skip row.
+    if delivery_reservation::fn_fence_active_pool(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+    {
+        let payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "current_mode": ns.mode.as_str(),
+            "session_id": hex_lower(session_id.as_bytes()),
+            "session_state": session_state.as_str(),
+        });
+        append_skip_row(
+            pool,
+            fiscal_number,
+            "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS",
+            &payload,
+            skip_rows,
+        )
+        .await?;
+        return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+    }
+
     // If session is OPEN, transition to DRAINING + emit W5 audit in
     // one with_immediate envelope (mirrors OfflineSessionService::
     // start_drain shape).  Re-entry (state already DRAINING) is a
@@ -1224,12 +1270,11 @@ async fn drain_recording<'a>(
                     .await?;
                 }
                 // bd `PRRO_GATE-e69` step 3 — the head's `lastChk` could NOT BE ASKED (a
-                // transport-level no-answer): after what is recorded above, the drain is
-                // interrupted — the register sells offline again in the same session while the
-                // tax service cannot be asked (`drain_interrupt`). An answer that does not show
-                // the document yet stays the hold above, exactly as before.
+                // transport-level no-answer): the drain only REPORTS it in its summary; the
+                // decision about the register's mode is the supervisor's scheduled drain tick's
+                // (`drain_interrupt`). An answer that does not show the document yet is not this.
                 if lastchk_could_not_be_asked(class, projection) {
-                    interrupt_drain(pool, fiscal_number).await?;
+                    summary.record_held_because_lastchk_not_asked();
                 }
                 break;
             }
@@ -1454,27 +1499,6 @@ fn lastchk_could_not_be_asked(class: FailureClass, projection: HoldFnDrainProjec
             projection,
             HoldFnDrainProjection::HeldAtSent | HoldFnDrainProjection::HeldAtKvt1
         )
-}
-
-/// The drain's interrupt (`drain_interrupt::interrupt`, cause `lastchk_unreachable`). A failed
-/// condition changes nothing and leaves the hold as today; it is logged by its name.
-async fn interrupt_drain(pool: &SqlitePool, fiscal_number: &str) -> Result<(), BootError> {
-    use crate::services::offline_sync::drain_interrupt::{self, Cause};
-    match drain_interrupt::interrupt(pool, fiscal_number, Cause::LastChkUnreachable).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(refused)) => {
-            tracing::info!(
-                fiscal_number,
-                condition = refused.code(),
-                "drain not interrupted: {refused:?}"
-            );
-            Ok(())
-        }
-        Err(source) => Err(BootError::ReconciliationFailed {
-            fiscal_number: fiscal_number.to_string(),
-            source,
-        }),
-    }
 }
 
 /// Map `RetryClass` → "is this a manual-recon-class outcome for

@@ -1489,6 +1489,10 @@ fn refusal_text(e: &AdminError) -> String {
              не почнеться. Спершу запросіть коди («Запросити коди…»), тоді переходьте в офлайн. \
              Нічого не змінено."
             .to_string(),
+        AdminError::DeliveryHeld { .. } => "Документ каси чекає на передачу до ДПС: каса \
+             повернеться онлайн, коли його буде вирішено (сама, щойно ДПС відповість, або \
+             «Передати ще раз» / рішення щодо документа). Нічого не змінено."
+            .to_string(),
         AdminError::ReplenishRefusedDrainFirst(_) => "Спершу мають дійти до ДПС усі \
              офлайн-документи — тоді можна просити нові коди."
             .to_string(),
@@ -1776,6 +1780,7 @@ mod tests {
                 outcome,
                 wire_attempts: 2,
                 last_resend_verdict: Some("Unanswered".into()),
+                last_chk_not_asked: false,
             },
         })
     }

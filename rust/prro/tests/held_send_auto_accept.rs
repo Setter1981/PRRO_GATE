@@ -2453,8 +2453,9 @@ async fn r8b_a_hold_restored_by_the_nc03_boot_rebuild_is_not_sent_again() {
 /// R8 — an OFFLINE-origin hold whose latest check is its predecessor is not sent again unless it
 /// is a drain hold: since slice E2 a transient hold of the drain is the resolver's
 /// (`tests/drain_hold_auto_resend.rs`), so the hold here is made one OUTSIDE the session being
-/// delivered (its session put back to `OPEN`). The permit itself does not apply the online seed
-/// rule to it.
+/// delivered (its session made `CLOSED`: not the register's live session — since bd
+/// `PRRO_GATE-e69` step 3 an `OPEN` session is the drain hold's too, after an interrupted drain).
+/// The permit itself does not apply the online seed rule to it.
 #[tokio::test]
 async fn r8c_an_offline_origin_hold_is_not_sent_again() {
     let (_dir, app) = boot_app().await;
@@ -2495,7 +2496,7 @@ async fn r8c_an_offline_origin_hold_is_not_sent_again() {
     }
     assert_eq!(node_mode(app.db()).await, "STOP_MODE", "the drain is held");
     sqlx::query(
-        "UPDATE offline_sessions SET state = 'OPEN' WHERE fiscal_number = ? AND state = 'DRAINING'",
+        "UPDATE offline_sessions SET state = 'CLOSED' WHERE fiscal_number = ? AND state = 'DRAINING'",
     )
     .bind(FN)
     .execute(app.db())

@@ -148,12 +148,51 @@ pub fn attention_with_detached(
     counters: &Counters,
     detached: DetachedShifts,
 ) -> Vec<&'static str> {
+    attention_with_held(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        false,
+    )
+}
+
+/// Whether a document of the register is held for its delivery while the register sells offline
+/// (bd `PRRO_GATE-e69` step 3 — a drain hold resting under an interrupted drain,
+/// `offline_sync::drain_interrupt`'s one predicate). Reads only.
+pub async fn delivery_held_selling_offline(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(pool, fiscal_number)
+        .await
+}
+
+/// [`attention_with_detached`] for a register that may sell offline with a document held for
+/// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
+/// but the held document waits for the tax service, and if it does not heal by itself it needs
+/// a person — `DELIVERY_HELD_SELLING_OFFLINE`, beside `NODE_STOP_MODE`'s place (a register is
+/// one or the other). With nothing held the answer is [`attention_with_detached`]'s.
+pub fn attention_with_held(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     match mode {
         NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
         NodeMode::Blocked => reasons.push("NODE_BLOCKED"),
         NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
+    }
+    if held_selling_offline {
+        reasons.push("DELIVERY_HELD_SELLING_OFFLINE");
     }
     if shift_state == ShiftState::RequiresManualReconciliation
         || detached.in_manual_reconciliation > 0

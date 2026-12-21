@@ -189,6 +189,10 @@ pub enum SkipReason {
     /// `node_state` row missing — probe has no FN to act on.
     /// Bootstrap-time race; next tick will re-evaluate.
     NodeStateMissing,
+    /// bd `PRRO_GATE-e69` step 3 — mode is `Offline` but an unresolved delivery reservation
+    /// rests (a drain hold under an interrupted drain): only the completion of that hold takes
+    /// the register to `GoingOnline`. Skipped BEFORE the wire call, no audit row.
+    DeliveryHeld,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,7 +268,21 @@ pub async fn run_tick_for_fn(
             });
         }
         NodeMode::Offline => {
-            // Proceed.
+            // bd `PRRO_GATE-e69` step 3 — an unresolved delivery reservation rests (a drain
+            // hold under an interrupted drain): nothing but the completion takes such a register
+            // to GOING_ONLINE, so the probe skips it BEFORE the wire call and writes no row (the
+            // held resolver heals it once the tax service answers).
+            if crate::db::repositories::delivery_reservation::fn_fence_active_pool(
+                pool,
+                fiscal_number,
+            )
+            .await?
+            {
+                return Ok(TickOutcome::Skipped {
+                    fiscal_number: fiscal_number.to_string(),
+                    reason: SkipReason::DeliveryHeld,
+                });
+            }
         }
         NodeMode::Blocked
         | NodeMode::StopMode

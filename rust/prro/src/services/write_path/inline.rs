@@ -2901,7 +2901,12 @@ async fn ensure_offline_session_begin(
     // delivery reservation): the BEGIN's sign would be refused its code by that very fence
     // (`stage_sign`) and the BEGIN would rest ABORTED — a slot its session can never refill
     // (the BEGIN's identity is per session). Same pre-mint refusal, nothing minted (S3-F2).
-    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool)>;
+    // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
+    // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
+    // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
+    // OFFLINE_LOCAL_ACK, the seed advanced): `begin_held_offline`, the documents after it chain
+    // as always.
+    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Require an active OPEN session (the doc would defer at offline-ack
@@ -2921,10 +2926,32 @@ async fn ensure_offline_session_begin(
             .bind(&fn_owned)
             .fetch_optional(&mut **tx)
             .await?;
-            let fenced =
-                crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
-                    .await?;
-            Ok(Some((session_id, st, has_code.is_some() && !fenced)))
+            let fenced = crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
+                tx, &fn_owned,
+            )
+            .await?;
+            let begin_held_offline = match crate::services::offline_sync::drain_interrupt::hold_rests_offline(
+                tx, &fn_owned,
+            )
+            .await?
+            {
+                Some((_, held_document)) => sqlx::query_scalar::<_, bool>(
+                    "SELECT doc_type = 'OFFLINE_SESSION_BEGIN' AND offline_session_id = ? \
+                     FROM fiscal_documents WHERE document_id = ?",
+                )
+                .bind(crate::db::types::DbOfflineSessionId(session_id))
+                .bind(held_document)
+                .fetch_optional(&mut **tx)
+                .await?
+                .unwrap_or(false),
+                None => false,
+            };
+            Ok(Some((
+                session_id,
+                st,
+                has_code.is_some() && !fenced,
+                begin_held_offline,
+            )))
         })
     })
     .await
@@ -2933,7 +2960,7 @@ async fn ensure_offline_session_begin(
         code: codes::ACQUIRE_INTERNAL,
     })?;
 
-    let Some((session_id, begin_state, pool_has_code)) = probe else {
+    let Some((session_id, begin_state, pool_has_code, begin_held_offline)) = probe else {
         // No active OPEN session → nothing to bracket yet.  The doc proceeds;
         // offline-ack defers it (NoActiveSession) per the established asymmetry.
         return Ok(());
@@ -3027,6 +3054,9 @@ async fn ensure_offline_session_begin(
             )
             .await
         }
+        // bd `PRRO_GATE-e69` step 3 — the BEGIN is the drain hold resting under an
+        // interrupted drain: issued (offline), its delivery held — proceed.
+        Some(DocState::Sending) if begin_held_offline => Ok(()),
         // Crashed mid-sign, below OLA (PREPARED/SIGNED/ENCRYPTED/SENDING/
         // ERROR_RETRYABLE) → fail-closed RETRYABLE (Decision 5 / HOLE A): no doc
         // of any type may sign past a non-issued BEGIN.  Boot-resume drives it.

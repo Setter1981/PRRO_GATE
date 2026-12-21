@@ -267,6 +267,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // SENDING with no reservation; a `CALL_STARTED` (crash-mid-wire) reservation; a stale
     // generation / non-active pointer; a clean `Accepted` stalled pre-apply without STOP; an
     // arbitrary planted `PENDING_APPLY` not matching the active-generation witness.
+    // bd `PRRO_GATE-e69` step 3 — the same witness is clean ALSO under an interrupted drain
+    // (the register sells offline while the tax service cannot be asked): the node `OFFLINE`, the
+    // document offline-origin and a document of the register's live `OPEN` session. Written out
+    // here, not called from production; nothing else loosens.
     let sending: Vec<(String,)> = sqlx::query_as(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
          WHERE fd.state = 'SENDING' \
@@ -279,7 +283,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                AND r.apply_state = 'PENDING_APPLY' \
                AND r.reservation_id = ns.active_delivery_reservation_id \
                AND r.authorized_generation = ns.delivery_generation \
-               AND ns.mode IN ('STOP_MODE', 'BLOCKED') )",
+               AND (ns.mode IN ('STOP_MODE', 'BLOCKED') \
+                    OR (ns.mode = 'OFFLINE' \
+                        AND fd.offline_fiscal_no IS NOT NULL \
+                        AND EXISTS (SELECT 1 FROM offline_sessions os \
+                                     WHERE os.offline_session_id = fd.offline_session_id \
+                                       AND os.fiscal_number = fd.fiscal_number \
+                                       AND os.state = 'OPEN'))) )",
     )
     .fetch_all(pool)
     .await?;

@@ -657,6 +657,25 @@ impl App {
             );
         }
 
+        // bd `PRRO_GATE-e69` step 3 — a register that was selling offline over a resting drain
+        // hold (an interrupted drain) gets the classic stop back BEFORE the per-register loop,
+        // so boot only ever sees the stop it preserves (branch f): no `Sending → ErrorRetryable`
+        // over the hold, no stuck-document alarm. Boot cannot know whether the tax service can
+        // be asked; the resolver's first pass that cannot ask interrupts the drain again. No wire
+        // I/O, one short transaction per register, under the recon mutex.
+        for fn_cfg in &fns {
+            crate::services::offline_sync::drain_interrupt::restore_stop(
+                pool,
+                &fn_cfg.fiscal_number,
+                "boot",
+            )
+            .await
+            .map_err(|source| BootError::ReconciliationFailed {
+                fiscal_number: fn_cfg.fiscal_number.clone(),
+                source,
+            })?;
+        }
+
         for fn_cfg in &fns {
             self.reconcile_one_fn(&_recon_guard, fn_cfg, deps, tip_guard_enabled, &mut summary)
                 .await?;
@@ -1147,6 +1166,41 @@ impl App {
             fiscal_number,
         )
         .await
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — the supervisor's interrupt of a drain
+    /// (`offline_sync::drain_interrupt::interrupt`), under the lock of the loop whose report it
+    /// acts on: the App reconcile mutex for the drain's (the drain runs under it), the register's
+    /// write lease for the held resolver's (the resolver runs under it). No wire call.
+    pub async fn interrupt_drain(
+        &self,
+        fiscal_number: &str,
+        cause: crate::services::offline_sync::drain_interrupt::Cause,
+    ) -> anyhow::Result<
+        Result<
+            crate::services::offline_sync::drain_interrupt::Interrupted,
+            crate::services::offline_sync::drain_interrupt::NotInterrupted,
+        >,
+    > {
+        use crate::services::offline_sync::drain_interrupt::{self, Cause};
+        match cause {
+            Cause::LastChkUnreachable => {
+                let _recon = self.inner.reconcile_mutex.lock().await;
+                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
+            }
+            Cause::HeldLastChkUnreachable => {
+                let _gate = self.acquire_fn_gate(fiscal_number).await;
+                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
+            }
+        }
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — forget `fiscal_number`'s drain back-off
+    /// (`offline_sync::backoff::forget`): its next scheduled drain tick runs at once. The
+    /// scheduled entry's own back-off rules are not changed.
+    pub async fn forget_drain_backoff(&self, fiscal_number: &str) {
+        let mut map = self.inner.backoff_state.lock().await;
+        crate::services::offline_sync::backoff::forget(&mut map, fiscal_number);
     }
 
     /// T3 (RULING 3.4) — the UNCONDITIONAL shift-limit auto-Z for one FN.

@@ -1100,6 +1100,7 @@ impl ActionRunner {
                 resolution,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
+                restore_stop_for_operator(pool, fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
                 // bd `PRRO_GATE-frt` part 2 — an `Accepted` ruling on the held document of an
                 // offline drain's stop is checked with the tax service BEFORE it is stored, under
@@ -1146,6 +1147,7 @@ impl ActionRunner {
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
                 let _lease = self.lease(fiscal_number).await?;
+                restore_stop_for_operator(pool, fiscal_number).await?;
                 admin::retry_delivery_by(
                     pool,
                     binding.dps.as_ref(),
@@ -1485,6 +1487,18 @@ async fn register_known(pool: &SqlitePool, fiscal_number: &str) -> Result<bool, 
     .fetch_one(pool)
     .await
     .map_err(|e| AdminError::Infrastructure(format!("look up the register: {e}")))
+}
+
+/// bd `PRRO_GATE-e69` step 3 — the operator's paths that need `STOP_MODE` («Передати ще раз»'s
+/// T2, the rulings' completion) begin with the classic stop when the register sells offline over
+/// a resting drain hold (`drain_interrupt::restore_stop`, under the caller's lease), then run
+/// unchanged. A refused or unanswered action leaves the classic stop; the resolver's next pass
+/// interrupts again if the tax service cannot be asked.
+async fn restore_stop_for_operator(pool: &SqlitePool, fiscal_number: &str) -> Result<(), AdminError> {
+    crate::services::offline_sync::drain_interrupt::restore_stop(pool, fiscal_number, "operator")
+        .await
+        .map(|_| ())
+        .map_err(|e| AdminError::Infrastructure(format!("restore the stop: {e:#}")))
 }
 
 // ───────────────────────────── the command line ─────────────────────────────

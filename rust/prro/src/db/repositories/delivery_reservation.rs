@@ -1034,10 +1034,15 @@ pub(crate) async fn authorize_resend(
     };
     let used = newest.sends;
     if let Some(max_wire_attempts) = authority.max_wire_attempts() {
-        let within_budget = used < max_wire_attempts;
+        // bd `PRRO_GATE-e69` step 3: attempts that provably NEVER LEFT are not counted against
+        // the cap — nothing of them reached the tax service.
+        let counted = attempts_that_may_have_left(tx, reservation_id, document_id, used)
+            .await
+            .map_err(ResendRefused::Db)?;
+        let within_budget = counted < max_wire_attempts;
         if !within_budget {
             return Err(ResendRefused::AttemptsSpent {
-                used,
+                used: counted,
                 max: max_wire_attempts,
             });
         }
@@ -1082,6 +1087,38 @@ pub(crate) async fn authorize_resend(
         wire_attempt: used + 1,
         attempt_no,
     })
+}
+
+/// bd `PRRO_GATE-e69` step 3 — the document's real attempts (`sends`, the first send included)
+/// that MAY have reached the tax service: all of them but those that provably never left (the
+/// transport's `NoResponse{LocalHandshakeFailure}` evidence — the first send's on its
+/// reservation, [`is_never_left_evidence`]; a resend's on its own closed `transport_trace` row,
+/// `transport_trace::RESEND_NEVER_LEFT_ERROR_KIND`, which only the resend door writes). The
+/// resolver's cap counts these; the evidence is the one slice E2's minimum-gap waiver reads.
+async fn attempts_that_may_have_left(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    sends: i64,
+) -> sqlx::Result<i64> {
+    let resends_never_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transport_trace \
+         WHERE document_id = ? AND is_probe = 0 AND completed_at IS NOT NULL \
+           AND error_kind IS ?",
+    )
+    .bind(crate::db::types::DbDocumentId(document_id))
+    .bind(crate::db::repositories::transport_trace::RESEND_NEVER_LEFT_ERROR_KIND)
+    .fetch_one(&mut **tx)
+    .await?;
+    let first: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT evidence_kind, evidence_text FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await?;
+    let first_never_left = first
+        .is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref()));
+    Ok(sends - resends_never_left - i64::from(first_never_left))
 }
 
 /// Slice E2 — did the document's NEWEST real attempt provably never leave (the transport's

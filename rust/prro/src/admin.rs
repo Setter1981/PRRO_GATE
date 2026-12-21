@@ -267,6 +267,19 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// GO_ONLINE refused (bd `PRRO_GATE-e69` step 3): a document of the register is held for its
+    /// delivery (an unresolved delivery reservation — a drain hold resting while the register
+    /// sells offline after an interrupted drain). Nothing but that hold's completion takes the
+    /// register to GOING_ONLINE (the held resolver heals it once the tax service answers, or
+    /// «Передати ще раз» / a ruling). Nothing was written.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: go-online refused (DELIVERY_HELD): a document \
+         of the register is held for its delivery — the register returns online when that \
+         document is resolved (by itself once the tax service answers, or with retry-delivery / \
+         resolve-operator-pending); nothing was changed"
+    )]
+    DeliveryHeld { fiscal_number: String },
+
     /// The operator's GO_OFFLINE refused: the register has no offline code its offline
     /// session's first document (the BEGIN) could take, so offline it could issue nothing.
     /// Nothing was written. The automatic entry refuses the same way, by the same count
@@ -528,6 +541,7 @@ impl AdminError {
             | AdminError::PasswordMismatch
             | AdminError::NotInExpectedMode { .. }
             | AdminError::DeliveryInFlight { .. }
+            | AdminError::DeliveryHeld { .. }
             | AdminError::NoOfflineCodes { .. }
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
@@ -1580,6 +1594,19 @@ impl std::fmt::Display for DeliveryInFlightRefusal {
 
 impl std::error::Error for DeliveryInFlightRefusal {}
 
+/// The in-envelope refusal of [`go_online_inner`] while a document is held for its delivery —
+/// mapped to [`AdminError::DeliveryHeld`].
+#[derive(Debug)]
+struct DeliveryHeldRefusal;
+
+impl std::fmt::Display for DeliveryHeldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a document of the register is held for its delivery")
+    }
+}
+
+impl std::error::Error for DeliveryHeldRefusal {}
+
 /// The operator's go-offline (`operator_actions`, both entrances) past an ENFORCED monthly limit:
 /// refused with [`AdminError::MonthLimitReached`] by the automatic entry's own predicate
 /// ([`crate::services::time_budget::offline_month_used_up`]). Reads only, before anything is
@@ -1820,6 +1847,15 @@ async fn go_online_inner(
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
+            // bd `PRRO_GATE-e69` step 3 — while a document is held for its delivery (a drain
+            // hold under an interrupted drain), nothing but that hold's completion takes the
+            // register to GOING_ONLINE: the S7-2 fence predicate, refused before anything is
+            // written.
+            if crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
+                .await?
+            {
+                return Err(anyhow::Error::new(DeliveryHeldRefusal));
+            }
             let flipped =
                 crate::db::repositories::node_state::set_mode_going_online_tx(tx, &fn_owned)
                     .await?;
@@ -1849,7 +1885,15 @@ async fn go_online_inner(
         })
     })
     .await
-    .map_err(|e| AdminError::Infrastructure(format!("go_online envelope: {e}")))?;
+    .map_err(|e| {
+        if e.downcast_ref::<DeliveryHeldRefusal>().is_some() {
+            AdminError::DeliveryHeld {
+                fiscal_number: fiscal_number.to_string(),
+            }
+        } else {
+            AdminError::Infrastructure(format!("go_online envelope: {e}"))
+        }
+    })?;
 
     Ok(GoOnlineOutcome {
         fiscal_number: fiscal_number.to_string(),

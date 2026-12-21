@@ -223,13 +223,30 @@ pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
 pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
 
+/// The states of the register's LIVE offline session a drain hold's document belongs to — the one
+/// definition: `DRAINING` (the session being delivered) or `OPEN` (the same session after the
+/// drain was interrupted while the tax service could not be asked, bd `PRRO_GATE-e69` step 3 —
+/// an offline document rests `SENDING` under an `OPEN` session only after an interrupt). Read by
+/// [`is_drain_hold`], by `delivery_retry::check` (T1) and by `accepted_check::drain_held`.
+pub(crate) const DRAIN_HOLD_SESSION_STATES: [&str; 2] = ["OPEN", "DRAINING"];
+
+/// [`DRAIN_HOLD_SESSION_STATES`] as an SQL list, `('OPEN','DRAINING')` (compile-time constants
+/// only — no user input).
+pub(crate) fn drain_hold_session_states_sql() -> String {
+    let quoted: Vec<String> = DRAIN_HOLD_SESSION_STATES
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect();
+    format!("({})", quoted.join(","))
+}
+
 /// Slice E2 — "A DRAIN HOLD", the one definition, read by this resolver's scope check and by the
 /// resend permit under its authority (`delivery_reservation::authorize_resend`): the held document
 /// of `reservation_id` is OFFLINE-origin (`offline_fiscal_no` set) and a document of the
-/// register's live offline session, which is `DRAINING` (`ux_offline_active` allows one live
-/// session) — a document of the backlog the drain delivers, whatever its type (the session's
-/// BEGIN, a sale, a return, service cash, a cash advance, a shift open or a Z issued offline) —
-/// AND the stop over it sent no shift of the register to manual reconciliation (part 1's D1,
+/// register's live offline session, `DRAINING` or `OPEN` ([`DRAIN_HOLD_SESSION_STATES`];
+/// `ux_offline_active` allows one live session) — a document of the backlog the drain delivers,
+/// whatever its type (the session's BEGIN, a sale, a return, service cash, a cash advance, a
+/// shift open or a Z issued offline) — AND the stop over it sent no shift of the register to manual reconciliation (part 1's D1,
 /// `delivery_resume::manual_reconciliation`). A drain escalates the shifts when it judges the
 /// outcome one for a person (a definite refusal; or our own defect behind an answer it could not
 /// use — the `WrapperBug` routing over a lost-answer leaf, which the reservation records as
@@ -240,18 +257,19 @@ pub(crate) async fn is_drain_hold(
     conn: &mut SqliteConnection,
     reservation_id: ReservationId,
 ) -> sqlx::Result<bool> {
-    let row: Option<(bool, String)> = sqlx::query_as(
+    let row: Option<(bool, String)> = sqlx::query_as(&format!(
         "SELECT fd.offline_fiscal_no IS NOT NULL AND EXISTS ( \
                     SELECT 1 FROM offline_sessions os \
                      WHERE os.offline_session_id = fd.offline_session_id \
                        AND os.fiscal_number = dr.fiscal_number \
-                       AND os.state = 'DRAINING'), \
+                       AND os.state IN {}), \
                 dr.fiscal_number \
          FROM delivery_reservation dr \
          JOIN fiscal_documents fd \
            ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
          WHERE dr.reservation_id = ?",
-    )
+        drain_hold_session_states_sql()
+    ))
     .bind(&reservation_id[..])
     .fetch_optional(&mut *conn)
     .await?;
@@ -382,6 +400,10 @@ pub struct HeldResolution {
     pub wire_attempts: i64,
     /// E1a: the verdict of the hold's latest `HELD_RESEND_RESULT`, if it was ever resent.
     pub last_resend_verdict: Option<String>,
+    /// bd `PRRO_GATE-e69` step 3: the pass's `lastChk` could not be asked (a transport-level
+    /// no-answer). Reported only — the supervisor's held-probe tick interrupts a drain stopped
+    /// over its hold on it (`offline_sync::drain_interrupt`); the pass itself does not.
+    pub last_chk_not_asked: bool,
 }
 
 /// One resolution attempt for a register. The caller holds the register's write lease
@@ -399,6 +421,19 @@ pub async fn resolve_held_for_fn(
     else {
         return Ok(None);
     };
+    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked — reported, nothing else (the
+    // supervisor decides about the mode). It answered and the drain is interrupted over this
+    // hold — the classic stop first, in its own short transaction, then the logic below exactly
+    // as it is: a register the tax service does not heal stays stopped, as before.
+    let last_chk_not_asked = matches!(probe, ProbeOutcome::TransportRetry { .. });
+    if !last_chk_not_asked {
+        crate::services::offline_sync::drain_interrupt::restore_stop(
+            pool,
+            fiscal_number,
+            HELD_RESOLVER_ACTOR,
+        )
+        .await?;
+    }
     let outcome = resolve_observed(pool, view, fiscal_number, &evidence, &probe).await?;
     // What the operator needs next to the verdict: attempts used, and what the last resend got.
     // ordering-justified: `audit_id` is the rowid alias — unique, so "latest" has one winner.
@@ -419,6 +454,7 @@ pub async fn resolve_held_for_fn(
         outcome,
         wire_attempts,
         last_resend_verdict,
+        last_chk_not_asked,
     }))
 }
 

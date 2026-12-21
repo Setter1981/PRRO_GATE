@@ -346,7 +346,9 @@ pub async fn check(
     fiscal_number: &str,
 ) -> sqlx::Result<Result<Hold, RetryRefused>> {
     let not_a_hold = |why: String| Ok(Err(RetryRefused::NotADrainHold { why }));
-    // T1 — the register's one live offline session is DRAINING (`ux_offline_active` allows one)…
+    // T1 — the register's one live offline session is the drain hold's (`ux_offline_active`
+    // allows one): DRAINING, or OPEN after an interrupted drain — the one definition,
+    // `held_resolution::DRAIN_HOLD_SESSION_STATES`…
     let sessions: Vec<(Vec<u8>, String)> = sqlx::query_as(
         "SELECT offline_session_id, state FROM offline_sessions \
          WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') ORDER BY rowid",
@@ -355,7 +357,9 @@ pub async fn check(
     .fetch_all(&mut *conn)
     .await?;
     let session_id = match sessions.as_slice() {
-        [(id, state)] if state == "DRAINING" => id.clone(),
+        [(id, state)] if held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) => {
+            id.clone()
+        }
         [] => return not_a_hold("the register has no offline session being delivered".into()),
         [(_, state)] => return not_a_hold(format!("the register's offline session is {state}")),
         many => {

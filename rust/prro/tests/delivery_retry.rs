@@ -804,7 +804,8 @@ async fn the_resolver_still_refuses_an_offline_document_and_keeps_its_cap_online
     use prro::db::repositories::delivery_reservation::ResendRefused;
     use prro::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
     // An offline document held after a lost answer the tax service did not get, its session made
-    // one that is not being delivered.
+    // one that is not being delivered (CLOSED: not the register's live session — since bd
+    // `PRRO_GATE-e69` step 3 an OPEN session is the drain hold's too, after an interrupt).
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
@@ -814,7 +815,7 @@ async fn the_resolver_still_refuses_an_offline_document_and_keeps_its_cap_online
     g.tax.drop_send_in(1);
     stop(&g).await;
     sqlx::query(
-        "UPDATE offline_sessions SET state = 'OPEN' WHERE fiscal_number = ? AND state = 'DRAINING'",
+        "UPDATE offline_sessions SET state = 'CLOSED' WHERE fiscal_number = ? AND state = 'DRAINING'",
     )
     .bind(FN)
     .execute(pool)

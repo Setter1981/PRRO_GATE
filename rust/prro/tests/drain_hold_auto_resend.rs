@@ -547,8 +547,10 @@ async fn a_document_of_the_detached_shift_lost_on_its_way_is_sent_again() {
 // ─── 5. the link down; resends that never left ────────────────────────────────────────
 
 /// Case 5a. The link drops in the middle of the drain and stays down — no send leaves, `lastChk`
-/// cannot be asked: every pass asks, learns nothing and does nothing (no send, the hold as it was,
-/// nothing counted against the cap). The link returns: the next pass sends at once (the first send
+/// cannot be asked: every pass asks, learns nothing and does nothing BY ITSELF (no send, the hold
+/// as it was, nothing counted against the cap; since bd `PRRO_GATE-e69` step 3 the pass only
+/// reports `last_chk_not_asked`, and the supervisor's held-probe tick interrupts the drain on it —
+/// `tests/drain_interrupted.rs`). The link returns: the next pass sends at once (the first send
 /// never left) and the drain finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn while_the_link_is_down_the_passes_do_nothing_and_spend_no_attempt() {
@@ -565,8 +567,11 @@ async fn while_the_link_is_down_the_passes_do_nothing_and_spend_no_attempt() {
     let sends = g.tax.sends();
     let asked = g.tax.last_chks();
     for pass in 1..=3 {
-        let outcome = resolver_pass(&g).await;
-        assert_kept(&outcome, |r| matches!(r, KeepReason::Indeterminate { .. }));
+        let resolution = resolver_pass_raw(&g).await.expect("something held");
+        assert_kept(&resolution.outcome, |r| {
+            matches!(r, KeepReason::Indeterminate { .. })
+        });
+        assert!(resolution.last_chk_not_asked, "reported, nothing else");
         assert_eq!(g.tax.last_chks(), asked + pass, "pass {pass} asked");
     }
     assert_eq!(g.tax.sends(), sends, "nothing sent");
@@ -586,9 +591,13 @@ async fn while_the_link_is_down_the_passes_do_nothing_and_spend_no_attempt() {
 
 /// Case 5b. `lastChk` answers but every send still goes nowhere: the first send never left, so
 /// the first pass sends at once; that resend never leaves either — its own trace row says so
-/// (`LocalHandshakeFailure`) — so the next pass, at once too, sends the third and last attempt;
-/// then the resolver sends no more (`ResendAttemptsSpent`), the link back or not, and keeps the
-/// register stopped. «Передати ще раз» (part 3, the minimum gap kept) delivers it.
+/// (`LocalHandshakeFailure`) — so the next pass, at once too, sends again, and so on. Since bd
+/// `PRRO_GATE-e69` step 3 attempts that provably never left are NOT counted against the cap
+/// (nothing of them reached the tax service; this pin said the opposite in slice E2): three such
+/// resends, the cap untouched. Then the link is half back — sends leave and are lost on their way
+/// (they MAY have reached the tax service): those count, and after three of them the cap still
+/// holds (`ResendAttemptsSpent`, the register stopped). «Передати ще раз» (part 3, the minimum
+/// gap kept) delivers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resends_that_never_left_wait_no_gap_and_the_cap_still_holds() {
     let g = gateway(Seam::Closed).await;
@@ -600,7 +609,7 @@ async fn resends_that_never_left_wait_no_gap_and_the_cap_still_holds() {
     stop(&g).await;
     let sends = g.tax.sends();
 
-    for attempt in 2..=3 {
+    for attempt in 2..=4 {
         let outcome = resolver_pass(&g).await;
         assert_kept(&outcome, |r| {
             matches!(r, KeepReason::ResendUnanswered { .. })
@@ -613,24 +622,34 @@ async fn resends_that_never_left_wait_no_gap_and_the_cap_still_holds() {
             Some("Transport".to_string()),
             Some("LocalHandshakeFailure".to_string()),
             Some("LocalHandshakeFailure".to_string()),
+            Some("LocalHandshakeFailure".to_string()),
         ],
         "each resend keeps its own never-left evidence"
     );
-    assert_kept(&resolver_pass(&g).await, |r| {
-        matches!(r, KeepReason::ResendAttemptsSpent { used: 3 })
-    });
-    g.tax.cut_link(0, None);
-    let_the_window_pass(pool).await;
-    assert_kept(&resolver_pass(&g).await, |r| {
-        matches!(r, KeepReason::ResendAttemptsSpent { used: 3 })
-    });
     assert_eq!(g.tax.sends(), sends, "no send reached the tax service");
+
+    // The link half back: each resend leaves and is lost on its way — it may have arrived.
+    g.tax.cut_link(0, None);
+    for attempt in 5..=7 {
+        let_the_window_pass(pool).await;
+        g.tax.drop_send_in(0);
+        assert_kept(&resolver_pass(&g).await, |r| {
+            matches!(r, KeepReason::ResendUnanswered { .. })
+        });
+        assert_eq!(wire_attempts(pool, "offline-sell-2").await, attempt);
+    }
+    let_the_window_pass(pool).await;
+    let sends = g.tax.sends();
+    assert_kept(&resolver_pass(&g).await, |r| {
+        matches!(r, KeepReason::ResendAttemptsSpent { used: 3 })
+    });
+    assert_eq!(g.tax.sends(), sends, "the cap holds: no further send");
     assert_eq!(node_mode(pool).await, "STOP_MODE");
 
     let report = press(&g).await;
     assert_eq!(report.exit_code, 0, "{report:?}");
     assert!(
-        report.stdout[0].contains("sent=wire_attempt_4 "),
+        report.stdout[0].contains("sent=wire_attempt_8 "),
         "{report:?}"
     );
     the_drain_finishes(&g).await;
@@ -772,9 +791,10 @@ async fn a_held_session_end_is_left_to_the_operator_as_before() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
 }
 
-/// Case 8c. An offline document held outside a session being delivered (its session made `OPEN`
-/// here — the drain moves it to `DRAINING` before its first send, so only a broken ledger rests
-/// so): not a drain hold — the resolver refuses to send it (`OfflineOrigin`), nothing sent.
+/// Case 8c. An offline document held outside a session being delivered (its session made
+/// `CLOSED` here — no longer the register's live session, so only a broken ledger rests so; since
+/// bd `PRRO_GATE-e69` step 3 an `OPEN` session is the drain hold's too, after an interrupted
+/// drain): not a drain hold — the resolver refuses to send it (`OfflineOrigin`), nothing sent.
 #[tokio::test]
 async fn an_offline_hold_outside_the_session_being_delivered_is_not_sent_again() {
     let g = gateway(Seam::Closed).await;
@@ -784,7 +804,7 @@ async fn an_offline_hold_outside_the_session_being_delivered_is_not_sent_again()
     g.tax.drop_send_in(2);
     stop(&g).await;
     sqlx::query(
-        "UPDATE offline_sessions SET state = 'OPEN' WHERE fiscal_number = ? AND state = 'DRAINING'",
+        "UPDATE offline_sessions SET state = 'CLOSED' WHERE fiscal_number = ? AND state = 'DRAINING'",
     )
     .bind(FN)
     .execute(pool)

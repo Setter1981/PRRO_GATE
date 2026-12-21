@@ -38,7 +38,7 @@ use crate::db::models::{
     ids::DocumentId,
 };
 use crate::db::repositories::{
-    audit_log, delivery_reservation, document_files,
+    audit_log, document_files,
     document_files::DocumentFileKind,
     fiscal_documents::{self as fd, DocumentRow, TransitionOutcome},
     fiscal_number_config as fn_config, node_state, offline_sessions,
@@ -1113,8 +1113,10 @@ async fn resolve_offline_dps_code(
     // quiescent scan.)
     // CS-3 S7-2 — fail-closed FN fence: refuse consuming an offline code (which
     // stamps offline issuance + advances the chain) while a delivery reservation
-    // is in-flight (INACTIVE today).
-    if delivery_reservation::fn_fence_active_tx(tx, fn_id).await? {
+    // is in-flight — except a drain hold resting under an interrupted drain (bd
+    // `PRRO_GATE-e69` step 3, the one exemption, `drain_interrupt`).
+    if crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(tx, fn_id).await?
+    {
         return Err(anyhow::anyhow!(
             "stage_sign offline-code refused: FN {fn_id} has an active delivery reservation (S7-2 fence)"
         ));

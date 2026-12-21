@@ -68,14 +68,17 @@ pub async fn drain_held(
     fiscal_number: &str,
     reservation_id: ReservationId,
 ) -> sqlx::Result<Option<DrainHeld>> {
-    let row: Option<(Vec<u8>, i64, String)> = sqlx::query_as(
+    // The register's live session of a drain hold: DRAINING, or OPEN after an interrupted drain
+    // (`held_resolution::DRAIN_HOLD_SESSION_STATES`, the one definition).
+    let row: Option<(Vec<u8>, i64, String)> = sqlx::query_as(&format!(
         "SELECT fd.document_id, fd.lnd, fd.doc_type \
          FROM delivery_reservation r \
          JOIN fiscal_documents fd ON fd.document_id = r.document_id \
          JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
          WHERE r.reservation_id = ? AND r.fiscal_number = ? AND fd.fiscal_number = ? \
-           AND s.fiscal_number = ? AND s.state = 'DRAINING'",
-    )
+           AND s.fiscal_number = ? AND s.state IN {}",
+        crate::services::reconciliation::held_resolution::drain_hold_session_states_sql()
+    ))
     .bind(&reservation_id[..])
     .bind(fiscal_number)
     .bind(fiscal_number)
