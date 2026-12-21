@@ -998,6 +998,61 @@ async fn b11_the_detached_shifts_document_held_interrupted_and_healed() {
     assert_eq!(doc_state(pool, "b-sell-3").await, "ACK");
 }
 
+/// B13. The oracle's new arm is exact: the interrupted state is clean, and a deliberately wrong
+/// ledger next to it is reported (`StuckSending`) — the held document made online-origin; the
+/// held document's session no longer `OPEN` while the node is `OFFLINE`.
+#[tokio::test]
+async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
+    use prro::db::invariant_scan::{scan, Violation};
+    async fn stuck(pool: &SqlitePool) -> bool {
+        scan(pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|v| matches!(v, Violation::StuckSending { .. }))
+    }
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    held_second_sale(&g, 10, sale_lost_on_its_way).await;
+    interrupted_over_the_hold(&g, "offline-sell-2").await;
+    assert!(!stuck(pool).await, "the interrupted state is clean");
+    let held = doc_hex(pool, "offline-sell-2").await;
+
+    // Not offline-origin.
+    let number: Option<i64> = sqlx::query_scalar(
+        "SELECT offline_fiscal_no FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(&held)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET offline_fiscal_no = NULL WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(&held)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(stuck(pool).await, "an online document under OFFLINE is stuck");
+    sqlx::query(
+        "UPDATE fiscal_documents SET offline_fiscal_no = ? WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(number)
+    .bind(&held)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(!stuck(pool).await, "clean again");
+
+    // Its session not OPEN.
+    sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(stuck(pool).await, "an OFFLINE node over a DRAINING session's hold is stuck");
+}
+
 /// B12. Nothing else passes the fence: an ONLINE hold (a lost answer of an online sale) still
 /// stops the register, the resolver's tick that cannot ask leaves it stopped, and offline issuance
 /// is refused even with the register put OFFLINE by hand; a drain hold under a register that is
