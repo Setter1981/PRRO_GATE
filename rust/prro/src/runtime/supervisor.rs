@@ -1631,6 +1631,14 @@ pub async fn drain_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_i
     drain_tick(app, registry, fn_ids, &shutdown).await;
 }
 
+/// The supervisor's return-online probe pass ([`probe_tick`], the real one) over `fn_ids`, for
+/// integration tests: no shutdown pending.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn probe_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_ids: &[String]) {
+    let (_keep, shutdown) = watch::channel(false);
+    probe_tick(app, registry, fn_ids, &shutdown).await;
+}
+
 /// The supervisor's held-probe loop's state across passes, for integration tests: the real
 /// pass ([`held_probe_tick`]) with its per-register back-off kept between calls.
 #[cfg(any(test, feature = "test-support"))]

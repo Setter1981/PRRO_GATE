@@ -1195,6 +1195,23 @@ impl App {
         }
     }
 
+    /// Integration tests: `elapsed` passes for `fiscal_number`'s drain back-off — its next
+    /// eligible moment moves `elapsed` earlier (the held count is kept), as if that much time had
+    /// gone by. Nothing else of the App is touched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn advance_drain_backoff_for_testing(
+        &self,
+        fiscal_number: &str,
+        elapsed: std::time::Duration,
+    ) {
+        let mut map = self.inner.backoff_state.lock().await;
+        if let Some(state) = map.get_mut(fiscal_number) {
+            if let Some(earlier) = state.next_eligible.checked_sub(elapsed) {
+                state.next_eligible = earlier;
+            }
+        }
+    }
+
     /// bd `PRRO_GATE-e69` step 3 — forget `fiscal_number`'s drain back-off
     /// (`offline_sync::backoff::forget`): its next scheduled drain tick runs at once. The
     /// scheduled entry's own back-off rules are not changed.
