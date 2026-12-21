@@ -26,6 +26,11 @@
 //! when there is one (a file without it reads as "none", and a file of U1's shape is written
 //! back key for key); every field of it is optional on reading and `why` is open text, so no
 //! content of it can make the state file unreadable. A U1 reader ignores the whole key.
+//!
+//! **Added after `failed_package`:** `rollback_retries` — a count, written only when a rollback
+//! was left unfinished on a failure that may pass by itself (absent reads as none, and a file
+//! without it is written back key for key). An older reader ignores the key; an older program
+//! that rewrites the file drops it — the count is information only, nothing decides by it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -130,6 +135,16 @@ pub struct UpdateState {
     /// swap keeps it. Not written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_package: Option<FailedPackage>,
+    /// ADDED after `failed_package` (module docs): how many starts ended with a rollback not
+    /// finished on a failure that may pass by itself — a file operation of putting the previous
+    /// program back or of restoring a database (`apply::FailureKind::MayPass`) — each for the
+    /// service manager to start the program again. Information only (the log, the
+    /// `UPDATE_ROLLED_BACK` row): nothing decides by it — the service manager's restart schedule
+    /// is the bound. `attempts` keeps its meaning (the starts of the new program while it awaits
+    /// confirmation): a start that goes on with a rollback is not counted there. Not written
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_retries: Option<u32>,
 }
 
 /// Why a package is remembered as failed ([`FailedPackage::why`]). Open text, never a closed
@@ -305,6 +320,7 @@ mod tests {
             last_result: None,
             updated_at: String::new(),
             failed_package: None,
+            rollback_retries: None,
         }
     }
 
@@ -539,6 +555,35 @@ mod tests {
             serde_json::to_value(&st).unwrap(),
             serde_json::from_str::<serde_json::Value>(GOLDEN_U1).unwrap()
         );
+    }
+
+    /// The field added after `failed_package`, `rollback_retries`, keeps the contract both ways:
+    /// this version reads it and writes it back key for key; the U1 reader (no
+    /// `deny_unknown_fields`) reads the same file; a file without it reads as none and is
+    /// written back without it (the golden files above stay what they are).
+    #[test]
+    fn the_rollback_retries_field_keeps_the_contract() {
+        let mut with = serde_json::from_str::<serde_json::Value>(GOLDEN_FAILED_PACKAGE).unwrap();
+        with["phase"] = serde_json::json!("rolling_back");
+        with["db_restored"] = serde_json::json!(true);
+        with["rollback_retries"] = serde_json::json!(2);
+        let st: UpdateState = serde_json::from_value(with.clone()).unwrap();
+        assert_eq!(st.rollback_retries, Some(2));
+        assert_eq!(st.phase, Phase::RollingBack);
+        assert_eq!(serde_json::to_value(&st).unwrap(), with);
+
+        let old: ReaderOfU1 = serde_json::from_value(with).unwrap();
+        assert_eq!(old.phase, Phase::RollingBack);
+        assert!(old.db_restored);
+
+        for golden in [GOLDEN_U1, GOLDEN_FAILED_PACKAGE] {
+            let st: UpdateState = serde_json::from_str(golden).unwrap();
+            assert_eq!(st.rollback_retries, None);
+            assert_eq!(
+                serde_json::to_value(&st).unwrap(),
+                serde_json::from_str::<serde_json::Value>(golden).unwrap()
+            );
+        }
     }
 
     #[test]
