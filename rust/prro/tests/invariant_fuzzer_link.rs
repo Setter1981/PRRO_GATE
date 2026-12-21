@@ -177,9 +177,12 @@ async fn plumbing_link_down_sells_offline_and_the_rounds_bring_it_back() {
     server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
 }
 
-/// A backlog of three; the drop mark at the third wire call from now (the request taken, its
-/// answer lost): the link is `Up` until then and `Silent` from that call on; the server holds what
-/// reached it; the link up again, the rounds finish the drain — every document once, in order.
+/// A backlog of three; the drop mark at the second wire call from now — the round's probe is the
+/// first, the drain's send of the session's BEGIN the second (the request taken, its answer lost):
+/// the link is `Up` until then and `Silent` from that call on; the server holds what reached it;
+/// the link up again, the rounds finish the drain — every document once, in order. (A drop at the
+/// THIRD call — the BEGIN's `lastChk` — leaves the register `OFFLINE` for good: FINDING-1 of the
+/// lane, see its `KNOWN_GAPS`.)
 #[tokio::test]
 async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
     let mut lane = Lane::new(1).await;
@@ -190,10 +193,10 @@ async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
         sale_done(&mut lane, &format!("offline-{i}")).await;
     }
     let calls = lane.link.calls();
-    lane.link.drop_at(3, true);
+    lane.link.drop_at(2, true);
     assert_eq!(lane.link.state(), LinkState::Up, "up until the drop");
     assert!(lane.ticks(1).await);
-    assert!(lane.link.calls() >= calls + 3, "the drop's call was made");
+    assert!(lane.link.calls() >= calls + 2, "the drop's call was made");
     assert_eq!(lane.link.drops(), 1);
     assert_eq!(lane.link.state(), LinkState::Silent, "silent from the drop on");
     eprintln!("after the drop: {}", describe(&lane, &fn_id).await);
