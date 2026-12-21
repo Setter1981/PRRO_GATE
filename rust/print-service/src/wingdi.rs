@@ -1076,16 +1076,9 @@ mod tests {
         let file = dir.join("sheet.pdf");
         let path = file.to_string_lossy().to_string();
         let drawer = IntoFile(path.clone());
-        let done = crate::driver::print_job(
-            &drawer,
-            &pdf.name,
-            "ps-test-pdf",
-            &l,
-            &grid,
-            None,
-            &|| true,
-        )
-        .expect("drawn into the file");
+        let done =
+            crate::driver::print_job(&drawer, &pdf.name, "ps-test-pdf", &l, &grid, None, &|| true)
+                .expect("drawn into the file");
         let need = plan(
             &l,
             &PageInfo {
