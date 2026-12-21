@@ -398,12 +398,11 @@ pub async fn check(
     // is never in the cohort, so by the same rule only `ACK` passes — a refused or held END must
     // not be resumed over (the crash-recovery finalize would close the session without it).
     let end_request_id = backlog_drain::session_end_request_id(fiscal_number, session_id);
-    let end: Option<(i64, String, String)> = sqlx::query_as(
-        "SELECT lnd, doc_type, state FROM fiscal_documents WHERE request_id = ?",
-    )
-    .bind(end_request_id.as_bytes().as_slice())
-    .fetch_optional(&mut *conn)
-    .await?;
+    let end: Option<(i64, String, String)> =
+        sqlx::query_as("SELECT lnd, doc_type, state FROM fiscal_documents WHERE request_id = ?")
+            .bind(end_request_id.as_bytes().as_slice())
+            .fetch_optional(&mut *conn)
+            .await?;
     if let Some((lnd, doc_type, state)) = end.filter(|(_, _, state)| state != "ACK") {
         return Ok(Err(ResumeRefused::DocumentNotDeliverable {
             lnd,
@@ -426,7 +425,8 @@ pub async fn check(
                 detached: false,
                 why: format!(
                     "the register's projection is {} and its current shift row {}",
-                    node.as_ref().map_or("missing", |(_, state, _)| state.as_str()),
+                    node.as_ref()
+                        .map_or("missing", |(_, state, _)| state.as_str()),
                     current_row.as_deref().unwrap_or("missing")
                 ),
             }));
@@ -522,10 +522,7 @@ async fn closing_state(
         [(_, state, _)] => Some(Err(format!(
             "its closing document ({state}) is not a document of the draining offline session"
         ))),
-        many => Some(Err(format!(
-            "it has {} live closing documents",
-            many.len()
-        ))),
+        many => Some(Err(format!("it has {} live closing documents", many.len()))),
     })
 }
 

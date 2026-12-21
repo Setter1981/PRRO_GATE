@@ -136,7 +136,11 @@ impl TaxService {
     fn assert_nothing_sent_twice(&self) {
         let sent = self.offline_sent.lock().unwrap().clone();
         let distinct: HashSet<&String> = sent.iter().collect();
-        assert_eq!(distinct.len(), sent.len(), "an offline document sent twice: {sent:?}");
+        assert_eq!(
+            distinct.len(),
+            sent.len(),
+            "an offline document sent twice: {sent:?}"
+        );
     }
 }
 
@@ -527,7 +531,11 @@ async fn rule_accepted_without_the_post_step(g: &Gateway) {
     })
     .await
     .expect("the ruling's transaction");
-    assert_eq!(node_mode(g.app.db()).await, "GOING_ONLINE", "fixture: ruled");
+    assert_eq!(
+        node_mode(g.app.db()).await,
+        "GOING_ONLINE",
+        "fixture: ruled"
+    );
 }
 
 async fn resume(g: &Gateway) -> Result<delivery_resume::Resumed, ResumeError> {
@@ -800,7 +808,14 @@ async fn stopped_online_shift(g: &Gateway) -> ShiftId {
     issue_online(g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
     go_offline(g, 10).await;
     for i in 1..=3 {
-        issue(g, CASHIER_A, "SELL", &format!("offline-sell-{i}"), CASH_SALE).await;
+        issue(
+            g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{i}"),
+            CASH_SALE,
+        )
+        .await;
     }
     link_back(g).await;
     g.tax.reject_send_in(2); // the BEGIN, the first sale, the second ← refused
@@ -823,7 +838,11 @@ async fn two_shifts(g: &Gateway) -> (ShiftId, ShiftId) {
     issue(g, CASHIER_B, "SHIFT_OPEN", "b-open-2", NO_GOODS).await;
     let second = current(pool).await;
     issue(g, CASHIER_B, "SELL", "b-sell-2", CASH_SALE).await;
-    assert_eq!(detached(pool).await, vec![first], "fixture: shift 1 detached");
+    assert_eq!(
+        detached(pool).await,
+        vec![first],
+        "fixture: shift 1 detached"
+    );
     (first, second)
 }
 
@@ -857,7 +876,11 @@ async fn one_shift_opened_online_is_opened_again_and_the_drain_finishes() {
     let shift = stopped_online_shift(&g).await;
     let halted = audit_rows(pool, HALTED).await;
     assert_eq!(halted.len(), 1);
-    assert_eq!(halted[0].1["current_shift_state"], "OPENED", "{}", halted[0].1);
+    assert_eq!(
+        halted[0].1["current_shift_state"], "OPENED",
+        "{}",
+        halted[0].1
+    );
 
     let ruled = rule_accepted_confirmed(&g).await;
     let resumed = resumed_by_the_ruling(&ruled);
@@ -1008,7 +1031,11 @@ async fn assert_both_shifts_return(reject_at: usize) {
     let (first, second) = stopped_across_shifts(&g, reject_at).await;
 
     let ruled = rule_accepted_confirmed(&g).await;
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "the node leaves the stop");
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "the node leaves the stop"
+    );
     let resumed = resumed_by_the_ruling(&ruled);
     let returned: Vec<(String, bool, &str)> = resumed
         .shifts
@@ -1073,7 +1100,10 @@ async fn an_accepted_number_the_tax_service_does_not_confirm_halts_the_resumed_d
     let sends = g.tax.sends();
     for round in 1..=2 {
         let halted = drain_tick(&g).await;
-        assert!(halted.is_err(), "round {round}: the replay halts: {halted:?}");
+        assert!(
+            halted.is_err(),
+            "round {round}: the replay halts: {halted:?}"
+        );
         assert_eq!(g.tax.sends(), sends, "round {round}: nothing is sent");
         let drift = audit_rows(pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await;
         assert_eq!(drift.len(), round, "{drift:?}");
@@ -1089,7 +1119,10 @@ async fn an_accepted_number_the_tax_service_does_not_confirm_halts_the_resumed_d
         assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
     }
     let sale = drive(&g, CASHIER_A, "SELL", "a-sale-meanwhile", CASH_SALE).await;
-    assert_ne!(sale.status, 200, "a GOING_ONLINE register refuses: {sale:?}");
+    assert_ne!(
+        sale.status, 200,
+        "a GOING_ONLINE register refuses: {sale:?}"
+    );
     g.tax.assert_nothing_sent_twice();
 
     let pending: i64 = sqlx::query_scalar(
@@ -1124,13 +1157,24 @@ async fn d1_after_a_lost_answer_the_rulings_post_step_writes_nothing() {
     link_back(&g).await;
     g.tax.lose_answer_in(1); // the BEGIN, the first sale ← taken, its answer lost
     stop(&g).await;
-    assert_eq!(row_state(pool, shift).await, "OPENED", "fixture: no escalation");
+    assert_eq!(
+        row_state(pool, shift).await,
+        "OPENED",
+        "fixture: no escalation"
+    );
     let taken = g.tax.last_id.lock().unwrap().clone().expect("taken");
 
     let ruled = rule_accepted(&g, &taken).await;
-    assert!(ruled.delivery_resume.is_none(), "{:?}", ruled.delivery_resume);
+    assert!(
+        ruled.delivery_resume.is_none(),
+        "{:?}",
+        ruled.delivery_resume
+    );
     assert!(audit_rows(pool, RESUMED).await.is_empty());
-    assert!(audit_rows(pool, REFUSED).await.is_empty(), "D1 writes nothing");
+    assert!(
+        audit_rows(pool, REFUSED).await.is_empty(),
+        "D1 writes nothing"
+    );
 
     let (_, _, finalized) = tick(&g).await;
     assert!(finalized);
@@ -1174,7 +1218,11 @@ async fn d2_a_shift_stopped_by_another_path_is_not_resumed() {
         .unwrap();
         let sessions = session_states(pool).await;
         if offline {
-            assert_eq!(sessions, vec!["OPEN".to_string()], "fixture: the session open");
+            assert_eq!(
+                sessions,
+                vec!["OPEN".to_string()],
+                "fixture: the session open"
+            );
         } else {
             assert!(sessions.is_empty(), "fixture: no offline session");
         }
@@ -1262,7 +1310,10 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
             ruled_out,
             ..
         })) => {
-            assert_eq!((doc_type.as_str(), state.as_str(), *ruled_out), ("SELL", RMR, true));
+            assert_eq!(
+                (doc_type.as_str(), state.as_str(), *ruled_out),
+                ("SELL", RMR, true)
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1305,9 +1356,17 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
         "TRACE after the END's refusal: tick {ran:?}, END {end_state}, mode {}",
         node_mode(pool).await
     );
-    assert_eq!(row_state(pool, shift).await, RMR, "fixture: escalated over the END");
+    assert_eq!(
+        row_state(pool, shift).await,
+        RMR,
+        "fixture: escalated over the END"
+    );
     assert_eq!(doc_state(pool, "offline-sell-2").await, "ACK", "fixture");
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture: no hold for an online END");
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "fixture: no hold for an online END"
+    );
     assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
     let before = ledger(pool).await;
     let audits = audit_total(pool).await;
@@ -1497,7 +1556,11 @@ async fn the_command_line_resumes_through_the_running_service_with_its_exit_code
     );
 
     rule_accepted_without_the_post_step(&g).await;
-    assert_eq!(row_state(pool, second).await, RMR, "fixture: the post-step never ran");
+    assert_eq!(
+        row_state(pool, second).await,
+        RMR,
+        "fixture: the post-step never ran"
+    );
     let before = ledger_but_shifts(pool).await;
     let report = run_command(&g.config_path, request(), None).await;
     assert_eq!(report.exit_code, 0, "{report:?}");
@@ -1512,7 +1575,11 @@ async fn the_command_line_resumes_through_the_running_service_with_its_exit_code
         )),
         "{report:?}"
     );
-    assert_eq!(ledger_but_shifts(pool).await, before, "nothing but the shifts");
+    assert_eq!(
+        ledger_but_shifts(pool).await,
+        before,
+        "nothing but the shifts"
+    );
     assert_eq!(projection(pool).await, (OLPD.to_string(), Some(second)));
     assert_eq!(row_state(pool, first).await, CLPD);
     assert_eq!(
@@ -1617,7 +1684,11 @@ async fn the_page_offers_the_button_exactly_when_the_check_passes_and_the_reason
     .await;
     assert_eq!(confirm.status.as_u16(), 200, "{}", confirm.body);
     assert!(confirm.body.contains(EXPLAINED), "{}", confirm.body);
-    assert_eq!(row_state(pool, shift).await, RMR, "the confirmation changes nothing");
+    assert_eq!(
+        row_state(pool, shift).await,
+        RMR,
+        "the confirmation changes nothing"
+    );
 
     let done = send(
         &router,
@@ -1706,7 +1777,11 @@ async fn a_failing_detached_move_rolls_back_the_current_shifts_move() {
 
     let failed = resume(&g).await;
     assert!(matches!(failed, Err(ResumeError::Internal(_))), "{failed:?}");
-    assert_eq!(row_state(pool, second).await, RMR, "the current shift's move rolled back");
+    assert_eq!(
+        row_state(pool, second).await,
+        RMR,
+        "the current shift's move rolled back"
+    );
     assert_eq!(projection(pool).await, (RMR.to_string(), Some(second)));
     assert_eq!(row_state(pool, first).await, RMR);
     assert_eq!(audit_total(pool).await, audits, "no row");
@@ -1765,7 +1840,11 @@ fn the_resume_seam_has_one_production_caller() {
                 !code.starts_with("//") && p.ends_with(allowed[1])
             })
             .count();
-        assert!(callers >= 1, "{needle}: its one caller {} calls it", allowed[1]);
+        assert!(
+            callers >= 1,
+            "{needle}: its one caller {} calls it",
+            allowed[1]
+        );
     }
     use prro::db::repositories::shifts::allowed_transition;
     for to in [

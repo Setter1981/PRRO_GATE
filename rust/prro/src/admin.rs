@@ -547,7 +547,8 @@ pub struct ResolveOutcome {
     /// bd `PRRO_GATE-frt` — after an `Accepted` ruling, "resume delivery" (the register's shifts
     /// back to their states before an offline drain's stop): resumed, refused, or failed. `None`
     /// — not an `Accepted` ruling, or nothing to resume (no shift in manual reconciliation).
-    pub delivery_resume: Option<crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
+    pub delivery_resume:
+        Option<crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
 }
 
 impl ResolveOutcome {
@@ -1304,7 +1305,9 @@ pub async fn resume_delivery_by(
                 fiscal_number: fiscal_number.to_string(),
                 refusal: Box::new(refusal),
             },
-            ResumeError::Internal(e) => AdminError::Infrastructure(format!("resume-delivery: {e:#}")),
+            ResumeError::Internal(e) => {
+                AdminError::Infrastructure(format!("resume-delivery: {e:#}"))
+            }
         })
 }
 
