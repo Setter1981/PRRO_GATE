@@ -305,7 +305,7 @@ fn print_raw(
     let (doc, job) = start_doc(&handle, document).map_err(|e| failed(Step::StartDoc, e, 0))?;
     let page = start_page(&handle).map_err(|e| failed(Step::StartPage, e, 0))?;
     let mut written = 0usize;
-    while written < bytes.len() {
+    if written < bytes.len() {
         let piece = &bytes[written..bytes.len().min(written + WRITE_PIECE)];
         let mut took: u32 = 0;
         // SAFETY: the handle is open with a page started; `piece` is readable for its length,
