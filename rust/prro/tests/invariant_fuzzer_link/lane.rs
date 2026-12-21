@@ -49,7 +49,9 @@
 //! session), FINDING-2 and FINDING-3 (the automatic offline entry and the resolver's automatic
 //! acceptance write CRITICAL rows), FINDING-4 (the replay of an issued return / service cash-out /
 //! cash advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5 part: a session END
-//! with no answer stops the register for a person). The masked findings are counted and printed at
+//! with no answer stops the register for a person), FINDING-6 (an online document's hold whose
+//! three resends were lost stays stopped: «Передати ще раз» is for drain holds only). The masked
+//! findings are counted and printed at
 //! the end of each test with the reach counters and the settle's distribution.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -364,6 +366,22 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    document at the server of a request with no answer, whose final replay the \
                    stopped register answers \"in flight\"",
         still_demanded: "P1, P3, P6, the rest of P2; P5 for every other register",
+    },
+    Gap {
+        id: "FINDING-6",
+        decision: "none — a defect: an ONLINE document's hold whose resolver resends are spent \
+                   (3, their answers lost) and that the tax service does not hold stays stopped \
+                   for a person; the resolver then only asks lastChk, and G3's action «Передати \
+                   ще раз» refuses it (DELIVERY_RETRY_NOT_A_DRAIN_HOLD: it is for an offline \
+                   drain hold only — services/reconciliation/delivery_retry.rs), though \
+                   held_resolution.rs's docs name it as the way on after the cap",
+        condition: "at the end of the settle the register is STOP_MODE over an unresolved \
+                    reservation of an ONLINE-origin sale / return / service cash / cash advance \
+                    whose sends the link delivered or lost number 3 or more, and the tax \
+                    service does not hold it",
+        admitted: "P5 for that register (the settle stops after G4's wait: nothing in \
+                   production resolves it)",
+        still_demanded: "P1, P2, P3, P6; P5 for every other register",
     },
     Gap {
         id: "FINDING-4",
@@ -1444,6 +1462,8 @@ impl Case {
                         masked.push((*reg, "FINDING-1"));
                     } else if self.finding_5(*reg).await {
                         masked.push((*reg, "FINDING-5"));
+                    } else if self.finding_6(*reg).await {
+                        masked.push((*reg, "FINDING-6"));
                     }
                 }
                 if masked.len() == not_working.len() {
@@ -1519,6 +1539,27 @@ impl Case {
             && active_hold(pool, fn_id)
                 .await
                 .is_some_and(|h| h.doc_type == "OFFLINE_SESSION_END")
+    }
+
+    /// FINDING-6's exact condition for register `reg` now.
+    async fn finding_6(&self, reg: usize) -> bool {
+        let pool = self.lane.db();
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        if gateway::node_mode(pool, fn_id).await != "STOP_MODE" {
+            return false;
+        }
+        let gaps = self.gaps(reg).await;
+        let Some(h) = &gaps.hold else {
+            return false;
+        };
+        let at_server = self
+            .lane
+            .link
+            .peer(fn_id)
+            .wire_issues()
+            .iter()
+            .any(|w| w.document_id.as_deref() == Some(h.document_id.as_str()));
+        gaps.g1 && gaps.g3 && !at_server
     }
 
     /// G4's settle action: the operator's ruling that matches the truth the link knows.
