@@ -1028,7 +1028,11 @@ async fn content_delivered_end_never_minted(g: &Gateway, case: &str) {
         ("DRAINING", "GOING_ONLINE", OLPD, None, 0),
         "fixture: every content document ACK, no END"
     );
-    assert_eq!(g.tax.sends(), END_SEND, "fixture: the content sent, no more");
+    assert_eq!(
+        g.tax.sends(),
+        END_SEND,
+        "fixture: the content sent, no more"
+    );
 }
 
 /// KNOWN GAP, pinned as it behaves today (bd `PRRO_GATE-y84` case 7, open: the planner's
@@ -1062,5 +1066,9 @@ async fn known_gap_a_session_whose_end_was_never_minted_is_closed_without_one() 
         "today: the crash-recovery finalize"
     );
     assert_eq!(after_restart, after_tick, "the restart changes nothing");
-    assert_eq!(g.tax.sends(), END_SEND, "no END ever reaches the tax service");
+    assert_eq!(
+        g.tax.sends(),
+        END_SEND,
+        "no END ever reaches the tax service"
+    );
 }
