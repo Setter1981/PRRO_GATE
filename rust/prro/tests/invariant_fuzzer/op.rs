@@ -349,6 +349,18 @@ pub enum Op {
     /// `OfflineReturn` and the crashes that mint one), not [`Op::PaidSell`] / [`Op::PaidReturn`],
     /// which bring their own goods (group 1) and legs through the ingress conversion.
     Basket(Basket),
+    /// The fuzzer's time axis (PRRO_GATE-91b) — the clock moves on by this many seconds: the
+    /// ONE fixed clock the case's write path, drains, go-offline and automatic Z are judged and
+    /// stamped by (`FuzzCtx::clock`, shared by every register of the case). Nothing reaches the
+    /// gateway; time passes even while the process is down. **Appended LAST**; like the baskets
+    /// it is not an arm of `strategy::op()` — the generators put it between the drawn steps by a
+    /// pure function of them (`strategy::with_time`), so every seed and every deterministic pin
+    /// decodes to the steps it decoded to before, plus the time steps.
+    AdvanceClock(i64),
+    /// The automatic Z's tick for the register (`App::auto_z_close_over_limit_for_fn` with the
+    /// case's clock): a shift at or past 24 h is closed by its Z, online or offline by the node's
+    /// mode; otherwise nothing. **Appended LAST**, generated like [`Op::AdvanceClock`].
+    AutoZTick,
 }
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).

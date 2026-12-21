@@ -198,9 +198,9 @@ pub async fn insert_opening(
 ///   such an edge the stamp stays correct).
 /// - `→ Closed`: stamps `closed_at = COALESCE(closed_at, <now>)`.
 ///   Only DRAINING → CLOSED triggers this — `closed_at` is the
-///   "normal shutdown" timestamp.  `<now>` is `Utc::now()` in RFC 3339,
-///   the clock and the form of `opened_at` (the session openers stamp
-///   `chrono::Utc::now().to_rfc3339()`): the 168h monthly budget
+///   "normal shutdown" timestamp.  `<now>` is RFC 3339, the clock and
+///   the form of `opened_at` (the session openers stamp their clock's
+///   `now_utc().to_rfc3339()`): the 168h monthly budget
 ///   (`time_budget::compute_budgets_for_fn`) reads both as one interval.
 ///   It was SQLite's `CURRENT_TIMESTAMP` (`YYYY-MM-DD HH:MM:SS`), which
 ///   the budget's RFC 3339 reader could not parse — every CLOSED session
@@ -218,12 +218,31 @@ pub async fn insert_opening(
 ///
 /// Branching in Rust (not SQL) keeps each arm's UPDATE simple and
 /// matches the W3 pattern in `fiscal_documents::transition_state`.
+///
+/// `<now>` here is the wall clock; [`transition_state_at`] takes it from the caller — the
+/// caller that has the clock the offline time limits are judged by passes that clock's now.
 pub async fn transition_state(
     tx: &mut WriteTxConn<'_>,
     session_id: OfflineSessionId,
     from: OfflineSessionState,
     to: OfflineSessionState,
     reason_abort: Option<&str>,
+) -> Result<TransitionOutcome, OfflineSessionError> {
+    transition_state_at(tx, session_id, from, to, reason_abort, chrono::Utc::now()).await
+}
+
+/// [`transition_state`] stamping `closed_at` / `aborted_at` with `now` (RFC 3339, the form of
+/// `opened_at`) instead of the wall clock: the session's end is a time the 168 h month is
+/// computed from (`time_budget::compute_budgets_for_fn`), so it comes from the same clock as
+/// the `now` the limit is judged at. `drained_at` stays SQLite's `CURRENT_TIMESTAMP`
+/// (bookkeeping, read by no limit).
+pub async fn transition_state_at(
+    tx: &mut WriteTxConn<'_>,
+    session_id: OfflineSessionId,
+    from: OfflineSessionState,
+    to: OfflineSessionState,
+    reason_abort: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<TransitionOutcome, OfflineSessionError> {
     if !allowed_transition(from, to) {
         return Ok(TransitionOutcome::Forbidden);
@@ -251,7 +270,7 @@ pub async fn transition_state(
             }
             OfflineSessionState::Closed => {
                 // The form and clock of `opened_at` (see the doc above).
-                let closed_at = chrono::Utc::now().to_rfc3339();
+                let closed_at = now.to_rfc3339();
                 sqlx::query(
                     "UPDATE offline_sessions \
                  SET state = ?, closed_at = COALESCE(closed_at, ?) \
@@ -274,7 +293,7 @@ pub async fn transition_state(
                 // the clock of opened_at / closed_at: without an end the
                 // 168h monthly budget counted an ABORTED session up to
                 // `now`, in every later month too.
-                let aborted_at = chrono::Utc::now().to_rfc3339();
+                let aborted_at = now.to_rfc3339();
                 sqlx::query(
                     "UPDATE offline_sessions \
                  SET state = ?, reason_abort = ?, aborted_at = COALESCE(aborted_at, ?) \
