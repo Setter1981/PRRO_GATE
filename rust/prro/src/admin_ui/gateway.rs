@@ -717,6 +717,60 @@ mod tests {
         );
     }
 
+    /// The "Шлюз" page says what a staged release waits for — each of the three reasons in its
+    /// own words — with the version and since when; nothing waiting, no such row.
+    #[test]
+    fn the_update_block_says_what_a_staged_release_waits_for() {
+        use super::{update_block, WAITING_ROW};
+        use crate::update::controller::{
+            Status, WAITS_FOR_DOCUMENT, WAITS_FOR_OPERATOR_REQUEST, WAITS_FOR_SHIFT,
+        };
+        let status = |waiting: Option<&str>| Status {
+            running_version: "0.2.1".to_string(),
+            enabled: true,
+            trusted_keys: true,
+            manifest_url: None,
+            staged_version: Some("0.2.2".to_string()),
+            staged_urgency: Some("normal".to_string()),
+            state: None,
+            state_result: None,
+            failed_package: None,
+            last_check: None,
+            last_result: None,
+            second_signature: None,
+            install_waits: None,
+            auto_install: None,
+            waiting: waiting.map(|why| {
+                (
+                    "0.2.2".to_string(),
+                    "2026-12-21T10:00:00+00:00".to_string(),
+                    why.to_string(),
+                )
+            }),
+        };
+        let reasons = [
+            (WAITS_FOR_SHIFT, "— відкрита зміна"),
+            (WAITS_FOR_DOCUMENT, "— документ у дорозі"),
+            (WAITS_FOR_OPERATOR_REQUEST, "— команда оператора"),
+        ];
+        for (why, words) in reasons {
+            let block = update_block(&status(Some(why)), "csrf", None);
+            assert!(block.contains(WAITING_ROW), "{why}: {block}");
+            assert!(block.contains(words), "{why}: {block}");
+            assert!(
+                block.contains("2026-12-21T10:00:00+00:00"),
+                "{why}: {block}"
+            );
+            for (other, other_words) in reasons {
+                if other != why {
+                    assert!(!block.contains(other_words), "{why} shows {other}: {block}");
+                }
+            }
+        }
+        let nothing = update_block(&status(None), "csrf", None);
+        assert!(!nothing.contains(WAITING_ROW), "{nothing}");
+    }
+
     /// An offline time limit config lifts says so in words — by the regime or by its own key —
     /// with the law's reason and that offline codes stay mandatory; an enforced one says "так".
     #[test]
