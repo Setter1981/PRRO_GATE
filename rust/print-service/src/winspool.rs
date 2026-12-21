@@ -250,7 +250,7 @@ fn start_doc<'p>(
     document: &str,
 ) -> Result<(Started<'p>, u32), SpoolError> {
     let mut name = wide("StartDocPrinterW", document)?;
-    let mut datatype = wide("StartDocPrinterW", "RAW")?;
+    let mut datatype = wide("StartDocPrinterW", "TEXT")?;
     let info = DOC_INFO_1W {
         pDocName: name.as_mut_ptr(),
         pOutputFile: ptr::null_mut(),
