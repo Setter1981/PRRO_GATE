@@ -945,7 +945,7 @@ impl ActionRunner {
                     reason,
                 )
                 .await?;
-                admin::go_offline_by(pool, fiscal_number, reason, actor)
+                admin::go_offline_by(pool, fiscal_number, reason, actor, self.clock.as_ref())
                     .await
                     .map(ActionOutcome::WentOffline)
             }

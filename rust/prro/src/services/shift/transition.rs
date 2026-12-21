@@ -20,10 +20,11 @@
 //! every function here is pure SQL on the caller's `WriteTxConn` — the
 //! caller owns the `with_immediate` envelope and the atomicity.
 
-use crate::db::models::enums::ShiftState;
+use crate::db::models::enums::{Severity, ShiftState};
 use crate::db::models::ids::ShiftId;
+use crate::db::repositories::audit_log;
 use crate::db::repositories::cash_carry_settings::CashCarryMode;
-use crate::db::repositories::shifts::{self, TransitionOutcome};
+use crate::db::repositories::shifts::{self, ShiftRow, TransitionOutcome};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::DbShiftId;
 use crate::services::cash_ledger;
@@ -107,7 +108,9 @@ fn closes_by_closing_document(from: ShiftState, to: ShiftState) -> bool {
 /// L0 — persist the closing drawer of `shift_id` in `shifts.cash_balance_kop`: its stored
 /// opening anchor plus the counted cash of the documents bound to it
 /// ([`cash_ledger::aggregate_shift_cash_tx`] → [`cash_ledger::derive_cash_on_hand`]), read
-/// in the caller's envelope so the value and the close commit together.
+/// in the caller's envelope so the value and the close commit together. Exact for any shift,
+/// current or not: both reads are keyed on `shift_id` (`fiscal_documents.shift_id`), none goes
+/// through `node_state` — so [`apply_detached_shift_transition`]'s edge 13 stores it too.
 ///
 /// Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
 async fn persist_closing_cash_tx(
@@ -290,8 +293,9 @@ async fn mirror_projection_tx(
 ///   (i)  INSERTs the `shifts` row `state='CREATED'` via
 ///        [`shifts::insert_created_tx`] (`shift_id` deterministic from the
 ///        SHIFT_OPEN document → an idempotent re-create collides on the PK;
-///        the partial-unique index `ux_shifts_one_open_per_fn` (migration
-///        026) is the schema-level backstop against a second open shift);
+///        the partial-unique index `ux_shifts_one_working_per_fn` (migration
+///        053, before it 026's `ux_shifts_one_open_per_fn`) is the schema-level
+///        backstop against a second working shift);
 ///   (ii) CASes the `node_state` projection `CLOSED → CREATED` and SETs
 ///        `current_shift_id`, keyed on `shift_state='CLOSED'`.  The pointer
 ///        is OVERWRITTEN, NOT required-NULL: a normal close leaves
@@ -344,8 +348,8 @@ pub async fn create_shift_in_mode_tx(
 ) -> anyhow::Result<()> {
     // (i) Mint the shifts row as CREATED.  An idempotent re-create of the
     //     SAME SHIFT_OPEN collides on the PK (deterministic shift_id); the
-    //     partial-unique index `ux_shifts_one_open_per_fn` backstops a
-    //     second open shift for the FN at the schema level.
+    //     partial-unique index `ux_shifts_one_working_per_fn` (053) backstops
+    //     a second working shift for the FN at the schema level.
     shifts::insert_created_in_mode_tx(
         tx,
         shift_id,
@@ -384,4 +388,277 @@ pub async fn create_shift_in_mode_tx(
         ));
     }
     Ok(())
+}
+
+// ─── Detached shifts (design "a new shift during a long outage", slice 1) ─────────────────────
+//
+// A DETACHED shift is a `shifts` row in `CLOSING_LOCAL_PENDING_DRAIN` (its Z issued offline and
+// waiting for the drain) — or, after an escalation, in `REQUIRES_MANUAL_RECONCILIATION` — whose
+// id is NOT `node_state.current_shift_id`. Derived, never stored
+// ([`shifts::detached_for_fn_tx`] lists them). Migration 053 lets such a row stand beside the
+// register's working shift. The three functions below are a detached shift's only moves; of
+// them only the detaching open writes `node_state` (it moves the projection to the new shift).
+// Nothing calls them from production code yet: slice 2 (the drain) and slice 5 (the admission)
+// wire them; the ingress still refuses a shift open on a closing register.
+//
+// Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
+
+/// The detaching open: mint a new shift `CREATED` for `fiscal_number` BESIDE its current shift
+/// `closing_shift_id`, which is closing in the offline drain (`CLOSING_LOCAL_PENDING_DRAIN`),
+/// and make the new one the register's current shift. The old row is not written; it becomes a
+/// detached shift.
+///
+/// Preconditions, checked in the caller's envelope before anything is written, each an `Err`
+/// that names it:
+///   * `open_mode` is `OFFLINE` — an online open beside a shift closing in the offline drain is
+///     never legitimate (the link is back: the drain closes the old shift first);
+///   * the row `closing_shift_id` exists, belongs to `fiscal_number`, and is
+///     `CLOSING_LOCAL_PENDING_DRAIN`.
+///
+/// Then, in the same envelope: the new row exactly as [`create_shift_in_mode_tx`] mints it (the
+/// same arguments, [`shifts::insert_created_in_mode_tx`]); the projection CAS
+/// `CLOSING_LOCAL_PENDING_DRAIN → CREATED` keyed on `current_shift_id = closing_shift_id`, which
+/// SETS the pointer to the new shift — `rows_affected != 1` (the projection is not that closing
+/// shift) is an `Err`, rolling back the caller's envelope with the INSERT; one Info audit row
+/// `SHIFT_DETACHED_PENDING_DRAIN` (entity: the old shift; payload: the register, the old and the
+/// new shift ids).
+///
+/// [`create_shift_in_mode_tx`] keeps requiring the projection `CLOSED`; this is the only open
+/// from another projection state.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_shift_beside_closing_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    closing_shift_id: ShiftId,
+    open_mode: &str,
+    opened_by_cashier_id: &str,
+    opening_cash_kop: i64,
+    opening_cash_mode: CashCarryMode,
+) -> anyhow::Result<()> {
+    let closing_hex = hex_lower(closing_shift_id.as_bytes());
+    let shift_hex = hex_lower(shift_id.as_bytes());
+    if open_mode != "OFFLINE" {
+        return Err(anyhow::anyhow!(
+            "create_shift_beside_closing_tx({fiscal_number}): open mode {open_mode:?} refused for \
+             shift {shift_hex} — a shift opens beside a shift closing in the offline drain only \
+             in the OFFLINE mode"
+        ));
+    }
+    let closing = shifts::get_tx(tx, closing_shift_id).await?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "create_shift_beside_closing_tx({fiscal_number}): the shift to detach {closing_hex} \
+             does not exist"
+        )
+    })?;
+    if closing.fiscal_number != fiscal_number {
+        return Err(anyhow::anyhow!(
+            "create_shift_beside_closing_tx({fiscal_number}): the shift to detach {closing_hex} \
+             belongs to register {other}, not to this one",
+            other = closing.fiscal_number,
+        ));
+    }
+    if closing.state != ShiftState::ClosingLocalPendingDrain {
+        return Err(anyhow::anyhow!(
+            "create_shift_beside_closing_tx({fiscal_number}): the shift to detach {closing_hex} \
+             is {state}, not CLOSING_LOCAL_PENDING_DRAIN — only a shift whose Z waits for the \
+             offline drain is detached",
+            state = closing.state.as_str(),
+        ));
+    }
+
+    shifts::insert_created_in_mode_tx(
+        tx,
+        shift_id,
+        fiscal_number,
+        open_mode,
+        opened_by_cashier_id,
+        opening_cash_kop,
+        opening_cash_mode,
+    )
+    .await?;
+
+    // The projection moves from the closing shift to the new one. This bare projection write
+    // lives HERE (the sole-writer allowlist) by design.
+    let rows_affected = sqlx::query(
+        "UPDATE node_state SET current_shift_id = ?, shift_state = 'CREATED' \
+         WHERE fiscal_number = ? AND shift_state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+           AND current_shift_id = ?",
+    )
+    .bind(DbShiftId(shift_id))
+    .bind(fiscal_number)
+    .bind(DbShiftId(closing_shift_id))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if rows_affected != 1 {
+        return Err(anyhow::anyhow!(
+            "create_shift_beside_closing_tx({fiscal_number}): node_state \
+             CLOSING_LOCAL_PENDING_DRAIN→CREATED CAS on current shift {closing_hex} produced \
+             rows_affected={rows_affected} (expected 1; the register's current shift is not that \
+             closing shift, or the node_state row is missing) for shift {shift_hex}"
+        ));
+    }
+
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "detached_shift_id": closing_hex,
+        "new_shift_id": shift_hex,
+    })
+    .to_string();
+    audit_log::append_tx(
+        tx,
+        "shift",
+        &closing_hex,
+        "SHIFT_DETACHED_PENDING_DRAIN",
+        Severity::Info,
+        None,
+        Some(&payload),
+    )
+    .await?;
+    Ok(())
+}
+
+/// A move of a DETACHED shift — the row only; `node_state` is never written. The allowed moves,
+/// nothing else: edge 13 `CLOSING_LOCAL_PENDING_DRAIN → CLOSED` (the drain delivered its Z) and
+/// edge 14 `CLOSING_LOCAL_PENDING_DRAIN → REQUIRES_MANUAL_RECONCILIATION` (a drain reject), both
+/// through the whitelist CAS [`shifts::transition_state`].
+///
+/// Preconditions, each an `Err` that names it, checked before anything is written: the move is
+/// one of the two; the row exists and belongs to `fiscal_number`; it is NOT the register's
+/// current shift (`node_state.current_shift_id` — the current shift moves with
+/// [`apply_shift_transition`], which mirrors the projection; a missing `node_state` row is an
+/// `Err` too).
+///
+/// On an applied edge 13 the closing drawer is stored as [`apply_shift_transition`] stores it
+/// ([`persist_closing_cash_tx`]): THAT shift's stored opening plus the counted cash of the
+/// documents bound to it (`fiscal_documents.shift_id`), never the current shift's.
+///
+/// Returns the CAS outcome: `Applied`, or `Conflict { observed }` when the row is not in `from`
+/// (nothing written).
+pub async fn apply_detached_shift_transition(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    from: ShiftState,
+    to: ShiftState,
+) -> anyhow::Result<TransitionOutcome> {
+    let shift_hex = hex_lower(shift_id.as_bytes());
+    if !is_detached_move(from, to) {
+        return Err(anyhow::anyhow!(
+            "apply_detached_shift_transition({fiscal_number}): {from} → {to} refused for shift \
+             {shift_hex} — a detached shift moves only CLOSING_LOCAL_PENDING_DRAIN → CLOSED \
+             (edge 13) or → REQUIRES_MANUAL_RECONCILIATION (edge 14)",
+            from = from.as_str(),
+            to = to.as_str(),
+        ));
+    }
+    register_shift_tx(
+        tx,
+        fiscal_number,
+        shift_id,
+        "apply_detached_shift_transition",
+    )
+    .await?;
+    if is_current_shift_tx(tx, fiscal_number, shift_id).await? {
+        return Err(anyhow::anyhow!(
+            "apply_detached_shift_transition({fiscal_number}): shift {shift_hex} is the \
+             register's current shift, not a detached one — move it with \
+             apply_shift_transition, which mirrors node_state"
+        ));
+    }
+    let outcome = shifts::transition_state(tx, shift_id, from, to).await?;
+    if let TransitionOutcome::Applied = outcome {
+        if closes_by_closing_document(from, to) {
+            persist_closing_cash_tx(tx, fiscal_number, shift_id).await?;
+        }
+    }
+    Ok(outcome)
+}
+
+/// The two moves of a detached shift: edges 13 and 14.
+fn is_detached_move(from: ShiftState, to: ShiftState) -> bool {
+    matches!(
+        (from, to),
+        (ShiftState::ClosingLocalPendingDrain, ShiftState::Closed)
+            | (
+                ShiftState::ClosingLocalPendingDrain,
+                ShiftState::RequiresManualReconciliation
+            )
+    )
+}
+
+/// The release of a DETACHED shift out of `REQUIRES_MANUAL_RECONCILIATION` back to
+/// `CLOSING_LOCAL_PENDING_DRAIN` (a detached shift only ever got there from it, edge 14) — the
+/// twin of [`release_shift_from_manual_reconciliation`] for a shift that is not current: the row
+/// only ([`shifts::release_detached_from_manual_reconciliation_tx`]), `node_state` never written.
+///
+/// Preconditions, each an `Err`: the row exists and belongs to `fiscal_number`; it is NOT the
+/// register's current shift (that one is released with
+/// [`release_shift_from_manual_reconciliation`]). Returns the CAS outcome: `Applied`, or
+/// `Conflict { observed }` when the row is not in manual reconciliation (nothing written).
+pub async fn release_detached_shift_from_manual_reconciliation(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+) -> anyhow::Result<TransitionOutcome> {
+    register_shift_tx(
+        tx,
+        fiscal_number,
+        shift_id,
+        "release_detached_shift_from_manual_reconciliation",
+    )
+    .await?;
+    if is_current_shift_tx(tx, fiscal_number, shift_id).await? {
+        return Err(anyhow::anyhow!(
+            "release_detached_shift_from_manual_reconciliation({fiscal_number}): shift \
+             {shift_hex} is the register's current shift, not a detached one — release it with \
+             release_shift_from_manual_reconciliation, which mirrors node_state",
+            shift_hex = hex_lower(shift_id.as_bytes()),
+        ));
+    }
+    Ok(shifts::release_detached_from_manual_reconciliation_tx(tx, shift_id).await?)
+}
+
+/// The row `shift_id`, which must exist and belong to `fiscal_number` — else an `Err` naming
+/// `caller`.
+async fn register_shift_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    caller: &str,
+) -> anyhow::Result<ShiftRow> {
+    let shift_hex = hex_lower(shift_id.as_bytes());
+    let row = shifts::get_tx(tx, shift_id).await?.ok_or_else(|| {
+        anyhow::anyhow!("{caller}({fiscal_number}): shift {shift_hex} does not exist")
+    })?;
+    if row.fiscal_number != fiscal_number {
+        return Err(anyhow::anyhow!(
+            "{caller}({fiscal_number}): shift {shift_hex} belongs to register {other}, not to \
+             this one",
+            other = row.fiscal_number,
+        ));
+    }
+    Ok(row)
+}
+
+/// Whether `shift_id` is `fiscal_number`'s current shift (`node_state.current_shift_id`). A
+/// missing `node_state` row is an `Err`: without it no shift can be told detached.
+async fn is_current_shift_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+) -> anyhow::Result<bool> {
+    let current: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
+            .bind(fiscal_number)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "shift transition-service({fiscal_number}): no node_state row — a detached \
+                     shift is told from the register's current shift"
+                )
+            })?;
+    Ok(current.as_deref() == Some(shift_id.as_bytes().as_slice()))
 }

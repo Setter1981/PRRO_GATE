@@ -11,15 +11,16 @@ It is a general product: it knows nothing about receipts, registers or taxes. Th
 is described for programmers in the `print-contract` crate (`rust/print-contract/src/lib.rs`);
 this page is for the person who installs and sets it up.
 
-**This version (P2)** prints to network printers that take ESC/POS commands over TCP (almost
+**This version (P3)** prints to network printers that take ESC/POS commands over TCP (almost
 every receipt printer with a network socket, usually port 9100), to printers of the Windows
-print system — the service's own ESC/POS commands go through the printer's Windows print queue
-as they are (`windows_raw`) — and can write each job into a folder instead (for tests). A
-Windows printer whose driver draws the page (`windows_driver`) comes in a later version.
+print system in two ways — the service's own ESC/POS commands through the printer's Windows
+print queue as they are (`windows_raw`), or the service draws the page on the printer's Windows
+driver (`windows_driver`: any printer that has a Windows driver, whatever its command language)
+— and can write each job into a folder instead (for tests).
 
 One program, one set of settings, one way to call it: only the **method** of a printer differs,
 and the methods differ by operating system. A method this build does not have is refused at
-start, naming it (`windows_raw` works only on Windows).
+start, naming it (`windows_raw` and `windows_driver` work only on Windows).
 
 ## How it works
 
@@ -64,7 +65,7 @@ A wrong settings file stops the start with a message that names the entry, for e
 Error: the settings are refused
 
 Caused by:
-    printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw)
+    printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw, windows_driver)
 ```
 
 ### As a Windows service — not in this version
@@ -143,30 +144,84 @@ base = "80mm"
 code_page = "cp1251"
 ```
 
+or one whose **Windows driver draws the page** (the service draws text and QR codes on it):
+
+```toml
+[[printer]]
+name = "front"
+method = "windows_driver"
+printer = "Receipt printer"
+base = "80mm"
+font = "Consolas"
+margin_left_mm = 2.5
+```
+
 ### A printer
 
 | key | what | |
 |---|---|---|
 | `name` | how requests name it: letters, digits, `-`, `_`, `.` | required, unique |
-| `method` | `escpos_tcp` (a network printer), `windows_raw` (a Windows printer, Windows only) or `file` (a folder). `windows_driver` is refused: a later version | required |
+| `method` | `escpos_tcp` (a network printer), `windows_raw` (a Windows printer, the service's own commands; Windows only), `windows_driver` (a Windows printer, its driver draws the page; Windows only) or `file` (a folder) | required |
 | `address` | `host:port` of the printer (`escpos_tcp` only) | required for `escpos_tcp` |
-| `printer` | the Windows printer's name (`windows_raw` only); not empty | required for `windows_raw` |
+| `printer` | the Windows printer's name (`windows_raw`, `windows_driver`); not empty | required for them |
 | `dir` | the folder (`file` only): each job becomes one `.prn` file with exactly the printer's bytes | required for `file` |
 | `base` | `58mm` or `80mm` paper | required |
 | `chars_per_line` | characters on a line (16–128) | from the base |
-| `code_page` | `cp866`, `cp1125` or `cp1251` | from the base |
-| `code_page_number` | the number the printer knows that code page by | the page's usual number |
-| `cut` | `none`, `partial` or `full` | from the base |
-| `qr` | `native` (the printer draws QR codes) or `none` | `native` |
-| `drawer` | a cash drawer is connected to the printer | `false` |
+| `code_page` | `cp866`, `cp1125` or `cp1251` (not `windows_driver`) | from the base |
+| `code_page_number` | the number the printer knows that code page by (not `windows_driver`) | the page's usual number |
+| `cut` | `none`, `partial` or `full` (not `windows_driver`) | from the base |
+| `qr` | `native` (the printer draws QR codes) or `none` (not `windows_driver`) | `native` |
+| `drawer` | a cash drawer is connected to the printer (not `windows_driver`) | `false` |
+| `font` | `windows_driver` only: the font to draw with (a monospace face; up to 31 characters) | Consolas, else Lucida Console, else Courier New — the first the computer has |
+| `margin_left_mm`, `margin_right_mm` | `windows_driver` only: a margin inside the printable width the driver reports, 0–10 mm (for a driver that reports more paper than the printer really prints on) | 0 |
 
 A key of another method is refused, naming the entry (`address` with `windows_raw`, `printer`
-with `escpos_tcp`, …). A `windows_raw` printer has the same capabilities as any other: the
+with `escpos_tcp`, `code_page` or `cut` with `windows_driver`, `font` with `windows_raw`, …). A
+`windows_raw` printer has the same capabilities as any other: the
 service sends it the same ESC/POS bytes, so `code_page`, `code_page_number`, `cut`, `qr` and
 `drawer` are the printer's own, as for a network printer, and the test sheet works unchanged.
 For that, the Windows printer must pass the bytes on as they are: its driver is the printer
 maker's ESC/POS driver or Windows' own "Generic / Text Only" — a driver that refuses data type
 `RAW` (some newer class drivers) fails the job `device_connect` with the Windows error.
+
+### `windows_driver`: the driver draws the page
+
+For a printer that has a Windows driver but does not take ESC/POS (or whose driver should do
+the work): the service draws the job on the driver's page.
+
+- **The same layout.** The job is laid out on the same character grid as for the other methods
+  (same wrapping, same pairs, same rules, same test sheet items). The service asks the driver
+  for its printable width and resolution and makes the character cell exactly as wide as
+  `chars_per_line` characters need (the few pixels left over are split left and right, so the
+  grid is centred; never clipped at the right edge, never a wide empty band), twice as high as
+  it is wide — the shape of a receipt printer's own font. Every character is drawn in its own
+  cell, so the columns of a receipt line up whatever the font. Bold and the double sizes work.
+- **Any letter.** Text is not limited to a code page: the driver draws Ukrainian and every other
+  letter. Control characters (and characters beyond U+FFFF, such as emoji) are refused, as is
+  any character a code page lacks for the other methods.
+- **QR codes** are drawn by the service itself (error correction M, the text's UTF-8 bytes) as
+  sharp squares of whole pixels, centred; `size` means the same as for a printer that draws its
+  own QR (dots of a 203 dpi head); a QR is never wider than the grid (its squares get smaller
+  instead) and never split across pages. A QR too big even with the smallest squares is
+  refused `bad_item`.
+- **Long receipts** are never cut off: the service asks the driver for a page as long as the
+  job. A driver that keeps its own page length gets the job on as many pages as it takes — no
+  line is cut through, lost or printed twice — and the answer says how many (`"pages": 3`).
+- **Cut and drawer** are the driver's: its own settings ("cut at the end of the document",
+  "open the drawer") decide. Such items are reported in `skipped`.
+- **No dialogs, ever.** Nothing that shows a window is called; a printer whose port asks for a
+  file name (`FILE:`, and the `PORTPROMPT:` of "print to PDF / XPS" printers) is refused
+  `device_connect` with that said. The system's default printer is never used or changed —
+  the printer is always the one named.
+- **The font**: `font = "…"` names it; without it the service takes Consolas, else Lucida
+  Console, else Courier New (Windows has had the last two since the 1990s). The face Windows
+  actually gives is shown in the printer's state and on the test sheet.
+- **Margins** (`margin_left_mm`, `margin_right_mm`, 0–10 mm) are for a driver that reports a
+  printable width the printer does not really print on: the grid moves in by them. There is no
+  scale and no offset setting: the service measures.
+- What is not known until a real printer has printed: that the driver of a given printer model
+  honours the page length the service asks for (a driver that does not still prints the whole
+  job, page by page), and how a driver that trims blank paper treats a `feed` at the end.
 
 What the bases give:
 
@@ -281,6 +336,20 @@ version does not ask the printer itself about paper-out or an open cover. By met
   is `failed` / `device_timeout`; if the queue had already begun taking it, it may still print
   later — look at the Windows queue before sending it again. While such a call has not returned,
   the next job of that printer fails at once (`device_timeout`) and is not sent.
+- `windows_driver` — the same as `windows_raw`: the Windows print queue took the whole drawn
+  document, and with `"mode": "wait"` the job is watched in the Windows queue the same way. The
+  answer also carries the pages the drawing took:
+
+  ```json
+  {"schema_version": 1, "outcome": "printed", "job_id": "order-1042", "pages": 1,
+   "skipped": [{"index": 6, "kind": "cut"}]}
+  ```
+
+  A document the service had begun is always ended, never cancelled (Windows' "abort the
+  document" would erase it from the queue): if drawing fails half-way the job is `failed`
+  (`device_write`) and what was drawn may still print. A QR code the driver's page turned out
+  too narrow for at print time (the page was not known yet when the job was accepted) fails the
+  job `bad_item`; the next such job is refused at once.
 
 The reason codes (`reason_code`): `bad_request`, `bad_schema_version`, `unknown_printer`,
 `inline_printer_off`, `bad_printer`, `unknown_item`, `bad_item`, `char_not_in_code_page`,
@@ -304,11 +373,26 @@ What the service last saw of each printer, without asking them:
 or `unknown` (not looked at yet, or the last look / job got no answer in time). `queued` counts
 the jobs not finished yet, the one being printed included. Times are UTC.
 
+A `windows_driver` printer's entry also shows what its driver said of its page at the last
+look or job, and the grid and font the service chose on it — and its capabilities show
+`"code_page": "unicode"`, `"code_page_number": 0` (the driver draws the letters), `"cut":
+"none"`, `"drawer": false` (the driver's own settings decide):
+
+```json
+{"schema_version": 1, "name": "front", "method": "windows_driver", "state": "ready", "queued": 0,
+ "capabilities": {"base": "80mm", "chars_per_line": 48, "code_page": "unicode",
+                  "code_page_number": 0, "cut": "none", "qr": "native", "drawer": false},
+ "page": {"printable_width_px": 576, "printable_height_px": 3200, "printable_width_mm": 72.1,
+          "dpi_x": 203, "dpi_y": 203, "cell_width_px": 12, "cell_height_px": 24,
+          "font": "Consolas", "font_height_px": 22}}
+```
+
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
 
 Looks at the printer now — for a network printer: can a connection be made within the time; for
-a folder: can it be written; for a Windows printer: what Windows says of it — and answers the
-same object as one entry of the list. `ready`, `unreachable`, or `unknown` when the look did not
+a folder: can it be written; for a Windows printer: what Windows says of it (for `windows_driver`
+also: its driver is asked for its page and the font) — and answers the same object as one entry
+of the list. `ready`, `unreachable`, or `unknown` when the look did not
 finish in time. Some printers take only one connection at a time: a look while such a printer
 is printing may say `unknown` or `unreachable`.
 
@@ -344,10 +428,17 @@ the Ukrainian alphabet in its code page (letters the page lacks are listed by th
 code page's upper half byte by byte (to check `code_page_number`), every text size, a pair, a
 QR code if the printer has QR, and a cut. Answers like a print job.
 
+For a `windows_driver` printer the sheet tells instead what the driver said and what the
+service chose — the printable width in millimetres and pixels, the page height and resolution,
+the character cell, the font Windows gave and its height, the font asked, the margins — then the
+ruler, every Ukrainian letter, every text size, bold, a pair and a QR code: one sheet shows
+whether the printer is set up right (the ruler's last digit at the right edge, nothing cut off,
+the QR sharp). The driver is asked first, within the wait; if it cannot be, the sheet says why.
+
 ## What it does not do (yet)
 
-- No Windows printing where the driver draws the page (`windows_driver`), no Linux device files
-  or CUPS, no COM ports, and it does not run as a Windows service yet.
+- No Linux device files or CUPS, no COM ports, no OPOS, and it does not run as a Windows
+  service yet.
 - Listens on this computer only.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.

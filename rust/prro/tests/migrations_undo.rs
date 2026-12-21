@@ -1,7 +1,8 @@
 //! The way back for the databases' structure, slice A1 (`prro::db::migrations_undo`): the gate
 //! over both embedded chains (main and secure), and the runner proven on MADE-UP migrations
-//! above the real sets. The real migrations above the main 0.2.1 floor (the first: 056,
-//! `document_header_snapshots`) are part of every made-up set built on the embedded one, so the
+//! above the real sets. The real migrations above the main 0.2.1 floor (053, `shifts detached
+//! closing`, and 056, `document_header_snapshots`) are part of every made-up set built on the
+//! embedded one, so the
 //! runner tests expect them beside the made-up ones ([`real_above_floor`]); each is covered by
 //! the generic round trip (forward, reverse, the program just below accepts the file, forward
 //! again). The secure chain's made-up migrations (9101, 9102) are at the end of the file.
@@ -1285,6 +1286,10 @@ async fn every_reverse_script_above_the_floor_round_trips() {
         assert_eq!(covered.len(), must.len(), "{kind:?}: counts");
         if kind == DatabaseKind::Main {
             assert!(covered.contains(&56), "056 is round-tripped: {covered:?}");
+            assert!(
+                covered.contains(&53),
+                "053 (shifts detached closing) is round-tripped: {covered:?}"
+            );
         }
     }
 }

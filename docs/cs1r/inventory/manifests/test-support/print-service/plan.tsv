@@ -1,0 +1,15 @@
+test-support	print-service	print-service::plan	a_long_receipt_on_a_page_as_long_as_the_job_has_no_page_break	false
+test-support	print-service	print-service::plan	a_long_receipt_on_short_pages_goes_on_page_by_page_without_losing_or_repeating_a_line	false
+test-support	print-service	print-service::plan	a_qr_never_straddles_a_page	false
+test-support	print-service	print-service::plan	a_qr_wider_than_the_grid_gets_smaller_modules_and_one_that_cannot_fit_is_refused	false
+test-support	print-service	print-service::plan	a_rule_of_dashes_is_one_line_of_equals_two_and_of_another_character_that_character	false
+test-support	print-service	print-service::plan	bold_double_and_alignment	false
+test-support	print-service	print-service::plan	golden_plan_58mm_203dpi	false
+test-support	print-service	print-service::plan	golden_plan_80mm_203dpi	false
+test-support	print-service	print-service::plan	margins_and_a_chars_per_line_override_move_and_size_the_grid	false
+test-support	print-service	print-service::plan	the_cell_fits_exactly_the_characters_per_line_and_the_remainder_centres_the_grid	false
+test-support	print-service	print-service::plan	the_driver_layout_is_not_held_to_a_code_page_but_refuses_controls_and_emoji	false
+test-support	print-service	print-service::plan	the_font_is_a_little_smaller_than_its_cell	false
+test-support	print-service	print-service::plan	the_layout_of_the_fixed_job_is_the_grid_every_method_prints	false
+test-support	print-service	print-service::plan	the_qr_is_the_items_text_in_byte_mode_error_correction_m	false
+test-support	print-service	print-service::plan	the_qr_module_is_the_whole_pixels_the_asked_size_gives_at_least_two	false

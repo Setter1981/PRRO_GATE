@@ -316,17 +316,97 @@ pub fn with_baskets<T: std::fmt::Debug>(
 }
 
 /// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating. The print oracle's
-/// baskets are put between them by a pure function of the drawn ops ([`with_baskets`]).
+/// baskets are put between them by a pure function of the drawn ops ([`with_baskets`]), and so
+/// are the time steps ([`with_time`]).
 pub fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
-    prop::collection::vec(op(), 1..=8).prop_map(|ops| with_baskets(ops, |_, b| Op::Basket(b)))
+    prop::collection::vec(op(), 1..=8).prop_map(|ops| {
+        let steps = with_baskets(ops, |_, b| Op::Basket(b));
+        with_time(steps, |_, op| op)
+    })
 }
 
 /// W6 slice 2b — the multi-FN intent-stream: each op is routed to one of two tenants by index.
 /// A NEW strategy fn (appended, its own capstone + regression namespace) rather than a changed
 /// `op_sequence`: the single-FN corpus indices must keep decoding to the same ops.  Sequences
 /// run a little longer (1..=10) than the single-FN lane so a two-tenant interleave still gives
-/// each tenant a usable share. A basket goes to the register of the step it precedes.
+/// each tenant a usable share. A basket goes to the register of the step it precedes, and so does
+/// a time step (the clock itself is the case's, whoever's step it is).
 pub fn multi_fn_op_sequence() -> impl Strategy<Value = Vec<(usize, Op)>> {
-    prop::collection::vec((0..2usize, op()), 1..=10)
-        .prop_map(|steps| with_baskets(steps, |(r, _), b| (*r, Op::Basket(b))))
+    prop::collection::vec((0..2usize, op()), 1..=10).prop_map(|steps| {
+        let steps = with_baskets(steps, |(r, _), b| (*r, Op::Basket(b)));
+        with_time(steps, |(r, _), op| (*r, op))
+    })
+}
+
+// ─── The time axis (PRRO_GATE-91b) ───
+
+/// The share of steps a time step is put before ([`with_time`]), in percent — about two per case.
+const TIME_PERCENT: u64 = 40;
+
+/// The ranges [`Op::AdvanceClock`] moves the clock by, in seconds: a mix in which every limit is
+/// within reach of an 8–10 step case — minutes, about an hour, 23–25 h (the 24 h shift limit from
+/// either side), 36–40 h (the session), several days (the 168 h month; up to 23 days, so a case
+/// started on 9 June crosses the Kyiv month boundary of 30 June 21:00 UTC in one step or two).
+pub const ADVANCE_RANGES: [(i64, i64); 5] = [
+    (60, 3_540),
+    (3_000, 4_200),
+    (82_800, 90_000),
+    (129_600, 144_000),
+    (172_800, 1_987_200),
+];
+
+/// The time step put before step `i` of a case whose steps read `case` (their `Debug` form), if
+/// any: an FNV-1a hash of the two (salted apart from the baskets') picks it — an advance from one
+/// of [`ADVANCE_RANGES`] (five in six) or the automatic Z's tick (one in six). A pure function of
+/// what was drawn, like [`basket_at`], and for the same reason: no draw of its own, so every seed
+/// and every deterministic pin decodes to the steps it decoded to before the time axis, plus the
+/// time steps.
+fn time_at(case: &str, i: usize) -> Option<Op> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in b"time axis"
+        .iter()
+        .copied()
+        .chain(case.bytes())
+        .chain(i.to_le_bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h % 100 >= TIME_PERCENT {
+        return None;
+    }
+    let pick = (h >> 16) % 6;
+    let Some(&(lo, hi)) = ADVANCE_RANGES.get(pick as usize) else {
+        return Some(Op::AutoZTick);
+    };
+    let span = u64::try_from(hi - lo + 1).expect("an advance range is ordered");
+    Some(Op::AdvanceClock(
+        lo + i64::try_from((h >> 24) % span).expect("a span fits"),
+    ))
+}
+
+/// Put a time step (made by `time_step` from the step it precedes, so a routed lane routes an
+/// automatic Z to that step's register) before some steps of a drawn case ([`time_at`]).
+pub fn with_time<T: std::fmt::Debug>(steps: Vec<T>, time_step: impl Fn(&T, Op) -> T) -> Vec<T> {
+    let case = format!("{steps:?}");
+    let mut out = Vec::with_capacity(steps.len() * 2);
+    for (i, step) in steps.into_iter().enumerate() {
+        if let Some(op) = time_at(&case, i) {
+            out.push(time_step(&step, op));
+        }
+        out.push(step);
+    }
+    out
+}
+
+/// The emergency regime of a case (production's `[offline]` config): none (most cases), the
+/// regime itself (both offline limits lifted), or one of the two lifted by its own key.
+pub fn lifted() -> impl Strategy<Value = crate::time_model::Lifted> {
+    use crate::time_model::Lifted;
+    prop_oneof![
+        3 => Just(Lifted::default()),
+        1 => Just(Lifted { session_36h: true, month_168h: true }),
+        1 => Just(Lifted { session_36h: true, month_168h: false }),
+        1 => Just(Lifted { session_36h: false, month_168h: true }),
+    ]
 }
