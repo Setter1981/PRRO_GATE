@@ -701,6 +701,61 @@ async fn with_the_seam_open_a_cashier_busy_on_another_register_cannot_open_the_n
     assert!(issued_offline(&a), "A is not busy elsewhere: {a:?}");
 }
 
+/// Fixture: cashier B opens a shift online on FN_OTHER.
+async fn b_busy_on_the_other_register(g: &Gateway) {
+    let busy = drive_on(g, FN_OTHER, CASHIER_B, "SHIFT_OPEN", "other-open", NO_GOODS).await;
+    assert_eq!(
+        busy.status_and_code(),
+        (200, "ACK"),
+        "fixture: B's shift on FN_OTHER"
+    );
+}
+
+/// The cashier-busy check runs for a closing register only with the seam open. With it closed,
+/// B — busy on FN_OTHER — asking for a shift on FN, whose shift is closing in the drain, hears
+/// FN's own refusal (`SHIFT_CLOSING_IN_FLIGHT`, the acquire stage), not the busy one; nothing
+/// minted.
+#[tokio::test]
+async fn with_the_seam_closed_a_busy_cashier_hears_the_closing_registers_own_refusal() {
+    let g = gateway(Seam::Closed, false).await;
+    let pool = g.app.db();
+    b_busy_on_the_other_register(&g).await;
+    shift_closing_in_the_drain(&g, 12, false).await;
+    let before = footprint(pool).await;
+
+    let refused = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
+    assert_eq!(
+        refused.status_and_code(),
+        (422, CLOSING_IN_FLIGHT),
+        "{refused:?}"
+    );
+    assert_eq!(refused.other, None, "{refused:?}");
+    assert_eq!(footprint(pool).await, before, "nothing minted");
+}
+
+/// The seam open lets the busy check run beside a CLOSING shift only — not beside a shift that is
+/// open: B, busy on FN_OTHER, asking for a shift on FN whose shift A opened offline
+/// (`OPENED_LOCAL_PENDING_DRAIN`) hears FN's own answer, `SHIFT_ALREADY_OPEN`; nothing minted.
+#[tokio::test]
+async fn with_the_seam_open_a_busy_cashier_hears_shift_already_open_beside_an_open_shift() {
+    let g = gateway(Seam::Open, false).await;
+    let pool = g.app.db();
+    b_busy_on_the_other_register(&g).await;
+    go_offline(&g, 12).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "a-open", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, "OPENED_LOCAL_PENDING_DRAIN");
+    let before = footprint(pool).await;
+
+    let refused = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
+    assert_eq!(
+        refused.status_and_code(),
+        (422, "SHIFT_ALREADY_OPEN"),
+        "{refused:?}"
+    );
+    assert_eq!(refused.other, None, "{refused:?}");
+    assert_eq!(footprint(pool).await, before, "nothing minted");
+}
+
 /// The code rule holds for the detaching open: after the closing shift's BEGIN, open and Z one
 /// code is left; the open needs two (itself and its Z — the BEGIN is issued) — refused
 /// `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` naming 1 and 2, nothing minted, no code drawn. A code more
