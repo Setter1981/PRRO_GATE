@@ -1621,6 +1621,7 @@ mod tests {
                     last_result: None,
                     updated_at: String::new(),
                     failed_package: None,
+                    rollback_retries: None,
                 },
             )
             .unwrap();
@@ -2302,6 +2303,7 @@ mod tests {
                     detail: "exit 3".into(),
                     at: "2026-12-19T10:00:00+00:00".into(),
                 }),
+                rollback_retries: None,
             },
         )
         .unwrap();
