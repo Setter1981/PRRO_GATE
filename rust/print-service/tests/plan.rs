@@ -333,7 +333,7 @@ fn the_font_is_a_little_smaller_than_its_cell() {
 fn golden_plan_58mm_203dpi() {
     let l = drawing_layout(&fixed_job(), &driver(Base::Mm58)).unwrap();
     let p = plan(&l, &page(W58, 2000, 203, false), &grid(32)).unwrap();
-    let head = vec![
+    let head = [
         text(156, 0, 24, 48, true, "Чек"),
         text(0, 48, 12, 24, false, "Хліб"),
         rect(0, 81, 384, 2),
@@ -367,7 +367,7 @@ fn golden_plan_58mm_203dpi() {
 fn golden_plan_80mm_203dpi() {
     let l = drawing_layout(&fixed_job(), &driver(Base::Mm80)).unwrap();
     let p = plan(&l, &page(W80, 2000, 203, false), &grid(48)).unwrap();
-    let head = vec![
+    let head = [
         text(252, 0, 24, 48, true, "Чек"),
         text(0, 48, 12, 24, false, "Хліб"),
         rect(0, 81, 576, 2),
