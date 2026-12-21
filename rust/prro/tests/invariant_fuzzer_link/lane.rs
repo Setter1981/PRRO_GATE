@@ -376,10 +376,14 @@ async fn backlog(pool: &SqlitePool, fn_id: &str) -> i64 {
 }
 
 /// The documents of the request with key `idem` (the re-issue of a send that never left
-/// included): `(document id, state)`.
-async fn documents_of(pool: &SqlitePool, fn_id: &str, idem: &str) -> Vec<(String, String)> {
-    sqlx::query_as(
-        "SELECT lower(hex(fd.document_id)), fd.state FROM fiscal_documents fd \
+/// included): `(document id, state, issued)` — `issued` by production's one definition of
+/// issuance, `fiscal_documents::is_issued` (an online document: its server number stamped; an
+/// offline one: at `OFFLINE_LOCAL_ACK` or beyond). P3 reads it: a document the operator ruled not
+/// accepted rests `REQUIRES_MANUAL_RECONCILIATION` with no number, and is not issued.
+async fn documents_of(pool: &SqlitePool, fn_id: &str, idem: &str) -> Vec<(String, String, bool)> {
+    let rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT lower(hex(fd.document_id)), fd.state, fd.offline_fiscal_no, fd.server_fiscal_no \
+         FROM fiscal_documents fd \
          JOIN ingress_inbox i ON i.request_id = fd.request_id \
          WHERE fd.fiscal_number = ?1 AND (i.idempotency_key = ?2 OR i.idempotency_key IN ( \
                SELECT 'offline-reissue-' || lower(hex(i2.request_id)) FROM ingress_inbox i2 \
@@ -389,7 +393,14 @@ async fn documents_of(pool: &SqlitePool, fn_id: &str, idem: &str) -> Vec<(String
     .bind(idem)
     .fetch_all(pool)
     .await
-    .unwrap()
+    .unwrap();
+    rows.into_iter()
+        .map(|(id, state, offline, sfn)| {
+            let issued =
+                prro::db::repositories::fiscal_documents::is_issued(&state, offline, sfn.as_deref());
+            (id, state, issued)
+        })
+        .collect()
 }
 
 fn not_issued(state: &str) -> bool {
@@ -703,7 +714,11 @@ impl Case {
         let ans = classify(answer.as_ref());
         if let Some(a) = &answer {
             if lane_bug_code(&a.code) {
-                panic!("LANE BUG: a cash floor or a payment guard refused {command}: {a:?}");
+                panic!(
+                    "\nTRACE LANE BUG: a cash floor or a payment guard refused {command}: {a:?}\n\
+                     TRACE the trace:\nTRACE   {}",
+                    self.trace[self.trace.len().saturating_sub(30)..].join("\nTRACE   ")
+                );
             }
         }
         self.note(format!(
@@ -1130,7 +1145,7 @@ impl Case {
         let req = &self.w.reqs[idx];
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
-        let issued: Vec<&(String, String)> = docs.iter().filter(|(_, s)| !not_issued(s)).collect();
+        let issued: Vec<&(String, String, bool)> = docs.iter().filter(|d| d.2).collect();
         if issued.len() > 1 {
             self.fail(
                 "P3 (an answer is the truth)",
@@ -1154,7 +1169,7 @@ impl Case {
                     .into_iter()
                     .filter_map(|w| w.document_id)
                     .collect();
-                if docs.iter().any(|(d, _)| at_server.contains(d)) {
+                if docs.iter().any(|(d, _, _)| at_server.contains(d)) {
                     self.fail(
                         "P3 (an answer is the truth)",
                         format!("{} answered refused ({code}) but the server holds a document of it: {docs:?}", req.idem),
@@ -1198,7 +1213,7 @@ impl Case {
                 documents_of(self.lane.db(), &fn_id, &idem)
                     .await
                     .iter()
-                    .any(|(d, _)| d == &h.document_id)
+                    .any(|(d, _, _)| d == &h.document_id)
             }
             _ => false,
         };
