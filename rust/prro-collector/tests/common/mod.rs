@@ -288,6 +288,7 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         org_name: None,
         point_name: None,
         address: None,
+        detached_shifts: None,
     }
 }
 

@@ -260,6 +260,11 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 .bind(fiscal_number)
                 .fetch_one(pool)
                 .await?;
+        // Its DETACHED shifts — closed offline, the Z not yet with the tax service, the next shift
+        // opened after them (a long outage); sent only when there are any.
+        let detached = crate::db::repositories::shifts::detached_for_fn(pool, fiscal_number)
+            .await?
+            .len();
         let (node_mode, shift_state, offline_secs) =
             node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into(), 0));
         // When the current shift was opened: the admin page's own read-only projection (the
@@ -304,6 +309,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             org_name: org_name.as_deref().and_then(header_text),
             point_name: point_name.as_deref().and_then(header_text),
             address: address.as_deref().and_then(header_text),
+            detached_shifts: (detached > 0).then(|| u64::try_from(detached).unwrap_or(u64::MAX)),
         });
     }
 
