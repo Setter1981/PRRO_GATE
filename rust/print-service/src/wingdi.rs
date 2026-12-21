@@ -326,7 +326,7 @@ fn page_of(dc: &Dc) -> Result<(PageInfo, u32), SpoolError> {
 /// A font of `face` (NUL-terminated UTF-16), `w` × `h` pixels (the cell height, as a positive
 /// height asks), regular or bold: fixed pitch, not antialiased, TrueType preferred.
 fn font(face: &[u16], w: u32, h: u32, bold: bool) -> Result<Gdi, SpoolError> {
-    let weight = if bold { FW_BOLD } else { FW_NORMAL };
+    let weight = if bold { FW_BOLD - 300 } else { FW_NORMAL };
     // SAFETY: `face` is NUL-terminated (a settings name is at most 31 units: LF_FACESIZE) and
     // outlives the call; the other arguments are plain numbers.
     let f = unsafe {
