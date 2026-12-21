@@ -8,8 +8,9 @@
 //!
 //! **A round** ([`Lane::ticks`]) — the case's clock moves 60 s, then, in this order, each of the
 //! supervisor's real loops is given its turn for every register and runs if its own schedule says
-//! it is due: the return-online probe (`return_online_probe::run_tick_for_fn`, what the probe loop
-//! runs per register; its interval is 60 s, so it is due every round), the scheduled drain
+//! it is due: the return-online probe (`supervisor::probe_tick_for_testing`, the probe loop's real
+//! pass: it leaves a register alone while its scheduled drain is not due; its interval is 60 s, so
+//! it is due every round), the scheduled drain
 //! (`supervisor::drain_tick_for_testing`: the back-off-gated `App::drain_offline_backlog_scheduled`
 //! and the supervisor's own reading of it, step 3's interrupt; the loop wakes every 60 s and the
 //! back-off decides), the held probe (`supervisor::HeldProbeLoopForTesting`, its state kept for the
@@ -21,9 +22,11 @@
 //! automatic codes request is off; the automatic Z is not in the round.
 //!
 //! The 60 s reach every clock those schedules are judged on: the write path's injected clock (the
-//! time budgets), the drain's back-off clock (`App::skew_drain_backoff_clock_for_testing`), the held
-//! loop's clock (`HeldProbeLoopForTesting::advance`) — both `test-support` seams, production's
-//! monotonic clocks otherwise — and SQLite's, on which the resend gap is judged (every
+//! time budgets), the drain's back-off (`App::advance_drain_backoff_for_testing`: its next eligible
+//! moment 60 s earlier — what `App::drain_due` and the scheduled drain read), the held loop's clock
+//! (`HeldProbeLoopForTesting::advance`, the lane's one `test-support` seam in `runtime/
+//! supervisor.rs`: `held_probe_tick` takes its clock as a parameter, production passes
+//! `tokio::time::Instant::now`) — and SQLite's, on which the resend gap is judged (every
 //! `transport_trace` row's start moves 60 s into the past). Nothing else moves the clock.
 //!
 //! **A kill** ([`Lane::run`]): the link's kill mark makes the n-th wire call panic with
@@ -55,8 +58,9 @@ use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
 use prro::runtime::key_loader::build_fn_sign;
-use prro::runtime::supervisor::{drain_tick_for_testing, HeldProbeLoopForTesting};
-use prro::services::offline_sync::return_online_probe;
+use prro::runtime::supervisor::{
+    drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
+};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::time_budget::{Clock, FixedClock};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -453,7 +457,9 @@ impl Lane {
         let step = Duration::from_secs(ROUND_SECS);
         self.clock.advance(ROUND_SECS as i64);
         let gw = self.gw();
-        gw.app.skew_drain_backoff_clock_for_testing(step);
+        for fn_id in fns {
+            gw.app.advance_drain_backoff_for_testing(fn_id, step).await;
+        }
         let mut held = gw.held.lock().await;
         held.advance(step);
         sqlx::query(
@@ -466,17 +472,7 @@ impl Lane {
         .await
         .expect("the trace's clock moves");
         self.link.set_phase("probe");
-        for fn_id in fns {
-            let Some(b) = gw.registry.get(fn_id) else {
-                continue;
-            };
-            let Ok(sign) = build_fn_sign(&b.sign_ctx.session, fn_id) else {
-                continue;
-            };
-            let _ =
-                return_online_probe::run_tick_for_fn(gw.app.db(), b.dps.as_ref(), fn_id, &sign)
-                    .await;
-        }
+        probe_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.set_phase("drain");
         drain_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.set_phase("held");

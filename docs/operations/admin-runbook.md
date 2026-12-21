@@ -221,9 +221,14 @@ the held document's resolution takes the register back. Once the tax service ans
 first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row, `by` = the resolver /
 the operator / boot) and today's rules apply unchanged: the document there → accepted; the one
 before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
-below. A restart in this state puts the classic stop back at boot (nothing is sent; the register sells
-offline again after the first question that gets no answer). An operator's own drain and
-`check-held` never interrupt.
+below — and after such an answer (another tip, an answer the service could not read, a refusal of
+the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row) the drain is
+never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link (the drain
+starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
+register sells offline, the return-online probe waiting for the drain to be due. A restart in this
+state first issues offline a sale the process died in the middle of, then puts the classic stop back
+(nothing is sent; the register sells offline again after the first question that gets no answer). An
+operator's own drain and `check-held` never interrupt.
 
 **When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
 itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
@@ -321,7 +326,7 @@ After any Hold outcome on FN-A, per-FN backoff schedules next drain tick:
 
 **Per-FN isolation**: Backoff on FN-A не torcha FN-B.  Healthy FNs continue normal drain cadence.
 
-**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) clears it too: once the probe brings the register back, the first scheduled drain tick runs at once.
+**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) does NOT clear it: the return-online probe leaves an `OFFLINE` register alone while its drain is not due, so after the link is back the register leaves `OFFLINE` within one back-off window (at most 30 min, plus one probe and one drain interval) and sells offline meanwhile.
 
 **30min cap rationale**: aligns з 36h offline cap window (cert.NotAfter-2160min) — ~72 retries fit, sufficient coverage without operator alert spam.
 

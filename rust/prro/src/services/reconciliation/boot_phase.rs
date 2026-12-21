@@ -2462,6 +2462,35 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
     .await
 }
 
+/// bd `PRRO_GATE-e69` step 3, review round R6 — the first step of boot's order for a register
+/// that sells offline over a resting drain hold (an interrupted drain): its documents not issued
+/// yet (`PREPARED` / `SIGNED`: a sale the process died in the middle of) are settled while the
+/// register is still `OFFLINE`, by the same per-document dispatch boot runs for any offline
+/// register (the offline acknowledgement — no wire call). Only then does the caller give the
+/// classic stop back (`drain_interrupt::restore_stop`), which the per-register pass preserves
+/// (branch f). The register's other pending documents are not visited here: the held one rests
+/// `SENDING`, and that dispatch would move it to `ERROR_RETRYABLE` under the hold. The outcomes
+/// join `summary.docs_advanced`. The caller checks that the hold rests offline.
+pub async fn settle_unissued_before_stop(
+    _guard: &super::ReconcileGuard<'_>,
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    deps: Option<&super::RuntimeView<'_>>,
+    summary: &mut ReconciliationSummary,
+) -> anyhow::Result<()> {
+    use crate::db::models::enums::DocState;
+    let mut histogram = DispatchHistogram::default();
+    for doc in crate::db::repositories::fiscal_documents::list_pending_for_fn(pool, fiscal_number)
+        .await?
+        .iter()
+        .filter(|doc| matches!(doc.state, DocState::Prepared | DocState::Signed))
+    {
+        dispatch_pending_doc(pool, doc, deps, &mut histogram).await?;
+    }
+    summary.docs_advanced.merge(&histogram);
+    Ok(())
+}
+
 pub async fn run_boot_reconciliation(
     _guard: &super::ReconcileGuard<'_>,
     pool: &SqlitePool,
