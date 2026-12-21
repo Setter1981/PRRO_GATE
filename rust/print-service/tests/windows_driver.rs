@@ -96,7 +96,12 @@ async fn the_test_printers_driver_is_asked_and_its_state_shows_the_page_and_the_
     assert_eq!(v["method"], "windows_driver", "{v}");
     assert_eq!(v["capabilities"]["code_page"], "unicode", "{v}");
     let page = &v["page"];
-    for key in ["printable_width_px", "printable_height_px", "dpi_x", "dpi_y"] {
+    for key in [
+        "printable_width_px",
+        "printable_height_px",
+        "dpi_x",
+        "dpi_y",
+    ] {
         assert!(page[key].as_u64().unwrap_or(0) > 0, "{key}: {v}");
     }
     assert!(page["cell_width_px"].as_u64().unwrap_or(0) >= 4, "{v}");
@@ -133,7 +138,10 @@ async fn a_drawn_job_waits_in_the_held_queue_under_its_job_id_with_its_pages_and
             eprintln!("the queue does not count {job_id}'s pages (0)");
         }
         let (_, st) = svc.get("/v1/printers").await;
-        eprintln!("the held printer's state after the job: {}", st["printers"][0]);
+        eprintln!(
+            "the held printer's state after the job: {}",
+            st["printers"][0]
+        );
     }
 }
 

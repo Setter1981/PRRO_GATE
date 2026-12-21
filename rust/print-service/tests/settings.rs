@@ -377,7 +377,9 @@ fn the_keys_of_the_other_methods_are_refused_for_windows_driver_and_its_own_for_
 #[test]
 fn a_windows_driver_printers_name_font_and_margins_are_checked() {
     let driver = |extra: &str| {
-        format!("[[printer]]\nname = \"front\"\nmethod = \"windows_driver\"\nbase = \"80mm\"\n{extra}")
+        format!(
+            "[[printer]]\nname = \"front\"\nmethod = \"windows_driver\"\nbase = \"80mm\"\n{extra}"
+        )
     };
     let t = refused_on_windows(&driver(""));
     assert!(t.contains("needs printer = "), "{t}");
