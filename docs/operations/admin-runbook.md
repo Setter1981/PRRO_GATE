@@ -12,7 +12,7 @@
 |---|---|
 | FN entered STOP_MODE (Tier 2 auto-escalation) | `prro admin reset-stop-mode` після root-cause resolution |
 | FN `BLOCKED` by the boot tip guard (`TIP_GUARD_STALE_LEDGER`, divergence `MISMATCH`) and the DPS's latest check may be our own tip (e.g. after a request for offline codes) | first restart the service — it re-checks the tip by itself and lifts the block when the DPS confirms our tip (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`); the same check without a start, service stopped: `prro admin recheck-tip --config <path> --fn <FN>`; a real divergence stays `BLOCKED` either way (see `BACKUP_RESTORE_RUNBOOK.md` §3) |
-| The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
+| The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — the number is checked with the tax service first (exit 65 `ACCEPTED_NOT_CONFIRMED`: not the number it holds; exit 75: ask later), then delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -159,9 +159,15 @@ the tax service's cabinet under a fiscal number).
    `DELIVERY_RESUME_REFUSED` row) or the service stopped before it: `prro admin resume-delivery
    --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
    the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
-4. If the number was wrong (the tax service's latest check is another document), the drain does not
-   go on: every tick halts on the replay with `KVT2_CONFIRM_STRUCTURAL_DRIFT` (`LASTCHK_ID_MISMATCH`),
-   sends nothing, and the register stays `GOING_ONLINE` (every sale refused) — escalate (support).
+4. The ruling is checked before it is stored (bd `PRRO_GATE-frt` part 2): the gateway first asks
+   the tax service the drain replay's own question about the held document. A number it does not
+   confirm is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the
+   tax service's latest document for the register and the typed number, one WARNING
+   `ACCEPTED_RULING_NOT_CONFIRMED` row, nothing else changes (the document stays held, the register
+   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. If the tax service
+   cannot be asked — exit 75, `ACCEPTED_CHECK_UNAVAILABLE`, nothing written: rule again when the link
+   is back (the drain could not go on without it anyway). An `accepted` ruling on any other
+   document (an online one) is not asked anything.
 
 **Refusals** (nothing changes but one WARNING `DELIVERY_RESUME_REFUSED` row naming the code; on the
 ruling's post-step `NOTHING_TO_RESUME` writes nothing):
