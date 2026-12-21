@@ -214,7 +214,8 @@ pub fn op(regs: usize) -> BoxedStrategy<Op> {
 /// A block of steps: one step, or now and then one of the short sequences the design's §6 needs
 /// and a flat stream of single steps meets too rarely — a one-document outage with the drop late
 /// in the drain (its END), a kill on a shift open, the resolver's resends lost three times over,
-/// a send that never leaves in the middle of a drain, a never-left online sale and its replay.
+/// a send that never leaves in the middle of a drain, a never-left online sale and its replay, a
+/// kill on a Z, a backlog under a half-open link for an hour.
 fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     prop_oneof![
         44 => op(regs).prop_map(|op| vec![op]),
@@ -248,6 +249,18 @@ fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             Op::RefuseAt { n: 1 },
             Op::Doc { reg, kind: Kind::Sale },
             Op::ReplayLast { reg },
+        ]),
+        1 => (0..regs, 1..=3usize, any::<bool>()).prop_map(|(reg, n, took)| vec![
+            Op::Kill { n, took },
+            Op::ZReport { reg },
+            Op::ShiftOpen { reg },
+        ]),
+        1 => (0..regs).prop_map(|reg| vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::LinkDown(Down::HalfOpen),
+            Op::Ticks(60),
         ]),
     ]
     .boxed()
