@@ -362,7 +362,10 @@ async fn a_job_is_drawn_under_its_job_id_and_the_answer_says_its_pages_and_what_
     assert_eq!(d.face, "Consolas");
     // Followed in the Windows queue (the fake's has let it go): printed.
     assert_eq!(*f.spooler.job_reads.lock().unwrap(), 1);
-    assert_eq!(f.drawer.get(|s| s.measures.clone()), [("Receipt printer".to_string(), None, None)]);
+    assert_eq!(
+        f.drawer.get(|s| s.measures.clone()),
+        [("Receipt printer".to_string(), None, None)]
+    );
 }
 
 #[tokio::test]
@@ -427,7 +430,11 @@ async fn queue_mode_answers_at_once_and_a_repeat_tells_the_pages_of_the_first() 
     assert_eq!(a["outcome"], "printed", "{a}");
     assert_eq!(a["duplicate"], true, "{a}");
     assert_eq!(a["pages"], 1, "{a}");
-    assert_eq!(*f.spooler.job_reads.lock().unwrap(), 0, "queue mode never looks");
+    assert_eq!(
+        *f.spooler.job_reads.lock().unwrap(),
+        0,
+        "queue mode never looks"
+    );
     assert_eq!(f.drawer.get(|s| s.drawn.len()), 1, "drawn twice");
 }
 
@@ -436,13 +443,21 @@ async fn text_is_not_held_to_a_code_page_but_a_control_character_is_refused_at_o
     let f = start(&driver_entry("base = \"58mm\""));
     let (code, a) = print(
         &f.app,
-        &job("wait", "uk", json!([{"kind": "text", "text": "Ґудзик і їжак, ЄС"}])),
+        &job(
+            "wait",
+            "uk",
+            json!([{"kind": "text", "text": "Ґудзик і їжак, ЄС"}]),
+        ),
     )
     .await;
     assert_eq!(code, 200, "{a}");
     let (code, a) = print(
         &f.app,
-        &job("wait", "bell", json!([{"kind": "text", "text": "ok"}, {"kind": "text", "text": "a\u{7}"}])),
+        &job(
+            "wait",
+            "bell",
+            json!([{"kind": "text", "text": "ok"}, {"kind": "text", "text": "a\u{7}"}]),
+        ),
     )
     .await;
     assert_eq!(code, 400, "{a}");
@@ -483,9 +498,19 @@ async fn a_driver_that_hangs_times_the_job_out_the_next_is_not_drawn_and_nothing
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(a["outcome"], "printed", "{a}");
-    let documents: Vec<String> = f.drawer.get(|s| s.drawn.iter().map(|d| d.document.clone()).collect());
-    assert_eq!(documents, [format!("after-{n}")], "the abandoned job was drawn");
-    assert_eq!(f.drawer.get(|s| s.draws), 2, "the abandoned job asked to go on once, and stopped");
+    let documents: Vec<String> = f
+        .drawer
+        .get(|s| s.drawn.iter().map(|d| d.document.clone()).collect());
+    assert_eq!(
+        documents,
+        [format!("after-{n}")],
+        "the abandoned job was drawn"
+    );
+    assert_eq!(
+        f.drawer.get(|s| s.draws),
+        2,
+        "the abandoned job asked to go on once, and stopped"
+    );
 }
 
 #[tokio::test]
@@ -551,7 +576,9 @@ async fn a_failure_names_the_windows_call_and_its_step_decides_the_reason() {
     // Not retried; the next job goes on.
     let (_, a) = print(&f.app, &job("wait", "ok", lines(1))).await;
     assert_eq!(a["outcome"], "printed", "{a}");
-    let documents: Vec<String> = f.drawer.get(|s| s.drawn.iter().map(|d| d.document.clone()).collect());
+    let documents: Vec<String> = f
+        .drawer
+        .get(|s| s.drawn.iter().map(|d| d.document.clone()).collect());
     assert_eq!(documents, ["ok"]);
 }
 
@@ -596,7 +623,10 @@ async fn the_printers_state_shows_the_drivers_page_the_grid_and_the_font_windows
     let (_, v) = get(&f.app, "/v1/printers/front/status?wait_ms=2000").await;
     assert_eq!(v["state"], "unreachable", "{v}");
     assert!(
-        v["last_error"].as_str().unwrap().contains("CreateDCW failed"),
+        v["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("CreateDCW failed"),
         "{v}"
     );
     // A page too narrow for the grid: unreachable, saying so.
@@ -604,7 +634,10 @@ async fn the_printers_state_shows_the_drivers_page_the_grid_and_the_font_windows
     let (_, v) = get(&f.app, "/v1/printers/front/status?wait_ms=2000").await;
     assert_eq!(v["state"], "unreachable", "{v}");
     assert!(
-        v["last_error"].as_str().unwrap().contains("cannot hold the grid"),
+        v["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot hold the grid"),
         "{v}"
     );
 }
@@ -652,10 +685,18 @@ async fn the_test_sheet_tells_what_the_driver_said_and_has_every_ukrainian_lette
         "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя",
         "123456789012345678901234567890123456789012345678",
     ] {
-        assert!(t.iter().any(|l| l == want), "{want:?} is not on the sheet: {t:#?}");
+        assert!(
+            t.iter().any(|l| l == want),
+            "{want:?} is not on the sheet: {t:#?}"
+        );
     }
     assert!(
-        d.plan.cmds.iter().filter(|c| matches!(c, Cmd::Rect { .. })).count() > 20,
+        d.plan
+            .cmds
+            .iter()
+            .filter(|c| matches!(c, Cmd::Rect { .. }))
+            .count()
+            > 20,
         "the QR's modules and the rules"
     );
     // A driver that could not be asked (this once): the sheet says why.

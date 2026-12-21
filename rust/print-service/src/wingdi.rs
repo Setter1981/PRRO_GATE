@@ -854,7 +854,10 @@ mod tests {
         let c = Canvas::new(576, 96);
         // A normal run first: the double run must get a font of its own.
         c.draw(
-            &[text(0, 0, 12, 24, false, "ЖW"), text(0, 24, 24, 48, false, "ЖW")],
+            &[
+                text(0, 0, 12, 24, false, "ЖW"),
+                text(0, 24, 24, 48, false, "ЖW"),
+            ],
             &face(),
         );
         // Normal: two cells, one line.
@@ -1005,7 +1008,10 @@ mod tests {
             return;
         };
         let m = measure(&pdf.name, None, None, Port::NotChecked).expect("measured");
-        eprintln!("Print to PDF's page: {:?}, paper height {} px, face {:?}", m.page, m.physical_h, m.face);
+        eprintln!(
+            "Print to PDF's page: {:?}, paper height {} px, face {:?}",
+            m.page, m.physical_h, m.face
+        );
         let caps = Capabilities::for_driver(Base::Mm80, None).unwrap();
         let items = crate::driver::test_sheet(
             "pdf",
@@ -1029,8 +1035,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sheet.pdf");
         let path = file.to_string_lossy().to_string();
-        let job = draw(&pdf.name, "ps-test-pdf", None, &p, &m.face, &|| true, Output::File(&path))
-            .expect("drawn into the file");
+        let job = draw(
+            &pdf.name,
+            "ps-test-pdf",
+            None,
+            &p,
+            &m.face,
+            &|| true,
+            Output::File(&path),
+        )
+        .expect("drawn into the file");
         // The spooler writes the file after EndDoc: wait for it.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let bytes = loop {
@@ -1038,10 +1052,18 @@ mod tests {
             if b.ends_with(b"%%EOF") || b.ends_with(b"%%EOF\n") || b.ends_with(b"%%EOF\r\n") {
                 break b;
             }
-            assert!(std::time::Instant::now() < until, "no whole PDF in {path} ({} bytes)", b.len());
+            assert!(
+                std::time::Instant::now() < until,
+                "no whole PDF in {path} ({} bytes)",
+                b.len()
+            );
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
-        assert!(bytes.starts_with(b"%PDF-"), "not a PDF: {:?}", &bytes[..bytes.len().min(16)]);
+        assert!(
+            bytes.starts_with(b"%PDF-"),
+            "not a PDF: {:?}",
+            &bytes[..bytes.len().min(16)]
+        );
         let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
         eprintln!(
             "Print to PDF: job {job}, {} bytes, {} pages planned; \"/Type /Page\" {} times, \
