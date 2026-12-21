@@ -87,8 +87,10 @@ pub struct ProblemsCfg {
     /// The gateway's memory (resident) above this is a problem (MB). Default 1024: the gateway
     /// lives in tens of megabytes; a gigabyte on an 8 GB shop PC is a leak, not load.
     pub memory_mb: u64,
-    /// Memory grown by more than this percent over 24 h is a problem. Default 50: a steady
-    /// service settles within its first hour; half again a day later is a leak.
+    /// Memory grown by more than this percent over 24 h is a problem. Counted only from the
+    /// gateway's 24th hour after a start on: it warms up over its first hours (seen: 21 MB just
+    /// started, 32 MB warm), so the problem is possible from the 47th hour after a start (an
+    /// update too) on. Default 50: half again in a day of a warmed-up service is a leak.
     pub memory_growth_percent: u64,
     /// Free space on the data disk below this is a problem (GB). Default 2: the databases grow
     /// by megabytes a day, but backups and Windows updates need room, and a full disk stops
