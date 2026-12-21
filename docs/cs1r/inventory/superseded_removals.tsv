@@ -187,3 +187,13 @@ prro_escpos_daemon::api	health_returns_live_json	print-service::status	the_list_
 prro_escpos_daemon::api	print_sends_bytes_over_tcp_to_listener	print-service::modes	wait_answers_printed_when_the_device_took_the_bytes	crate removed: replaced by the separate print service, operator's decision 2026-12-20; the bytes reach a stand-in TCP printer exactly as rendered, and the answer is `printed`
 prro_escpos_daemon::api	print_tcp_unreachable_returns_502	print-service::modes	wait_answers_failed_when_the_connection_is_refused	crate removed: replaced by the separate print service, operator's decision 2026-12-20; a refused connection is a 502, `failed` / `device_connect`
 prro_escpos_daemon::api	profiles_lists_bundled	print-service::status	the_list_shows_every_printer_with_its_capabilities_before_any_look	crate removed: replaced by the separate print service, operator's decision 2026-12-20; no bundled profiles: the list is of the configured printers with their capabilities
+#
+# Pending (branch feat/shift-detached-s2, operator's decision 2 of 2026-12-20, PRRO_GATE-eww): an
+# offline SHIFT_OPEN is held to the close reserve like every other offline document — it must leave
+# the code of the shift's Z after its own and its BEGIN's. The characterisation pin of
+# offline_close_reserve_covers_every_code_document.rs that recorded the defect itself (a shift
+# opened offline on two codes, left with no code for its Z) named a claim no longer true; it is
+# replaced in the same file by the test of the same setup and the new answer (refused
+# OFFLINE_CODES_TOO_FEW_FOR_SHIFT, nothing minted; one code more and the same request opens the
+# shift, whose Z then closes it).
+prro::offline_close_reserve_covers_every_code_document	today_an_offline_shift_open_on_two_codes_leaves_the_shift_without_a_code_for_its_z	prro::offline_close_reserve_covers_every_code_document	an_offline_shift_open_on_two_codes_is_refused_and_opens_once_its_z_has_a_code	operator's decision 2 of 2026-12-20: two codes cannot carry the BEGIN, the open and its Z — refused `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` (2 held, 3 needed), nothing minted, no code drawn; with a third the same request opens the shift and its Z takes the code kept for it

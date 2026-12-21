@@ -9,11 +9,15 @@
 //! (`stage_sign::resolve_offline_dps_code` draws one for every offline-origin document, whatever
 //! its type) — could spend the Z's code, and the shift could then not be closed until the link
 //! returned. Now every document that takes a code is held to the reserve except those that end
-//! the shift or carry the session (Z, shift close, BEGIN, END) — and SHIFT_OPEN, which this piece
-//! does not touch (its last two tests record what it does today).
+//! the shift or carry the session (Z, shift close, BEGIN, END).
 //!
 //! The refusal is the existing one: `OFFLINE_CODE_RESERVE_HELD`, row-less (503), before anything
 //! is minted — not the document, not its lazy BEGIN; the pool stays as it was.
+//!
+//! An offline SHIFT_OPEN (operator's decision 2, 2026-12-20; PRRO_GATE-eww) is held to the same
+//! reserve: it must leave the code of the shift's Z after its own (and its BEGIN's). Its refusal
+//! has its own code, `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` (503, retryable the same way), naming the
+//! codes held and needed — the last tests below.
 //!
 //! Harness: `t2_offline_close_reserve.rs` (frozen) — boot a real `App`, the live
 //! `production_write_path` binding over a stub DPS, open the shift ONLINE, GO_OFFLINE through the
@@ -433,18 +437,35 @@ async fn a_sale_is_still_held_to_the_reserve() {
     assert_eq!(docs(app.db()).await, vec!["SHIFT_OPEN:ACK".to_string()]);
 }
 
-// ─── SHIFT_OPEN: not touched by this piece — what it does today ─────────────
+// ─── SHIFT_OPEN: held to the same reserve (operator's decision 2, 2026-12-20) ─────────────
 //
-// These two record today's behaviour (characterisation, not a new rule): an offline SHIFT_OPEN
-// is NOT held to the close reserve (the gate exempts it, and for a CLOSED shift it would not
-// look anyway). Opening a shift during a long outage is a separate, already designed change;
-// when it lands, these bodies change with it.
+// An offline SHIFT_OPEN is admitted only if, after it takes its own code (and the session BEGIN
+// takes one, when the BEGIN is not issued yet), the register still holds the code the shift's Z
+// needs — the same reserve, by the same function and the same notion of a usable code as a sale
+// (`inline::enforce_offline_close_reserve`). Refused `OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, row-less
+// (503), BEFORE the lazy BEGIN is minted: no BEGIN, no code drawn, the shift stays CLOSED; the
+// answer names the codes held and the codes the open needs. (PRRO_GATE-eww)
 
-/// Pool 2, shift CLOSED, offline: the SHIFT_OPEN is accepted — its lazy BEGIN and itself take
-/// both codes — and the shift is open with NO code left: a sale is refused (the reserve), and
-/// the Z finds no code.
+const TOO_FEW_FOR_SHIFT: &str = "OFFLINE_CODES_TOO_FEW_FOR_SHIFT";
+
+/// `(codes held, codes needed)` of an `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` refusal.
+fn too_few_for_shift(res: &Result<FiscalOutcome, FiscalError>) -> Option<(i64, i64)> {
+    match res {
+        Err(FiscalError::OfflineCodesTooFewForShift {
+            free_codes,
+            codes_needed,
+            ..
+        }) => Some((*free_codes, *codes_needed)),
+        _ => None,
+    }
+}
+
+/// Pool 2, shift CLOSED, offline, no BEGIN yet: the open needs three codes (the BEGIN, itself,
+/// its Z) — refused, nothing minted, both codes kept. One code more arrives: the same request
+/// (its key freed by the refusal) opens the shift, and the Z then closes it on the code kept for
+/// it.
 #[tokio::test]
-async fn today_an_offline_shift_open_on_two_codes_leaves_the_shift_without_a_code_for_its_z() {
+async fn an_offline_shift_open_on_two_codes_is_refused_and_opens_once_its_z_has_a_code() {
     let (app, wp) = boot_offline_closed_shift().await;
     seed_codes(app.db(), 2).await;
 
@@ -454,59 +475,60 @@ async fn today_an_offline_shift_open_on_two_codes_leaves_the_shift_without_a_cod
         entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-rsv-c2-OPEN", None),
     )
     .await;
-    let after_open = docs(app.db()).await;
-    let sell = drive(
+    let story = format!(
+        "SHIFT_OPEN → {open:?}; documents {:?}, free codes {}, shift {}",
+        docs(app.db()).await,
+        free_codes(app.db()).await,
+        shift_state(app.db()).await,
+    );
+    assert_eq!(
+        too_few_for_shift(&open),
+        Some((2, 3)),
+        "two codes cannot carry the BEGIN, the open and its Z: {story}"
+    );
+    assert_eq!(code_of_refusal(&open), Some(TOO_FEW_FOR_SHIFT), "{story}");
+    assert_eq!(
+        docs(app.db()).await,
+        Vec::<String>::new(),
+        "nothing minted — not the open, not its BEGIN: {story}"
+    );
+    assert_eq!(free_codes(app.db()).await, 2, "no code drawn: {story}");
+    assert_eq!(shift_state(app.db()).await, "CLOSED", "{story}");
+
+    seed_codes_tagged(app.db(), "MORE", 1).await;
+    let open = drive(
         &*wp,
         app.db(),
-        entry("SELL", SELL_PAYLOAD, "idem-rsv-c2-SELL", Some(TOTAL_KOP)),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-rsv-c2-OPEN", None),
     )
     .await;
+    assert_eq!(
+        open.as_ref().map(|o| o.document_state).ok(),
+        Some(DocState::OfflineLocalAck),
+        "three codes: the same request opens the shift ({open:?})"
+    );
+    assert_eq!(
+        docs(app.db()).await,
+        vec![
+            "OFFLINE_SESSION_BEGIN:OFFLINE_LOCAL_ACK".to_string(),
+            "SHIFT_OPEN:OFFLINE_LOCAL_ACK".to_string()
+        ]
+    );
+    assert_eq!(free_codes(app.db()).await, 1, "the Z's code is kept");
     let z = drive(
         &*wp,
         app.db(),
         entry("Z_REPORT", "{}", "idem-rsv-c2-Z", None),
     )
-    .await;
-    let story = format!(
-        "SHIFT_OPEN → {open:?}, documents {after_open:?}; SELL → {sell:?}; Z → {z:?}; \
-         documents {:?}, free codes {}, shift {}",
-        docs(app.db()).await,
-        free_codes(app.db()).await,
-        shift_state(app.db()).await,
-    );
-
-    assert_eq!(
-        open.as_ref().map(|o| o.document_state).ok(),
-        Some(DocState::OfflineLocalAck),
-        "{story}"
-    );
-    assert_eq!(
-        after_open,
-        vec![
-            "OFFLINE_SESSION_BEGIN:OFFLINE_LOCAL_ACK".to_string(),
-            "SHIFT_OPEN:OFFLINE_LOCAL_ACK".to_string()
-        ],
-        "{story}"
-    );
-    assert_eq!(refusal_code(&sell), Some(RESERVE_HELD), "{story}");
-    // The Z is refused row-less for want of a code: the shift stays open, pending the drain,
-    // until codes come back with the link.
-    assert_eq!(
-        refusal_code(&z),
-        Some("OFFLINE_LIFECYCLE_POOL_EMPTY"),
-        "with no code left the Z cannot be issued offline: {story}"
-    );
-    assert_eq!(free_codes(app.db()).await, 0, "{story}");
-    assert_eq!(
-        shift_state(app.db()).await,
-        "OPENED_LOCAL_PENDING_DRAIN",
-        "{story}"
-    );
+    .await
+    .expect("the Z takes the code kept for it");
+    assert_eq!(z.document_state, DocState::OfflineLocalAck);
+    assert_eq!(free_codes(app.db()).await, 0);
+    assert_eq!(shift_state(app.db()).await, "CLOSING_LOCAL_PENDING_DRAIN");
 }
 
-/// Pool 1, shift CLOSED, offline: the lazy BEGIN takes the only code and the SHIFT_OPEN finds
-/// none — it is refused row-less, the shift stays CLOSED, and the BEGIN (issued) has spent the
-/// code.
+/// Pool 1, shift CLOSED, offline: refused before the lazy BEGIN is minted — the BEGIN does not
+/// spend the only code, nothing is minted, the shift stays CLOSED.
 #[tokio::test]
 async fn today_an_offline_shift_open_on_one_code_is_not_issued() {
     let (app, wp) = boot_offline_closed_shift().await;
@@ -525,15 +547,55 @@ async fn today_an_offline_shift_open_on_one_code_is_not_issued() {
         shift_state(app.db()).await,
     );
     assert_eq!(
-        refusal_code(&open),
-        Some("OFFLINE_LIFECYCLE_POOL_EMPTY"),
-        "one code cannot carry both the BEGIN and the SHIFT_OPEN: {story}"
+        too_few_for_shift(&open),
+        Some((1, 3)),
+        "one code cannot carry the BEGIN, the open and its Z: {story}"
     );
-    assert_eq!(free_codes(app.db()).await, 0, "{story}");
+    assert_eq!(free_codes(app.db()).await, 1, "the code is not spent: {story}");
     assert_eq!(
         docs(app.db()).await,
-        vec!["OFFLINE_SESSION_BEGIN:OFFLINE_LOCAL_ACK".to_string()],
-        "{story}"
+        Vec::<String>::new(),
+        "no BEGIN left behind: {story}"
     );
     assert_eq!(shift_state(app.db()).await, "CLOSED", "{story}");
+}
+
+/// The usable code is the reserve's: a code row the tax service has not filled (`dps_code`
+/// NULL) is not counted. Pool 3 of which one is unfilled → refused `(2, 3)`.
+#[tokio::test]
+async fn an_offline_shift_open_counts_only_the_codes_the_tax_service_issued() {
+    let (app, wp) = boot_offline_closed_shift().await;
+    seed_codes(app.db(), 2).await;
+    sqlx::query(
+        "INSERT INTO offline_codes (fiscal_number, code_lnd, dps_code) VALUES (?, 9999, NULL)",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .expect("an unfilled code row");
+
+    let open = drive(
+        &*wp,
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-rsv-u-OPEN", None),
+    )
+    .await;
+    assert_eq!(too_few_for_shift(&open), Some((2, 3)), "{open:?}");
+    assert_eq!(docs(app.db()).await, Vec::<String>::new());
+}
+
+/// The code a refusal carries (the code-bearing variants and this one).
+fn code_of_refusal(res: &Result<FiscalOutcome, FiscalError>) -> Option<&'static str> {
+    match res {
+        Err(FiscalError::OfflineRefused { code, .. }) => Some(*code),
+        Err(FiscalError::OfflineCodesTooFewForShift { .. }) => Some(TOO_FEW_FOR_SHIFT),
+        _ => None,
+    }
+}
+
+async fn seed_codes_tagged(pool: &SqlitePool, tag: &str, n: usize) {
+    let codes: Vec<String> = (0..n).map(|i| format!("RSV-{tag}-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(pool, FN, &codes)
+        .await
+        .expect("seed codes");
 }
