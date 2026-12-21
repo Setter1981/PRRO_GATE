@@ -840,7 +840,11 @@ async fn with_the_seam_open_the_detaching_open_needs_the_projections_row_closing
 /// Shift 1 (A: open, sale, Z) closing; shift 2 (B) opened beside it, with a sale; then the link
 /// returns and the drain runs. Slice 3 has not taught the drain about detached shifts: this pins
 /// what happens TODAY — the drain's answer, the shifts, the session and the oracle — so slice 3
-/// changes it consciously.
+/// changes it consciously. Today: one tick delivers all six documents and finalizes (the END
+/// issued, the session CLOSED, the register ONLINE, the current shift 2 `OPENED`), and shift 1
+/// stays `CLOSING_LOCAL_PENDING_DRAIN` for good — its Z delivered, nothing closes it (slice 3's
+/// finalize). The oracle reports nothing, before or after (slice 5 teaches it the detached
+/// shift).
 #[tokio::test]
 async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     let g = gateway(Seam::Open, false).await;
@@ -864,10 +868,23 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
         signing_ctx: &ctx,
         fn_sign: &fn_sign,
     };
+    assert!(probe.is_ok(), "{probe:?}");
+    let mut finalized = Vec::new();
     for tick in 0..3 {
         let ran = g.app.drain_offline_backlog_with(FN, &view).await;
         trace(&format!("drain tick {tick}"), &format!("{ran:?}"));
+        let summary = ran.expect("a drain tick");
+        finalized.push((
+            summary.backlog_size_before(),
+            summary.advanced_to_ack(),
+            summary.finalized(),
+        ));
     }
+    assert_eq!(
+        finalized,
+        vec![(6, 6, true), (0, 0, false), (0, 0, false)],
+        "one tick delivers the six documents and finalizes"
+    );
     let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
         .bind(FN)
         .fetch_one(pool)
@@ -904,6 +921,36 @@ async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
     for finding in &after {
         trace("after", &format!("{finding:?}"));
     }
+
+    assert_eq!(mode, "ONLINE");
+    assert_eq!(sessions, vec!["CLOSED".to_string()]);
+    assert_eq!(
+        projection(pool).await,
+        ("OPENED".to_string(), Some(second)),
+        "the current shift's open delivered: edge 5"
+    );
+    assert_eq!(
+        row_state(pool, first).await,
+        "CLOSING_LOCAL_PENDING_DRAIN",
+        "TODAY the detached shift is not closed by the drain (slice 3)"
+    );
+    let kinds: Vec<String> = docs.iter().map(|(t, s)| format!("{t}:{s}")).collect();
+    assert_eq!(
+        kinds,
+        [
+            "OFFLINE_SESSION_BEGIN:ACK",
+            "SHIFT_OPEN:ACK",
+            "SELL:ACK",
+            "Z_REPORT:ACK",
+            "SHIFT_OPEN:ACK",
+            "SELL:ACK",
+            "OFFLINE_SESSION_END:ACK",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    assert!(at_the_open.is_empty(), "TODAY's oracle before the drain");
+    assert!(after.is_empty(), "TODAY's oracle after the drain (slice 5)");
 }
 
 /// A TRACE line per 200 bytes of `text` (the build server's log keeps 300 per line).
