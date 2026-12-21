@@ -941,18 +941,19 @@ async fn drain_recording<'a>(
             let mut recovery_summary = DrainSummary::new(fiscal_number.to_string(), 0);
             // bd PRRO_GATE-y84 — the predicate above counts the session's own documents; its
             // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
-            // that predicate. An END that was minted and is not ISSUED (no server fiscal number:
-            // not signed, not sent, the process died during its call, …) may be unknown to the
-            // tax service — closing now would leave its offline session open there. It goes
-            // through the normal tick's END step (adopted by its request id: signed and sent if
+            // that predicate. An END that is not ISSUED (no server fiscal number: never minted —
+            // the process died after the last content ACK —, not signed, not sent, the process
+            // died during its call, …) may be unknown to the tax service — closing now would
+            // leave its offline session open there. The normal tick's END step runs first (it
+            // decides whether the session gets an END at all — none without a current shift —,
+            // mints it if absent, adopts it by its request id if not: signs and sends it if
             // PREPARED / SIGNED, any other state the stop), and the session is finalized only if
-            // that END is now ACK — else PARTIAL, as the normal tick's finalize, and the session
-            // stays DRAINING. An issued END (`SENT`.. — the tax service took it, only its
-            // confirmation is missing) and a session with no END minted (none is without a
-            // current shift) are finalized as before.
-            if matches!(
+            // there is then no END or it is ACK — else PARTIAL, as the normal tick's finalize,
+            // and the session stays DRAINING. An issued END (`SENT`.. — the tax service took it,
+            // only its confirmation is missing) is finalized over as before.
+            if !matches!(
                 session_end_status(pool, fiscal_number, session_id).await?,
-                Some(SessionEndStatus { issued: false, .. })
+                Some(SessionEndStatus { issued: true, .. })
             ) {
                 ensure_and_drain_session_end(
                     pool,
@@ -964,9 +965,9 @@ async fn drain_recording<'a>(
                     clock,
                 )
                 .await?;
-                if !matches!(
+                if matches!(
                     session_end_status(pool, fiscal_number, session_id).await?,
-                    Some(SessionEndStatus { ack: true, .. })
+                    Some(SessionEndStatus { ack: false, .. })
                 ) {
                     if let FinalizeEligibility::NotEligible { reason } =
                         recovery_summary.finalize_eligibility()
@@ -3566,8 +3567,9 @@ enum FinalizeEntry {
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
     /// the same 5-write envelope with distinct audit shape — and, when
-    /// the session's END was minted but not issued, only once the END
-    /// step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
+    /// the session's END is not issued (never minted, or minted and not
+    /// sent), only once the END step run first in that tick left no END
+    /// (a session without one) or brought it to `Ack` (bd PRRO_GATE-y84).
     CrashRecovery,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
