@@ -1779,6 +1779,68 @@ async fn held_reservation_survives_reboot_then_operator_releases() {
     .await;
 }
 
+/// bd `PRRO_GATE-frt` — "resume delivery" [end-to-end]. A definite drain refusal stops the
+/// register (the shift in manual reconciliation, the backlog head held); the operator's
+/// `Accepted` ruling's post-step returns the shift to its state before the stop — the model
+/// predicting it by its OWN derivation (the shift's documents) cross-checked with the state the
+/// stop recorded, `run_harness` asserting the predicted shift against the ledger after the op.
+/// The generative alphabet did not compose the two at 256 cases; these drive both derivable
+/// states of the offline lane and the one it cannot derive:
+/// * a shift opened offline in the session → back to `OpenedLocalPendingDrain`;
+/// * the fixture shift (no SHIFT_OPEN document) closed offline → back to
+///   `ClosingLocalPendingDrain` (its Z is the closing document of the session);
+/// * the fixture shift still open → not derivable: prod refuses (`SHIFT_NOT_RESTORABLE`), the
+///   shift stays in manual reconciliation, and the model says the same.
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_resumes_a_shift_opened_offline() {
+    let ctx = interp::FuzzCtx::new_offline_closed_shift(6).await;
+    let model = RefModel::new_offline_closed_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineShiftOpen,
+            Op::OfflineSell,
+            Op::GoOnline(DpsScript::send_then_reject()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_resumes_a_shift_closed_offline() {
+    let ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
+    let model = RefModel::new_offline_open_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::send_then_reject()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_of_an_underivable_shift_stays_stopped() {
+    let ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
+    let model = RefModel::new_offline_open_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineSell,
+            Op::GoOnline(DpsScript::send_then_reject()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
 // ── CS-3 MacReseed directed teeth (task #18 (B)) — mirror prod oc23/oc24 ─────
 
 /// CS-3 MacReseed [pure] — the INDEPENDENT model contract: a `-12` MacReseed completion RELEASES iff

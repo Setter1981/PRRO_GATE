@@ -330,6 +330,12 @@ pub struct RefModel {
     /// SHIFT_OPEN is then refused before anything is minted.
     pub cashier_busy_elsewhere: bool,
 
+    /// bd `PRRO_GATE-frt` — the shift state the drain's STOP moved the shift from: what prod's
+    /// Critical `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` row records as `current_shift_state`, the
+    /// evidence "resume delivery" cross-checks its derivation against (its D7). `None` when the
+    /// shift is not in manual reconciliation by a drain stop (another escalation, or none).
+    pub drain_stop_from: Option<ShiftState>,
+
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
     /// `sync_fence_active`) scopes its SQL to THIS fn: with two FNs on one database an unscoped
@@ -567,6 +573,7 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -601,6 +608,7 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -637,6 +645,7 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -671,6 +680,7 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -1284,6 +1294,11 @@ impl RefModel {
         }
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
         self.escalate_orphaned_pending_drain_shift();
+        // frt: after an `Accepted` ruling prod's post-step resumes delivery (the shift back to its
+        // state before a drain's stop); with nothing to resume it is a quiet no-op.
+        if matches!(kind, OperatorResolutionKind::Accepted) {
+            self.resume_delivery_after_ruling();
+        }
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
         // (delivery_reservation.rs:1374 `if online`) — an OFFLINE-origin doc already advanced the
         // seed at issuance, so its Accepted completion leaves the tip untouched.  MacReseed is
@@ -1778,6 +1793,91 @@ impl RefModel {
         });
         if !live {
             self.shift_state = ShiftState::RequiresManualReconciliation;
+            // frt: escalated by another caller than the drain's stop — its row is the newest.
+            self.drain_stop_from = None;
+        }
+    }
+
+    /// bd `PRRO_GATE-frt` — "resume delivery", the post-step of an `Accepted` ruling
+    /// (`admin::resolve_operator_pending_by` → `services::reconciliation::delivery_resume`), its
+    /// rule written out in the model's own terms (the model is one shift at a time — no detached
+    /// shift — and its offline lane is one session, whose documents are `offline_origin_lnds`):
+    /// D1 the shift in manual reconciliation; D2 / D7 by the drain's stop (`drain_stop_from`);
+    /// D3 the node `GOING_ONLINE` after the ruling, with a live session; D4 nothing pending (the
+    /// ruling just discharged the one hold the fence allows); D5 every document of the session
+    /// `ACK` or in the drain's cohort states; D6 the state before the stop DERIVED from the
+    /// model's documents — the current shift's closing document (a lifecycle lnd after its
+    /// SHIFT_OPEN, live, exactly one, of the session) → `ClosingLocalPendingDrain`, else its
+    /// SHIFT_OPEN (live) of the session → `OpenedLocalPendingDrain`, else that SHIFT_OPEN `Ack`
+    /// → `Opened` (a fixture shift has no SHIFT_OPEN: not derivable); D7 that state equals what
+    /// the stop recorded. Then the shift returns to it; nothing else moves.
+    fn resume_delivery_after_ruling(&mut self) {
+        if self.shift_state != ShiftState::RequiresManualReconciliation {
+            return;
+        }
+        let Some(recorded) = self.drain_stop_from else {
+            return;
+        };
+        let session_live = matches!(
+            self.session,
+            Some(
+                OfflineSessionState::Opening
+                    | OfflineSessionState::Open
+                    | OfflineSessionState::Draining
+            )
+        );
+        if self.mode != NodeMode::GoingOnline || !session_live {
+            return;
+        }
+        let deliverable = self.offline_origin_lnds.iter().all(|lnd| {
+            self.docs.get(lnd).is_some_and(|state| {
+                matches!(
+                    state,
+                    DocState::Ack
+                        | DocState::OfflineLocalAck
+                        | DocState::Sent
+                        | DocState::Kvt1
+                        | DocState::ErrorRetryable
+                        | DocState::Kvt2
+                )
+            })
+        });
+        if !deliverable {
+            return;
+        }
+        let live = |state: Option<&DocState>| {
+            state.is_some_and(|s| {
+                !matches!(
+                    s,
+                    DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                )
+            })
+        };
+        let opened_at = self.shift_open_lnds.iter().next_back().copied();
+        let closing: Vec<i64> = self
+            .shift_lifecycle_lnds
+            .iter()
+            .copied()
+            .filter(|lnd| !self.shift_open_lnds.contains(lnd))
+            .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
+            .filter(|lnd| live(self.docs.get(lnd)))
+            .collect();
+        let derived = match closing.as_slice() {
+            [z] if self.offline_origin_lnds.contains(z) => Some(ShiftState::ClosingLocalPendingDrain),
+            [] => match opened_at.filter(|open| live(self.docs.get(open))) {
+                Some(open) if self.offline_origin_lnds.contains(&open) => {
+                    Some(ShiftState::OpenedLocalPendingDrain)
+                }
+                Some(open) if self.docs.get(&open) == Some(&DocState::Ack) => {
+                    Some(ShiftState::Opened)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if derived == Some(recorded) {
+            self.shift_state = recorded;
+            self.drain_stop_from = None;
         }
     }
 
@@ -2595,6 +2695,8 @@ impl RefModel {
                 // — record_outcome commits PENDING_APPLY + STOP and the Sending→Rejected doc CAS is
                 // deferred to APPLY (never runs), so the HEAD doc rests SENDING, NOT terminal Rejected.
                 self.docs.insert(first, DocState::Sending);
+                // frt: the stop records the state it moved the shift from.
+                self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
                 // CS-3 S7-1: the offline-origin reject-hold flips the node to STOP_MODE
                 // (record_outcome's `offline_reject_hold` early halt); seed unchanged; no 2nd wire
@@ -2632,6 +2734,8 @@ impl RefModel {
                     WireResponse::HeldWithPeer(PeerTruth::NotTook) => {}
                     _ => self.peer_unknown = true,
                 }
+                // frt: the stop records the state it moved the shift from.
+                self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
                 // CS-3 S7-1: the WrapperBug HOLD flips the node to STOP_MODE (record_outcome halt).
                 self.mode = NodeMode::StopMode;
@@ -2753,6 +2857,35 @@ impl RefModel {
         self.mode = mode;
         self.shift_state = shift_state;
         self.next_lnd = next_lnd;
+        // frt: the drain stop's evidence, adopted like the rest — the state its Critical row
+        // recorded, when the newest Critical row about the current shift is the drain's stop and
+        // the shift is still in manual reconciliation (a stop inside a fault window the model did
+        // not predict is resumed by prod all the same).
+        self.drain_stop_from = None;
+        if shift_state == ShiftState::RequiresManualReconciliation {
+            let newest: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT a.event_type, a.event_payload_json FROM audit_log a \
+                 JOIN node_state n ON n.fiscal_number = ? \
+                 WHERE a.entity_type = 'shift' AND a.severity = 'CRITICAL' \
+                   AND a.entity_id = lower(hex(n.current_shift_id)) \
+                 ORDER BY a.audit_id DESC LIMIT 1",
+            )
+            .bind(&self.fn_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some((event, Some(payload))) = newest {
+                if event == "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL" {
+                    self.drain_stop_from = serde_json::from_str::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|v| {
+                            v["current_shift_state"]
+                                .as_str()
+                                .and_then(ShiftState::from_sql_str)
+                        });
+                }
+            }
+        }
         // STRUCTURAL seed: Some iff real Some (synthetic placeholder bytes) — read
         // through the tagged `read_seed_fixture` wrapper.  The synthetic per-lnd
         // placeholder must track the ACTUAL chain tip — the doc whose
@@ -3080,6 +3213,10 @@ impl RefModel {
             .unwrap();
         self.mode = mode;
         self.shift_state = shift_state;
+        // frt: a shift out of manual reconciliation carries no stop's evidence.
+        if shift_state != ShiftState::RequiresManualReconciliation {
+            self.drain_stop_from = None;
+        }
         // The ACTIVE (OPEN / DRAINING) session — the one a sell / drain
         // dispatches on (matches `current_open_or_draining_session`).
         //
