@@ -356,7 +356,12 @@ pub async fn check(
         [(id, state)] if state == "DRAINING" => id.clone(),
         [] => return not_a_hold("the register has no offline session being delivered".into()),
         [(_, state)] => return not_a_hold(format!("the register's offline session is {state}")),
-        many => return not_a_hold(format!("the register has {} live offline sessions", many.len())),
+        many => {
+            return not_a_hold(format!(
+                "the register has {} live offline sessions",
+                many.len()
+            ))
+        }
     };
     // …the node's active reservation (current generation) awaits the ruling, its document
     // `SENDING`…
@@ -550,9 +555,13 @@ pub async fn retry_delivery(
         ResendVerdict::TooSoon { wait_secs } => {
             Err(RetryError::Refused(RetryRefused::TooSoon { wait_secs }))
         }
-        ResendVerdict::NotPermitted { why } => {
-            Err(refuse(pool, fiscal_number, actor, RetryRefused::NotPermitted { why }).await)
-        }
+        ResendVerdict::NotPermitted { why } => Err(refuse(
+            pool,
+            fiscal_number,
+            actor,
+            RetryRefused::NotPermitted { why },
+        )
+        .await),
         // Not under the operator's authority (no cap); kept total.
         ResendVerdict::AttemptsSpent { used } => {
             let refusal = RetryRefused::NotPermitted {
@@ -658,18 +667,20 @@ async fn refuse(
 
 /// The document's real wire attempts so far (the first send included).
 async fn wire_attempts(pool: &SqlitePool, document_id: DocumentId) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM transport_trace WHERE document_id = ? AND is_probe = 0")
-        .bind(&document_id.as_bytes()[..])
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transport_trace WHERE document_id = ? AND is_probe = 0",
+    )
+    .bind(&document_id.as_bytes()[..])
+    .fetch_one(pool)
+    .await
 }
 
 /// What the tax service showed, for the refusal's sentence.
 fn shown(reason: &KeepReason) -> String {
     match reason {
-        KeepReason::Foreign { actual_id } => format!(
-            "its latest check is {actual_id}, neither this document nor the one before it"
-        ),
+        KeepReason::Foreign { actual_id } => {
+            format!("its latest check is {actual_id}, neither this document nor the one before it")
+        }
         KeepReason::Unreadable { actual_id } => {
             format!("its latest check {actual_id} cannot be read")
         }
@@ -710,7 +721,11 @@ mod tests {
                 "DELIVERY_RETRY_CLASS_NOT_RETRIED",
                 64,
             ),
-            (RetryRefused::RestoredHold, "DELIVERY_RETRY_RESTORED_HOLD", 64),
+            (
+                RetryRefused::RestoredHold,
+                "DELIVERY_RETRY_RESTORED_HOLD",
+                64,
+            ),
             (
                 RetryRefused::ChainPositionUnknown { shown: "x".into() },
                 "DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN",
@@ -765,7 +780,12 @@ mod tests {
     /// T3's list: the chain mismatch and the unreadable answers are not sent again.
     #[test]
     fn the_chain_mismatch_and_unreadable_answers_are_not_retried() {
-        for class in ["MacRecovery", "ProbeRequired", "WrapperBug", "DrainChainSettleRetry"] {
+        for class in [
+            "MacRecovery",
+            "ProbeRequired",
+            "WrapperBug",
+            "DrainChainSettleRetry",
+        ] {
             assert!(!RETRIED_CLASSES.contains(&class), "{class}");
         }
         for class in [

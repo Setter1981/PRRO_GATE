@@ -1558,9 +1558,11 @@ fn retry_refusal_text(
 ) -> String {
     use crate::services::reconciliation::delivery_retry::RetryRefused as R;
     match refusal {
-        R::NotADrainHold { .. } => "Тут немає офлайн-документа, на якому зупинилась передача і який \
+        R::NotADrainHold { .. } => {
+            "Тут немає офлайн-документа, на якому зупинилась передача і який \
              чекає рішення, — передавати ще раз нічого. Нічого не надіслано."
-            .to_string(),
+                .to_string()
+        }
         R::NodeMode { .. } => "Каса не в стопі через утриманий документ (заблоковану касу \
              перевіряють кнопкою «Перевірити в ДПС»). Нічого не надіслано."
             .to_string(),

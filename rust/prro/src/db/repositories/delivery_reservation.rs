@@ -700,7 +700,8 @@ impl ResendAuthority {
     /// The operator's authority, with the resolver's minimum gap.
     pub fn operator(actor: Option<&str>) -> Self {
         Self::Operator {
-            min_gap_secs: crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS,
+            min_gap_secs:
+                crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS,
             actor: actor.map(str::to_string),
         }
     }
@@ -2383,7 +2384,10 @@ mod tests {
     #[test]
     fn the_resting_hold_is_the_transient_hold_without_its_class() {
         let class_clause = "AND dr.routing_class = 'TransientRetry' ";
-        assert_eq!(HELD_TRANSIENT_HOLD_FROM_WHERE.matches(class_clause).count(), 1);
+        assert_eq!(
+            HELD_TRANSIENT_HOLD_FROM_WHERE.matches(class_clause).count(),
+            1
+        );
         assert_eq!(
             HELD_TRANSIENT_HOLD_FROM_WHERE.replace(class_clause, ""),
             RESTING_HOLD_FROM_WHERE

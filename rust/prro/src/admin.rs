@@ -1387,9 +1387,7 @@ pub async fn retry_delivery_by(
                 fiscal_number: fiscal_number.to_string(),
                 refusal: Box::new(refusal),
             },
-            RetryError::Internal(e) => {
-                AdminError::Infrastructure(format!("retry-delivery: {e:#}"))
-            }
+            RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
         })
 }
 

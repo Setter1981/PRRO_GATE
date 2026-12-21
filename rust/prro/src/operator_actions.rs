@@ -194,7 +194,9 @@ impl ActionRequest {
             Self::ResumeDelivery { fiscal_number } => {
                 OperatorAction::ResumeDelivery { fiscal_number }
             }
-            Self::RetryDelivery { fiscal_number } => OperatorAction::RetryDelivery { fiscal_number },
+            Self::RetryDelivery { fiscal_number } => {
+                OperatorAction::RetryDelivery { fiscal_number }
+            }
             Self::GoOffline {
                 fiscal_number,
                 reason,
@@ -556,7 +558,11 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 );
             }
             // bd `PRRO_GATE-frt` — the ruling's post-step; the ruling itself stands (exit 0).
-            resume_lines(&mut r, "resolve-operator-pending", o.delivery_resume.as_ref());
+            resume_lines(
+                &mut r,
+                "resolve-operator-pending",
+                o.delivery_resume.as_ref(),
+            );
             r
         }
         ActionOutcome::DeliveryResumed(resumed) => ok(vec![resumed.report_line()]),

@@ -26,7 +26,9 @@ async fn press(g: &Gateway) -> ActionReport {
     }
     .parse()
     .unwrap();
-    let result = runner(g).run_in_service(action, Entry::ControlChannel).await;
+    let result = runner(g)
+        .run_in_service(action, Entry::ControlChannel)
+        .await;
     let report = operator_actions::report("retry-delivery", &result);
     eprintln!("TRACE press: {report:?}");
     report
@@ -331,7 +333,14 @@ async fn a_send_that_never_left_is_sent_again_and_the_drain_finishes() {
     let shift = current(pool).await;
     go_offline(&g, 10).await;
     for i in 1..=3 {
-        issue(&g, CASHIER_A, "SELL", &format!("offline-sell-{i}"), CASH_SALE).await;
+        issue(
+            &g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{i}"),
+            CASH_SALE,
+        )
+        .await;
     }
     link_back(&g).await;
     let relay = accept_and_close_relay().await;
@@ -898,7 +907,14 @@ async fn the_page_offers_the_button_exactly_when_step_one_passes() {
     issue_online(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
     go_offline(&g, 10).await;
     for i in 1..=3 {
-        issue(&g, CASHIER_A, "SELL", &format!("offline-sell-{i}"), CASH_SALE).await;
+        issue(
+            &g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{i}"),
+            CASH_SALE,
+        )
+        .await;
     }
     link_back(&g).await;
     g.tax.reject_send_in(2);
