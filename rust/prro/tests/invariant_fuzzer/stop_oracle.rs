@@ -270,6 +270,32 @@ const KNOWN_STOPS: &[KnownStop] = &[
             )
         },
     },
+    KnownStop {
+        // FINDING-3 (round 2, first met on the merged base `0f116a2a`; whether the base made it
+        // reachable is not established — none of its commits touches the codes request or the
+        // tip guard) — row 17 says a restart may not
+        // invent a stop without an earlier crash / lost answer / debt; after a LOST answer to a
+        // codes request (`Replenish(Ambiguous)`, row 19 arms the register) the restart's tip
+        // guard BLOCKS the register: the tax service's latest check is the request, whose content
+        // hash is not our delivered tip (`boot_phase.rs:3285-3326` `tip_consistency` →
+        // `Diverged`, `block_on_stale_tip` :3332, audit `TIP_GUARD_STALE_LEDGER`). The fork row
+        // 19 means, met at a restart instead of at a `-12`. Minimal case
+        // (harness_offline_seeded): `[GoOnline([Ack, Ack]), OnlineZReport([Ack, Ack]),
+        // Replenish(Ambiguous), Reboot]`. Masked: row 17, node `BLOCKED`, row 19 armed.
+        name: "FINDING-3",
+        masks: |red| {
+            matches!(
+                red,
+                Red::Stop {
+                    kind: Kind::Reboot,
+                    row: 17,
+                    mode: "BLOCKED",
+                    rec,
+                    ..
+                } if rec.armed_codes_fork
+            )
+        },
+    },
 ];
 
 /// One masked finding: its name and the condition it masks (an S1a red: the step's kind, leaves
@@ -290,6 +316,8 @@ pub enum Red<'a> {
         op: &'a str,
         mode: &'a str,
         shift: &'a str,
+        /// The register's record before the step (row 19's arming among it).
+        rec: &'a RegRecord,
     },
     /// S1b: a register with no `Person` record is not WORKING after the settle.
     NotWorking {
@@ -852,6 +880,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                     op: &op_label,
                     mode: &mode,
                     shift: &shift,
+                    rec: &rec,
                 };
                 match known_stop(&seen) {
                     Some(name) => {
