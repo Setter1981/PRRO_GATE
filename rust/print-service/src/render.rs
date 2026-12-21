@@ -14,13 +14,12 @@ use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MA
 
 /// The ESC/POS commands the service emits.
 ///
-/// Init, code page, alignment, print mode, feed and the drawer pulse are the same bytes as the
-/// workspace's `prro_escpos` profiles (`assets/tm-t88ii.xml`: `Init` 1B40, `CodePage` 1B74nn,
-/// `Left`/`Center`/`Right` 1B61nn, `FONTDEFAULT`/`FONTBOLD`/`FONTDBLHEIGHT`/`FONTDBLWIDTH`
-/// 1B21nn, `FeedingThePaperByNLines` 1B64nn, `ExtSignal` 1B70005000). They are copied here, not
-/// taken through that crate: this service is a general product with no gateway names in it,
-/// and the dozen bytes are clearer as constants than through a profile lookup. The cut and the
-/// QR differ from (or are missing in) those profiles — see [`cut`] and [`qr`].
+/// Init, code page, alignment, print mode, feed and the drawer pulse are the common ESC/POS
+/// commands that receipt printers' command tables (an Epson TM-T88 class printer's, for one)
+/// have: init 1B40, code page 1B74nn, left / center / right 1B61nn, print mode (normal, bold,
+/// double height, double width) 1B21nn, feed n lines 1B64nn, drawer pulse 1B70005000. They are
+/// constants here, not looked up in a printer profile: the dozen bytes are clearer that way. The
+/// cut and the QR need more care — see [`cut`] and [`qr`].
 pub mod esc {
     use print_contract::{Align, Cut, Size};
 
@@ -66,9 +65,9 @@ pub mod esc {
 
     /// `GS V 66 0` (partial) / `GS V 65 0` (full): function B — the printer first feeds the
     /// paper to its cutting position, then cuts, so the last printed line is not left under
-    /// the cutter. (`prro_escpos` emits `GS V 1`, function A: a cut where the paper is, which
-    /// leaves the job's last lines inside the printer; its fallback `1D 56 00 01` adds a
-    /// stray byte.) `None` for a printer without a cutter.
+    /// the cutter. (Function A, `GS V 1`, cuts where the paper is and leaves the job's last
+    /// lines inside the printer; a form like `1D 56 00 01` adds a stray byte.) `None` for a
+    /// printer without a cutter.
     pub fn cut(kind: Cut) -> Option<[u8; 4]> {
         match kind {
             Cut::None => None,
@@ -79,8 +78,8 @@ pub mod esc {
 
     /// A QR code with the printer's own QR engine (`GS ( k`, Epson's function codes 165, 167,
     /// 169, 180, 181): model 2, module size `size` dots, error correction M, store `data`,
-    /// print. None of the workspace's three printer profiles has these commands; they are
-    /// Epson's ESC/POS reference.
+    /// print. The commands are Epson's ESC/POS reference; older printer command tables often
+    /// lack them.
     pub fn qr(data: &[u8], size: u8) -> Vec<u8> {
         let mut v = Vec::with_capacity(data.len() + 40);
         v.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]);
@@ -394,11 +393,7 @@ pub fn test_sheet(name: &str, method: Method, caps: &Capabilities) -> Vec<Item> 
         size: Size::Normal,
     };
     let rule = |c: &str| Item::Rule { ch: c.to_string() };
-    let method = match method {
-        Method::EscposTcp => "escpos_tcp",
-        Method::File => "file",
-        Method::Windows => "windows",
-    };
+    let method = method.name();
     let base = match caps.base {
         print_contract::Base::Mm58 => "58mm",
         print_contract::Base::Mm80 => "80mm",

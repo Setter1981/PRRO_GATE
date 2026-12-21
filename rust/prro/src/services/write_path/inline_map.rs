@@ -146,7 +146,7 @@ pub(crate) mod codes {
     /// handler-aware SAME-KEY retry is a NAMED RESIDUAL (option C, co-scoped with
     /// the recovery increment).  Client contract: retry the shift-close with a
     /// NEW idempotency key after the runtime drains the blockers; the SAME key
-    /// then resolves to 500 `INBOX_REJECTED` (NOT "shift closed with error" — no
+    /// then resolves to 422 `INBOX_REJECTED` (NOT "shift closed with error" — no
     /// Z was ever issued).
     pub const Z_QUIESCENCE_PENDING: &str = "Z_QUIESCENCE_PENDING";
 

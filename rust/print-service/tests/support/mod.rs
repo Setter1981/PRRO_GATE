@@ -141,6 +141,15 @@ pub fn file(name: &str, dir: &std::path::Path, extra: &str) -> String {
     )
 }
 
+/// A `[[printer]]` entry for a Windows printer (method `windows_raw`), named by its Windows name
+/// (a TOML literal string: no `'` in it).
+pub fn windows(name: &str, printer: &str, extra: &str) -> String {
+    format!(
+        "[[printer]]\nname = \"{name}\"\nmethod = \"windows_raw\"\nprinter = '{printer}'\n{}\n",
+        with_base(extra)
+    )
+}
+
 fn with_base(extra: &str) -> String {
     if extra.contains("base") {
         extra.to_string()

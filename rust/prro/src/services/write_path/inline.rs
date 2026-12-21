@@ -903,6 +903,87 @@ pub(crate) async fn refuse_pre_acquire(
     }
 }
 
+/// A refusal that created nothing frees the request's key (PRRO_GATE-91d): the same request sent
+/// again is a first request — refused again while the cause stands, carried out once it is gone
+/// (after the Z, when the tax service answers, when codes arrive). The rule the listener fronts
+/// follow for `GATEWAY_UPDATING` / `GATEWAY_STARTING`.
+///
+/// Called by the production binding (`inline_binding::InlineWritePath`) at ONE place — where the
+/// write path returns to the request, inside the task that outlives a client who left — for every
+/// `Err` it returns. So every refusal that leaves the inbox row `NEW` is covered without a call
+/// per refusal site: the session BEGIN pending, the close reserve, the tax service unreachable,
+/// the time limits, the internal faults before the mint, the binding's own before [`run`] — and
+/// any added later.
+///
+/// Safe by construction: the lease (`NEW → PROCESSING`) is taken in the transaction that mints
+/// the document, so a row still `NEW` proves this request minted nothing; the delete is guarded
+/// `WHERE status = 'NEW'` and never drops a `PROCESSING` / `DONE` / `REJECTED` row (a refusal
+/// that terminalised its row keeps it, and its repeat is answered from it as before). ONE short
+/// transaction: the guarded delete and, only if it deleted, its Info audit row
+/// `INGRESS_NEW_ROW_RELEASED` keyed by the request id, with the refusal's code and the document
+/// type — no network, no crypto (invariant #1). A failed release (a busy database) is recorded as
+/// the handler records one (`INGRESS_NEW_ROW_RELEASE_FAILED`, else a trace); the row then stays
+/// `NEW` and the inbox reaper ends it, as before.
+pub async fn release_refused_request(pool: &SqlitePool, row: &InboxRow, refusal: &FiscalError) {
+    let request_id = row.request_id;
+    let id_hex = hex_encode_lower(&request_id);
+    let code = code_of(refusal);
+    let payload = serde_json::json!({
+        "request_id": id_hex,
+        "fiscal_number": row.fiscal_number,
+        "operation_type": row.operation_type,
+        "code": code,
+    })
+    .to_string();
+    let entity = id_hex.clone();
+    let released = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            if ingress_inbox::delete_new_tx(tx, &request_id).await? {
+                audit_log::append_tx(
+                    tx,
+                    "ingress_inbox",
+                    &entity,
+                    "INGRESS_NEW_ROW_RELEASED",
+                    Severity::Info,
+                    None,
+                    Some(&payload),
+                )
+                .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await;
+    if let Err(err) = released {
+        let detail = serde_json::json!({
+            "request_id": id_hex,
+            "code": code,
+            "error": format!("{err:#}"),
+        })
+        .to_string();
+        if let Err(audit_err) = audit_log::append(
+            pool,
+            "ingress_inbox",
+            &id_hex,
+            "INGRESS_NEW_ROW_RELEASE_FAILED",
+            Severity::Warning,
+            None,
+            Some(&detail),
+        )
+        .await
+        {
+            tracing::error!(
+                request_id = %id_hex,
+                code,
+                error = %format!("{err:#}"),
+                audit_error = %audit_err,
+                "a refused request's inbox row was not released and the failure could not be \
+                 audited — the row stays NEW until the inbox reaper ends it"
+            );
+        }
+    }
+}
+
 /// The cashier who opened the register's open shift — `OPENED` or
 /// `OPENED_LOCAL_PENDING_DRAIN`, the shift a document would be bound to (as `stage_acquire`
 /// resolves it) — or `None` when no shift is open. A pool read outside every write
@@ -1015,9 +1096,10 @@ async fn terminalise_inbox_pre_acquire_with(
         // KNOWN letter-gap (review F1): on a DB fault here the row stays NEW
         // and we still return a FiscalError — the obligation is unsatisfiable
         // at fault time (a failing DB cannot record the terminalisation
-        // either).  The key then resolves to 202 on replay until re-driven;
-        // B1's reaper scope must include NEW rows with no fiscal_documents.
-        // This trace is the only forensic record.
+        // either).  The production binding then tries to release the row
+        // (`release_refused_request`); if that fails too, the key resolves to
+        // 202 on replay until the inbox reaper ends the NEW row with no
+        // fiscal_documents.  This trace is the only forensic record.
         tracing::error!(
             request_id = %hex_encode_lower(&request_id),
             event_type,
@@ -1286,7 +1368,8 @@ async fn run_staged(
     // acquired, signed or sent for this request yet, so whichever way it goes there is
     // no document to hold: the register is either moved to OFFLINE and the request goes
     // on as an offline one, or — when it may not work offline now — the request is
-    // refused row-less (503, the SAME op retries), exactly like the two gates below.
+    // refused row-less (503, the SAME op retries: the production binding frees the
+    // still-NEW row's key, `release_refused_request`), exactly like the two gates below.
     if let Some(auto) = budget_gate.auto_entry {
         use crate::services::offline_sync::auto_entry::{ensure, Outcome};
         match ensure(
@@ -3061,7 +3144,7 @@ async fn run_z_dispatch(
             // a handler-aware SAME-KEY retry is a NAMED RESIDUAL (option C,
             // co-scoped with the recovery increment).  Seam obligation:
             // terminalise the inbox REJECTED (a same-key replay then resolves to
-            // 500 INBOX_REJECTED — NOT "shift closed with error"; no Z issued).
+            // 422 INBOX_REJECTED — NOT "shift closed with error"; no Z issued).
             // Client contract: retry the close with a NEW idempotency key after
             // the runtime drives the blockers issued.
             let fe = FiscalError::OfflineRefused {
