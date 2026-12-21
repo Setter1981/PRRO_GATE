@@ -29,6 +29,21 @@ pub enum Target {
     Dir(PathBuf),
     /// The name of a Windows printer (method `windows_raw`).
     WindowsPrinter(String),
+    /// A Windows printer whose driver draws the page (method `windows_driver`).
+    WindowsDriver(DriverSettings),
+}
+
+/// A `windows_driver` printer's own settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverSettings {
+    /// The Windows printer's name.
+    pub printer: String,
+    /// The font face to draw with; `None`: the first of [`crate::driver::FACES`] that exists.
+    pub font: Option<String>,
+    /// Margins inside the printable area the driver reports, in tenths of a millimetre (0 to
+    /// 100), for a driver that reports more paper than the printer really prints on.
+    pub margin_left: u16,
+    pub margin_right: u16,
 }
 
 /// The operating system a build is for, as far as the output methods care.
@@ -52,8 +67,9 @@ impl Platform {
 /// and the platform.
 pub fn method_available(method: Method, platform: Platform) -> Result<(), String> {
     match (method, platform) {
-        (Method::WindowsRaw, Platform::Other(os)) => Err(format!(
-            "method \"windows_raw\" works only on Windows (this build is for {os})"
+        (Method::WindowsRaw | Method::WindowsDriver, Platform::Other(os)) => Err(format!(
+            "method \"{}\" works only on Windows (this build is for {os})",
+            method.name()
         )),
         _ => Ok(()),
     }
@@ -165,6 +181,12 @@ struct RawPrinter {
     qr: Option<Qr>,
     #[serde(default)]
     drawer: Option<bool>,
+    #[serde(default)]
+    font: Option<String>,
+    #[serde(default)]
+    margin_left_mm: Option<f64>,
+    #[serde(default)]
+    margin_right_mm: Option<f64>,
 }
 
 /// Bounds of the numeric settings.
@@ -300,15 +322,75 @@ pub fn method(name: &str) -> Result<Method, String> {
         "escpos_tcp" => Ok(Method::EscposTcp),
         "file" => Ok(Method::File),
         "windows_raw" => Ok(Method::WindowsRaw),
-        "windows_driver" => Err(
-            "method \"windows_driver\" (the printer's Windows driver draws the page) is not in \
-             this version; use windows_raw (the service's own printer commands through the \
-             Windows print queue)"
-                .to_string(),
-        ),
+        "windows_driver" => Ok(Method::WindowsDriver),
         other => Err(format!(
-            "unknown method {other:?} (known: escpos_tcp, file, windows_raw)"
+            "unknown method {other:?} (known: escpos_tcp, file, windows_raw, windows_driver)"
         )),
+    }
+}
+
+/// The longest font name Windows takes (`LF_FACESIZE` less its NUL), in UTF-16 units.
+pub const FONT_NAME_MAX: usize = 31;
+
+/// A `font = "…"` setting: a face name Windows can take.
+pub fn valid_font(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(format!(
+            "font = {name:?} is empty: give a font's name (for example \"Consolas\"), or leave the \
+             key out for the usual monospace face"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("font = {name:?} has a control character"));
+    }
+    if name.encode_utf16().count() > FONT_NAME_MAX {
+        return Err(format!(
+            "font = {name:?} is longer than {FONT_NAME_MAX} characters, the most Windows takes \
+             for a font's name"
+        ));
+    }
+    Ok(())
+}
+
+/// The largest margin of a `windows_driver` printer, in millimetres.
+pub const MARGIN_MAX_MM: f64 = 10.0;
+
+/// A `margin_left_mm` / `margin_right_mm` setting, in tenths of a millimetre.
+fn margin(key: &str, mm: Option<f64>) -> Result<u16, String> {
+    let Some(mm) = mm else { return Ok(0) };
+    if !mm.is_finite() || !(0.0..=MARGIN_MAX_MM).contains(&mm) {
+        return Err(format!("{key} = {mm} is outside 0..=10 (millimetres)"));
+    }
+    Ok((mm * 10.0).round() as u16)
+}
+
+/// The keys that belong to some methods only, with the methods they belong to.
+const METHOD_KEYS: [(&str, &[Method]); 11] = [
+    ("address", &[Method::EscposTcp]),
+    ("dir", &[Method::File]),
+    ("printer", &[Method::WindowsRaw, Method::WindowsDriver]),
+    ("code_page", ESCPOS_METHODS),
+    ("code_page_number", ESCPOS_METHODS),
+    ("cut", ESCPOS_METHODS),
+    ("qr", ESCPOS_METHODS),
+    ("drawer", ESCPOS_METHODS),
+    ("font", &[Method::WindowsDriver]),
+    ("margin_left_mm", &[Method::WindowsDriver]),
+    ("margin_right_mm", &[Method::WindowsDriver]),
+];
+
+/// The methods that send the printer its own commands (ESC/POS).
+const ESCPOS_METHODS: &[Method] = &[Method::EscposTcp, Method::File, Method::WindowsRaw];
+
+/// `"a"`, `"a" or "b"`, `"a", "b" or "c"`.
+fn method_names(methods: &[Method]) -> String {
+    let names: Vec<String> = methods
+        .iter()
+        .map(|m| format!("\"{}\"", m.name()))
+        .collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -329,13 +411,6 @@ pub fn valid_windows_printer(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The keys that belong to one method only, with the method they belong to.
-const METHOD_KEYS: [(&str, Method); 3] = [
-    ("address", Method::EscposTcp),
-    ("dir", Method::File),
-    ("printer", Method::WindowsRaw),
-];
-
 fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, String> {
     let raw: RawPrinter = value
         .try_into()
@@ -351,12 +426,26 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
         raw.address.is_some(),
         raw.dir.is_some(),
         raw.printer.is_some(),
+        raw.code_page.is_some(),
+        raw.code_page_number.is_some(),
+        raw.cut.is_some(),
+        raw.qr.is_some(),
+        raw.drawer.is_some(),
+        raw.font.is_some(),
+        raw.margin_left_mm.is_some(),
+        raw.margin_right_mm.is_some(),
     ];
-    for ((key, owner), given) in METHOD_KEYS.into_iter().zip(given) {
-        if given && owner != method {
+    for ((key, owners), given) in METHOD_KEYS.into_iter().zip(given) {
+        if given && !owners.contains(&method) {
+            let why = if method == Method::WindowsDriver {
+                " (a windows_driver printer's driver draws every letter, and cuts and opens a \
+                 drawer by its own settings)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "{key} is for method \"{}\", not \"{}\"",
-                owner.name(),
+                "{key} is for method {}, not \"{}\"{why}",
+                method_names(owners),
                 method.name()
             ));
         }
@@ -381,17 +470,35 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
             valid_windows_printer(&name)?;
             Target::WindowsPrinter(name)
         }
-        Method::WindowsDriver => unreachable!("refused by method()"),
+        Method::WindowsDriver => {
+            let name = raw.printer.ok_or(
+                "method \"windows_driver\" needs printer = \"<the Windows printer's name>\"",
+            )?;
+            valid_windows_printer(&name)?;
+            if let Some(font) = &raw.font {
+                valid_font(font)?;
+            }
+            Target::WindowsDriver(DriverSettings {
+                printer: name,
+                font: raw.font,
+                margin_left: margin("margin_left_mm", raw.margin_left_mm)?,
+                margin_right: margin("margin_right_mm", raw.margin_right_mm)?,
+            })
+        }
     };
-    let overrides = Overrides {
-        chars_per_line: raw.chars_per_line,
-        code_page: raw.code_page,
-        code_page_number: raw.code_page_number,
-        cut: raw.cut,
-        qr: raw.qr,
-        drawer: raw.drawer,
+    let caps = if method == Method::WindowsDriver {
+        Capabilities::for_driver(raw.base, raw.chars_per_line)?
+    } else {
+        let overrides = Overrides {
+            chars_per_line: raw.chars_per_line,
+            code_page: raw.code_page,
+            code_page_number: raw.code_page_number,
+            cut: raw.cut,
+            qr: raw.qr,
+            drawer: raw.drawer,
+        };
+        Capabilities::build(raw.base, &overrides)?
     };
-    let caps = Capabilities::build(raw.base, &overrides)?;
     // Last: the entry itself is right; does this build have its method?
     method_available(method, platform)?;
     Ok(PrinterSettings {

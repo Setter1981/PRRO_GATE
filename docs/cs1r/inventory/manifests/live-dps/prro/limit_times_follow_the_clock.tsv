@@ -1,0 +1,3 @@
+live-dps	prro	prro::limit_times_follow_the_clock	the_drain_closes_an_empty_session_at_its_clocks_now	false
+live-dps	prro	prro::limit_times_follow_the_clock	the_operators_go_offline_and_the_drain_stamp_the_session_from_their_clocks	false
+live-dps	prro	prro::limit_times_follow_the_clock	the_session_service_stamps_open_close_and_abort_from_its_clock	false

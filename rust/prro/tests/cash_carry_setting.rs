@@ -34,6 +34,9 @@ mod common;
 mod interp;
 #[path = "invariant_fuzzer/oracle.rs"]
 mod oracle;
+// The fuzzer's time axis (PRRO_GATE-91b) — the model and the interpreter use it.
+#[path = "invariant_fuzzer/time_model.rs"]
+mod time_model;
 
 /// The production start entry the interpreter's `Reboot` drives — the same shim as
 /// `fuzz_finding_cash_anchor_drift.rs` (no op here reboots).

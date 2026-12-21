@@ -116,6 +116,7 @@ use crate::services::offline_sync::kvt2_confirm;
 use crate::services::reconciliation::guard::ReconcileGuard;
 use crate::services::reconciliation::runtime::RuntimeView;
 use crate::services::shift::transition as shift_transition;
+use crate::services::time_budget::{Clock, SystemClock};
 use crate::services::write_path::error_routing::RetryClass;
 use crate::services::write_path::stage_send::{self, StageSendError, StageSendOutcome};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
@@ -756,7 +757,28 @@ pub async fn drain<'a>(
     deps: &RuntimeView<'_>,
     fiscal_number: &str,
 ) -> Result<DrainSummary, BootError> {
-    drain_recording(recon_guard, pool, deps, fiscal_number, SkipRows::Every).await
+    drain_with_clock(recon_guard, pool, deps, fiscal_number, &SystemClock).await
+}
+
+/// [`drain`] stamping the times the offline limits are computed from — the END's
+/// `business_ts` and the session's `closed_at` — from `clock` (the wall clock in [`drain`] and
+/// [`drain_on_schedule`]; a caller that judges the limits by an injected clock passes it here).
+pub async fn drain_with_clock<'a>(
+    recon_guard: &ReconcileGuard<'a>,
+    pool: &SqlitePool,
+    deps: &RuntimeView<'_>,
+    fiscal_number: &str,
+    clock: &dyn Clock,
+) -> Result<DrainSummary, BootError> {
+    drain_recording(
+        recon_guard,
+        pool,
+        deps,
+        fiscal_number,
+        SkipRows::Every,
+        clock,
+    )
+    .await
 }
 
 /// [`drain`] as the supervisor's scheduled loop runs it: the same drain,
@@ -778,19 +800,21 @@ pub async fn drain_on_schedule<'a>(
         deps,
         fiscal_number,
         SkipRows::NotRepeated,
+        &SystemClock,
     )
     .await
 }
 
 /// The one drain body behind [`drain`] and [`drain_on_schedule`];
 /// `skip_rows` only decides how the three `OFFLINE_DRAIN_SKIPPED_*` rows are
-/// written.
+/// written; `clock` gives the END's `business_ts` and the session's `closed_at`.
 async fn drain_recording<'a>(
     _recon_guard: &ReconcileGuard<'a>,
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
     fiscal_number: &str,
     skip_rows: SkipRows,
+    clock: &dyn Clock,
 ) -> Result<DrainSummary, BootError> {
     // ─── Step 1: read node_state mode (must be GoingOnline) ──────────
     let ns = node_state::get(pool, fiscal_number)
@@ -922,13 +946,62 @@ async fn drain_recording<'a>(
                 .map_err(BootError::Database)?
         {
             let mut recovery_summary = DrainSummary::new(fiscal_number.to_string(), 0);
-            commit_finalize_envelope(
+            // bd PRRO_GATE-y84 — the predicate above counts the session's own documents; its
+            // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
+            // that predicate. Closing over an END the tax service does not have would leave its
+            // offline session open there. So the normal tick's END step runs first (it decides
+            // whether the session gets an END — none without a current shift —, mints it if
+            // absent, adopts it by its request id if not: signs and sends it if PREPARED /
+            // SIGNED, any other state the stop), and the session is finalized only if there is
+            // then no END or it is ACK — else PARTIAL, as the normal tick's finalize, and the
+            // session stays DRAINING. It runs:
+            //   * for an END minted and not ISSUED (no server fiscal number: not signed, not
+            //     sent, the process died during its call, …);
+            //   * for a session with NO END row (case 7: the process died after the last
+            //     content ACK, before the END's mint) — only when the session owes an END: the
+            //     END tells the tax service that the offline session it learned of through the
+            //     BEGIN is over, so a session with no live BEGIN was never announced (as the
+            //     empty-session entry says: for the tax service it never existed) and owes none.
+            //     A ledger written by the write path always has the BEGIN of a session with
+            //     content documents (it is minted before the first of them).
+            // An issued END (`SENT`.. — the tax service took it, only its confirmation is
+            // missing) is finalized over as before; so is a session that owes no END.
+            let end_step_first = match session_end_status(pool, fiscal_number, session_id).await? {
+                Some(SessionEndStatus { issued, .. }) => !issued,
+                None => session_begin_is_live(pool, fiscal_number, session_id).await?,
+            };
+            if end_step_first {
+                ensure_and_drain_session_end(
+                    pool,
+                    deps,
+                    fiscal_number,
+                    session_id,
+                    &ns,
+                    &mut recovery_summary,
+                    clock,
+                )
+                .await?;
+                if matches!(
+                    session_end_status(pool, fiscal_number, session_id).await?,
+                    Some(SessionEndStatus { ack: false, .. })
+                ) {
+                    if let FinalizeEligibility::NotEligible { reason } =
+                        recovery_summary.finalize_eligibility()
+                    {
+                        emit_partial(pool, fiscal_number, session_id, &recovery_summary, &reason)
+                            .await?;
+                    }
+                    return Ok(recovery_summary);
+                }
+            }
+            commit_finalize_envelope_at(
                 pool,
                 fiscal_number,
                 session_id,
                 &ns,
                 &mut recovery_summary,
                 FinalizeEntry::CrashRecovery,
+                clock.now_utc(),
             )
             .await?;
             return Ok(recovery_summary);
@@ -947,13 +1020,14 @@ async fn drain_recording<'a>(
                 == 0
         {
             let mut empty_summary = DrainSummary::new(fiscal_number.to_string(), 0);
-            commit_finalize_envelope(
+            commit_finalize_envelope_at(
                 pool,
                 fiscal_number,
                 session_id,
                 &ns,
                 &mut empty_summary,
                 FinalizeEntry::EmptySession,
+                clock.now_utc(),
             )
             .await?;
             return Ok(empty_summary);
@@ -1236,11 +1310,19 @@ async fn drain_recording<'a>(
         summary.finalize_eligibility(),
         FinalizeEligibility::Eligible
     ) {
-        ensure_and_drain_session_end(pool, deps, fiscal_number, session_id, &ns, &mut summary)
-            .await?;
+        ensure_and_drain_session_end(
+            pool,
+            deps,
+            fiscal_number,
+            session_id,
+            &ns,
+            &mut summary,
+            clock,
+        )
+        .await?;
     }
 
-    finalize_drain(pool, fiscal_number, session_id, &ns, &mut summary).await?;
+    finalize_drain(pool, fiscal_number, session_id, &ns, &mut summary, clock).await?;
     Ok(summary)
 }
 
@@ -3084,6 +3166,7 @@ async fn ensure_and_drain_session_end(
     session_id: OfflineSessionId,
     ns: &node_state::NodeStateRow,
     summary: &mut DrainSummary,
+    clock: &dyn Clock,
 ) -> Result<(), BootError> {
     // The END is bound to the register's CURRENT shift — the newest one — never to a detached
     // shift of the same session (design "a new shift during a long outage", slice 3; pinned by
@@ -3136,7 +3219,8 @@ async fn ensure_and_drain_session_end(
     // mid-flow), STEP A is skipped and we re-drive it from its current row via
     // the shared send/confirm tail below (its doc_id is re-read by request_id).
     let request_id_typed = if existing.is_none() {
-        mint_session_end_prepared(pool, fiscal_number, session_id, shift_id).await?
+        mint_session_end_prepared_at(pool, fiscal_number, session_id, shift_id, clock.now_utc())
+            .await?
     } else {
         // The deterministic synthetic request_id re-fetches the row.
         end_request_id
@@ -3198,13 +3282,108 @@ fn session_end_request_id(
     crate::db::models::ids::RequestId::from_bytes(r)
 }
 
+/// What the drain's crash-recovery finalize needs to know of a minted session END.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionEndStatus {
+    /// [`fiscal_documents::is_issued`]: the tax service took it (for this online document: its
+    /// server fiscal number is stamped, at the `Sending → Sent` CAS).
+    issued: bool,
+    /// It is `ACK`.
+    ack: bool,
+}
+
+/// The END of offline session `session_id` — found by its request id
+/// ([`session_end_request_id`]), as [`ensure_and_drain_session_end`] finds it; `None` if it was
+/// never minted.
+async fn session_end_status(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> Result<Option<SessionEndStatus>, BootError> {
+    let request_id = session_end_request_id(fiscal_number, session_id);
+    let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+         WHERE request_id = ?",
+    )
+    .bind(request_id.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await
+    .map_err(BootError::Database)?;
+    Ok(row.map(
+        |(state, offline_fiscal_no, server_fiscal_no)| SessionEndStatus {
+            issued: fiscal_documents::is_issued(
+                &state,
+                offline_fiscal_no,
+                server_fiscal_no.as_deref(),
+            ),
+            ack: state == DocState::Ack.as_str(),
+        },
+    ))
+}
+
+/// Whether offline session `session_id` has a live BEGIN — found the way the write path finds a
+/// session's BEGIN ([`crate::services::write_path::inline::session_begin_state_tx`]); live = not
+/// `ABORTED` / `REJECTED` / `CANCELLED`. Only a session with one owes an END (bd PRRO_GATE-y84).
+async fn session_begin_is_live(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> Result<bool, BootError> {
+    // INV-1 static-scan: INLINE closure, capture hoisted before the call.
+    let fiscal_number_owned = fiscal_number.to_string();
+    let state = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            crate::services::write_path::inline::session_begin_state_tx(
+                tx,
+                &fiscal_number_owned,
+                session_id,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number: fiscal_number.to_string(),
+        source,
+    })?;
+    Ok(state.is_some_and(|s| {
+        !matches!(
+            s,
+            DocState::Aborted | DocState::Rejected | DocState::Cancelled
+        )
+    }))
+}
+
 /// STEP A — mint the END `PREPARED` row directly (bypassing `stage_acquire`,
 /// which rejects under GoingOnline).  Returns the synthetic `RequestId`.
+/// The END's `business_ts` is the wall clock here (the unit tests' entry); the drain mints
+/// through [`mint_session_end_prepared_at`] with its clock's now.
+#[cfg(test)]
 async fn mint_session_end_prepared(
     pool: &SqlitePool,
     fiscal_number: &str,
     session_id: OfflineSessionId,
     shift_id: ShiftId,
+) -> Result<crate::db::models::ids::RequestId, BootError> {
+    mint_session_end_prepared_at(
+        pool,
+        fiscal_number,
+        session_id,
+        shift_id,
+        chrono::Utc::now(),
+    )
+    .await
+}
+
+/// STEP A with the END's `business_ts` = `now` (RFC 3339) — the drain's clock's now, the clock
+/// its session's `closed_at` is stamped from too.
+async fn mint_session_end_prepared_at(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    shift_id: ShiftId,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<crate::db::models::ids::RequestId, BootError> {
     use crate::db::models::enums::DocType;
     use crate::db::repositories::fiscal_documents::NewDocument;
@@ -3214,7 +3393,7 @@ async fn mint_session_end_prepared(
     let payload_json = "{}".to_string();
     let payload_sha256: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
-    let business_ts = chrono::Utc::now().to_rfc3339();
+    let business_ts = now.to_rfc3339();
     let fiscal_number_owned = fiscal_number.to_string();
 
     with_immediate(pool, move |tx| {
@@ -3610,16 +3789,18 @@ async fn finalize_drain(
     session_id: OfflineSessionId,
     ns: &crate::db::repositories::node_state::NodeStateRow,
     summary: &mut DrainSummary,
+    clock: &dyn Clock,
 ) -> Result<(), BootError> {
     match summary.finalize_eligibility() {
         FinalizeEligibility::Eligible => {
-            commit_finalize_envelope(
+            commit_finalize_envelope_at(
                 pool,
                 fiscal_number,
                 session_id,
                 ns,
                 summary,
                 FinalizeEntry::NormalEligible,
+                clock.now_utc(),
             )
             .await
         }
@@ -3630,7 +3811,7 @@ async fn finalize_drain(
 }
 
 /// **M3b W12 Commit 3 Δ** (MED-W12C3-01 fix, 2026-05-22) — entry-point
-/// taxonomy for [`commit_finalize_envelope`].  Distinguishes the
+/// taxonomy for [`commit_finalize_envelope_at`].  Distinguishes the
 /// per-tick "drain processed docs to Ack" path from the post-crash
 /// "drain found session already completable" recovery path so audit
 /// monitoring can tell them apart cleanly.
@@ -3654,7 +3835,10 @@ enum FinalizeEntry {
     /// docs already in `Ack`.  Prior drain tick committed
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
-    /// the same 5-write envelope with distinct audit shape.
+    /// the same 5-write envelope with distinct audit shape — and, when
+    /// the session's END was minted but not issued, or was never minted
+    /// while the session has a live BEGIN (it owes an END), only once the
+    /// END step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
     CrashRecovery,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
@@ -3771,6 +3955,10 @@ where
 /// `finalized=true` directly to avoid the in-memory/audit-row drift
 /// that would otherwise result from the post-envelope mutation
 /// ordering.
+///
+/// The session's `closed_at` is the wall clock here (the unit tests' entry); the drain
+/// finalizes through [`commit_finalize_envelope_at`] with its clock's now.
+#[cfg(test)]
 async fn commit_finalize_envelope(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -3778,6 +3966,30 @@ async fn commit_finalize_envelope(
     ns: &crate::db::repositories::node_state::NodeStateRow,
     summary: &mut DrainSummary,
     entry: FinalizeEntry,
+) -> Result<(), BootError> {
+    commit_finalize_envelope_at(
+        pool,
+        fiscal_number,
+        session_id,
+        ns,
+        summary,
+        entry,
+        chrono::Utc::now(),
+    )
+    .await
+}
+
+/// The finalize envelope (see `commit_finalize_envelope`'s contract) with the session's
+/// `closed_at` = `now` — the drain's clock's now, the time the 168 h month counts the session
+/// up to.
+async fn commit_finalize_envelope_at(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    ns: &crate::db::repositories::node_state::NodeStateRow,
+    summary: &mut DrainSummary,
+    entry: FinalizeEntry,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), BootError> {
     let fiscal_number_owned = fiscal_number.to_string();
     let node_mode_from = ns.mode;
@@ -3915,13 +4127,15 @@ async fn commit_finalize_envelope(
                     rows = mode_rows,
                 ));
             }
-            // (2) CAS offline_session Draining → Closed via W5 helper.
-            let session_outcome = offline_sessions::transition_state(
+            // (2) CAS offline_session Draining → Closed via W5 helper; `closed_at` = the
+            // drain's clock's now.
+            let session_outcome = offline_sessions::transition_state_at(
                 tx,
                 session_id,
                 OfflineSessionState::Draining,
                 OfflineSessionState::Closed,
                 None,
+                now,
             )
             .await?;
             if session_outcome != TransitionOutcome::Applied {
