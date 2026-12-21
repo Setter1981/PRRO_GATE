@@ -1,0 +1,354 @@
+//! The settings: defaults, the documented example, and every refusal at start.
+
+use std::time::Duration;
+
+use print_contract::{Base, Cut, Method, Qr};
+use print_service::codepage::CodePage;
+use print_service::config::{Platform, Target};
+use print_service::Settings;
+
+const ONE_PRINTER: &str = r#"
+[[printer]]
+name = "front"
+method = "escpos_tcp"
+address = "192.0.2.10:9100"
+base = "58mm"
+"#;
+
+/// The Windows example of docs/operations/print-service.md, kept in step with it.
+const WINDOWS_PRINTER: &str = r#"
+[[printer]]
+name = "front"
+method = "windows_raw"
+printer = "POS-80"
+base = "80mm"
+code_page = "cp1251"
+"#;
+
+fn refused(toml: &str) -> String {
+    Settings::from_toml(toml).unwrap_err().0
+}
+
+/// The refusal a Windows build gives: what is refused there is refused for the entry itself,
+/// not for the platform.
+fn refused_on_windows(toml: &str) -> String {
+    Settings::from_toml_on(toml, Platform::Windows)
+        .unwrap_err()
+        .0
+}
+
+#[test]
+fn a_windows_raw_printer_is_named_by_its_windows_name_and_has_the_usual_capabilities() {
+    let s = Settings::from_toml_on(WINDOWS_PRINTER, Platform::Windows).unwrap();
+    let p = &s.printers[0];
+    assert_eq!(p.method, Method::WindowsRaw);
+    assert_eq!(p.target, Target::WindowsPrinter("POS-80".into()));
+    // The same capabilities as a network printer of that base and code page: the bytes that
+    // go through the Windows queue are the same bytes.
+    let tcp = WINDOWS_PRINTER.replace(
+        "method = \"windows_raw\"\nprinter = \"POS-80\"",
+        "method = \"escpos_tcp\"\naddress = \"192.0.2.10:9100\"",
+    );
+    let tcp = Settings::from_toml(&tcp).unwrap();
+    assert_eq!(p.caps, tcp.printers[0].caps);
+    assert_eq!(
+        (
+            p.caps.chars_per_line,
+            p.caps.code_page,
+            p.caps.code_page_number
+        ),
+        (48, CodePage::Cp1251, 46)
+    );
+}
+
+#[test]
+fn windows_raw_works_only_on_windows() {
+    let t = Settings::from_toml_on(WINDOWS_PRINTER, Platform::Other("linux"))
+        .unwrap_err()
+        .0;
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("method \"windows_raw\" works only on Windows (this build is for linux)"),
+        "{t}"
+    );
+}
+
+/// This build, at start: a build for another platform refuses `windows_raw`.
+#[cfg(not(windows))]
+#[test]
+fn this_build_refuses_windows_raw_at_start() {
+    let t = refused(WINDOWS_PRINTER);
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    let want = format!(
+        "works only on Windows (this build is for {})",
+        std::env::consts::OS
+    );
+    assert!(t.contains(&want), "{t}");
+}
+
+/// This build, at start: the Windows build takes `windows_raw`.
+#[cfg(windows)]
+#[test]
+fn this_build_accepts_windows_raw_at_start() {
+    let s = Settings::from_toml(WINDOWS_PRINTER).unwrap();
+    assert_eq!(
+        s.printers[0].target,
+        Target::WindowsPrinter("POS-80".into())
+    );
+}
+
+#[test]
+fn the_printer_address_and_dir_keys_belong_to_their_methods() {
+    let t = refused_on_windows(&format!("{WINDOWS_PRINTER}address = \"192.0.2.10:9100\"\n"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("address is for method \"escpos_tcp\", not \"windows_raw\""),
+        "{t}"
+    );
+    let t = refused_on_windows(&format!("{WINDOWS_PRINTER}dir = \"/var/out\"\n"));
+    assert!(
+        t.contains("dir is for method \"file\", not \"windows_raw\""),
+        "{t}"
+    );
+    let t = refused_on_windows(&format!("{ONE_PRINTER}printer = \"POS-80\"\n"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(
+        t.contains("printer is for method \"windows_raw\", not \"escpos_tcp\""),
+        "{t}"
+    );
+    let file = "[[printer]]\nname = \"a\"\nmethod = \"file\"\ndir = \"/var/out\"\nbase = \"58mm\"\nprinter = \"POS-80\"\n";
+    let t = refused_on_windows(file);
+    assert!(t.contains("printer #1 (\"a\")"), "{t}");
+    assert!(
+        t.contains("printer is for method \"windows_raw\", not \"file\""),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_windows_raw_printer_needs_a_windows_name_that_is_not_empty() {
+    let t = refused_on_windows(&WINDOWS_PRINTER.replace("printer = \"POS-80\"\n", ""));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("needs printer = "), "{t}");
+    for empty in ["", "   "] {
+        let t = refused_on_windows(&WINDOWS_PRINTER.replace("\"POS-80\"", &format!("\"{empty}\"")));
+        assert!(t.contains("printer #1 (\"front\")"), "{empty:?}: {t}");
+        assert!(t.contains("is empty"), "{empty:?}: {t}");
+    }
+    // A NUL would cut the name short on its way to Windows.
+    let t = refused_on_windows(&WINDOWS_PRINTER.replace("\"POS-80\"", "\"POS\\u0000-80\""));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("control character"), "{t}");
+}
+
+#[test]
+fn the_defaults() {
+    let s = Settings::from_toml(ONE_PRINTER).unwrap();
+    assert_eq!(s.listen.to_string(), "127.0.0.1:9120");
+    assert_eq!(s.max_wait, Duration::from_millis(10_000));
+    assert_eq!(s.queue_len, 50);
+    assert_eq!(s.write_timeout, Duration::from_secs(5));
+    assert_eq!(s.stop_grace, Duration::from_secs(5));
+    assert!(!s.allow_inline_printer);
+    assert_eq!(s.log_level, tracing::Level::INFO);
+    let p = &s.printers[0];
+    assert_eq!(p.name, "front");
+    assert_eq!(p.method, Method::EscposTcp);
+    assert_eq!(p.target, Target::Tcp("192.0.2.10:9100".into()));
+    assert_eq!(p.caps.chars_per_line, 32);
+    assert_eq!(p.caps.code_page, CodePage::Cp866);
+    assert_eq!(p.caps.code_page_number, 17);
+    assert_eq!(p.caps.cut, Cut::None);
+    assert_eq!(p.caps.qr, Qr::Native);
+    assert!(!p.caps.drawer);
+}
+
+/// The example of docs/operations/print-service.md, kept in step with it.
+const DOC_EXAMPLE: &str = r#"
+listen = "127.0.0.1:9120"
+max_wait_ms = 10000
+queue_len = 50
+write_timeout_ms = 5000
+stop_grace_ms = 5000
+allow_inline_printer = false
+log_level = "info"
+
+[[printer]]
+name = "front"
+method = "escpos_tcp"
+address = "192.0.2.10:9100"
+base = "80mm"
+code_page = "cp1251"
+code_page_number = 46
+cut = "partial"
+drawer = true
+
+[[printer]]
+name = "kitchen"
+method = "escpos_tcp"
+address = "192.0.2.11:9100"
+base = "58mm"
+code_page = "cp1125"
+qr = "none"
+
+[[printer]]
+name = "archive"
+method = "file"
+dir = "/var/lib/print-service/out"
+base = "80mm"
+"#;
+
+#[test]
+fn the_documented_example_is_accepted() {
+    let s = Settings::from_toml(DOC_EXAMPLE).unwrap();
+    assert_eq!(s.printers.len(), 3);
+    let front = &s.printers[0].caps;
+    assert_eq!(front.base, Base::Mm80);
+    assert_eq!((front.chars_per_line, front.code_page_number), (48, 46));
+    assert!(front.drawer);
+    let kitchen = &s.printers[1].caps;
+    assert_eq!(
+        (kitchen.code_page, kitchen.code_page_number),
+        (CodePage::Cp1125, 44)
+    );
+    assert_eq!(kitchen.qr, Qr::None);
+    assert_eq!(
+        s.printers[2].target,
+        Target::Dir("/var/lib/print-service/out".into())
+    );
+}
+
+#[test]
+fn a_listen_address_off_this_computer_is_refused() {
+    for listen in ["0.0.0.0:9120", "192.0.2.1:9120", "[::]:9120"] {
+        let t = refused(&format!("listen = \"{listen}\"\n{ONE_PRINTER}"));
+        assert!(t.contains("not a loopback address"), "{listen}: {t}");
+    }
+    let t = refused(&format!("listen = \"localhost:9120\"\n{ONE_PRINTER}"));
+    assert!(t.contains("not an IP address"), "{t}");
+    assert!(Settings::from_toml(&format!("listen = \"[::1]:9120\"\n{ONE_PRINTER}")).is_ok());
+}
+
+#[test]
+fn two_printers_with_one_name_are_refused_naming_the_entry() {
+    let toml = format!(
+        "{ONE_PRINTER}\n{}\n{}",
+        ONE_PRINTER.replace("front", "back"),
+        ONE_PRINTER.replace("\"front\"", "\"Front\"")
+    );
+    let t = refused(&toml);
+    assert!(t.contains("printer #3 (\"Front\")"), "{t}");
+    assert!(t.contains("two printers named"), "{t}");
+    assert!(t.contains("#1 and #3"), "{t}");
+}
+
+#[test]
+fn an_unknown_method_is_refused_naming_the_entry() {
+    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "usb"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("unknown method \"usb\""), "{t}");
+}
+
+#[test]
+fn the_windows_method_is_not_in_this_version() {
+    // The Windows driver drawing the page (windows_driver) is named and not in this version; the
+    // first version's unreleased plain "windows" is no method any more.
+    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("\"windows_driver\""), "{t}");
+    assert!(t.contains("not in this version"), "{t}");
+    let t = refused_on_windows(&ONE_PRINTER.replace("escpos_tcp", "windows_driver"));
+    assert!(t.contains("not in this version"), "{t}");
+    let t = refused(&ONE_PRINTER.replace("escpos_tcp", "windows"));
+    assert!(t.contains("unknown method \"windows\""), "{t}");
+}
+
+#[test]
+fn unknown_keys_are_refused_naming_the_entry() {
+    let t = refused(&ONE_PRINTER.replace("base", "paper"));
+    assert!(t.contains("printer #1 (\"front\")"), "{t}");
+    assert!(t.contains("paper"), "{t}");
+    let t = refused(&format!("max_wait = 5\n{ONE_PRINTER}"));
+    assert!(t.contains("max_wait"), "{t}");
+}
+
+#[test]
+fn incomplete_or_bad_entries_are_refused() {
+    let cases = [
+        (
+            ONE_PRINTER.replace("address = \"192.0.2.10:9100\"\n", ""),
+            "needs address",
+        ),
+        (
+            ONE_PRINTER.replace("192.0.2.10:9100", "192.0.2.10"),
+            "not host:port",
+        ),
+        (
+            ONE_PRINTER.replace("method = \"escpos_tcp\"", "method = \"file\""),
+            "address is for method",
+        ),
+        (
+            ONE_PRINTER.replace("base = \"58mm\"", "base = \"58mm\"\ncode_page = \"cp437\""),
+            "unknown code_page",
+        ),
+        (
+            ONE_PRINTER.replace("base = \"58mm\"", "base = \"57mm\""),
+            "57mm",
+        ),
+        (ONE_PRINTER.replace("\"front\"", "\"front desk\""), "name"),
+        (format!("queue_len = 0\n{ONE_PRINTER}"), "queue_len"),
+        (format!("max_wait_ms = 0\n{ONE_PRINTER}"), "max_wait_ms"),
+        (
+            "log_level = \"loud\"\n".to_string() + ONE_PRINTER,
+            "log_level",
+        ),
+        (String::new(), "nothing to print to"),
+    ];
+    for (toml, want) in cases {
+        let t = refused(&toml);
+        assert!(t.contains(want), "want {want:?} in {t:?}");
+    }
+    let file_without_dir = "[[printer]]\nname = \"a\"\nmethod = \"file\"\nbase = \"58mm\"\n";
+    assert!(refused(file_without_dir).contains("needs dir"));
+    // No printers is fine when requests may describe them.
+    assert!(Settings::from_toml("allow_inline_printer = true\n").is_ok());
+}
+
+#[test]
+fn the_program_refuses_to_start_with_such_settings() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    // Port 0: should the refusal ever be lost, the program binds a free port, not a known one.
+    std::fs::write(&path, format!("listen = \"0.0.0.0:0\"\n{ONE_PRINTER}")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_print-service"))
+        .arg("--config")
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A bounded wait: a program that starts after all is stopped, and the test fails.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program started with a listen address off this computer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("not a loopback address"), "{stderr}");
+}

@@ -1,6 +1,6 @@
 [package]
 name = "prro"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "PRRO Gateway — single Rust binary for Ukrainian fiscal endpoint"
 # CS-1R R4.2 — there is NO *supported* external Rust API. CS-1 deliberately
@@ -185,7 +185,6 @@ hyper-util = "0.1"
 
 # Crate cross-deps (will be wired in M2+)
 prro_crypto = { path = "../prro_crypto" }
-prro_escpos = { path = "../prro_escpos" }
 
 # The gateway as a Windows service (`prro service …`, `runtime/service/windows.rs`): the
 # service manager's API. Compiled on Windows only.

@@ -276,6 +276,8 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         offline_seconds_this_month: 3_600,
         held_documents: 0,
         oldest_non_terminal_age_s: None,
+        // A gateway from before the not-final count; tests that need one set it.
+        not_final_documents: None,
         // The gateway reads the cashiers' key end dates: without one a register that has
         // worked is «немає даних» (yellow); tests about that set `None` themselves.
         key_expires_in_days: Some(200),
@@ -292,7 +294,9 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
 /// A typical level-1 report of a shop with two registers.
 pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
     let at = "2026-12-14T07:45:00Z".to_string();
+    // For the whole PC, as a gateway from before the registers' counts.
     let doc = |t: &str, s: &str, n: u64| c::DocCount {
+        register_ordinal: None,
         doc_type: t.into(),
         state: s.into(),
         count: n,
@@ -350,6 +354,7 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
             data_disk_free_bytes: Some(101 * GIB),
             telemetry_queue_bytes: Some(0),
             telemetry_dropped: 0,
+            telemetry_set_aside: 0,
         },
         registers: vec![
             register(1, "4000162280", "ONLINE"),
@@ -377,6 +382,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
                 upper_bounds_ms: vec![100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000],
                 counts: vec![0, 12, 60, 50, 10, 4, 2, 1, 0, 1, 0, 0],
             }),
+            // A gateway from before the offline codes per register.
+            offline_codes: vec![],
         },
         problems: vec![problem("a1b2c3d4e5f60718", version, 1)],
         crashes: vec![],
@@ -408,6 +415,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
                 ("not_mirrored".to_string(), 2),
             ]),
             last_errors: vec![],
+            // A mirror from before the counters kept since its installation.
+            counters_since: None,
         }],
         pc_clock: Some(c::PcClock {
             skew_ms: 350,

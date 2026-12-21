@@ -1,0 +1,8 @@
+live-dps	print-service	print-service::modes	a_failed_job_is_not_retried_and_the_worker_goes_on	false
+live-dps	print-service	print-service::modes	a_hung_printer_does_not_hold_up_another	false
+live-dps	print-service	print-service::modes	a_repeated_job_id_prints_once	false
+live-dps	print-service	print-service::modes	a_wait_is_clamped_to_the_services_maximum	false
+live-dps	print-service	print-service::modes	queue_answers_queued_at_once_even_while_the_printer_is_busy	false
+live-dps	print-service	print-service::modes	wait_answers_accepted_not_finished_when_the_wait_runs_out_and_the_job_prints_later	false
+live-dps	print-service	print-service::modes	wait_answers_failed_when_the_connection_is_refused	false
+live-dps	print-service	print-service::modes	wait_answers_printed_when_the_device_took_the_bytes	false

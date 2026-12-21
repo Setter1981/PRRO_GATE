@@ -903,6 +903,87 @@ pub(crate) async fn refuse_pre_acquire(
     }
 }
 
+/// A refusal that created nothing frees the request's key (PRRO_GATE-91d): the same request sent
+/// again is a first request — refused again while the cause stands, carried out once it is gone
+/// (after the Z, when the tax service answers, when codes arrive). The rule the listener fronts
+/// follow for `GATEWAY_UPDATING` / `GATEWAY_STARTING`.
+///
+/// Called by the production binding (`inline_binding::InlineWritePath`) at ONE place — where the
+/// write path returns to the request, inside the task that outlives a client who left — for every
+/// `Err` it returns. So every refusal that leaves the inbox row `NEW` is covered without a call
+/// per refusal site: the session BEGIN pending, the close reserve, the tax service unreachable,
+/// the time limits, the internal faults before the mint, the binding's own before [`run`] — and
+/// any added later.
+///
+/// Safe by construction: the lease (`NEW → PROCESSING`) is taken in the transaction that mints
+/// the document, so a row still `NEW` proves this request minted nothing; the delete is guarded
+/// `WHERE status = 'NEW'` and never drops a `PROCESSING` / `DONE` / `REJECTED` row (a refusal
+/// that terminalised its row keeps it, and its repeat is answered from it as before). ONE short
+/// transaction: the guarded delete and, only if it deleted, its Info audit row
+/// `INGRESS_NEW_ROW_RELEASED` keyed by the request id, with the refusal's code and the document
+/// type — no network, no crypto (invariant #1). A failed release (a busy database) is recorded as
+/// the handler records one (`INGRESS_NEW_ROW_RELEASE_FAILED`, else a trace); the row then stays
+/// `NEW` and the inbox reaper ends it, as before.
+pub async fn release_refused_request(pool: &SqlitePool, row: &InboxRow, refusal: &FiscalError) {
+    let request_id = row.request_id;
+    let id_hex = hex_encode_lower(&request_id);
+    let code = code_of(refusal);
+    let payload = serde_json::json!({
+        "request_id": id_hex,
+        "fiscal_number": row.fiscal_number,
+        "operation_type": row.operation_type,
+        "code": code,
+    })
+    .to_string();
+    let entity = id_hex.clone();
+    let released = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            if ingress_inbox::delete_new_tx(tx, &request_id).await? {
+                audit_log::append_tx(
+                    tx,
+                    "ingress_inbox",
+                    &entity,
+                    "INGRESS_NEW_ROW_RELEASED",
+                    Severity::Info,
+                    None,
+                    Some(&payload),
+                )
+                .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await;
+    if let Err(err) = released {
+        let detail = serde_json::json!({
+            "request_id": id_hex,
+            "code": code,
+            "error": format!("{err:#}"),
+        })
+        .to_string();
+        if let Err(audit_err) = audit_log::append(
+            pool,
+            "ingress_inbox",
+            &id_hex,
+            "INGRESS_NEW_ROW_RELEASE_FAILED",
+            Severity::Warning,
+            None,
+            Some(&detail),
+        )
+        .await
+        {
+            tracing::error!(
+                request_id = %id_hex,
+                code,
+                error = %format!("{err:#}"),
+                audit_error = %audit_err,
+                "a refused request's inbox row was not released and the failure could not be \
+                 audited — the row stays NEW until the inbox reaper ends it"
+            );
+        }
+    }
+}
+
 /// The cashier who opened the register's open shift — `OPENED` or
 /// `OPENED_LOCAL_PENDING_DRAIN`, the shift a document would be bound to (as `stage_acquire`
 /// resolves it) — or `None` when no shift is open. A pool read outside every write
@@ -1015,9 +1096,10 @@ async fn terminalise_inbox_pre_acquire_with(
         // KNOWN letter-gap (review F1): on a DB fault here the row stays NEW
         // and we still return a FiscalError — the obligation is unsatisfiable
         // at fault time (a failing DB cannot record the terminalisation
-        // either).  The key then resolves to 202 on replay until re-driven;
-        // B1's reaper scope must include NEW rows with no fiscal_documents.
-        // This trace is the only forensic record.
+        // either).  The production binding then tries to release the row
+        // (`release_refused_request`); if that fails too, the key resolves to
+        // 202 on replay until the inbox reaper ends the NEW row with no
+        // fiscal_documents.  This trace is the only forensic record.
         tracing::error!(
             request_id = %hex_encode_lower(&request_id),
             event_type,
@@ -1286,7 +1368,8 @@ async fn run_staged(
     // acquired, signed or sent for this request yet, so whichever way it goes there is
     // no document to hold: the register is either moved to OFFLINE and the request goes
     // on as an offline one, or — when it may not work offline now — the request is
-    // refused row-less (503, the SAME op retries), exactly like the two gates below.
+    // refused row-less (503, the SAME op retries: the production binding frees the
+    // still-NEW row's key, `release_refused_request`), exactly like the two gates below.
     if let Some(auto) = budget_gate.auto_entry {
         use crate::services::offline_sync::auto_entry::{ensure, Outcome};
         match ensure(
@@ -2475,9 +2558,50 @@ async fn enforce_offline_close_reserve(
     Ok(())
 }
 
+/// Is a document of `doc_type` refused once a time limit is passed — the shift's 24 h, the
+/// offline session's 36 h, the month's 168 h offline (operator's decision 2026-12-20)?
+///
+/// The rule: past a limit the register does only what removes the cause of the block. The
+/// requirements for registers (Cabinet resolution No. 199, point 7) block every mode of work
+/// once the maximum length of a shift is exceeded, except those that remove the cause; the
+/// offline limits are held to the same. So every document is refused EXCEPT those that end the
+/// shift (`ZReport`, `ShiftClose`) or carry the offline session the close is issued in
+/// (`OfflineSessionBegin`, `OfflineSessionEnd` — the offline Z's lazy BEGIN re-enters
+/// `run_staged` as `OfflineSessionBegin`; the END is minted and signed by the drain itself and
+/// does not pass this gate today, it is exempt so that no later path can stop it), and
+/// `ShiftOpen`, left out on purpose: it has its own
+/// rules, not loosened or tightened here, and the shift clock it would be judged by is the
+/// CLOSED shift's (`node_state.current_shift_id` stays on it until the next shift opens), so
+/// refusing it would keep the next shift from opening once the last one was opened 24 h ago.
+/// Refused, then: a sale, a return, service cash in / out, the cash advance to a card — and a
+/// doc type added later, by default (the safe side).
+///
+/// Past an OFFLINE limit (36 h / 168 h) the offline Z still passes here, deliberately: a shift
+/// that cannot be closed is worse for the client than a Z issued late. Whether the tax service
+/// accepts such a Z is for a live experiment on the test server to show.
+///
+/// The X report never reaches this gate: the ingress answers it read-only, before the inbox
+/// (`handler::handle_x_report`). So it is served past every limit, as decided — it registers
+/// nothing, and the cashier needs it to count the drawer before the Z.
+///
+/// The same set as [`held_to_offline_close_reserve`] today, and on purpose not merged with it:
+/// that one says which documents may not spend the offline codes the close needs, this one which
+/// documents a passed time limit stops. The two answer different questions and may part.
+fn refused_past_a_time_limit(doc_type: DocType) -> bool {
+    !matches!(
+        doc_type,
+        DocType::ZReport
+            | DocType::ShiftClose
+            | DocType::OfflineSessionBegin
+            | DocType::OfflineSessionEnd
+            | DocType::ShiftOpen
+    )
+}
+
 /// T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
 ///
-/// Refuses a NEW ordinary op (SELL / RETURN) fail-closed PRE-MINT (row-less 503
+/// Refuses a NEW op ([`refused_past_a_time_limit`]: every document but those that close the
+/// shift or carry the offline session, and SHIFT_OPEN) fail-closed PRE-MINT (row-less 503
 /// `FiscalError::OfflineRefused`, the same lane as the T2 close-reserve) when a
 /// budget is over its legal limit AND that budget's enforcement toggle is ON:
 ///   - 24h shift duration (`now − SHIFT_OPEN.business_ts`) — the widest wedge;
@@ -2502,11 +2626,12 @@ async fn enforce_time_budgets(
     row: &InboxRow,
     doc_type: DocType,
 ) -> Result<(), FiscalError> {
-    // Doc-type filter: ordinary business ops only. Close-path + boundary ops
-    // (Z / SHIFT_CLOSE / BEGIN / END) always pass — the legal close is never
-    // blocked (RULING 3.2). SHIFT_OPEN is a lifecycle op that STARTS the shift
-    // clock; refusing it on a stale budget makes no sense → excluded.
-    if !matches!(doc_type, DocType::Sell | DocType::Return) {
+    // Doc-type filter: past a limit only the close passes (operator's decision 2026-12-20,
+    // `refused_past_a_time_limit`). Close-path + boundary ops (Z / SHIFT_CLOSE / BEGIN / END)
+    // always pass — the legal close is never blocked (RULING 3.2); SHIFT_OPEN keeps its own
+    // rules. Everything else — a sale, a return, service cash, the cash advance to a card — is
+    // judged below.
+    if !refused_past_a_time_limit(doc_type) {
         return Ok(());
     }
     let request_id = row.request_id;
@@ -3019,7 +3144,7 @@ async fn run_z_dispatch(
             // a handler-aware SAME-KEY retry is a NAMED RESIDUAL (option C,
             // co-scoped with the recovery increment).  Seam obligation:
             // terminalise the inbox REJECTED (a same-key replay then resolves to
-            // 500 INBOX_REJECTED — NOT "shift closed with error"; no Z issued).
+            // 422 INBOX_REJECTED — NOT "shift closed with error"; no Z issued).
             // Client contract: retry the close with a NEW idempotency key after
             // the runtime drives the blockers issued.
             let fe = FiscalError::OfflineRefused {

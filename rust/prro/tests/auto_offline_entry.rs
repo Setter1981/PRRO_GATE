@@ -422,6 +422,15 @@ async fn inbox_state(pool: &SqlitePool, request_id: &[u8; 16]) -> String {
         .unwrap()
 }
 
+/// How many inbox rows `request_id` has (0 once a refusal released it).
+async fn inbox_rows(pool: &SqlitePool, request_id: &[u8; 16]) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox WHERE request_id = ?")
+        .bind(&request_id[..])
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Insert the inbox row and return it, so a test can drive the SAME request twice.
 async fn inbox_row(pool: &SqlitePool, e: NewInboxEntry) -> InboxRow {
     match inbox::insert(pool, &e).await.unwrap() {
@@ -604,8 +613,21 @@ async fn refused_sale(rig: &Rig, idem: &str, why: &str) {
         .unwrap();
     assert_eq!(docs_after, docs_before, "nothing is minted");
     assert_eq!(free_codes(rig.app.db()).await, codes_before);
-    // The request is not burnt: its inbox row is still NEW.
-    assert_eq!(inbox_state(rig.app.db(), &row.request_id).await, "NEW");
+    // The request is not burnt: the refusal created nothing, so its key is free again — the
+    // inbox row released, once, with an Info row naming the refusal (PRRO_GATE-91d).
+    assert_eq!(
+        inbox_rows(rig.app.db(), &row.request_id).await,
+        0,
+        "the refused request's inbox row is released"
+    );
+    let released = audit(rig.app.db(), "INGRESS_NEW_ROW_RELEASED").await;
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0].0, "INFO");
+    assert!(
+        released[0].1.contains("DPS_UNREACHABLE"),
+        "{}",
+        released[0].1
+    );
     let noted = audit(rig.app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].0, "WARNING");
@@ -715,19 +737,24 @@ async fn a_refused_request_is_served_when_the_service_answers_again() {
         refused_code(rig.wp.fiscalize(&row).await),
         "DPS_UNREACHABLE"
     );
+    // The refusal freed the key (PRRO_GATE-91d): the SAME request — the same idempotency key
+    // and payload — is recorded afresh, as the ingress records a first request.
+    assert_eq!(inbox_rows(rig.app.db(), &row.request_id).await, 0);
 
     rig.probe.set(true);
+    let again = inbox_row(rig.app.db(), sell("idem-ae-11")).await;
     let outcome = rig
         .wp
-        .fiscalize(&row)
+        .fiscalize(&again)
         .await
         .expect("the SAME request, retried");
 
     assert_eq!(outcome.document_state, DocState::Ack);
     assert_eq!(
-        doc_count_by_request_id(rig.app.db(), &row.request_id).await,
+        doc_count_by_request_id(rig.app.db(), &again.request_id).await,
         1
     );
+    assert_eq!(doc_count_by_type(rig.app.db(), "SELL").await, 1);
     assert_eq!(mode(rig.app.db()).await, "ONLINE");
 }
 
@@ -1053,12 +1080,14 @@ async fn a_relay_that_accepts_tcp_and_closes_it_is_an_outage_caught_before_anyth
     );
     assert_eq!(mode(app.db()).await, "ONLINE");
     assert_eq!(doc_count_by_type(app.db(), "SELL").await, 0);
-    assert_eq!(inbox_state(app.db(), &sale.request_id).await, "NEW");
+    // The refusal created nothing: its key is free again (PRRO_GATE-91d).
+    assert_eq!(inbox_rows(app.db(), &sale.request_id).await, 0);
     assert_eq!(dps.call_count(), sent_before, "nothing was sent");
 
-    // With offline codes the SAME request is served offline: the register moved OFFLINE, the
-    // receipt issued offline, and not one wire call for it.
+    // With offline codes the SAME request (sent again, recorded afresh) is served offline: the
+    // register moved OFFLINE, the receipt issued offline, and not one wire call for it.
     seed_codes(app.db(), 5).await;
+    let sale = inbox_row(app.db(), sell("idem-relay-1")).await;
     let outcome = wp
         .fiscalize(&sale)
         .await

@@ -1717,3 +1717,573 @@ async fn a_register_line_carries_the_business_and_the_shop_as_the_receipt_header
     assert_eq!(other.org_name, None);
     assert_eq!(build::header_text(" \t\r\n "), None);
 }
+
+// ── the period's documents: each once, in a final state, per register ───────────────────────
+
+/// The final states are the sinks of the document state machine, derived from its edges: every
+/// other state is one the journal watches as in flight, or the offline rest.
+#[test]
+fn the_final_states_are_the_sinks_of_the_document_state_machine() {
+    use prro::db::models::enums::DocState as S;
+    let finals = build::final_states();
+    assert_eq!(
+        finals,
+        [
+            S::Ack,
+            S::Rejected,
+            S::Cancelled,
+            S::RequiresManualReconciliation,
+            S::Aborted
+        ]
+    );
+    let mut not_final: Vec<&str> = S::ALL
+        .iter()
+        .filter(|s| !finals.contains(s))
+        .map(|s| s.as_str())
+        .collect();
+    let mut in_flight_or_resting = prro::problems::journal::NON_TERMINAL_STATES.to_vec();
+    in_flight_or_resting.push("OFFLINE_LOCAL_ACK");
+    not_final.sort_unstable();
+    in_flight_or_resting.sort_unstable();
+    assert_eq!(not_final, in_flight_or_resting);
+}
+
+/// An offline receipt is counted once, as ACK, in the period it drained in — not as
+/// OFFLINE_LOCAL_ACK before; a document in flight is in no period's count, only in its
+/// register's current not-final figure; each count names its register.
+#[tokio::test]
+async fn the_period_counts_each_document_once_in_its_final_state_by_register() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    doc(&g, FN1, 1, "ACK", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN1, 2, "REJECTED", "{}", "2026-12-09 01:00:00").await;
+    let offline = doc(&g, FN1, 3, "OFFLINE_LOCAL_ACK", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN1, 4, "SENDING", "{}", "2026-12-09 01:00:00").await;
+    doc(&g, FN2, 1, "ACK", "{}", "2026-12-09 01:30:00").await;
+    doc(&g, FN2, 2, "ACK", "{}", "2026-12-08 23:00:00").await;
+    let counted = |b: &Built| -> Vec<(Option<u32>, String, String, u64)> {
+        b.report
+            .counters
+            .documents
+            .iter()
+            .map(|d| {
+                (
+                    d.register_ordinal,
+                    d.doc_type.clone(),
+                    d.state.clone(),
+                    d.count,
+                )
+            })
+            .collect()
+    };
+    let first = build_at(&g, 1, at(2, 0, 0)).await;
+    let line = |o: u32, s: &str| (Some(o), "SELL".to_string(), s.to_string(), 1u64);
+    assert_eq!(
+        counted(&first),
+        [line(1, "ACK"), line(1, "REJECTED"), line(2, "ACK")],
+        "final ones only, by register; the ACK of the day before is another period's"
+    );
+    let not_final = |b: &Built| -> Vec<Option<u64>> {
+        b.report
+            .registers
+            .iter()
+            .map(|r| r.not_final_documents)
+            .collect()
+    };
+    assert_eq!(
+        not_final(&first),
+        [Some(2), Some(0)],
+        "the offline one and the one sending"
+    );
+
+    // The next period: the offline receipt has drained to ACK.
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        &rfc3339(at(2, 0, 0)),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM fiscal_documents WHERE document_id = ?")
+        .bind(&offline)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    doc(&g, FN1, 3, "ACK", "{}", "2026-12-09 03:00:00").await;
+    let second = build_at(&g, 1, at(4, 0, 0)).await;
+    assert_eq!(
+        counted(&second),
+        [line(1, "ACK")],
+        "once, as ACK, when it drained"
+    );
+    assert_eq!(not_final(&second), [Some(1), Some(0)]);
+}
+
+fn sent_period(g: &Gw) -> (String, String) {
+    let body = queue::last_sent(&g.handle.queue_dir).expect("a report was delivered");
+    let r: prro_telemetry_contract::Report = serde_json::from_slice(&body).unwrap();
+    (r.period.from, r.period.to)
+}
+
+/// The first report after consent is switched on starts when it was switched on (as the loop
+/// saw it), not at the process's start — and, switched off and on again, not at the last
+/// report of the episode before: nothing of the time it was off is booked to one day.
+#[tokio::test]
+async fn the_first_period_after_consent_starts_when_consent_was_switched_on() {
+    let s = stub().await;
+    let g = gateway(Some(&s.url), "", at(0, 0, 0)).await;
+    let q = g.handle.queue_dir.clone();
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    assert!(
+        !r.tick_at(at(1, 0, 0)).await.unwrap().queued,
+        "consent off: nothing"
+    );
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(r.tick_at(at(2, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g),
+        (rfc3339(at(2, 0, 0)), rfc3339(at(2, 0, 0))),
+        "from when it was seen on, not from the process's start at 00:00"
+    );
+    consent::set_level(&g.main, 0, true, &q, "t").await.unwrap();
+    r.tick_at(at(3, 0, 0)).await.unwrap();
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(r.tick_at(at(5, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(5, 0, 0)),
+        "a new episode: not from the last report at 02:00"
+    );
+}
+
+/// Consent that was on before the process started counts from the process's start; a moment
+/// of switching on kept from a run before is earlier than this start, and the start wins.
+#[tokio::test]
+async fn consent_on_before_the_process_started_counts_from_the_start() {
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    assert!(r.tick_at(at(3, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(0, 0, 0)),
+        "the process's start"
+    );
+
+    let g = gateway(Some(&s.url), "", at(5, 0, 0)).await;
+    consent::set_level(&g.main, 1, true, &g.handle.queue_dir, "t")
+        .await
+        .unwrap();
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_CONSENT_ON_AT,
+        &rfc3339(at(1, 0, 0)),
+    )
+    .await
+    .unwrap();
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    assert!(r.tick_at(at(6, 0, 0)).await.unwrap().queued);
+    assert_eq!(
+        sent_period(&g).0,
+        rfc3339(at(5, 0, 0)),
+        "switched on at 01:00 in a run before, this one started at 05:00"
+    );
+}
+
+/// A gateway of before forgot nothing when consent was switched off: its last period end stays
+/// in a database whose consent is off. Switching consent on forgets it, so the first period is
+/// not booked from that old end.
+#[tokio::test]
+async fn switching_consent_on_forgets_a_period_end_an_older_gateway_left() {
+    let g = gateway(Some("http://127.0.0.1:9"), "", at(0, 0, 0)).await;
+    let q = g.handle.queue_dir.clone();
+    for (key, value) in [
+        (prro::telemetry::META_PERIOD_FROM, "2026-11-01T00:00:00Z"),
+        (prro::telemetry::META_CONSENT_ON_AT, "2026-11-01T00:00:00Z"),
+    ] {
+        store::meta_set(&g.main, key, value).await.unwrap();
+    }
+    assert_eq!(consent::level(&g.main).await.unwrap(), 0);
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    for key in [
+        prro::telemetry::META_PERIOD_FROM,
+        prro::telemetry::META_CONSENT_ON_AT,
+    ] {
+        assert_eq!(store::meta_get(&g.main, key).await.unwrap(), None, "{key}");
+    }
+    // From 1 to 2 (the same episode): nothing is forgotten.
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        "2026-12-09T01:00:00Z",
+    )
+    .await
+    .unwrap();
+    consent::set_level(&g.main, 2, true, &q, "t").await.unwrap();
+    assert_eq!(
+        store::meta_get(&g.main, prro::telemetry::META_PERIOD_FROM)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2026-12-09T01:00:00Z")
+    );
+}
+
+// ── the offline codes: received and spent, per register and period ──────────────────────────
+
+/// A register's offline codes in the period: those the tax service gave that were stored, those
+/// it gave again that the register already held, and those a document used — each in the period
+/// it happened in, per register; a register with none has no line; an audit row that does not
+/// read as JSON counts nothing and fails nothing.
+#[tokio::test]
+async fn the_offline_codes_received_and_spent_are_counted_per_register_and_period() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    for (payload, created_at) in [
+        (r#"{"inserted":2000,"deduped":0}"#, "2026-12-09 01:00:00"),
+        (r#"{"inserted":0,"deduped":10}"#, "2026-12-09 01:30:00"),
+        ("not json", "2026-12-09 01:40:00"),
+        (r#"{"inserted":500,"deduped":7}"#, "2026-12-08 22:00:00"),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+             event_payload_json, created_at) \
+             VALUES ('node_state', ?, 'OFFLINE_CODES_RECEIVED', 'INFO', ?, ?)",
+        )
+        .bind(FN1)
+        .bind(payload)
+        .bind(created_at)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let code = |lnd: i64, consumed_at: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO offline_codes (fiscal_number, code_lnd, consumed_at) VALUES (?, ?, ?)",
+        )
+        .bind(FN1)
+        .bind(lnd)
+        .bind(consumed_at)
+        .execute(&g.main)
+    };
+    for (lnd, consumed_at) in [
+        (1, Some("2026-12-08 23:00:00")),
+        (2, Some("2026-12-09 01:10:00")),
+        (3, Some("2026-12-09 01:20:00")),
+        (4, Some("2026-12-09 01:50:00")),
+        (5, None),
+        (6, None),
+    ] {
+        code(lnd, consumed_at).await.unwrap();
+    }
+    let first = build_at(&g, 1, at(2, 0, 0)).await;
+    assert_eq!(
+        first.report.counters.offline_codes,
+        [prro_telemetry_contract::OfflineCodes {
+            register_ordinal: 1,
+            received: 2000,
+            deduped: 10,
+            spent: 3,
+        }],
+        "the period's own, register 1 only"
+    );
+
+    store::meta_set(
+        &g.main,
+        prro::telemetry::META_PERIOD_FROM,
+        &rfc3339(at(2, 0, 0)),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_codes (fiscal_number, code_lnd, consumed_at) \
+         VALUES (?, 7, '2026-12-09 03:00:00')",
+    )
+    .bind(FN2)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let second = build_at(&g, 1, at(4, 0, 0)).await;
+    assert_eq!(
+        second.report.counters.offline_codes,
+        [prro_telemetry_contract::OfflineCodes {
+            register_ordinal: 2,
+            received: 0,
+            deduped: 0,
+            spent: 1,
+        }]
+    );
+}
+
+/// A register has its line when ANY of the three counts is not zero — each alone is enough.
+/// Only codes given again (nothing stored, nothing spent) and only codes stored: both lines are
+/// there. (Only codes spent is the second report of the test above.)
+#[tokio::test]
+async fn one_offline_code_count_alone_gives_the_register_its_line() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    for (fiscal_number, payload) in [
+        (FN1, r#"{"inserted":0,"deduped":4}"#),
+        (FN2, r#"{"inserted":9,"deduped":0}"#),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, \
+             event_payload_json, created_at) \
+             VALUES ('node_state', ?, 'OFFLINE_CODES_RECEIVED', 'INFO', ?, '2026-12-09 01:00:00')",
+        )
+        .bind(fiscal_number)
+        .bind(payload)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let built = build_at(&g, 1, at(2, 0, 0)).await;
+    assert_eq!(
+        built.report.counters.offline_codes,
+        [
+            prro_telemetry_contract::OfflineCodes {
+                register_ordinal: 1,
+                received: 0,
+                deduped: 4,
+                spent: 0,
+            },
+            prro_telemetry_contract::OfflineCodes {
+                register_ordinal: 2,
+                received: 9,
+                deduped: 0,
+                spent: 0,
+            },
+        ]
+    );
+}
+
+// ── a report the collector refuses does not hold up the queue ───────────────────────────────
+
+/// The `seq` of every report the stub took, in order (a stored-gzip body carries its JSON as
+/// it is).
+fn sent_seqs(s: &Stub) -> Vec<u64> {
+    s.bodies("/v1/reports")
+        .iter()
+        .map(|b| {
+            let text = String::from_utf8_lossy(b);
+            let at = text.find("\"seq\": ").expect("a report's seq") + 7;
+            text[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A report the collector refuses for itself — a 4xx other than 408 / 429 — three times is set
+/// aside (kept, never sent again) and the next report goes on; how many were set aside is in
+/// the next report's own figures.
+#[tokio::test]
+async fn a_report_refused_three_times_is_set_aside_and_the_next_goes_on() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (g, mut r) = looped(&s, 1).await;
+    let q = g.handle.queue_dir.clone();
+    let t0 = at(0, 0, 0);
+    assert!(r.tick_at(t0).await.unwrap().send_failed);
+    r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1], "the backoff as before");
+    assert_eq!(queue::list(&q).len(), 1, "twice refused: still waiting");
+    let did = r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
+    assert_eq!(did.set_aside, 1, "the third refusal sets it aside");
+    assert!(queue::list(&q).is_empty());
+    let aside: Vec<u64> = queue::refused(&q).iter().map(|x| x.seq).collect();
+    assert_eq!(aside, [1], "kept beside the queue");
+
+    s.status.store(200, Ordering::SeqCst);
+    let did = r.tick_at(t0 + Duration::seconds(900)).await.unwrap();
+    assert_eq!(did.delivered, 1);
+    assert_eq!(
+        sent_seqs(&s),
+        [1, 1, 1, 2],
+        "the next went on; the one set aside never again"
+    );
+    let last: prro_telemetry_contract::Report =
+        serde_json::from_slice(&queue::last_sent(&q).unwrap()).unwrap();
+    assert_eq!(last.process.telemetry_set_aside, 1);
+}
+
+/// A 5xx, 408 and 429 say the collector is unwell or busy, not that the report is wrong: the
+/// report waits at the head as before, however often.
+#[tokio::test]
+async fn a_report_answered_5xx_408_or_429_keeps_waiting_at_the_head() {
+    for status in [500u16, 503, 408, 429] {
+        let s = stub().await;
+        s.status.store(status, Ordering::SeqCst);
+        let (g, mut r) = looped(&s, 1).await;
+        let t0 = at(0, 0, 0);
+        for secs in [0, 60, 180, 420] {
+            let did = r.tick_at(t0 + Duration::seconds(secs)).await.unwrap();
+            assert_eq!(did.set_aside, 0, "{status}");
+        }
+        assert_eq!(sent_seqs(&s), [1, 1, 1, 1], "{status}");
+        assert_eq!(queue::list(&g.handle.queue_dir).len(), 1, "{status}");
+        assert!(queue::refused(&g.handle.queue_dir).is_empty(), "{status}");
+    }
+    for (status, refuses) in [
+        (400, true),
+        (401, true),
+        (404, true),
+        (413, true),
+        (499, true),
+    ] {
+        assert_eq!(prro::telemetry::runner::refuses_the_report(status), refuses);
+    }
+    for status in [200, 301, 399, 408, 429, 500, 503] {
+        assert!(
+            !prro::telemetry::runner::refuses_the_report(status),
+            "{status}"
+        );
+    }
+}
+
+/// The refusals are counted for the report at the head, not carried to the next one: a report
+/// refused twice that leaves the queue without being delivered or set aside (consent went down
+/// to 1 and it was a level-2 report) leaves its count with it — the next report, refused once,
+/// waits as any report refused once.
+#[tokio::test]
+async fn a_refusal_count_stays_with_its_report_and_the_next_head_starts_from_one() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (g, mut r) = looped(&s, 2).await;
+    let q = g.handle.queue_dir.clone();
+    let t0 = at(0, 0, 0);
+    r.tick_at(t0).await.unwrap();
+    r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1], "report 1 refused twice");
+    consent::set_level(&g.main, 1, true, &q, "t").await.unwrap();
+    assert!(
+        queue::list(&q).is_empty(),
+        "the level-2 report left the queue"
+    );
+
+    let did = r.tick_at(t0 + Duration::seconds(900)).await.unwrap();
+    assert_eq!(sent_seqs(&s), [1, 1, 2], "report 2 refused once");
+    assert_eq!(
+        did.set_aside, 0,
+        "report 2 is not set aside at its first refusal"
+    );
+    let queued: Vec<u64> = queue::list(&q).iter().map(|x| x.seq).collect();
+    assert_eq!(queued, [2], "still waiting");
+    assert!(queue::refused(&q).is_empty());
+    assert_eq!(
+        store::meta_get(&g.main, prro::telemetry::META_SET_ASIDE)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// After a refusal the next attempt waits its backoff — 60 s after the first, 120 s after the
+/// second — and only the third refusal sets the report aside.
+#[tokio::test]
+async fn a_refused_report_waits_its_backoff_and_the_backoff_doubles() {
+    let s = stub().await;
+    s.status.store(400, Ordering::SeqCst);
+    let (_g, mut r) = looped(&s, 1).await;
+    let t0 = at(0, 0, 0);
+    let tries = || s.bodies("/v1/reports").len();
+    assert!(r.tick_at(t0).await.unwrap().send_failed);
+    assert_eq!(tries(), 1);
+    let did = r.tick_at(t0 + Duration::seconds(5)).await.unwrap();
+    assert_eq!(tries(), 1, "5 s after the first refusal: no attempt");
+    assert!(!did.send_failed);
+    assert!(
+        r.tick_at(t0 + Duration::seconds(60))
+            .await
+            .unwrap()
+            .send_failed
+    );
+    assert_eq!(tries(), 2, "60 s on: the second attempt");
+    let did = r.tick_at(t0 + Duration::seconds(121)).await.unwrap();
+    assert_eq!(
+        (tries(), did.set_aside),
+        (2, 0),
+        "61 s after the second refusal: no attempt — the backoff doubled to 120 s"
+    );
+    let did = r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
+    assert_eq!(
+        (tries(), did.set_aside),
+        (3, 1),
+        "120 s after the second: the third attempt, refused, sets it aside"
+    );
+}
+
+/// The reports set aside: the newest 20 kept; gone with the queue when consent is switched off,
+/// the level-2 ones gone when it goes below 2.
+#[test]
+fn the_reports_set_aside_keep_the_newest_20_and_go_with_the_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path();
+    for seq in 1..=23u64 {
+        let level = if seq == 23 { 2 } else { 1 };
+        queue::push(q, seq, level, b"{}", 200, 1 << 20).unwrap();
+        let item = queue::list(q).pop().unwrap();
+        queue::set_aside(q, &item).unwrap();
+    }
+    let aside = || -> Vec<u64> { queue::refused(q).iter().map(|x| x.seq).collect() };
+    assert_eq!(aside(), (4..=23).collect::<Vec<_>>(), "the newest 20");
+    assert_eq!(queue::total_bytes(q), 0, "no longer queued");
+    queue::purge(q, Some(2));
+    assert_eq!(
+        aside(),
+        (4..=22).collect::<Vec<_>>(),
+        "below level 2: the level-2 one goes"
+    );
+    queue::purge(q, None);
+    assert!(aside().is_empty(), "consent off: all go");
+}
+
+// ── a companion's counters_since: forwarded as written ───────────────────────────────────────
+
+/// `counters_since` is a general field of any heartbeat: forwarded as written (cut at 32
+/// characters) whatever the component, read by no rule of the gateway; absent stays absent.
+#[test]
+fn a_heartbeats_counters_since_is_forwarded_as_written_for_any_companion() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "x".repeat(40);
+    for (component, since) in [
+        ("some-mirror", Some("install")),
+        ("another-companion", Some("since-the-big-bang")),
+        ("third-companion", Some(long.as_str())),
+        ("old-companion", None),
+    ] {
+        let field = since
+            .map(|s| format!(",\"counters_since\":\"{s}\""))
+            .unwrap_or_default();
+        std::fs::write(
+            dir.path().join(format!("{component}.heartbeat.json")),
+            format!(
+                r#"{{"schema_version":1,"component":"{component}","version":"1","pid":7,
+                    "started_at":"2026-12-09T08:00:00Z","updated_at":"2026-12-09T11:59:30Z",
+                    "counters":{{"match":3}}{field}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let seen: BTreeMap<String, Option<String>> = companions::read_all(dir.path(), at(12, 0, 0))
+        .into_iter()
+        .map(|s| match s {
+            companions::Seen::Ok { companion, .. } => {
+                (companion.component, companion.counters_since)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(seen["some-mirror"].as_deref(), Some("install"));
+    assert_eq!(
+        seen["another-companion"].as_deref(),
+        Some("since-the-big-bang")
+    );
+    assert_eq!(seen["third-companion"].as_deref(), Some(&long[..32]));
+    assert_eq!(seen["old-companion"], None);
+}

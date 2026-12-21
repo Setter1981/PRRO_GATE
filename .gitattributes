@@ -9,8 +9,9 @@
 #
 # Scoped on purpose: the decompiled WebCheck artifacts under docs/ (.resx,
 # .manifest, .md) are intentionally left as-is to preserve byte fidelity to
-# the decompiler output, and prro_escpos/assets/*.xml are out of the prro
-# CI scope — none of those participate in byte-comparison tests.
+# the decompiler output — none of those participate in byte-comparison tests.
+# (The XML printer profiles of prro_escpos/assets, once named here too, went
+# with that crate, removed 2026-12-20.)
 
 *.sql   text eol=lf
 *.rs    text eol=lf

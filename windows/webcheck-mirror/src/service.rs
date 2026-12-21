@@ -502,7 +502,13 @@ fn follow(
     let heartbeat = match settings.heartbeat_dir.as_deref() {
         None => None,
         Some(dir) => match Heartbeat::with_detail(dir, options.detail) {
-            Ok(heartbeat) => Some(heartbeat),
+            Ok(heartbeat) => {
+                // The counters since installation, kept in the state folder; the log says
+                // what was found (kept ones, none yet, or a file that cannot be read).
+                let counters = heartbeat::counters_path(&settings.state);
+                log(&heartbeat.keep_counters_in(&counters).words(&counters));
+                Some(heartbeat)
+            }
             Err(e) => {
                 log(&format!("--heartbeat-dir {}: {e}", dir.display()));
                 return EXIT_REFUSED;

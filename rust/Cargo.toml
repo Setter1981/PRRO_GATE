@@ -5,8 +5,6 @@ members = [
     "prro_crypto_v2",
     "prro_sidecar",
     "maria304_driver",
-    "prro_escpos",
-    "prro_escpos_daemon",
     "prro",
     # CS-1 architecture-consolidation skeleton (contract §8 item 1). Empty
     # crates for now; `prro-domain` receives the pure model in CS-1b/b′/c,
@@ -44,6 +42,12 @@ members = [
     # The update service (slice K2: look, touch no program): kit manifests, local records,
     # `status`. Depends on prro-release-trust, never on `prro`.
     "prro-updater",
+    # The print service (slice P1): a general product — many printers, a queue each, neutral
+    # print elements over local HTTP + JSON, ESC/POS over TCP. Its JSON contract is its own
+    # crate (serde types only). Neither depends on `prro` or `prro-print`. (The old
+    # `prro_escpos` / `prro_escpos_daemon` crates were removed 2026-12-20.)
+    "print-contract",
+    "print-service",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]
@@ -67,7 +71,7 @@ panic = "unwind"
 # field crash cannot be decoded. No variable/type debug info, so the optimised code is the
 # same; on Windows (MSVC) the tables live in `prro.pdb`, which must ship BESIDE `prro.exe`
 # (windows/setup/build.sh copies it) — without the .pdb the frames fall back to symbols.
-# Cost, measured 2026-12-11 on a small Linux binary (prro_escpos_daemon): 3.3 MB -> 15.8 MB
+# Cost, measured 2026-12-11 on a small Linux binary (the then `prro_escpos_daemon`): 3.3 MB -> 15.8 MB
 # on disk (mostly the standard library's own debug info, which is no longer stripped);
 # nothing is loaded into memory until a backtrace is resolved. One line to revert.
 debug = "line-tables-only"

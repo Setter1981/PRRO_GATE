@@ -1,6 +1,6 @@
 [package]
 name = "maria304-tap"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Recorder in front of a Maria-304 fiscal register: passes 1C's TCP connection to the device byte for byte and appends a copy of every byte to a JSONL spool"
 publish = false

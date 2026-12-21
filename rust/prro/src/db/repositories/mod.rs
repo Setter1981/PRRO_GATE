@@ -4,6 +4,7 @@ pub mod cashier_roles;
 pub mod chain_seed_transitions;
 pub mod delivery_reservation;
 pub mod document_files;
+pub mod document_header_snapshots;
 pub mod driver_tax_mapping;
 pub mod excise_sale_settings;
 pub mod excise_stamp_marks;

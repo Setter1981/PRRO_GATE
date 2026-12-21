@@ -590,7 +590,8 @@ async fn installation_body(
          r.free_offline_codes, r.offline_seconds_this_month, r.held_documents, \
          r.oldest_non_terminal_age_s, r.key_expires_in_days, r.health, r.health_reasons, \
          r.stopped_since, r.updated_at, r.shift_ever_opened, r.tax_number, r.org_name, \
-         r.point_name, r.address, c.name, r.shift_opened_at, r.shift_open_s \
+         r.point_name, r.address, c.name, r.shift_opened_at, r.shift_open_s, \
+         r.not_final_documents, r.register_key \
          FROM registers r LEFT JOIN chains c ON c.tax_number = r.tax_number \
          WHERE r.install_id = ? \
          ORDER BY c.name IS NULL, c.name, r.org_name, r.tax_number, r.point_name, r.address, \
@@ -629,7 +630,7 @@ async fn installation_body(
                     opt(&business),
                     opt(&shop),
                 ];
-                row.extend(std::iter::repeat_n("—".to_string(), 9));
+                row.extend(std::iter::repeat_n("—".to_string(), 10));
                 row.push(format!(
                     "<span class=\"b n\">не в останньому звіті</span> (востаннє {})",
                     when(st, &s(r, 13))
@@ -659,6 +660,12 @@ async fn installation_body(
                     .flatten()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "—".into()),
+                // Now, at its report (the day's counts below hold final documents only).
+                match r.try_get::<Option<i64>, _>(22).ok().flatten() {
+                    Some(0) => "0".to_string(),
+                    Some(v) => format!("<span class=\"b y\">{v}</span>"),
+                    None => "—".to_string(),
+                },
                 r.try_get::<Option<i64>, _>(9)
                     .ok()
                     .flatten()
@@ -689,12 +696,54 @@ async fn installation_body(
             "Офлайн, год/міс",
             "Утримано",
             "Без фіналу, с",
+            "Не у фінальному стані",
             "Ключ, дн",
             "Стан",
             "Зупинена з",
             "Оновлено",
         ],
         &rows,
+    ));
+
+    // Each register's day (the shops' day): the documents it ended, from a gateway that
+    // names the register (an older one counts for the whole PC only — the overview's figure).
+    let today = st.local_day(st.now());
+    let day_list = [
+        (today.clone(), "сьогодні"),
+        (crate::util::day_before(&today).unwrap_or_default(), "учора"),
+    ];
+    let mut reg_day_rows = Vec::new();
+    {
+        let mut conn = st.pool.acquire().await?;
+        for r in &regs {
+            let key = s(r, 23).unwrap_or_default();
+            for (d, words) in &day_list {
+                let docs = crate::reports::register_day_docs(&mut conn, id, &key, d).await?;
+                let codes =
+                    crate::reports::register_day_offline_codes(&mut conn, id, &key, d).await?;
+                reg_day_rows.push(vec![
+                    esc(&crate::names::register_title(
+                        s(r, 17).as_deref(),
+                        s(r, 18).as_deref(),
+                        s(r, 1).as_deref(),
+                        n(r, 0),
+                    )),
+                    format!("{words}, {}", esc(&crate::reports::day_words(d))),
+                    esc(&crate::reports::docs_words(&docs)),
+                    esc(&crate::reports::offline_codes_words(codes)),
+                ]);
+            }
+        }
+    }
+    b.push_str("<h2>Каси за день</h2>");
+    b.push_str(&table(
+        &[
+            "Каса",
+            "День",
+            "Документи у фінальному стані",
+            "Офлайн-коди",
+        ],
+        &reg_day_rows,
     ));
 
     let probs = sqlx::query(
@@ -777,8 +826,12 @@ async fn installation_body(
            UNION ALL SELECT received_at, 'падіння', location || ' ' || version FROM crash_events WHERE install_id = ? \
            UNION ALL SELECT received_at, 'повідомлення', COALESCE(text, '(текст — лише на рівні 2)') FROM user_reports WHERE install_id = ? \
            UNION ALL SELECT created_at, 'сповіщення', text FROM alerts_log WHERE instr(dedup_key, ?) > 0 \
+           UNION ALL SELECT received_at, 'номери звітів пішли назад', \
+             'з ' || from_seq || ' на ' || to_seq || ' — базу шлюзу відновлено з копії?' \
+             FROM report_seq_resets WHERE install_id = ? \
          ) ORDER BY at DESC LIMIT 100",
     )
+    .bind(id)
     .bind(id)
     .bind(id)
     .bind(id)
