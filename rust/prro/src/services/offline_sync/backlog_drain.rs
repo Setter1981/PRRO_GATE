@@ -941,19 +941,29 @@ async fn drain_recording<'a>(
             let mut recovery_summary = DrainSummary::new(fiscal_number.to_string(), 0);
             // bd PRRO_GATE-y84 — the predicate above counts the session's own documents; its
             // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
-            // that predicate. An END that was minted and is not ISSUED (no server fiscal number:
-            // not signed, not sent, the process died during its call, …) may be unknown to the
-            // tax service — closing now would leave its offline session open there. It goes
-            // through the normal tick's END step (adopted by its request id: signed and sent if
-            // PREPARED / SIGNED, any other state the stop), and the session is finalized only if
-            // that END is now ACK — else PARTIAL, as the normal tick's finalize, and the session
-            // stays DRAINING. An issued END (`SENT`.. — the tax service took it, only its
-            // confirmation is missing) and a session with no END minted (none is without a
-            // current shift) are finalized as before.
-            if matches!(
-                session_end_status(pool, fiscal_number, session_id).await?,
-                Some(SessionEndStatus { issued: false, .. })
-            ) {
+            // that predicate. Closing over an END the tax service does not have would leave its
+            // offline session open there. So the normal tick's END step runs first (it decides
+            // whether the session gets an END — none without a current shift —, mints it if
+            // absent, adopts it by its request id if not: signs and sends it if PREPARED /
+            // SIGNED, any other state the stop), and the session is finalized only if there is
+            // then no END or it is ACK — else PARTIAL, as the normal tick's finalize, and the
+            // session stays DRAINING. It runs:
+            //   * for an END minted and not ISSUED (no server fiscal number: not signed, not
+            //     sent, the process died during its call, …);
+            //   * for a session with NO END row (case 7: the process died after the last
+            //     content ACK, before the END's mint) — only when the session owes an END: the
+            //     END tells the tax service that the offline session it learned of through the
+            //     BEGIN is over, so a session with no live BEGIN was never announced (as the
+            //     empty-session entry says: for the tax service it never existed) and owes none.
+            //     A ledger written by the write path always has the BEGIN of a session with
+            //     content documents (it is minted before the first of them).
+            // An issued END (`SENT`.. — the tax service took it, only its confirmation is
+            // missing) is finalized over as before; so is a session that owes no END.
+            let end_step_first = match session_end_status(pool, fiscal_number, session_id).await? {
+                Some(SessionEndStatus { issued, .. }) => !issued,
+                None => session_begin_is_live(pool, fiscal_number, session_id).await?,
+            };
+            if end_step_first {
                 ensure_and_drain_session_end(
                     pool,
                     deps,
@@ -964,9 +974,9 @@ async fn drain_recording<'a>(
                     clock,
                 )
                 .await?;
-                if !matches!(
+                if matches!(
                     session_end_status(pool, fiscal_number, session_id).await?,
-                    Some(SessionEndStatus { ack: true, .. })
+                    Some(SessionEndStatus { ack: false, .. })
                 ) {
                     if let FinalizeEligibility::NotEligible { reason } =
                         recovery_summary.finalize_eligibility()
@@ -3085,6 +3095,40 @@ async fn session_end_status(
     ))
 }
 
+/// Whether offline session `session_id` has a live BEGIN — found the way the write path finds a
+/// session's BEGIN ([`crate::services::write_path::inline::session_begin_state_tx`]); live = not
+/// `ABORTED` / `REJECTED` / `CANCELLED`. Only a session with one owes an END (bd PRRO_GATE-y84).
+async fn session_begin_is_live(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> Result<bool, BootError> {
+    // INV-1 static-scan: INLINE closure, capture hoisted before the call.
+    let fiscal_number_owned = fiscal_number.to_string();
+    let state = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            crate::services::write_path::inline::session_begin_state_tx(
+                tx,
+                &fiscal_number_owned,
+                session_id,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number: fiscal_number.to_string(),
+        source,
+    })?;
+    Ok(state.is_some_and(|s| {
+        !matches!(
+            s,
+            DocState::Aborted | DocState::Rejected | DocState::Cancelled
+        )
+    }))
+}
+
 /// STEP A — mint the END `PREPARED` row directly (bypassing `stage_acquire`,
 /// which rejects under GoingOnline).  Returns the synthetic `RequestId`.
 /// The END's `business_ts` is the wall clock here (the unit tests' entry); the drain mints
@@ -3566,8 +3610,9 @@ enum FinalizeEntry {
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
     /// the same 5-write envelope with distinct audit shape — and, when
-    /// the session's END was minted but not issued, only once the END
-    /// step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
+    /// the session's END was minted but not issued, or was never minted
+    /// while the session has a live BEGIN (it owes an END), only once the
+    /// END step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
     CrashRecovery,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which

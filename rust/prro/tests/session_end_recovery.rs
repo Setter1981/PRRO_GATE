@@ -26,10 +26,13 @@
 //! * `SENT` (taken, its confirmation lost) → the next tick closes the session (issued; the
 //!   KNOWN GAP pinned in `offline_session_begin_and_restart_drain.rs`, confirmed later by the
 //!   online convergence) — unchanged here;
-//! * `ACK` → closed in the same tick (control).
+//! * `ACK` → closed in the same tick (control);
+//! * never minted (the process died after the last content ACK) → the next tick mints and sends
+//!   it, then closes; if its send fails, the call is held and the session stays `DRAINING`;
+//! * a session without a BEGIN (crafted) owes no END → closed without one, nothing sent.
 //!
-//! Before bd `PRRO_GATE-y84` the `PREPARED` and `SENDING` cases were closed over by the next
-//! drain tick too.
+//! Before bd `PRRO_GATE-y84` the `PREPARED`, `SENDING` and never-minted cases were closed over
+//! by the next drain tick too.
 
 mod common;
 
@@ -1035,26 +1038,19 @@ async fn content_delivered_end_never_minted(g: &Gateway, case: &str) {
     );
 }
 
-/// KNOWN GAP, pinned as it behaves today (bd `PRRO_GATE-y84` case 7, open: the planner's
-/// decision). The next tick's crash-recovery finalize closes the session with NO END at all —
-/// the register `ONLINE`, the shift's open applied (edge 5), nothing sent: the tax service keeps
-/// a session with a BEGIN and no END. The restart changes nothing. The remedy (the END step run
-/// first when no END row exists, as for an END not issued) is on `canary/endrec-d`; it turns the
-/// frozen `backlog_drain_finalize.rs::w12_crash_recovery_finalizes_session_when_all_docs_already_ack`
-/// red (that test's same ledger shape — a current shift, no END — expects this close with no call
-/// to the tax service), so it is not applied.
+/// The next tick mints the END the session never got, signs and sends it (its first and only
+/// send) and, the END `ACK`, closes the session by the crash-recovery finalize — the shift's
+/// open delivered (edge 5). The restart changes nothing. (Before `PRRO_GATE-y84` case 7 the
+/// tick closed the session with no END: the tax service kept a session with a BEGIN and no END.)
 #[tokio::test]
-async fn known_gap_a_session_whose_end_was_never_minted_is_closed_without_one() {
+async fn a_session_whose_end_was_never_minted_gets_it_before_it_closes() {
     let g = gateway().await;
-    content_delivered_end_never_minted(&g, "7 no END").await;
-    let _ = drain_tick(&g).await;
-    let after_tick = snap(&g, "7 no END, after the next tick").await;
-    restart(&g).await;
-    let after_restart = snap(&g, "7 no END, after the restart").await;
+    content_delivered_end_never_minted(&g, "7a no END").await;
+    let (after_tick, after_restart) = follow(&g, "7a no END").await;
     assert_eq!(
         shape(&after_tick),
-        ("CLOSED", "ONLINE", "OPENED", None, 0),
-        "today: closed with no END, nothing sent"
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1),
+        "the next tick mints, signs and sends the END, then closes"
     );
     assert_eq!(
         (
@@ -1063,12 +1059,114 @@ async fn known_gap_a_session_whose_end_was_never_minted_is_closed_without_one() 
             after_tick.partial
         ),
         (0, 1, 0),
-        "today: the crash-recovery finalize"
+        "closed by the crash-recovery finalize"
     );
     assert_eq!(after_restart, after_tick, "the restart changes nothing");
+}
+
+/// The same, but the link drops at the END's send on that tick: the call is held (`STOP_MODE`,
+/// the END `SENDING`, the shift in manual reconciliation), the session stays `DRAINING`; the
+/// restart changes nothing. The END is sent once.
+#[tokio::test]
+async fn a_session_whose_end_was_never_minted_stays_draining_when_its_send_fails() {
+    let g = gateway().await;
+    content_delivered_end_never_minted(&g, "7b no END, its send fails").await;
+    g.tax.fault_in(0, WireFault::TransportNotRecorded);
+    let (after_tick, after_restart) = follow(&g, "7b no END, its send fails").await;
     assert_eq!(
-        g.tax.sends(),
-        END_SEND,
-        "no END ever reaches the tax service"
+        shape(&after_tick),
+        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+        "the call held, the session open"
     );
+    assert_eq!(
+        (after_tick.recovered, after_tick.partial, after_tick.halted),
+        (0, 1, 1),
+        "no finalize: PARTIAL and the stop's row"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
+}
+
+/// A session WITHOUT a BEGIN owes no END: the END tells the tax service that the offline session
+/// it learned of through the BEGIN is over, and this one was never announced. Every document of
+/// it `ACK`, no END: the crash-recovery finalize closes it without one and sends nothing.
+/// CRAFTED ledger (a pending-drain shift, the session `DRAINING`, one offline sale already `ACK`,
+/// no BEGIN, no END — the shape of the frozen
+/// `backlog_drain_finalize.rs::w12_crash_recovery_finalizes_session_when_all_docs_already_ack`):
+/// the write path never writes it, since a session's BEGIN is minted before its first offline
+/// document.
+#[tokio::test]
+async fn a_session_without_a_begin_owes_no_end_and_is_closed_without_one() {
+    let g = gateway().await;
+    let pool = g.app.db();
+    let shift = vec![0x5Au8; 16];
+    let session = vec![0x5Bu8; 16];
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, serial, state, open_mode, \
+           cash_balance_kop, opened_by_cashier_id) \
+         VALUES (?, ?, 1, 'OPENED_LOCAL_PENDING_DRAIN', 'OFFLINE', 0, ?)",
+    )
+    .bind(&shift)
+    .bind(FN)
+    .bind(CASHIER)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (?, ?, 'DRAINING', '2026-12-21T00:00:00Z')",
+    )
+    .bind(&session)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiscal_documents ( \
+            document_id, request_id, fiscal_number, shift_id, lnd, doc_type, state, \
+            backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+            payload_json, payload_sha256_canonical, signed_by_cashier_id, \
+            offline_session_id, offline_fiscal_no, offline_fiscal_date, \
+            offline_dps_code, server_fiscal_no \
+         ) VALUES ( \
+            ?, ?, ?, ?, 1, 'SELL', 'ACK', \
+            'b', 't', 'OFFLINE', '2026-12-21T00:00:00Z', \
+            '{}', ?, ?, \
+            ?, 1, '2026-12-21T00:00:00Z', \
+            'CRAFTED-CODE-1', 'CRAFTED-1' \
+         )",
+    )
+    .bind(vec![0x5Cu8; 16])
+    .bind(vec![0x5Du8; 16])
+    .bind(FN)
+    .bind(&shift)
+    .bind(vec![0u8; 32])
+    .bind(CASHIER)
+    .bind(&session)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE node_state SET mode = 'GOING_ONLINE', \
+           shift_state = 'OPENED_LOCAL_PENDING_DRAIN', current_shift_id = ?, next_lnd = 2 \
+         WHERE fiscal_number = ?",
+    )
+    .bind(&shift)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let _ = drain_tick(&g).await;
+    let s = snap(&g, "no BEGIN, after the tick").await;
+    assert_eq!(
+        shape(&s),
+        ("CLOSED", "ONLINE", "OPENED", None, 0),
+        "closed without an END"
+    );
+    assert_eq!(
+        (s.completed, s.recovered, s.partial),
+        (0, 1, 0),
+        "the crash-recovery finalize"
+    );
+    assert_eq!(g.tax.sends(), 0, "nothing reaches the tax service");
 }
