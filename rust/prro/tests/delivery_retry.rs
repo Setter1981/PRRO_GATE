@@ -373,7 +373,12 @@ async fn a_send_that_never_left_is_sent_again_and_the_drain_finishes() {
 
     let report = press(&g).await;
     assert_accepted(&report, Some(2));
-    assert_eq!(g.tax.sent_with(&offline_number(pool, "offline-sell-2").await).len(), 1);
+    assert_eq!(
+        g.tax
+            .sent_with(&offline_number(pool, "offline-sell-2").await)
+            .len(),
+        1
+    );
     the_drain_finishes(&g).await;
 }
 
@@ -450,7 +455,9 @@ async fn refused_again_changes_nothing_and_four_presses_are_possible() {
     }
     let retried = rows(pool, OPERATOR_DELIVERY_RETRY_EVENT).await;
     assert_eq!(retried.len(), 3);
-    assert!(retried.iter().all(|r| r.2["verdict"] == "Refused" && r.2["code"] == -9));
+    assert!(retried
+        .iter()
+        .all(|r| r.2["verdict"] == "Refused" && r.2["code"] == -9));
     let_the_window_pass(pool).await;
     let report = press(&g).await;
     assert_accepted(&report, Some(5));
@@ -612,7 +619,11 @@ async fn t2_a_blocked_register_is_refused() {
     g.tax.reject_send_with(1, -11);
     let _ = drain_tick(&g).await;
     assert_eq!(node_mode(pool).await, "BLOCKED", "fixture");
-    assert_eq!(doc_state(pool, "offline-sell-1").await, "SENDING", "fixture");
+    assert_eq!(
+        doc_state(pool, "offline-sell-1").await,
+        "SENDING",
+        "fixture"
+    );
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NODE_MODE", true).await;
 }
 
@@ -724,8 +735,7 @@ async fn when_the_tax_service_cannot_be_asked_the_press_says_later() {
     stopped_online_shift(&g, -5).await;
     let_the_window_pass(pool).await;
     g.tax.last_chk_down(true);
-    assert_refused_changing_nothing(&g, 75, "DELIVERY_RETRY_TAX_SERVICE_UNAVAILABLE", false)
-        .await;
+    assert_refused_changing_nothing(&g, 75, "DELIVERY_RETRY_TAX_SERVICE_UNAVAILABLE", false).await;
 }
 
 /// A "not accepted offline" ruling right after an operator's re-send that got no answer waits
@@ -757,10 +767,7 @@ async fn a_not_accepted_ruling_waits_out_the_window_of_an_operator_resend() {
     )
     .await;
     let message = format!("{refused:?}");
-    assert!(
-        message.contains("still inside its window"),
-        "{message}"
-    );
+    assert!(message.contains("still inside its window"), "{message}");
     assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING");
 }
 
@@ -925,7 +932,11 @@ async fn the_page_offers_the_button_exactly_when_step_one_passes() {
         "{}",
         stopped.body
     );
-    assert!(stopped.body.contains("Передати ще раз…"), "{}", stopped.body);
+    assert!(
+        stopped.body.contains("Передати ще раз…"),
+        "{}",
+        stopped.body
+    );
     assert!(stopped.body.contains(EXPLAINED), "{}", stopped.body);
 
     let action = format!("{path}/retry-delivery");
@@ -938,7 +949,11 @@ async fn the_page_offers_the_button_exactly_when_step_one_passes() {
     .await;
     assert_eq!(confirm.status.as_u16(), 200, "{}", confirm.body);
     assert!(confirm.body.contains(EXPLAINED), "{}", confirm.body);
-    assert_eq!(ledger(pool).await, before, "the confirmation changes nothing");
+    assert_eq!(
+        ledger(pool).await,
+        before,
+        "the confirmation changes nothing"
+    );
     assert_eq!(g.tax.sends(), sends);
 
     let_the_window_pass(pool).await;

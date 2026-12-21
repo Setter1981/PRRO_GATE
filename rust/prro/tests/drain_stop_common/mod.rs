@@ -152,7 +152,11 @@ impl TaxService {
     pub fn assert_nothing_registered_twice(&self) {
         let accepted = self.accepted();
         let distinct: HashSet<&String> = accepted.iter().collect();
-        assert_eq!(distinct.len(), accepted.len(), "registered twice: {accepted:?}");
+        assert_eq!(
+            distinct.len(),
+            accepted.len(),
+            "registered twice: {accepted:?}"
+        );
     }
     fn take(&self, id: &str, sign: &[u8]) {
         let before = (
@@ -295,7 +299,12 @@ impl DpsChannel for TaxService {
             return Err(DpsError::Transport("stub: no link".into()));
         }
         let (id, sign) = match self.lag_once.swap(false, Ordering::SeqCst) {
-            true => self.previous.lock().unwrap().clone().unwrap_or((None, None)),
+            true => self
+                .previous
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or((None, None)),
             false => (
                 self.last_id.lock().unwrap().clone(),
                 self.last_sign.lock().unwrap().clone(),
