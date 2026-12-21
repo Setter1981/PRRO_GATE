@@ -491,6 +491,7 @@ pub async fn unclosed_shift_state_for_fn<'e, E>(
 where
     E: sqlx::SqliteExecutor<'e>,
 {
+    // ordering-justified: UNCLOSED_SHIFT_ORDER ends with `s.rowid DESC`, and `rowid` is unique.
     sqlx::query_scalar::<_, String>(&format!(
         "SELECT s.state FROM shifts s \
          WHERE s.fiscal_number = ?1 AND s.state NOT IN ('CLOSED', 'ERROR') \

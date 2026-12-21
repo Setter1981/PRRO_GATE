@@ -206,6 +206,8 @@ pub async fn read_ledger(pool: &SqlitePool) -> sqlx::Result<Ledger> {
     // closed, else the newest not-closed row's (a register may hold a DETACHED shift — closed
     // offline, not yet delivered — beside its current one; design "a new shift during a long
     // outage").
+    // ordering-justified: the inner `LIMIT 1` is ordered by `shifts::UNCLOSED_SHIFT_ORDER`,
+    // which ends with `s.rowid DESC` (unique); the outer order is by register, one row each.
     let shifts: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT r.fiscal_number, r.state FROM shifts r \
          WHERE r.state NOT IN ('CLOSED', 'ERROR') \
