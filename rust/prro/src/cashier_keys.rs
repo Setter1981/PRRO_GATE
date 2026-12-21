@@ -324,15 +324,26 @@ impl Lease<'_> {
     }
 }
 
+/// A row `s` of the register that is a DETACHED shift in manual reconciliation (design "a new
+/// shift during a long outage": a shift closed offline, not yet delivered, that is not the
+/// register's current one, stopped by a drain reject): `REQUIRES_MANUAL_RECONCILIATION` and not
+/// `node_state.current_shift_id`. The current shift in that state is counted already through the
+/// projection, so for a register without a detached shift the guards answer exactly as before. A
+/// detached shift in `CLOSING_LOCAL_PENDING_DRAIN` is in the state lists already.
+const DETACHED_IN_MANUAL_RECONCILIATION: &str = "s.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+     AND s.shift_id IS NOT (SELECT n.current_shift_id FROM node_state n \
+                            WHERE n.fiscal_number = s.fiscal_number)";
+
 /// Has `operator_id` a shift open on `fiscal_number` that he opened? The register's current
 /// shift when it is not closed — a current shift the ledger cannot name counts as his, to
-/// stay on the safe side — and any shift of his in an opening, open or closing state.
+/// stay on the safe side — any shift of his in an opening, open or closing state, and any
+/// DETACHED shift of his in manual reconciliation ([`DETACHED_IN_MANUAL_RECONCILIATION`]).
 pub async fn has_open_shift_opened_by(
     pool_main: &SqlitePool,
     fiscal_number: &str,
     operator_id: &str,
 ) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
+    sqlx::query_scalar::<_, bool>(&format!(
         "SELECT EXISTS (SELECT 1 FROM shifts \
                          WHERE fiscal_number = ?1 AND opened_by_cashier_id = ?2 \
                            AND state IN ('CREATED', 'OPENING', 'OPENED_LOCAL_PENDING_DRAIN', \
@@ -340,8 +351,11 @@ pub async fn has_open_shift_opened_by(
              OR EXISTS (SELECT 1 FROM node_state n \
                           LEFT JOIN shifts s ON s.shift_id = n.current_shift_id \
                          WHERE n.fiscal_number = ?1 AND n.shift_state <> 'CLOSED' \
-                           AND (s.shift_id IS NULL OR s.opened_by_cashier_id = ?2))",
-    )
+                           AND (s.shift_id IS NULL OR s.opened_by_cashier_id = ?2)) \
+             OR EXISTS (SELECT 1 FROM shifts s \
+                         WHERE s.fiscal_number = ?1 AND s.opened_by_cashier_id = ?2 \
+                           AND {DETACHED_IN_MANUAL_RECONCILIATION})"
+    ))
     .bind(fiscal_number)
     .bind(operator_id)
     .fetch_one(pool_main)
@@ -697,20 +711,24 @@ pub mod primary_events {
     pub const CANCELLED: &str = "ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED";
 }
 
-/// Is a shift of the register not closed — whoever opened it? The register's state, and any
-/// of its shifts in an opening, open or closing state.
+/// Is a shift of the register not closed — whoever opened it? The register's state, any of
+/// its shifts in an opening, open or closing state, and any DETACHED shift in manual
+/// reconciliation ([`DETACHED_IN_MANUAL_RECONCILIATION`]). Also the guard of the service's
+/// registry watch (`runtime::registry_reload`), so both agree.
 pub async fn register_shift_open(
     pool_main: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
+    sqlx::query_scalar::<_, bool>(&format!(
         "SELECT EXISTS (SELECT 1 FROM node_state \
                          WHERE fiscal_number = ?1 AND shift_state <> 'CLOSED') \
              OR EXISTS (SELECT 1 FROM shifts \
                          WHERE fiscal_number = ?1 \
                            AND state IN ('CREATED', 'OPENING', 'OPENED_LOCAL_PENDING_DRAIN', \
-                                         'OPENED', 'CLOSING_LOCAL_PENDING_DRAIN', 'CLOSING'))",
-    )
+                                         'OPENED', 'CLOSING_LOCAL_PENDING_DRAIN', 'CLOSING')) \
+             OR EXISTS (SELECT 1 FROM shifts s \
+                         WHERE s.fiscal_number = ?1 AND {DETACHED_IN_MANUAL_RECONCILIATION})"
+    ))
     .bind(fiscal_number)
     .fetch_one(pool_main)
     .await
