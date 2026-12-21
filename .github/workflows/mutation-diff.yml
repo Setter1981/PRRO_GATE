@@ -217,7 +217,12 @@ jobs:
     # mutants, and every mutant the selected tests do not kill is re-run on the FULL suite
     # (~13 min on these runners). Six such survivors in one leg is ~105 min: at 90 the leg
     # was cancelled exactly when it had the most to report.
-    timeout-minutes: 150
+    # 330, not 150 (2026-12-21): for a write-path file the selected tests are half the suite,
+    # the fuzzer included — on these runners 16-26 min for the baseline alone (measured: 983 s
+    # to 1553 s), and as long again for every mutant only a late test binary kills. Six such
+    # mutants are ~190 min: two legs of #605 were cancelled at 150 with no verdict, twice. The
+    # work is the same; the limit only stops cutting it off (GitHub's own limit is 360).
+    timeout-minutes: 330
     strategy:
       # One leg's survivor must not hide another's: let every leg reach its verdict.
       fail-fast: false
