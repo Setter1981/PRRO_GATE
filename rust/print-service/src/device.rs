@@ -1,9 +1,12 @@
-//! The output seam: one trait for a device — print these bytes; look whether it can be reached.
+//! The output seam: one trait for a device — print these bytes (or draw this layout); look
+//! whether it can be reached.
 //!
 //! The service's core (queues, modes, routes) talks to a [`Device`] only and does not know which
 //! one it is. Here: [`EscposTcp`] (a network printer, ESC/POS bytes over TCP), [`FileDir`] (one
 //! file per job in a folder) and [`Unavailable`] (a method this build does not have). The
-//! Windows print queue (`windows_raw`) is [`crate::spooler::WindowsRaw`].
+//! Windows print queue (`windows_raw`) is [`crate::spooler::WindowsRaw`]; a Windows printer whose
+//! driver draws the page (`windows_driver`) is [`crate::driver::WindowsDriver`] — the one device
+//! that takes a job's [`Layout`] instead of its bytes.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -12,9 +15,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use print_contract::{reason, Outcome};
+use print_contract::{reason, DriverPage, Outcome};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpSocket;
+
+use crate::render::{Layout, Refusal};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -50,6 +55,27 @@ pub enum Handover {
     /// A print queue of the system took the whole job; the number is the queue's own job number,
     /// for [`Device::follow`].
     Queued(u32),
+    /// A print queue of the system took the whole drawn document (`windows_driver`): the
+    /// queue's job number, for [`Device::follow`], and the pages the drawing took.
+    Drawn { queue_job: u32, pages: u32 },
+}
+
+impl Handover {
+    /// The queue's job number to follow in `wait` mode, if the job went into a print queue.
+    pub fn queue_job(self) -> Option<u32> {
+        match self {
+            Handover::Taken => None,
+            Handover::Queued(job) | Handover::Drawn { queue_job: job, .. } => Some(job),
+        }
+    }
+
+    /// The pages a drawn job took.
+    pub fn pages(self) -> Option<u32> {
+        match self {
+            Handover::Drawn { pages, .. } => Some(pages),
+            Handover::Taken | Handover::Queued(_) => None,
+        }
+    }
 }
 
 /// A printer as the core sees it.
@@ -79,6 +105,35 @@ pub trait Device: Send + Sync + 'static {
         let _ = (queue_job, wait);
         Box::pin(async { (Outcome::Printed, None) })
     }
+
+    /// Draw one job's layout (a device whose driver draws the page: `windows_driver`). Bounded
+    /// like [`Device::print`]. The other devices take bytes and keep this default, which fails.
+    fn draw<'a>(
+        &'a self,
+        job_id: &'a str,
+        layout: &'a Layout,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        let _ = (job_id, layout);
+        Box::pin(async {
+            Err(DeviceError::new(
+                reason::DEVICE_CONNECT,
+                "this printer takes printer commands, not a drawn page",
+            ))
+        })
+    }
+
+    /// At acceptance, for a device that draws: can `layout` be drawn on the page it knows? A
+    /// refusal here refuses the job before it is queued. The others accept every layout.
+    fn check(&self, layout: &Layout) -> Result<(), Refusal> {
+        let _ = layout;
+        Ok(())
+    }
+
+    /// What the driver said of its page at the last look or job (`windows_driver`); `None` for
+    /// every other device.
+    fn page(&self) -> Option<DriverPage> {
+        None
+    }
 }
 
 /// A printer whose method this build does not have. The settings refuse such a printer at start;
@@ -103,6 +158,14 @@ impl Device for Unavailable {
     }
 
     fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+        Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
+    }
+
+    fn draw<'a>(
+        &'a self,
+        _job_id: &'a str,
+        _layout: &'a Layout,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
     }
 }

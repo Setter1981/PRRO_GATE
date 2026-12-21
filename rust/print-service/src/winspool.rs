@@ -1,5 +1,6 @@
-//! The Windows print spooler (winspool): the service's only `unsafe` code, behind the safe
-//! [`Spooler`] trait. Compiled on Windows only.
+//! The Windows print spooler (winspool): `unsafe` code behind the safe [`Spooler`] trait (with
+//! `wingdi.rs`, which uses its helpers, the service's only `unsafe` code). Compiled on Windows
+//! only.
 //!
 //! * Every opened printer is a [`PrinterHandle`], closed by `ClosePrinter` when it is dropped —
 //!   on every path, errors included.
@@ -120,7 +121,7 @@ impl Spooler for WinSpool {
 }
 
 /// A Windows error number as a [`SpoolError`] with the system's own text.
-fn error(call: &'static str, code: u32) -> SpoolError {
+pub(crate) fn error(call: &'static str, code: u32) -> SpoolError {
     let text = std::io::Error::from_raw_os_error(code as i32).to_string();
     let suffix = format!(" (os error {code})");
     let text = text.strip_suffix(&suffix).unwrap_or(&text).trim();
@@ -128,14 +129,14 @@ fn error(call: &'static str, code: u32) -> SpoolError {
 }
 
 /// The error of the Windows call that has just failed on this thread.
-fn last_error(call: &'static str) -> SpoolError {
+pub(crate) fn last_error(call: &'static str) -> SpoolError {
     // SAFETY: GetLastError only reads this thread's last-error value.
     error(call, unsafe { GetLastError() })
 }
 
 /// `s` as Windows wants a string: UTF-16, NUL-terminated. A NUL inside would cut the string
 /// short on the Windows side, so it is refused.
-fn wide(call: &'static str, s: &str) -> Result<Vec<u16>, SpoolError> {
+pub(crate) fn wide(call: &'static str, s: &str) -> Result<Vec<u16>, SpoolError> {
     if s.contains('\0') {
         return Err(SpoolError::new(
             call,
@@ -151,7 +152,7 @@ fn wide(call: &'static str, s: &str) -> Result<Vec<u16>, SpoolError> {
 ///
 /// # Safety
 /// `p` is null or points to a NUL-terminated UTF-16 string that stays valid during the call.
-unsafe fn from_wide(p: *const u16) -> String {
+pub(crate) unsafe fn from_wide(p: *const u16) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -165,10 +166,10 @@ unsafe fn from_wide(p: *const u16) -> String {
 }
 
 /// An open printer, closed when dropped.
-struct PrinterHandle(HANDLE);
+pub(crate) struct PrinterHandle(pub(crate) HANDLE);
 
 impl PrinterHandle {
-    fn open(name: &str) -> Result<PrinterHandle, SpoolError> {
+    pub(crate) fn open(name: &str) -> Result<PrinterHandle, SpoolError> {
         let name = wide("OpenPrinterW", name)?;
         let mut handle: HANDLE = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated and outlives the call; `handle` is a valid place for
@@ -335,7 +336,7 @@ fn print_raw(
 /// it: first with no buffer to learn the size, then with a buffer of that size (again if the
 /// answer grew in between). The buffer is `u64`s, so the structures the spooler writes at its
 /// start are aligned.
-fn filled(
+pub(crate) fn filled(
     call: &'static str,
     mut call_with: impl FnMut(*mut u8, u32, &mut u32) -> BOOL,
 ) -> Result<Vec<u64>, SpoolError> {
@@ -370,7 +371,7 @@ fn filled(
 ///
 /// # Safety
 /// The call that filled `buf` was asked for exactly a `T` (its level) and succeeded.
-unsafe fn first<'b, T>(call: &'static str, buf: &'b [u64]) -> Result<&'b T, SpoolError> {
+pub(crate) unsafe fn first<'b, T>(call: &'static str, buf: &'b [u64]) -> Result<&'b T, SpoolError> {
     if size_of_val(buf) < size_of::<T>() {
         return Err(SpoolError::new(
             call,
@@ -440,7 +441,7 @@ fn default_printer() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
+pub(crate) fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
     let default = default_printer().map(|d| d.to_lowercase());
     let mut returned = 0u32;
     let buf = filled("EnumPrintersW", |at, size, needed| {
@@ -494,4 +495,52 @@ fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
         })
         .collect();
     Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The guards on a real print queue: the end of a part that the spooler refuses is an
+    //! error, never taken for granted (`EndDocPrinter` succeeding is what makes a job printed).
+
+    use super::*;
+
+    /// The workflow's held test printer (`PRINT_SERVICE_TEST_HELD_PRINTER`): its queue only
+    /// keeps jobs. Without it these tests fail on CI and are skipped elsewhere.
+    fn held_printer() -> Option<String> {
+        match std::env::var("PRINT_SERVICE_TEST_HELD_PRINTER") {
+            Ok(name) if !name.trim().is_empty() => Some(name),
+            _ if std::env::var_os("CI").is_some() => {
+                panic!("PRINT_SERVICE_TEST_HELD_PRINTER must be set on CI (print-service.yml)")
+            }
+            _ => {
+                eprintln!("skipped: no PRINT_SERVICE_TEST_HELD_PRINTER");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_document_the_spooler_refuses_is_an_error() {
+        // A handle the spooler never gave (null): it refuses to end anything on it. (Ending a
+        // document that was never started on a real handle it accepts — seen on the CI runner.)
+        let refused = PrinterHandle(ptr::null_mut());
+        for (part, call) in [(Part::Doc, "EndDocPrinter"), (Part::Page, "EndPagePrinter")] {
+            let started = Started {
+                printer: &refused,
+                part,
+                open: true,
+            };
+            let e = started.end().unwrap_err();
+            assert_eq!(e.call, call, "{e}");
+            assert_ne!(e.code, 0, "{e}");
+        }
+        // The same ends on a real printer, with a whole document: accepted.
+        let Some(name) = held_printer() else { return };
+        let handle = PrinterHandle::open(&name).expect("the held printer opens");
+        let (doc, job) = start_doc(&handle, "ps-ci-guard").expect("a document started");
+        assert!(job > 0);
+        let page = start_page(&handle).expect("a page started");
+        page.end().expect("the page ended");
+        doc.end().expect("the document ended");
+    }
 }

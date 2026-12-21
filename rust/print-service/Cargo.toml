@@ -27,16 +27,22 @@ tracing-subscriber = "0.3"
 anyhow = "1"
 # The upper halves of cp866 and cp1251 (cp1125 is cp866 with its own last sixteen letters).
 encoding_rs = "0.8"
+# QR codes drawn by the service itself (method `windows_driver`): the workspace's own QR
+# encoder (the gateway uses it), without its image and SVG features — no new crate.
+qrcode = { version = "0.14", default-features = false }
 
-# The Windows print spooler (method `windows_raw`), called from src/winspool.rs only. Already in
-# the lockfile (prro_hostinfo, tokio's mio and socket2 use it): no new crate. Gdi and Security only
-# because winspool's OpenPrinterW / PRINTER_INFO_2W mention their types.
+# The Windows print spooler (method `windows_raw`, src/winspool.rs) and GDI (method
+# `windows_driver`, src/wingdi.rs). Already in the lockfile (prro_hostinfo, tokio's mio and
+# socket2 use it): no new crate. Security because winspool's OpenPrinterW / PRINTER_INFO_2W
+# mention its types; Storage_Xps is where windows-sys keeps GDI's StartDocW / StartPage /
+# EndPage / EndDoc.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_Security",
+    "Win32_Storage_Xps",
 ] }
 
 [dev-dependencies]
