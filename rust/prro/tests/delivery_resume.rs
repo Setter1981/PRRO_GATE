@@ -1139,44 +1139,58 @@ async fn d1_after_a_lost_answer_the_rulings_post_step_writes_nothing() {
 }
 
 /// D2: a shift in manual reconciliation on a register with no offline session being drained —
-/// a stop made by another path (the online advance's chain-seed check, the convergence, a
-/// start) — is not this operation's: refused `NOT_A_DRAIN_STOP`, nothing changed but the
-/// Warning row. CRAFTED ledger (the online shift's row and projection set to manual
+/// a stop made by another path — is not this operation's: refused `NOT_A_DRAIN_STOP`, nothing
+/// changed but the Warning row. Two registers: ONLINE with no offline session (the online
+/// advance's chain-seed check, the convergence), and OFFLINE with its session still `OPEN` (the
+/// start's orphan sweep SW-2). CRAFTED ledgers (the shift's row and projection set to manual
 /// reconciliation by hand, as `escalate_fn_to_manual_recon` leaves them for such a caller): this
 /// stub tax service cannot make those paths escalate (a DEFINITE refusal of an online shift
 /// document reopens or quarantines its shift instead, operator decision 2026-12-13).
 #[tokio::test]
 async fn d2_a_shift_stopped_by_another_path_is_not_resumed() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    let shift = current(pool).await;
-    sqlx::query("UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?")
+    for offline in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        let shift = current(pool).await;
+        if offline {
+            go_offline(&g, 10).await;
+            issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        }
+        sqlx::query(
+            "UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?",
+        )
         .bind(shift.as_bytes().to_vec())
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
-         WHERE fiscal_number = ?",
-    )
-    .bind(FN)
-    .execute(pool)
-    .await
-    .unwrap();
-    assert!(session_states(pool).await.is_empty(), "fixture: no offline session");
-    let before = ledger(pool).await;
-    let audits = audit_total(pool).await;
+        sqlx::query(
+            "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
+             WHERE fiscal_number = ?",
+        )
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+        let sessions = session_states(pool).await;
+        if offline {
+            assert_eq!(sessions, vec!["OPEN".to_string()], "fixture: the session open");
+        } else {
+            assert!(sessions.is_empty(), "fixture: no offline session");
+        }
+        let before = ledger(pool).await;
+        let audits = audit_total(pool).await;
 
-    let refused = resume(&g).await;
-    assert_refused_changing_nothing(
-        &g,
-        refused,
-        "DELIVERY_RESUME_NOT_A_DRAIN_STOP",
-        &before,
-        audits,
-    )
-    .await;
+        let refused = resume(&g).await;
+        assert_refused_changing_nothing(
+            &g,
+            refused,
+            "DELIVERY_RESUME_NOT_A_DRAIN_STOP",
+            &before,
+            audits,
+        )
+        .await;
+    }
 }
 
 /// D3: right after the drain's stop, before the ruling — the node `STOP_MODE`: refused
