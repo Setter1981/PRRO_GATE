@@ -494,23 +494,39 @@ async fn b1_a_lost_send_with_the_tax_service_unreachable_sells_offline_then_heal
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     held_second_sale(&g, 10, sale_lost_on_its_way).await;
-    assert!(attention(pool).await.contains(&"NODE_STOP_MODE".to_string()));
+    assert!(attention(pool)
+        .await
+        .contains(&"NODE_STOP_MODE".to_string()));
     interrupted_over_the_hold(&g, "offline-sell-2").await;
     let status = attention(pool).await;
     assert!(
         status.contains(&"DELIVERY_HELD_SELLING_OFFLINE".to_string()),
         "{status:?}"
     );
-    assert!(!status.contains(&"NODE_STOP_MODE".to_string()), "{status:?}");
+    assert!(
+        !status.contains(&"NODE_STOP_MODE".to_string()),
+        "{status:?}"
+    );
 
     for i in 4..=6 {
-        issue(&g, CASHIER_A, "SELL", &format!("offline-sell-{i}"), CASH_SALE).await;
+        issue(
+            &g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{i}"),
+            CASH_SALE,
+        )
+        .await;
         clean(pool).await;
     }
     let (last_unsigned, _, _) = chain_of(pool, "offline-sell-3").await;
     let (_, previous, _) = chain_of(pool, "offline-sell-4").await;
     assert_eq!(previous, last_unsigned, "chained after the last issued one");
-    assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING", "the hold rests");
+    assert_eq!(
+        doc_state(pool, "offline-sell-2").await,
+        "SENDING",
+        "the hold rests"
+    );
 
     // The link back; the probe skips the register (the hold's completion moves it).
     link_is_back(&g).await;
@@ -638,7 +654,11 @@ async fn b4_attempts_that_never_left_do_not_spend_the_cap() {
     g.tax.cut_link(0, None);
     held_pass(&g).await;
     assert_eq!(wire_attempts(pool, "offline-sell-2").await, 7);
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "delivered by the resolver");
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "delivered by the resolver"
+    );
     the_drain_finishes(&g).await;
 }
 
@@ -663,7 +683,8 @@ async fn b5_an_answer_that_does_not_heal_leaves_the_register_stopped() {
     clean(pool).await;
 
     // The predecessor shows again; the resend definitely refused: stopped.
-    g.tax.show_as_latest(&offline_number(pool, "offline-sell-1").await);
+    g.tax
+        .show_as_latest(&offline_number(pool, "offline-sell-1").await);
     g.tax.reject_send_in(0);
     held_pass(&g).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE");
@@ -693,7 +714,11 @@ async fn press(g: &Gateway) -> operator_actions::ActionReport {
 }
 
 /// One ruling through the service's runner.
-async fn rule(g: &Gateway, resolution: &str, number: Option<String>) -> operator_actions::ActionReport {
+async fn rule(
+    g: &Gateway,
+    resolution: &str,
+    number: Option<String>,
+) -> operator_actions::ActionReport {
     let action = ActionRequest::ResolveOperatorPending {
         fiscal_number: FN.into(),
         reservation_id: pending_reservation_hex(g.app.db()).await,
@@ -752,7 +777,10 @@ async fn b6b_an_accepted_ruling_on_an_interrupted_drain_restores_the_stop_first(
 
 /// The not-accepted ruling's outcome on the register: the held sale's state, the node, the
 /// projection, and the states of the documents after it.
-async fn not_accepted_outcome(g: &Gateway, after: &[&str]) -> (String, String, String, Vec<String>) {
+async fn not_accepted_outcome(
+    g: &Gateway,
+    after: &[&str],
+) -> (String, String, String, Vec<String>) {
     let pool = g.app.db();
     let_the_window_pass(pool).await;
     let report = rule(g, "not-accepted-offline", None).await;
@@ -791,7 +819,11 @@ async fn b6c_a_not_accepted_ruling_cancels_the_sales_made_while_interrupted_too(
     link_is_back(&g).await;
     let on_interrupted =
         not_accepted_outcome(&g, &["offline-sell-3", "offline-sell-4", "offline-sell-5"]).await;
-    assert_eq!(audit_rows(pool, ENDED).await.len(), 1, "the stop restored first");
+    assert_eq!(
+        audit_rows(pool, ENDED).await.len(),
+        1,
+        "the stop restored first"
+    );
     assert_eq!(
         (&on_interrupted.0, &on_interrupted.1, &on_interrupted.2),
         (&on_classic.0, &on_classic.1, &on_classic.2),
@@ -859,7 +891,12 @@ async fn b7_nothing_but_the_completion_takes_the_register_back_online() {
     let summary = drain_tick(&g).await.expect("the drain");
     assert_eq!(summary.backlog_size_before(), 0, "skipped");
     assert_eq!(g.tax.sends(), sends, "no send");
-    assert_eq!(audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS").await.len(), 1);
+    assert_eq!(
+        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS")
+            .await
+            .len(),
+        1
+    );
     assert_eq!(row_state(pool, shift).await, "OPENED", "no shift escalated");
     assert!(audit_rows(pool, HALTED).await.is_empty());
     assert_eq!(session_states(pool).await, vec!["OPEN"]);
@@ -946,7 +983,10 @@ async fn b9_the_offline_limits_still_bite_while_interrupted() {
         .await
         .unwrap();
     let refused = refused_sale(&g, "offline-sell-4").await;
-    assert_eq!(refused.code, "OFFLINE_SESSION_LIMIT_EXCEEDED", "{refused:?}");
+    assert_eq!(
+        refused.code, "OFFLINE_SESSION_LIMIT_EXCEEDED",
+        "{refused:?}"
+    );
     clean(pool).await;
 }
 
@@ -1040,7 +1080,10 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     .execute(pool)
     .await
     .unwrap();
-    assert!(stuck(pool).await, "an online document under OFFLINE is stuck");
+    assert!(
+        stuck(pool).await,
+        "an online document under OFFLINE is stuck"
+    );
     sqlx::query(
         "UPDATE fiscal_documents SET offline_fiscal_no = ? WHERE lower(hex(document_id)) = ?",
     )
@@ -1057,7 +1100,10 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
         .execute(pool)
         .await
         .unwrap();
-    assert!(stuck(pool).await, "an OFFLINE node over a DRAINING session's hold is stuck");
+    assert!(
+        stuck(pool).await,
+        "an OFFLINE node over a DRAINING session's hold is stuck"
+    );
 }
 
 /// B12. Nothing else passes the fence: an ONLINE hold (a lost answer of an online sale) still
@@ -1074,7 +1120,11 @@ async fn b12_nothing_else_passes_the_fence() {
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
     g.tax.last_chk_down(true);
     held_pass(&g).await;
-    assert_eq!(node_mode(pool).await, "STOP_MODE", "an online hold stays stopped");
+    assert_eq!(
+        node_mode(pool).await,
+        "STOP_MODE",
+        "an online hold stays stopped"
+    );
     assert!(audit_rows(pool, INTERRUPTED).await.is_empty());
     // Forced: OFFLINE with a live session and codes — the online hold still fences issuance.
     sqlx::query("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?")
