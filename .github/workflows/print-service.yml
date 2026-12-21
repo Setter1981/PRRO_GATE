@@ -9,7 +9,9 @@ name: print-service
 # test (tests/windows_raw.rs) itself listens behind the first one and receives what Windows
 # sends; nothing listens behind the second, so its jobs stay in its queue.
 # NOT a required check: path-filtered, runs only when the print service changes.
+# workflow_dispatch: to run it on a branch with no pull request (a canary of the Windows code).
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
