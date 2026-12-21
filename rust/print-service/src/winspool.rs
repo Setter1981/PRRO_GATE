@@ -484,7 +484,7 @@ fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
                     from_wide(info.pPortName),
                 )
             };
-            let default = default.as_deref() == Some(name.to_lowercase().as_str());
+            let default = default.as_deref() == Some(name.to_uppercase().as_str());
             SystemPrinter {
                 name,
                 driver,
