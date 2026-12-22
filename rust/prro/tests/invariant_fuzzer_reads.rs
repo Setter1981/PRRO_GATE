@@ -99,7 +99,7 @@ async fn ask(lane: &mut Lane, command: &str, idem: &str, payload: &str) -> gatew
 
 /// What the askers of the distorted questions did since the last look: `(asker, what it did)`.
 async fn did(lane: &Lane) -> Vec<(&'static str, String)> {
-    lane.link.close_reads(None).await;
+    lane.link.close_reads().await;
     lane.link
         .take_reads()
         .iter()

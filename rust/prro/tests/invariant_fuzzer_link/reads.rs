@@ -19,7 +19,7 @@
 //! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
 //! and:
 //! - R1 [`Case::reads_judge`] (every distorted question: what its caller did with the answer, up to
-//!   the register's next wire call) and [`Case::reads_state`] (the ledger after every step);
+//!   the gateway's next wire call) and [`Case::reads_state`] (the ledger after every step);
 //! - R2 [`Case::reads_after_fresh_answer`] and [`Case::reads_admits_replay`];
 //! - R3 — the link lane's settle ([`Case::run`]) with every read fault cleared: at most
 //!   [`super::lane::B`] rounds, no `Reboot`; the operator's actions of the link lane's G3 / G4 are
@@ -680,7 +680,7 @@ impl Case {
         if self.reads.is_none() {
             return;
         }
-        self.lane.link.close_reads(None).await;
+        self.lane.link.close_reads().await;
         let mut events = self.lane.link.take_reads();
         let fns = self.lane.fns();
         for e in &mut events {

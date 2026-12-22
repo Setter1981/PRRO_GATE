@@ -308,13 +308,13 @@ impl Lane {
             let link = self.link.clone();
             let started = guarded(async {
                 let outcome = boot_reconciliation(&app, &registry).await;
-                link.close_reads(None).await;
+                link.close_reads().await;
                 let mut held = HeldProbeLoopForTesting::default();
                 // A start whose reconciliation failed spawns no loop (`prro serve` exits).
                 if outcome.is_ok() {
                     link.set_phase("held");
                     held.tick(&app, &registry, &fns).await;
-                    link.close_reads(None).await;
+                    link.close_reads().await;
                 }
                 link.set_phase("idle");
                 (outcome, held)
@@ -502,13 +502,13 @@ impl Lane {
         .expect("the trace's clock moves");
         self.link.set_phase("probe");
         probe_tick_for_testing(&gw.app, &gw.registry, fns).await;
-        self.link.close_reads(None).await;
+        self.link.close_reads().await;
         self.link.set_phase("drain");
         drain_tick_for_testing(&gw.app, &gw.registry, fns).await;
-        self.link.close_reads(None).await;
+        self.link.close_reads().await;
         self.link.set_phase("held");
         held.tick(&gw.app, &gw.registry, fns).await;
-        self.link.close_reads(None).await;
+        self.link.close_reads().await;
         // The online-convergence loop (interval 60 s, no back-off: due every round) — not in the
         // design's list of a round's loops, added because production runs it: without it an online
         // document left `SENT` by a lost `lastChk` after its acceptance never reaches `ACK`.
@@ -526,7 +526,7 @@ impl Lane {
                 fn_sign: &sign,
             };
             let _ = gw.app.converge_online_for_fn(fn_id, &view).await;
-            self.link.close_reads(Some(fn_id)).await;
+            self.link.close_reads().await;
         }
         self.link.set_phase("idle");
     }

@@ -22,7 +22,7 @@
 //! **What the caller did** ([`ReadEvent`]) — each distorted question is logged with the production
 //! function that asked it ([`caller_of`], read off the call stack: every asker is a named async
 //! function on the stack of its own poll) and with the register's ledger before it and after it: at
-//! the register's next wire call, or where the lane closes the window (the end of the request, of a
+//! the gateway's next wire call, or where the lane closes the window (the end of the request, of a
 //! loop's pass, of the start). The difference is what that caller did with that answer.
 
 use std::collections::BTreeMap;

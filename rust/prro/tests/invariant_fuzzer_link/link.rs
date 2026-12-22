@@ -303,16 +303,18 @@ impl LinkChannel {
         });
     }
 
-    /// Close the open windows (of `only`, or of every register): what their askers did is what the
-    /// ledger shows now.
-    pub async fn close_reads(&self, only: Option<&str>) {
+    /// Close the open windows: what their askers did is what the ledger shows now. Called at EVERY
+    /// wire call, whichever register's: the audit rows of a window are not told apart by register,
+    /// and the gateway's loops go through the registers one after another — by the next register's
+    /// first call the last one's asker is done.
+    pub async fn close_reads(&self) {
         let open: Vec<(usize, String, i64)> = self
             .reads
             .lock()
             .unwrap()
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.after.is_none() && !e.died && only.is_none_or(|f| f == e.fn_id))
+            .filter(|(_, e)| e.after.is_none() && !e.died)
             .map(|(i, e)| (i, e.fn_id.clone(), e.before.audit))
             .collect();
         for (i, fn_id, from) in open {
@@ -541,7 +543,7 @@ impl LinkChannel {
         &self,
         envelope: CheckEnvelope,
     ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
-        self.close_reads(Some(&envelope.rro_fn)).await;
+        self.close_reads().await;
         let hash = content_hash(&envelope.check_sign);
         let verdict = self.on_call(CallKind::Send, Some(envelope.rro_fn.clone()), hash);
         if let Some(hash) = hash {
@@ -623,7 +625,7 @@ impl DpsChannel for LinkChannel {
 
     async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
         let fn_id = Self::register_of(fn_sign);
-        self.close_reads(fn_id.as_deref()).await;
+        self.close_reads().await;
         self.question(CallKind::LastChk, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
@@ -654,7 +656,7 @@ impl DpsChannel for LinkChannel {
 
     async fn status_rro(&self, fn_sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         let fn_id = Self::register_of(fn_sign);
-        self.close_reads(fn_id.as_deref()).await;
+        self.close_reads().await;
         self.question(CallKind::Status, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
@@ -685,6 +687,7 @@ impl DpsChannel for LinkChannel {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        self.close_reads().await;
         self.question(CallKind::Codes, Some(envelope.rro_fn.clone()))?;
         let server = self.server_of(&envelope.rro_fn)?;
         server.dps.ask_offline_codes(envelope).await
