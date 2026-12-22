@@ -110,7 +110,8 @@ impl BootError {
 /// runtime ticker / supervisor) pattern-matches:
 ///   - [`Self::Ran`] — drain executed; inner `DrainSummary` carries
 ///     full per-doc state (advanced / held / failures).  Caller
-///     logs / aggregates per existing pattern.
+///     logs / aggregates per existing pattern.  (Also a register that is
+///     not `GOING_ONLINE`: `DrainSummary::not_going_online`.)
 ///   - [`Self::SkippedBackoff`] — drain skipped due to per-FN backoff
 ///     window not yet elapsed.  `next_eligible` is the earliest
 ///     `Instant` at which the next tick на цій FN is eligible to
@@ -1122,7 +1123,8 @@ impl App {
     ///    yes, transition backoff state via `backoff::on_hold` (counter
     ///    increment + push next_eligible).  Else (Acked / drain
     ///    advance / no-op) → `backoff::on_advance` (reset counter +
-    ///    immediate eligibility).
+    ///    immediate eligibility).  A register not `GOING_ONLINE` ran no
+    ///    drain → the backoff state is left as it is.
     ///
     /// Backoff schedule per [`backoff::compute_backoff_window`]:
     /// `min(2^consecutive_holds * 30s, 30min)`.  Cap protects from
@@ -1188,7 +1190,12 @@ impl App {
             )
             .await?;
 
-        // Post-call backoff state update based on summary shape.
+        // Post-call backoff state update based on summary shape. A tick the mode gate skipped ran no
+        // drain: the state stays exactly as it is. (Reset by it, an OFFLINE register between two
+        // failed drains would lose its count every time its window passed.)
+        if summary.not_going_online() {
+            return Ok(ScheduledDrainOutcome::Ran(summary));
+        }
         let any_hold = summary.held_at_kvt1() > 0
             || summary.held_at_sent() > 0
             || summary.er_redrive_queued() > 0

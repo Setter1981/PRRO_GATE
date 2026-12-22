@@ -334,7 +334,9 @@ After any Hold outcome on FN-A, per-FN backoff schedules next drain tick:
 
 **Per-FN isolation**: Backoff on FN-A не torcha FN-B.  Healthy FNs continue normal drain cadence.
 
-**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) does NOT clear it: the return-online probe leaves an `OFFLINE` register alone while its drain is not due, so after the link is back the register leaves `OFFLINE` within one back-off window (at most 30 min, plus one probe and one drain interval) and sells offline meanwhile.
+**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) does NOT clear it: the return-online probe leaves an `OFFLINE` register alone while its drain is not due, so after the link is back the register leaves `OFFLINE` within one back-off window (at most 30 min, plus one probe interval) and sells offline meanwhile. A drain tick that finds the register not `GOING_ONLINE` ran no drain: it neither clears nor grows the counter.
+
+**The way back is one pass**: when the return-online probe moves a register to `GOING_ONLINE`, the service drains it at once, in the same pass — the register does not wait there for the next drain tick. Sales are refused `NODE_GOING_ONLINE` only while the drain itself is delivering; after it the register is `ONLINE`, or `OFFLINE` and selling again if the drain was interrupted (§3.5).
 
 **30min cap rationale**: aligns з 36h offline cap window (cert.NotAfter-2160min) — ~72 retries fit, sufficient coverage without operator alert spam.
 

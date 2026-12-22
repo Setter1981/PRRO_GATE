@@ -1175,7 +1175,94 @@ async fn supervisor_probe(g: &Gateway) {
     probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
 }
 
-/// `minutes` go by for the register's drain back-off, then the return-online probe.
+/// An hour of the supervisor's two loops ticking once a minute, the probe's tick first or the
+/// drain's (nothing fixes their order), while every drain may send nothing for the reason `why`: no
+/// pass ends in a mode that refuses sales; the drains, and with them the interrupts, follow the
+/// back-off alone — the first, then in minutes 1, 3, 7, 15 and 31 (windows of 1, 2, 4, 8, 16 and 30
+/// minutes); a sale by `cashier` after each failed drain, and between them, is issued offline.
+/// Returns the tail, those sales in it.
+async fn an_hour_that_may_send_nothing(
+    g: &Gateway,
+    probe_first: bool,
+    cashier: &str,
+    why: &str,
+) -> Vec<Doc> {
+    let pool = g.app.db();
+    let sends = g.tax.sends();
+    supervisor_drain(g).await;
+    let mut interrupts = audit_rows(pool, INTERRUPTED).await.len();
+    assert_eq!(interrupts, 1);
+    let mut drained_in = Vec::new();
+    for minute in 1..=60 {
+        g.app
+            .advance_drain_backoff_for_testing(FN, Duration::from_secs(60))
+            .await;
+        if probe_first {
+            supervisor_probe(g).await;
+        }
+        supervisor_drain(g).await;
+        if !probe_first {
+            supervisor_probe(g).await;
+        }
+        assert_eq!(node_mode(pool).await, "OFFLINE", "minute {minute}");
+        let now = audit_rows(pool, INTERRUPTED).await.len();
+        if now > interrupts {
+            drained_in.push(minute);
+        }
+        if now > interrupts || minute % 20 == 0 {
+            issue(
+                g,
+                cashier,
+                "SELL",
+                &format!("off-minute-{minute}"),
+                CASH_SALE,
+            )
+            .await;
+        }
+        interrupts = now;
+    }
+    assert_eq!(drained_in, [1, 3, 7, 15, 31], "the back-off's pace");
+    assert_eq!(g.tax.sends(), sends, "nothing sent in the hour");
+    let expected = tail(pool).await;
+    assert_sells_offline(g, why, &expected, 6).await;
+    expected
+}
+
+/// The tip unread for an hour, in both orders of the two loops' ticks; then it is read, and the next
+/// due pass delivers everything.
+#[tokio::test]
+async fn an_hour_with_the_tip_unread_never_stops_the_sales() {
+    for probe_first in [true, false] {
+        eprintln!("TRACE the probe's tick first: {probe_first}");
+        let (g, _, ambiguity, before) = ready_to_drain(Tip::TheLostRequest).await;
+        g.tax.last_chk_down(true);
+        let after =
+            an_hour_that_may_send_nothing(&g, probe_first, CASHIER_B, TIP_NOT_READ).await;
+        assert_eq!(after.len(), before.len() + 8, "every sale joined the tail");
+        g.tax.last_chk_down(false);
+        probe_after(&g, 1).await;
+        assert_healed(&g, &after, &hex_of(&ambiguity.request_sha256)).await;
+    }
+}
+
+/// The same hour with the re-chain refused: a cashier's key is not there.
+#[tokio::test]
+async fn an_hour_with_the_rechain_refused_never_stops_the_sales() {
+    for probe_first in [true, false] {
+        eprintln!("TRACE the probe's tick first: {probe_first}");
+        let (mut g, keys, ambiguity) = without_the_key_of_a_closed_shift().await;
+        let before = tail(g.app.db()).await;
+        let after = an_hour_that_may_send_nothing(&g, probe_first, CASHIER_A, SKIPPED).await;
+        assert_eq!(after.len(), before.len() + 8, "every sale joined the tail");
+        *keys.missing.lock().unwrap() = None;
+        load_keys(&mut g, &keys, Seam::Open).await;
+        probe_after(&g, 1).await;
+        assert_healed(&g, &after, &hex_of(&ambiguity.request_sha256)).await;
+    }
+}
+
+/// `minutes` go by for the register's drain back-off, then the return-online probe (which drains a
+/// register it brings back in the same pass).
 async fn probe_after(g: &Gateway, minutes: u64) {
     g.app
         .advance_drain_backoff_for_testing(FN, Duration::from_secs(60 * minutes))
@@ -1259,10 +1346,9 @@ async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
         assert_eq!(g.tax.last_chks(), asked, "{tip:?}: not due");
         assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
 
-        // A minute later the probe brings it back, the drain asks again and gets no answer again.
+        // A minute later the probe brings it back and its drain, in the same pass, gets no answer
+        // again.
         probe_after(&g, 1).await;
-        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{tip:?}");
-        supervisor_drain(&g).await;
         assert_sells_offline(&g, TIP_NOT_READ, &before, 2).await;
 
         // The tax service answers. The next window is two minutes.
@@ -1271,7 +1357,6 @@ async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
         assert_eq!(node_mode(pool).await, "OFFLINE", "{tip:?}: not due yet");
         assert_eq!(g.tax.sends(), sends, "{tip:?}: nothing sent all along");
         probe_after(&g, 1).await;
-        supervisor_drain(&g).await;
         match tip {
             Tip::TheLostRequest => assert_healed(&g, &before, &onto).await,
             _ => {
@@ -1543,15 +1628,10 @@ async fn without_a_lost_request_nothing_more_is_asked() {
     assert_eq!(asked[0], asked[1]);
 }
 
-/// The tail must be re-chained and a cashier's key is not there: nothing is sent (the bytes would
-/// leave and could never be re-chained), one Warning row per failed drain, and the register goes on
-/// selling offline. The cashier whose key is gone (B) has closed the shift offline; the sales go on
-/// in A's shift, opened after it. The key back, the next due drain re-chains and delivers the whole
-/// tail — the documents of both shifts, the sale made meanwhile too.
-#[tokio::test]
-async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
+/// The register on its way back, its lost request the tax service's tip, and a tail of two shifts:
+/// cashier B's, closed offline, whose key is no longer there — and A's, opened after it, selling.
+async fn without_the_key_of_a_closed_shift() -> (Gateway, Arc<Keys>, Ambiguity) {
     let (mut g, keys) = recorded_gateway(Seam::Open).await;
-    let pool = g.app.db().clone();
     let ambiguity = tail_of_four(&g).await;
     issue(&g, CASHIER_B, "Z_REPORT", "off-z", NO_GOODS).await;
     issue(&g, CASHIER_A, "SHIFT_OPEN", "off-open", NO_GOODS).await;
@@ -1560,6 +1640,18 @@ async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
     g.tax.process_code_request();
     *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
     load_keys(&mut g, &keys, Seam::Open).await;
+    (g, keys, ambiguity)
+}
+
+/// The tail must be re-chained and a cashier's key is not there: nothing is sent (the bytes would
+/// leave and could never be re-chained), one Warning row per failed drain, and the register goes on
+/// selling offline. The cashier whose key is gone (B) has closed the shift offline; the sales go on
+/// in A's shift, opened after it. The key back, the next due drain re-chains and delivers the whole
+/// tail — the documents of both shifts, the sale made meanwhile too.
+#[tokio::test]
+async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
+    let (mut g, keys, ambiguity) = without_the_key_of_a_closed_shift().await;
+    let pool = g.app.db().clone();
     let before = tail(&pool).await;
     let sends = g.tax.sends();
 
@@ -1577,8 +1669,7 @@ async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
 
     *keys.missing.lock().unwrap() = None;
     load_keys(&mut g, &keys, Seam::Open).await;
-    probe_after(&g, 1).await;
     assert_eq!(g.tax.sends(), sends, "nothing sent all along");
-    supervisor_drain(&g).await;
+    probe_after(&g, 1).await;
     assert_healed(&g, &before, &hex_of(&ambiguity.request_sha256)).await;
 }

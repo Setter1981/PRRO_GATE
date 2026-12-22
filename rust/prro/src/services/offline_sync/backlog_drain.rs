@@ -264,6 +264,8 @@ pub struct DrainSummary {
     /// The look before the first send ended in "nothing may be sent" (module docs, "The drain looks
     /// before it sends"). Reported only, like the field above.
     nothing_may_be_sent: bool,
+    /// The mode gate: the register is not `GOING_ONLINE`, so no drain ran.
+    not_going_online: bool,
 }
 
 impl DrainSummary {
@@ -283,7 +285,23 @@ impl DrainSummary {
             finalized: false,
             held_because_lastchk_not_asked: false,
             nothing_may_be_sent: false,
+            not_going_online: false,
         }
+    }
+
+    /// The tick the mode gate skipped: no drain ran.
+    fn of_not_going_online(fiscal_number: String) -> Self {
+        Self {
+            not_going_online: true,
+            ..Self::new(fiscal_number, 0)
+        }
+    }
+
+    /// The register is not on its way back online (`GOING_ONLINE`): no drain ran — neither a
+    /// success nor a failure of one, so the scheduled back-off stays as it is
+    /// (`App::drain_offline_backlog_scheduled`).
+    pub fn not_going_online(&self) -> bool {
+        self.not_going_online
     }
 
     /// The tick in which the look before the first send ended in "nothing may be sent": no document
@@ -1135,7 +1153,7 @@ async fn drain_recording<'a>(
             skip_rows,
         )
         .await?;
-        return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+        return Ok(DrainSummary::of_not_going_online(fiscal_number.to_string()));
     }
 
     // ─── Step 1b: manual-reconciliation re-entry guard (AUD-K8-1) ────

@@ -64,7 +64,10 @@
 //!   reconcile mutex AND the register's write lease, in that order (`App::interrupt_drain`). The
 //!   drain's back-off is NOT cleared: the supervisor's return-online probe tick leaves a register
 //!   alone while its scheduled drain is not due (review round R3), so a half-open link cycles at
-//!   the drain back-off's pace and the register sells offline between the cycles;
+//!   the drain back-off's pace and the register sells offline between the cycles. The probe tick
+//!   that brings a register back runs the same drain, with the same interrupt, in the same pass
+//!   (`supervisor::drain_register`), and a drain tick that finds it `OFFLINE` leaves the back-off
+//!   as it is: the pace does not depend on which of the two loops ticks first;
 //! * the same tick, when the drain reports that it looked before its first send and may send nothing
 //!   (`DrainSummary::nothing_may_be_sent`: the tax service's tip could not be read while a lost code
 //!   request is outstanding, or the undelivered tail must be re-chained and could not be) — cause
