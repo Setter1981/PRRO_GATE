@@ -139,32 +139,30 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
 /// register's session, so it answers "not online"; the return-online probe takes the session for the
 /// register's own only while its BEGIN is `SENT` / `KVT1` / `KVT2` / `ACK`
 /// (`return_online_probe::own_session_at_tax_service`). The register stays `OFFLINE` for good, every
-/// answer true, and refuses every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`).
-#[test]
+/// answer true, and refuses every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`). Judged on the
+/// gateway itself: the lane masks READ-14.
+#[tokio::test]
 #[ignore = "READ-14: the BEGIN the tax service took is in manual reconciliation, so the return-online \
             probe does not take the session for the register's own: OFFLINE for good"]
-fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online() {
-    let case = ReadsCase {
-        regs: 1,
-        bare: false,
-        ops: vec![
-            Op::LinkDown(Down::Refused),
-            Op::Doc {
-                reg: 0,
-                kind: Kind::Sale,
-            },
-            Op::DropAt { n: 3, took: true },
-            Op::Ticks(1),
-            Op::LinkUp,
-            Op::ReadFault {
-                reg: 0,
-                kind: FaultKind::Lag(1),
-                calls: 1,
-            },
-            Op::Reboot,
-        ],
-    };
-    reads::run_case(&case, true);
+async fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane.link.drop_at(3, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::Lag(1), 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    lane.ticks(90).await;
+    let docs = docs(&lane).await;
+    assert_eq!(
+        mode(&lane).await,
+        "ONLINE",
+        "READ-14, ninety rounds of true answers later: {docs:?}"
+    );
 }
 
 // ─── directed ─────────────────────────────────────────────────────────────────────
