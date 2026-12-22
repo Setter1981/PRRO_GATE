@@ -611,3 +611,22 @@ Which build is running (2026-12-18, Linux, on the build server):
 - **Not verified:** the old-Windows build (`i686-win7-windows-gnu`, `-Zbuild-std`) with the build
   script; that a commit alone (no file changed) re-runs it — it watches git's `HEAD`, the branch's
   ref and `packed-refs`.
+
+The second entrance (2026-12-22, Linux, on the build server):
+
+- 35 tests on invented recordings: `tests/server_entrance.rs` (8: the server class's calls are
+  sent as the first entrance's, or reported with a code; `show` sends nothing; the counters; the
+  first entrance's lines unchanged), `tests/server_add_in.rs` (16: the add-in's methods, the check
+  package, its tax and payment tables, `--advance-form`), `tests/server_pairing.rs` (5: receipt
+  numbers by register and process, an old state file), `tests/server_shift.rs` (6: a shift
+  compared by itself, summed over its processes, with the register's own Z).
+- Teeth seen (each broken on a copy, its tests RED): a `Server.FiscalReceipt` silently ignored;
+  receipt numbers paired by process only — two registers swap them; the automatic comparison not
+  seeing a server shift; `--server-entrance show` sending; `ProcessCheck`'s check package taken
+  from the parameters after the call, unconverted.
+- **Not verified:** any real recording of this entrance. Not known until the first one: whether
+  1C writes the package's attributes as assumed here and which values of `Tax` it really sends;
+  how many 1C processes work one register; whether the register's kept reply carries the receipt's
+  `CheckID` (without it a return goes without its reference); whether a package of a return names
+  its original anywhere (none is known: such a return is sent without a reference). Nor a run
+  against a gateway, nor Windows.
