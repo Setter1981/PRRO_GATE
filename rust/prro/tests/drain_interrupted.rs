@@ -1606,3 +1606,86 @@ async fn b12_nothing_else_passes_the_fence() {
         .unwrap();
     let _ = refused_sale(&g, "offline-sell-4").await;
 }
+
+/// B14. The fail-closed side of the session BEGIN's own check
+/// (`inline::ensure_offline_session_begin`): a BEGIN resting `SENDING` lets a sale past it ONLY
+/// as the hold of an interrupted drain. NO production path leads here: it takes the node
+/// `OFFLINE` / `GOING_OFFLINE`, the session `OPEN`, its BEGIN `SENDING` and that BEGIN not the
+/// hold of an interrupted drain, all at once, and the interrupt — the one move that brings the
+/// first three together — makes the fourth false in the same transaction. So the held BEGIN is
+/// reached by the real doors (as in B10) and the node's mode alone is written by hand (as in
+/// B12): `GOING_OFFLINE`, which nothing in production sets. The test exists so that the check
+/// stays closed should such a path ever appear: the sale is refused, retryable, BEFORE anything
+/// is minted — without the check it would be minted and fail only at the fence of its signing.
+/// (No oracle at the end: a `SENDING` document under `GOING_OFFLINE` is what it reports.)
+#[tokio::test]
+async fn b14_a_held_begin_outside_the_interrupted_state_refuses_the_sale_before_the_mint() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog_of_three(&g, 10).await;
+    g.tax.drop_send_in(0); // the BEGIN ← lost on its way
+    stop(&g).await;
+    g.tax.last_chk_down(true);
+    held_pass(&g).await;
+    assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
+    assert_eq!(begin(pool).await.0, "SENDING", "fixture: the BEGIN held");
+    clean(pool).await;
+
+    // The one step by hand.
+    sqlx::query("UPDATE node_state SET mode = 'GOING_OFFLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let documents = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?",
+        )
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let free_codes = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+        )
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let before = (documents().await, free_codes().await, ledger(pool).await);
+    let mark = audit_mark(pool).await;
+
+    let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (503, "OFFLINE_SESSION_BEGIN_PENDING"),
+        "{refused:?}"
+    );
+    assert_eq!(documents().await, before.0, "no document minted");
+    assert_eq!(free_codes().await, before.1, "no offline code taken");
+    assert_eq!(
+        ledger(pool).await,
+        before.2,
+        "the node (its next number, the chain seed), the documents, the hold: as they were"
+    );
+    // The refusal created nothing, so the request's key is free: no inbox row is left, one Info
+    // row says so, and nothing else is written.
+    let inbox: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM ingress_inbox WHERE idempotency_key = ? AND fiscal_number = ?",
+    )
+    .bind("offline-sell-4")
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(inbox.is_empty(), "the request's key is free: {inbox:?}");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![("INGRESS_NEW_ROW_RELEASED".to_string(), "INFO".to_string())]
+    );
+}
