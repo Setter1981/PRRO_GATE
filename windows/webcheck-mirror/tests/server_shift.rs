@@ -183,7 +183,7 @@ fn a_reply_that_is_not_the_z_is_not_taken_for_it() {
     assert_eq!(with(vec![read_reply(7, 9, &z)]), ["NO_STATUS_READ"]);
     assert_eq!(
         with(vec![read_reply(PID, 8, ""), read_reply(PID, 9, &z)]),
-        [z.clone()]
+        std::slice::from_ref(&z)
     );
     assert_eq!(
         with(vec![read_reply(PID, 9, &status("1"))]),
