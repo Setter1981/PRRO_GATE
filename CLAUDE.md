@@ -151,6 +151,16 @@ may carry advice (`prro-telemetry-contract`, `Advice`), and the gateway decides 
   manifest was verified; never a downgrade; `enabled` and "only by the button" stand; another
   `manifest_url` in the config drops the switch; `[updates] collector_channels` (default `["any"]`,
   until the mass pilots are finished, then reviewed; empty = never) limits the collector only.
+- `forced_offline` / `return_online` — see the hold below; the collector is its third entrance.
+
+**The hold of an ordered offline.** A forced offline has a term
+(`services/offline_sync/offline_hold.rs`, key `offline.hold.<FN>` in `gateway_meta`, default 2 h,
+bound to its offline session): until it ends the return probe passes the register by BEFORE any
+wire call (`probe_unless_held`). The hold is dropped at the term's end, on a return wish, or where
+the session / month limit or the code reserve would stop offline sales (the write path's own
+predicates); dropping it never changes the node mode — the ordinary probe does. Three entrances:
+CLI (`go-offline --for`), the admin page, the collector (`collector_wish.rs`; `collector_may_force`,
+default on until the mass pilots are finished). The collector never replaces or ends a person's hold.
 
 **Key docs:**
 - `docs/Multi-Protocol_PRRO_Gateway.md` — primary technical specification (M2/M3a baseline; M3b state expansion supersedes §9/§11 shift lifecycle wording).

@@ -592,6 +592,14 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   session figure says. With the 168 h limit enforced and the month used up, entering offline is
   refused — the automatic entry (`AUTO_GO_OFFLINE_NOT_ENTERED`, `MONTH_LIMIT_REACHED`) and the
   operator's `go-offline` alike (`MONTH_LIMIT_REACHED`, exit 64, nothing changed).
+- An ordered offline has a TERM: `prro admin go-offline … --for 30m` (also `90s`, `2h`; default
+  2 h; the admin page has the same field) keeps the register offline for that time though the tax
+  service answers; then the gateway asks the tax service itself and returns the register. The
+  hold ends early where offline selling would stop (the session's or the month's limit, too few
+  codes). The developer's collector can ask for the same and can end only its own hold; to
+  forbid it, set `collector_may_force = false` in the offline section of the config. A register
+  already offline by itself cannot be given a hold. Do not use `go-online` to end a hold: until
+  `PRRO_GATE-2st0` is fixed it can leave the register refusing receipts.
 - The monthly figure counts, since 2026-12-16, each offline session AND each gap between two
   sessions in which no receipt was registered online (Order 317, section V, point 10): coming
   online without an online sale does not reset it.
