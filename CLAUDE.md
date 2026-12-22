@@ -132,21 +132,43 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 
 **Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). A held END of the offline session (a lost answer, `-3`, a send that never left) is NOT a drain reject: no shift is escalated, the held resolver settles it, the drain's next tick finalizes over the issued END, and a "not accepted" ruling on it is refused (`SESSION_END_ONLY_DELIVERED`); a definite refusal of the END, or an answer that cannot be used, still escalates. **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`; (2) **not a trigger in the code (corrected 2026-12-22):** a lost answer (or `-3`, or a send that never left) of an online SHIFT_OPEN / Z_REPORT (edges 4 + 12) is a HOLD — the document `SENDING`, the node `STOP_MODE`, the shift still `OPENING` / `CLOSING` — which the held resolver settles by `lastChk` like a sale's. A person's are a foreign tip, an unreadable answer, a refused resend (after `-2` / `-15` it asks `lastChk` once more first), and `-2` / `-15` on a first-sent Z; (3) operator-driven force seam.
 
-**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **four** recorded
-points, and every consumer reads it through ONE projection,
+**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **seven** recorded
+points (corrected 2026-12-21: the list used to say four and left out the offline issuance and the
+operator's reseed), and every consumer reads it through ONE projection,
 `fiscal_documents::active_chain_tip_unsigned_xml_sha256` (NC-03 boot reconstruction, MacReseed
-guard-B, and the `invariant_scan` seed check):
+guard-B, and the `invariant_scan` seed check; the boot tip guard reads the delivered tip
+`delivered_chain_tip_unsigned_xml_sha256`, which is that projection when nothing awaits delivery).
+Every mover that leaves no issued document behind writes its witness in the SAME tx:
 1. **advance-at-SEND** — the `Sending→Sent` CAS (online issuance);
-2. **T=112 replenish** — advances to `sha256(request_xml)`, a **non-document** seed with no
+2. **offline issuance** — `stage_offline_ack`, at `OFFLINE_LOCAL_ACK`: to the document's own
+   `unsigned_xml_sha256` (an issued document, so no witness), before the tax service has seen it;
+3. **T=112 replenish** — advances to `sha256(request_xml)`, a **non-document** seed with no
    `fiscal_documents` row; migration `040` (`chain_seed_transitions`) is the durable witness written
    in the same tx (bd `PRRO_GATE-hpc`);
-3. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
+4. **a lost T=112 answer confirmed late** — the request's answer was lost, and the tax service's
+   latest check (`lastChk`, the tip computed as the boot tip guard computes it,
+   `boot_phase::last_chk_content_hash`) IS that request: to `sha256(request_xml)` by a CAS on the
+   seed the request was built on, witness source `T112_CONFIRMED_LATE`, no codes
+   (`offline_code_replenish::clear_ambiguity`; asked in the same call, before every later
+   request while the ambiguity is outstanding, by the automatic tick, at the START with the
+   boot tip guard's / the block recheck's own `lastChk` answer, `settle_with_latest_check`, and
+   BEFORE the next ONLINE document of a register marked in memory, `settle_before_document`,
+   which never refuses the document);
+   "not processed" (the old tip — nothing moves) is concluded only by a question asked at least
+   `held_resolution::HELD_RESEND_MIN_GAP_SECS` after the loss (judged by SQLite's clock on the
+   loss's `OFFLINE_CODES_REQUEST_AMBIGUOUS` row); earlier, the old tip writes nothing;
+5. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
    `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`);
-4. **adoption from the tax service** (`prro admin adopt-register` / the maintenance page's
+6. **operator MacReseed** (`complete_operator_pending`, guard-B) — to the operator's seed, with a
+   witness of source `MAC_RESEED` written only when the seed actually moves (bd `PRRO_GATE-c88`);
+7. **adoption from the tax service** (`prro admin adopt-register` / the maintenance page's
    button, `services::reconciliation::adopt`) — for a register whose ledger never issued a
    document: advances to `sha256(eContent(lastChk.data_sign))`, a **non-document** seed, with a
    `chain_seed_transitions` witness of source `ADOPTED` in the same tx (written only when the
    projected tip moves); `next_lnd` is not touched, the Z counter is only raised.
+
+Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
+the projection already holds.
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is

@@ -50,6 +50,14 @@ pub const SOURCE_MAC_RESEED: &str = "MAC_RESEED";
 /// migration (the column carries no CHECK).
 pub const SOURCE_ADOPTED: &str = "ADOPTED";
 
+/// A code request (T=112) whose answer was LOST, confirmed afterwards as processed by the tax
+/// service: its latest check (`lastChk`) was the request itself, so its chain tip is
+/// `sha256(request_xml)` — the value a granted answer would have made the seed
+/// (`offline_code_replenish::clear_ambiguity`). The same NON-DOCUMENT seed as [`SOURCE_T112`],
+/// recorded under its own discriminator so a forensic query can tell a granted request from one
+/// confirmed late (no codes arrived with it); no migration (the column carries no CHECK).
+pub const SOURCE_T112_CONFIRMED_LATE: &str = "T112_CONFIRMED_LATE";
+
 /// Append one durable seed-transition witness inside the caller's `with_immediate`
 /// envelope (tx-bound — the only way to obtain a `WriteTxConn`).
 ///

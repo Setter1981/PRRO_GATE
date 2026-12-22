@@ -13,18 +13,51 @@
 //! * A new program confirms inside the supervisor, before the boot reconciliation and the
 //!   first request ([`super::controller::UpdateController::confirm_if_pending`], fail
 //!   closed); a start that ends before that rolls it back — under the lock.
+//! * A release staged before this start is installed before the core serves, when the rules
+//!   allow ([`super::controller::UpdateController::install_at_start`]) — at the first serving
+//!   round of the process only.
 //! * An install asked for by the update loop or the operator stops the service through its
 //!   ordinary graceful stop (invariant #9), then installs ([`super::apply::install`]); if
 //!   nothing was swapped the service starts again on this program.
+//! * The cash-register program always gets an answer while this process lives: its listeners
+//!   are bound once, right after the start-up side above, and kept across the serving rounds
+//!   ([`ListenerFronts`]). Until a core serves, every route answers [`STARTING`]; when an
+//!   install is asked for, the fronts answer [`UPDATING`] BEFORE the core's graceful stop begins
+//!   (a request the core was already answering finishes — its stop waits for it), through the
+//!   backup, the pre-flight and the swap, up to this process's end. An install that changed
+//!   nothing: [`STARTING`] again, then the real routers of the next round.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::apply::{self, InstallOptions, InstallOutcome, Layout, StartAction};
 use super::controller::UpdateController;
 use super::Trust;
 use crate::config::AppConfig;
+use crate::runtime::ingress::dto::PendingRestart;
+use crate::runtime::ingress::fronts::{FixedRefusal, ListenerFronts};
 use crate::App;
+
+/// What every route answers while this process starts — its listeners are bound and its core
+/// does not serve yet (the databases being opened, the start-up recovery). The start takes
+/// seconds: ask again in 5.
+pub const STARTING: FixedRefusal = FixedRefusal {
+    code: prro_ingress_contract::GATEWAY_STARTING,
+    retry_after_secs: 5,
+    message: "Програма запускається. Повторіть операцію за кілька секунд.",
+};
+
+/// What every route answers while an install runs: from before the core's stop through the
+/// backup, the pre-flight and the swap to this process's end (then the new program's
+/// [`STARTING`]). An install on a pilot-sized ledger takes some ten to forty seconds — the
+/// stop, a `VACUUM INTO` of both databases, the new program's pre-flight on copies, the swap and
+/// the new start; 30 s asks again within that span, and the cashier's text says "a minute".
+pub const UPDATING: FixedRefusal = FixedRefusal {
+    code: prro_ingress_contract::GATEWAY_UPDATING,
+    retry_after_secs: 30,
+    message: "Програма оновлюється. Повторіть операцію за хвилину.",
+};
 
 /// What the caller does when [`serve_gateway`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +243,31 @@ where
         let _ = stop_tx.send(true);
     });
 
+    // What the status route shows of a release waiting for its moment (published by each
+    // round's update controller, read by the fronts at every status request).
+    let (notes_tx, notes_rx) = tokio::sync::watch::channel(None::<PendingRestart>);
+    let notes_tx = Arc::new(notes_tx);
+    // The listeners, bound once and kept across the rounds (module docs). Only where a core will
+    // serve them (the supervisor on) — the M1-idle start binds nothing, as before. Best effort:
+    // listeners that cannot be bound here are left to the supervisor, which binds them as it
+    // always did and fails the start the same way (never a reason to roll a new program back
+    // before it even started).
+    let fronts = if cfg.supervisor.enabled {
+        match ListenerFronts::bind(&cfg.listeners, Some(STARTING), Some(notes_rx)).await {
+            Ok(fronts) => {
+                fronts.open();
+                Some(Arc::new(fronts))
+            }
+            Err(e) => {
+                tracing::warn!(target: "prro::update", error = %format!("{e:#}"), "the listeners were not bound before the start; the supervisor binds them");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut first_round = true;
     loop {
         // After an install that changed nothing the lock is taken again — patiently: a write
         // path the grace cut short may still hold the stopped app for a moment.
@@ -245,7 +303,17 @@ where
             config_path.to_path_buf(),
         );
         controller.set_confirm_pending(confirm_pending);
+        // A release staged before this start may be installed before the core serves — at
+        // the FIRST round only: an install at the start that changed nothing is not tried again
+        // by this process (one attempt per start, never a loop).
+        controller.allow_install_at_start(first_round);
+        first_round = false;
+        notes_tx.send_replace(None);
+        controller.publish_pending_restart_to(Arc::clone(&notes_tx));
         app.attach_updates(controller.clone());
+        if let Some(fronts) = &fronts {
+            app.attach_listener_fronts(Arc::clone(fronts));
+        }
         let result = if app.config().supervisor.enabled {
             // RS-1 M3 — runtime supervisor (composition root + boot
             // recovery + drain/probe loops).  Gated by config; default
@@ -256,10 +324,23 @@ where
             );
             let mut rx = stop_rx.clone();
             let asked = controller.clone();
+            let round_fronts = fronts.clone();
             let shutdown = async move {
                 tokio::select! {
-                    () = stop_seen(&mut rx) => {}
-                    () = asked.install_requested() => {}
+                    // A stop: the listeners stop serving with the core, under its one grace.
+                    () = stop_seen(&mut rx) => {
+                        if let Some(fronts) = &round_fronts {
+                            fronts.stop_servers();
+                        }
+                    }
+                    // An install: every route answers UPDATING from here on — BEFORE the core
+                    // is stopped; what the core was already answering finishes first (its stop
+                    // waits for it: `ListenerFronts::quiesced`).
+                    () = asked.install_requested() => {
+                        if let Some(fronts) = &round_fronts {
+                            fronts.refuse(UPDATING);
+                        }
+                    }
                 }
             };
             crate::runtime::supervisor::run(app, shutdown).await
@@ -309,6 +390,10 @@ where
             InstallOutcome::Swapped => return Ok(hand_over),
             InstallOutcome::NotInstalled(reason) => {
                 tracing::warn!(target: "prro::update", %reason, "the update was not installed; serving again on this program");
+                // This program starts its core again: STARTING until it serves.
+                if let Some(fronts) = &fronts {
+                    fronts.refuse(STARTING);
+                }
             }
             InstallOutcome::Interrupted(step) => {
                 return Err((70, format!("install interrupted after {step:?}")));

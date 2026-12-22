@@ -5,9 +5,11 @@
 //!
 //! * **when** a request is made — ONLINE, shift OPENED, nothing of an offline session still
 //!   to send, no document in flight, free codes at or below the minimum, the feature on;
-//! * **what a failure means** — and above all that an answer that never came STOPS the
-//!   automation for that register, across a restart, until a later document of the register
-//!   has been accepted by the tax service;
+//! * **what a failure means** — an answer that never came makes the automation ask for no
+//!   codes while the tax service has not confirmed what it did with the request (here it is
+//!   never asked: the test key cannot sign the question), across a restart, until a later
+//!   document of the register has been accepted by the tax service; a fork STOPS it the same
+//!   way (the settling of a lost answer by asking: `tests/codes_answer_cleared.rs`);
 //! * that the automation itself moves nothing: the chain seed changes only on the replenish
 //!   service's own success path.
 
@@ -631,12 +633,20 @@ async fn an_answer_that_never_came_stops_the_register_and_nothing_moves() {
     assert_eq!(free_codes(&app).await, 0);
     let node = node_state::get(app.db(), FN).await.unwrap().unwrap();
     assert_eq!(node.mode, NodeMode::Online, "and no mode");
-    assert!(is_stopped(app.db(), FN).await.unwrap());
+    // Not a stop (2026-12-21): the lost answer waits for the tax service to be asked.
+    assert!(!is_stopped(app.db(), FN).await.unwrap());
 
-    // Passes later - a day later - still nothing is sent.
+    // Passes later - a day later - still nothing is sent: the question cannot be asked here,
+    // so the register rests, or waits for the check.
     for later in [1, 3600, 86_400] {
         let again = look(&app, &dps, &mut memory, now + Duration::from_secs(later)).await;
-        assert_eq!(again, Outcome::NotAsked(Why::Stopped));
+        assert!(
+            matches!(
+                again,
+                Outcome::Resting | Outcome::NotAsked(Why::PendingClear)
+            ),
+            "{later}: {again:?}"
+        );
     }
     assert_eq!(dps.calls().len(), 1, "one request, never repeated");
     assert_eq!(rows(&app).await.len(), 2);
@@ -651,10 +661,10 @@ async fn the_stop_survives_a_restart() {
     dps.push_ask_codes(granted(0, 60));
     look(&app, &dps, &mut Memory::default(), Instant::now()).await;
 
-    // A restart: nothing the loop remembered is left.
+    // A restart: nothing the loop remembered is left — the lost answer is in the audit log.
     let after_restart = look(&app, &dps, &mut Memory::default(), Instant::now()).await;
 
-    assert_eq!(after_restart, Outcome::NotAsked(Why::Stopped));
+    assert_eq!(after_restart, Outcome::NotAsked(Why::PendingClear));
     assert_eq!(dps.calls().len(), 1);
 }
 
@@ -700,15 +710,17 @@ async fn a_later_accepted_document_lifts_the_stop_and_an_earlier_one_does_not() 
     );
 
     // Documents that prove nothing: an older number, and a newer one the tax service has
-    // not accepted.
+    // not accepted. (The lost answer is no longer a stop of the automation; it is an
+    // outstanding ambiguity, lifted by the same proof.)
     document(&app, 5, "ACK").await;
     document(&app, 8, "SENDING").await;
     document(&app, 9, "REJECTED").await;
+    let later = now + settings().backoff;
     assert_eq!(
-        look(&app, &dps, &mut memory, now).await,
-        Outcome::NotAsked(Why::Stopped)
+        look(&app, &dps, &mut memory, later).await,
+        Outcome::NotAsked(Why::PendingClear)
     );
-    assert!(is_stopped(app.db(), FN).await.unwrap());
+    assert!(pending(&app).await);
 
     // A newer document accepted by the tax service: both sides agree on the tip again.
     sqlx::query("DELETE FROM fiscal_documents WHERE lnd = 8")
@@ -716,22 +728,67 @@ async fn a_later_accepted_document_lifts_the_stop_and_an_earlier_one_does_not() 
         .await
         .unwrap();
     document(&app, 10, "SENT").await;
-    assert!(!is_stopped(app.db(), FN).await.unwrap());
+    assert!(!pending(&app).await);
 
-    let resumed = look(&app, &dps, &mut memory, now).await;
+    let resumed = look(&app, &dps, &mut memory, later + settings().backoff).await;
 
     assert_eq!(resumed, Outcome::Granted { inserted: 60 });
     assert_eq!(
         rows(&app).await,
+        vec![EVENT_ATTEMPT, EVENT_AMBIGUOUS, EVENT_ATTEMPT, EVENT_GRANTED]
+    );
+    assert_eq!(dps.calls().len(), 2);
+    assert!(!is_stopped(app.db(), FN).await.unwrap());
+}
+
+/// The stop that stays a stop — a fork — is lifted by the same proof, and the lifting is on
+/// record before the next request.
+#[tokio::test]
+async fn a_later_accepted_document_lifts_a_fork_stop() {
+    let (_dir, app) = boot_app().await;
+    seed_register(&app, 0, 0).await;
+    document(&app, 7, "ACK").await;
+    let dps = scripted();
+    dps.push_ask_codes(Err(DpsError::Server {
+        code: -12,
+        message: "ERROR_BAD_HASH_PREV  store aa chk bb".into(),
+    }));
+    dps.push_ask_codes(granted(0, 60));
+    let mut memory = Memory::default();
+    let now = Instant::now();
+    assert_eq!(
+        look(&app, &dps, &mut memory, now).await,
+        Outcome::Failed(Failure::ForkSuspected)
+    );
+    document(&app, 5, "ACK").await;
+    assert_eq!(
+        look(&app, &dps, &mut memory, now).await,
+        Outcome::NotAsked(Why::Stopped)
+    );
+
+    document(&app, 10, "SENT").await;
+    assert_eq!(
+        look(&app, &dps, &mut memory, now).await,
+        Outcome::Granted { inserted: 60 }
+    );
+    assert_eq!(
+        rows(&app).await,
         vec![
             EVENT_ATTEMPT,
-            EVENT_AMBIGUOUS,
+            EVENT_FORK_SUSPECTED,
             EVENT_RESUMED,
             EVENT_ATTEMPT,
             EVENT_GRANTED
         ]
     );
-    assert_eq!(dps.calls().len(), 2);
+}
+
+/// Is a lost answer of the register still waiting for its check (the one reader)?
+async fn pending(app: &App) -> bool {
+    prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(app.db(), FN)
+        .await
+        .unwrap()
+        .is_some()
 }
 
 #[tokio::test]
@@ -742,10 +799,11 @@ async fn each_accepted_state_lifts_a_stop() {
         let dps = scripted();
         dps.push_ask_codes(transport_error());
         look(&app, &dps, &mut Memory::default(), Instant::now()).await;
-        assert!(is_stopped(app.db(), FN).await.unwrap());
+        assert!(pending(&app).await);
 
         document(&app, 3, state).await;
 
+        assert!(!pending(&app).await, "{state}");
         assert!(!is_stopped(app.db(), FN).await.unwrap(), "{state}");
     }
 }
@@ -872,8 +930,13 @@ async fn the_status_says_when_the_automation_is_stopped() {
         .unwrap();
     assert!(!healthy.auto_replenish_stopped);
 
+    // A fork stops the automation (a lost answer no longer does — it waits for its check:
+    // `tests/codes_answer_cleared.rs`).
     let dps = scripted();
-    dps.push_ask_codes(transport_error());
+    dps.push_ask_codes(Err(DpsError::Server {
+        code: -12,
+        message: "ERROR_BAD_HASH_PREV  store aa chk bb".into(),
+    }));
     look(&app, &dps, &mut Memory::default(), Instant::now()).await;
 
     let counters = register_health::counters(app.db(), &SystemClock, FN)

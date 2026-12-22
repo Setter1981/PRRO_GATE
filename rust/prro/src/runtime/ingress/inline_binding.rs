@@ -283,7 +283,10 @@ impl InlineWritePath {
         };
         // The register's keys, so a session BEGIN inside an open shift is signed with the
         // shift opener's key (E11 / E11b — `inline::begin_signer`).
-        let budget_gate = budget_gate.with_register_keys(binding);
+        // The registers whose lost code-request answer is settled before an online document.
+        let budget_gate = budget_gate
+            .with_register_keys(binding)
+            .with_unsettled_codes(self.app.unsettled_codes());
         // Whose key signs this request (migration 022: several operators per register,
         // each with their own key). A cashier the register cannot sign for is refused
         // HERE, under the lease and before anything is acquired: nothing is minted, the

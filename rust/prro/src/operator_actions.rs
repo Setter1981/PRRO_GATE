@@ -1044,9 +1044,23 @@ impl ActionRunner {
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
                 let _lease = self.lease(fiscal_number).await?;
-                admin::recheck_tip_by(pool, fiscal_number, binding.dps.as_ref(), &fn_sign, actor)
-                    .await
-                    .map(ActionOutcome::TipRechecked)
+                let rechecked = admin::recheck_tip_by(
+                    pool,
+                    fiscal_number,
+                    binding.dps.as_ref(),
+                    &fn_sign,
+                    actor,
+                )
+                .await;
+                // The recheck settles a lost code-request answer with its own `lastChk` (it holds
+                // the pool, not the App): the register's mark follows the ledger here.
+                crate::services::offline_sync::offline_code_replenish::mark_from_the_ledger(
+                    pool,
+                    self.app.unsettled_codes(),
+                    fiscal_number,
+                )
+                .await;
+                rechecked.map(ActionOutcome::TipRechecked)
             }
             OperatorAction::AdoptRegister {
                 fiscal_number,

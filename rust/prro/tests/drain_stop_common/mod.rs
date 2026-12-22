@@ -95,6 +95,7 @@ pub struct TaxService {
     says_no_document: AtomicBool,
     dies_in_send: Mutex<Option<(usize, bool)>>,
     last_chk_down_from: Mutex<Option<usize>>,
+    /// It took an offline session's BEGIN and not its END yet.
     holds_session: AtomicBool,
     tells_the_session: AtomicBool,
 }
@@ -153,6 +154,11 @@ impl TaxService {
     /// with `None`).
     pub fn last_chk_down_after(&self, answers: Option<usize>) {
         *self.last_chk_down_from.lock().unwrap() = answers.map(|n| self.last_chks() + n);
+    }
+    /// The same switch as [`Self::tell_the_session`], under the name the return-online tests
+    /// use (live experiment E19: `online:false` from an offline session's BEGIN until its END).
+    pub fn status_tells_the_session(&self) {
+        self.tell_the_session();
     }
     /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
     pub fn drop_send_in(&self, ahead: usize) {
@@ -215,7 +221,8 @@ impl TaxService {
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(sign.to_vec());
-        // What it reads in the document itself: a session's BEGIN opens it, its END closes it.
+        // What it reads in the document itself: a session's BEGIN (`<C T="109">`) opens it, its
+        // END (`<C T="110">`) closes it.
         let content = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
         let xml = String::from_utf8_lossy(&content);
         if xml.contains(r#"<C T="109">"#) {

@@ -2,3 +2,4 @@ test-support	prro	prro	admin_ui::gateway::tests::a_lifted_offline_limit_says_why
 test-support	prro	prro	admin_ui::gateway::tests::addresses_lose_any_credentials	false
 test-support	prro	prro	admin_ui::gateway::tests::host_only_drops_credentials_path_and_query	false
 test-support	prro	prro	admin_ui::gateway::tests::register_address_decides_the_address_or_says_why_not	false
+test-support	prro	prro	admin_ui::gateway::tests::the_update_block_says_what_a_staged_release_waits_for	false

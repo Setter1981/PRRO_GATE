@@ -257,6 +257,40 @@ function Start-Holding([int[]]$ports) {
 }
 function Stop-Holding($held) { foreach ($listener in @($held)) { try { $listener.Stop() } catch { } } }
 
+# A gateway that is running but not serving yet: every request on the port is answered
+# `503` with the given error code (GATEWAY_STARTING / GATEWAY_UPDATING), from another runspace
+# while this one waits for the kit's child process.
+function Start-NotYetGateway([int]$port, [string]$code) {
+    $listener = New-Object System.Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, $port)
+    $listener.Start()
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($listener, $code)
+        $body = [Text.Encoding]::UTF8.GetBytes('{"ok":false,"error_code":"' + $code + '"}')
+        $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 503 Service Unavailable`r`nContent-Type: application/json`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+        while ($true) {
+            try { $client = $listener.AcceptTcpClient() } catch { break }
+            try {
+                $stream = $client.GetStream()
+                $buffer = New-Object byte[] 4096
+                [void]$stream.Read($buffer, 0, $buffer.Length)
+                $stream.Write($head, 0, $head.Length)
+                $stream.Write($body, 0, $body.Length)
+                $stream.Flush()
+                Start-Sleep -Milliseconds 100
+            }
+            catch { }
+            finally { $client.Close() }
+        }
+    }).AddArgument($listener).AddArgument($code)
+    return [pscustomobject]@{ listener = $listener; ps = $ps; handle = $ps.BeginInvoke() }
+}
+function Stop-NotYetGateway($gateway) {
+    try { $gateway.listener.Stop() } catch { }
+    try { [void]$gateway.ps.EndInvoke($gateway.handle) } catch { }
+    $gateway.ps.Dispose()
+}
+
 try {
     # ---- the guard, the INI reader, the parsers (in this process) ---------------------------
     . (Join-Path $kit 'rig-mapping.ps1')
@@ -716,6 +750,22 @@ try {
         Check 'service install, the register port held by a program that is not our gateway: refused naming the port and the register' ($run.code -ne 0 -and $run.out.Contains('18752') -and $run.out.Contains('4000000101') -and $run.calls.Count -eq 0) "exit=$($run.code)"
     }
     finally { Stop-Holding $held }
+    # Our own gateway on the port, running but not serving yet (starting, or installing an
+    # update): it answers 503 with its code. The kit takes it for a RUNNING gateway — "stop it
+    # first" — and not for a foreign program on the port.
+    foreach ($code in @('GATEWAY_STARTING', 'GATEWAY_UPDATING')) {
+        $notYet = Start-NotYetGateway 18752 $code
+        try {
+            $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) } 'GatewayServiceOn' $own
+            Check "service install, our gateway on the port answers 503 ${code}: refused as a running gateway (stop it first), the port not named as foreign" ($run.code -ne 0 -and $run.out.Contains('Ctrl+C') -and -not $run.out.Contains('18752') -and $run.calls.Count -eq 0) "exit=$($run.code)"
+            if (-not ($run.code -ne 0 -and $run.out.Contains('Ctrl+C'))) { Show-Output $run }
+            $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18755 -SkipOperator' @() @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) } 'GatewayAddRegister' $own
+            Check "add-register, our gateway answers 503 ${code}: refused as a running gateway; nothing changed, no call" ($run.code -ne 0 -and $run.out.Contains('Ctrl+C') -and $run.out.Contains('18752') -and $run.calls.Count -eq 0 -and (& $readOwnToml) -eq $ownBefore) "exit=$($run.code)"
+            $run = Invoke-Setup '' @() @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) } 'Status' $own
+            Check "status, our gateway answers 503 ${code}: says it runs and does not serve yet, exit 0" ($run.code -eq 0 -and $run.out.Contains('rehearsal-status.cmd')) "exit=$($run.code)"
+        }
+        finally { Stop-NotYetGateway $notYet }
+    }
     $held = Start-Holding @(18753)
     try { $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18753 -SkipOperator' @() @{} 'GatewayAddRegister' $own }
     finally { Stop-Holding $held }

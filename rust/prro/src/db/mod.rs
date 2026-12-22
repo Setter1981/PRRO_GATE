@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod invariant_scan;
+pub mod ledger_signal;
 pub mod migrations_undo;
 pub mod models;
 pub mod repositories;
