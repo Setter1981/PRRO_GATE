@@ -1477,6 +1477,10 @@ fn refusal_text(e: &AdminError) -> String {
              ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
              недоступне, зверніться до підтримки. Нічого не змінено."
             .to_string(),
+        AdminError::ResolutionRefusedOverSessionEnd { .. } => "Завершення офлайн-сесії не можна \
+             записати як не прийняте: його можна лише доставити. Натисніть «Передати ще раз». \
+             Нічого не змінено."
+            .to_string(),
         AdminError::AcceptedNotConfirmed {
             tax_service_last, ..
         } => format!(
@@ -1584,8 +1588,9 @@ fn retry_refusal_text(
     match refusal {
         R::NotADrainHold { .. } => {
             "Тут немає документа, який передають ще раз: офлайн-документа, на якому зупинилась \
-             передача, або онлайн-документа (чека, відкриття зміни, Z-звіту), відповідь на який \
-             загубилась. Щодо іншого утриманого документа ухвалюють рішення. Нічого не надіслано."
+             передача, або онлайн-документа (чека, відкриття зміни, Z-звіту, завершення \
+             офлайн-сесії), відповідь на який загубилась. Щодо іншого утриманого документа \
+             ухвалюють рішення. Нічого не надіслано."
                 .to_string()
         }
         R::NodeMode { .. } => "Каса не в стопі через утриманий документ (заблоковану касу \
@@ -1889,6 +1894,23 @@ mod tests {
             .exit_code(),
             "carried as every refused ruling is"
         );
+    }
+
+    /// A "not accepted" ruling on the held END of the session being delivered: the page says it is
+    /// settled only by its delivery and which button does that; the exit code of every refused
+    /// ruling (65).
+    #[test]
+    fn a_not_accepted_ruling_on_a_held_session_end_says_so_in_plain_words() {
+        let refused = AdminError::ResolutionRefusedOverSessionEnd {
+            fiscal_number: "4000000001".into(),
+            reason: "SESSION_END_ONLY_DELIVERED".into(),
+        };
+        assert_eq!(
+            refusal_text(&refused),
+            "Завершення офлайн-сесії не можна записати як не прийняте: його можна лише доставити. \
+             Натисніть «Передати ще раз». Нічого не змінено."
+        );
+        assert_eq!(refused.exit_code(), 65);
     }
 
     fn readopted(block_lifted: bool, dropped: i64) -> ActionOutcome {

@@ -674,7 +674,8 @@ pub enum ResendAuthority {
     /// bytes check as for an online document. For either, the minimum gap does not apply after a
     /// newest attempt that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}`
     /// evidence — the reservation's for the first send, the resend's own trace row for a resend):
-    /// it was never in flight.
+    /// it was never in flight. The held END of the session being delivered
+    /// (`held_resolution::is_held_session_end`) is the resolver's under the online rules.
     HeldResolver {
         max_wire_attempts: i64,
         min_gap_secs: i64,
@@ -684,8 +685,8 @@ pub enum ResendAuthority {
     /// held document's predecessor (for the register's first document: no check at all): a resting
     /// hold ([`RESTING_HOLD_FROM_WHERE`]) whose routing class is one that action sends again
     /// (`delivery_retry::class_sent_again`): OFFLINE origin, or an ONLINE `TransientRetry` hold of
-    /// one of the resolver's document types; not a hold boot restored, the bytes equal to the first
-    /// send's. For an offline document NO seed check (its
+    /// one of the resolver's document types or of the session's held END; not a hold boot restored,
+    /// the bytes equal to the first send's. For an offline document NO seed check (its
     /// predecessor is proven on the wire, by that `lastChk`); an online one keeps the resolver's.
     /// NO cap (every operator re-send is a person's recorded decision; the cap guards the automatic
     /// re-send) — the minimum gap since the newest attempt stays. `actor` — the operator (`None`:
@@ -822,9 +823,9 @@ pub enum ResendRefused {
         "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
     )]
     NotHeld,
-    /// Scope: the document type is not one the held resolver resolves (a `SHIFT_CLOSE`, the
-    /// session's END, … stay the operator's ruling) — under the operator's authority too, for an
-    /// online document.
+    /// Scope: the document type is not one the held resolver resolves (a `SHIFT_CLOSE`, a session's
+    /// END whose stop escalated a shift, … stay the operator's ruling) — under the operator's
+    /// authority too, for an online document.
     #[error("document type {doc_type} is not resent (operator-only)")]
     NotResendableType { doc_type: String },
     /// Scope (the resolver's authority): an offline-origin document that is NOT a drain hold
@@ -869,7 +870,9 @@ pub enum ResendRefused {
 ///      (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, [`ResendRefused::NotResendableType`]); online
 ///      origin ([`ResendRefused::OfflineOrigin`]); not a hold that boot restored around a lost
 ///      `node_state` row ([`ResendRefused::RestoredHold`]) — slice E2: a DRAIN HOLD
-///      (`held_resolution::is_drain_hold`) passes the first two whatever its type;
+///      (`held_resolution::is_drain_hold`) passes the first two whatever its type, and the held
+///      END of the session being delivered (`held_resolution::is_held_session_end`, online
+///      origin) passes the first, under either authority;
 ///   3. `envelope_hash` (of the envelope the caller rebuilt from the stored signed file) equals the
 ///      reservation's stored envelope hash ([`ResendRefused::BytesDiffer`]);
 ///   4. the node seed equals the document's `previous_hash` — the 4-pre check of the first send,
@@ -889,7 +892,8 @@ pub enum ResendRefused {
 /// Those are the held resolver's rules ([`ResendAuthority::HeldResolver`]). Under the
 /// operator's authority ([`ResendAuthority::Operator`], bd `PRRO_GATE-frt` part 3) steps 1–2 read:
 /// a resting hold of ANY routing class ([`RESTING_HOLD_FROM_WHERE`], [`ResendRefused::NotHeld`]),
-/// an online document only of the types of step 2 ([`ResendRefused::NotResendableType`]), its class
+/// an online document only of the types of step 2 or the session's held END
+/// ([`ResendRefused::NotResendableType`]), its class
 /// one the operator's action sends again (`delivery_retry::class_sent_again` — online only
 /// `TransientRetry`, [`ResendRefused::ClassNotRetried`]), not a hold boot restored; step 3 the same;
 /// step 4 for an online document only (an offline one's predecessor the `lastChk` proved); step 5
@@ -908,7 +912,7 @@ pub(crate) async fn authorize_resend(
 ) -> Result<ResendPermit, ResendRefused> {
     use crate::services::reconciliation::delivery_retry::class_sent_again;
     use crate::services::reconciliation::held_resolution::{
-        is_drain_hold, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
+        is_drain_hold, is_held_session_end, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
     };
     let hold = match authority {
         ResendAuthority::HeldResolver { .. } => HELD_TRANSIENT_HOLD_FROM_WHERE,
@@ -975,12 +979,20 @@ pub(crate) async fn authorize_resend(
             .map_err(ResendRefused::Db)?,
         ResendAuthority::Operator { .. } => false,
     };
+    // The held END of the session being delivered: sent again under either authority, by its own
+    // one definition (its type is not one of `AUTO_RESOLVABLE_DOC_TYPES`).
+    let held_end = is_held_session_end(tx, reservation_id)
+        .await
+        .map_err(ResendRefused::Db)?;
 
     match authority {
         ResendAuthority::HeldResolver { .. } => {
             // E2: a drain hold is the resolver's whatever its type; any other hold only of the
-            // resolver's types and of ONLINE origin (E1a, unchanged).
-            if !drain_hold && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+            // resolver's types (or the session's held END) and of ONLINE origin (E1a, unchanged).
+            if !drain_hold
+                && !held_end
+                && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str())
+            {
                 return Err(ResendRefused::NotResendableType { doc_type });
             }
             if offline_fiscal_no.is_some() && !drain_hold {
@@ -990,7 +1002,7 @@ pub(crate) async fn authorize_resend(
         ResendAuthority::Operator { .. } => {
             // An online document: only the holds the resolver's own resend arm may take.
             let online = offline_fiscal_no.is_none();
-            if online && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+            if online && !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
                 return Err(ResendRefused::NotResendableType { doc_type });
             }
             if !class_sent_again(online, routing_class.as_deref()) {

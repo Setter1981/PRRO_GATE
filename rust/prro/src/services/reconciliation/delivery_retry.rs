@@ -15,8 +15,11 @@
 //! An ONLINE document held after a lost answer / `-3` is taken too: one the automatic resolver's
 //! own resend arm may take (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES` — a sale, a return,
 //! service cash in or out, a cash advance, a shift open, a Z report; class `TransientRetry`), which
-//! after its three attempts only asks. NOT an online `SHIFT_CLOSE`, nor the session's END: those
-//! have their ruling. The same steps and the same door; what differs is said at each step.
+//! after its three attempts only asks. So is the held END of the offline session being delivered
+//! (`held_resolution::is_held_session_end`, the resolver's own definition; for a session's END this
+//! action and an `Accepted` ruling are the only ones — "not accepted" is refused). NOT an online
+//! `SHIFT_CLOSE`, nor an END whose stop escalated a shift: those have their ruling. The same steps
+//! and the same door; what differs is said at each step.
 //!
 //! One implementation ([`retry_delivery`]) behind two entrances through the service's action runner
 //! (`operator_actions::ActionRunner`, which carries the register's tax-service client):
@@ -30,7 +33,7 @@
 //!   (`DRAINING`, or `OPEN` after an interrupted drain —
 //!   `held_resolution::DRAIN_HOLD_SESSION_STATES`, bd `PRRO_GATE-e69` step 3; the action runner
 //!   restores the classic stop first on an interrupted register), or an ONLINE one of the
-//!   resolver's types (the session's END and an online `SHIFT_CLOSE` are refused here); T2
+//!   resolver's types or the session's held END (an online `SHIFT_CLOSE` is refused here); T2
 //!   `NODE_MODE` — the node is `STOP_MODE` (a `BLOCKED` register has `recheck-tip`); T3
 //!   `CLASS_NOT_RETRIED` — the hold's routing class is one sent again ([`class_sent_again`]: one of
 //!   [`RETRIED_CLASSES`]; online — `TransientRetry` only); T4 `RESTORED_HOLD` — not a hold boot
@@ -60,8 +63,9 @@
 //! their states before the stop and the drain's next tick carries on. For an online document —
 //! the convergence to `ACK` under the same lease, before the register trades again
 //! (`held_resolution::converge_after_accept_for_reservation`, run by the action runner, which has
-//! the register's signing context); nothing to resume. Part 2's question is not asked: the id is
-//! the tax service's own.
+//! the register's signing context); nothing to resume. A session's END rests `SENT` there, the
+//! register `GOING_ONLINE`: the drain's next tick finalizes over it, and the convergence takes it to
+//! `ACK` after that. Part 2's question is not asked: the id is the tax service's own.
 //!
 //! Nothing in the drain changes; no document-state edge is added; no reservation is minted
 //! (migration 035's call-once index stays whole); the chain seed, the lnd, the bytes, the session
@@ -219,8 +223,8 @@ impl RetryRefused {
         match self {
             Self::NotADrainHold { why } => format!(
                 "{why} — this action sends again only an offline document the drain holds for a \
-                 ruling, or an online sale, return, service cash, cash advance, shift open or Z \
-                 report held after a lost answer; nothing was sent"
+                 ruling, or an online sale, return, service cash, cash advance, shift open, Z \
+                 report or offline session's END held after a lost answer; nothing was sent"
             ),
             Self::NodeMode { mode } => format!(
                 "the register is {mode}, not STOP_MODE — a BLOCKED register has recheck-tip; nothing \
@@ -435,9 +439,13 @@ pub async fn check(
     };
     let online = !offline;
     if online {
-        // …an ONLINE document of the kinds the resolver's own resend arm takes (the one
-        // definition; the session's END and a `SHIFT_CLOSE` are not)…
-        if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        // …an ONLINE document the resolver's own resend arm takes, by its two definitions: one of
+        // its types (a `SHIFT_CLOSE` is not), or the held END of the session being delivered…
+        let held_end = match <ReservationId>::try_from(reservation.as_slice()) {
+            Ok(id) => held_resolution::is_held_session_end(conn, id).await?,
+            Err(_) => false,
+        };
+        if !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
             return not_a_hold(format!(
                 "the held document (lnd {lnd}, {doc_type}) was issued online, and a document of \
                  this type issued online is not sent again: rule it (resolve-operator-pending)"

@@ -16,6 +16,7 @@
 | The link dropped in the middle of the drain (a lost answer, a send that never left) | nothing at first — the service heals it by itself once the link is back: it asks the tax service, accepts the document if the tax service has it, else sends the same document again (at most three attempts in all); the drain then carries on (§3.5) |
 | The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got, after the service's own three attempts) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
 | An ONLINE sale, return, service cash, cash advance, shift open or Z report is held after a lost answer and the service's own three attempts are spent (the register `STOP_MODE`, no offline session) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked; accepted, the register works on (§3.5). An online `SHIFT_CLOSE` is not sent again — its ruling |
+| The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -204,6 +205,17 @@ carries on by itself, the END is sent, the session closes, the register is back 
 for every document of the backlog: the session's BEGIN, a sale, a return, service cash, a shift
 opened or closed offline. No one needs to press anything.
 
+**The session's END is healed the same way.** It is the last document of the delivery; its answer
+lost (or the END never sent), the register is `STOP_MODE` over it, no shift is touched and no
+CRITICAL row is written. The service asks, accepts the END the tax service has, or sends the same END
+again; the next drain tick then closes the session and the register is back `ONLINE`. One
+difference: while the tax service cannot be asked the register stays STOPPED — it does not go back
+to selling offline over a held END — until the tax service answers. A person may rule it `accepted`
+with the tax service's number, or press «Передати ще раз»; `not-accepted` is refused
+(`SESSION_END_ONLY_DELIVERED`, exit 65): a session has one END, and only its delivery closes it. A
+REFUSED END (the tax service answered with a code) still stops the register with its shifts in manual
+reconciliation and needs a ruling.
+
 **While the tax service cannot be asked, the register sells offline** (bd `PRRO_GATE-e69` step 3):
 the link drops in the middle of the drain and stays down. Instead of a register refusing every sale
 until the link is back, the service's loops interrupt the drain: the register goes back to `OFFLINE`,
@@ -235,8 +247,7 @@ operator's own drain and `check-held` never interrupt.
 itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
 not use — another number than the document's): the service sends nothing on such a register; after
 the service's three attempts a lost document waits for «Передати ще раз»; a hold around which the
-register's state was rebuilt at the start (NC-03), and the session's END held, wait for their
-rulings. Then first look in the taxpayer's cabinet: does the tax service hold the
+register's state was rebuilt at the start (NC-03) waits for its ruling. Then first look in the taxpayer's cabinet: does the tax service hold the
 document?
 
 | What you see | What to press |
@@ -256,8 +267,8 @@ service heals it the same way: it asks, accepts the document if the tax service 
 the same document again, at most three attempts in all; after them it only asks. Then «Передати ще
 раз» sends it once more, as below — for a sale, a return, service cash in or out, a cash advance, a
 shift open (`SHIFT_OPEN`) and a Z report (`Z_REPORT`): accepted, the shift opens / closes with it.
-An online `SHIFT_CLOSE` and the offline session's END are NOT sent again:
-`resolve-operator-pending`.
+An online `SHIFT_CLOSE` is NOT sent again: `resolve-operator-pending`. The offline session's END (an
+online document too) IS, while its session is being delivered (above).
 
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
 latest document first. Already ours — the document is recorded as accepted with the tax service's
@@ -278,7 +289,7 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 
 | Code | Meaning | Action |
 |---|---|---|
-| `DELIVERY_RETRY_NOT_A_DRAIN_HOLD` | nothing this action sends again is held: neither an offline document of the session being delivered nor an online sale, return, service cash, cash advance, shift open or Z report (an online `SHIFT_CLOSE`, the session's END, nothing held) | its own ruling (`resolve-operator-pending`, `check-held`) |
+| `DELIVERY_RETRY_NOT_A_DRAIN_HOLD` | nothing this action sends again is held: neither an offline document of the session being delivered nor an online sale, return, service cash, cash advance, shift open or Z report, nor the offline session's END (an online `SHIFT_CLOSE`, an END whose stop put a shift in manual reconciliation, nothing held) | its own ruling (`resolve-operator-pending`, `check-held`) |
 | `DELIVERY_RETRY_NODE_MODE` | the register is not `STOP_MODE` (`BLOCKED`: `recheck-tip`) | lift the block |
 | `DELIVERY_RETRY_CLASS_NOT_RETRIED` | the outcome is the chain mismatch (`mac-reseed`) or an answer that cannot be read (`check-held`, then a ruling); for an online document — anything but a lost answer or `-3` | that ruling |
 | `DELIVERY_RETRY_RESTORED_HOLD` | the register's state was rebuilt at the start around this hold | escalate (support) |

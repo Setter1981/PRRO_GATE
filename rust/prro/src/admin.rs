@@ -369,6 +369,20 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resolve-operator-pending --resolution not-accepted` on the held END of the offline session
+    /// being delivered: an END is settled only by its delivery
+    /// (`OperatorCompletionError::NotAcceptedOverSessionEnd`). Carried as
+    /// [`AdminError::ResolutionRefused`] is; its own variant only so the admin page can say it in
+    /// plain words.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {reason} \
+         (nothing was mutated)"
+    )]
+    ResolutionRefusedOverSessionEnd {
+        fiscal_number: String,
+        reason: String,
+    },
+
     /// `resolve-operator-pending --resolution accepted` on the held document of an offline
     /// drain's stop: the tax service, asked the drain replay's own question before the ruling is
     /// stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
@@ -564,6 +578,7 @@ impl AdminError {
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
             | AdminError::ResolutionRefusedAcrossShifts { .. }
+            | AdminError::ResolutionRefusedOverSessionEnd { .. }
             | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
@@ -1234,6 +1249,12 @@ pub async fn resolve_operator_pending_by(
         }
         Ok(oce @ OperatorCompletionError::NotAcceptedOfflineAcrossShifts { .. }) => {
             AdminError::ResolutionRefusedAcrossShifts {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
+        }
+        Ok(oce @ OperatorCompletionError::NotAcceptedOverSessionEnd) => {
+            AdminError::ResolutionRefusedOverSessionEnd {
                 fiscal_number: fn_for_err.clone(),
                 reason: oce.to_string(),
             }

@@ -37,7 +37,7 @@
 //! here unchanged. (The names `ShiftFamilyNotSupported` / `OfflineCohortCleanupRequired` this
 //! paragraph used to cite are gone from `CompletionError` — corrected under bd PRRO_GATE-k3y.)
 
-use super::held_resolution::resolution_severity;
+use super::held_resolution::{is_held_session_end, resolution_severity};
 use crate::db::models::enums::{DocType, ShiftState};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{
@@ -97,6 +97,17 @@ pub enum OperatorCompletionError {
          not built across a shift boundary; contact support"
     )]
     NotAcceptedOfflineAcrossShifts { detached: usize },
+    /// A `NotAccepted` ruling on the held END of the offline session being delivered
+    /// (`held_resolution::is_held_session_end`). A session has ONE END (its request id is unique) and
+    /// only its delivery closes the session: a rejected one would leave the register `DRAINING` for
+    /// good. Its bytes do not go stale — «Передати ще раз» delivers it. Refused before anything is
+    /// written; `Accepted` is not restricted.
+    #[error(
+        "SESSION_END_ONLY_DELIVERED: the held document is the END of the offline session being \
+         delivered; a session has one END and only its delivery closes the session, so it is never \
+         ruled not accepted — send it again (retry-delivery, «Передати ще раз»)"
+    )]
+    NotAcceptedOverSessionEnd,
     /// The repository core refused (stale authority / hold / offline gap-4b boundary / …).
     #[error(transparent)]
     Completion(#[from] delivery_reservation::CompletionError),
@@ -160,6 +171,16 @@ pub async fn complete_operator_resolution_as(
                 detached: detached.len(),
             });
         }
+    }
+
+    // 1a'. No `NotAccepted` of the held END of the session being delivered: only its delivery
+    //      closes the session, and there is no second END. `Accepted` is not restricted.
+    if matches!(resolution, OperatorResolution::NotAccepted)
+        && is_held_session_end(tx, reservation_id)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+    {
+        return Err(OperatorCompletionError::NotAcceptedOverSessionEnd);
     }
 
     // 1b. Slice E1a — no "not accepted" while a RESEND may still be in flight. Only a transient
