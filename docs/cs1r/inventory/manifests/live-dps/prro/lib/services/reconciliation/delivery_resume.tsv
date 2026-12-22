@@ -1,2 +1,3 @@
 live-dps	prro	prro	services::reconciliation::delivery_resume::tests::every_refusal_says_what_stops_the_resume	false
+live-dps	prro	prro	services::reconciliation::delivery_resume::tests::the_cancelled_document_refusal_names_the_way_out	false
 live-dps	prro	prro	services::reconciliation::delivery_resume::tests::the_report_line_names_every_shift	false
