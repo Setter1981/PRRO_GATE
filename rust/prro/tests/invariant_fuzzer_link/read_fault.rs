@@ -56,6 +56,10 @@ pub enum FaultKind {
     Lag(usize),
     /// `lastChk` only, NOT OBSERVED: OK, an empty id and empty signed data.
     EmptyAnswer,
+    /// NOT a kind of the lane (never generated, not in [`KINDS`]): the `Err(NotFound)` test doubles
+    /// give for "no document" and production's client never does. For the directed comparison of
+    /// the two shapes only.
+    NotFoundOfTheDoubles,
 }
 
 /// Every kind, in the order of the tables.
@@ -79,7 +83,10 @@ impl FaultKind {
     /// Seen in life or an ordinary fault of a network service: a red under it is a defect. The
     /// others are plausible only: a red under them is a finding.
     pub fn ordinary(self) -> bool {
-        !matches!(self, FaultKind::Lag(_) | FaultKind::EmptyAnswer)
+        !matches!(
+            self,
+            FaultKind::Lag(_) | FaultKind::EmptyAnswer | FaultKind::NotFoundOfTheDoubles
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -93,6 +100,7 @@ impl FaultKind {
             FaultKind::Lag(1) => "Lag(1)",
             FaultKind::Lag(_) => "Lag(2)",
             FaultKind::EmptyAnswer => "EmptyAnswer",
+            FaultKind::NotFoundOfTheDoubles => "Err(NotFound)",
         }
     }
 
@@ -109,7 +117,10 @@ impl FaultKind {
             ) => true,
             (FaultKind::StatusSaysOffline, CallKind::Status) => !session_open,
             (
-                FaultKind::Unopenable | FaultKind::Lag(_) | FaultKind::EmptyAnswer,
+                FaultKind::Unopenable
+                | FaultKind::Lag(_)
+                | FaultKind::EmptyAnswer
+                | FaultKind::NotFoundOfTheDoubles,
                 CallKind::LastChk,
             ) => latest.is_some(),
             _ => false,
@@ -169,6 +180,7 @@ pub fn last_chk_under(
         ),
         FaultKind::Lag(k) => truthful(ago(k).as_ref()),
         FaultKind::EmptyAnswer => decoded(1, "", Vec::new()),
+        FaultKind::NotFoundOfTheDoubles => Err(DpsError::NotFound),
         FaultKind::StatusSaysOffline => truthful(latest),
     }
 }
@@ -185,7 +197,10 @@ pub fn status_under(kind: FaultKind, truth: StatusSnapshot) -> Result<StatusSnap
             online: false,
             ..truth
         }),
-        FaultKind::Unopenable | FaultKind::Lag(_) | FaultKind::EmptyAnswer => Ok(truth),
+        FaultKind::Unopenable
+        | FaultKind::Lag(_)
+        | FaultKind::EmptyAnswer
+        | FaultKind::NotFoundOfTheDoubles => Ok(truth),
     }
 }
 
