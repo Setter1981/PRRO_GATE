@@ -181,6 +181,79 @@ async fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
     );
 }
 
+/// `harness_link_multi_fn` at 2400 cases: a shift open asked with the link down over a shift
+/// already open is refused, yet the register is offline by then and its session's BEGIN was issued
+/// before the refusal. The register has a document to deliver: a link that comes back and breaks at
+/// that BEGIN's send stops it as any held drain does, and it sells again within [`lane::K`] rounds.
+#[tokio::test]
+async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Silent);
+    let a = lane
+        .pos(0, "SHIFT_OPEN", "open-again", NO_GOODS)
+        .await
+        .expect("no kill");
+    assert_eq!(a.code, "SHIFT_ALREADY_OPEN", "{a:?}");
+    let docs: Vec<String> = ledger(lane.db(), &fn_id)
+        .await
+        .into_iter()
+        .map(|d| format!("{}:{}", d.doc_type, d.state))
+        .collect();
+    assert_eq!(
+        docs,
+        ["SHIFT_OPEN:ACK", "OFFLINE_SESSION_BEGIN:OFFLINE_LOCAL_ACK"]
+    );
+
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        lane.link.drop_at(2, false);
+        assert!(lane.ticks(4).await);
+        seen.push(describe(&lane, &fn_id).await);
+    }
+    let mut waited = 0;
+    loop {
+        let a = lane
+            .pos(0, "SELL", &format!("sale-{waited}"), CASH_SALE)
+            .await
+            .expect("no kill");
+        seen.push(format!("{waited} rounds: {} {}", a.status, a.code));
+        if a.done() || waited > lane::K {
+            break;
+        }
+        assert!(lane.ticks(1).await);
+        waited += 1;
+    }
+    eprintln!("TRACE {}", seen.join("\nTRACE "));
+    assert!(waited <= lane::K, "\nTRACE {}", seen.join("\nTRACE "));
+    clean(&lane, "selling again").await;
+}
+
+/// The same through the lane: its witness must know the BEGIN a refused shift open left.
+#[test]
+fn witness_a_refused_shift_open_leaves_something_in_delivery() {
+    use lane::{Kind, Op};
+    let drop = Op::DropAt { n: 2, took: false };
+    lane::run_case(
+        1,
+        &[
+            Op::LinkDown(lane::Down::Silent),
+            Op::ShiftOpen { reg: 0 },
+            drop.clone(),
+            Op::Ticks(4),
+            drop.clone(),
+            Op::Ticks(4),
+            drop,
+            Op::Ticks(4),
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+        ],
+    );
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;
