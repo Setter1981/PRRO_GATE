@@ -6,7 +6,9 @@
 //! [`SOON_AFTER`]) once the journal signals a new "our defect" problem; and at once when a
 //! register's node mode differs from the one last reported — at least [`MODE_CHANGE_GAP`] after
 //! the report before it, so what changed inside the gap goes, in its last state, when the gap
-//! passes. The queue is sent
+//! passes. The collector may ask for reports more often for a while ([`Faster`]): that is the
+//! only thing its answer changes here, and only the report's own interval — not the pulse, not
+//! the queue's retries, not [`MODE_CHANGE_GAP`]. The queue is sent
 //! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
 //! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A report the collector answers with a 4xx other
 //! than 408 / 429 — it refuses THAT report — [`REFUSALS_TO_SET_ASIDE`] times is set aside
@@ -16,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use prro_telemetry_contract as c;
@@ -54,6 +56,32 @@ pub fn refuses_the_report(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
+/// The collector's faster pace ([`c::ReportFaster`]) as this process holds it — in memory only:
+/// a restart forgets it, and the next answer gives it again while it lasts.
+///
+/// With [`MODE_CHANGE_GAP`]: a paced report and one for a node-mode change are both counted from
+/// the last report of any kind. So a change goes with the next paced report or when the gap
+/// passes, whichever is sooner, and neither brings two reports closer than the shorter of the
+/// two — never under [`c::FASTEST_REPORT_S`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Faster {
+    every_s: u32,
+    /// By the monotonic clock: a change of the PC's time neither ends the pace nor prolongs it.
+    until: Instant,
+}
+
+impl Faster {
+    /// What an answer of the collector leaves in force: its wish, clamped — or nothing, when it
+    /// has none, or asks for no more than the configured interval gives.
+    fn from_answer(answer: Option<&c::Advice>, configured_s: u64, now: Instant) -> Option<Self> {
+        let wish = answer?.report_faster?;
+        (wish.for_s > 0 && u64::from(wish.every_s) < configured_s).then(|| Self {
+            every_s: wish.every_s.max(c::FASTEST_REPORT_S),
+            until: now + Duration::from_secs(u64::from(wish.for_s.min(c::LONGEST_FASTER_S))),
+        })
+    }
+}
+
 /// What one tick did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Did {
@@ -83,6 +111,8 @@ pub struct Runner {
     /// The report at the head of the queue (its seq) and how many times the collector has
     /// refused it (see [`refuses_the_report`]).
     head_refused: Option<(u64, u32)>,
+    faster: Option<Faster>,
+    monotonic: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl Runner {
@@ -101,7 +131,15 @@ impl Runner {
             backoff: BACKOFF_START,
             ticked: false,
             head_refused: None,
+            faster: None,
+            monotonic: Arc::new(Instant::now),
         }
+    }
+
+    /// Judge how long a faster pace lasts by this clock (tests move it by hand).
+    pub fn with_monotonic(mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        self.monotonic = clock;
+        self
     }
 
     pub fn with_clock_check(mut self, check: ClockCheck) -> Self {
@@ -135,6 +173,7 @@ impl Runner {
             // Consent off: nothing leaves, nothing waits to leave.
             queue::purge(&self.handle.queue_dir, None);
             self.soon_from = None;
+            self.faster = None;
             return Ok(did);
         }
         // When consent was switched on, as this loop sees it: already on at this process's
@@ -147,7 +186,7 @@ impl Runner {
         };
         store::meta_init(&self.pool, super::META_CONSENT_ON_AT, &rfc3339(on_at)).await?;
         let (install_id, secret) = super::install_identity(&self.pool).await?;
-        let cfg = &self.handle.cfg;
+        let cfg = self.handle.cfg.clone();
 
         // The pulse.
         let pulse_every = chrono::Duration::seconds(cfg.clamped_pulse_seconds() as i64);
@@ -182,15 +221,30 @@ impl Runner {
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
-                if let Sent::Delivered(Some(advice)) = &sent {
-                    self.keep_advice(advice).await;
+                if let Sent::Delivered(advice) = &sent {
+                    self.answered(advice.as_ref()).await;
                 }
                 did.pulse = Some(sent);
             }
         }
 
-        // The report.
-        let every = chrono::Duration::seconds(cfg.clamped_interval_seconds() as i64);
+        // The report: at the collector's faster pace while it lasts, else at our own interval.
+        let mono = (self.monotonic)();
+        if self.faster.is_some_and(|f| mono >= f.until) {
+            self.faster = None;
+            tracing::info!(target: "prro::telemetry", "the faster report pace has run out");
+        }
+        let every_s = self.faster.map_or_else(
+            || u32::try_from(cfg.clamped_interval_seconds()).unwrap_or(u32::MAX),
+            |f| f.every_s,
+        );
+        let pace = c::ReportPace {
+            every_s,
+            left_s: self
+                .faster
+                .map(|f| u32::try_from((f.until - mono).as_secs()).unwrap_or(u32::MAX)),
+        };
+        let every = chrono::Duration::seconds(i64::from(every_s));
         let soon = self
             .soon_from
             .is_some_and(|t| now - t >= chrono::Duration::from_std(SOON_AFTER).unwrap_or_default());
@@ -207,7 +261,7 @@ impl Runner {
                 now - t >= chrono::Duration::from_std(MODE_CHANGE_GAP).unwrap_or_default()
             });
         if self.last_report.is_none_or(|t| now - t >= every) || soon || mode_changed {
-            let built = build::build(
+            let built = build::build_at_pace(
                 &self.pool,
                 build::Inputs {
                     handle: &self.handle,
@@ -216,6 +270,7 @@ impl Runner {
                     refusals_before: &self.refusals_before,
                     clock: self.clock_check.as_ref().map(ClockCheck::status),
                 },
+                Some(pace),
             )
             .await?;
             let dropped = queue::push(
@@ -277,9 +332,7 @@ impl Runner {
                 match send::post(&target, body, true).await {
                     Sent::Delivered(advice) => {
                         queue::delivered(&self.handle.queue_dir, &item)?;
-                        if let Some(a) = advice {
-                            self.keep_advice(&a).await;
-                        }
+                        self.answered(advice.as_ref()).await;
                         did.delivered += 1;
                         self.head_refused = None;
                         self.backoff = BACKOFF_START;
@@ -378,8 +431,32 @@ impl Runner {
             .unwrap_or(Some(Sent::Failed("timed out".to_string())))
     }
 
+    /// The collector took a report or a pulse: what its answer (if any) changes. The report pace
+    /// is always what the newest answer says — none ends a faster one.
+    async fn answered(&mut self, answer: Option<&c::Advice>) {
+        let configured_s = self.handle.cfg.clamped_interval_seconds();
+        let faster = Faster::from_answer(answer, configured_s, (self.monotonic)());
+        match (self.faster, faster) {
+            (was, Some(f)) if was.is_none_or(|w| w.every_s != f.every_s) => tracing::info!(
+                target: "prro::telemetry",
+                every_s = f.every_s,
+                "the collector asked for more frequent reports"
+            ),
+            (Some(_), None) => tracing::info!(
+                target: "prro::telemetry",
+                "the collector ended the faster report pace"
+            ),
+            _ => {}
+        }
+        self.faster = faster;
+        if let Some(a) = answer.filter(|a| a.latest_version.is_some() || a.notice.is_some()) {
+            self.keep_advice(a).await;
+        }
+    }
+
     async fn keep_advice(&self, advice: &c::Advice) {
         let shown = c::Advice {
+            report_faster: None,
             latest_version: advice
                 .latest_version
                 .as_ref()

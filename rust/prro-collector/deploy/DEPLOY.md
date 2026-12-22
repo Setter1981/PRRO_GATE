@@ -1,8 +1,9 @@
 # Deploying prro-collector beside an existing site
 
 One binary, one config, one SQLite file. It listens on loopback; the site's web server forwards
-one sub-path (or one host name) to it over TLS. It only observes: its answer to a gateway is the
-`[advice]` from the config, nothing else.
+one sub-path (or one host name) to it over TLS. It observes: its answer to a gateway is the
+`[advice]` from the config, which the gateway only shows, and — where it was asked for (section 6)
+— a wish for more frequent reports for a while. Nothing else.
 
 ## 1. Install
 
@@ -150,6 +151,9 @@ Going back to an older binary after a migration has run: it refuses the newer da
   a report does not carry never erases a known one, and a late report only fills in what is not
   known. NULL — not known. Shown on the PC's page («Офлайн-сесії»), exported whole, kept for
   `[retention] events_days` after its last report. Additive; empty until a gateway sends them.
+- `0013_report_pace` — `report_pace`: the more frequent reports asked of an installation (every
+  N seconds, until when); on `installations`: `pace_every_s` / `pace_left_s`, the pace its newest
+  report says it was made under (NULL from an older gateway). Additive.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
@@ -218,6 +222,23 @@ prro-collector set-label --config … --install-id <id> --clear
 prro-collector set-chain --config … --tax-number 12345678 --name "Кавова мережа"
 prro-collector set-chain --config … --tax-number 12345678 --clear
 ```
+
+**More frequent reports for a while** (`<id>` is the full id; the PC's page has the same form):
+
+```sh
+prro-collector set-pace   --config … --install-id <id> --every 30 --for 2h
+prro-collector set-pace   --config … --all --every 60 --for 30m     # every installation known now
+prro-collector clear-pace --config … --install-id <id>              # or --all
+```
+
+The wish goes with every answer to that PC — to its reports and to its pulses — with the seconds
+left, so the PC takes it up within its pulse period (5 minutes by default) and ends it by itself;
+cancelled, it is back at its own interval after the next answer. A gateway takes no less than 30 s
+and no more than 24 h at a time, and one older than this ignores it: «За останнім звітом» on the
+PC's page says which interval its newest report was made under. The cost: at 30 s a PC sends 2 880
+reports a day instead of 96 — by the figures of section 4 about 9 MB of traffic and 7.5 MB of
+database a day per PC, the raw reports kept `[retention] raw_reports_days` or until `db_max_bytes`
+evicts the oldest ones of ALL the PCs.
 
 ## 7. The overview and the days
 

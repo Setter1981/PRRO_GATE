@@ -428,6 +428,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
         user_reports: vec![],
         // A gateway from before the offline sessions.
         offline_sessions: vec![],
+        // A gateway from before the pace was said.
+        pace: None,
     }
 }
 

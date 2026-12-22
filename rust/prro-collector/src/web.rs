@@ -32,6 +32,7 @@ pub fn routes(base: &str) -> Router<Shared> {
             &p("/install/:id"),
             get(installation).post(installation_save),
         )
+        .route(&p("/install/:id/pace"), post(pace_save))
         .route(&p("/problems"), get(problems))
         .route(&p("/problem/:fp"), get(problem).post(problem_save))
         .route(&p("/crashes"), get(crashes))
@@ -584,6 +585,7 @@ async fn installation_body(
         opt(&s(&i, 10)),
         opt(&s(&i, 11)),
     ));
+    b.push_str(&crate::pace::block(st, id, csrf).await?);
 
     let regs = sqlx::query(
         "SELECT r.ordinal, r.fiscal_number, r.mode, r.node_mode, r.shift_state, \
@@ -1152,6 +1154,59 @@ async fn installation_save(
     .execute(&st.pool)
     .await;
     match r {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PaceForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    every: String,
+    #[serde(default, rename = "for")]
+    lasts: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Ask the installation for more frequent reports for a while, or take that back (as
+/// `prro-collector set-pace` / `clear-pace`).
+async fn pace_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<PaceForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "clear" => crate::pace::clear(&st.pool, Some(&id)).await,
+        "set" => {
+            let (Ok(every_s), Ok(for_s)) = (
+                crate::pace::parse_every(&f.every),
+                crate::pace::parse_for(&f.lasts),
+            ) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "секунди (від 30) і час: 30m, 2h, до 24h",
+                )
+                    .into_response();
+            };
+            crate::pace::set(&st.pool, Some(&id), every_s, for_s, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
         Ok(_) => {
             Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
         }

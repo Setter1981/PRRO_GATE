@@ -383,7 +383,7 @@ pub async fn apply_arrived_report(
         sqlx::query(
             "UPDATE installations SET current_version = ?, current_build = ?, build_target = ?, \
              consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ?, \
-             latest_report_at = ? WHERE install_id = ?",
+             latest_report_at = ?, pace_every_s = ?, pace_left_s = ? WHERE install_id = ?",
         )
         .bind(version)
         .bind(r.gateway.build.as_deref().map(|b| truncate(b, 64)))
@@ -393,6 +393,8 @@ pub async fn apply_arrived_report(
         .bind(serde_json::to_string(&r.process).unwrap_or_default())
         .bind(r.pc_clock.as_ref().map(|c| c.skew_ms))
         .bind(&now_s)
+        .bind(r.pace.map(|p| i64::from(p.every_s)))
+        .bind(r.pace.and_then(|p| p.left_s).map(i64::from))
         .bind(id)
         .execute(&mut *conn)
         .await?;

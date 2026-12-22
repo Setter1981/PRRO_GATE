@@ -7,7 +7,7 @@
 //! a repeat (200, nothing written — a report numbered not above the last accepted one whose
 //! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
 //! the installation's daily quota (429) → one transaction. The answer to a gateway is only
-//! ever the configured [`Advice`]. A refused report is logged with its reason, its number and
+//! ever an [`Advice`] ([`answer`]). A refused report is logged with its reason, its number and
 //! the install id's first 8 characters.
 
 use std::net::SocketAddr;
@@ -115,11 +115,21 @@ fn internal(e: impl std::fmt::Display) -> Refuse {
     Refuse::Internal
 }
 
-/// The only body a gateway ever gets from us.
-pub fn advice(st: &AppState) -> Advice {
+/// The only body a gateway ever gets from us — to a report, a repeated one included, and to a
+/// pulse: the configured advice, and the more frequent reports asked of this installation while
+/// they last. A wish that cannot be read is left out: what arrived is stored, and the next
+/// answer carries it again.
+async fn answer(st: &AppState, install_id: &str) -> Advice {
+    let report_faster = crate::pace::wish(&st.pool, install_id, st.now())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the report pace cannot be read");
+            None
+        });
     Advice {
         latest_version: st.cfg.advice.latest_version.clone(),
         notice: st.cfg.advice.notice.clone(),
+        report_faster,
     }
 }
 
@@ -137,7 +147,7 @@ pub async fn pulse(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Pulse, &mut known).await {
-        Ok(()) => Json(advice(&st)).into_response(),
+        Ok(id) => Json(answer(&st, &id).await).into_response(),
         Err(r) => r.into_response(),
     }
 }
@@ -150,7 +160,7 @@ pub async fn report(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Report, &mut known).await {
-        Ok(()) => Json(advice(&st)).into_response(),
+        Ok(id) => Json(answer(&st, &id).await).into_response(),
         Err(r) => {
             log_refused_report(&r, &known);
             r.into_response()
@@ -174,6 +184,7 @@ fn schema_ok(v: u32) -> bool {
     v == SCHEMA_VERSION || (SCHEMA_VERSION > 1 && v == SCHEMA_VERSION - 1)
 }
 
+/// Take a pulse or a report in; the (authenticated) installation it came from.
 async fn handle(
     st: &AppState,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -181,7 +192,7 @@ async fn handle(
     body: Body,
     kind: Kind,
     known: &mut Known,
-) -> Result<(), Refuse> {
+) -> Result<String, Refuse> {
     let l = &st.cfg.limits;
     if !ip_allowed(st, client_ip(st, peer.map(|c| c.0), headers)) {
         return Err(Refuse::TooMany);
@@ -274,7 +285,7 @@ async fn handle(
                 seen,
             );
             if arrival == store::Arrival::Repeat {
-                return Ok(()); // a repeat: delivered before, nothing to write
+                return Ok(install_id); // a repeat: delivered before, nothing to write
             }
         }
     }
@@ -304,7 +315,7 @@ async fn handle(
         }
     }
     tx.commit().await.map_err(internal)?;
-    Ok(())
+    Ok(install_id)
 }
 
 enum Parsed {

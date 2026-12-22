@@ -11,8 +11,8 @@
 //!   once, with its random id ([`Report::install_id`]); the collector trusts on first use
 //!   (binds the secret to the id the first time it sees it). The secret is never in a body.
 //!   `User-Agent: prro-gateway/<version>`. Redirects are not followed.
-//! * Answer: any `2xx` — delivered (the body is not read beyond a small cap and is ignored);
-//!   anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
+//! * Answer: any `2xx` — delivered (the body, read up to a small cap, is an [`Advice`] or
+//!   ignored); anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
 //!   answered with a 4xx other than 408 / 429 three times is set aside on the PC (never sent
 //!   again; counted in [`Process::telemetry_set_aside`]) and the next one goes on — the
 //!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
@@ -95,6 +95,21 @@ pub struct Report {
     /// from older senders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_sessions: Vec<OfflineSessionTiming>,
+    /// How often this gateway was making reports when it made this one — what it does, not what
+    /// the collector asked for ([`Advice::report_faster`]). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<ReportPace>,
+}
+
+/// The pace a report was made under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPace {
+    /// The interval between reports in force, seconds.
+    pub every_s: u32,
+    /// The collector's faster pace: how long it still lasts, seconds. Absent — the gateway's own
+    /// configured interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_s: Option<u32>,
 }
 
 /// One offline session of a register: when each stage of the outage began and ended, as the
@@ -182,8 +197,9 @@ pub struct UserReport {
 }
 
 /// The collector's optional answer body to a report or a pulse (small; read up to a cap;
-/// unknown fields ignored). ADVISORY ONLY: the gateway shows it on the admin overview and
-/// does nothing else with it — there are no remote commands.
+/// unknown fields ignored). `latest_version` and `notice` are ADVISORY: the gateway shows them on
+/// the admin overview and does nothing else with them. `report_faster` is the one thing it acts
+/// on, and all it can change is how often the gateway makes its reports, for a while.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advice {
@@ -191,7 +207,28 @@ pub struct Advice {
     pub latest_version: Option<String>,
     #[serde(default)]
     pub notice: Option<String>,
+    /// Make reports more often for a while. Absent — at the gateway's own interval: an answer
+    /// without it ends a faster pace at once. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_faster: Option<ReportFaster>,
 }
+
+/// The collector's wish for more frequent reports. The gateway keeps `every_s` between
+/// [`FASTEST_REPORT_S`] and its configured interval and `for_s` within [`LONGEST_FASTER_S`],
+/// holds the wish in memory only and returns to its own interval by itself when it runs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportFaster {
+    /// A report every so many seconds.
+    pub every_s: u32,
+    /// How long it still lasts, seconds, counted by the collector as it answers — never a time
+    /// of day: a PC's clock may be minutes off.
+    pub for_s: u32,
+}
+
+/// The shortest interval between reports a gateway accepts from the collector, seconds.
+pub const FASTEST_REPORT_S: u32 = 30;
+/// The longest a gateway keeps a faster pace after one answer, seconds (24 h).
+pub const LONGEST_FASTER_S: u32 = 24 * 3600;
 
 /// The request header carrying `[telemetry] enrollment_key` (a key the collector issued; it
 /// accepts a NEW installation only with one). Never in a body.
@@ -981,6 +1018,94 @@ mod tests {
         );
     }
 
+    /// The collector's wish for more frequent reports, and the pace a report says it was made
+    /// under, are additive both ways: an answer without the wish carries no key (it reads as an
+    /// older collector's), an older gateway reads an answer with one, an older collector reads a
+    /// report with a pace, and an older gateway's report reads without it.
+    #[test]
+    fn the_faster_pace_is_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert_eq!(
+            none.report_faster, None,
+            "an older collector never sends it"
+        );
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#,
+            "no wish, no key"
+        );
+        let wish = Advice {
+            report_faster: Some(ReportFaster {
+                every_s: 30,
+                for_s: 7_200,
+            }),
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert!(
+            text.contains(r#""report_faster":{"every_s":30,"for_s":7200}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wish, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            notice: Option<String>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.notice),
+            (Some("0.2.2"), None),
+            "an older gateway reads the answer without the wish"
+        );
+
+        let head = r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null"#;
+        let old: Report = serde_json::from_str(&format!("{head}}}")).unwrap();
+        assert_eq!(old.pace, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"pace\""));
+        for (pace, text) in [
+            (
+                ReportPace {
+                    every_s: 900,
+                    left_s: None,
+                },
+                r#""pace":{"every_s":900}"#,
+            ),
+            (
+                ReportPace {
+                    every_s: 30,
+                    left_s: Some(600),
+                },
+                r#""pace":{"every_s":30,"left_s":600}"#,
+            ),
+        ] {
+            let new = Report {
+                pace: Some(pace),
+                ..old.clone()
+            };
+            let sent = serde_json::to_string(&new).unwrap();
+            assert!(sent.contains(text), "{sent}");
+            assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
+
+            /// `Report` before the pace (its required fields).
+            #[derive(Deserialize)]
+            struct ReportBefore {
+                seq: u64,
+                install_id: String,
+            }
+            let read: ReportBefore = serde_json::from_str(&sent).unwrap();
+            assert_eq!((read.seq, read.install_id.as_str()), (3, "ab"));
+        }
+    }
+
     /// The count of reports set aside is additive: 0 from an older sender, and the reader of
     /// before reads a newer process line.
     #[test]
@@ -1087,7 +1212,7 @@ mod tests {
             a,
             Advice {
                 latest_version: Some("0.2.0".into()),
-                notice: None
+                ..Advice::default()
             }
         );
         let a: Advice = serde_json::from_str("{}").unwrap();

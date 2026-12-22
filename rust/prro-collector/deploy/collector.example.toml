@@ -19,7 +19,7 @@ database = "/var/lib/prro-collector/collector.sqlite"
 trust_proxy_headers = true
 
 [advice]
-# The ONLY thing the collector ever tells a gateway (shown on its admin page; never acted on).
+# What the collector tells every gateway (shown on its admin page; never acted on).
 # latest_version = "0.2.0"
 # notice = "Доступне оновлення 0.2.0"
 

@@ -47,7 +47,7 @@ impl Default for Config {
     }
 }
 
-/// The only thing the collector ever tells a gateway (advisory: shown, never acted on).
+/// What the collector tells every gateway (advisory: shown, never acted on).
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdviceCfg {

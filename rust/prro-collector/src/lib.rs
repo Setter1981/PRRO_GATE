@@ -1,8 +1,9 @@
 //! The PRRO telemetry collector: receives opt-in reports and pulses from gateways, keeps their
 //! aggregates in one SQLite file, shows them on simple pages and alerts to Telegram.
 //!
-//! It OBSERVES. Its only answer to a gateway is the configured [`Advice`] (latest version,
-//! notice); there are no commands to gateways, ever.
+//! It OBSERVES. Its only answer to a gateway is an [`Advice`]: the configured latest version and
+//! notice, which the gateway only shows, and — the one thing it acts on — a wish for more
+//! frequent reports for a while ([`pace`]).
 //!
 //! [`Advice`]: prro_telemetry_contract::Advice
 
@@ -17,6 +18,7 @@ pub mod limits;
 pub mod logfile;
 pub mod names;
 pub mod overview;
+pub mod pace;
 pub mod reports;
 pub mod retention;
 pub mod silence;

@@ -123,7 +123,17 @@ pub async fn ordinals(pool: &SqlitePool) -> sqlx::Result<Vec<(String, String)>> 
     .await
 }
 
+/// [`build_at_pace`] of a report that does not say its pace.
 pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
+    build_at_pace(pool, i, None).await
+}
+
+/// Build the report; `pace` — the interval between reports in force, as the loop keeps it.
+pub async fn build_at_pace(
+    pool: &SqlitePool,
+    i: Inputs<'_>,
+    pace: Option<c::ReportPace>,
+) -> anyhow::Result<Built> {
     let h = i.handle;
     let level2 = i.level >= 2;
     let (install_id, _secret) = super::install_identity(pool).await?;
@@ -633,6 +643,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         cases_dropped,
         user_reports,
         offline_sessions,
+        pace,
     };
     let json = serde_json::to_vec_pretty(&report)?;
     Ok(Built {
