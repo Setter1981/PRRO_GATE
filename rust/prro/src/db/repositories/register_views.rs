@@ -276,6 +276,9 @@ pub struct ShiftSummary {
     pub opened_at: Option<String>,
     /// `business_ts` of the shift's Z report, else `shifts.closed_at`.
     pub closed_at: Option<String>,
+    /// The number of the shift's Z report. A dead Z (refused, aborted, or taken out of the chain by
+    /// a "not accepted" ruling) did not close the shift and does not hold its number: neither its
+    /// number nor its time is the shift's.
     pub z_report_number: Option<i64>,
     /// Closing cash for a CLOSED shift (written at the close edge); the opening anchor
     /// otherwise (`cash_ledger`).
@@ -300,14 +303,25 @@ type ShiftRow = (
 // ordering-justified: each `ORDER BY fd.lnd … LIMIT 1` subquery is scoped to ONE shift
 // (`fd.shift_id = s.shift_id`), and a shift belongs to one register, so `lnd` is unique
 // within it by `ux_fd_fn_lnd(fiscal_number, lnd)` — no tie is possible.
+//
+// A Z that is not dead: the complement of what `ux_fd_fn_zrn` leaves out (migrations 050 / 057),
+// `ABORTED` with it.
 const SHIFT_SELECT: &str =
     "SELECT s.shift_id, s.state, s.opened_by_cashier_id, s.closed_by_cashier_id, \
         (SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'SHIFT_OPEN' ORDER BY fd.lnd ASC LIMIT 1), \
         COALESCE((SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
-           AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
+           AND fd.doc_type = 'Z_REPORT' \
+           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') \
+           AND NOT (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                    AND fd.chain_superseded_at IS NOT NULL) \
+           ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
         (SELECT fd.z_report_number FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
-           AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), \
+           AND fd.doc_type = 'Z_REPORT' \
+           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') \
+           AND NOT (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                    AND fd.chain_superseded_at IS NOT NULL) \
+           ORDER BY fd.lnd DESC LIMIT 1), \
         s.cash_balance_kop, s.opening_cash_mode \
      FROM shifts s";
 

@@ -28,8 +28,8 @@ pub mod accepted_check;
 /// a document here from the tax service's latest document (`prro admin adopt-register`).
 pub mod adopt;
 pub mod boot_phase;
-/// "Resume delivery" after the operator's `Accepted` ruling on the held document of an offline
-/// drain's stop: the register's shifts back to their states before the stop, one transaction
+/// "Resume delivery" after the operator's ruling on the held document of an offline drain's
+/// stop: the register's shifts back to their states before the stop, one transaction
 /// (`prro admin resume-delivery`, the maintenance page, and the ruling's own post-step).
 pub mod delivery_resume;
 /// «Передати ще раз» — the operator's action that sends an offline document the drain holds, or an
