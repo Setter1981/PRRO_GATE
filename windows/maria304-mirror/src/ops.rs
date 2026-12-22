@@ -6,12 +6,21 @@
 //! `SOFT…`, no later command) ends the cut: it and everything after it wait for the next pass.
 //!
 //! A receipt is `BCHN` (a return's reference, before its `PREP`), `PREP`, its content and a
-//! close (`COMP` / `comp`) the device ACCEPTED. Frames the device refused inside a receipt are
-//! not part of the device's receipt: they are left out and listed. A refused close leaves the
-//! receipt open (1C may close it again or cancel it). `CANC` ends it unmirrored. Queries, the
-//! display, the drawer and other frames of no fiscal meaning between a receipt's frames are not
-//! part of it. A receipt whose start the connection never showed (content or a close with no
-//! `PREP` before it) is PARTIAL: the recording began after it did.
+//! close (`COMP` / `comp`) the device ACCEPTED. Only `PREP` begins one. Frames the device refused
+//! inside a receipt are not part of the device's receipt: they are left out and listed. A refused
+//! close leaves the receipt open (1C may close it again or cancel it). `CANC` ends it unmirrored.
+//! Queries, the display, the drawer and other frames of no fiscal meaning between a receipt's
+//! frames are not part of it.
+//!
+//! Content with no receipt open (a line, a modifier, a slip …) is a command on its own: it never
+//! begins a receipt, so nothing after it is taken for a part of one. An empty `PSDt` (the
+//! client's probe) carries nothing and is ignored. A close with no receipt open is a receipt the
+//! recording does not hold whole — PARTIAL: it began before the recording or the connection.
+//!
+//! A shift command (`NREP`, `nrep`, `ZREP`, `NULL`, `CAIO`: [`is_shift_command`]) is always an
+//! operation of its own. One the device accepted while a receipt stands open here says the device
+//! has no receipt open: the receipt ends there, UNCLOSED, and the command follows it. One the
+//! device refused, or did not answer, leaves the receipt open and is reported beside it.
 
 use maria304_driver::bridge::RawFrame;
 use maria304_driver::protocol::Command;
@@ -62,7 +71,8 @@ pub enum OpKind {
     },
     /// A receipt cancelled (`CANC`).
     Cancelled,
-    /// A receipt still open when the connection ended.
+    /// A receipt still open when the connection ended, or when the device accepted a shift
+    /// command. Its frame is the receipt's own last one.
     Unclosed,
     /// A command on its own the device accepted.
     Command { text: String, answer: Vec<String> },
@@ -86,9 +96,37 @@ pub struct Grouped {
 struct OpenReceipt {
     frames: Vec<RawFrame>,
     return_ref: Option<String>,
-    partial: bool,
     dropped: Vec<(String, String)>,
     first: u64,
+    /// Its last frame so far — number, time, cashier: where it ends if it is never closed.
+    last: (u64, String, Option<String>),
+    /// Shift commands the device refused (or did not answer) while it was open. They wait for
+    /// the receipt's end, so that nothing of an open receipt counts as dealt with before.
+    beside: Vec<Op>,
+}
+
+impl OpenReceipt {
+    /// The receipt never closed, then the commands beside it — in the order of their frames.
+    fn unclosed(self) -> impl Iterator<Item = Op> {
+        let (frame, ts, cashier) = self.last;
+        let kind = OpKind::Unclosed;
+        let unclosed = Op {
+            frame,
+            ts,
+            cashier,
+            kind,
+        };
+        let mut ops = self.beside;
+        ops.push(unclosed);
+        ops.sort_by_key(|op| op.frame);
+        ops.into_iter()
+    }
+}
+
+/// A command that opens or closes the shift, reports it, or moves service cash. The device takes
+/// one between receipts only, so it is never part of a receipt and never lost in one.
+fn is_shift_command(opcode: &str) -> bool {
+    matches!(opcode, "NREP" | "nrep" | "ZREP" | "NULL" | "CAIO")
 }
 
 fn raw(text: &str) -> RawFrame {
@@ -200,7 +238,24 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
             },
         };
         let class = opcode_class(&opcode);
-        if opcodes::ignored(text) {
+        if is_shift_command(&opcode) {
+            if matches!(answer, Answer::Accepted(_)) {
+                if let Some(open) = receipt.take() {
+                    out.ops.extend(open.unclosed());
+                }
+            }
+            let kind = match &answer {
+                Answer::Accepted(data) => OpKind::Command {
+                    text: text.to_owned(),
+                    answer: data.clone(),
+                },
+                answer => not_done(answer),
+            };
+            match receipt.as_mut() {
+                Some(open) => open.beside.push(op(kind)),
+                None => out.ops.push(op(kind)),
+            }
+        } else if opcodes::ignored(text) {
             // No part of the receipt — but what was printed in it goes along, for the
             // translator to name in its notes.
             if let (Some(open), Answer::Accepted(_)) = (receipt.as_mut(), &answer) {
@@ -223,16 +278,18 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
                 (OpcodeClass::ReceiptClose, Answer::Accepted(data)) => {
                     open.frames.push(raw(text));
                     let open = receipt.take().expect("a receipt is open");
+                    out.ops.extend(open.beside);
                     out.ops.push(op(OpKind::Receipt {
                         frames: open.frames,
                         return_ref: open.return_ref,
                         answer: data.clone(),
-                        partial: open.partial,
+                        partial: false,
                         dropped: open.dropped,
                     }));
                 }
                 (OpcodeClass::ReceiptCancel, Answer::Accepted(_)) => {
-                    receipt = None;
+                    let open = receipt.take().expect("a receipt is open");
+                    out.ops.extend(open.beside);
                     out.ops.push(op(OpKind::Cancelled));
                 }
                 (_, Answer::Accepted(_)) => {
@@ -240,6 +297,7 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
                         open.return_ref = Some(text.chars().skip(4).collect());
                     }
                     open.frames.push(raw(text));
+                    open.last = (k, frame.ts.clone(), cashier.clone());
                 }
                 (_, Answer::Refused(code)) => open.dropped.push((opcode, code.clone())),
                 (_, Answer::Silent) => open.dropped.push((opcode, "no answer".to_owned())),
@@ -254,25 +312,16 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
                     pending_bchn = None;
                     out.ignored.push((k, opcode));
                 }
-                (
-                    OpcodeClass::ReceiptOpen
-                    | OpcodeClass::ReceiptContent
-                    | OpcodeClass::ReceiptClose,
-                    Answer::Accepted(data),
-                ) => {
-                    let bchn = if class == OpcodeClass::ReceiptOpen {
-                        pending_bchn.take()
-                    } else {
-                        None
-                    };
+                (OpcodeClass::ReceiptOpen, Answer::Accepted(_)) => {
                     let mut open = OpenReceipt {
                         frames: Vec::new(),
                         return_ref: None,
-                        partial: class != OpcodeClass::ReceiptOpen,
                         dropped: Vec::new(),
                         first: k,
+                        last: (k, frame.ts.clone(), cashier.clone()),
+                        beside: Vec::new(),
                     };
-                    if let Some((first, reference)) = bchn {
+                    if let Some((first, reference)) = pending_bchn.take() {
                         open.frames.push(RawFrame {
                             opcode: "BCHN".to_owned(),
                             body: reference.clone(),
@@ -281,19 +330,21 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
                         open.first = first;
                     }
                     open.frames.push(raw(text));
-                    if class == OpcodeClass::ReceiptClose {
-                        out.ops.push(op(OpKind::Receipt {
-                            frames: open.frames,
-                            return_ref: open.return_ref,
-                            answer: data.clone(),
-                            partial: true,
-                            dropped: open.dropped,
-                        }));
-                    } else {
-                        receipt = Some(open);
-                    }
+                    receipt = Some(open);
                 }
-                (OpcodeClass::Other, Answer::Accepted(data)) => {
+                (OpcodeClass::ReceiptClose, Answer::Accepted(data)) => {
+                    out.ops.push(op(OpKind::Receipt {
+                        frames: vec![raw(text)],
+                        return_ref: None,
+                        answer: data.clone(),
+                        partial: true,
+                        dropped: Vec::new(),
+                    }));
+                }
+                (OpcodeClass::ReceiptContent, Answer::Accepted(_)) if text.trim() == "PSDt" => {
+                    out.ignored.push((k, opcode));
+                }
+                (OpcodeClass::ReceiptContent | OpcodeClass::Other, Answer::Accepted(data)) => {
                     out.ops.push(op(OpKind::Command {
                         text: text.to_owned(),
                         answer: data.clone(),
@@ -310,13 +361,7 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
     }
     if closed && !waiting {
         if let Some(open) = receipt {
-            let last = client.len().saturating_sub(1) as u64;
-            out.ops.push(Op {
-                frame: last.max(open.first),
-                ts: frames.last().map(|f| f.ts.clone()).unwrap_or_default(),
-                cashier,
-                kind: OpKind::Unclosed,
-            });
+            out.ops.extend(open.unclosed());
         }
         out.settled = client.len() as u64;
     }

@@ -189,7 +189,7 @@ fn os_version() -> Option<String> {
 #[cfg(windows)]
 fn os_version() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    // No API for it without `unsafe` (forbidden in this crate); `ver` prints
+    // No API for it without `unsafe` (denied in this crate); `ver` prints
     // "Microsoft Windows [Version 6.0.6002]". Once, at start; no window.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("cmd")
