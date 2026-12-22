@@ -28,7 +28,9 @@ fn names_in_the_readme(readme: &str) -> Vec<String> {
 
 #[test]
 fn every_command_of_the_driver_stands_in_the_readme_once() {
-    let listed = names_in_the_readme(include_str!("../README.md"));
+    // A Windows checkout may hold the file with CRLF line ends.
+    let readme = include_str!("../README.md").replace("\r\n", "\n");
+    let listed = names_in_the_readme(&readme);
     let in_readme: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
     assert_eq!(listed.len(), in_readme.len(), "a name stands twice");
     let in_driver: BTreeSet<&str> = TABLE
