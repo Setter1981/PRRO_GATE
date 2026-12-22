@@ -57,7 +57,7 @@ use prro::transports::dps::raw_reply::RawSendObservation;
 
 use crate::common::scripted_dps::{PeerLedger, ScriptedDps, SignatureBook};
 use crate::interp::FuzzCtx;
-use crate::op::{Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, WireResponse};
+use crate::op::{Op, OperatorResolutionKind, PeerTruth, WireResponse};
 use crate::slice3::S3Op;
 
 // ─── The planner's table (design §2) ────────────────────────────────────────────────────────
@@ -158,7 +158,8 @@ pub enum Kind {
     Delivery,
     Crash,
     Reboot,
-    Replenish(ReplenishLeaf),
+    /// A codes request, whatever its answer.
+    Replenish,
     Operator(OperatorResolutionKind),
     HeldResolve,
     /// Rows 24, 25 — offline issuance, a report, a basket, the clock, the invalid intents, going
@@ -235,8 +236,9 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
                 (Class::Never, 17)
             }
         }
-        Kind::Replenish(ReplenishLeaf::Ambiguous) => (Class::Never, 19),
-        Kind::Replenish(_) => (Class::Never, 18),
+        // Row 18: a codes request stops nothing, its answer lost or not. Row 19 judges no step of
+        // its own: it names a cause of a later `-12` ([`codes_answer_rests_lost`]).
+        Kind::Replenish => (Class::Never, 18),
         Kind::Operator(OperatorResolutionKind::Accepted) => (Class::Never, 21),
         Kind::Operator(_) => (Class::Person(Cause::OperatorRuling), 22),
         Kind::HeldResolve => (Class::Never, 23),
@@ -337,7 +339,8 @@ pub struct RegRecord {
     pub debts: usize,
     /// Row 17 — the case put a crash or a lost answer on this register.
     pub crashed_or_lost: bool,
-    /// Row 19 — a codes request's answer was lost; armed until a document is refused `-12`.
+    /// Row 19 — after the register's last step a codes request rests with its answer lost and not
+    /// settled ([`codes_answer_rests_lost`]), whichever step left it so.
     pub armed_codes_fork: bool,
     /// Row 20 — a send the tax service took unseen rests unresolved.
     pub armed_unresolved_send: bool,
@@ -805,7 +808,7 @@ fn kind_of_op(op: &Op, online: bool) -> (Kind, Vec<WireResponse>, Layout) {
         Op::RepeatDrain | Op::GoOnlineWithoutBacklog => (Kind::Delivery, Vec::new(), Layout::Drain),
         Op::Crash(_) | Op::CrashSend(_) => (Kind::Crash, Vec::new(), Layout::Plain),
         Op::Reboot | Op::RepeatReboot => (Kind::Reboot, Vec::new(), Layout::Plain),
-        Op::Replenish(leaf) => (Kind::Replenish(*leaf), Vec::new(), Layout::Plain),
+        Op::Replenish(_) => (Kind::Replenish, Vec::new(), Layout::Plain),
         Op::OperatorComplete(k) => (Kind::Operator(*k), Vec::new(), Layout::Plain),
         Op::HeldResolve(s) => (Kind::HeldResolve, s.0.clone(), Layout::HeldResolve),
         _ => (Kind::Quiet, Vec::new(), Layout::Plain),
@@ -960,6 +963,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         }
         _ => None,
     };
+    let codes_lost = codes_answer_rests_lost(ctx).await;
     let lane = with_case(|c| c.lane);
     let (mode_after, shift_after) = node_of(&ctx.pool, ctx.fn_id()).await;
     let forced = match op {
@@ -975,6 +979,9 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         }
         r.forced |= forced;
         r.accepted_rulings.extend(ruled_accepted);
+        // Before the `-12` below: an online document and a drain settle the lost answer first, so a
+        // refusal over a request settled in this very step is not its fork.
+        r.armed_codes_fork = codes_lost;
         if r.armed_unresolved_send && minted_on_wire {
             if let Some(lane) = lane {
                 with_totals(lane, |t| t.issued_past_unresolved += 1);
@@ -983,14 +990,10 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         if refused_12 {
             if r.armed_codes_fork {
                 r.causes.push(Cause::ForkAfterLostCodesAnswer);
-                r.armed_codes_fork = false;
             }
             if r.armed_unresolved_send {
                 r.causes.push(Cause::ForkAfterUnresolvedSend);
             }
-        }
-        if matches!(kind, Kind::Replenish(ReplenishLeaf::Ambiguous)) {
-            r.armed_codes_fork = true;
         }
         if took {
             r.armed_unresolved_send = true;
@@ -1014,6 +1017,20 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
             );
         }
     }
+}
+
+/// Row 19 — does a codes request of the register rest with its answer lost and not settled? By the
+/// one reader production's start, drain and next request use (and the lanes' model is synced from),
+/// never by the name of the step: which steps leave it so changes with the product. It names a
+/// cause beside the `-12`'s own row (6, 10, 12), and excuses no stop by itself.
+async fn codes_answer_rests_lost(ctx: &FuzzCtx) -> bool {
+    prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+        &ctx.pool,
+        ctx.fn_id(),
+    )
+    .await
+    .expect("the register's lost codes answer")
+    .is_some()
 }
 
 /// Row 23 — the document of the register's newest send has had its third wire attempt.
@@ -1730,7 +1747,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
 mod directed {
     use super::*;
     use crate::interp;
-    use crate::op::DpsScript;
+    use crate::op::{DpsScript, ReplenishLeaf};
     use prro::db::models::enums::{DocState, NodeMode, ShiftState};
 
     fn rt() -> tokio::runtime::Runtime {
@@ -2091,6 +2108,44 @@ mod directed {
                 assert!(!stopped(&ctx).await, "{leaf:?}");
             });
         }
+    }
+
+    /// Row 19 is armed by what rests, not by the step's name: a request whose answer was lost and
+    /// settled at once leaves nothing.
+    #[test]
+    fn a_lost_codes_answer_settled_at_once_arms_nothing() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            watched(&mut ctx, Op::OnlineSell(DpsScript::ack_path())).await;
+            let before = ctx.read_seed().await;
+            watched(&mut ctx, Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+            assert_ne!(ctx.read_seed().await, before, "fixture: settled at once");
+            assert!(!record_of(ctx.fn_id()).armed_codes_fork);
+        });
+    }
+
+    /// Row 19: a lost answer nothing settled arms the register; the start that settles it disarms.
+    #[test]
+    fn a_lost_codes_answer_arms_until_a_start_settles_it() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            watched(&mut ctx, Op::OnlineSell(DpsScript::ack_path())).await;
+            let before = ctx.read_seed().await;
+            watched(&mut ctx, Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
+            assert_eq!(ctx.read_seed().await, before, "fixture: not settled");
+            assert!(
+                record_of(ctx.fn_id()).armed_codes_fork,
+                "row 19 is armed while the lost answer rests"
+            );
+            watched(&mut ctx, Op::Reboot).await;
+            assert_ne!(ctx.read_seed().await, before, "fixture: the start settled it");
+            assert!(
+                !record_of(ctx.fn_id()).armed_codes_fork,
+                "row 19 is disarmed once the lost answer is settled"
+            );
+        });
     }
 
     /// The table is exact on the rows the design names by example.
