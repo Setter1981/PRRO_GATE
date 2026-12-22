@@ -62,6 +62,7 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 | Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
 | `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
 | `--heartbeat-dir DIR` | Keep `DIR\webcheck-mirror.heartbeat.json` up to date for the gateway's telemetry — see **Heartbeat** below. No default: without it nothing is written. A folder that cannot be created refuses the run at start. |
+| `--server-entrance send\|show` | What to do with the calls 1C makes through WebCheck's server variant (see **The second entrance**): `send` them, the default, or `show` — translate each, write into the journal what would go (`SERVER_SHOW_ONLY`, `would_send`: kind, key, register of each command) and send nothing. The calls of the first entrance are sent either way. What was shown is done with and is not sent later: switch between the two with the shift closed. |
 | `--no-reconcile` | With `--follow` (and as a service) the mirror compares each shift it closes by itself — see **Each shift compared by the mirror itself**. This turns that off. A single `run` never compares. |
 | `--heartbeat-detail full\|names\|off` | How much of a discrepancy the heartbeat carries off the PC; `full` by default, **for the test period** — see the same section. |
 | `--include-refused` | **Rehearsal.** Also send the calls WebCheck answered `false` to — for a stand where WebCheck itself cannot work (WebCheck 6.0.8 cannot reach the DPS *demo* server at all: the server takes TLS 1.3 only, WebCheck's gRPC library speaks 1.2 at most). Such calls are journalled as `rehearsal` with `webcheck_accepted: false` — they are 1C's real calls run through the gateway, not a comparison. A call that threw is still never sent. |
@@ -76,8 +77,9 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 
 `result` is `match` (WebCheck accepted the call and so did the gateway, every step),
 `diverged` (the gateway refused at some step — `error_code` says why) or `not_mirrored` (see
-the codes below). The journal carries the kinds of commands, their keys and the gateway's
-verdicts — **no receipt content**.
+the codes below). A call through WebCheck's server variant also has `"entrance":"server"`. The
+journal carries the kinds of commands, their keys and the gateway's verdicts — **no receipt
+content**.
 
 A replay of a shift that is already closed (after a lost state file) issues nothing new, but
 shows that shift's X reports as `diverged`: an X report is a read, not a document — the gateway
@@ -108,6 +110,7 @@ and spool.
 |---|---|
 | WebCheck | **Its own Z, from the recording.** WebCheck builds the Z (`StringXML.cs`, `ReportXZ`: `<DAT><Z NO><TXS/>…<M/>…<NC/><IO/><EPZ/></Z></DAT>`, sums in hryvnias), keeps it after an accepted `ReportZ` (`ClassFiscal.cs:680`, `All.A.Report`) and hands it out once — as the answer of the next `StatusBarXML()` (`ClassFiscal.cs:1407-1416`), which the tee records. So the Z is the `ret` of the first `StatusBarXML` the same 1C process makes after the accepted `ReportZ`. Header line: «WebCheck: за Z-звітом із запису». |
 | WebCheck, no Z in the recording | **The sum of the shift's recorded calls.** Through the add-in 1C gets only the receipt count and the Z's number (`vk_WebCheck.cs:738`); an X report between the Z and the status read replaces the Z inside WebCheck; 1C may ask no status at all. Then: the register's calls WebCheck **accepted**, from the process that opened or closed the shift (a call from another process is left out and counted in a line of its own), between its open and its Z, summed as their XML writes them — through the add-in the `<Check>` of `Vk.XMLvkToCom` (`Vk.cs:339-394`) written back into `ProcessCheck` parameter 2 (`vk_WebCheck.cs:885, 919`). Receipts of `operationtype` 0 / 1 (the kinds WebCheck's Z counts, `Reports.cs` `Reprt1..3`; 8 is not counted, −8 is a cash advance): line `Sum` per `TaxRate`, `Payment` `Sum` per form id, named by WebCheck's default forms (`CreateDB.cs:459-474`, which the gateway ships too) — **less the change**: a sale whose payments exceed its lines' total gave the excess back in cash, so the largest cash payment (form 1) counts that much less, in the cash form's sales and in the drawer, as the gateway counts the same receipt (it is sent the payments as recorded and gives the change from that leg; a cash payment smaller than the change, or none, makes the shift not compared, `CHANGE_WITHOUT_CASH`); a return is taken as recorded; service `SumIn` / `SumOut` (`vk_WebCheck.cs:765-771`); cash advances; WebCheck's own "take all cash out" before a `shiftCashInOut="1"` Z (`ClassFiscal.cs:601-606`); the Z's number from `CloseShift` parameter 3 (`vk_WebCheck.cs:729`). VAT and excise are in no recorded call: their lines read "немає в записі" — neither equal nor different; the mirror computes no tax in WebCheck's place. A form id beyond the four has no recorded name: shown, not compared. Header line: «WebCheck: за сумою чеків запису (Z у записі немає)» and why. |
+| WebCheck, through its server variant | **Its Z** is the reply it keeps for the register: what the process that made the `ReportZ` reads for that register next (`Server.StatusBarXML`, or `GetDataKKT` of the add-in). Any operation of the register in between, refused or not and from any process, takes the Z's place (`REPLY_REPLACED`); no read at all is `NO_STATUS_READ` (add-in: `NO_REPLY_READ`). **Without a Z**, the sum of the shift's calls is taken over **every 1C process** that worked the register — a call through the first entrance keeps the rule above. A header line says how many processes there were. |
 | gateway | The journal names the gateway's Z of that recorded `ReportZ` (the `fiscal_id` of its `Z_REPORT` step); `GET /v1/print/<register>?number=<it>` — read-only — answers with `z_report`: the Z's stored XML (what was signed: the same rows, sums in kopecks), the closing drawer of its shift (`null` until the shift is closed) and the mode the shift was opened in (`CARRY` / `RESET`). A gateway built before 2026-12-15 has no `z_report`: the shift is not compared. |
 
 WebCheck's drawer is counted as WebCheck counts it (`All.Nal()`, `All.cs:431`): the cash form's
@@ -139,7 +142,7 @@ same code — and nobody has to run `reconcile` by hand. `--no-reconcile` turns 
 
 | | |
 |---|---|
-| Which shifts | A recorded `ReportZ` (COM or add-in) that WebCheck accepted and whose `Z_REPORT` step the gateway issued — the shift closed on both sides. Its register is the `--fn-map` pair whose recorded shift that `ReportZ` closed. A Z the gateway refused, a rehearsal Z (`--include-refused`) and one not sent are not compared (they are already `diverged` / `rehearsal` / `not_mirrored`). |
+| Which shifts | A recorded `ReportZ` (COM or add-in, of either entrance) that WebCheck accepted and whose `Z_REPORT` step the gateway issued — the shift closed on both sides. Its register is the `--fn-map` pair whose recorded shift that `ReportZ` closed. A Z the gateway refused, a rehearsal Z (`--include-refused`) and one not sent are not compared (they are already `diverged` / `rehearsal` / `not_mirrored`). |
 | When | Right after the pass that journalled the Z. If WebCheck's Z may still come — 1C has not asked its status read after the `ReportZ` yet — the shift waits 60 s, then is compared with what the recording holds (the sum of its receipts, if still no Z). |
 | Once | Each compared shift is one line of `reconcile.jsonl`, beside the journal. A shift with a line there is never compared again — after a restart either: the file of verdicts is the memory of what was compared. Deleting it has every shift of the journal compared afresh; the first start of this version compares the shifts already in the journal. |
 | Never in the way | Between two passes, never during one; the gateway's Z is asked with a 10 s timeout. A failure — the gateway does not answer the Z query, the recording, the journal or `reconcile.jsonl` cannot be read or written — is counted (`reconcile_failed`), said (console / service log, heartbeat), and tried again 5 minutes later. The mirroring goes on: nothing is sent, the state file and the journal are not touched. |
@@ -148,7 +151,9 @@ same code — and nobody has to run `reconcile` by hand. `--no-reconcile` turns 
 `reconcile.jsonl` **stays on the PC and holds sums**: per shift `z_call` (the recorded
 `ReportZ`: `ts`, `pid`, `n`), `webcheck`, `gateway`, `opened_at`, `z_at`, `verdict`,
 `webcheck_side` (`z_report`, or `receipts` with `receipts_because`), `differing` (each line:
-`line`, `webcheck`, `gateway`, `difference`), `allowed`, `reason` (not compared), `compared_at`.
+`line`, `webcheck`, `gateway`, `difference`), `allowed`, `reason` (not compared), `compared_at`;
+for a shift with calls through WebCheck's server variant also `"entrance":"server"` and
+`processes` — how many 1C processes worked the register in that shift.
 
 **What leaves the PC** — the heartbeat (below), which the gateway forwards to our collector.
 Counters always: `shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed` —
@@ -157,7 +162,7 @@ The rest by `--heartbeat-detail`:
 
 | `--heartbeat-detail` | A shift that differs (`z_differs`) | A shift not compared (`z_not_compared`) |
 |---|---|---|
-| `full` — **the default, for the test period** | Its open and Z times, where WebCheck's figures came from (`WebCheck by its Z`, or `summed from receipts` and why: `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`), and each differing line: `<name> <WebCheck> → <gateway> (<difference>)`. **This sends sums of a shift's totals off the PC.** | The same head, and the reason. |
+| `full` — **the default, for the test period** | Its open and Z times, where WebCheck's figures came from (`WebCheck by its Z`, or `summed from receipts` and why: `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`, `NO_REPLY_READ`, `REPLY_REPLACED`), and each differing line: `<name> <WebCheck> → <gateway> (<difference>)`. **This sends sums of a shift's totals off the PC.** | The same head, and the reason. |
 | `names` | The Z time and the differing lines by name only. No sums. | The Z time and the reason. |
 | `off` | Nothing (the counters only). | Nothing. |
 
@@ -183,7 +188,9 @@ is [`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-he
 | Never in the way | A failed write is counted (`heartbeat_writes_failed`) and tried again; it never stops the mirror. |
 
 Counters: `match`, `diverged`, `rehearsed`, `not_mirrored` and `not_mirrored.<CODE>`, `ignored`,
-`unreadable_lines` (as in the journal); `commands_posted` (every POST, repeats included),
+`unreadable_lines` (as in the journal); once 1C uses WebCheck's server variant, `server_calls`
+(its recorded calls, whatever became of them) and `server_not_mirrored` (those not sent);
+`commands_posted` (every POST, repeats included),
 `retries`, `gateway_5xx`, `gateway_busy_waits` (the gateway's "come back" waited for — see
 `run`'s rules); `spool_lines_pending` (complete spool lines not dealt with yet — how far
 behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed`;
@@ -205,8 +212,9 @@ code), `diverged.<CODE>` (the gateway's error code of the refused step, e.g.
 `diverged.DPS_UNREACHABLE`; `diverged.no_code` when it gave none) and `diverged_verb.<Verb>`
 (the WebCheck call, `FiscalReceipt`, `ReportZ`, … — through the add-in too). A code that is not a
 safe name (`A-Z 0-9 _`, at most 48) is counted as `<family>.other`, never dropped; so is every
-new code once a family holds 10 names (8 for the verbs). A heartbeat so has at most 53
-counters — the gateway forwards the first 64 by name.
+new code once a family holds 10 names (8 for the verbs). A heartbeat so has at most 56
+counters (23 fixed, 12 for each family by code, 9 by call) — the gateway forwards the first 64
+by name.
 
 Error kinds (a fixed set):
 
@@ -284,6 +292,40 @@ above — add-in methods 5 `OpenShift`, 6 `CloseShift` (→ `ReportZ`), 7 `CashI
 (→ `ReportX`); the numbers are those of WebCheck 6.0.8. In the summary such calls are counted
 as `mirror:<call> (add-in)`.
 
+### The second entrance
+
+WebCheck's **server variant** has the same two ways in: the COM class
+`WebCheckServer.ClassFiscal` (recorded as `Server.<method>`) and the add-in
+`AddIn.vk_WebCheckServer` (`AddIn.Server.Call`). Every fiscal call of it is restated as the first
+entrance's and then translated by the table above; in the summary and the journal it is
+`<call> (server)` / `<call> (server add-in)`. As everywhere, only a call WebCheck answered `true`
+is sent. What follows is the interface of WebCheck's server entrance (`src/server.rs`):
+
+| Recorded | Taken as |
+|---|---|
+| `Server.X`, `X` a fiscal method | `X` with the same argument: the server class hands it on unchanged. |
+| `Server.FiscalReceipt` with 1C's own check package (`<CheckPackage>`) | `FiscalReceipt` with the package converted — below. |
+| Add-in method 5 `OpenShift`, 6 `CloseShift`, 7 `CashInOutcome` | `OpenShift`, `ReportZ`, `CashInOut` with the document the add-in left in parameter 1. An amount of 0 (method 7) is not sent. |
+| 14 `ProcessCheck` | `FiscalReceipt` with the check package of parameter 2 converted, for the register of parameter 0. |
+| 18 `PrintXReport` | `ReportX` for the register of parameter 0. |
+| The other methods (0–4, 8–13, 15–17; the class's 23) | Nothing to mirror. |
+| A method outside 0–18, or a number whose recorded name is another method's | `SERVER_ADDIN_METHOD_UNKNOWN` — the number and the name only, never a parameter (method 0 sets the key's password). |
+
+**The check package → a receipt.** `PaymentType` 1 is a sale, 2 a return; each `FiscalString` is
+a line (`Quantity` 1 when absent; a price that is absent or not above zero is (sum + discount) /
+quantity, and only when that is whole kopecks — `TOO_PRECISE` otherwise; the item code is 0, the
+package has none); the payments are `pay0`, `pay1`, … (forms 1, 2, …) when any of them is above
+zero, otherwise `Cash`, `ElectronicPayment`, `Credit` (forms 1, 2, 3); the first `<l>` is the
+terminal's slip. `Tax`: `none` → Ж, `20/5` → ГА, `0/5` → ГБ, `20/75` → ДА, `0/75` → ДБ, a letter
+as it is. **A bare rate (`20`) is not sent** (`SERVER_TAX_RATE_UNMAPPED`): which letter it is
+stands in the tax table of WebCheck's register, and the mirror has no such table — it only knows
+the group number of a letter.
+
+**Receipt numbers** are paired per register: one 1C process works several there, and the reply
+that names the receipt is kept for the register and handed out once. The number awaited is in
+the state file (`awaiting_by_register`); any later operation of the register ends the wait, and
+a return of that receipt then goes without its reference.
+
 Receipts carry no cashier in WebCheck: every command after `OpenShift` goes under the shift's
 cashier until the Z report.
 
@@ -312,6 +354,16 @@ cannot express today.
 | `MODE_SWITCH_NOT_MIRRORED` | `OnlineToOffline` / `OfflineToOnline`: the gateway decides its mode itself. | by design |
 | `WEBCHECK_REFUSED` | WebCheck did not accept the call. | by design |
 | `BAD_NUMBER`, `BAD_LINE`, `BAD_PAYMENT`, `TAX_GROUP_UNKNOWN`, `OPERATION_TYPE_UNKNOWN`, `XML_NOT_WELL_FORMED`, `UNEXPECTED_ROOT`, `MISSING_FN`, `MISSING_OPERATOR`, `NO_ARGUMENT`, `NO_AMOUNT` | The call does not look like what WebCheck accepts. Should not happen for a call WebCheck accepted; if it does, the translator has a gap. | mirror |
+
+Of the second entrance only:
+
+| Code | Meaning | Whose limit |
+|---|---|---|
+| `SERVER_FORMAT_UNKNOWN` | The call does not read as the first entrance's: the detail begins with the code of the last row above it stumbled on. For a call WebCheck accepted, also a `translation_gap`. | mirror |
+| `SERVER_METHOD_UNKNOWN`, `SERVER_ADDIN_METHOD_UNKNOWN` | A method this program does not know (a newer WebCheck?). | mirror |
+| `SERVER_TAX_RATE_UNMAPPED` | A line of a check package names its tax by a bare rate. | mirror |
+| `SERVER_ADVANCE_PAYMENT_UNMAPPED` | A check package with an `AdvancePayment`: it goes to the register's own form «Сертифікат», whose number is not in the recording. | mirror |
+| `SERVER_SHOW_ONLY` | `--server-entrance show`: read, and not sent. | configuration |
 
 Known simplifications of what IS sent:
 

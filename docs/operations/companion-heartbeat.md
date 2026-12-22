@@ -189,6 +189,8 @@ Counters:
 | `match`, `diverged`, `rehearsed`, `not_mirrored` | count | Journal results (see the mirror's README). |
 | `not_mirrored.<CODE>` | count | `not_mirrored` by the translator's code. |
 | `ignored` | count | Recorded calls that make no fiscal document. |
+| `server_calls` | count | Recorded calls 1C made through WebCheck's server variant (its COM class or its add-in), whatever became of them. Absent until the first one. |
+| `server_not_mirrored` | count | Those of them that were not sent to the gateway — each has its code in `not_mirrored.<CODE>` too. Absent until the first one. |
 | `unreadable_lines` | count | Complete spool lines that are not valid spool lines. |
 | `commands_posted` | count | POSTs to the gateway, repeats included. |
 | `retries` | count | POSTs that repeated an unanswered or still-in-progress command. |
@@ -199,6 +201,10 @@ Counters:
 | `passes` | count | Passes over the spool folder. |
 | `spool_lines_pending` | **gauge** | Complete spool lines not dealt with yet — how far the mirror is behind the tee. |
 | `stopped` | **gauge** | `0` while running, `1` in the last file of a mirror that ended by itself. |
+
+With the four counters of its shift comparison and the counters by code and by call (see its
+README) the mirror writes at most 56 counters: 23 fixed ones, two families by code of 12 each
+and 9 by call. The gateway forwards the first 64 by name.
 
 With a heartbeat folder the mirror keeps its counters in its state folder
 (`webcheck-mirror.counters.json`, beside `--state`), loaded at start and rewritten whole (a
