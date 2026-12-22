@@ -497,7 +497,11 @@ async fn the_whole_tail_moves_onto_the_confirmed_request_and_only_the_mac_change
     issue(&g, CASHIER_A, "SELL", "off-second", CASH_SALE).await;
     let before = tail(pool).await;
     let signers: Vec<String> = before.iter().map(|d| keys.signer_of(&d.xml)).collect();
-    assert_eq!(signers[..8], [CASHIER_B; 8], "fixture: B's shift, its BEGIN too");
+    assert_eq!(
+        signers[..8],
+        [CASHIER_B; 8],
+        "fixture: B's shift, its BEGIN too"
+    );
     assert_eq!(signers[8..], [CASHIER_A; 2], "fixture: A's shift");
     let kinds: Vec<&str> = before.iter().map(|d| d.doc_type.as_str()).collect();
     assert_eq!(
@@ -654,7 +658,12 @@ async fn refused_a_document_in_flight() {
 
 #[tokio::test]
 async fn refused_another_live_document_behind_the_first() {
-    for state in ["ERROR_RETRYABLE", "SENT", "ACK", "REQUIRES_MANUAL_RECONCILIATION"] {
+    for state in [
+        "ERROR_RETRYABLE",
+        "SENT",
+        "ACK",
+        "REQUIRES_MANUAL_RECONCILIATION",
+    ] {
         let (g, _) = recorded_gateway(Seam::Closed).await;
         let pool = g.app.db();
         let ambiguity = tail_of_four(&g).await;
@@ -915,7 +924,10 @@ async fn a_concurrent_change_is_not_overwritten() {
             "{sql}: {ran:?}"
         );
         let after_act = keys.after_act.lock().unwrap().take().expect("the act ran");
-        assert!(everything(pool).await == after_act, "{sql}: nothing else changed");
+        assert!(
+            everything(pool).await == after_act,
+            "{sql}: nothing else changed"
+        );
     }
 }
 
@@ -1121,12 +1133,20 @@ async fn case_3_the_lost_request_heals_and_the_whole_tail_is_delivered_in_the_sa
     assert_eq!(session_states(pool).await, ["CLOSED"]);
     let after = docs(pool).await;
     assert!(after.iter().all(|d| d.state == "ACK"), "{after:?}");
-    assert_eq!(g.tax.sends(), sends + before.len() + 1, "the tail and the END");
+    assert_eq!(
+        g.tax.sends(),
+        sends + before.len() + 1,
+        "the tail and the END"
+    );
     g.tax.assert_nothing_registered_twice();
     assert_audit_row(pool, &before, &onto).await;
     assert_eq!(
         witnesses(pool).await,
-        [(before[0].lnd, onto.clone(), "T112_CONFIRMED_LATE".to_string())]
+        [(
+            before[0].lnd,
+            onto.clone(),
+            "T112_CONFIRMED_LATE".to_string()
+        )]
     );
     assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_none());
     // What was sent is what is stored, and the printed bytes never went on the wire.
