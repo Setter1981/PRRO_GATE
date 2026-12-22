@@ -363,12 +363,15 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
-    /// «Передати ще раз» — send an offline document the drain holds once more: the tax service
-    /// refused it for a cause that is removed now, or its answer was lost and the tax service did
-    /// not get it. The tax service is asked first where its chain ends: our document already there
-    /// — accepted with its id, nothing sent; its predecessor — the SAME stored bytes are sent again
-    /// and, accepted, delivery resumes; anything else — refused, nothing sent. A refusal changes
-    /// nothing. Runs while the service runs (the service does it) or with it stopped. Exit 0 —
+    /// «Передати ще раз» — send a held document once more: an offline document the drain holds (the
+    /// tax service refused it for a cause that is removed now, or its answer was lost and the tax
+    /// service did not get it), or an ONLINE sale, return, service cash or cash advance held after
+    /// a lost answer (the service's own three attempts spent). Not an online shift document: it has
+    /// its ruling (`resolve-operator-pending`). The tax service is asked first where its chain
+    /// ends: our document already there — accepted with its id, nothing sent; its predecessor (for
+    /// the register's first document: no check at all) — the SAME stored bytes are sent again and,
+    /// accepted, delivery resumes (an online document: the register sells again); anything else —
+    /// refused, nothing sent. A refusal changes nothing. Runs while the service runs (the service does it) or with it stopped. Exit 0 —
     /// accepted; 64 — not a document this sends again (`DELIVERY_RETRY_*`); 65 — the tax service's
     /// answer does not allow it (refused again, or its chain ends elsewhere); 75 — try again later.
     RetryDelivery {

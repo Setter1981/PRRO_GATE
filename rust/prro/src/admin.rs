@@ -1378,10 +1378,12 @@ pub async fn resume_delivery_by(
 }
 
 /// `prro admin retry-delivery --fn <FN>` (and the maintenance page's «Передати ще раз»): send an
-/// offline document the drain holds once more — the same stored bytes, after the tax service's
-/// `lastChk` showed its predecessor
+/// offline document the drain holds, or an online one held after a lost answer, once more — the same
+/// stored bytes, after the tax service's `lastChk` showed its predecessor
 /// ([`crate::services::reconciliation::delivery_retry::retry_delivery`]); accepted with the tax
-/// service's id, then delivery resumes. A register the database does not know is refused before
+/// service's id, then delivery resumes (an online document: the caller drives it on to `ACK`,
+/// `held_resolution::converge_after_accept_for_reservation`). A register the database does not know
+/// is refused before
 /// anything is written. The caller holds the register's write lease; `dps` and `fn_sign` are the
 /// register's own.
 pub async fn retry_delivery_by(

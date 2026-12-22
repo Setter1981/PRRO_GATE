@@ -32,8 +32,9 @@ pub mod boot_phase;
 /// drain's stop: the register's shifts back to their states before the stop, one transaction
 /// (`prro admin resume-delivery`, the maintenance page, and the ruling's own post-step).
 pub mod delivery_resume;
-/// «Передати ще раз» — the operator's action that sends an offline document the drain holds once
-/// more, the same stored bytes through the resend door, after `lastChk` showed its predecessor
+/// «Передати ще раз» — the operator's action that sends an offline document the drain holds, or an
+/// online one held after a lost answer, once more, the same stored bytes through the resend door,
+/// after `lastChk` showed its predecessor
 /// (`prro admin retry-delivery`, the maintenance page; bd `PRRO_GATE-frt` part 3).
 pub mod delivery_retry;
 /// May this register be taken off the tax service's books? — READ-ONLY

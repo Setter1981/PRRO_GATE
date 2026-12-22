@@ -129,16 +129,18 @@
 //!
 //! The same door (`stage_send::resend_held`) has a second caller: the operator's «Передати ще раз»
 //! ([`super::delivery_retry`]) for an OFFLINE document the drain holds — a definite refusal's hold,
-//! which this resolver never touches, and a transient one whose attempts the resolver has spent.
+//! which this resolver never touches, and a transient one whose attempts the resolver has spent —
+//! and for an ONLINE document the resend arm above may take, its attempts spent.
 //! Each resend carries its authority (`delivery_reservation::ResendAuthority`): this resolver's is
 //! exactly its rules above (`ResendAuthority::held_resolver`: the cap of
 //! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; transient holds — online ones of its document types with the
 //! seed check, drain holds of any type without it); the operator's — a person's decision, recorded
 //! at every press — is an offline-origin drain hold of a retried class, no seed check (the
-//! predecessor is proven by `lastChk`, asked with this module's [`decide`]), no cap, the same
-//! minimum gap (no never-left waiver) and the same bytes check. Its acceptance is this module's
-//! completion with the tax service's id ([`accept_with_tax_service_id`]), the operator as the
-//! actor.
+//! predecessor is proven by `lastChk`, asked with this module's [`decide`]), or an online transient
+//! hold of this resolver's document types, its seed check kept; no cap, the same minimum gap (no
+//! never-left waiver) and the same bytes check. Its acceptance is this module's completion with the
+//! tax service's id ([`accept_with_tax_service_id`]), the operator as the actor, and for an online
+//! document [`converge_after_accept`] after it.
 //!
 //! ## What an `Accept` does
 //!
@@ -258,7 +260,8 @@ pub const HELD_RESEND_RESULT_EVENT: &str = "HELD_RESEND_RESULT";
 pub const HELD_RESEND_BYTES_DIFFER_EVENT: &str = "HELD_RESEND_BYTES_DIFFER";
 
 /// The document types this slice resolves. Explicit, so a new type is out until someone puts it in.
-/// One definition: the resend permit (`delivery_reservation::authorize_resend`) refuses the rest.
+/// One definition: the resend permit (`delivery_reservation::authorize_resend`) refuses the rest,
+/// and so does the operator's «Передати ще раз» of an online document (`delivery_retry::check`).
 pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
     "SELL",
     "RETURN",

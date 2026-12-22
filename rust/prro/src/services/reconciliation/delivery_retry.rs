@@ -1,5 +1,6 @@
-//! «Передати ще раз» — the operator's action that sends an offline document the drain holds once
-//! more (bd `PRRO_GATE-frt` part 3, operator decision 2026-12-21).
+//! «Передати ще раз» — the operator's action that sends an offline document the drain holds, or an
+//! online one held after a lost answer, once more (bd `PRRO_GATE-frt` part 3, operator decision
+//! 2026-12-21; the online hold since 2026-12-22).
 //!
 //! A document of the offline backlog is HELD by the drain — `SENDING`, its reservation
 //! `OUTCOME_OBSERVED` + `PENDING_APPLY`, the node `STOP_MODE` — and the tax service does NOT hold
@@ -11,22 +12,29 @@
 //! TRANSIENT drain hold again by itself, at most three wire attempts in all; a definite refusal's
 //! hold, and a transient one past those three, stay this action's.)
 //!
+//! An ONLINE document held after a lost answer / `-3` is taken too: one the automatic resolver's
+//! own resend arm may take (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES` — a sale, a return,
+//! service cash in or out, a cash advance; class `TransientRetry`), which after its three attempts
+//! only asks. NOT an online shift document, nor the session's END: those have their ruling. The
+//! same steps and the same door; what differs is said at each step.
+//!
 //! One implementation ([`retry_delivery`]) behind two entrances through the service's action runner
 //! (`operator_actions::ActionRunner`, which carries the register's tax-service client):
 //! `prro admin retry-delivery --fn <FN>` and the maintenance page's «Передати ще раз». The caller
 //! holds the register's write lease; every wire call is made outside every write transaction.
 //!
 //! * **Step 1 — the checks** ([`check`], reads only; a refusal writes one WARNING
-//!   [`RETRY_REFUSED_EVENT`] row and nothing else): T1 `NOT_A_DRAIN_HOLD` — the register's live
-//!   offline session is the drain hold's (`DRAINING`, or `OPEN` after an interrupted drain —
+//!   [`RETRY_REFUSED_EVENT`] row and nothing else): T1 `NOT_A_DRAIN_HOLD` — the node's active
+//!   reservation (current generation, `OUTCOME_OBSERVED` + `PENDING_APPLY`) is a document resting
+//!   `SENDING`: an OFFLINE one of the register's live offline session, the drain hold's
+//!   (`DRAINING`, or `OPEN` after an interrupted drain —
 //!   `held_resolution::DRAIN_HOLD_SESSION_STATES`, bd `PRRO_GATE-e69` step 3; the action runner
-//!   restores the classic stop first on an interrupted register) and the node's active
-//!   reservation (current generation,
-//!   `OUTCOME_OBSERVED` + `PENDING_APPLY`) is an OFFLINE document of that session resting `SENDING`
-//!   (the session's END and every online document are refused here); T2 `NODE_MODE` — the node is
-//!   `STOP_MODE` (a `BLOCKED` register has `recheck-tip`); T3 `CLASS_NOT_RETRIED` — the hold's
-//!   routing class is one of [`RETRIED_CLASSES`]; T4 `RESTORED_HOLD` — not a hold boot rebuilt
-//!   around a lost `node_state` row (NC-03).
+//!   restores the classic stop first on an interrupted register), or an ONLINE one of the
+//!   resolver's types (the session's END and the online shift documents are refused here); T2
+//!   `NODE_MODE` — the node is `STOP_MODE` (a `BLOCKED` register has `recheck-tip`); T3
+//!   `CLASS_NOT_RETRIED` — the hold's routing class is one sent again ([`class_sent_again`]: one of
+//!   [`RETRIED_CLASSES`]; online — `TransientRetry` only); T4 `RESTORED_HOLD` — not a hold boot
+//!   rebuilt around a lost `node_state` row (NC-03).
 //! * **Step 2 — where the tax service's chain ends**: the automatic resolver's own question and
 //!   classification (`last_chk_probe::probe` + `held_resolution::decide`). Our document already
 //!   there → nothing is sent, the document is accepted with the tax service's id; its predecessor
@@ -34,7 +42,8 @@
 //!   nothing written above Info; anything else → refused `CHAIN_POSITION_UNKNOWN`, nothing sent.
 //! * **Step 3 — the re-send** through the EXISTING door, `stage_send::resend_held`, under the
 //!   operator's authority (`ResendAuthority::Operator`): the same stored bytes (checked against the
-//!   first send's envelope hash), no seed check, no cap of three, the minimum gap kept. The door
+//!   first send's envelope hash), no cap of three, the minimum gap kept, no seed check for a drain
+//!   hold (an online document keeps the resolver's). The door
 //!   records the attempt, its intent and result rows, and one CRITICAL
 //!   [`OPERATOR_DELIVERY_RETRY_EVENT`] row with the result.
 //! * **Step 4 — the answer**: an id → accepted with it; "I already hold exactly this" (`-12` naming
@@ -46,9 +55,13 @@
 //! An acceptance is THE acceptance the automatic resolver makes
 //! (`held_resolution::accept_with_tax_service_id`: the operator-completion orchestrator with
 //! `Accepted { the tax service's id }` and a CRITICAL [`RETRY_ACCEPTED_EVENT`] row saying where the
-//! id came from, one transaction), the actor being the operator, then part 1's resume
-//! (`delivery_resume::resume_after_ruling`): the shifts return to their states before the stop and
-//! the drain's next tick carries on. Part 2's question is not asked: the id is the tax service's own.
+//! id came from, one transaction), the actor being the operator, then what the resolver's own does.
+//! For a drain hold — part 1's resume (`delivery_resume::resume_after_ruling`): the shifts return to
+//! their states before the stop and the drain's next tick carries on. For an online document —
+//! the convergence to `ACK` under the same lease, before the register trades again
+//! (`held_resolution::converge_after_accept_for_reservation`, run by the action runner, which has
+//! the register's signing context); nothing to resume. Part 2's question is not asked: the id is
+//! the tax service's own.
 //!
 //! Nothing in the drain changes; no document-state edge is added; no reservation is minted
 //! (migration 035's call-once index stays whole); the chain seed, the lnd, the bytes, the session
@@ -60,14 +73,15 @@
 //! tells whether the tax service took it (our document there → accepted without a send). After the
 //! wire, before tx B: the same. After tx B, before the acceptance: the same — the next press finds
 //! our document in `lastChk`. After the acceptance, before the resume: the ruling stands;
-//! `prro admin resume-delivery` (or the page's «Продовжити передачу») resumes.
+//! `prro admin resume-delivery` (or the page's «Продовжити передачу») resumes; an online document
+//! rests `SENT` and the service's convergence tick takes it on, as after the resolver's acceptance.
 
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
 use super::held_resolution::{
-    self, decide, held_predecessor, Decision, KeepReason, NC03_RESTORED_EVENT, PROOF_LAST_CHK,
-    PROOF_RESEND_ANSWER, PROOF_RESEND_DUPLICATE_REFUSAL,
+    self, decide, held_predecessor, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
+    NC03_RESTORED_EVENT, PROOF_LAST_CHK, PROOF_RESEND_ANSWER, PROOF_RESEND_DUPLICATE_REFUSAL,
 };
 use super::last_chk_probe;
 use crate::db::models::enums::Severity;
@@ -92,10 +106,10 @@ pub const RETRY_ACCEPTED_EVENT: &str = "DELIVERY_RETRY_ACCEPTED";
 /// The WARNING row of a refusal (entity `node_state`, the register).
 pub const RETRY_REFUSED_EVENT: &str = "DELIVERY_RETRY_REFUSED";
 
-/// The routing classes of a drain hold this action sends again (T3) — one definition, read by the
-/// checks and by the door's permit (`delivery_reservation::authorize_resend`). A drain hold can
-/// carry (`prro_domain::delivery::classify`, and `delivery_reservation::record_outcome`, which
-/// stops the register for every held offline outcome):
+/// The routing classes of a drain hold this action sends again (T3) — one definition, read through
+/// [`class_sent_again`]. A drain hold can carry (`prro_domain::delivery::classify`, and
+/// `delivery_reservation::record_outcome`, which stops the register for every held offline
+/// outcome):
 ///
 /// * `TransientRetry` — ALLOWED: a lost answer (`NoResponse`: timeout, cancelled, the call failed
 ///   without a trusted envelope), a send that never left (`LocalHandshakeFailure`, held for an
@@ -122,6 +136,19 @@ pub(crate) const RETRIED_CLASSES: &[&str] = &[
     "OperatorEscalation",
 ];
 
+/// Whether this action sends a hold of `class` again (T3) — asked by the checks and by the door's
+/// permit (`delivery_reservation::authorize_resend`): a drain hold of [`RETRIED_CLASSES`]; an
+/// ONLINE document only of `TransientRetry`, the class of the automatic resolver's own holds.
+pub(crate) fn class_sent_again(online: bool, class: Option<&str>) -> bool {
+    class.is_some_and(|class| {
+        if online {
+            class == "TransientRetry"
+        } else {
+            RETRIED_CLASSES.contains(&class)
+        }
+    })
+}
+
 /// The held document step 1 found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hold {
@@ -130,6 +157,8 @@ pub struct Hold {
     pub lnd: i64,
     pub doc_type: String,
     pub routing_class: Option<String>,
+    /// Issued online (`false`: an offline document the drain holds).
+    pub online: bool,
     unsigned_xml_sha256: [u8; 32],
     previous_hash: Option<Vec<u8>>,
 }
@@ -138,7 +167,8 @@ pub struct Hold {
 /// sentence saying what to do, and its exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryRefused {
-    /// T1 — not an offline document of the session being delivered, held for a ruling.
+    /// T1 — nothing held for a ruling that this action sends again: neither an offline document of
+    /// the session being delivered nor an online one of the kinds sent again.
     NotADrainHold { why: String },
     /// T2 — the node is not `STOP_MODE`.
     NodeMode { mode: String },
@@ -189,7 +219,8 @@ impl RetryRefused {
         match self {
             Self::NotADrainHold { why } => format!(
                 "{why} — this action sends again only an offline document the drain holds for a \
-                 ruling; nothing was sent"
+                 ruling, or an online sale, return, service cash or cash advance held after a \
+                 lost answer; nothing was sent"
             ),
             Self::NodeMode { mode } => format!(
                 "the register is {mode}, not STOP_MODE — a BLOCKED register has recheck-tip; nothing \
@@ -198,7 +229,8 @@ impl RetryRefused {
             Self::ClassNotRetried { class } => format!(
                 "the held document's outcome ({}) is not one sent again by this action (a chain \
                  mismatch has its own ruling, mac-reseed; an unreadable answer is ruled after \
-                 check-held); nothing was sent",
+                 check-held; an online document is sent again only after a lost answer); nothing \
+                 was sent",
                 class.as_deref().unwrap_or("none recorded")
             ),
             Self::RestoredHold => "the register's state was rebuilt at the start around this hold \
@@ -293,9 +325,15 @@ impl From<sqlx::Error> for RetryError {
 #[derive(Debug)]
 pub struct Retried {
     pub fiscal_number: String,
-    pub reservation_id_hex: String,
+    pub reservation_id: ReservationId,
     pub lnd: i64,
     pub doc_type: String,
+    /// Issued online: no delivery to resume — the caller, which has the register's key, drives the
+    /// document on to `ACK` (`held_resolution::converge_after_accept_for_reservation`).
+    pub online: bool,
+    /// Where an online document rests after that (`None`: not run, or an offline document — the
+    /// drain's next tick carries it on).
+    pub document_state_after: Option<String>,
     /// The tax service's own id for the document.
     pub server_fiscal_no: String,
     /// The wire attempt this press made (the first send was 1); `None` — nothing was sent, the
@@ -303,18 +341,25 @@ pub struct Retried {
     pub sent: Option<i64>,
     /// Where the id came from: `last_chk`, `resend_answer`, `resend_duplicate_refusal`.
     pub proof: &'static str,
-    /// Part 1's resume after the acceptance (`None`: nothing to resume, e.g. after a lost answer).
+    /// Part 1's resume after the acceptance (`None`: nothing to resume, e.g. after a lost answer or
+    /// for an online document).
     pub delivery_resume: Option<DeliveryResumeOutcome>,
 }
 
 impl Retried {
+    /// An online document accepted, but not confirmed to the end now: the running service's
+    /// convergence tick does it.
+    pub fn accepted_but_unconfirmed(&self) -> bool {
+        self.online && self.document_state_after.as_deref() != Some("ACK")
+    }
+
     /// What `prro admin retry-delivery` prints first.
     pub fn report_line(&self) -> String {
         format!(
             "ADMIN_RETRY_DELIVERY OK fiscal_number={} reservation_id={} lnd={} doc_type={} \
-             server_fiscal_no={} sent={} proof={}",
+             server_fiscal_no={} sent={} proof={}{}",
             self.fiscal_number,
-            self.reservation_id_hex,
+            hex_lower(&self.reservation_id),
             self.lnd,
             self.doc_type,
             self.server_fiscal_no,
@@ -322,12 +367,19 @@ impl Retried {
                 Some(attempt) => format!("wire_attempt_{attempt}"),
                 None => "no_the_tax_service_already_had_it".to_string(),
             },
-            self.proof
+            self.proof,
+            match self.online {
+                true => format!(
+                    " document_state={}",
+                    self.document_state_after.as_deref().unwrap_or("-")
+                ),
+                false => String::new(),
+            }
         )
     }
 }
 
-/// A held offline document: reservation, document, lnd, type, routing class, content hash,
+/// A held document: reservation, document, lnd, type, routing class, content hash,
 /// previous hash, offline origin, its session, the node's mode, restored by NC-03.
 type HoldRow = (
     Vec<u8>,
@@ -349,30 +401,7 @@ pub async fn check(
     fiscal_number: &str,
 ) -> sqlx::Result<Result<Hold, RetryRefused>> {
     let not_a_hold = |why: String| Ok(Err(RetryRefused::NotADrainHold { why }));
-    // T1 — the register's one live offline session is the drain hold's (`ux_offline_active`
-    // allows one): DRAINING, or OPEN after an interrupted drain — the one definition,
-    // `held_resolution::DRAIN_HOLD_SESSION_STATES`…
-    let sessions: Vec<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT offline_session_id, state FROM offline_sessions \
-         WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') ORDER BY rowid",
-    )
-    .bind(fiscal_number)
-    .fetch_all(&mut *conn)
-    .await?;
-    let session_id = match sessions.as_slice() {
-        [(id, state)] if held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) => {
-            id.clone()
-        }
-        [] => return not_a_hold("the register has no offline session being delivered".into()),
-        [(_, state)] => return not_a_hold(format!("the register's offline session is {state}")),
-        many => {
-            return not_a_hold(format!(
-                "the register has {} live offline sessions",
-                many.len()
-            ))
-        }
-    };
-    // …the node's active reservation (current generation) awaits the ruling, its document
+    // T1 — the node's active reservation (current generation) awaits the ruling, its document
     // `SENDING`…
     let row: Option<HoldRow> = sqlx::query_as(&format!(
         "SELECT dr.reservation_id, fd.document_id, fd.lnd, fd.doc_type, dr.routing_class, \
@@ -404,17 +433,51 @@ pub async fn check(
     else {
         return not_a_hold("no document of the register is held for a ruling".into());
     };
-    // …an OFFLINE document of that session (the END and every online document are not).
-    if !offline {
-        return not_a_hold(format!(
-            "the held document (lnd {lnd}, {doc_type}) was issued online — it has its own rulings"
-        ));
-    }
-    if document_session.as_deref() != Some(session_id.as_slice()) {
-        return not_a_hold(format!(
-            "the held document (lnd {lnd}, {doc_type}) is not a document of the offline session \
-             being delivered"
-        ));
+    let online = !offline;
+    if online {
+        // …an ONLINE document of the kinds the resolver's own resend arm takes (the one
+        // definition; the session's END and the shift documents are not)…
+        if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+            return not_a_hold(format!(
+                "the held document (lnd {lnd}, {doc_type}) was issued online, and a shift document \
+                 or a session boundary issued online is not sent again: rule it \
+                 (resolve-operator-pending)"
+            ));
+        }
+    } else {
+        // …or an OFFLINE document of the register's one live offline session (`ux_offline_active`
+        // allows one), the drain hold's: DRAINING, or OPEN after an interrupted drain — the one
+        // definition, `held_resolution::DRAIN_HOLD_SESSION_STATES`.
+        let sessions: Vec<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT offline_session_id, state FROM offline_sessions \
+             WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') ORDER BY rowid",
+        )
+        .bind(fiscal_number)
+        .fetch_all(&mut *conn)
+        .await?;
+        let session_id = match sessions.as_slice() {
+            [(id, state)]
+                if held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) =>
+            {
+                id.clone()
+            }
+            [] => return not_a_hold("the register has no offline session being delivered".into()),
+            [(_, state)] => {
+                return not_a_hold(format!("the register's offline session is {state}"))
+            }
+            many => {
+                return not_a_hold(format!(
+                    "the register has {} live offline sessions",
+                    many.len()
+                ))
+            }
+        };
+        if document_session.as_deref() != Some(session_id.as_slice()) {
+            return not_a_hold(format!(
+                "the held document (lnd {lnd}, {doc_type}) is not a document of the offline \
+                 session being delivered"
+            ));
+        }
     }
     let to_arr = |what: &str, bytes: &[u8]| -> sqlx::Result<[u8; 16]> {
         <[u8; 16]>::try_from(bytes).map_err(|_| sqlx::Error::Decode(format!("{what} != 16").into()))
@@ -430,10 +493,7 @@ pub async fn check(
         return Ok(Err(RetryRefused::NodeMode { mode }));
     }
     // T3 — a class this action sends again.
-    if !routing_class
-        .as_deref()
-        .is_some_and(|class| RETRIED_CLASSES.contains(&class))
-    {
+    if !class_sent_again(online, routing_class.as_deref()) {
         return Ok(Err(RetryRefused::ClassNotRetried {
             class: routing_class,
         }));
@@ -448,6 +508,7 @@ pub async fn check(
         lnd,
         doc_type,
         routing_class,
+        online,
         unsigned_xml_sha256,
         previous_hash,
     }))
@@ -583,7 +644,9 @@ pub async fn retry_delivery(
 }
 
 /// The acceptance with the tax service's own id (the resolver's completion, the operator as the
-/// actor), then part 1's resume.
+/// actor), then, for a document of the drain, part 1's resume. An online document has no delivery
+/// to resume: as after the resolver's own acceptance, it is driven on to `ACK` — by the caller,
+/// under the same lease (`operator_actions`; this function has no signing context).
 #[allow(clippy::too_many_arguments)]
 async fn accept(
     pool: &SqlitePool,
@@ -619,25 +682,32 @@ async fn accept(
             why: e.to_string(),
         }));
     }
-    let delivery_resume = match resume_after_ruling(pool, fiscal_number, actor, clock).await {
-        Ok(None) => None,
-        Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
-        Err(ResumeError::Refused(refusal)) => Some(DeliveryResumeOutcome::Refused(refusal)),
-        Err(ResumeError::Internal(e)) => {
-            tracing::error!(
-                target: "prro::services::reconciliation::delivery_retry",
-                fiscal_number,
-                error = %format!("{e:#}"),
-                "delivery not resumed after the accepted re-send — run prro admin resume-delivery"
-            );
-            Some(DeliveryResumeOutcome::Failed(format!("{e:#}")))
+    let delivery_resume = if hold.online {
+        None
+    } else {
+        match resume_after_ruling(pool, fiscal_number, actor, clock).await {
+            Ok(None) => None,
+            Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
+            Err(ResumeError::Refused(refusal)) => Some(DeliveryResumeOutcome::Refused(refusal)),
+            Err(ResumeError::Internal(e)) => {
+                tracing::error!(
+                    target: "prro::services::reconciliation::delivery_retry",
+                    fiscal_number,
+                    error = %format!("{e:#}"),
+                    "delivery not resumed after the accepted re-send — run prro admin \
+                     resume-delivery"
+                );
+                Some(DeliveryResumeOutcome::Failed(format!("{e:#}")))
+            }
         }
     };
     Ok(Retried {
         fiscal_number: fiscal_number.to_string(),
-        reservation_id_hex: hex_lower(&hold.reservation_id),
+        reservation_id: hold.reservation_id,
         lnd: hold.lnd,
         doc_type: hold.doc_type.clone(),
+        online: hold.online,
+        document_state_after: None,
         server_fiscal_no,
         sent,
         proof,
@@ -807,6 +877,22 @@ mod tests {
             "OperatorEscalation",
         ] {
             assert!(RETRIED_CLASSES.contains(&class), "{class}");
+        }
+    }
+
+    /// An online document is sent again only after a lost answer; a drain hold by its list.
+    #[test]
+    fn an_online_hold_is_sent_again_only_after_a_lost_answer() {
+        assert!(class_sent_again(true, Some("TransientRetry")));
+        for class in RETRIED_CLASSES {
+            assert!(class_sent_again(false, Some(class)), "{class}");
+            if *class != "TransientRetry" {
+                assert!(!class_sent_again(true, Some(class)), "{class}");
+            }
+        }
+        for online in [true, false] {
+            assert!(!class_sent_again(online, Some("MacRecovery")));
+            assert!(!class_sent_again(online, None));
         }
     }
 }

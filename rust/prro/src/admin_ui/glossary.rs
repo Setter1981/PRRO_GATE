@@ -271,7 +271,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ACCEPTED_RULING_NOT_CONFIRMED" => {
             "рішення «прийнято» не записано: податкова не підтверджує номер документа"
         }
-        "OPERATOR_DELIVERY_RETRY" => "офлайн-документ передано ще раз (рішення оператора)",
+        "OPERATOR_DELIVERY_RETRY" => "документ передано ще раз (рішення оператора)",
         "DELIVERY_RETRY_ACCEPTED" => {
             "податкова прийняла документ, переданий ще раз (або вже мала його)"
         }
