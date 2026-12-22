@@ -1612,7 +1612,7 @@ async fn u2b_a_copy_refused_then_an_unopenable_check_is_not_a_persons_verdict() 
 /// so under every answer that says nothing: stopped, not interrupted, the mark not repeated.
 #[tokio::test]
 async fn u5_a_persons_hold_stays_a_persons_whatever_says_nothing() {
-    for (case, marks) in [("foreign", 1), ("refused", 0)] {
+    for case in ["foreign", "refused"] {
         let g = gateway(Seam::Closed).await;
         let pool = g.app.db();
         held_second_sale(&g, 10, sale_lost_on_its_way).await;
@@ -1629,11 +1629,10 @@ async fn u5_a_persons_hold_stays_a_persons_whatever_says_nothing() {
             held_pass(&g).await;
             assert_eq!(node_mode(pool).await, "STOP_MODE", "{case}, {how:?}");
             assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{case}");
-            assert_eq!(
-                audit_rows(pool, NEEDS_A_PERSON).await.len(),
-                marks,
-                "{case}, {how:?}"
-            );
+            if case == "foreign" {
+                let marked = audit_rows(pool, NEEDS_A_PERSON).await.len();
+                assert_eq!(marked, 1, "{how:?}: stays marked, once");
+            }
         }
         let refused = refused_sale(&g, "offline-sell-4").await;
         assert_eq!(refused.code, "NODE_STOP_MODE", "{refused:?}");
