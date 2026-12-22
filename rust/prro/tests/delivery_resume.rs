@@ -2012,6 +2012,37 @@ async fn a_second_call_has_nothing_to_resume() {
     assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "resumed once");
 }
 
+/// The `Accepted` ruling's post-step never ran (the service stopped before it). The drain repeats
+/// that step only for a document ruled OUT: here the tax service may still not show the document, so
+/// the return is a person's — tick after tick the shift stays in manual reconciliation, nothing is
+/// sent and nothing written, although every check of a resume passes. Asked by a person it is
+/// resumed, and the drain finishes.
+#[tokio::test]
+async fn the_drain_does_not_resume_by_itself_after_an_accepted_ruling() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+
+    for _ in 0..3 {
+        assert_eq!(tick(&g).await, (0, 0, false));
+        assert!(
+            audit_rows(pool, RESUMED).await.is_empty(),
+            "resumed by the drain, no person asked"
+        );
+        assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
+        assert_eq!(ledger(pool).await, before, "nothing changed");
+        assert_eq!(audit_total(pool).await, audits, "no row");
+    }
+
+    resume(&g).await.expect("a person's resume");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    assert!(tick(&g).await.2, "the drain finishes");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+}
+
 /// The effects are ONE transaction: the current shift returns first, then each detached shift;
 /// when a detached shift's move fails (a trigger refuses it), the current shift's move rolls
 /// back with it — both stay in manual reconciliation, the projection too, no row is written.
