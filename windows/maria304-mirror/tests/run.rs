@@ -412,8 +412,9 @@ impl Gateway for Fake {
         })
     }
 
-    fn wait_busy(&mut self, pause: Duration) {
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
         self.waits.push(pause);
+        stop_requested()
     }
 }
 
@@ -489,6 +490,7 @@ impl Stand {
             journal_path: &self.journal_path(),
             verified: &mut verified,
             heartbeat,
+            stop_requested: &run::never_stopped,
         }
         .pass(files)
     }
@@ -1045,6 +1047,223 @@ fn config_with_tax(tax: &[(&str, u8)]) -> Config {
     config
 }
 
+/// The device's close answer names the tax included in the receipt beside its total: that is no
+/// return, in the receipt's comparison or in the shift's before the Z.
+#[test]
+fn the_tax_in_a_receipt_is_written_down_and_is_not_taken_for_a_return() {
+    let answer = |close: CompBuilder| {
+        let mut frames = close_answer(0, 0, 0);
+        frames[1] = close.to_wire_payload();
+        frames
+    };
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("PREP1", &ok()); // 2
+    tap.call(&format!("FICD{}", line("Вино", 12_000, 1)), &ok()); // 3
+    tap.call(
+        &format!("COMP{}", comp(12_000, 0, 12_000)),
+        &answer(CompBuilder::new(17, 12_000, 0).with_included_tax(2_000, 0)),
+    ); // 4
+    tap.call("PREP1", &ok()); // 5
+    tap.call(&format!("BFCD{}", line("Вино", 6_000, 1)), &ok()); // 6
+    tap.call(
+        &format!("COMP{}", comp(0, 6_000, 6_000)),
+        &answer(CompBuilder::new(18, 0, 6_000).with_included_tax(0, 1_000)),
+    ); // 7
+    tap.call("NREP", &ok()); // 8
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    let journal = stand.journal();
+    assert_eq!(gateway.kinds(), ["SELL", "RETURN", "X_REPORT", "Z_REPORT"]);
+    assert_eq!(journal[0]["result"], json!("match"), "{}", journal[0]);
+    assert_eq!(
+        journal[0]["compare"]["device"],
+        json!({"sale_kopecks": 12_000, "return_kopecks": 0, "included_tax_kopecks": 2_000})
+    );
+    assert_eq!(journal[1]["result"], json!("match"), "{}", journal[1]);
+    assert_eq!(
+        journal[1]["compare"]["device"],
+        json!({"sale_kopecks": 0, "return_kopecks": 6_000, "included_tax_kopecks": 1_000})
+    );
+    assert_eq!(journal[2]["result"], json!("match"), "{}", journal[2]);
+    assert_eq!(journal[2]["shift"]["device"]["returns"], json!(6_000));
+    assert_eq!((counts.matched, counts.diverged), (3, 0));
+}
+
+/// The journal as (operation, frame, result, code).
+fn outcomes(journal: &[Value]) -> Vec<(String, u64, String, String)> {
+    journal
+        .iter()
+        .map(|line| {
+            let text = |field: &str| line[field].as_str().unwrap_or("-").to_owned();
+            (
+                text("op"),
+                line["frame"].as_u64().expect("a frame number"),
+                text("result"),
+                text("code"),
+            )
+        })
+        .collect()
+}
+
+fn outcome(op: &str, frame: u64, result: &str, code: &str) -> (String, u64, String, String) {
+    (op.to_owned(), frame, result.to_owned(), code.to_owned())
+}
+
+/// Receipt content with no receipt open is an operation of its own; nothing after it is taken
+/// for a part of a receipt that never began.
+#[test]
+fn receipt_content_on_its_own_never_begins_a_receipt() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("GCPR1", &ok()); // 2
+    tap.call("PSDt", &ok()); // 3: the client's probe
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 4
+    tap.call("CAIOI0000010000", &ok()); // 5
+    tap.call("NREP", &ok()); // 6
+    tap.call("NULL", &ok()); // 7
+    tap.sale(17, 2500, 1, 2500); // 8..10
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [
+            outcome("GCPR", 2, "not_mirrored", "RECEIPT_FRAME_ALONE"),
+            outcome("FICD", 4, "not_mirrored", "RECEIPT_FRAME_ALONE"),
+            outcome("CAIO", 5, "match", "-"),
+            outcome("NREP", 6, "match", "-"),
+            outcome("NULL", 7, "match", "-"),
+            outcome("receipt", 10, "match", "-"),
+        ]
+    );
+    assert_eq!(
+        gateway.kinds(),
+        ["SERVICE_IN", "X_REPORT", "Z_REPORT", "SHIFT_OPEN", "SELL"]
+    );
+    assert_eq!(counts.ignored, 3, "CSIN1, UPAS and the empty PSDt");
+
+    // A close with no receipt open is a receipt the recording does not hold whole.
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call(
+        &format!("COMP{}", comp(2500, 0, 2500)),
+        &close_answer(17, 2500, 0),
+    ); // 2
+    tap.close();
+    let files = stand.spool(&tap);
+    stand.pass(&mut Fake::new(), &files).expect("a pass");
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [outcome("receipt", 2, "not_mirrored", "PARTIAL_RECEIPT")]
+    );
+}
+
+/// A Z the device accepted while a receipt stands open in the recording: the receipt is written
+/// off as not closed, and the Z goes as any other. One the device refused waits for the receipt's
+/// end and has its line too.
+#[test]
+fn a_z_inside_a_receipt_never_closed_is_mirrored_and_the_receipt_written_off() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("PREP1", &ok()); // 2
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 3
+    tap.call("KASS", &ok()); // 4
+    tap.call("NREP", &refused("SOFTCHECK")); // 5
+    let mut gateway = Fake::new();
+    let files = stand.spool(&tap);
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert!(stand.journal().is_empty(), "the receipt is still open");
+
+    tap.call("NREP", &ok()); // 6
+    tap.call("NULL", &ok()); // 7
+    tap.sale(17, 2500, 1, 2500); // 8..10
+    let files = stand.spool(&tap);
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [
+            outcome("unclosed receipt", 3, "not_mirrored", "RECEIPT_NOT_CLOSED"),
+            outcome("NREP", 5, "not_mirrored", "DEVICE_REFUSED"),
+            outcome("NREP", 6, "match", "-"),
+            outcome("NULL", 7, "match", "-"),
+            outcome("receipt", 10, "match", "-"),
+        ],
+        "the Z has a line of its own"
+    );
+    assert_eq!(
+        gateway.kinds(),
+        ["X_REPORT", "Z_REPORT", "SHIFT_OPEN", "SELL"]
+    );
+    assert_eq!(gateway.keys()[1], key(1, 6));
+    assert_eq!(counts.matched, 3);
+    assert!(stand.pass(&mut gateway, &files).expect("a pass").is_empty());
+}
+
+#[test]
+fn every_shift_command_ends_a_receipt_left_open_and_a_refused_one_leaves_it_open() {
+    for (command, kind) in [
+        ("ZREP", "X_REPORT"),
+        ("NULL", "SHIFT_OPEN"),
+        ("nrep", "SHIFT_OPEN"),
+        ("CAIOI0000010000", "SERVICE_IN"),
+        ("CAIOO0000010000", "SERVICE_OUT"),
+    ] {
+        let stand = Stand::new();
+        let mut tap = Tap::new();
+        tap.connect(1);
+        tap.call("PREP1", &ok()); // 2
+        tap.call(command, &ok()); // 3
+        let files = stand.spool(&tap);
+        let mut gateway = Fake::new();
+        gateway.shift_open = kind != "SHIFT_OPEN";
+        stand.pass(&mut gateway, &files).expect("a pass");
+        assert_eq!(gateway.kinds(), [kind], "{command}");
+        assert_eq!(
+            outcomes(&stand.journal()),
+            [
+                outcome("unclosed receipt", 2, "not_mirrored", "RECEIPT_NOT_CLOSED"),
+                outcome(&command[..4], 3, "match", "-"),
+            ],
+            "{command}"
+        );
+
+        // Refused by the device: the receipt goes on and closes.
+        let stand = Stand::new();
+        let mut tap = Tap::new();
+        tap.connect(1);
+        tap.call("PREP1", &ok()); // 2
+        tap.call(command, &refused("SOFTBLOCK")); // 3
+        tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 4
+        tap.call(
+            &format!("COMP{}", comp(700, 0, 700)),
+            &close_answer(17, 700, 0),
+        ); // 5
+        let files = stand.spool(&tap);
+        let mut gateway = Fake::new();
+        stand.pass(&mut gateway, &files).expect("a pass");
+        assert_eq!(gateway.kinds(), ["SELL"], "{command}");
+        assert_eq!(
+            outcomes(&stand.journal()),
+            [
+                outcome(&command[..4], 3, "not_mirrored", "DEVICE_REFUSED"),
+                outcome("receipt", 5, "match", "-"),
+            ],
+            "{command}"
+        );
+    }
+}
+
 #[test]
 fn a_two_tax_line_goes_under_the_group_of_its_calculation_order_or_names_the_missing_key() {
     let mut tap = Tap::new();
@@ -1533,6 +1752,7 @@ fn the_heartbeat_counts_what_the_run_did_and_says_why_each_divergence_diverged()
         ("unreadable_lines", 0),
         ("shift_opened", 0),
         ("spool_lines_pending", 0),
+        ("spool_gaps", 0),
         ("state_writes_failed", 0),
         ("journal_writes_failed", 0),
         ("heartbeat_writes_failed", 0),

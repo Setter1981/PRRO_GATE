@@ -42,7 +42,7 @@ use maria304_driver::session::receipt::{parse_receipt, TaxLetter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::frames::{self, WireFrame};
+use crate::frames::{self, Assembled, WireFrame};
 use crate::heartbeat::{clean_gateway_message, counter, kind, Heartbeat};
 use crate::ops::{self, Op, OpKind};
 use crate::spool::{self, Connection, Dir, SpoolError};
@@ -77,12 +77,53 @@ pub trait Gateway {
     /// `GET /v1/status/<register>`.
     fn status(&mut self, register: &str) -> Result<Reply, String>;
     /// Wait `pause` after the gateway said "come back" ([`is_gateway_busy`]), before the same
-    /// request is sent again. The real gateway sleeps; a stand-in may only note it. (This
-    /// mirror has no stop of its own to cut the wait short: it runs in a console, and Ctrl+C
-    /// ends the process — the request waited for is not done, the next run sends it again.)
-    fn wait_busy(&mut self, pause: Duration) {
-        std::thread::sleep(pause);
+    /// request is sent again; `true` = a stop was asked for (`stop_requested`), and the wait
+    /// ended there. The real gateway sleeps; a stand-in may only note it.
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+        sleep_unless_stopped(pause, stop_requested)
     }
+}
+
+/// Sleep `pause`, looking every 100 ms whether a stop was asked for; `true` when it was.
+pub fn sleep_unless_stopped(pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut left = pause;
+    loop {
+        if stop_requested() {
+            return true;
+        }
+        if left.is_zero() {
+            return false;
+        }
+        let step = left.min(STEP);
+        std::thread::sleep(step);
+        left -= step;
+    }
+}
+
+/// What `run` and the service (`crate::service`) are started with, checked by `main`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// TEST register → its gateway's address.
+    pub gateways: BTreeMap<String, String>,
+    pub config: Config,
+    /// The tap's spool folder.
+    pub folder: PathBuf,
+    pub state: PathBuf,
+    pub journal: PathBuf,
+    pub heartbeat_dir: Option<PathBuf>,
+    /// `--from-now`.
+    pub from_now: bool,
+}
+
+/// The line `run` prints (and the service logs) after a pass.
+pub fn pass_line(counts: &Counts) -> Value {
+    json!({"pass": counts.to_json()})
+}
+
+/// The line `run` prints (and the service logs) when `--from-now` left something recorded out.
+pub fn from_now_line(operations_left_out: u64) -> Value {
+    json!({"from_now": {"operations_left_out": operations_left_out}})
 }
 
 /// The two codes with which the gateway says "come back": answered `503` with a `Retry-After`
@@ -177,6 +218,10 @@ pub struct State {
     /// (`--from-now`): never sent, and not part of the shift compared before a Z.
     #[serde(default)]
     pub from_now: BTreeMap<String, u64>,
+    /// `<spool file>:<connection>` → the last missing number of the holes already reported (a
+    /// serial link's only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gaps_seen: BTreeMap<String, u64>,
     /// Unreadable spool lines already counted.
     #[serde(default)]
     pub unreadable_seen: u64,
@@ -194,12 +239,36 @@ pub enum Stop {
     NotTest {
         register: String,
         reason: String,
+        /// The gateway answered for certain: it named another mode, or said the address is not
+        /// this register's (`403`). `false`: it did not say (an old gateway, a register not set
+        /// up yet, an error of its own) — that can change without the mirror's settings.
+        certain: bool,
+    },
+    /// The state file is there and is not one this program can read as its own.
+    StateDamaged {
+        path: PathBuf,
+        reason: String,
     },
     Spool(SpoolError),
     Io {
         path: PathBuf,
         reason: String,
     },
+    /// A stop was asked for ([`Runner::stop_requested`]): what was in progress is not done, and
+    /// goes under the same key at the next start. [`Runner::pass`] never returns it.
+    Requested,
+}
+
+impl Stop {
+    /// Waiting and trying again cannot mend it: the settings or the state file must be changed.
+    /// Everything else may pass by itself (the gateway down, starting or being updated, a folder
+    /// not there yet, a file held by another program).
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotTest { certain: true, .. } | Self::StateDamaged { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for Stop {
@@ -209,12 +278,17 @@ impl std::fmt::Display for Stop {
                 f,
                 "the gateway did not answer for {what}: {reason} — stopped; nothing after it was sent"
             ),
-            Self::NotTest { register, reason } => write!(
+            Self::NotTest {
+                register, reason, ..
+            } => write!(
                 f,
                 "register {register} is not a test register as far as its gateway says: {reason} — nothing is sent to it"
             ),
             Self::Spool(error) => write!(f, "{error}"),
-            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+            Self::Io { path, reason } | Self::StateDamaged { path, reason } => {
+                write!(f, "{}: {reason}", path.display())
+            }
+            Self::Requested => write!(f, "a stop was asked for"),
         }
     }
 }
@@ -236,6 +310,9 @@ pub struct Counts {
     pub unreadable: u64,
     /// Shifts the mirror opened itself.
     pub shift_opened: u64,
+    /// Holes found in a serial link's recording: file, connection, the first and the last
+    /// missing number.
+    pub spool_gaps: Vec<Value>,
 }
 
 impl Counts {
@@ -244,7 +321,7 @@ impl Counts {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "match": self.matched,
             "diverged": self.diverged,
             "unverified": self.unverified,
@@ -252,7 +329,11 @@ impl Counts {
             "ignored": self.ignored,
             "unreadable_lines": self.unreadable,
             "shift_opened": self.shift_opened,
-        })
+        });
+        if !self.spool_gaps.is_empty() {
+            out["spool_gaps"] = json!(self.spool_gaps);
+        }
+        out
     }
 }
 
@@ -333,13 +414,19 @@ pub fn plan(
         OpKind::Unclosed => {
             return skip(
                 "RECEIPT_NOT_CLOSED",
-                "the connection ended with the receipt open",
+                "the connection ended, or a shift command was accepted, with it open",
             )
         }
         OpKind::Refused { opcode, code } => {
             return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
         }
         OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
+        OpKind::Gap { what } => {
+            return skip(
+                "SPOOL_GAP",
+                format!("{what}: lines of the recording are missing inside it"),
+            )
+        }
         OpKind::Receipt { partial: true, .. } => {
             return skip(
                 "PARTIAL_RECEIPT",
@@ -413,19 +500,25 @@ fn op_name(op: &Op) -> String {
         OpKind::Cancelled => "cancelled receipt".to_owned(),
         OpKind::Unclosed => "unclosed receipt".to_owned(),
         OpKind::Command { text, .. } => text.chars().take(4).collect(),
-        OpKind::Refused { opcode, .. } | OpKind::Unanswered { opcode } => opcode.clone(),
+        OpKind::Refused { opcode, .. }
+        | OpKind::Unanswered { opcode }
+        | OpKind::Gap { what: opcode } => opcode.clone(),
     }
 }
 
 // ── The device's side ───────────────────────────────────────────────────
 
-/// What the device answered a close with: `COMP` + 90 digits, read as the emulator writes it
-/// (`protocol::comp_response`): segment 0 the check number, 1 the sale sum, 3 the return sum.
+/// What the device answered a close with: `COMP` + 90 digits (the layout:
+/// `protocol::comp_response`): segment 0 the check number, 1 the sale total, 5 the return total;
+/// 3 and 7 the taxes included in the one and in the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceClose {
     check: u64,
     sale: u64,
     returns: u64,
+    /// The taxes included in the receipt, all of them as one sum: segment 7 for a return,
+    /// segment 3 otherwise.
+    included_tax: u64,
     segments: Vec<u64>,
 }
 
@@ -439,6 +532,11 @@ fn device_close(answer: &[String]) -> Option<DeviceClose> {
         check: parsed.check_number,
         sale: parsed.sale_total_kopecks,
         returns: parsed.return_total_kopecks,
+        included_tax: if parsed.return_total_kopecks > 0 {
+            parsed.return_included_tax_kopecks
+        } else {
+            parsed.sale_included_tax_kopecks
+        },
         segments,
     })
 }
@@ -631,13 +729,13 @@ impl ConnectionBacklog {
 
 impl Backlog {
     /// The backlog as `state` leaves it.
-    fn new(connections: &[Connection], assembled: &[Vec<WireFrame>], state: &State) -> Self {
+    fn new(connections: &[Connection], assembled: &[Assembled], state: &State) -> Self {
         let mut backlog = Self {
             connections: Vec::new(),
             pending: Vec::new(),
         };
-        for (connection, frames) in connections.iter().zip(assembled) {
-            let part = ConnectionBacklog::new(connection, frames);
+        for (connection, assembled) in connections.iter().zip(assembled) {
+            let part = ConnectionBacklog::new(connection, &assembled.frames);
             let done = state.done.get(&done_key(connection)).copied().unwrap_or(0);
             backlog.pending.push(part.pending(done));
             backlog.connections.push(part);
@@ -669,7 +767,9 @@ fn stop_kind(stop: &Stop) -> Option<&'static str> {
         Stop::Spool(SpoolError::NewerFormat { .. }) => Some(kind::SPOOL_NEWER_FORMAT),
         Stop::Spool(SpoolError::Io { .. }) => Some(kind::SPOOL_READ_FAILED),
         // The state file and the journal: recorded at the call, which knows which it was.
-        Stop::Io { .. } => None,
+        Stop::Io { .. } | Stop::StateDamaged { .. } => None,
+        // Asked for: not an error.
+        Stop::Requested => None,
     }
 }
 
@@ -807,9 +907,26 @@ pub struct Runner<'a, G: Gateway> {
     pub verified: &'a mut BTreeSet<String>,
     /// Where counters and errors are reported, if anywhere (`--heartbeat-dir`).
     pub heartbeat: Option<&'a Heartbeat>,
+    /// Whether a stop was asked for (the service; a console run never asks). Looked at before
+    /// each operation, before each request and during every wait.
+    pub stop_requested: &'a dyn Fn() -> bool,
+}
+
+/// [`Runner::stop_requested`] of a run nobody stops but by ending the process.
+pub fn never_stopped() -> bool {
+    false
 }
 
 impl<G: Gateway> Runner<'_, G> {
+    /// `Err(Stop::Requested)` once a stop was asked for.
+    fn go_on(&self) -> Result<(), Stop> {
+        if (self.stop_requested)() {
+            Err(Stop::Requested)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Report to the heartbeat, if there is one.
     fn beat(&self, report: impl FnOnce(&Heartbeat)) {
         if let Some(heartbeat) = self.heartbeat {
@@ -866,16 +983,21 @@ impl<G: Gateway> Runner<'_, G> {
         };
         let mut left_out = 0;
         for connection in &spool.connections {
-            let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+            let assembled = frames::assemble(connection);
+            let grouped = ops::group(&assembled, connection.closed);
             left_out += grouped.ops.len() as u64;
             state.from_now.insert(done_key(connection), grouped.settled);
+            if let Some(hole) = assembled.holes.last() {
+                state.gaps_seen.insert(done_key(connection), hole.to);
+            }
         }
         state.done.clone_from(&state.from_now);
         self.save(&state)?;
         Ok(Some(left_out))
     }
 
-    /// Deal with every operation of `files` not yet done (files in the order given).
+    /// Deal with every operation of `files` not yet done (files in the order given). A stop asked
+    /// for ends the pass early, the state file written, with what it did until then.
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
         self.beat(|h| h.add(counter::PASSES, 1));
         self.pass_over(files).inspect_err(|stop| {
@@ -894,11 +1016,7 @@ impl<G: Gateway> Runner<'_, G> {
         };
         state.unreadable_seen = spool.unreadable;
         self.beat(|h| h.add(counter::UNREADABLE_LINES, counts.unreadable));
-        let assembled: Vec<Vec<WireFrame>> = spool
-            .connections
-            .iter()
-            .map(|connection| frames::assemble(connection).frames)
-            .collect();
+        let assembled: Vec<Assembled> = spool.connections.iter().map(frames::assemble).collect();
         // How far behind the tap: only worth working out when someone is told.
         let mut backlog = self
             .heartbeat
@@ -909,14 +1027,17 @@ impl<G: Gateway> Runner<'_, G> {
         // The device's shift per register, rebuilt from the whole recording at every pass.
         let mut shifts: BTreeMap<String, ShiftSums> = BTreeMap::new();
         for (index, connection) in spool.connections.iter().enumerate() {
-            self.connection(
+            match self.connection(
                 connection,
                 &assembled[index],
                 &mut state,
                 &mut shifts,
                 &mut counts,
                 backlog.as_mut().map(|backlog| (backlog, index)),
-            )?;
+            ) {
+                Err(Stop::Requested) => break,
+                other => other?,
+            }
         }
         self.save(&state)?;
         Ok(counts)
@@ -930,10 +1051,48 @@ impl<G: Gateway> Runner<'_, G> {
         }
     }
 
+    /// The holes of `connection` not reported yet: counted, said in the heartbeat and in the
+    /// pass's line.
+    fn report_gaps(
+        &self,
+        connection: &Connection,
+        assembled: &Assembled,
+        state: &mut State,
+        counts: &mut Counts,
+    ) {
+        let done_key = done_key(connection);
+        for hole in &assembled.holes {
+            if state
+                .gaps_seen
+                .get(&done_key)
+                .is_some_and(|seen| hole.to <= *seen)
+            {
+                continue;
+            }
+            state.gaps_seen.insert(done_key.clone(), hole.to);
+            counts.spool_gaps.push(json!({
+                "file": connection.file,
+                "conn": connection.conn,
+                "from": hole.from,
+                "to": hole.to,
+            }));
+            self.beat(|h| {
+                h.add(counter::SPOOL_GAPS, 1);
+                h.error(
+                    kind::SPOOL_GAP,
+                    &format!(
+                        "{} connection {}: lines {}..={} are missing from the recording",
+                        connection.file, connection.conn, hole.from, hole.to
+                    ),
+                );
+            });
+        }
+    }
+
     fn connection(
         &mut self,
         connection: &Connection,
-        frames: &[WireFrame],
+        assembled: &Assembled,
         state: &mut State,
         shifts: &mut BTreeMap<String, ShiftSums>,
         counts: &mut Counts,
@@ -941,7 +1100,8 @@ impl<G: Gateway> Runner<'_, G> {
     ) -> Result<(), Stop> {
         let done_key = done_key(connection);
         let start = state.done.get(&done_key).copied().unwrap_or(0);
-        let grouped = ops::group(frames, connection.closed);
+        let grouped = ops::group(assembled, connection.closed);
+        self.report_gaps(connection, assembled, state, counts);
         let register = connection
             .device
             .as_deref()
@@ -958,6 +1118,7 @@ impl<G: Gateway> Runner<'_, G> {
             if op.frame < start {
                 continue;
             }
+            self.go_on()?;
             let record = self.one(
                 connection,
                 op,
@@ -1156,8 +1317,11 @@ impl<G: Gateway> Runner<'_, G> {
                     gateway["return_total_kopecks"].as_u64(),
                 );
                 let equal = theirs == (Some(device.sale), Some(device.returns));
+                // The device's included tax is written down only: the gateway's answer does not
+                // carry the document's tax sum, so there is nothing to hold it against.
                 record["compare"] = json!({
-                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns},
+                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns,
+                               "included_tax_kopecks": device.included_tax},
                     "gateway": {"sale_kopecks": theirs.0, "return_kopecks": theirs.1},
                 });
                 Ok(if equal {
@@ -1299,7 +1463,8 @@ impl<G: Gateway> Runner<'_, G> {
 
     /// POST one command, asking again while the gateway is unreachable or still working, and
     /// after the wait it asked for while it says "come back" ([`is_gateway_busy`]) — always the
-    /// same command, the same key.
+    /// same command, the same key. A stop asked for is seen before each POST and in every wait,
+    /// never after an answer: an answer that came is always used.
     fn send(&mut self, register: &str, command: &Value) -> Result<Reply, Stop> {
         self.verify(register)?;
         let unreachable = |reason: String| Stop::GatewayUnreachable {
@@ -1316,8 +1481,9 @@ impl<G: Gateway> Runner<'_, G> {
         let mut repeat = false;
         loop {
             if repeat {
-                std::thread::sleep(self.retry.pause);
+                sleep_unless_stopped(self.retry.pause, self.stop_requested);
             }
+            self.go_on()?;
             self.beat(|h| {
                 h.add(counter::COMMANDS_POSTED, 1);
                 if repeat {
@@ -1330,8 +1496,7 @@ impl<G: Gateway> Runner<'_, G> {
                 // "Come back": nothing was recorded — not an answer, not a retry; the same
                 // request again once the gateway's wait is over.
                 Ok(reply) if is_gateway_busy(&reply) => {
-                    self.wait_as_asked(&reply, &mut waited)
-                        .map_err(unreachable)?;
+                    self.wait_as_asked(&reply, &mut waited, &unreachable)?;
                     repeat = false;
                     continue;
                 }
@@ -1343,6 +1508,7 @@ impl<G: Gateway> Runner<'_, G> {
                 }
                 Err(reason) => last = reason,
             }
+            self.go_on()?;
             unanswered += 1;
             if unanswered >= self.retry.attempts.max(1) {
                 return Err(unreachable(last));
@@ -1352,19 +1518,27 @@ impl<G: Gateway> Runner<'_, G> {
     }
 
     /// The gateway said "come back": wait as it asked ([`busy_wait`]), counted — unless this
-    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `Err` says why it is unanswered.
-    fn wait_as_asked(&mut self, reply: &Reply, waited: &mut Duration) -> Result<(), String> {
+    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `unreachable` of why it is
+    /// unanswered. A stop asked for ends the wait.
+    fn wait_as_asked(
+        &mut self,
+        reply: &Reply,
+        waited: &mut Duration,
+        unreachable: &dyn Fn(String) -> Stop,
+    ) -> Result<(), Stop> {
         let pause = busy_wait(reply.retry_after.as_deref());
         if *waited + pause > BUSY_WAIT_CAP {
-            return Err(format!(
+            return Err(unreachable(format!(
                 "it still answers HTTP 503 {} after {} s of waiting",
                 reply.body["error_code"].as_str().unwrap_or("?"),
                 waited.as_secs()
-            ));
+            )));
         }
         *waited += pause;
         self.beat(|h| h.add(counter::GATEWAY_BUSY_WAITS, 1));
-        self.gateway.wait_busy(pause);
+        if self.gateway.wait_busy(pause, self.stop_requested) {
+            return Err(Stop::Requested);
+        }
         Ok(())
     }
 
@@ -1381,26 +1555,37 @@ impl<G: Gateway> Runner<'_, G> {
         };
         let mut waited = Duration::ZERO;
         let reply = loop {
-            let reply = self.gateway.status(register).map_err(unreachable)?;
+            self.go_on()?;
+            let reply = match self.gateway.status(register) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    self.go_on()?;
+                    return Err(unreachable(reason));
+                }
+            };
             if !is_gateway_busy(&reply) {
                 break reply;
             }
-            self.wait_as_asked(&reply, &mut waited)
-                .map_err(unreachable)?;
+            self.wait_as_asked(&reply, &mut waited, &unreachable)?;
         };
-        let not_test = |reason: String| Stop::NotTest {
+        let not_test = |certain: bool, reason: String| Stop::NotTest {
             register: register.to_owned(),
             reason,
+            certain,
         };
         match (reply.status, reply.body.get("fiscal_mode").and_then(Value::as_str)) {
             (200, Some("test")) => {
                 self.verified.insert(register.to_owned());
                 Ok(())
             }
-            (status, Some(mode)) => Err(not_test(format!(
+            (status, Some(mode)) => Err(not_test(mode != "test", format!(
                 "its status answer (HTTP {status}) says fiscal_mode {mode:?}"
             ))),
-            (status, None) => Err(not_test(format!(
+            (403, None) => Err(not_test(true, format!(
+                "HTTP 403 {}: the address of --gateway-map is another register's",
+                reply.body["error_code"].as_str().unwrap_or("-")
+            ))),
+            (status, None) => Err(not_test(false, format!(
                 "its status answer (HTTP {status}) does not say the fiscal mode (a gateway too old to say it, or not that register's gateway)"
             ))),
         }
@@ -1494,12 +1679,21 @@ fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
 }
 
 pub fn load_state(path: &Path) -> Result<State, Stop> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| Stop::Io {
+    let damaged = |why: String| {
+        let reason = format!(
+            "the state file is damaged ({why}); delete it to start the spool over — sent \
+             operations are replayed by the gateway, not issued twice"
+        );
+        Stop::StateDamaged {
             path: path.to_path_buf(),
-            reason: format!("the state file is damaged ({e}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
-        }),
+            reason,
+        }
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        // Not UTF-8.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(damaged(e.to_string())),
         Err(e) => Err(Stop::Io {
             path: path.to_path_buf(),
             reason: e.to_string(),
@@ -1629,7 +1823,7 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
     };
     let mut open_shifts: BTreeSet<&str> = BTreeSet::new();
     for connection in &spool.connections {
-        let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+        let grouped = ops::group(&frames::assemble(connection), connection.closed);
         let register = connection
             .device
             .as_deref()
@@ -1697,6 +1891,7 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
 // ── The real gateway ─────────────────────────────────────────────────────
 
 /// The gateway over HTTP: each register at its own address (`--gateway-map`).
+#[derive(Clone)]
 pub struct HttpGateway {
     by_register: BTreeMap<String, String>,
     agent: ureq::Agent,
@@ -1765,11 +1960,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_device_close_is_read_as_the_emulator_writes_it() {
-        let body = CompBuilder::new(42, 11_000, 250).to_body();
-        let close = device_close(&[format!("COMP{body}")]).expect("reads");
-        assert_eq!((close.check, close.sale, close.returns), (42, 11_000, 250));
-        assert_eq!(close.segments, vec![42, 11_000, 0, 250, 0, 0, 0, 0, 0]);
+    fn the_device_close_is_read_by_the_devices_layout() {
+        let close = |body: CompBuilder| {
+            device_close(&[format!("COMP{}", body.to_body())]).expect("a close reads")
+        };
+        // A sale with tax in it: the tax is not a return.
+        let sale = close(CompBuilder::new(42, 11_000, 0).with_included_tax(1_833, 0));
+        assert_eq!((sale.check, sale.sale, sale.returns), (42, 11_000, 0));
+        assert_eq!(sale.included_tax, 1_833);
+        assert_eq!(sale.segments, vec![42, 11_000, 0, 1_833, 0, 0, 0, 0, 0]);
+        let ret = close(CompBuilder::new(43, 0, 600).with_included_tax(0, 100));
+        assert_eq!((ret.check, ret.sale, ret.returns), (43, 0, 600));
+        assert_eq!(ret.included_tax, 100);
+        assert_eq!(ret.segments, vec![43, 0, 0, 0, 0, 600, 0, 100, 0]);
         assert_eq!(device_close(&["COMP123".to_owned()]), None);
         assert_eq!(device_close(&["DONE".to_owned()]), None);
     }
