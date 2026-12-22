@@ -2,7 +2,8 @@
 //! register whose offline backlog was being delivered goes back to selling offline.
 //!
 //! **The principle.** The register sells offline while the tax service cannot be asked; once it
-//! answers, today's rules apply unchanged (heal, or stay stopped for a person).
+//! answers something that can be read, today's rules apply unchanged (heal, or stay stopped for a
+//! person).
 //!
 //! The link drops in the middle of the drain. Before this module nothing returned the register to
 //! `OFFLINE` — there was no `GOING_ONLINE → OFFLINE` and no `DRAINING → OPEN`: a replay whose
@@ -40,11 +41,12 @@
 //!   offline document rests `SENDING` under an `OPEN` session only after an interrupt) and not
 //!   one boot restored around a lost `node_state` row (NC-03);
 //! * I6 `HOLD_NEEDS_A_PERSON` (review round R1) — the tax service has never answered about THIS
-//!   hold with a verdict for a person: a foreign tip or an unreadable answer (the resolver's
-//!   `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its bytes (the resend's
-//!   `HELD_RESEND_RESULT` row, verdict `Refused`) — `held_resolution::hold_needs_a_person`.
-//!   Such an answer is final for the hold: the register stays stopped for a person. "The
-//!   attempts are spent" is not such a verdict (nothing was refused);
+//!   hold with a verdict for a person: a foreign tip or "no document" about a register with
+//!   history (the resolver's `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its
+//!   bytes (the resend's `HELD_RESEND_RESULT` row, verdict `Refused`) —
+//!   `held_resolution::hold_needs_a_person`. Such an answer is final for the hold: the register
+//!   stays stopped for a person. "The attempts are spent" is not such a verdict (nothing was
+//!   refused), nor is an answer that cannot be read (nothing was learnt);
 //! * I5 `MODE` — the node is `GOING_ONLINE`, or `STOP_MODE` WITH such a hold (a stop without one
 //!   has another cause — 50 holds, a sent document the tax service does not know, boot — and is
 //!   not touched).
@@ -78,8 +80,9 @@
 //!   so there is no hold: the node is `GOING_ONLINE` (I5) and the session usually still `OPEN` (I1),
 //!   which stays as it is; a sale made meanwhile joins the tail;
 //! * the supervisor's held-probe tick, when the resolver's pass reports that the `lastChk` of a
-//!   resting hold could not be asked (`HeldResolution::last_chk_not_asked`) — cause
-//!   [`Cause::HeldLastChkUnreachable`], under the register's write lease.
+//!   resting hold could not be asked, or that its answer says nothing
+//!   (`HeldResolution::last_chk_not_asked`) — cause [`Cause::HeldLastChkUnreachable`], under the
+//!   register's write lease.
 //!
 //! Every caller of [`interrupt`] holds the register's write lease (review round R2): the
 //! offline gates of a sale (the close's code reserve, the 36-hour limit) run before its
@@ -87,7 +90,8 @@
 //!
 //! An operator's own drain and `prro admin check-held` do not interrupt: a person is there.
 //! [`restore_stop`] is called where the classic stop is needed: by the resolver's pass when
-//! `lastChk` was answered (before slice E2's logic, unchanged after it), by the operator's
+//! `lastChk` was answered with something that can be read (before slice E2's logic, unchanged
+//! after it), by the operator's
 //! «Передати ще раз» and rulings before they run (`operator_actions`), and by boot before its
 //! per-register loop (boot only ever sees the classic stop) — after it has settled, while the
 //! register is still `OFFLINE`, the documents not issued yet of a sale the process died in the
@@ -133,7 +137,8 @@ pub const INTERRUPT_ENDED_EVENT: &str = "OFFLINE_DRAIN_INTERRUPT_ENDED";
 pub enum Cause {
     /// The drain's `lastChk` of a `SENT` / `KVT1` head could not be asked.
     LastChkUnreachable,
-    /// The resolver's `lastChk` over a resting drain hold could not be asked.
+    /// The resolver's `lastChk` over a resting drain hold could not be asked, or its answer says
+    /// nothing.
     HeldLastChkUnreachable,
     /// The drain looked before its first send and may send nothing (the Warning
     /// `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` / `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row says why).

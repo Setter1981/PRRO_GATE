@@ -42,6 +42,7 @@ use prro::services::reconciliation::held_resolution::{
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+use prro::services::write_path::error_routing::RetryClass;
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_send::{resend_verdict, ResendVerdict};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -917,6 +918,109 @@ async fn t3_a_foreign_unreadable_empty_or_failed_latest_check_keeps_the_hold() {
             "a failed probe learns nothing: {:?}",
             r.outcome
         );
+        assert_hold_untouched(&app, 1, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before, "no send, whatever the answer");
+}
+
+/// What counts as "`lastChk` was not asked" (`last_chk_not_asked`), over every error the channel can
+/// return and the answers with a content: an answer that says nothing about what the tax service
+/// holds — no answer, an error status of the call, a body that does not decode, the service's own
+/// "could not" (`-3`, `-4`), a check that cannot be opened. Every other answer is an answer.
+#[tokio::test]
+async fn t3b_an_answer_that_says_nothing_counts_as_not_asked() {
+    use prro::transports::dps::error::AuthorizationKind;
+    use prro_domain::delivery::{DecodedResponseDigest, GrpcStatusDigest};
+
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let res = hold_first_sale(&app, &tax).await;
+    let sends_before = tax.sends();
+    let server = |code: i32| DpsError::Server {
+        code,
+        message: "text".into(),
+    };
+    let authorization = |code: i32, kind: AuthorizationKind| DpsError::Authorization {
+        code,
+        kind,
+        message: "text".into(),
+    };
+
+    let rows: Vec<(Result<CheckAck, DpsError>, bool)> = vec![
+        // Nothing learnt.
+        (Err(DpsError::Transport("reset".into())), true),
+        (
+            Err(DpsError::RemoteStatus {
+                code: "Unauthenticated".into(),
+                message: "text".into(),
+                digest: GrpcStatusDigest::from_transport_digest([0xAB; 32]),
+            }),
+            true,
+        ),
+        (
+            Err(DpsError::Indeterminate {
+                code: -4,
+                message: "text".into(),
+                digest: DecodedResponseDigest::from_transport_digest([0xAB; 32]),
+            }),
+            true,
+        ),
+        (Err(server(-3)), true),
+        (Err(DpsError::Decode("status 0".into())), true),
+        (Ok(ack("SFN-1", vec![0x5A; 96])), true),
+        (Ok(ack("SFN-1", vec![])), true),
+        (Ok(ack("", vec![0x5A; 96])), true),
+        // Answers about the register or the request.
+        (
+            Err(authorization(-1, AuthorizationKind::DocumentReject)),
+            false,
+        ),
+        (
+            Err(authorization(
+                -13,
+                AuthorizationKind::FiscalNumberNotRegistered,
+            )),
+            false,
+        ),
+        (
+            Err(authorization(
+                -14,
+                AuthorizationKind::FiscalNumberNotRegistered,
+            )),
+            false,
+        ),
+        (Err(server(-2)), false),
+        (Err(server(-5)), false),
+        (Err(server(-6)), false),
+        (Err(server(-7)), false),
+        (Err(server(-11)), false),
+        (Err(server(-12)), false),
+        (Err(server(-15)), false),
+        (Err(server(-16)), false),
+        // Our own defects, never made by the real `lastChk`: as before.
+        (Err(DpsError::Internal("wrapper".into())), false),
+        (Err(DpsError::QueryNotSupported("query")), false),
+        (
+            Err(DpsError::ServerFiscalIdMismatch {
+                expected_id: "A".into(),
+                actual_id: "B".into(),
+            }),
+            false,
+        ),
+        // Readable answers.
+        (Err(DpsError::NotFound), false),
+        (Ok(ack("", vec![])), false),
+        (
+            Ok(ack("FOREIGN-1", attached_cms(b"<RQ>someone else's</RQ>"))),
+            false,
+        ),
+    ];
+    for (answer, says_nothing) in rows {
+        let row = format!("{answer:?}");
+        tax.script_last(answer);
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert_eq!(r.last_chk_not_asked, says_nothing, "{row}");
         assert_hold_untouched(&app, 1, res).await;
     }
     assert_eq!(tax.sends(), sends_before, "no send, whatever the answer");
@@ -4103,7 +4207,7 @@ async fn g7_the_first_document_held_in_the_drain_is_sent_again_and_the_drain_goe
 }
 
 /// G8 — a drain hold WITH a predecessor, and the tax service says it holds nothing: kept, and
-/// marked for a person once (`HELD_NEEDS_A_PERSON`) — as an answer that cannot be read was.
+/// marked for a person once (`HELD_NEEDS_A_PERSON`).
 #[tokio::test]
 async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
     for (shape, nothing) in no_document_answers() {
@@ -4290,6 +4394,7 @@ fn decide_table() {
         (
             ProbeOutcome::Unexpected {
                 dps_error: "-4".into(),
+                class: RetryClass::TransientRetry,
             },
             Decision::Keep(KeepReason::Indeterminate {
                 reason: "-4".into(),

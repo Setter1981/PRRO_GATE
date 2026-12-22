@@ -238,23 +238,26 @@ in the same offline session, the receipts numbered and chained after the last on
 limit counted from the session's own start and the offline codes as always. Three causes:
 `lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
 document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
-service's question about it gets no answer; `nothing_may_be_sent` — a code request's answer was lost
-(or a document was ruled "not accepted — deliver the rest") and the drain, before its first send, may
-send nothing (the WARNING row before it says why:
+service's question about it gets no answer, or one that says nothing; `nothing_may_be_sent` — a code
+request's answer was lost (or a document was ruled "not accepted — deliver the rest") and the drain,
+before its first send, may send nothing (the WARNING row before it says why:
 `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` or `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, §6e; no document
 held). What the cashier sees: sales accepted offline. What
 support sees: the status page's attention `DELIVERY_HELD_SELLING_OFFLINE` while a document is held
 (the register sells, one document waits for the tax service), `OFFLINE` mode, the interrupt's row.
 While a document is held the return-online probe leaves the register alone and `prro admin go-online`
 is refused (`DELIVERY_HELD`, exit 64; on the page: «Документ каси чекає на передачу до ДПС…») — only
-the held document's resolution takes the register back. Once the tax service answers, the service
-first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row, `by` = the resolver /
-the operator / boot) and today's rules apply unchanged: the document there → accepted; the one
-before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
-below — and after such an answer (another tip, an answer the service could not read, a refusal of
-the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row) the drain is
-never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link (the drain
-starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
+the held document's resolution takes the register back. An answer that cannot be read, or says
+nothing about the document — a refusal by the server in front of the service, "could not" (`-3`,
+`-4`), garbage instead of the check — counts as no answer: the register goes on selling offline, the
+question is asked again, no person is needed. Once the tax service answers something that can be
+read, the service first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row,
+`by` = the resolver / the operator / boot) and today's rules apply unchanged: the document there →
+accepted; the one before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
+below — and after a verdict for a person (another tip, "no document" of a register that has some, a
+refusal of the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row)
+the drain is never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link
+(the drain starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
 register sells offline, the return-online probe waiting for the drain to be due. A restart in this
 state first issues offline a sale the process died in the middle of, then puts the classic stop back
 (nothing is sent; the register sells offline again after the first question that gets no answer). An
