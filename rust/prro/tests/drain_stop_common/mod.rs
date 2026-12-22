@@ -92,6 +92,9 @@ pub struct TaxService {
     cut: Mutex<Option<(usize, Arc<prro::transports::dps::GrpcDpsChannel>)>>,
     pub envelopes: Mutex<Vec<CheckEnvelope>>,
     refused: Mutex<Vec<String>>,
+    /// It took an offline session's BEGIN and not its END yet.
+    holds_session: AtomicBool,
+    status_tells_the_session: AtomicBool,
 }
 
 impl TaxService {
@@ -116,7 +119,15 @@ impl TaxService {
             cut: Mutex::new(None),
             envelopes: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            holds_session: AtomicBool::new(false),
+            status_tells_the_session: AtomicBool::new(false),
         })
+    }
+    /// `statusRro` answers as the real tax service does (live experiment E19): `online:false`
+    /// from an offline session's BEGIN until its END. Off unless a test asks for it — by
+    /// default `statusRro` answers `online:true` always.
+    pub fn status_tells_the_session(&self) {
+        self.status_tells_the_session.store(true, Ordering::SeqCst);
     }
     /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
     pub fn drop_send_in(&self, ahead: usize) {
@@ -179,6 +190,14 @@ impl TaxService {
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(sign.to_vec());
+        // An offline session's BEGIN is `<C T="109">`, its END `<C T="110">`.
+        let xml = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
+        let is = |tag: &[u8]| xml.windows(tag.len()).any(|w| w == tag);
+        if is(br#"<C T="109">"#) {
+            self.holds_session.store(true, Ordering::SeqCst);
+        } else if is(br#"<C T="110">"#) {
+            self.holds_session.store(false, Ordering::SeqCst);
+        }
     }
     pub fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
@@ -359,9 +378,11 @@ impl DpsChannel for TaxService {
     }
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        let offline_there = self.status_tells_the_session.load(Ordering::SeqCst)
+            && self.holds_session.load(Ordering::SeqCst);
         Ok(StatusSnapshot {
             open_shift: true,
-            online: true,
+            online: !offline_there,
             last_signer: "stub".into(),
         })
     }
