@@ -133,6 +133,40 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
     }
 }
 
+/// READ-14, red until it is fixed (`harness_reads_and_link`; made smaller by hand). An offline
+/// session's BEGIN was taken by the tax service and its confirmation lost; the start is told of the
+/// check before it (READ-3), and the BEGIN goes to manual reconciliation. The tax service holds the
+/// register's session, so it answers "not online"; the return-online probe takes the session for the
+/// register's own only while its BEGIN is `SENT` / `KVT1` / `KVT2` / `ACK`
+/// (`return_online_probe::own_session_at_tax_service`). The register stays `OFFLINE` for good, every
+/// answer true, and refuses every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`).
+#[test]
+#[ignore = "READ-14: the BEGIN the tax service took is in manual reconciliation, so the return-online \
+            probe does not take the session for the register's own: OFFLINE for good"]
+fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online() {
+    let case = ReadsCase {
+        regs: 1,
+        bare: false,
+        ops: vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+            Op::DropAt { n: 3, took: true },
+            Op::Ticks(1),
+            Op::LinkUp,
+            Op::ReadFault {
+                reg: 0,
+                kind: FaultKind::Lag(1),
+                calls: 1,
+            },
+            Op::Reboot,
+        ],
+    };
+    reads::run_case(&case, true);
+}
+
 // ─── directed ─────────────────────────────────────────────────────────────────────
 
 /// Register 0's answered request, which must have been answered at all.
