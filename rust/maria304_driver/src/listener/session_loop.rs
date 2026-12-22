@@ -19,7 +19,7 @@ use crate::protocol::{Command, Response};
 #[cfg(test)]
 use crate::session::dispatcher::dispatch;
 use crate::session::dispatcher::{
-    dispatch_prepare, dispatch_with_result, Clock, Correlation, DispatchPrepared, Identity,
+    dispatch_prepare, dispatch_with_result, err, Clock, Correlation, DispatchPrepared, Identity,
 };
 use crate::session::Session;
 use crate::wire::{decode_frame, FrameError};
@@ -194,9 +194,7 @@ async fn process_buffered(
         Err(FrameError::BadCrc) => {
             metrics.record_frame_error(); // M6
             buf.drain(..1);
-            Some(vec![Response::Error(
-                crate::protocol::error_codes::ErrorCode::SoftBadCs,
-            )])
+            Some(err(crate::protocol::error_codes::ErrorCode::SoftBadCs))
         }
         Err(FrameError::NoFrameFound) => {
             metrics.record_frame_error(); // M6
@@ -206,9 +204,7 @@ async fn process_buffered(
         Err(FrameError::InvalidCmdLen(_)) => {
             metrics.record_frame_error(); // M6
             buf.drain(..1);
-            Some(vec![Response::Error(
-                crate::protocol::error_codes::ErrorCode::SoftBlock,
-            )])
+            Some(err(crate::protocol::error_codes::ErrorCode::SoftBlock))
         }
     }
 }
@@ -253,9 +249,7 @@ fn try_handle_buffered(
             // Drop one byte and surface the wire error on the
             // outbound side so the client can request a resend.
             buf.drain(..1);
-            Some(vec![Response::Error(
-                crate::protocol::error_codes::ErrorCode::SoftBadCs,
-            )])
+            Some(err(crate::protocol::error_codes::ErrorCode::SoftBadCs))
         }
         Err(FrameError::NoFrameFound) => {
             // Buffer is definitely corrupt — flush it entirely.
@@ -266,9 +260,7 @@ fn try_handle_buffered(
             // Cannot happen on decode path (codec enforces 4..=252),
             // but surface as SOFT error just in case.
             buf.drain(..1);
-            Some(vec![Response::Error(
-                crate::protocol::error_codes::ErrorCode::SoftBlock,
-            )])
+            Some(err(crate::protocol::error_codes::ErrorCode::SoftBlock))
         }
     }
 }

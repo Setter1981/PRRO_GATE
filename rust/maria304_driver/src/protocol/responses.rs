@@ -9,7 +9,7 @@
 //! | [`Work`]       | `WRK`                         | Heartbeat for long-running commands (2 s interval).  |
 //! | [`Printing`]   | `PRN`                         | Heartbeat specific to print activity.                |
 //! | [`Done`]       | `DONE`                        | Last artefact before `READY` on success.             |
-//! | [`Error`]      | `SOFT…` identifier            | Terminal failure; no further frames until next cmd.  |
+//! | [`Error`]      | `SOFT…` identifier            | Refusal, in place of `DONE`; `READY` still follows.  |
 //! | [`Data`]       | `<cmd><payload>`              | Command-specific body (CONF, CCAS, COMP, GLCN, …).   |
 //!
 //! The real firmware streams multiple frames per command: typically

@@ -23,6 +23,7 @@ use crate::protocol::{
     error_codes::ErrorCode, Command, CompBuilder, ConfBuilder, ConfMode, Response, SysKey,
 };
 
+use super::opcodes;
 use super::state::{OpenReceipt, Session, SessionState};
 
 /// Identity material that does not change during a session — set at
@@ -82,14 +83,14 @@ pub struct Correlation {
 /// Dispatch one command — mutates `session` and returns the frames
 /// the driver should emit.
 ///
-/// The last frame is **always** `Response::Ready` unless the arm
-/// returned an error (in which case `Ready` is NOT emitted — the
-/// real firmware only frees the channel after a successful command).
+/// The last frame is **always** `Response::Ready`, after a refusal too:
+/// the client library reads frames until it, and without it waits for
+/// the connection to close.  Success and refusal differ by `Done`.
 ///
 /// # Panics
 /// Never on valid identity input.  Internal `expect` calls cover
 /// payload sizes that are provably within the 4..=252-byte wire
-/// bounds (CONF = 152 chars, COMP = 94 chars, GLCN = 38 chars).
+/// bounds (CONF = 152 chars, COMP = 94 chars, GLCN = 41 chars).
 #[allow(clippy::too_many_lines)]
 pub fn dispatch(
     session: &mut Session,
@@ -160,15 +161,20 @@ pub fn dispatch(
             ok(Some(data))
         }
         Command::Glcn => {
-            // Zero-number stub — replaced in M4/M5 with live counters.
-            let payload = format!("GLCN{:0>10}{:0>10}{:0>10}0000", 0, 0, 0);
+            // The numbers are a stub (no live counters yet).  The shape is
+            // not: the library takes 37 characters or refuses to open a
+            // receipt.  Three document numbers, the article mode, an
+            // unused digit, "Z done", the Z number.  Mode 2 — articles by
+            // accounting code — makes it send FICD / BFCD.
+            let payload = format!("GLCN{:0>10}{:0>10}{:0>10}{}{}{}{:0>4}", 0, 0, 0, 2, 0, 0, 0);
             let data = Response::data(payload).expect("GLCN payload ≥ 4 chars");
             ok(Some(data))
         }
         Command::Ccas => stubbed_query(session, "CCAS"),
         Command::Cfis => stubbed_query(session, "CFIS"),
         Command::Cnal => stubbed_query(session, "CNAL"),
-        Command::Artd(_) => stubbed_query(session, "ARTD"),
+        // No article is programmed here.
+        Command::Artd(_) => err(ErrorCode::SoftBadArt),
 
         // ── Receipt lifecycle (structural only; M4 adds assembly) ─
         Command::Prep(dept) => {
@@ -215,6 +221,11 @@ pub fn dispatch(
             session.mark_command_ok("CTXT");
             ok(None)
         }
+        // At every connect the library asks "are card slips supported?" with a
+        // PSDt that has no body.
+        Command::Psdt(ref body) if body.is_empty() && !session.receipt_open() => {
+            done("PSDt", session)
+        }
         // Receipt-building commands — accumulated into OpenReceipt.raw_frames
         // so the Python adapter (M7) can do the rich parse at COMP time.
         Command::Fisc(ref body)
@@ -250,7 +261,16 @@ pub fn dispatch(
                 }
             }
             session.mark_command_ok(&opcode);
-            ok(None)
+            // A sale or return line is answered with the tax added on top of
+            // its price, in kopecks, always under the name FISC; without
+            // digits there the library fails a line the device has taken.
+            // Zero: taxes here are inside the price (one on top is refused
+            // by the translator, TAX_NOT_INCLUDED).
+            let line = matches!(
+                command,
+                Command::Fisc(_) | Command::Bfis(_) | Command::Ficd(_) | Command::Bfcd(_)
+            );
+            ok(line.then(|| Response::data("FISC0000000000").expect("FISC answer is 14 chars")))
         }
         Command::Gren {
             ref discount_name,
@@ -505,6 +525,17 @@ pub fn dispatch(
         | Command::Tses => done(&command_opcode(&command), session),
 
         // ── Defensive defaults ───────────────────────────────────
+        // A command the driver knows and does not do is refused, never
+        // answered DONE: a payment or an adjustment would vanish from the
+        // receipt, and a read answered without its data is repeated by the
+        // library for ever.
+        Command::Unknown { ref opcode, .. }
+            if opcodes::find(opcode).is_some_and(|known| {
+                known.class == opcodes::Class::Read || !opcodes::ignored(opcode)
+            }) =>
+        {
+            err(ErrorCode::Custom("SOFTCOMMAN".to_string()))
+        }
         Command::Unknown { ref opcode, .. } => {
             // Mirror the unknown opcode verbatim in last_command_id
             // (char-truncated to 4) so `CONF` surfaces accurate
@@ -757,7 +788,7 @@ fn build_canonical(session: &Session, identity: &Identity) -> CanonicalCommand {
 /// can extract date ranges / Z-numbers / etc.
 ///
 /// On success: `DONE + READY`.  On bridge error: the mapped `SOFT*`
-/// frame (and no subsequent frames).
+/// frame, then `READY`.
 fn submit_report(
     session: &mut Session,
     identity: &Identity,
@@ -875,8 +906,8 @@ fn ok(data: Option<Response>) -> Vec<Response> {
     }
 }
 
-fn err(code: ErrorCode) -> Vec<Response> {
-    vec![Response::Error(code)]
+pub(crate) fn err(code: ErrorCode) -> Vec<Response> {
+    vec![Response::Error(code), Response::Ready]
 }
 
 // ── Two-stage dispatch for spawn_blocking integration ─────────────────────────
@@ -1246,7 +1277,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
         assert_eq!(s.state, SessionState::Connected);
         assert!(s.cashier_id.is_none());
     }
@@ -1262,7 +1293,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
         assert!(!s.receipt_open());
     }
 
@@ -1352,7 +1383,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck), Response::Ready]);
     }
 
     #[test]
@@ -1382,7 +1413,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
     }
 
     #[test]
@@ -1418,7 +1449,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
     }
 
     #[test]
@@ -1480,7 +1511,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck), Response::Ready]);
     }
 
     #[test]
@@ -1514,7 +1545,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftKey)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftKey), Response::Ready]);
     }
 
     // ── Post-self-review additions (proof-level tests) ────────────
@@ -1534,7 +1565,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
         // State unchanged.
         assert_eq!(s.sys_key, SysKey::Work);
     }
@@ -1718,21 +1749,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn error_dispatch_never_ends_with_ready() {
-        // Invariant: firmware only frees the channel after success.
-        // Failure paths stop at the SOFT frame.
-        let mut s = Session::new();
-        let out = dispatch(
-            &mut s,
-            Command::Fisc("x".to_string()),
+    fn answer(s: &mut Session, text: &str) -> Vec<String> {
+        dispatch(
+            s,
+            Command::parse_text(text),
             &Identity::default(),
             clock(),
             &mock(),
             &mut corr(),
-        );
-        assert!(!matches!(out.last(), Some(Response::Ready)));
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        )
+        .iter()
+        .map(Response::as_payload_string)
+        .collect()
+    }
+
+    /// The library reads until `READY`; a refusal without it hangs the client.
+    #[test]
+    fn a_refusal_ends_with_ready_and_has_no_done() {
+        assert_eq!(answer(&mut Session::new(), "FISCx"), ["SOFTUPAS", "READY"]);
+        let mut s = logged_in();
+        assert_eq!(answer(&mut s, "SVSLX"), ["SOFTKEY", "READY"]);
+        assert_eq!(answer(&mut s, "FICDx"), ["SOFTNODOC", "READY"]);
+        assert_eq!(answer(&mut s, "CAIOx"), ["SOFTCHECK", "READY"]);
+        assert_eq!(answer(&mut s, "ARTD000000001"), ["SOFTBADART", "READY"]);
+    }
+
+    #[test]
+    fn glcn_has_the_length_the_library_takes_and_names_article_mode_2() {
+        let out = answer(&mut logged_in(), "GLCN");
+        let body = out[0].strip_prefix("GLCN").expect("the command's name");
+        assert_eq!(body.len(), 37);
+        assert!(body.bytes().all(|b| b.is_ascii_digit()), "{body}");
+        assert_eq!(&body[30..31], "2");
+        assert_eq!(out[1..], ["DONE", "READY"]);
+    }
+
+    #[test]
+    fn a_line_is_answered_with_its_tax_on_top_and_nothing_else_is() {
+        let mut s = logged_in();
+        answer(&mut s, "PREP1");
+        for line in ["FICDx", "BFCDx", "FISCx", "BFISx"] {
+            assert_eq!(answer(&mut s, line), ["FISC0000000000", "DONE", "READY"]);
+        }
+        for other in ["FINFx", "TGCDx", "ACLDx", "PSDt1x"] {
+            assert_eq!(answer(&mut s, other), ["DONE", "READY"], "{other}");
+        }
+    }
+
+    #[test]
+    fn the_slip_probe_at_connect_is_answered_yes_and_a_slip_still_needs_a_receipt() {
+        let mut s = logged_in();
+        assert_eq!(answer(&mut s, "PSDt"), ["DONE", "READY"]);
+        assert_eq!(s.psdt_sequence, 0);
+        assert_eq!(answer(&mut s, "PSDt1x"), ["SOFTNODOC", "READY"]);
+    }
+
+    /// What the driver knows and does not do is refused in and out of a
+    /// receipt; what means nothing fiscal is accepted as before.
+    #[test]
+    fn a_known_command_the_driver_does_not_do_is_never_answered_done() {
+        let mut s = logged_in();
+        for open in [false, true] {
+            if open {
+                answer(&mut s, "PREP1");
+            }
+            for text in [
+                "mDIS00000010000",
+                "BONS00000010000",
+                "FOPL0012",
+                "comp00000001000000000000",
+                "PRAV1",
+                "PPRE",
+                "ZSTA",
+                "CFOP001",
+                "XMLX",
+                "SPKF",
+            ] {
+                assert_eq!(answer(&mut s, text), ["SOFTCOMMAN", "READY"], "{text}");
+            }
+            for text in ["TEXT110x", "PCOD0000", "COPY", "FEED3", "pset", "GCSZ01"] {
+                assert_eq!(answer(&mut s, text), ["DONE", "READY"], "{text}");
+            }
+            assert_eq!(s.receipt_open(), open, "a refusal changes nothing");
+        }
     }
 
     #[test]
@@ -1747,7 +1846,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
 
         // Open receipt — now fisc accepts.
         s.state = SessionState::ReceiptOpen(OpenReceipt::default());
@@ -1759,7 +1858,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Done, Response::Ready]);
+        assert_eq!(out[1..], [Response::Done, Response::Ready]);
         assert_eq!(s.last_command_id, "FISC");
     }
 
@@ -1907,7 +2006,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
         assert!(!s.cashier_registered(), "failed UPAS must clear cashier_id");
         assert_eq!(s.state, SessionState::Connected);
 
@@ -1921,7 +2020,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas)]);
+        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
     }
 
     #[test]
