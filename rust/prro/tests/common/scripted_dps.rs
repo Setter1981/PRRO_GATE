@@ -422,6 +422,9 @@ struct PeerInner {
     /// content (`data_sign`).  The code request is the case that matters: the register never
     /// learns its id, so only the content can tie it to our chain (live finding 2026-12-09).
     latest_check: Option<LatestCheck>,
+    /// Fuzzer lane "read answers" — every document the peer took, in order, as `lastChk` shows it
+    /// right after ([`PeerLedger::check_accepted_ago`]). Read by no other lane.
+    taken: Vec<LatestCheck>,
     /// The signed envelope of the last code request that reached the peer.  Whether the peer
     /// PROCESSED it is not visible from the stub (a lost reply and a refusal are both `Err`); the
     /// interpreter decides and reports it through `converge_to` / `advance_without_us`, which
@@ -571,6 +574,7 @@ impl PeerInner {
                     .unwrap_or_else(|| "PEER-UNNAMED-DOCUMENT".to_string()),
                 data_sign,
             });
+            self.taken.extend(self.latest_check.clone());
         }
     }
 }
@@ -1050,6 +1054,15 @@ impl PeerLedger {
         self.inner.lock().unwrap().latest_check.clone()
     }
 
+    /// Fuzzer lane "read answers" — the latest check as it was `k` accepted DOCUMENTS ago (0: the
+    /// newest document); `None` if the peer had taken no document of the register then. A request
+    /// for offline codes is not a document and is not counted.
+    pub fn check_accepted_ago(&self, k: usize) -> Option<LatestCheck> {
+        let g = self.inner.lock().unwrap();
+        let at = g.taken.len().checked_sub(k + 1)?;
+        g.taken.get(at).cloned()
+    }
+
     pub fn mismatches(&self) -> Vec<PeerMismatch> {
         self.inner.lock().unwrap().mismatches.clone()
     }
@@ -1285,10 +1298,12 @@ impl PeerLedger {
                 // The accepted document is the tax service's latest check, under the id it
                 // answered with and with the signed bytes it received.
                 if let Some(data_sign) = g.in_flight_sign.clone() {
-                    g.latest_check = Some(LatestCheck {
+                    let check = LatestCheck {
                         id: ack.id.clone(),
                         data_sign,
-                    });
+                    };
+                    g.taken.push(check.clone());
+                    g.latest_check = Some(check);
                 }
                 // Accepting it, the tax service issued that id for the document.
                 let issue = WireIssue {

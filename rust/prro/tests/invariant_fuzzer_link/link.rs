@@ -38,9 +38,13 @@
 //! write path parked in the call, holding the App (and its process lock) — no restart could follow.
 //! The panic unwinds the very future that made the call, the detached task's included (`fiscalize`
 //! resumes the task's panic in the caller): nothing of the dead process runs after that call.
+//!
+//! [`LinkChannel::set_read_fault`] — the "read answers" lane's: the service's answer to the next
+//! questions about one register is broken ([`super::read_fault`]). It is applied after the link:
+//! a question the link did not carry is not answered at all and does not use the fault up.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +61,7 @@ use prro::transports::dps::dto::{
 use prro::transports::dps::error::DpsError;
 use prro::transports::dps::raw_reply::RawSendObservation;
 
+use super::read_fault::{self, FaultKind, ReadEvent, ReadFault};
 use crate::common::scripted_dps::{KeyShiftRegistry, PeerLedger, ScriptedDps, ServerRules};
 
 /// The panic payload of a killed process (see [`LinkChannel::kill_at`]).
@@ -164,6 +169,14 @@ pub struct LinkChannel {
     phase: Mutex<&'static str>,
     /// Every call's fate since the lane last took them.
     events: Mutex<Vec<LinkEvent>>,
+    /// The case's database, for the read events' before / after.
+    pool: SqlitePool,
+    /// "No document" in the production client's shape instead of the double's `Err(NotFound)`.
+    as_production: AtomicBool,
+    /// The registers' read faults.
+    read_faults: Mutex<HashMap<String, ReadFault>>,
+    /// The distorted questions since the lane last took them; a window without its `after` is open.
+    reads: Mutex<Vec<ReadEvent>>,
 }
 
 /// `sha256` of a signed document's content (the document's `unsigned_xml_sha256`).
@@ -214,7 +227,125 @@ impl LinkChannel {
             served: Mutex::new(HashMap::new()),
             phase: Mutex::new("start"),
             events: Mutex::new(Vec::new()),
+            pool: pool.clone(),
+            as_production: AtomicBool::new(false),
+            read_faults: Mutex::new(HashMap::new()),
+            reads: Mutex::new(Vec::new()),
         })
+    }
+
+    // ── the read fault (the "read answers" lane; see `read_fault`) ─────────────────
+
+    /// From now on a register the server holds no document of is answered as production's client
+    /// would answer: OK with an empty id (the double's own answer is `Err(NotFound)`).
+    pub fn speak_as_production(&self) {
+        self.as_production.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `calls` questions of `fn_id` that `kind` applies to are answered broken. Gives the
+    /// fault it replaces.
+    pub fn set_read_fault(&self, fn_id: &str, kind: FaultKind, calls: usize) -> Option<ReadFault> {
+        self.read_faults.lock().unwrap().insert(
+            fn_id.to_string(),
+            ReadFault {
+                kind,
+                calls_left: calls,
+                used: 0,
+            },
+        )
+    }
+
+    /// The register's live read fault.
+    pub fn read_fault(&self, fn_id: &str) -> Option<ReadFault> {
+        let faults = self.read_faults.lock().unwrap();
+        faults.get(fn_id).copied().filter(|f| f.calls_left > 0)
+    }
+
+    /// The all-clear: no read fault left. Gives the ones that were (used up or not).
+    pub fn clear_read_faults(&self) -> Vec<ReadFault> {
+        let mut faults = self.read_faults.lock().unwrap();
+        faults.drain().map(|(_, f)| f).collect()
+    }
+
+    /// The fault this question is answered under, one of its calls used.
+    fn use_read_fault(&self, fn_id: &str, call: CallKind) -> Option<FaultKind> {
+        let peer = &self.servers.get(fn_id)?.peer;
+        let (latest, session_open) = (peer.latest_check(), peer.server_session_open());
+        let mut faults = self.read_faults.lock().unwrap();
+        let fault = faults.get_mut(fn_id)?;
+        if fault.calls_left == 0 || !fault.kind.applies(call, latest.as_ref(), session_open) {
+            return None;
+        }
+        fault.calls_left -= 1;
+        fault.used += 1;
+        Some(fault.kind)
+    }
+
+    /// Log a question answered under `kind` and open its window.
+    async fn open_read(&self, fn_id: &str, kind: FaultKind, distorted: bool, said_nothing: bool) {
+        let caller = match read_fault::caller_of() {
+            Ok(name) => name,
+            Err(stack) => panic!("LANE BUG: an asker the lane does not know: {stack}"),
+        };
+        let before = read_fault::snapshot(&self.pool, fn_id).await;
+        self.reads.lock().unwrap().push(ReadEvent {
+            fn_id: fn_id.to_string(),
+            kind,
+            caller,
+            distorted,
+            said_nothing,
+            before,
+            after: None,
+            died: false,
+            rows: Vec::new(),
+            phase: *self.phase.lock().unwrap(),
+            answered: None,
+        });
+    }
+
+    /// Close the open windows: what their askers did is what the ledger shows now. Called at EVERY
+    /// wire call, whichever register's: the audit rows of a window are not told apart by register,
+    /// and the gateway's loops go through the registers one after another — by the next register's
+    /// first call the last one's asker is done.
+    pub async fn close_reads(&self) {
+        let open: Vec<(usize, String, i64)> = self
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.after.is_none() && !e.died)
+            .map(|(i, e)| (i, e.fn_id.clone(), e.before.audit))
+            .collect();
+        for (i, fn_id, from) in open {
+            let after = read_fault::snapshot(&self.pool, &fn_id).await;
+            let rows = sqlx::query_as(
+                "SELECT audit_id, event_type, severity FROM audit_log \
+                 WHERE audit_id > ? AND audit_id <= ? ORDER BY audit_id",
+            )
+            .bind(from)
+            .bind(after.audit)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+            let mut reads = self.reads.lock().unwrap();
+            reads[i].rows = rows;
+            reads[i].after = Some(after);
+        }
+    }
+
+    /// The distorted questions since the last call of this.
+    pub fn take_reads(&self) -> Vec<ReadEvent> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    /// The process dies at this call: its open windows never close (what the next process does is
+    /// not what their askers did).
+    fn die(&self) -> ! {
+        for e in self.reads.lock().unwrap().iter_mut() {
+            e.died |= e.after.is_none();
+        }
+        std::panic::panic_any(Killed)
     }
 
     /// Name what the gateway is doing now (a POS request, a loop's pass, a start).
@@ -412,6 +543,7 @@ impl LinkChannel {
         &self,
         envelope: CheckEnvelope,
     ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        self.close_reads().await;
         let hash = content_hash(&envelope.check_sign);
         let verdict = self.on_call(CallKind::Send, Some(envelope.rro_fn.clone()), hash);
         if let Some(hash) = hash {
@@ -444,7 +576,7 @@ impl LinkChannel {
                     self.count_served(CallKind::Send);
                     let _ = self.deliver(envelope).await;
                 }
-                std::panic::panic_any(Killed)
+                self.die()
             }
         }
     }
@@ -463,7 +595,7 @@ impl LinkChannel {
             Verdict::NeverLeft => Err(DpsError::Transport(
                 "link: the connection could not be opened (nothing was sent)".into(),
             )),
-            Verdict::Kill { .. } => std::panic::panic_any(Killed),
+            Verdict::Kill { .. } => self.die(),
         }
     }
 }
@@ -493,10 +625,28 @@ impl DpsChannel for LinkChannel {
 
     async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
         let fn_id = Self::register_of(fn_sign);
+        self.close_reads().await;
         self.question(CallKind::LastChk, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
-        self.server_of(&fn_id)?.dps.last_chk(fn_sign).await
+        let server = self.server_of(&fn_id)?;
+        let truth = match server.dps.last_chk(fn_sign).await {
+            Err(DpsError::NotFound) if self.as_production.load(Ordering::SeqCst) => {
+                read_fault::truthful(None)
+            }
+            answered => answered,
+        };
+        let Some(kind) = self.use_read_fault(&fn_id, CallKind::LastChk) else {
+            return truth;
+        };
+        let latest = server.peer.latest_check();
+        let given = read_fault::last_chk_under(kind, latest.as_ref(), |k| {
+            server.peer.check_accepted_ago(k)
+        });
+        let distorted = !read_fault::same_check(&given, &truth);
+        let said_nothing = matches!(&given, Ok(a) if a.id.is_empty());
+        self.open_read(&fn_id, kind, distorted, said_nothing).await;
+        given
     }
 
     async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
@@ -506,6 +656,7 @@ impl DpsChannel for LinkChannel {
 
     async fn status_rro(&self, fn_sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         let fn_id = Self::register_of(fn_sign);
+        self.close_reads().await;
         self.question(CallKind::Status, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
@@ -516,7 +667,15 @@ impl DpsChannel for LinkChannel {
             online: true,
             last_signer: String::new(),
         }));
-        server.dps.status_rro(fn_sign).await
+        let truth = server.dps.status_rro(fn_sign).await?;
+        let Some(kind) = self.use_read_fault(&fn_id, CallKind::Status) else {
+            return Ok(truth);
+        };
+        let said_online = truth.online;
+        let given = read_fault::status_under(kind, truth);
+        let distorted = !matches!(&given, Ok(s) if s.online == said_online);
+        self.open_read(&fn_id, kind, distorted, false).await;
+        given
     }
 
     async fn info_rro(&self, fn_sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
@@ -528,6 +687,7 @@ impl DpsChannel for LinkChannel {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        self.close_reads().await;
         self.question(CallKind::Codes, Some(envelope.rro_fn.clone()))?;
         let server = self.server_of(&envelope.rro_fn)?;
         server.dps.ask_offline_codes(envelope).await
