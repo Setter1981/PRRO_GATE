@@ -31,7 +31,7 @@
 //! it was seen; whatever follows from one is admitted by a [`Taint`] naming the register's mode,
 //! the document, the shift or the request it left behind, and by nothing else. An entry marked
 //! `ordinary` is a RED: it is counted instead of ending the run at its first case, and the run
-//! fails at its end if one was seen — unless it is [`MASKED`] until its fix lands.
+//! fails at its end if one was seen (there is none now: READ-8 and READ-9 are fixed).
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
@@ -368,8 +368,7 @@ pub enum What<'a> {
 /// One entry: a known shape production does not (yet) meet.
 pub struct ReadFinding {
     pub id: &'static str,
-    /// Seen under an ORDINARY fault: a red (the run fails at its end if it was seen), unless
-    /// [`MASKED`].
+    /// Seen under an ORDINARY fault: a red (the run fails at its end if it was seen).
     pub ordinary: bool,
     pub what: &'static str,
     /// The deciding caller.
@@ -465,19 +464,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
             is_held_probe(e) && matches!(what, What::Decided(Decision::StopRestored))
         },
     },
-    ReadFinding {
-        id: "READ-9",
-        ordinary: true,
-        what: "Unopenable at the held resolver over a drain hold: the hold marked for a person \
-               (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
-        place: "services/reconciliation/held_resolution.rs, decide -> KeepReason::Unreadable -> \
-                needs_a_person",
-        condition: |e, what| {
-            e.caller.starts_with("held ")
-                && e.kind == FaultKind::Unopenable
-                && matches!(what, What::Decided(Decision::MarkedForAPerson))
-        },
-    },
     // The three below follow from a finding above without a further broken answer: their conditions
     // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],
     // [`Case::dead_session`]), not over an event.
@@ -515,9 +501,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         condition: |_, _| false,
     },
 ];
-
-/// The ordinary findings counted, not red, under their exact conditions above.
-const MASKED: [&str; 1] = ["READ-9"];
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
 
@@ -1447,10 +1430,7 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
     for f in KNOWN_READ_FINDINGS {
         let n = s.findings.get(f.id).copied().unwrap_or(0);
         let cases = s.finding_cases.get(f.id).copied().unwrap_or(0);
-        let masked = MASKED.contains(&f.id);
-        let class = if masked {
-            "masked (ordinary)"
-        } else if f.ordinary {
+        let class = if f.ordinary {
             "RED (ordinary)"
         } else {
             "finding"
@@ -1459,7 +1439,7 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
             "TRACE   {} {class}: {n} times in {cases} cases — {}",
             f.id, f.what
         );
-        if f.ordinary && !masked && n > 0 {
+        if f.ordinary && n > 0 {
             red.push(format!(
                 "{} ({n} times in {cases} cases): {} — {}",
                 f.id, f.what, f.place
