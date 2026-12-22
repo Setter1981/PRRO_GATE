@@ -667,14 +667,19 @@ pub const REACH: &[&str] = &[
     "G4 entered",
 ];
 
-/// Print the lane's statistics (the reach counters, the settle's rounds, the provisional list).
-pub fn print_stats(title: &str) {
+/// Print the lane's statistics (how many cases ran to their end, the reach counters, the settle's
+/// rounds, the provisional list). `asked` — the new cases the harness asked for out of
+/// `fuzz_cases`; the committed regression seeds run besides them.
+pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) {
     let guard = STATS.lock().unwrap();
+    let ran = guard.as_ref().map_or(0, |s| s.cases);
+    eprintln!(
+        "TRACE LINK LANE {title}: {ran} cases ran ({asked} new ones asked for, FUZZ_CASES = \
+         {fuzz_cases}; the rest: the regression seeds)"
+    );
     let Some(s) = guard.as_ref() else {
-        eprintln!("TRACE LINK LANE {title}: no case ran");
         return;
     };
-    eprintln!("TRACE LINK LANE {title}: {} cases", s.cases);
     for name in REACH {
         eprintln!(
             "TRACE   reach {:>5}  {name}",
