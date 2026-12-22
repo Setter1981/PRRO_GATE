@@ -99,7 +99,6 @@ fn calls_that_make_no_fiscal_document_are_ignored() {
     assert_eq!(session, Session::default());
 }
 
-
 #[test]
 fn open_shift_becomes_shift_open_for_the_test_fiscal_number_and_the_named_cashier() {
     let mut session = Session::default();

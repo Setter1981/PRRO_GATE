@@ -34,7 +34,10 @@ fn cashier() -> String {
 fn server_shift(prefix: &str) -> Vec<String> {
     let (open, close) = (open_ts(), z_ts());
     let verb = |method: &str| format!("{prefix}{method}");
-    let (cash, card) = (receipt(GOODS[0], "100.00", 1), receipt(GOODS[1], "50.00", 2));
+    let (cash, card) = (
+        receipt(GOODS[0], "100.00", 1),
+        receipt(GOODS[1], "50.00", 2),
+    );
     vec![
         by(PID, &open, 1, &verb("OpenShift"), cashier(), "true"),
         by(7, &open, 1, &verb("FiscalReceipt"), cash, "true"),
@@ -182,7 +185,10 @@ fn a_reply_that_is_not_the_z_is_not_taken_for_it() {
         with(vec![read_reply(PID, 8, ""), read_reply(PID, 9, &z)]),
         [z.clone()]
     );
-    assert_eq!(with(vec![read_reply(PID, 9, &status("1"))]), ["NOT_A_REPORT"]);
+    assert_eq!(
+        with(vec![read_reply(PID, 9, &status("1"))]),
+        ["NOT_A_REPORT"]
+    );
     // The register's next operation, refused or not and whoever made it, took its place.
     for ret in ["true", "false"] {
         let next = by(7, &z_ts(), 8, "Server.ReportX", params(""), ret);

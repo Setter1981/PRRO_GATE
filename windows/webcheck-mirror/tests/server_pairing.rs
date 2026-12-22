@@ -145,10 +145,7 @@ fn two_registers_of_one_process_do_not_swap_their_receipt_numbers() {
     let (counts, state) = pass(dir.path(), &lines, &mut gateway);
 
     assert_eq!(counts.ignored, 2);
-    assert_eq!(
-        state.fiscal_ids,
-        pairs(&[("WC-B", "F-4"), ("WC-A", "F-3")])
-    );
+    assert_eq!(state.fiscal_ids, pairs(&[("WC-B", "F-4"), ("WC-A", "F-3")]));
     let returned = gateway.sent.last().unwrap();
     assert_eq!(returned["command_type"], "RETURN");
     assert_eq!(returned["return_check_number"], "F-3");
@@ -197,9 +194,8 @@ fn a_reply_that_may_be_another_receipts_pairs_nothing() {
 
 #[test]
 fn a_later_operation_of_the_register_replaces_the_reply_and_one_of_another_does_not() {
-    let x_report = |register: &str, ret: &str| {
-        line(7, 2, "Server.ReportX", &params(register, ""), ret)
-    };
+    let x_report =
+        |register: &str, ret: &str| line(7, 2, "Server.ReportX", &params(register, ""), ret);
     for ret in ["true", "false"] {
         let mut session = awaiting();
         see(&mut session, &x_report(SECOND, ret));
@@ -257,10 +253,7 @@ fn a_state_file_from_before_the_server_entrance_still_loads() {
     )
     .unwrap();
     let mut gateway = Accepts::default();
-    let lines = [
-        sale(1, FIRST),
-        read(PID, 2, FIRST, &reply(FIRST, "WC-1")),
-    ];
+    let lines = [sale(1, FIRST), read(PID, 2, FIRST, &reply(FIRST, "WC-1"))];
     let (counts, state) = pass(dir.path(), &lines, &mut gateway);
     assert_eq!((counts.matched, counts.ignored), (1, 1));
     assert_eq!(state.fiscal_ids, pairs(&[("WC-1", "F-1")]));

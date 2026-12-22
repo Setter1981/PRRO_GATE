@@ -160,7 +160,12 @@ fn an_x_report_is_of_the_register_in_parameter_0_and_a_refused_one_is_not_sent()
     assert_eq!(command["command_type"], "X_REPORT");
     assert_eq!(command["fiscal_number"], TEST_FN);
     // Another register than the add-in's current one: the add-in answers `false`, does nothing.
-    let mut wrong = add_in("18", "PrintXReport", &["4000000009", ""], &["4000000009", ""]);
+    let mut wrong = add_in(
+        "18",
+        "PrintXReport",
+        &["4000000009", ""],
+        &["4000000009", ""],
+    );
     wrong.ret = Some("false".to_owned());
     assert_eq!(not_mirrored(go(&wrong)).0, "WEBCHECK_REFUSED");
 }
@@ -185,7 +190,12 @@ fn the_other_methods_make_no_document_and_an_unknown_one_is_said_without_its_par
         ("5", "CloseShift"),
         ("14", "SetParameter"),
     ] {
-        let call = add_in(number, name, &["keypass", "topsecret"], &["keypass", "topsecret"]);
+        let call = add_in(
+            number,
+            name,
+            &["keypass", "topsecret"],
+            &["keypass", "topsecret"],
+        );
         let (code, detail) = not_mirrored(go(&call));
         assert_eq!(code, "SERVER_ADDIN_METHOD_UNKNOWN", "{number} {name}");
         assert!(!detail.contains("topsecret"), "{detail}");
@@ -197,7 +207,11 @@ fn the_other_methods_make_no_document_and_an_unknown_one_is_said_without_its_par
 #[test]
 fn a_receipt_is_built_from_the_check_package_1c_gave() {
     let lines = "<FiscalString Name=\"Сир &quot;Гауда&quot; &amp; Ко\" Quantity=\"2\" PriceWithDiscount=\"45\" Price=\"50\" SumWithDiscount=\"90\" DiscountSum=\"10\" Tax=\"none\" UKTZED=\"0406\" Barcode=\"4820000000017\" ExciseStamp=\"ABCD123456\"/><TextString Text=\"x\"/>";
-    let call = process_check(&package("1", lines, "Cash=\"50\" ElectronicPayment=\"40\" Credit=\"0\" AdvancePayment=\"0\""));
+    let call = process_check(&package(
+        "1",
+        lines,
+        "Cash=\"50\" ElectronicPayment=\"40\" Credit=\"0\" AdvancePayment=\"0\"",
+    ));
 
     assert_eq!(label(&call), "FiscalReceipt (server add-in)");
     assert_eq!(
@@ -236,7 +250,13 @@ fn a_receipt_is_built_from_the_check_package_1c_gave() {
 
 #[test]
 fn the_payment_type_is_the_kind_of_receipt() {
-    let of = |payment_type: &str| go(&process_check(&package(payment_type, &bread("none"), "Cash=\"12.50\"")));
+    let of = |payment_type: &str| {
+        go(&process_check(&package(
+            payment_type,
+            &bread("none"),
+            "Cash=\"12.50\"",
+        )))
+    };
     for (payment_type, command) in [("0", "SELL"), ("1", "SELL"), ("2", "RETURN")] {
         assert_eq!(
             single_post(of(payment_type))["command_type"],
@@ -263,19 +283,36 @@ fn a_line_without_a_price_has_its_sum_and_discount_over_its_quantity() {
     let price = |line: &str| go(&process_check(&package("1", line, "Cash=\"1\"")));
     let line = |attrs: &str| format!("<FiscalString Name=\"Хліб\" Tax=\"none\" {attrs}/>");
     for (attrs, kopecks, quantity) in [
-        ("Quantity=\"2\" SumWithDiscount=\"90\" DiscountSum=\"10\"", 5000, 2000),
-        ("Quantity=\"2\" Price=\"0\" SumWithDiscount=\"90\"", 4500, 2000),
+        (
+            "Quantity=\"2\" SumWithDiscount=\"90\" DiscountSum=\"10\"",
+            5000,
+            2000,
+        ),
+        (
+            "Quantity=\"2\" Price=\"0\" SumWithDiscount=\"90\"",
+            4500,
+            2000,
+        ),
         ("Price=\"-1\" SumWithDiscount=\"90.05\"", 9005, 1000),
-        ("Quantity=\"0.5\" SumWithDiscount=\"10\" DiscountSum=\"-1\"", 1800, 500),
+        (
+            "Quantity=\"0.5\" SumWithDiscount=\"10\" DiscountSum=\"-1\"",
+            1800,
+            500,
+        ),
     ] {
         let command = single_post(price(&line(attrs)));
-        assert_eq!(command["payload"]["goods"][0]["price_kopecks"], kopecks, "{attrs}");
-        assert_eq!(command["payload"]["goods"][0]["quantity_milli"], quantity, "{attrs}");
+        let good = &command["payload"]["goods"][0];
+        assert_eq!(good["price_kopecks"], kopecks, "{attrs}");
+        assert_eq!(good["quantity_milli"], quantity, "{attrs}");
     }
     // Not whole kopecks: which way it would be rounded is not guessed.
     let thirds = line("Quantity=\"3\" SumWithDiscount=\"10\"");
     assert_eq!(not_mirrored(price(&thirds)).0, "TOO_PRECISE");
-    for bad in ["Quantity=\"0\" SumWithDiscount=\"10\"", "Quantity=\"1\"", "SumWithDiscount=\"x\""] {
+    for bad in [
+        "Quantity=\"0\" SumWithDiscount=\"10\"",
+        "Quantity=\"1\"",
+        "SumWithDiscount=\"x\"",
+    ] {
         let (code, detail) = not_mirrored(price(&line(bad)));
         assert_eq!(code, "SERVER_FORMAT_UNKNOWN", "{bad}");
         assert!(detail.starts_with("BAD_NUMBER: "), "{bad}: {detail}");
@@ -308,7 +345,11 @@ fn every_spelling_of_the_tax_is_a_letter_and_a_rate_webcheck_does_not_have_is_no
     }
     // Compared as text; and `5` must not be taken for WebCheck's group number 5.
     for rate in ["5", "20.00", "20,0", "7,5", "1"] {
-        assert_eq!(not_mirrored(of(rate)).0, "SERVER_TAX_RATE_UNMAPPED", "{rate}");
+        assert_eq!(
+            not_mirrored(of(rate)).0,
+            "SERVER_TAX_RATE_UNMAPPED",
+            "{rate}"
+        );
     }
     // ДБ, which WebCheck itself refuses; nothing; nonsense.
     for unknown in ["0/75", "", "vat"] {
@@ -372,8 +413,9 @@ fn an_advance_payment_is_form_4_unless_the_register_has_another() {
     );
 
     // A zero advance is no payment.
-    let none = package("1", &bread("none"), "Cash=\"12.50\" AdvancePayment=\"0.00\"");
-    let command = single_post(go(&process_check(&none)));
+    let payments = "Cash=\"12.50\" AdvancePayment=\"0.00\"";
+    let none = process_check(&package("1", &bread("none"), payments));
+    let command = single_post(go(&none));
     assert_eq!(
         command["payload"]["payments"],
         json!([{"type": "CASH", "amount_kopecks": 1250}])
@@ -439,7 +481,10 @@ fn a_check_package_through_the_com_class_is_converted_under_the_register_it_name
     for (from, to) in [
         ("<CheckPackage>", format!("<CheckPackage FN=\"{PROD_FN}\">")),
         ("<Parameters ", format!("<Parameters fn=\"{PROD_FN}\" ")),
-        ("<Positions>", format!("<Check fn=\"{PROD_FN}\"/><Positions>")),
+        (
+            "<Positions>",
+            format!("<Check fn=\"{PROD_FN}\"/><Positions>"),
+        ),
     ] {
         let command = single_post(go(&com(named.replace(from, &to))));
         assert_eq!(command["command_type"], "SELL", "{to}");

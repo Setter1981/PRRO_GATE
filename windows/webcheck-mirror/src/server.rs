@@ -73,12 +73,7 @@ const ADD_IN_FISCAL: [(u32, &str, &str, &str); 5] = [
         "CashInOut",
     ),
     (14, "ProcessCheck", "СформироватьЧек", "FiscalReceipt"),
-    (
-        18,
-        "PrintXReport",
-        "НапечататьОтчетБезГашения",
-        "ReportX",
-    ),
+    (18, "PrintXReport", "НапечататьОтчетБезГашения", "ReportX"),
 ];
 
 /// The add-in's method numbers are 0..=18.
@@ -330,17 +325,19 @@ pub(crate) fn named_register(xml: &str) -> Option<String> {
     let cleaned = clean_xml(xml);
     let doc = roxmltree::Document::parse(&cleaned).ok()?;
     let root = doc.root_element();
-    [
+    let places = [
         Some(root),
         elements(root, "parameters").next(),
         elements(root, "check").next(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|node| attr(node, "fn"))
-    .map(str::trim)
-    .filter(|v| !v.is_empty())
-    .map(str::to_owned)
+    ];
+    let named = places
+        .into_iter()
+        .flatten()
+        .find_map(|node| attr(node, "fn"));
+    named
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 // ── 1C's check package ──────────────────────────────────────────────────────
@@ -436,10 +433,7 @@ fn good(line: roxmltree::Node<'_, '_>) -> Result<String, Problem> {
             &price_of(sum, filled(line, "discountsum").unwrap_or("0"), quantity)?,
         ),
     }
-    good.put(
-        "TaxRate",
-        &tax_letter(filled(line, "tax").unwrap_or(""))?,
-    );
+    good.put("TaxRate", &tax_letter(filled(line, "tax").unwrap_or(""))?);
     for (from, to) in [
         ("uktzed", "Uktzed"),
         ("excisestamp", "Excisestamp"),
@@ -515,8 +509,10 @@ fn tax_letter(tax: &str) -> Result<String, Problem> {
         {
             return Err((
                 "SERVER_TAX_RATE_UNMAPPED",
-                format!("a line's tax is the rate {rate}, which WebCheck's tax table does not have"),
-            ))
+                format!(
+                    "a line's tax is the rate {rate}, which WebCheck's tax table does not have"
+                ),
+            ));
         }
         _ => return Ok(tax.to_uppercase()),
     };
@@ -530,26 +526,20 @@ const LAST_NUMBERED_PAYMENT: u32 = 19;
 /// `<Payments>` → `<Payment>` rows: the numbered amounts (`payN` = form N; `pay0` is form 1 too)
 /// when any of them is more than zero, and only those; otherwise the four named ones, the
 /// advance payment as form `advance_form`.
-fn payment_rows(
-    payments: roxmltree::Node<'_, '_>,
-    advance_form: u32,
-) -> Result<String, Problem> {
-    let numbered = |index: u32| {
+fn payment_rows(payments: roxmltree::Node<'_, '_>, advance_form: u32) -> Result<String, Problem> {
+    let amount_of = |index: u32| {
         filled(payments, &format!("pay{index}"))
             .filter(|amount| !is_zero(amount) && !amount.starts_with('-'))
     };
-    let cash = match (numbered(0), numbered(1)) {
+    let cash = match (amount_of(0), amount_of(1)) {
         (Some(a), Some(b)) => Some(sum_of(a, b)?),
         (one, other) => one.or(other).map(str::to_owned),
     };
-    let numbered: Vec<(u32, String)> = cash
-        .map(|amount| (1, amount))
-        .into_iter()
-        .chain(
-            (2..=LAST_NUMBERED_PAYMENT)
-                .filter_map(|index| Some((index, numbered(index)?.to_owned()))),
-        )
-        .collect();
+    let mut numbered: Vec<(u32, String)> = Vec::new();
+    numbered.extend(cash.map(|amount| (1, amount)));
+    for index in 2..=LAST_NUMBERED_PAYMENT {
+        numbered.extend(amount_of(index).map(|amount| (index, amount.to_owned())));
+    }
     let row = |id: u32, amount: &str, tendered: Option<&str>| {
         let mut payment = Element::new("Payment");
         payment.put("ID", &id.to_string());
@@ -569,17 +559,18 @@ fn payment_rows(
             .collect());
     }
     // WebCheck writes the unused forms at zero; a payment of nothing is none here.
-    Ok([
+    let named = [
         (1, "cash"),
         (2, "electronicpayment"),
         (3, "credit"),
         (advance_form, "advancepayment"),
-    ]
-    .iter()
-    .filter_map(|(id, name)| Some((*id, filled(payments, name)?)))
-    .filter(|(_, amount)| !is_zero(amount))
-    .map(|(id, amount)| row(id, amount, None))
-    .collect())
+    ];
+    Ok(named
+        .iter()
+        .filter_map(|(id, name)| Some((*id, filled(payments, name)?)))
+        .filter(|(_, amount)| !is_zero(amount))
+        .map(|(id, amount)| row(id, amount, None))
+        .collect())
 }
 
 /// Two amounts of one payment form as one.
