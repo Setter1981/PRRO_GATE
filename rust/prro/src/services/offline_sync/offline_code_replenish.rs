@@ -1313,40 +1313,38 @@ impl OfflineCodeReplenishService {
                 if !matches!(&asked, Ok(outcome) if outcome.is_settled()) {
                     app.unsettled_codes().set(fiscal_number);
                 }
-                return Err(
-                    match asked {
-                        Ok(ClearOutcome::Processed { new_seed }) => {
-                            ReplenishError::AnswerLostConfirmedLate {
-                                error,
-                                new_seed_hex: hex_of(&new_seed),
-                            }
-                        }
-                        // The seed is the one this request was built on, so it is not its hash.
-                        Ok(ClearOutcome::AlreadyThere) => ReplenishError::AnswerLostConfirmedLate {
+                return Err(match asked {
+                    Ok(ClearOutcome::Processed { new_seed }) => {
+                        ReplenishError::AnswerLostConfirmedLate {
                             error,
-                            new_seed_hex: hex_of(&ambiguity.request_sha256),
-                        },
-                        Ok(ClearOutcome::NotProcessed) => ReplenishError::DpsTransport(format!(
-                            "{error} — the tax service's latest check shows it did not process \
-                             the request: nothing changed, codes may be requested again"
-                        )),
-                        Ok(ClearOutcome::StillOutstanding(reason)) => {
-                            ReplenishError::DpsTransport(format!(
-                                "{error} — whether the tax service processed the request is not \
-                                 settled yet ({reason}); the next request asks it first"
-                            ))
+                            new_seed_hex: hex_of(&new_seed),
                         }
-                        Err(clear_error) => {
-                            tracing::warn!(
-                                fiscal_number,
-                                %clear_error,
-                                "the clear of a lost code-request answer failed; it stays \
-                                 outstanding"
-                            );
-                            ReplenishError::DpsTransport(error)
-                        }
+                    }
+                    // The seed is the one this request was built on, so it is not its hash.
+                    Ok(ClearOutcome::AlreadyThere) => ReplenishError::AnswerLostConfirmedLate {
+                        error,
+                        new_seed_hex: hex_of(&ambiguity.request_sha256),
                     },
-                );
+                    Ok(ClearOutcome::NotProcessed) => ReplenishError::DpsTransport(format!(
+                        "{error} — the tax service's latest check shows it did not process \
+                         the request: nothing changed, codes may be requested again"
+                    )),
+                    Ok(ClearOutcome::StillOutstanding(reason)) => {
+                        ReplenishError::DpsTransport(format!(
+                            "{error} — whether the tax service processed the request is not \
+                             settled yet ({reason}); the next request asks it first"
+                        ))
+                    }
+                    Err(clear_error) => {
+                        tracing::warn!(
+                            fiscal_number,
+                            %clear_error,
+                            "the clear of a lost code-request answer failed; it stays \
+                             outstanding"
+                        );
+                        ReplenishError::DpsTransport(error)
+                    }
+                });
             }
         };
 
