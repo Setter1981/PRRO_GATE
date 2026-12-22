@@ -144,7 +144,9 @@ async fn mode(lane: &Lane) -> String {
     gateway::node_mode(lane.db(), gateway::FNS[0]).await
 }
 
-/// How long each finding lasts, on true answers from then on.
+/// How long each finding lasts, on true answers from then on (printed: `TRACE LASTS`). Asserted is
+/// only what must stay true: the next start lifts READ-4's block, and a late answer at the drain's
+/// confirm heals by itself. What a finding does wrong is not pinned here.
 #[tokio::test]
 async fn how_long_a_finding_lasts() {
     let fn_id = gateway::FNS[0];
@@ -160,6 +162,7 @@ async fn how_long_a_finding_lasts() {
     say(format!("READ-4 ninety rounds later: {}, a sale: {} {}", mode(&lane).await, a.status, a.code));
     lane.reboot().await;
     say(format!("READ-4 after the next start: {}", mode(&lane).await));
+    assert_eq!(mode(&lane).await, "ONLINE");
 
     // READ-1 / READ-11: the refused request's document; the shift's Z; a start; the Z again.
     let mut lane = a_register_that_sells().await;
@@ -225,6 +228,9 @@ async fn how_long_a_finding_lasts() {
                 mode(&lane).await,
                 did(&lane).await
             ));
+            if kind == FaultKind::Lag(1) {
+                assert_eq!(mode(&lane).await, "ONLINE", "after {rounds} rounds");
+            }
         }
     }
 }
@@ -237,7 +243,12 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
     let mut rows: Vec<String> = Vec::new();
     for shape in shapes {
         let fn_id = gateway::FNS[0];
-        let mut put = |at: &str, seen: Vec<(&'static str, String)>| {
+        // Every scene must have reached the asker it is about.
+        let mut put = |at: &str, asker: &str, seen: Vec<(&'static str, String)>| {
+            assert!(
+                seen.iter().any(|(caller, _)| caller.starts_with(asker)),
+                "{at}: the broken answer was not given to {asker}: {seen:?}"
+            );
             for (caller, what) in seen {
                 rows.push(format!("{} | {at} | {caller} | {what}", shape.label()));
             }
@@ -246,7 +257,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.reboot().await;
-        put("the start, the tip ACK", did(&lane).await);
+        put("the start, the tip ACK", "start: tip guard", did(&lane).await);
         // The start over a tip SENT (its confirmation was silent).
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
@@ -254,7 +265,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         did(&lane).await;
         lane.link.set_read_fault(fn_id, shape, 5);
         lane.reboot().await;
-        put("the start, the tip SENT", did(&lane).await);
+        put("the start, the tip SENT", "start: SENT probe", did(&lane).await);
         // The convergence's tick over the same.
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
@@ -262,7 +273,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         did(&lane).await;
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.ticks(1).await;
-        put("the tick, a document SENT", did(&lane).await);
+        put("the tick, a document SENT", "tick: SENT probe", did(&lane).await);
         // The inline confirm.
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, shape, 1);
@@ -271,7 +282,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         for s in &mut seen {
             s.1 = format!("{} + answered {} {}", s.1, a.status, a.code);
         }
-        put("a sale", seen);
+        put("a sale", "inline confirm", seen);
         // The drain's confirm.
         let mut lane = a_register_that_sells().await;
         lane.link.set(link::LinkState::Refused);
@@ -279,7 +290,15 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         lane.link.set(link::LinkState::Up);
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.ticks(1).await;
-        put("the drain", did(&lane).await);
+        put("the drain", "drain: confirm fresh", did(&lane).await);
+        // ... and asked again by its next pass.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, shape, 2);
+        lane.ticks(2).await;
+        put("the drain's next pass", "drain: confirm replay", did(&lane).await.split_off(1));
         // The held resolver over a drain hold the service does hold.
         let mut lane = a_register_that_sells().await;
         lane.link.set(link::LinkState::Refused);
@@ -289,7 +308,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         lane.link.set(link::LinkState::Up);
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.ticks(8).await;
-        put("the held resolver, a drain hold", did(&lane).await);
+        put("the held resolver, a drain hold", "held probe", did(&lane).await);
         rows.push(format!(
             "{} | ... and eight rounds later the register is {}",
             shape.label(),
