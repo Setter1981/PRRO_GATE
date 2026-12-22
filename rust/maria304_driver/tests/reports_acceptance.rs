@@ -91,7 +91,10 @@ fn z_report_is_rejected_while_a_receipt_is_open() {
     assert!(s.receipt_open());
 
     let out = run(&mut s, &b, &mut c, Command::Nrep);
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftCheck), Response::Ready]
+    );
     assert_eq!(
         b.call_count(),
         0,
@@ -190,7 +193,10 @@ fn report_bridge_failure_surfaces_as_softblock_not_done() {
     let (mut s, b, mut c) = logged_in();
     b.force_error(BridgeError::Transport("down".to_string()));
     let out = run(&mut s, &b, &mut c, Command::Nrep);
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftBlock), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftBlock), Response::Ready]
+    );
     assert_eq!(b.call_count(), 0);
     // last_command_id did NOT update on failure.
     assert_ne!(s.last_command_id, "NREP");

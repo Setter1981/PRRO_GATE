@@ -1277,7 +1277,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftUpas));
         assert_eq!(s.state, SessionState::Connected);
         assert!(s.cashier_id.is_none());
     }
@@ -1293,7 +1293,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftUpas));
         assert!(!s.receipt_open());
     }
 
@@ -1383,7 +1383,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftCheck));
     }
 
     #[test]
@@ -1413,7 +1413,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftNoDoc));
     }
 
     #[test]
@@ -1449,7 +1449,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftNoDoc));
     }
 
     #[test]
@@ -1511,7 +1511,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftCheck), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftCheck));
     }
 
     #[test]
@@ -1545,7 +1545,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftKey), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftKey));
     }
 
     // ── Post-self-review additions (proof-level tests) ────────────
@@ -1565,7 +1565,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftUpas));
         // State unchanged.
         assert_eq!(s.sys_key, SysKey::Work);
     }
@@ -1846,7 +1846,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftNoDoc), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftNoDoc));
 
         // Open receipt — now fisc accepts.
         s.state = SessionState::ReceiptOpen(OpenReceipt::default());
@@ -2006,7 +2006,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftUpas));
         assert!(!s.cashier_registered(), "failed UPAS must clear cashier_id");
         assert_eq!(s.state, SessionState::Connected);
 
@@ -2020,7 +2020,7 @@ mod tests {
             &mock(),
             &mut corr(),
         );
-        assert_eq!(out, vec![Response::Error(ErrorCode::SoftUpas), Response::Ready]);
+        assert_eq!(out, err(ErrorCode::SoftUpas));
     }
 
     #[test]

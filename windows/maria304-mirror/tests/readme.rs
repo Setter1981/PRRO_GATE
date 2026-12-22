@@ -31,7 +31,11 @@ fn every_command_of_the_driver_stands_in_the_readme_once() {
     let listed = names_in_the_readme(include_str!("../README.md"));
     let in_readme: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
     assert_eq!(listed.len(), in_readme.len(), "a name stands twice");
-    let in_driver: BTreeSet<&str> = TABLE.iter().flat_map(|group| group.names).copied().collect();
+    let in_driver: BTreeSet<&str> = TABLE
+        .iter()
+        .flat_map(|group| group.names)
+        .copied()
+        .collect();
     let missing: Vec<_> = in_driver.difference(&in_readme).collect();
     let unknown: Vec<_> = in_readme.difference(&in_driver).collect();
     assert!(missing.is_empty(), "not in the README: {missing:?}");

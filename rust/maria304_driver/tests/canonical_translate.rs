@@ -9,9 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use maria304_driver::bridge::dto::CanonicalCommand;
+use maria304_driver::bridge::dto::{CanonicalCommand, Discount, DiscountDirection};
 use maria304_driver::bridge::RawFrame;
-use maria304_driver::bridge::dto::{Discount, DiscountDirection};
 use maria304_driver::session::canonical::{
     command, opcode_class, receipt, receipt_rounded, CashRounding, Envelope, Maps, Mirrored,
     OpcodeClass, PaymentTarget, RefusalReason, Translation,
@@ -747,6 +746,8 @@ fn receipt_adjustments_other_than_one_plain_discount_are_refused() {
 
 // ── Receipt adjustments ─────────────────────────────────────────────────
 
+/// As the request has it: the lines without one are `None` in the same list.
+#[allow(clippy::unnecessary_wraps)]
 fn off(name: &str, amount_kopecks: u64) -> Option<Discount> {
     Some(Discount {
         direction: DiscountDirection::Discount,
@@ -755,6 +756,7 @@ fn off(name: &str, amount_kopecks: u64) -> Option<Discount> {
     })
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn on(name: &str, amount_kopecks: u64) -> Option<Discount> {
     Some(Discount {
         direction: DiscountDirection::Markup,
@@ -1060,10 +1062,12 @@ fn an_adjustment_of_a_return_reduces_the_return() {
 fn comp_extended(sale: u64, forms: &[(u64, u64)], rrn: Option<&str>) -> String {
     let mut body = format!("{}{}", num(sale, 10), num(0, 10));
     for (form, amount) in forms {
-        body += &format!("{}{}", num(*form, 2), num(*amount, 10));
+        body += &num(*form, 2);
+        body += &num(*amount, 10);
     }
     if let Some(rrn) = rrn {
-        body += &format!("TR{}", prefixed(rrn));
+        body += "TR";
+        body += &prefixed(rrn);
     }
     body
 }

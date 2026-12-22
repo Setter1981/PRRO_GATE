@@ -565,9 +565,8 @@ pub fn command(text: &str, envelope: Envelope<'_>) -> Result<Translation, Refusa
         return Ok(Translation::Ignored { opcode });
     }
     let refused = opcodes::find(&opcode).and_then(|group| group.refused);
-    let code = refused.or_else(|| {
-        (opcode_class(&opcode) != OpcodeClass::Other).then_some("RECEIPT_FRAME_ALONE")
-    });
+    let code = refused
+        .or_else(|| (opcode_class(&opcode) != OpcodeClass::Other).then_some("RECEIPT_FRAME_ALONE"));
     if let Some(code) = code {
         return Ok(Translation::NotMirrored { opcode, code });
     }

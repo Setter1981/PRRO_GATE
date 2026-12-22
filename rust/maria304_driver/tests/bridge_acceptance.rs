@@ -234,7 +234,10 @@ fn bridge_error_surfaces_as_softblock_and_leaves_receipt_open() {
     );
 
     // Bridge error → SOFTBLOCK in place of DONE, then READY.
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftBlock), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftBlock), Response::Ready]
+    );
 
     // Receipt stays open so caller can retry or CANC.
     assert!(session.receipt_open());
@@ -262,7 +265,10 @@ fn bridge_typed_rejection_translates_to_specific_soft_code() {
         Command::Comp(String::new()),
     );
 
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftBadArt), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftBadArt), Response::Ready]
+    );
 }
 
 // F3: idempotency_key is now content-stable.
@@ -395,7 +401,10 @@ fn comp_retry_after_bridge_failure_submits_same_canonical_envelope() {
         &mut correlation,
         Command::Comp(String::new()),
     );
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftBlock), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftBlock), Response::Ready]
+    );
     assert_eq!(bridge.call_count(), 0, "failed submit must not be logged");
     assert!(
         session.receipt_open(),
@@ -512,7 +521,10 @@ fn bridge_rejection_with_unknown_code_falls_back_to_softblock() {
         &mut correlation,
         Command::Comp(String::new()),
     );
-    assert_eq!(out, vec![Response::Error(ErrorCode::SoftBlock), Response::Ready]);
+    assert_eq!(
+        out,
+        [Response::Error(ErrorCode::SoftBlock), Response::Ready]
+    );
 }
 
 #[test]
