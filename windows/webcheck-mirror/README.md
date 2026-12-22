@@ -58,6 +58,7 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 | Progress | `--state`: lines done per spool file and who has the shift open, rewritten after every call. If the file is lost, everything is sent again under the same keys — harmless, see below. |
 | Unfinished line | A last line without its line end is the tee mid-write; it waits for the next pass. |
 | HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
+| HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING` | "Come back": the gateway is installing a new version of itself, or starting, and recorded nothing. **Not an answer**: the mirror waits as the `Retry-After` header says (taken within 1..60 s; 5 s without a readable one) and sends the same call again under the same key — not a divergence, not `gateway_5xx`, the line not done until the real answer comes; each wait is counted `gateway_busy_waits`. One call waits 10 minutes in all at most (an install takes 10–40 s, a failed one with its rollback a few minutes); past that it is treated as unreachable: the run stops there and the next start sends it again. A service stop during the wait ends it at once; the call is sent at the next start. Any other 503 (`NODE_BLOCKED`, `DPS_UNREACHABLE`, `FN_NOT_PROVISIONED`, …) and any other 5xx is the gateway's answer, as before: journalled, a `diverged` call, counted `gateway_5xx`. |
 | Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
 | `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
 | `--heartbeat-dir DIR` | Keep `DIR\webcheck-mirror.heartbeat.json` up to date for the gateway's telemetry — see **Heartbeat** below. No default: without it nothing is written. A folder that cannot be created refuses the run at start. |
@@ -183,7 +184,8 @@ is [`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-he
 
 Counters: `match`, `diverged`, `rehearsed`, `not_mirrored` and `not_mirrored.<CODE>`, `ignored`,
 `unreadable_lines` (as in the journal); `commands_posted` (every POST, repeats included),
-`retries`, `gateway_5xx`; `spool_lines_pending` (complete spool lines not dealt with yet — how far
+`retries`, `gateway_5xx`, `gateway_busy_waits` (the gateway's "come back" waited for — see
+`run`'s rules); `spool_lines_pending` (complete spool lines not dealt with yet — how far
 behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed`;
 `passes`; `stopped`; while shifts are compared (`--follow`, the service), from the start:
 `shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed`;
@@ -203,15 +205,15 @@ code), `diverged.<CODE>` (the gateway's error code of the refused step, e.g.
 `diverged.DPS_UNREACHABLE`; `diverged.no_code` when it gave none) and `diverged_verb.<Verb>`
 (the WebCheck call, `FiscalReceipt`, `ReportZ`, … — through the add-in too). A code that is not a
 safe name (`A-Z 0-9 _`, at most 48) is counted as `<family>.other`, never dropped; so is every
-new code once a family holds 10 names (8 for the verbs). A heartbeat so has at most 52
+new code once a family holds 10 names (8 for the verbs). A heartbeat so has at most 53
 counters — the gateway forwards the first 64 by name.
 
 Error kinds (a fixed set):
 
 | Kind | When |
 |---|---|
-| `gateway_unreachable` | The gateway did not answer a command after every retry — the run stopped there. |
-| `gateway_5xx` | The gateway answered HTTP 5xx; journalled as a divergence, the run goes on. The text: status, command, key, code, and the gateway's message with `--heartbeat-detail full` only. |
+| `gateway_unreachable` | The gateway did not answer a command after every retry, or still said "come back" after 10 minutes of waiting — the run stopped there. |
+| `gateway_5xx` | The gateway answered HTTP 5xx (not its "come back"); journalled as a divergence, the run goes on. The text: status, command, key, code, and the gateway's message with `--heartbeat-detail full` only. |
 | `diverged` | A call WebCheck accepted that the gateway refused, one entry per call: `<Verb> wcmirror:<ts>:<pid>:<n>: WebCheck accepted; the gateway refused <COMMAND> (step i of n): HTTP <status> <CODE>, document <STATE>` and, with `--heartbeat-detail full` only, `: <the gateway's message>` (it may hold sums). A refusal with HTTP 5xx is also a `gateway_5xx`. |
 | `spool_unreadable_line` | A complete spool line that is not a valid spool line — skipped. |
 | `spool_newer_format` | A spool line of a newer format — the run stopped there. |

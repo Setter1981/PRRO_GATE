@@ -1,0 +1,2 @@
+test-support	prro	prro	update::channel::tests::a_channels_name	false
+test-support	prro	prro	update::channel::tests::only_the_channels_segment_of_the_address_is_replaced	false

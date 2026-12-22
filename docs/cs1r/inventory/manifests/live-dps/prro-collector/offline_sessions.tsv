@@ -1,0 +1,5 @@
+live-dps	prro-collector	prro-collector::offline_sessions	a_late_report_only_fills_in_what_is_not_known	false
+live-dps	prro-collector	prro-collector::offline_sessions	a_sessions_row_ages_out_with_the_events	false
+live-dps	prro-collector	prro-collector::offline_sessions	a_stage_is_told_in_seconds_under_an_hour	false
+live-dps	prro-collector	prro-collector::offline_sessions	the_page_lists_each_registers_sessions_newest_first	false
+live-dps	prro-collector	prro-collector::offline_sessions	the_second_report_completes_the_sessions_row_and_erases_nothing	false

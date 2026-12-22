@@ -1,0 +1,9 @@
+live-dps	prro	prro::telemetry_report_pace	a_mode_change_and_the_pace_do_not_starve_each_other	false
+live-dps	prro	prro::telemetry_report_pace	a_pulses_answer_brings_the_pace	false
+live-dps	prro	prro::telemetry_report_pace	a_restart_forgets_the_pace_until_the_next_answer	false
+live-dps	prro	prro::telemetry_report_pace	an_answer_without_the_wish_ends_the_pace_at_once	false
+live-dps	prro	prro::telemetry_report_pace	the_collectors_pace_is_taken_up_and_the_reports_say_it	false
+live-dps	prro	prro::telemetry_report_pace	the_pace_is_judged_by_the_monotonic_clock	false
+live-dps	prro	prro::telemetry_report_pace	the_pace_runs_out_with_the_collector_silent	false
+live-dps	prro	prro::telemetry_report_pace	what_is_asked_is_clamped	false
+live-dps	prro	prro::telemetry_report_pace	with_consent_off_nothing_leaves_whatever_was_asked	false

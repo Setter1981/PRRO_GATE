@@ -6,5 +6,8 @@ test-support	prro-telemetry-contract	prro-telemetry-contract	tests::counters_sin
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::documents_by_register_and_the_not_final_count_are_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::shift_ever_opened_is_optional_and_travels_as_sent	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_detached_shift_count_is_additive_both_ways	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_faster_pace_is_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_codes_per_register_are_additive_both_ways	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_sessions_are_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_reports_set_aside_count_is_additive_both_ways	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_update_channel_is_additive_both_ways	false

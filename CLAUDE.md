@@ -139,6 +139,19 @@ signing path.
 `/health/ready` exist only in the **`prro_sidecar`** binary; `/health/startup` and `/metrics` are NOT
 implemented anywhere in Rust.
 
+**The collector's answer** (telemetry; never the document path). The answer to a report or a pulse
+may carry advice (`prro-telemetry-contract`, `Advice`), and the gateway decides what it does with it:
+- `report_faster` — more frequent reports for a while: never faster than 30 s, at most 24 h per
+  answer (renewable), in memory only, by the monotonic clock; an answer without it ends it, and
+  consent off is not overridden.
+- `update_channel` — the update channel can be switched without editing the config:
+  `update/channel.rs`, key `update.channel` in `gateway_meta`, ONE implementation behind the CLI
+  (`prro admin update channel`), the admin page and the collector's answer. Only the
+  `/channels/<name>/` segment of `[updates] manifest_url` is replaced, after the new channel's
+  manifest was verified; never a downgrade; `enabled` and "only by the button" stand; another
+  `manifest_url` in the config drops the switch; `[updates] collector_channels` (default `["any"]`,
+  until the mass pilots are finished, then reviewed; empty = never) limits the collector only.
+
 **Key docs:**
 - `docs/Multi-Protocol_PRRO_Gateway.md` — primary technical specification (M2/M3a baseline; M3b state expansion supersedes §9/§11 shift lifecycle wording).
 - `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md` — M3b shift state machine 9-state authoritative spec (§16 contains Round 8-9 operational reality alignment overriding earlier §§3-15 where they conflict).
