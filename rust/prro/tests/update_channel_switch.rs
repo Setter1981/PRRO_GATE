@@ -44,7 +44,7 @@ fn wishes(channel: &str) -> String {
     format!(r#"{{"latest_version":null,"notice":null,"update_channel":"{channel}"}}"#)
 }
 
-/// The stub collector's answer to every report.
+/// The stub collector's answer to every report, or to every pulse.
 struct Answer(Arc<Mutex<String>>);
 
 impl Respond for Answer {
@@ -77,7 +77,9 @@ struct Rig {
     main: SqlitePool,
     source: MockServer,
     _collector: MockServer,
+    /// The answer to a report; a pulse's is [`PLAIN`] unless a test says otherwise.
     says: Arc<Mutex<String>>,
+    says_to_pulses: Arc<Mutex<String>>,
     updates: Arc<UpdateController>,
     handle: TelemetryHandle,
     runner: Runner,
@@ -92,10 +94,17 @@ impl Rig {
         let source = MockServer::start().await;
         let collector = MockServer::start().await;
         let says = Arc::new(Mutex::new(PLAIN.to_string()));
-        Mock::given(method("POST"))
-            .respond_with(Answer(says.clone()))
-            .mount(&collector)
-            .await;
+        let says_to_pulses = Arc::new(Mutex::new(PLAIN.to_string()));
+        for (path, answer) in [
+            (c::REPORTS_PATH, &says),
+            (c::PULSE_PATH, &says_to_pulses),
+        ] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(Answer(answer.clone()))
+                .mount(&collector)
+                .await;
+        }
         let cfg = AppConfig::from_toml(&format!(
             "{}\n[telemetry]\nurl = \"{}\"\npulse_seconds = 3600\n",
             config_toml(dir.path()),
@@ -131,6 +140,7 @@ impl Rig {
             source,
             _collector: collector,
             says,
+            says_to_pulses,
             updates,
             handle,
             runner,
@@ -375,6 +385,22 @@ async fn the_collectors_wish_switches_the_channel_once_and_the_reports_say_it() 
     r.report_at(2_730).await;
     assert_eq!(r.channel().await, ("pilot".into(), by("collector")));
     assert_eq!(r.switches().await.len(), 3);
+}
+
+/// A pulse's answer carries the wish too: it is taken up there, and the report made next says it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wish_in_a_pulses_answer_is_taken_up_as_well() {
+    let mut r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    *r.says_to_pulses.lock().unwrap() = wishes("pilot");
+    r.collector_answers(&wishes("pilot"));
+    let said = r.report_at(0).await;
+    assert_eq!(
+        (said.channel.as_deref(), said.channel_set_by.as_deref()),
+        (Some("pilot"), Some("collector"))
+    );
+    assert!(!r.at(30).await.queued, "said already: no report soon");
+    assert_eq!(r.switches().await.len(), 1);
 }
 
 /// What the collector may not or cannot do changes nothing, is recorded ONCE however often the
