@@ -1211,7 +1211,9 @@ impl Case {
                 let reads = self.r();
                 if of_the_shift.iter().any(|id| reads.document_taint(id)) {
                     reads.refused_z.remove(&reg);
-                    reads.stats.z("asked again: refused over a finding's document");
+                    reads
+                        .stats
+                        .z("asked again: refused over a finding's document");
                     return None;
                 }
                 Some(format!(
