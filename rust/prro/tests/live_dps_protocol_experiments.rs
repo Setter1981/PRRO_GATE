@@ -41,7 +41,7 @@
 //! | `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST` | E2, one of the two | `1` = no code given: E2 first requests ONE code (T=112, `SIZE='1'`) |
 //! | `PRRO_LIVE_EXPERIMENT_Z_SUM_KOP` / `_Z_SELL_COUNT` | cleanup only | totals of the shift being closed |
 //! | `PRRO_LIVE_EXPERIMENT_KEY2_PATH` / `_KEY2_PASS` | E9, E9b, E11, E40, E50 | the second cashier's key (password never logged) |
-//! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6, E50 | unused offline codes, comma-separated (E3a/E4/E6: or the code request; E50: nine, never the code request) |
+//! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6, E50, E51 | unused offline codes, comma-separated (E3a/E4/E6/E51: or the code request; E50: nine, never the code request; E51: three) |
 //! | `PRRO_LIVE_EXPERIMENT_CODE_COUNT` | no | codes per request, 1..=10, default 6 |
 //! | `PRRO_LIVE_EXPERIMENT_BACKDATE_TS` | E3b only | Kyiv `YYYYMMDDHHMMSS`, after the server's last document, ≥60 s ago |
 //! | `PRRO_LIVE_EXPERIMENT_SHIFT_SALES` | E3b only | 1.00 UAH sales already in the open shift (E3a's LEFT line) |
@@ -3398,6 +3398,269 @@ fn e50_tip_is(tip: Option<[u8; 32]>, preflight_tip: Option<[u8; 32]>, sent: &[E5
     "not one of the plan's documents (the closing's END / Z, or another)".into()
 }
 
+// ─── E51 pure helpers: an offline session with NO document, between shifts ──────────
+
+/// The documents E51 may send, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum E51Doc {
+    Begin,
+    /// The question: the END chained from the BEGIN, nothing between them.
+    End,
+    /// The online SHIFT_OPEN after the END.
+    Open,
+    // The way out of a session the server still holds: E6's shape, in the same session.
+    WayOpen,
+    WayZ,
+    WayEnd,
+}
+
+impl E51Doc {
+    fn label(self) -> &'static str {
+        match self {
+            E51Doc::Begin => "offline BEGIN (no shift open)",
+            E51Doc::End => "END of the empty session",
+            E51Doc::Open => "online SHIFT_OPEN after the END",
+            E51Doc::WayOpen => "way out: offline SHIFT_OPEN",
+            E51Doc::WayZ => "way out: offline Z (no sale)",
+            E51Doc::WayEnd => "way out: END",
+        }
+    }
+}
+
+/// The BEGIN's `<TS>` is this many minutes before the moment it is built.
+const E51_BACK_MIN: i64 = 3;
+/// Offline codes E51 must hold before it starts: the BEGIN takes the first; the way out (sent
+/// only if the server keeps the session open) takes the other two.
+const E51_CODES: usize = 3;
+/// The codes of the way out alone: its SHIFT_OPEN and its Z.
+const E51_WAY_OUT_CODES: usize = 2;
+/// The way out: three documents, each with a `lastChk` after an unclear answer.
+const E51_WAY_OUT_RPCS: u32 = 3 * 2;
+/// The closing helper's worst case, and one more `statusRro` when it sent a document after its
+/// last one.
+const E51_FINISH_RPCS: u32 = OFFLINE_CLOSING + 1;
+/// E51, worst case: preflight; BEGIN and END (+ a `lastChk` after an unclear answer each);
+/// `statusRro`; ≤3 `lastChk`; SHIFT_OPEN (+ `lastChk`); `statusRro` after its refusal; the way
+/// out; the closing.  With all accepted the run sends 12.
+const E51_CAP: u32 =
+    PREFLIGHT_RPCS + 4 + 1 + SETTLE_READS + 2 + 1 + E51_WAY_OUT_RPCS + E51_FINISH_RPCS;
+/// BEGIN, END, SHIFT_OPEN; the way out's three; the closing's END and Z.
+const E51_DOC_CAP: u32 = 3 + 3 + 2;
+/// `live_e51_finish_open_session`: preflight, END (+ `lastChk`), the way out, the closing.
+const E51_FINISH_CAP: u32 = PREFLIGHT_RPCS + 2 + E51_WAY_OUT_RPCS + E51_FINISH_RPCS;
+const E51_FINISH_DOC_CAP: u32 = 1 + 3 + 2;
+
+/// E51's messages in order (each `sendChkV2` is a "key 1" line).
+fn e51_plan(code_request: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut plan = vec![
+        (
+            "statusRro (preflight: no shift open, online)",
+            "key 1 (read)",
+            "-",
+        ),
+        ("lastChk (preflight: the server's tip)", "key 1 (read)", "-"),
+    ];
+    if code_request {
+        plan.push((
+            "code request with the shift CLOSED, SIZE = PRRO_LIVE_EXPERIMENT_CODE_COUNT (default 6)",
+            "key 1 (code request)",
+            "the server's tip",
+        ));
+        plan.push((
+            "lastChk (the request is the tip now); then a pause, so the BEGIN is dated after it",
+            "key 1 (read)",
+            "-",
+        ));
+    }
+    plan.extend([
+        (
+            "offline BEGIN, DI = the server's last + 1, <TS> = now - 3 min, code 1",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "END, DI = the BEGIN's + 1, <TS> = now, bare <MAC> (no code) - only if the BEGIN is held",
+            "key 1",
+            "H(BEGIN)",
+        ),
+        ("statusRro (after the END)", "key 1 (read)", "-"),
+        (
+            "lastChk (after the END: the tip; <=3 reads until it agrees)",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "online SHIFT_OPEN, DI 0, <TS> = now - whatever the END's answer",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "statusRro - only if that SHIFT_OPEN was not accepted",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "way out, offline SHIFT_OPEN, DI 0, now, code 2 - only if the server still holds the session",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "way out, offline Z, DI 1, now, code 3, NO = the Z number, no sale - only then",
+            "key 1",
+            "H(way out's SHIFT_OPEN)",
+        ),
+        (
+            "way out, END, DI 2, now, bare <MAC> - only then",
+            "key 1",
+            "H(way out's Z)",
+        ),
+        ("closing: statusRro", "key 1 (read)", "-"),
+        (
+            "closing: lastChk + END - only if the server reports OFFLINE",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "closing: <=3 lastChk + online Z, NO = the Z number, no sale - only if a shift is open",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "closing: statusRro and lastChk (final)",
+            "key 1 (read)",
+            "-",
+        ),
+    ]);
+    plan
+}
+
+/// The BEGIN's instant for a run at `r`, under the harness's rule for a backdated document
+/// ([`backdate_checked`]): later than the server's last document and at least 60 s ago.  A
+/// refusal names the earliest moment E51 can run.
+fn e51_begin_checked(
+    r: chrono::DateTime<chrono::Utc>,
+    server_last_ts: Option<&str>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let back = chrono::Duration::minutes(E51_BACK_MIN);
+    let ts = kyiv_ts(r - back).0;
+    backdate_checked(Some(&ts), server_last_ts, r).map_err(|e| {
+        let earliest = server_last_ts
+            .and_then(parse_kyiv_ts)
+            .map(|t| kyiv_ts(t + back + chrono::Duration::seconds(1)).0)
+            .unwrap_or_else(|| "-".into());
+        format!(
+            "the BEGIN's <TS> = now - {E51_BACK_MIN} min = {ts} (Kyiv) must be later than the \
+             server's last document's {}; E51 can run from {earliest} (Kyiv) on [{e}]",
+            server_last_ts.unwrap_or("- (unreadable)")
+        )
+    })
+}
+
+/// One document E51 sent, and what became of it.
+#[derive(Debug, Clone)]
+struct E51Sent {
+    doc: E51Doc,
+    hash: [u8; 32],
+    code: Option<String>,
+    sent: Sent,
+    /// Whether the server holds it: by the answer, or — after an unclear one — by its tip.
+    held: Option<bool>,
+    /// [`answer_summary`] of the answer.
+    answer: String,
+}
+
+/// A document's outcome for the result line: `accepted`, `refused:<code>`, `unclear(…)`,
+/// `not_sent`.
+fn e51_outcome(doc: E51Doc, sent: &[E51Sent]) -> String {
+    let Some(s) = sent.iter().find(|s| s.doc == doc) else {
+        return "not_sent".into();
+    };
+    match (s.sent, s.held) {
+        (Sent::Accepted, _) => "accepted".into(),
+        (Sent::Refused, _) => format!("refused:{}", e50_code_text(&s.answer).0),
+        (Sent::Unknown, Some(true)) => "unclear(held)".into(),
+        (Sent::Unknown, Some(false)) => "unclear(not_held)".into(),
+        (Sent::Unknown, None) => "unclear(held_unknown)".into(),
+    }
+}
+
+/// `statusRro` for the result line.
+fn e51_state_text(open_shift: bool, online: bool) -> String {
+    format!(
+        "{},{}",
+        if online {
+            "online"
+        } else {
+            "OFFLINE(session_open)"
+        },
+        if open_shift {
+            "shift_OPEN"
+        } else {
+            "shift_closed"
+        }
+    )
+}
+
+/// The codes no document the server holds (or may hold) carries.
+fn e51_unused_codes(codes: &[String], sent: &[E51Sent]) -> Vec<String> {
+    codes
+        .iter()
+        .filter(|c| {
+            !sent
+                .iter()
+                .any(|s| s.code.as_ref() == Some(*c) && s.held != Some(false))
+        })
+        .cloned()
+        .collect()
+}
+
+/// What is left open and the command that finishes it by hand; `None` = clean (no shift open,
+/// online).  `state` = the last `statusRro` — (shift open, online) — or `None` when unknown.
+fn e51_by_hand(
+    state: Option<(bool, bool)>,
+    z_no: u32,
+    unused: &[String],
+) -> Option<(String, String)> {
+    let close_shift = format!(
+        "{ENV_GATE}=1 {ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={z_no} \
+         {ENV_Z_SUM_KOP}=0 {ENV_Z_SELL_COUNT}=0"
+    );
+    let codes = match unused.get(..E51_WAY_OUT_CODES) {
+        Some(c) => format!(" {ENV_OFFLINE_CODES}={}", c.join(",")),
+        None => format!(
+            " (sends only an END; add {ENV_OFFLINE_CODES}=<{E51_WAY_OUT_CODES} unused codes> for \
+             the offline shift + Z + END after a refusal)"
+        ),
+    };
+    let end_session = format!(
+        "{ENV_GATE}=1 {ENV_EXPERIMENT}=live_e51_finish_open_session {ENV_Z_NO}={z_no}{codes}"
+    );
+    let same = "with the same register, taxpayer, key and log variables as this run";
+    match state {
+        Some((false, true)) => None,
+        Some((true, online)) => Some((
+            if online {
+                "the SHIFT is OPEN (no sale in it), the register online".into()
+            } else {
+                "the SHIFT is OPEN (no sale in it) and an offline SESSION is OPEN".into()
+            },
+            format!("{close_shift} (it sends an END first if the server reports OFFLINE), {same}"),
+        )),
+        Some((false, false)) => Some((
+            "an offline SESSION is OPEN, no shift open".into(),
+            format!("{end_session}, {same}"),
+        )),
+        None => Some((
+            "UNKNOWN: statusRro did not answer after the last document".into(),
+            format!(
+                "run both, {same}; each reads the state first and refuses, sending nothing, \
+                 when it is not its case: [session open, no shift] {end_session} | [shift open] \
+                 {close_shift}"
+            ),
+        )),
+    }
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -3579,10 +3842,10 @@ struct Run {
     /// E45: a code request's log line carries the count and a few samples, never the list.
     codes_sample_only: bool,
     /// The last `statusRro` answered: (shift open, online, documents sent before it) — E50's
-    /// final line.  Set by [`Run::status`]; nothing reads it to decide what is sent.
+    /// and E51's final lines.  Set by [`Run::status`]; nothing reads it to decide what is sent.
     last_status: Option<(bool, bool, u32)>,
     /// The last `lastChk` answered: id, tip, the fields read — E50's final line.  Set by
-    /// [`Run::last`]; nothing reads it to decide what is sent.
+    /// [`Run::last`]; only E51 decides by it (its BEGIN must be later than that document).
     last_read: Option<(String, Option<[u8; 32]>, DocSummary)>,
 }
 
@@ -10007,6 +10270,482 @@ async fn live_e50_three_shifts_two_cashiers_days_apart() {
     assert!(matches!(body, Ok(Ok(()))), "E50: body {body_outcome}");
 }
 
+// ─── E51 — an offline session with NO document, between shifts ──────────────
+
+/// What E51 recorded, for its RESULT and LEFT_OPEN lines.
+#[derive(Default)]
+struct E51Rec {
+    codes: Vec<String>,
+    /// How the codes were come by (the code request with the shift closed is a fact of its own).
+    codes_from: String,
+    sent: Vec<E51Sent>,
+    /// [`e51_state_text`] of the `statusRro` right after the END.
+    status_after: Option<String>,
+}
+
+/// Send one document (exactly one `sendChkV2`, through [`Run::send_doc`]) and record it.
+/// Returns whether the server holds it: by the answer; after an unclear one by ONE `lastChk`
+/// (`None` = the tip cannot be read).  A Z held moves the Z number on.
+async fn e51_send(
+    run: &mut Run,
+    rec: &mut E51Rec,
+    doc: E51Doc,
+    b: &Built,
+) -> Result<Option<bool>, String> {
+    let sent = run.send_doc(&format!("E51 {}", doc.label()), b).await?;
+    let answer = run.last_answer.clone();
+    let held = match sent {
+        Sent::Accepted => Some(true),
+        Sent::Refused => Some(false),
+        Sent::Unknown => run
+            .last(&format!("E51 after the unclear answer to: {}", doc.label()))
+            .await
+            .ok()
+            .and_then(|l| l.tip)
+            .map(|t| t == b.unsigned_sha),
+    };
+    if held == Some(true) {
+        run.expected_tip = Some(b.unsigned_sha);
+        run.last_accepted_di = Some(b.di);
+        if doc == E51Doc::WayZ {
+            run.z_number += 1;
+        }
+    }
+    let (code, text) = e50_code_text(&answer);
+    rec.sent.push(E51Sent {
+        doc,
+        hash: b.unsigned_sha,
+        code: b.mac_id.clone(),
+        sent,
+        held,
+        answer: answer.clone(),
+    });
+    let mut fields = vec![
+        ("event", "E51_ANSWER".into()),
+        ("doc", doc.label().into()),
+        ("outcome", e51_outcome(doc, &rec.sent)),
+    ];
+    if sent != Sent::Accepted {
+        fields.push(("code", code));
+        fields.push(("text", text));
+    }
+    run.note(&fields);
+    Ok(held)
+}
+
+fn e51_note_signed(run: &mut Run, docs: &[(E51Doc, &Built)]) {
+    for (doc, b) in docs {
+        run.note(&[
+            ("event", "E51_SIGNED".into()),
+            ("doc", doc.label().into()),
+            ("di", b.di.to_string()),
+            ("date_time", b.envelope.date_time.to_string()),
+            ("code", b.mac_id.clone().unwrap_or_default()),
+            ("prev", hex_opt(b.prev)),
+            ("unsigned_sha256", hex_lower(&b.unsigned_sha)),
+        ]);
+    }
+}
+
+/// The way out of a session the server keeps open with no shift: an offline SHIFT_OPEN, an
+/// offline Z and the END inside the SAME session (the shape E6 proved, here without a sale),
+/// all three signed before the first is sent; the first not held stops it.
+async fn e51_way_out(run: &mut Run, rec: &mut E51Rec) -> Result<(), String> {
+    let codes = e51_unused_codes(&rec.codes, &rec.sent);
+    let [c_open, c_z, ..] = codes.as_slice() else {
+        return Err(format!(
+            "the way out needs {E51_WAY_OUT_CODES} unused codes, {} left",
+            codes.len()
+        ));
+    };
+    let now = chrono::Utc::now();
+    let open = run
+        .build_doc(
+            DocKind::ShiftOpen,
+            0,
+            now,
+            run.expected_tip,
+            Some(c_open.clone()),
+        )
+        .await?;
+    let z = DocKind::Z {
+        z_no: run.z_number,
+        sum_kop: 0,
+        sell_count: 0,
+    };
+    let z = run
+        .build_doc(z, 1, now, Some(open.unsigned_sha), Some(c_z.clone()))
+        .await?;
+    let end = run
+        .build_doc(DocKind::End, 2, now, Some(z.unsigned_sha), None)
+        .await?;
+    let docs = [
+        (E51Doc::WayOpen, &open),
+        (E51Doc::WayZ, &z),
+        (E51Doc::WayEnd, &end),
+    ];
+    e51_note_signed(run, &docs);
+    run.shift_open_sent = true;
+    for (doc, b) in docs {
+        if e51_send(run, rec, doc, b).await? != Some(true) {
+            return Err(format!(
+                "{}: not held by the server; the way out stops here",
+                doc.label()
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn e51_body(run: &mut Run, source: CodesSource, rec: &mut E51Rec) -> Result<(), String> {
+    // The codes: given, or ONE request — with the shift closed, a fact of its own.
+    if let CodesSource::Request(n) = source {
+        let r = run.request_codes(n, E51_CODES).await;
+        rec.codes_from = match &r {
+            Ok(c) => format!("request_with_shift_closed:served({}_codes)", c.len()),
+            // Refused, unanswered, or fewer than three codes: the note's detail says which.
+            Err(_) => "request_with_shift_closed:no_usable_answer".into(),
+        };
+        run.note(&[
+            ("event", "E51_CODES_WITH_SHIFT_CLOSED".into()),
+            (
+                "server_state_before",
+                run.last_status
+                    .map(|(open, online, _)| e51_state_text(open, online))
+                    .unwrap_or_default(),
+            ),
+            ("asked", n.to_string()),
+            ("result", rec.codes_from.clone()),
+            ("detail", r.as_ref().err().cloned().unwrap_or_default()),
+        ]);
+        rec.codes = r?;
+        // The request is the server's last document, dated now; the BEGIN must be dated later
+        // than it and still be a few minutes back.
+        let wait_s = E51_BACK_MIN as u64 * 60 + 5;
+        run.note(&[
+            ("event", "E51_WAIT".into()),
+            ("seconds", wait_s.to_string()),
+            ("detail", "so the BEGIN is dated after the request".into()),
+        ]);
+        tokio::time::sleep(Duration::from_secs(wait_s)).await;
+    } else if let CodesSource::Given(c) = source {
+        rec.codes_from = "given".into();
+        rec.codes = c;
+    }
+    run.note(&[
+        ("event", "E51_CODES".into()),
+        ("begin", rec.codes[0].clone()),
+        ("reserved_for_the_way_out", rec.codes[1..E51_CODES].join(",")),
+    ]);
+    // BEGIN and END signed together before anything is sent.
+    let now = chrono::Utc::now();
+    let last_ts = run.last_read.as_ref().and_then(|(_, _, s)| s.ts.clone());
+    let begin_at = e51_begin_checked(now, last_ts.as_deref())?;
+    let di = run.server_last_di.ok_or("server's last DI unknown")? + 1;
+    let begin = run
+        .build_doc(
+            DocKind::Begin,
+            di,
+            begin_at,
+            run.expected_tip,
+            Some(rec.codes[0].clone()),
+        )
+        .await?;
+    let end = run
+        .build_doc(DocKind::End, di + 1, now, Some(begin.unsigned_sha), None)
+        .await?;
+    e51_note_signed(run, &[(E51Doc::Begin, &begin), (E51Doc::End, &end)]);
+    // 1. BEGIN.
+    if e51_send(run, rec, E51Doc::Begin, &begin).await? != Some(true) {
+        return Err("the BEGIN is not held by the server; the question was not reached".into());
+    }
+    // 2. The END, nothing between them.
+    let end_held = e51_send(run, rec, E51Doc::End, &end).await?;
+    // 3. What the server reports after it.
+    rec.status_after = Some(match run.status("E51 after the END").await {
+        Ok(s) => e51_state_text(s.open_shift, s.online),
+        Err(_) => "unreadable".into(),
+    });
+    match run.settled_last().await.ok().and_then(|l| l.tip) {
+        Some(tip) => {
+            for s in rec.sent.iter_mut().filter(|s| s.hash == tip) {
+                s.held = Some(true);
+            }
+            if run.expected_tip != Some(tip) {
+                run.note(&[
+                    ("event", "TIP_DISAGREES".into()),
+                    ("server_tip", hex_lower(&tip)),
+                    ("expected_tip", hex_opt(run.expected_tip)),
+                    (
+                        "detail",
+                        "the next document is chained from the SERVER's tip".into(),
+                    ),
+                ]);
+                run.expected_tip = Some(tip);
+            }
+        }
+        None if end_held.is_none() => {
+            return Err("the END: no clear answer and the tip cannot be read".into())
+        }
+        None => {}
+    }
+    // 4. The online SHIFT_OPEN, whatever the END's answer (after a refusal `-16` is expected).
+    let open = run
+        .build_doc(
+            DocKind::ShiftOpen,
+            0,
+            chrono::Utc::now(),
+            run.expected_tip,
+            None,
+        )
+        .await?;
+    run.shift_open_sent = true;
+    match e51_send(run, rec, E51Doc::Open, &open).await? {
+        // 5. Its Z: the closing helper.
+        Some(true) => return Ok(()),
+        None => return Err("the online SHIFT_OPEN: no clear answer".into()),
+        Some(false) => {}
+    }
+    let s = run
+        .status("E51 after the online SHIFT_OPEN was not accepted")
+        .await?;
+    if s.online || s.open_shift {
+        return Ok(());
+    }
+    e51_way_out(run, rec).await
+}
+
+/// E51's RESULT line and, when the register is not left clean, the LEFT_OPEN line after it
+/// (what is open, and the command that finishes it).  Returns whether it is left clean.
+async fn e51_finish(run: &mut Run, rec: &E51Rec, event: &str, body_outcome: &str) -> bool {
+    // The closing helper may have sent a document after its last `statusRro`: read again.
+    let fresh = |run: &Run| {
+        run.last_status
+            .filter(|(_, _, at)| *at == run.docs_sent)
+            .map(|(open, online, _)| (open, online))
+    };
+    let mut state = fresh(run);
+    if state.is_none() {
+        let _ = run.status("E51 final").await;
+        state = fresh(run);
+    }
+    let left = e51_by_hand(
+        state,
+        run.z_number,
+        &e51_unused_codes(&rec.codes, &rec.sent),
+    );
+    run.note(&[
+        ("event", event.into()),
+        ("empty_session_end", e51_outcome(E51Doc::End, &rec.sent)),
+        (
+            "status_after",
+            rec.status_after.clone().unwrap_or_default(),
+        ),
+        ("shift_open_after", e51_outcome(E51Doc::Open, &rec.sent)),
+        ("begin", e51_outcome(E51Doc::Begin, &rec.sent)),
+        ("way_out_open", e51_outcome(E51Doc::WayOpen, &rec.sent)),
+        ("way_out_z", e51_outcome(E51Doc::WayZ, &rec.sent)),
+        ("way_out_end", e51_outcome(E51Doc::WayEnd, &rec.sent)),
+        ("codes_from", rec.codes_from.clone()),
+        (
+            "register",
+            state
+                .map(|(open, online)| e51_state_text(open, online))
+                .unwrap_or_else(|| "UNKNOWN".into()),
+        ),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        ("documents_sent", run.docs_sent.to_string()),
+        ("body", body_outcome.into()),
+        (
+            "steps",
+            rec.sent
+                .iter()
+                .map(|s| format!("{}: {}", s.doc.label(), s.answer))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ),
+    ]);
+    if let Some((what, command)) = &left {
+        run.note(&[
+            ("event", "E51_LEFT_OPEN".into()),
+            ("left", what.clone()),
+            ("finish_by_hand", command.clone()),
+        ]);
+    }
+    left.is_none()
+}
+
+/// **E51 — an offline session that holds NO document, while the register has no open shift.**
+/// Authorised by the operator on 2026-12-22, for the test server only.
+///
+/// Why: the gateway's fix for a stuck return (bd `PRRO_GATE-mj78`) closes such a session by
+/// delivering its BEGIN and its END with nothing between them, between two shifts.  Every
+/// earlier run had documents in the session (E6, E48, E50) or was inside a shift (E12).
+///
+/// Key 1 only (`PRRO_LIVE_DPS_JKS_PATH`/`_PASS`), past the gateway.  Codes:
+/// `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥3) or, when that is not set,
+/// `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1` — ONE request with the shift closed, `SIZE` =
+/// `PRRO_LIVE_EXPERIMENT_CODE_COUNT` (default 6, ≥3), logged as `E51_CODES_WITH_SHIFT_CLOSED`;
+/// the run then waits 3 min 5 s, because the BEGIN (now − 3 min) must be dated after the
+/// request.  ONE code is consumed (the BEGIN's); the way out consumes two more.  The Z number:
+/// `PRRO_LIVE_EXPERIMENT_Z_NO`, else the server's last Z + 1 (preflight).
+///
+/// Messages ([`e51_plan`], logged before anything is sent; 12 with everything accepted, cap 29
+/// or 31 with the request; 8 documents at most):
+/// 1. `statusRro`, `lastChk` (preflight: shift closed, online, the tip readable, the server's
+///    last document older than 3 minutes); [T=112 + `lastChk`].
+/// 2. BEGIN (DI k+1, `<TS>` = now − 3 min, `<MAC ID='code1'>` = the server's tip) and END
+///    (DI k+2, now, bare `<MAC>` = H(BEGIN), no code), signed together, sent one by one.  The
+///    BEGIN not held by the server stops the run.
+/// 3. `statusRro`, `lastChk` (≤3 until the tip agrees).
+/// 4. Online SHIFT_OPEN (DI 0) — after a refused END too (`-16` expected).
+/// 5. Only if it is not accepted: `statusRro`, and if the server still holds the session the
+///    way out inside it — offline SHIFT_OPEN (code 2), offline Z without a sale (code 3), END.
+/// 6. Closing ([`Run::close`]): `statusRro`; [`lastChk` + END if still OFFLINE]; [≤3 `lastChk` +
+///    online Z if a shift is open]; `statusRro`, `lastChk`.
+///
+/// `E51_RESULT` answers the question; `E51_LEFT_OPEN` follows it, as the last line, only when
+/// the register is not left online with the shift closed: what is open, and the command.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e51_empty_offline_session_between_shifts() {
+    let Some(mut run) = Run::arm("live_e51_empty_offline_session_between_shifts") else {
+        return;
+    };
+    let source = codes_source_env(E51_CODES);
+    let request = matches!(source, CodesSource::Request(_));
+    run.codes_sample_only = true;
+    run.doc_cap = Some(E51_DOC_CAP);
+    run.connect(E51_CAP + req_extra(&source)).await;
+    run.preflight(false, false).await;
+    if !request {
+        if let Err(why) = e51_begin_checked(chrono::Utc::now(), run.server_last_ts.as_deref()) {
+            run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+            panic!("E51 REFUSED (nothing fiscal sent; the register stays as it was): {why}");
+        }
+    }
+    note_plan(&mut run, "E51_PLAN", &e51_plan(request));
+    let mut rec = E51Rec::default();
+    let body = AssertUnwindSafe(e51_body(&mut run, source, &mut rec))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    run.close().await;
+    let clean = e51_finish(&mut run, &rec, "E51_RESULT", &body_outcome).await;
+    assert!(
+        clean,
+        "E51: the register is NOT left clean — see the E51_LEFT_OPEN line; body {body_outcome}"
+    );
+    assert!(matches!(body, Ok(Ok(()))), "E51: body {body_outcome}");
+}
+
+/// **E51's finish by hand — end an offline session left open with NO shift open.**  Not an
+/// experiment; the command of the `E51_LEFT_OPEN` line ([`live_close_leftover_shift`] refuses
+/// without an open shift).
+///
+/// Needs `PRRO_LIVE_EXPERIMENT_Z_NO`; `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥2 unused) for the
+/// way out — without them only an END is tried.  Never requests codes.  Messages (cap 20, 6
+/// documents): `statusRro`, `lastChk` (refuses unless the server reports OFFLINE and no shift
+/// open); END (now, bare `<MAC>`) from the server's tip; if refused, the way out inside the
+/// session ([`e51_way_out`]); then the common closing.
+#[tokio::test]
+#[ignore = "LIVE tax-service cleanup: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e51_finish_open_session() {
+    let Some(mut run) = Run::arm("live_e51_finish_open_session") else {
+        return;
+    };
+    let before = |e: String| -> ! { panic!("REFUSED before any message: {e}") };
+    let mut rec = E51Rec {
+        codes_from: "given".into(),
+        ..E51Rec::default()
+    };
+    if let Some(list) = env(ENV_OFFLINE_CODES) {
+        rec.codes = codes_checked(Some(&list), E51_WAY_OUT_CODES).unwrap_or_else(|e| before(e));
+    }
+    run.z_number = match env(ENV_Z_NO).and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(n) if n >= 1 => n,
+        _ => before(format!("{ENV_Z_NO} is required (a positive number)")),
+    };
+    run.doc_cap = Some(E51_FINISH_DOC_CAP);
+    run.connect(E51_FINISH_CAP).await;
+    let refuse = |run: &mut Run, why: String| -> ! {
+        run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+        panic!("{} REFUSED (nothing fiscal sent): {why}", run.name)
+    };
+    let status = match run.status("preflight").await {
+        Ok(s) => s,
+        Err(e) => refuse(&mut run, format!("statusRro failed: {e}")),
+    };
+    if status.open_shift || status.online {
+        refuse(
+            &mut run,
+            format!(
+                "the server reports {}; this closes only an open offline session with no shift \
+                 open (a shift open: live_close_leftover_shift)",
+                e51_state_text(status.open_shift, status.online)
+            ),
+        );
+    }
+    let last = match run.last("preflight").await {
+        Ok(l) => l,
+        Err(e) => refuse(&mut run, format!("lastChk failed: {e}")),
+    };
+    // The state is checked above; here only the last document (register, taxpayer, DI).
+    let problems = preflight_problems(
+        true,
+        true,
+        status.online,
+        last.summary.as_ref(),
+        &run.fiscal_number,
+        &run.tn,
+    );
+    let (Some(tip), Some(di), true) = (
+        last.tip,
+        last.summary.as_ref().and_then(|s| s.di),
+        problems.is_empty(),
+    ) else {
+        refuse(
+            &mut run,
+            format!(
+                "the server's last document cannot be used: {}",
+                problems.join("; ")
+            ),
+        )
+    };
+    run.expected_tip = Some(tip);
+    run.server_last_di = Some(di);
+    run.may_need_end = true;
+    let body = AssertUnwindSafe(async {
+        let end = run
+            .build_doc(DocKind::End, di + 1, chrono::Utc::now(), Some(tip), None)
+            .await?;
+        match e51_send(&mut run, &mut rec, E51Doc::End, &end).await? {
+            Some(true) => Ok(()),
+            Some(false) if !rec.codes.is_empty() => e51_way_out(&mut run, &mut rec).await,
+            _ => Err("the END was not taken; no way out was tried".to_string()),
+        }
+    })
+    .catch_unwind()
+    .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    run.close().await;
+    let clean = e51_finish(&mut run, &rec, "E51_FINISH_RESULT", &body_outcome).await;
+    assert!(
+        clean,
+        "the register is NOT left clean — see the E51_LEFT_OPEN line; {body_outcome}"
+    );
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -12259,4 +12998,119 @@ fn e50_verdict_wording() {
     );
     assert!(e50_tip_is(Some([0xab; 32]), None, &sent).starts_with("not one of the plan's"));
     assert_eq!(e50_tip_is(None, None, &sent), "unreadable");
+}
+
+#[test]
+fn e51_begin_is_three_minutes_back_and_after_the_servers_last_document() {
+    let r = e50_r(); // 12:00:00 Kyiv
+    let at = r - chrono::Duration::minutes(3);
+    assert_eq!(e51_begin_checked(r, Some("20261220115659")), Ok(at));
+    let e = e51_begin_checked(r, Some("20261220115700")).unwrap_err();
+    assert!(
+        e.contains("20261220115700") && e.contains("from 20261220120001"),
+        "{e}"
+    );
+    assert!(e51_begin_checked(r, None).is_err());
+    // After a code request the run waits 3 min 5 s: the BEGIN is dated 5 s after the request.
+    let request = kyiv_ts(r - chrono::Duration::seconds(E51_BACK_MIN * 60 + 5)).0;
+    assert!(e51_begin_checked(r, Some(&request)).is_ok());
+}
+
+#[test]
+fn e51_plan_and_caps() {
+    assert_eq!((E51_CAP, E51_DOC_CAP), (29, 8));
+    assert_eq!((E51_FINISH_CAP, E51_FINISH_DOC_CAP), (20, 6));
+    for request in [false, true] {
+        assert_eq!(plan_docs(&e51_plan(request)), E51_DOC_CAP);
+    }
+    let kinds = |request| {
+        e51_plan(request)
+            .iter()
+            .filter(|m| m.1.contains("code request"))
+            .count()
+    };
+    assert_eq!((kinds(false), kinds(true)), (0, 1));
+    // The way out's Z: production's offline Z with no sale.
+    let z = DocKind::Z {
+        z_no: 9,
+        sum_kop: 0,
+        sell_count: 0,
+    };
+    let xml = doc_xml(&z, R_FN, R_TN, R_TS, Some(&[1; 32]), 1, Some("c3")).unwrap();
+    let s = parse_doc_summary(&xml);
+    assert_eq!(
+        (s.z_no, s.di, s.mac_id.as_deref()),
+        (Some(9), Some(1), Some("c3"))
+    );
+}
+
+#[test]
+fn e51_outcomes_unused_codes_and_the_line_by_hand() {
+    let codes: Vec<String> = ["c1", "c2", "c3"].map(String::from).to_vec();
+    let rec = |doc, code: Option<&str>, sent, held, answer: &str| E51Sent {
+        doc,
+        hash: [0; 32],
+        code: code.map(String::from),
+        sent,
+        held,
+        answer: answer.into(),
+    };
+    let mut sent = vec![
+        rec(E51Doc::Begin, Some("c1"), Sent::Accepted, Some(true), "OK(id=1)"),
+        rec(
+            E51Doc::End,
+            None,
+            Sent::Refused,
+            Some(false),
+            "REFUSED(-7: no: documents)",
+        ),
+        rec(E51Doc::Open, None, Sent::Unknown, None, "OTHER(Timeout)"),
+    ];
+    assert_eq!(e51_outcome(E51Doc::Begin, &sent), "accepted");
+    assert_eq!(e51_outcome(E51Doc::End, &sent), "refused:-7");
+    assert_eq!(e51_outcome(E51Doc::Open, &sent), "unclear(held_unknown)");
+    assert_eq!(e51_outcome(E51Doc::WayZ, &sent), "not_sent");
+    // The BEGIN's code is spent; a refused document's code is not; an unclear one's may be.
+    assert_eq!(e51_unused_codes(&codes, &sent), ["c2", "c3"]);
+    sent.push(rec(
+        E51Doc::WayOpen,
+        Some("c2"),
+        Sent::Refused,
+        Some(false),
+        "REFUSED(-1: x)",
+    ));
+    assert_eq!(e51_unused_codes(&codes, &sent), ["c2", "c3"]);
+    sent[3].held = None;
+    assert_eq!(e51_unused_codes(&codes, &sent), ["c3"]);
+
+    assert_eq!(e51_by_hand(Some((false, true)), 9, &codes), None);
+    let (what, cmd) = e51_by_hand(Some((false, false)), 9, &codes[1..]).unwrap();
+    assert!(what.contains("SESSION is OPEN, no shift"), "{what}");
+    assert!(
+        cmd.starts_with(
+            "PRRO_LIVE_DPS=1 PRRO_LIVE_EXPERIMENT=live_e51_finish_open_session \
+             PRRO_LIVE_EXPERIMENT_Z_NO=9 PRRO_LIVE_EXPERIMENT_OFFLINE_CODES=c2,c3,"
+        ),
+        "{cmd}"
+    );
+    let (_, cmd) = e51_by_hand(Some((false, false)), 9, &codes[2..]).unwrap();
+    assert!(cmd.contains("sends only an END"), "{cmd}");
+    for online in [true, false] {
+        let (what, cmd) = e51_by_hand(Some((true, online)), 9, &codes).unwrap();
+        assert_eq!(what.contains("SESSION"), !online, "{what}");
+        assert!(
+            cmd.starts_with(
+                "PRRO_LIVE_DPS=1 PRRO_LIVE_EXPERIMENT=live_close_leftover_shift \
+                 PRRO_LIVE_EXPERIMENT_Z_NO=9 PRRO_LIVE_EXPERIMENT_Z_SUM_KOP=0 \
+                 PRRO_LIVE_EXPERIMENT_Z_SELL_COUNT=0"
+            ),
+            "{cmd}"
+        );
+    }
+    let (what, cmd) = e51_by_hand(None, 9, &codes).unwrap();
+    assert!(what.starts_with("UNKNOWN"), "{what}");
+    assert!(
+        cmd.contains("live_e51_finish_open_session") && cmd.contains("live_close_leftover_shift"),
+        "{cmd}"
+    );
 }
