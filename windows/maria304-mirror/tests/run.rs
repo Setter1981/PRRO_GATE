@@ -1252,7 +1252,7 @@ fn receipt_content_on_its_own_never_begins_a_receipt() {
     let stand = Stand::new();
     let mut tap = Tap::new();
     tap.connect(1);
-    tap.call("GCPR1", &ok()); // 2
+    tap.call("GCPR1", &ok()); // 2: a printed code, nothing fiscal
     tap.call("PSDt", &ok()); // 3: the client's probe
     tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 4
     tap.call("CAIOI0000010000", &ok()); // 5
@@ -1267,7 +1267,6 @@ fn receipt_content_on_its_own_never_begins_a_receipt() {
     assert_eq!(
         outcomes(&stand.journal()),
         [
-            outcome("GCPR", 2, "not_mirrored", "RECEIPT_FRAME_ALONE"),
             outcome("FICD", 4, "not_mirrored", "RECEIPT_FRAME_ALONE"),
             outcome("CAIO", 5, "match", "-"),
             outcome("NREP", 6, "match", "-"),
@@ -1279,7 +1278,7 @@ fn receipt_content_on_its_own_never_begins_a_receipt() {
         gateway.kinds(),
         ["SERVICE_IN", "X_REPORT", "Z_REPORT", "SHIFT_OPEN", "SELL"]
     );
-    assert_eq!(counts.ignored, 3, "CSIN1, UPAS and the empty PSDt");
+    assert_eq!(counts.ignored, 4, "CSIN1, UPAS, GCPR and the empty PSDt");
 
     // A close with no receipt open is a receipt the recording does not hold whole.
     let stand = Stand::new();
