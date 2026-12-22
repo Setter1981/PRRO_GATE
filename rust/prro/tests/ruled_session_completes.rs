@@ -985,8 +985,11 @@ async fn d4_a_refused_z_ruled_out_leaves_the_shift_open_and_the_register_comes_b
             rule_not_accepted(&g).await;
             assert_eq!(projection(pool).await.0, OLPD, "edge 18");
             assert_eq!(taken_back_from(pool).await, CLPD);
+            let number = given_back(&g, "offline-z").await;
+            open_shift_shows_no_z(&g).await;
             ten_minutes(&g, probe_first).await;
             back_online_and_working(&g, "offline-z").await;
+            carried_again(&g, number, "offline-z", "online-z").await;
         }
     }
 }
@@ -1114,7 +1117,10 @@ async fn e1_the_shifts_z_cancelled_with_nothing_delivered_a_senior_z_closes() {
         failed_send(&g, 0, definite).await;
         let report = rule_not_accepted(&g).await;
         assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+        assert_eq!(wire_attempts(pool, "offline-z").await, 0, "never sent");
         assert_eq!(projection(pool).await.0, RMR);
+        let number = given_back(&g, "offline-z").await;
+        open_shift_shows_no_z(&g).await;
         stays_stuck(&g).await;
         names_the_cancelled_document(&g, &report, true).await;
         a_is_senior(&g).await;
@@ -1122,10 +1128,247 @@ async fn e1_the_shifts_z_cancelled_with_nothing_delivered_a_senior_z_closes() {
         assert_eq!(projection(pool).await.0, "CLOSED");
         assert_eq!(node_mode(pool).await, "ONLINE");
         assert_eq!(session_states(pool).await, vec!["ABORTED"]);
+        carried_again(&g, number, "offline-z", "senior-z").await;
         issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
         g.tax.assert_nothing_registered_twice();
         clean(pool).await;
     }
+}
+
+// ─── the Z number of a ruled-out Z (migration 057) ──────────────────────────
+
+const GAP: &str = "RULED_OUT_Z_NUMBER_LEFT_AS_GAP";
+
+async fn z_number(pool: &SqlitePool, idem: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT fd.z_report_number FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The register's counter: the number the next Z takes.
+async fn next_z(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT next_z_report_number FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The ruling gave the number of the dead Z `dead` back: the counter stands on it, the ruling's
+/// one row says so, no gap is reported, the document keeps it as its record. Returns it.
+async fn given_back(g: &Gateway, dead: &str) -> i64 {
+    let pool = g.app.db();
+    let number = z_number(pool, dead).await;
+    assert_eq!(next_z(pool).await, number, "given back to the counter");
+    let rows = audit_rows(pool, "OPERATOR_COMPLETION").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].1["z_numbers_given_back"],
+        serde_json::json!([number])
+    );
+    assert!(audit_rows(pool, GAP).await.is_empty());
+    number
+}
+
+/// The Z `live` carries `number`, which the dead Z `dead` keeps as its record: the register's
+/// numbering has no gap, and every reader of the numbers takes the live one.
+async fn carried_again(g: &Gateway, number: i64, dead: &str, live: &str) {
+    use prro::db::repositories::register_views;
+    use prro::services::{period_report::period_report, print_view};
+    let pool = g.app.db();
+    assert_eq!(z_number(pool, live).await, number, "no gap");
+    assert_eq!(z_number(pool, dead).await, number, "its record");
+    assert_eq!(next_z(pool).await, number + 1);
+    let live_number = server_number(pool, live).await.unwrap();
+
+    // The shift's page and the shifts list.
+    let shift = current(pool).await;
+    let shown = register_views::shift(pool, FN, shift.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.z_report_number, Some(number));
+    let live_time: String =
+        sqlx::query_scalar("SELECT business_ts FROM fiscal_documents WHERE server_fiscal_no = ?")
+            .bind(&live_number)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(shown.closed_at.as_deref(), Some(live_time.as_str()));
+    // The period report.
+    let today = chrono::Utc::now().date_naive();
+    let report = period_report(
+        pool,
+        FN,
+        today - chrono::Duration::days(30),
+        today + chrono::Duration::days(30),
+    )
+    .await
+    .unwrap();
+    let numbers: Vec<i64> = report
+        .z_reports
+        .iter()
+        .map(|z| z.z_report_number.unwrap())
+        .collect();
+    assert_eq!(numbers, (1..=number).collect::<Vec<_>>(), "each once");
+    let last = report.z_reports.last().unwrap();
+    assert_eq!(last.fiscal_number_of_document.as_ref(), Some(&live_number));
+    // The print route's "last Z".
+    let printed = print_view::document_view(
+        pool,
+        g.app.db_secure(),
+        FN,
+        &print_view::Selector::LastZ,
+    )
+    .await
+    .unwrap();
+    assert!(format!("{printed:?}").contains(&live_number), "{printed:?}");
+}
+
+/// The register's shift has only a dead Z: its page shows neither a Z number nor a closing time.
+async fn open_shift_shows_no_z(g: &Gateway) {
+    let pool = g.app.db();
+    let shift = current(pool).await;
+    let shown = prro::db::repositories::register_views::shift(pool, FN, shift.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((shown.z_report_number, shown.closed_at), (None, None));
+}
+
+/// F1. A ruled-out Z stays ruled out, before and after its number is carried again: an `accepted`
+/// ruling on it is refused, «Передати ще раз» finds nothing to send, the resolver passes it by.
+#[tokio::test]
+async fn f1_a_ruled_out_z_can_not_be_issued_any_more() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        sale_and_z(&g).await;
+        failed_send(&g, 2, definite).await;
+        let reservation = pending_reservation_hex(pool).await;
+        rule_not_accepted(&g).await;
+        let number = given_back(&g, "offline-z").await;
+        nothing_issues_it(&g, &reservation).await;
+        ten_minutes(&g, false).await;
+        back_online_and_working(&g, "offline-z").await;
+        carried_again(&g, number, "offline-z", "online-z").await;
+        nothing_issues_it(&g, &reservation).await;
+        clean(pool).await;
+    }
+}
+
+/// Every door that could make the held document of `reservation` issued: nothing changes.
+async fn nothing_issues_it(g: &Gateway, reservation: &str) {
+    let pool = g.app.db();
+    let before = ledger(pool).await;
+    let sends = g.tax.sends();
+    let accepted = press(
+        g,
+        ActionRequest::ResolveOperatorPending {
+            fiscal_number: FN.into(),
+            reservation_id: reservation.into(),
+            resolution: "accepted".into(),
+            accepted_fiscal_number: Some(g.tax.accepted().last().unwrap().clone()),
+            mac_seed: None,
+        },
+    )
+    .await;
+    assert_ne!(accepted.exit_code, 0, "{accepted:?}");
+    let again = press(
+        g,
+        ActionRequest::RetryDelivery {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await;
+    assert_eq!(again.exit_code, 64, "{again:?}");
+    press(
+        g,
+        ActionRequest::CheckHeld {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await;
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(doc_state(pool, "offline-z").await, RMR);
+}
+
+/// F2. The counter is not right after the ruled-out Z's number (raised, as `adopt-register
+/// --next-z-number` raises it; CRAFTED): nothing moves, nothing is renumbered, one row names the
+/// gap.
+#[tokio::test]
+async fn f2_a_number_that_can_not_be_given_back_is_named_as_a_gap() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    lost_send(&g, 2).await;
+    let number = z_number(pool, "offline-z").await;
+    set_next_z(pool, number + 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(next_z(pool).await, number + 2, "not moved");
+    assert_eq!(z_number(pool, "offline-z").await, number);
+    let gaps: Vec<(String, String)> = sqlx::query_as(
+        "SELECT severity, event_payload_json FROM audit_log WHERE event_type = ?",
+    )
+    .bind(GAP)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].0, "WARNING");
+    let named: serde_json::Value = serde_json::from_str(&gaps[0].1).unwrap();
+    assert_eq!(named["z_report_number"], number);
+    let ruling = &audit_rows(pool, "OPERATOR_COMPLETION").await[0].1;
+    assert!(ruling.get("z_numbers_given_back").is_none(), "{ruling}");
+    ten_minutes(&g, false).await;
+    back_online_and_working(&g, "offline-z").await;
+    assert_eq!(z_number(pool, "online-z").await, number + 2);
+}
+
+/// F3. One ruling takes two numbered documents out of the chain (CRAFTED: today one offline
+/// session holds at most one Z a ruling can cancel, so the sale before it is given the lower
+/// number): both numbers go back, the highest first — in ledger order the guard would refuse the
+/// lower one.
+#[tokio::test]
+async fn f3_several_numbers_are_given_back_highest_first() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    lost_send(&g, 0).await;
+    let number = z_number(pool, "offline-z").await;
+    let higher = format!("z_report_number = {}", number + 1);
+    set_document(pool, "offline-z", &higher).await;
+    let lower = format!("z_report_number = {number}");
+    set_document(pool, "offline-sell-1", &lower).await;
+    set_next_z(pool, number + 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(next_z(pool).await, number, "both given back");
+    assert_eq!(
+        audit_rows(pool, "OPERATOR_COMPLETION").await[0].1["z_numbers_given_back"],
+        serde_json::json!([number + 1, number])
+    );
+    assert!(audit_rows(pool, GAP).await.is_empty());
+}
+
+/// CRAFTED: the register's Z counter.
+async fn set_next_z(pool: &SqlitePool, to: i64) {
+    sqlx::query("UPDATE node_state SET next_z_report_number = ? WHERE fiscal_number = ?")
+        .bind(to)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 // Dead ends that REMAIN: no action of the gateway brings the register back. Each test pins what

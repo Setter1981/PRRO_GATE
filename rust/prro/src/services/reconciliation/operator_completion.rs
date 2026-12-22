@@ -24,7 +24,9 @@
 //!      (`Opening -> Closed` for a never-opened shift; `Closing -> Opened` for a not-closed one);
 //!   2. it runs the repository core [`complete_operator_pending`] (document `Sending -> Sent`/`RMR`,
 //!      SFN, origin-split seed, `APPLIED`, pointer clear, verified mode target);
-//!   3. it appends a Critical audit row with the resolution + result.
+//!   3. a not-accepted ruling on an OFFLINE document gives back the Z numbers of the Z reports it
+//!      took out of the chain (no gap in the register's Z numbering — migration 057);
+//!   4. it appends a Critical audit row with the resolution + result.
 //!
 //! All of that is ONE transaction — a shift-projection or core failure rolls the whole thing back.
 //!
@@ -42,7 +44,7 @@ use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
 };
 use crate::db::repositories::shifts::TransitionOutcome;
-use crate::db::repositories::{audit_log, delivery_reservation, shifts};
+use crate::db::repositories::{audit_log, delivery_reservation, node_state, shifts};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbDocType, DbDocumentId, DbShiftId};
 use crate::services::reconciliation::delivery_resume;
@@ -239,6 +241,19 @@ pub async fn complete_operator_resolution_as(
     // 4. Repository core: document / SFN / seed / APPLIED / pointer / verified mode.
     let result = complete_operator_pending(tx, reservation_id, resolution.clone()).await?;
 
+    // 4a. The Z numbers of the Z reports this ruling took out of the chain — the held document's
+    //     own and every cancelled one's — go back to the counter.
+    let z_numbers_given_back = if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+        let mut ruled_out: Vec<DocumentId> =
+            result.cancelled_cohort.iter().map(|(id, _)| *id).collect();
+        ruled_out.push(doc_id);
+        give_back_z_numbers(tx, &fiscal_number, &ruled_out, actor)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+    } else {
+        Vec::new()
+    };
+
     // 5. Critical audit (durable operator evidence, design §3.4). P4 — itemise the cancelled OLA
     //    cohort (document_id + lnd) and the rewound predecessor seed, so the record proves exactly
     //    which locally-issued documents were cancelled and where the chain was rewound.
@@ -261,7 +276,7 @@ pub async fn complete_operator_resolution_as(
     };
     let payload = format!(
         "{{\"resolution\":\"{}\",\"applied\":{},\"seed_advanced\":{},\"mode_target\":\"{:?}\",\
-         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}}}",
+         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}{}}}",
         resolution_tag(&resolution),
         result.applied,
         result.seed_advanced,
@@ -273,6 +288,11 @@ pub async fn complete_operator_resolution_as(
             ",\"shift_before_stop\":\"{}\"",
             s.as_str()
         )),
+        if z_numbers_given_back.is_empty() {
+            String::new()
+        } else {
+            format!(",\"z_numbers_given_back\":{z_numbers_given_back:?}")
+        },
     );
     audit_log::append_tx(
         tx,
@@ -287,6 +307,57 @@ pub async fn complete_operator_resolution_as(
     .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
 
     Ok(result)
+}
+
+/// Give the Z numbers of the `ruled_out` documents back to the register's counter, so that the next
+/// Z carries them (operator decision 2026-12-13: no gap in the register's Z numbering). Highest
+/// first: each return leaves the counter where the guard of the next one expects it
+/// ([`node_state::give_back_z_report_number`]: the counter exactly N+1). A number the guard refuses
+/// — something was allocated since — stays with its document: nothing is renumbered, one Warning row
+/// names the gap. The documents keep their numbers as their record (migration 057: they no longer
+/// hold them). Returns the numbers given back.
+async fn give_back_z_numbers(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    ruled_out: &[DocumentId],
+    actor: Option<&str>,
+) -> sqlx::Result<Vec<i64>> {
+    let mut numbers: Vec<(i64, DocumentId)> = Vec::new();
+    for id in ruled_out {
+        let number: Option<i64> = sqlx::query_scalar(
+            "SELECT z_report_number FROM fiscal_documents WHERE document_id = ?",
+        )
+        .bind(DbDocumentId(*id))
+        .fetch_one(&mut **tx)
+        .await?;
+        numbers.extend(number.map(|n| (n, *id)));
+    }
+    numbers.sort_unstable_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let mut given_back = Vec::new();
+    for (number, id) in numbers {
+        if node_state::give_back_z_report_number(tx, fiscal_number, number).await? {
+            given_back.push(number);
+            continue;
+        }
+        let payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "document_id": hex_lower(id.as_bytes()),
+            "z_report_number": number,
+            "reason": "the Z was ruled out, but its number cannot be given back: the counter is \
+                       not right after it — the number stays a gap",
+        });
+        audit_log::append_tx(
+            tx,
+            "fiscal_document",
+            &hex_lower(id.as_bytes()),
+            "RULED_OUT_Z_NUMBER_LEFT_AS_GAP",
+            Severity::Warning,
+            actor,
+            Some(&payload.to_string()),
+        )
+        .await?;
+    }
+    Ok(given_back)
 }
 
 /// The shift-state edge for a shift-family document + resolution + DB-derived origin (design §3.4).

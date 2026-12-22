@@ -266,7 +266,11 @@ drain ticks then send the session's END (none when the session's own BEGIN was t
 tax service never learned of the session), close the session, and the register is `ONLINE` by itself
 (an `OFFLINE_DRAIN_RECOVERED_FINALIZE` row, `entry_reason: ruled_out_document`). The document given up
 stays in manual reconciliation; the later ones the ruling cancelled (`cancelled_cohort`) stay
-`CANCELLED` — their receipts are rung again online.
+`CANCELLED` — their receipts are rung again online. The number of a Z given up or cancelled goes back to
+the counter in the ruling itself (`z_numbers_given_back` in the `OPERATOR_COMPLETION` row): the shift's
+next Z carries it, so the Z numbering has no gap. If the counter has moved since (e.g. raised by
+`adopt-register --next-z-number`), nothing is renumbered and a WARNING `RULED_OUT_Z_NUMBER_LEFT_AS_GAP`
+row names the number that stays a gap.
 
 **It does not come back by itself** — and the command's output and the maintenance page say why:
 
