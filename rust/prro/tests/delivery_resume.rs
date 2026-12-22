@@ -26,7 +26,7 @@ mod operator_actions_common;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -86,11 +86,13 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 /// Accepts every send: an offline document keeps the offline number it was issued with, an online
 /// one gets a fresh number; `lastChk` answers the last one accepted. Two faults on demand: the
 /// send with a given number (0-based, every send counted) is refused `-5`; or its answer is lost
-/// after the tax service took it. It remembers every offline number sent, so a test can tell
+/// after the tax service took it. On demand `lastChk` shows no check at all
+/// (`DpsError::NotFound`). It remembers every offline number sent, so a test can tell
 /// nothing went out twice, and the numbers it refused.
 struct TaxService {
     sends: AtomicUsize,
     last_id: Mutex<Option<String>>,
+    shows_no_check: AtomicBool,
     reject_send: Mutex<Option<usize>>,
     lose_answer: Mutex<Option<usize>>,
     offline_sent: Mutex<Vec<String>>,
@@ -102,6 +104,7 @@ impl TaxService {
         Arc::new(TaxService {
             sends: AtomicUsize::new(0),
             last_id: Mutex::new(None),
+            shows_no_check: AtomicBool::new(false),
             reject_send: Mutex::new(None),
             lose_answer: Mutex::new(None),
             offline_sent: Mutex::new(Vec::new()),
@@ -131,6 +134,10 @@ impl TaxService {
     /// The tax service holds `id` as its latest check after all: `lastChk` answers it.
     fn confirm(&self, id: &str) {
         *self.last_id.lock().unwrap() = Some(id.to_string());
+    }
+    /// From now on `lastChk` shows no check of the register at all.
+    fn show_no_check(&self) {
+        self.shows_no_check.store(true, Ordering::SeqCst);
     }
     /// No offline document went out twice.
     fn assert_nothing_sent_twice(&self) {
@@ -188,6 +195,9 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        if self.shows_no_check.load(Ordering::SeqCst) {
+            return Err(DpsError::NotFound);
+        }
         match self.last_id.lock().unwrap().clone() {
             Some(id) => Ok(CheckAck {
                 id,
@@ -976,6 +986,57 @@ async fn one_shift_opened_offline_returns_to_pending_drain_and_the_finalize_open
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
+/// One shift opened offline in an EARLIER outage: that session delivered and closed (its finalize
+/// opened the shift), then a second outage, whose drain's send of a sale is refused — the stop
+/// records `OPENED` (edge 15). Its opening document belongs to an offline session, but not to the
+/// one being delivered: after `Accepted` the shift is `OPENED` again and the drain finishes.
+#[tokio::test]
+async fn one_shift_opened_in_an_earlier_outage_is_opened_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+    let shift = current(pool).await;
+    link_back(&g).await;
+    let (_, _, finalized) = tick(&g).await;
+    assert!(finalized, "fixture: the first outage is delivered");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    prro::admin::go_offline(pool, FN, "the link is lost again")
+        .await
+        .expect("fixture: the second outage, on the codes the first one left");
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.reject_send_in(1); // the second BEGIN, the first sale ← refused
+    stop(&g).await;
+    assert_eq!(
+        audit_rows(pool, HALTED).await[0].1["current_shift_state"],
+        "OPENED",
+        "fixture"
+    );
+
+    let ruled = rule_accepted_confirmed(&g).await;
+    match &ruled.delivery_resume {
+        Some(DeliveryResumeOutcome::Resumed(r)) => {
+            assert_eq!(r.shifts.len(), 1, "{r:?}");
+            assert_eq!(r.shifts[0].to, "OPENED", "{r:?}");
+        }
+        other => panic!("a shift opened in an earlier outage is not resumed: {other:?}"),
+    }
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+
+    let (_, _, finalized) = tick(&g).await;
+    assert!(finalized, "the next tick finishes");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        session_states(pool).await,
+        vec!["CLOSED".to_string(), "CLOSED".to_string()]
+    );
+    g.tax.assert_nothing_sent_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 /// Case 3. One shift (opened online) closed OFFLINE: its Z in the backlog AFTER the refused sale. The
 /// stop records `CLOSING_LOCAL_PENDING_DRAIN` (edge 14). After `Accepted` the shift is back in
 /// `CLOSING_LOCAL_PENDING_DRAIN`, the drain delivers the Z, and the finalize closes it (edge 13).
@@ -1261,6 +1322,62 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
     .await;
 }
 
+/// D5 for a document nobody ruled out: the held sale was ruled `Accepted` and delivery resumed,
+/// but the drain's replay of it finds that the tax service shows no check of the register at all —
+/// the sale goes to manual reconciliation (no `chain_superseded_at`: the chain still runs through
+/// it) and the register stops again. The operator lifts the stop (`reset-stop-mode`; no ruling is
+/// pending) and asks to resume: the drain would carry on with the next sale over one the tax
+/// service may not have. Refused `DOCUMENT_NOT_DELIVERABLE`, naming it as NOT ruled out; the shift
+/// stays in manual reconciliation; nothing changed but the Warning row.
+#[tokio::test]
+async fn d5_a_sale_the_tax_service_does_not_show_is_not_resumed_over() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    let ruled = rule_accepted_confirmed(&g).await;
+    assert_eq!(resumed_by_the_ruling(&ruled).shifts[0].to, "OPENED");
+    g.tax.show_no_check();
+    let ran = drain_tick(&g).await.expect("the drain tick");
+    assert!(!ran.finalized(), "fixture");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: stopped again");
+    prro::admin::reset_stop_mode(pool, FN, "the tax service was checked by hand")
+        .await
+        .expect("fixture: no ruling is pending");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture");
+    assert_eq!(
+        projection(pool).await,
+        (RMR.to_string(), Some(shift)),
+        "fixture: the shift escalated again"
+    );
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+
+    let refused = resume(&g).await;
+    match &refused {
+        Err(ResumeError::Refused(ResumeRefused::DocumentNotDeliverable {
+            doc_type,
+            state,
+            ruled_out,
+            ..
+        })) => {
+            assert_eq!(
+                (doc_type.as_str(), state.as_str(), *ruled_out),
+                ("SELL", RMR, false)
+            );
+        }
+        other => panic!("resumed over a sale the tax service does not show: {other:?}"),
+    }
+    assert_refused_changing_nothing(
+        &g,
+        refused,
+        "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
+        &before,
+        audits,
+    )
+    .await;
+}
+
 /// D5 lets a never-issued `ABORTED` document of the session pass — the drain passes over it. Made
 /// through the real path: an offline sale whose tax group (99) the register's table does not know
 /// passes the ingress ("a group the table does not know is not this guard's business — the
@@ -1428,6 +1545,61 @@ async fn d6_a_shift_whose_state_before_the_stop_cannot_be_derived_is_not_resumed
         audits,
     )
     .await;
+}
+
+/// D6 for an online SHIFT_OPEN whose delivery is not confirmed yet: its answer was lost, the
+/// operator ruled it `Accepted` (the shift `OPENED`, the document `SENT` with its number), and the
+/// link was lost before the service confirmed it. Offline sales, the link back, the drain's stop,
+/// the ruling: the opening document rests `SENT`, not `ACK`, so the state before the stop is not
+/// taken as `OPENED`. Refused `SHIFT_NOT_RESTORABLE`, naming the document's state; the shift stays
+/// in manual reconciliation; nothing changed but the Warning row.
+#[tokio::test]
+async fn d6_a_shift_whose_opening_is_not_confirmed_is_not_resumed() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.lose_answer_in(0);
+    let lost = drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    assert_ne!(lost.status, 200, "fixture: the answer was lost: {lost:?}");
+    let taken = g.tax.last_id.lock().unwrap().clone().expect("taken");
+    rule_accepted(&g, &taken).await;
+    let shift = current(pool).await;
+    assert_eq!(row_state(pool, shift).await, "OPENED", "fixture: ruled");
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.reject_send_in(1); // the BEGIN, the first sale ← refused
+    stop(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+    let open: (String, Option<String>) = sqlx::query_as(
+        "SELECT state, server_fiscal_no FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'SHIFT_OPEN'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(open, ("SENT".to_string(), Some(taken)), "fixture");
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+
+    let refused = resume(&g).await;
+    match &refused {
+        Err(ResumeError::Refused(ResumeRefused::ShiftNotRestorable { shift_id, why, .. })) => {
+            assert_eq!(shift_id, &hex(shift));
+            assert!(why.contains("SHIFT_OPEN (SENT)"), "{why}");
+        }
+        other => panic!("resumed on an opening the tax service has not confirmed: {other:?}"),
+    }
+    assert_refused_changing_nothing(
+        &g,
+        refused,
+        "DELIVERY_RESUME_SHIFT_NOT_RESTORABLE",
+        &before,
+        audits,
+    )
+    .await;
+    assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
 }
 
 /// D7: the journal's record of the stop must agree. CRAFTED journal rows, written after the stop
@@ -1794,6 +1966,115 @@ async fn a_failing_detached_move_rolls_back_the_current_shifts_move() {
     assert_eq!(projection(pool).await, (RMR.to_string(), Some(second)));
     assert_eq!(row_state(pool, first).await, RMR);
     assert_eq!(audit_total(pool).await, audits, "no row");
+}
+
+/// What happens to the register between a resume's read-only checks and its transaction.
+#[derive(Clone, Copy)]
+enum Between {
+    /// Another resume is carried out.
+    AnotherResume,
+    /// Another resume is carried out, and the drain's next tick is stopped by a new refusal.
+    AnotherResumeAndAStop,
+}
+
+/// A clock that lets [`Between`] happen at exactly that moment: `delivery_resume::run` reads the
+/// clock once, after its read-only checks passed and before it opens its transaction. Keeps the
+/// ledger and the number of audit rows it left. Needs a multi-threaded runtime.
+struct ClockBetweenTheChecks<'a> {
+    g: &'a Gateway,
+    between: Between,
+    left: Mutex<Option<(String, i64)>>,
+}
+
+impl<'a> ClockBetweenTheChecks<'a> {
+    fn new(g: &'a Gateway, between: Between) -> Self {
+        ClockBetweenTheChecks {
+            g,
+            between,
+            left: Mutex::new(None),
+        }
+    }
+    /// The ledger and the number of audit rows the event left behind.
+    fn left(&self) -> (String, i64) {
+        self.left
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the first checks passed, and the clock was read after them")
+    }
+}
+
+impl prro::services::time_budget::Clock for ClockBetweenTheChecks<'_> {
+    fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+        let g = self.g;
+        let left = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                resume(g).await.expect("fixture: the other resume");
+                if let Between::AnotherResumeAndAStop = self.between {
+                    g.tax.reject_send_in(0); // the held sale is confirmed by its replay; the next ←
+                    stop(g).await;
+                }
+                (ledger(g.app.db()).await, audit_total(g.app.db()).await)
+            })
+        });
+        *self.left.lock().unwrap() = Some(left);
+        SystemClock.now_utc()
+    }
+}
+
+/// The checks are repeated inside the transaction. The ruling's post-step passes its read-only
+/// checks, then another resume is carried out before its transaction: there is nothing left to
+/// resume, which on the post-step is no refusal — `Ok(None)`, no `DELIVERY_RESUME_REFUSED` row,
+/// nothing changed, delivery resumed once. (Every entrance holds the register's write lease, which
+/// keeps two resumes apart; here both are called without it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_overtaken_by_another_is_quiet_after_a_ruling() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+
+    let clock = ClockBetweenTheChecks::new(&g, Between::AnotherResume);
+    let overtaken = delivery_resume::resume_after_ruling(pool, FN, None, &clock).await;
+    let (ledger_left, audits_left) = clock.left();
+    assert!(
+        matches!(overtaken, Ok(None)),
+        "nothing left to resume is no refusal here: {overtaken:?}"
+    );
+    assert!(
+        audit_rows(pool, REFUSED).await.is_empty(),
+        "no refusal is recorded"
+    );
+    assert_eq!(audit_total(pool).await, audits_left, "no row at all");
+    assert_eq!(ledger(pool).await, ledger_left, "nothing changed");
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "resumed once");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+}
+
+/// The checks are repeated inside the transaction. An explicit resume passes its read-only checks,
+/// then another resume is carried out and the drain's next tick is stopped by a new refusal, before
+/// its transaction: the register is `STOP_MODE` again. Refused `NODE_MODE` — the reason that holds
+/// now — with its Warning row; the shift stays in manual reconciliation under the new stop.
+/// (Without the register's write lease, as in the test above.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_overtaken_by_a_new_stop_is_refused_and_recorded() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+
+    let clock = ClockBetweenTheChecks::new(&g, Between::AnotherResumeAndAStop);
+    let overtaken = delivery_resume::resume_delivery(pool, FN, None, &clock).await;
+    let (ledger_left, audits_left) = clock.left();
+    assert_refused_changing_nothing(
+        &g,
+        overtaken,
+        "DELIVERY_RESUME_NODE_MODE",
+        &ledger_left,
+        audits_left,
+    )
+    .await;
+    assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
 }
 
 // ─── 9. the new seam's one production caller ────────────────────────────────
