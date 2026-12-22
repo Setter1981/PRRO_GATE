@@ -569,6 +569,28 @@ async fn t1_a_register_with_nothing_held_is_refused() {
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
 }
 
+/// T1 — the register at work OFFLINE (its session still `OPEN`, a sale issued in it): nothing is
+/// being delivered yet, and the operator is told exactly that — the state of the session, not that
+/// no document is held.
+#[tokio::test]
+async fn t1_a_register_working_offline_is_refused_naming_its_session() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
+    assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
+    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains("the register's offline session is OPEN"),
+        "{row}"
+    );
+}
+
 /// T1 — an ONLINE held document (a lost answer of an online sale): no offline session is being
 /// delivered.
 #[tokio::test]
