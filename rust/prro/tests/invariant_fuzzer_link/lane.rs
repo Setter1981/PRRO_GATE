@@ -44,24 +44,23 @@
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
 //! the lane's findings, each masked under the narrowest condition that holds where it was seen
-//! (so the same defect elsewhere is still caught): FINDING-1 (an interrupted drain whose BEGIN
-//! reached the tax service never comes back — the server reports `online: false` over its open
-//! session), FINDING-2 and FINDING-3 (the automatic offline entry and the resolver's automatic
-//! acceptance write CRITICAL rows), FINDING-4 (the replay of an issued return / service cash-out /
-//! cash advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5 part: a session END
-//! with no answer stops the register for a person), FINDING-6 (an online document's hold whose
-//! three resends were lost stays stopped: «Передати ще раз» is for drain holds only). The masked
-//! findings are counted and printed at
-//! the end of each test with the reach counters and the settle's distribution.
+//! (so the same defect elsewhere is still caught): FINDING-2 and FINDING-3 (the automatic offline
+//! entry and the resolver's automatic acceptance write CRITICAL rows), FINDING-4 (the replay of an
+//! issued return / service cash-out / cash advance is refused by the pre-inbox cash floor),
+//! FINDING-5 (G2's P5 part: a session END with no answer stops the register for a person),
+//! FINDING-6 (an online document's hold whose three resends were lost stays stopped: «Передати ще
+//! раз» is for drain holds only). The masked findings are counted and printed at the end of each
+//! test with the reach counters and the settle's distribution.
 //!
 //! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
-//! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`):
+//! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`;
+//! R3 — a half-open link must not cycle the drain to its Tier-2 stop — is within reach: `HalfOpen`
+//! for 60 and 120 rounds):
 //!
 //! | what | why not reachable here | which lane covers it |
 //! |---|---|---|
 //! | R1: no interrupt over a hold the tax service answered about for a person | needs a foreign or unreadable latest check, or a definite refusal of the resend; the server holds only this gateway's documents, and a resend goes out only when its latest check is the predecessor, where no rule refuses it | foreign documents and scripted refusals |
 //! | R2: the drain tick's interrupt waits for the register's write lease | a race; the lane runs one step at a time, never a sale beside a tick | concurrency |
-//! | R3: a half-open link must not cycle the drain to its Tier-2 stop | the cycle needs the session's BEGIN at the server, and then the server reports `online: false`, so the probe never moves the register again: hidden behind FINDING-1 | this one, once FINDING-1 is fixed and its mask gone (`HalfOpen` for 60 and 120 rounds is generated) |
 //! | R4: the close's code reserve over a held BEGIN | needs 0–3 free codes; [`gateway::CODES`] = 300, a case has at most 30 steps | limits × link |
 //! | R5: the oracle's arm for a hold under an interrupted drain, exact | a property of `invariant_scan`, not of the gateway: only a deliberately wrong ledger shows it, the lane reads the ledgers production writes | none: a directed test (B13) |
 //! | R6: a crash in the middle of a sale issued during an interruption | an offline sale makes no wire call, and [`Op::Kill`] kills only at one | kill points (a death after any commit) |
@@ -383,18 +382,6 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P4: a refusal while it rests; P5: after 8 rounds of Up the lane gives the \
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
-    },
-    Gap {
-        id: "FINDING-1",
-        decision: "none — a defect: an interrupted drain whose session BEGIN reached the tax \
-                   service never comes back (services/offline_sync/return_online_probe.rs, the \
-                   success predicate `snapshot.online`; the server reports `online: false` while \
-                   it holds the register's offline session open — live E19)",
-        condition: "at the end of the settle the register is OFFLINE, its live session OPEN, no \
-                    reservation rests, and the server holds that session open (it took the BEGIN)",
-        admitted: "P5 for that register (the settle stops: nothing in production changes the \
-                   state); P2's end for that register",
-        still_demanded: "P1, P3, P6; P5 and P2 for every other register",
     },
     Gap {
         id: "FINDING-2",
@@ -1669,14 +1656,12 @@ impl Case {
             if not_working.is_empty() {
                 break;
             }
-            // FINDING-1 / FINDING-5: states nothing in production leaves; the settle stops for
+            // FINDING-5 / FINDING-6: states nothing in production leaves; the settle stops for
             // them (after G4_WAIT rounds of Up, so a register that heals by itself has).
             if rounds >= G4_WAIT {
                 let mut masked: Vec<(usize, &'static str)> = Vec::new();
                 for (reg, _) in &not_working {
-                    if self.finding_1(*reg).await {
-                        masked.push((*reg, "FINDING-1"));
-                    } else if self.finding_5(*reg).await {
+                    if self.finding_5(*reg).await {
                         masked.push((*reg, "FINDING-5"));
                     } else if self.finding_6(*reg).await {
                         masked.push((*reg, "FINDING-6"));
@@ -1688,9 +1673,9 @@ impl Case {
                 }
                 if masked.len() == not_working.len() {
                     for ((reg, finding), (_, why)) in masked.iter().zip(&not_working) {
-                        // FINDING-1 admits P2's end for the register too (its backlog is never
-                        // delivered); FINDING-5 does not (the session's documents were).
-                        if *finding == "FINDING-1" || finding.starts_with("READ-") {
+                        // A READ finding admits P2's end for the register too; FINDING-5 does not
+                        // (the session's documents were delivered).
+                        if finding.starts_with("READ-") {
                             self.masked_regs.insert(*reg);
                         } else {
                             self.stopped_regs.insert(*reg);
@@ -1737,23 +1722,6 @@ impl Case {
             rounds += 1;
         }
         self.settle_rounds = rounds;
-    }
-
-    /// FINDING-1's exact condition for register `reg` now.
-    async fn finding_1(&self, reg: usize) -> bool {
-        let pool = self.lane.db();
-        let fn_id = self.lane.registers[reg].fn_id.as_str();
-        let open: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? AND state = 'OPEN'",
-        )
-        .bind(fn_id)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        gateway::node_mode(pool, fn_id).await == "OFFLINE"
-            && open == 1
-            && active_hold(pool, fn_id).await.is_none()
-            && self.lane.link.peer(fn_id).server_session_open()
     }
 
     /// FINDING-5's exact condition for register `reg` now.

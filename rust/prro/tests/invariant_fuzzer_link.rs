@@ -304,9 +304,7 @@ async fn plumbing_link_down_sells_offline_and_the_rounds_bring_it_back() {
 /// A backlog of three; the drop mark at the second wire call from now — the round's probe is the
 /// first, the drain's send of the session's BEGIN the second (the request taken, its answer lost):
 /// the link is `Up` until then and `Silent` from that call on; the server holds what reached it;
-/// the link up again, the rounds finish the drain — every document once, in order. (A drop at the
-/// THIRD call — the BEGIN's `lastChk` — leaves the register `OFFLINE` for good: FINDING-1 of the
-/// lane, see its `KNOWN_GAPS`.)
+/// the link up again, the rounds finish the drain — every document once, in order.
 #[tokio::test]
 async fn plumbing_drop_at_loses_the_answer_of_the_nth_call() {
     let mut lane = Lane::new(1).await;

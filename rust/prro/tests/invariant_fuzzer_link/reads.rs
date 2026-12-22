@@ -234,9 +234,7 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             }
         ),
         // The drain's first confirm lost, the drain interrupted, a start over the OFFLINE register
-        // (its SENT probe brings the document to KVT1): the next drain's re-entry. Rarely reached
-        // while the link lane's FINDING-1 stands: the tax service holds the session open, so no
-        // next drain comes by itself.
+        // (its SENT probe brings the document to KVT1): the next drain's re-entry.
         3 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![
             Op::LinkDown(Down::Refused),
             Op::Doc { reg, kind: Kind::Sale },

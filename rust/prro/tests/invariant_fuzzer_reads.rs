@@ -283,7 +283,7 @@ async fn how_long_a_finding_lasts() {
 /// The same (printed: `TRACE LASTS`) of a DRAINED document whose confirmation was lost — the
 /// session's BEGIN, the sale, the session's END — when a start asks about it: told the truth, told
 /// something late. Asserted: told the truth, no document goes to manual reconciliation and the
-/// register sells. (That it stays OFFLINE meanwhile is the link lane's FINDING-1.)
+/// register sells.
 #[tokio::test]
 async fn how_long_a_finding_over_a_drained_document_lasts() {
     let fn_id = gateway::FNS[0];
