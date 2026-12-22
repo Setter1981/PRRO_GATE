@@ -179,9 +179,10 @@ pub async fn release_shift_from_manual_reconciliation(
 /// Preconditions, each an `Err` checked before anything is written: `to` is one of the three;
 /// `shift_id` is the register's current shift (`node_state.current_shift_id` — a detached shift
 /// returns with [`release_detached_shift_from_manual_reconciliation`], which writes the row
-/// only). That `to` IS the state before the stop is the caller's proof: its ONE caller,
+/// only). That `to` IS the state before the stop is the caller's proof: its ONE calling module,
 /// `services::reconciliation::delivery_resume`, derives it from the ledger and cross-checks it
-/// with the drain's stop record (pinned by `tests/delivery_resume.rs`).
+/// with the drain's stop record (pinned by `tests/delivery_resume.rs`) — for "resume delivery" and
+/// for a `NotAcceptedOffline` ruling on the shift's own `SHIFT_OPEN` / Z.
 ///
 /// Returns the CAS outcome; on `Applied` the projection is mirrored (`rows_affected != 1` →
 /// `Err`, rolling back the caller's envelope).

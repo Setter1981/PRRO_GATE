@@ -277,6 +277,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",
+        "RULED_OUT_Z_NUMBER_LEFT_AS_GAP" => {
+            "номер скасованого Z-звіту не повернуто: у нумерації Z-звітів буде пропуск"
+        }
         // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
         // offline drain stopped at, the shifts return to their states before the stop.
         "DELIVERY_RESUMED_AFTER_STOP" => {

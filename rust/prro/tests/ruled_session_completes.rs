@@ -8,6 +8,10 @@
 //! Before the fix the drain found an empty backlog, saw a document that is not `ACK`, and skipped
 //! on every tick: `GOING_ONLINE` for good, every sale refused.
 //!
+//! The definite-refusal twin (the document REFUSED, the shift in manual reconciliation): the
+//! ruling returns the shift too, so the register comes back the same way — or, where it cannot,
+//! says by name why (the last sections).
+//!
 //! Real doors only: the ingress and the write path, the supervisor's drain and probe ticks, the
 //! admin page's action runner, a stub tax service that checks the `<MAC>` chain by the bytes it
 //! holds (`tests/drain_stop_common`). Made-up names; the ledger oracle clean after every step.
@@ -15,6 +19,7 @@
 mod admin_ui_common;
 mod common;
 mod drain_stop_common;
+mod operator_actions_common;
 
 use drain_stop_common::*;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
@@ -59,10 +64,11 @@ async fn press(g: &Gateway, action: ActionRequest) -> ActionReport {
     report
 }
 
-/// The person's ruling on the held document: the tax service does not have it.
-async fn rule_not_accepted(g: &Gateway) {
+/// The person's ruling on the held document — the tax service does not have it — pressed: what
+/// the command line prints of it.
+async fn ruled(g: &Gateway) -> ActionReport {
     let_the_window_pass(g.app.db()).await;
-    let report = press(
+    press(
         g,
         ActionRequest::ResolveOperatorPending {
             fiscal_number: FN.into(),
@@ -72,10 +78,16 @@ async fn rule_not_accepted(g: &Gateway) {
             mac_seed: None,
         },
     )
-    .await;
+    .await
+}
+
+/// The ruling taken: the register `GOING_ONLINE`.
+async fn rule_not_accepted(g: &Gateway) -> ActionReport {
+    let report = ruled(g).await;
     assert_eq!(report.exit_code, 0, "{report:?}");
     assert_eq!(node_mode(g.app.db()).await, "GOING_ONLINE", "ruled");
     clean(g.app.db()).await;
+    report
 }
 
 /// A shift opened online, the link lost, `sales` offline sales `offline-sell-1…`; the link back.
@@ -682,30 +694,18 @@ async fn n1_a_cancelled_document_is_not_passed_over() {
 }
 
 /// N2. The definite-refusal twin: the last sale REFUSED (`-5`) after accepted documents, the
-/// shift in manual reconciliation, ruled out. The drain does nothing for a register in manual
-/// reconciliation, and the exit — a senior cashier's Z — is refused, because the tax service
-/// knows the session. As it was before.
+/// shift in manual reconciliation, ruled out: the ruling returns the shift and the register comes
+/// back. (The name is from when it did not; tests are not renamed.)
 #[tokio::test]
 async fn n2_the_definite_refusal_twin_is_as_it_was() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    backlog(&g, 2).await;
-    g.tax.reject_send_with(2, -5);
-    stop(&g).await;
-    assert_eq!(projection(pool).await.0, RMR, "fixture");
-    rule_not_accepted(&g).await;
-    ten_minutes(&g, false).await;
-    describe(&g, "the twin after ten minutes").await;
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
-    assert_eq!(session_states(pool).await, vec!["DRAINING"]);
-    assert!(ends(pool).await.is_empty());
-    a_is_senior(&g).await;
-    let z = drive(&g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
-    assert!(
-        format!("{z:?}").contains("SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"),
-        "{z:?}"
-    );
-    clean(pool).await;
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        backlog(&g, 2).await;
+        refused_send(&g, 2).await;
+        rule_not_accepted(&g).await;
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-2").await;
+    }
 }
 
 /// N3. The one predicate, document state by document state: the session of the BEGIN and one sale
@@ -803,10 +803,71 @@ async fn n4_the_shifts_own_z_cancelled_leaves_the_shift_to_a_person() {
 /// so the drain escalates it: the same end as N4, no shift closed, nothing sent.
 #[tokio::test]
 async fn n5_a_ruling_whose_shift_escalation_was_lost_does_not_close_the_shift() {
-    use prro::db::repositories::delivery_reservation::OperatorResolution;
-    use prro::services::reconciliation::operator_completion::complete_operator_resolution;
     let g = gateway(Seam::Closed).await;
     sale_and_z_the_sale_lost(&g).await;
+    let g = rule_and_die(g).await;
+    let pool = g.app.db();
+    describe(&g, "after the restart").await;
+    assert_eq!(
+        projection(pool).await.0,
+        CLPD,
+        "the start left it to the drain"
+    );
+    stays_stuck(&g).await;
+    assert_eq!(projection(pool).await.0, RMR, "escalated by the drain");
+    let escalated = audit_rows(
+        pool,
+        "OFFLINE_DRAIN_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+    )
+    .await;
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    let shown = page(&g).await;
+    assert!(
+        shown.contains("скасовано і власний документ зміни"),
+        "{shown}"
+    );
+}
+
+/// A shift opened online, an offline sale and the shift's Z; the sale's send lost.
+async fn sale_and_z_the_sale_lost(g: &Gateway) {
+    sale_and_z(g).await;
+    lost_send(g, 1).await;
+}
+
+/// A shift opened online, an offline sale and the shift's Z; the link back.
+async fn sale_and_z(g: &Gateway) {
+    g.tax.check_the_chain();
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(g, 10).await;
+    issue(g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+    link_back(g).await;
+}
+
+// ─── the definite-refusal twin: the register returns by itself ──────────────
+
+/// The backlog, and the drain's send number `ahead` REFUSED with `code`: the register stopped and
+/// the shift in manual reconciliation.
+async fn refused_send(g: &Gateway, ahead: usize) {
+    g.tax.reject_send_with(ahead, -5);
+    stop(g).await;
+    assert_eq!(projection(g.app.db()).await.0, RMR, "fixture");
+    clean(g.app.db()).await;
+}
+
+/// The send `ahead` fails one way or the other.
+async fn failed_send(g: &Gateway, ahead: usize, definite: bool) {
+    if definite {
+        refused_send(g, ahead).await
+    } else {
+        lost_send(g, ahead).await
+    }
+}
+
+/// The ruling's transaction alone: the process dies before the steps after it.
+async fn rule_and_die(g: Gateway) -> Gateway {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    use prro::services::reconciliation::operator_completion::complete_operator_resolution;
     let_the_window_pass(g.app.db()).await;
     let reservation: Vec<u8> = sqlx::query_scalar(
         "SELECT reservation_id FROM delivery_reservation WHERE apply_state = 'PENDING_APPLY'",
@@ -824,31 +885,724 @@ async fn n5_a_ruling_whose_shift_escalation_was_lost_does_not_close_the_shift() 
     })
     .await
     .unwrap();
-    let g = g.restart().await;
-    let pool = g.app.db();
-    describe(&g, "after the restart").await;
-    assert_eq!(
-        projection(pool).await.0,
-        CLPD,
-        "the start left it to the drain"
-    );
-    stays_stuck(&g).await;
-    assert_eq!(projection(pool).await.0, RMR, "escalated by the drain");
-    let escalated = audit_rows(
-        pool,
-        "OFFLINE_DRAIN_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
-    )
-    .await;
-    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    g.restart().await
 }
 
-/// A shift opened online, an offline sale and the shift's Z; the sale's send lost.
-async fn sale_and_z_the_sale_lost(g: &Gateway) {
-    g.tax.check_the_chain();
-    issue_online(g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    go_offline(g, 10).await;
-    issue(g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
-    issue(g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
-    link_back(g).await;
-    lost_send(g, 1).await;
+/// D1. A sale refused in the middle of the session — accepted documents before it, two sales
+/// behind: the ruling returns the shift at once, the sales behind are `CANCELLED`, and the
+/// register comes back as after a lost answer.
+#[tokio::test]
+async fn d1_a_refused_sale_in_the_middle_ruled_out_the_register_comes_back() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog(&g, 4).await;
+        refused_send(&g, 2).await;
+        assert_eq!(doc_state(pool, "offline-sell-1").await, "ACK", "fixture");
+        rule_not_accepted(&g).await;
+        assert_eq!(projection(pool).await.0, "OPENED", "back with the ruling");
+        assert_eq!(audit_rows(pool, RESUMED).await.len(), 1);
+        for sale in ["offline-sell-3", "offline-sell-4"] {
+            assert_eq!(doc_state(pool, sale).await, "CANCELLED");
+        }
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-2").await;
+        assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "returned once");
+    }
+}
+
+/// D2. The only sale of the session refused; and the session's BEGIN itself refused, the sales
+/// behind it `CANCELLED` — then no END is sent.
+#[tokio::test]
+async fn d2_the_only_sale_or_the_begin_refused_the_register_comes_back() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        backlog(&g, 1).await;
+        refused_send(&g, 1).await;
+        rule_not_accepted(&g).await;
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-1").await;
+
+        let g = gateway(Seam::Closed).await;
+        backlog(&g, 2).await;
+        refused_send(&g, 0).await;
+        rule_not_accepted(&g).await;
+        let sends = g.tax.sends();
+        ten_minutes(&g, probe_first).await;
+        closed_without_an_end(&g, sends).await;
+    }
+}
+
+/// D3. The link lost while a refused document awaits the ruling: the drain is not interrupted over
+/// a definite refusal (R3's twin), the register waits for the person; ruled, it comes back.
+#[tokio::test]
+async fn d3_a_refusal_is_not_interrupted_and_comes_back_once_ruled() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog(&g, 2).await;
+        refused_send(&g, 2).await;
+        g.tax.last_chk_down(true);
+        HeldProbeLoopForTesting::default()
+            .tick(&g.app, &g.registry, &[FN.to_string()])
+            .await;
+        assert_eq!(node_mode(pool).await, "STOP_MODE");
+        assert_eq!(session_states(pool).await, vec!["DRAINING"]);
+        g.tax.last_chk_down(false);
+        rule_not_accepted(&g).await;
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-2").await;
+    }
+}
+
+/// The `shift_before_stop` of the register's one `OPERATOR_COMPLETION` row.
+async fn taken_back_from(pool: &SqlitePool) -> serde_json::Value {
+    let rows = audit_rows(pool, "OPERATOR_COMPLETION").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].1["shift_before_stop"].clone()
+}
+
+/// D4. The shift's own Z refused — the shift opened online, and opened offline with its opening
+/// accepted just before: the ruling takes the shift back to its state before the Z, in its one
+/// transaction; the register comes back with the shift open and the Z is made again.
+#[tokio::test]
+async fn d4_a_refused_z_ruled_out_leaves_the_shift_open_and_the_register_comes_back() {
+    for opened_offline in [false, true] {
+        for probe_first in [false, true] {
+            let g = gateway(Seam::Closed).await;
+            let pool = g.app.db();
+            g.tax.check_the_chain();
+            if opened_offline {
+                issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+                issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+                go_offline(&g, 10).await;
+                issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+            } else {
+                issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+                go_offline(&g, 10).await;
+                issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+            }
+            issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+            link_back(&g).await;
+            refused_send(&g, 2).await;
+            rule_not_accepted(&g).await;
+            assert_eq!(projection(pool).await.0, OLPD, "edge 18");
+            assert_eq!(taken_back_from(pool).await, CLPD);
+            let number = given_back(&g, "offline-z").await;
+            open_shift_shows_no_z(&g).await;
+            ten_minutes(&g, probe_first).await;
+            back_online_and_working(&g, "offline-z").await;
+            carried_again(&g, number, "offline-z", "online-z").await;
+        }
+    }
+}
+
+/// D5. The shift's own offline opening refused, a sale behind it: the ruling closes the shift,
+/// in its one transaction; the register comes back with no open shift.
+#[tokio::test]
+async fn d5_a_refused_opening_ruled_out_the_register_comes_back_without_a_shift() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        link_back(&g).await;
+        refused_send(&g, 1).await;
+        rule_not_accepted(&g).await;
+        assert_eq!(projection(pool).await.0, "CLOSED", "edge 17");
+        assert_eq!(taken_back_from(pool).await, OLPD);
+        assert_eq!(doc_state(pool, "offline-sell-1").await, "CANCELLED");
+        ten_minutes(&g, probe_first).await;
+        back_online(&g, "offline-open").await;
+        assert_eq!(projection(pool).await.0, "CLOSED", "no shift was opened");
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        issue_online(&g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
+        g.tax.assert_nothing_registered_twice();
+        clean(pool).await;
+    }
+}
+
+/// D6. The process dead between the ruling's transaction and the shift's return. The start leaves
+/// a `GOING_ONLINE` register to the drain; the drain's next pass returns the shift — once — and
+/// the one after it completes the session.
+#[tokio::test]
+async fn d6_a_restart_between_the_ruling_and_the_return_is_repaired_by_the_drain() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        backlog(&g, 4).await;
+        refused_send(&g, 2).await;
+        let g = rule_and_die(g).await;
+        let pool = g.app.db();
+        describe(&g, "after the restart").await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+        assert_eq!(projection(pool).await.0, RMR, "the start left it");
+        assert!(audit_rows(pool, RESUMED).await.is_empty());
+        clean(pool).await;
+        ten_minutes(&g, probe_first).await;
+        let actors: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT actor FROM audit_log WHERE event_type = ?")
+                .bind(RESUMED)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(actors, vec![Some("system:offline-drain".to_string())]);
+        back_online_and_working(&g, "offline-sell-2").await;
+    }
+}
+
+/// CRAFTED: the register's shift in manual reconciliation with no Critical row about it — today
+/// every writer that sends a shift there leaves one in the same transaction.
+async fn escalated_without_a_row(pool: &SqlitePool, shift: prro::db::models::ids::ShiftId) {
+    for sql in [
+        "UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?",
+        "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE current_shift_id = ?",
+    ] {
+        let id = shift.as_bytes().as_slice();
+        let moved = sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+        assert_eq!(moved.rows_affected(), 1);
+    }
+    clean(pool).await;
+}
+
+/// The shift stays a person's: the drain's repair does nothing and says nothing, «Продовжити
+/// передачу» is refused by name as any other refusal is — exit 64, one Warning row — and the page
+/// says why. `resumes` — how many resumes there were before.
+async fn not_returned_again(g: &Gateway, resumes: usize) {
+    let pool = g.app.db();
+    let shift = current(pool).await;
+    let before = ledger(pool).await;
+    ten_minutes(g, false).await;
+    assert_eq!(projection(pool).await.0, RMR, "still a person's");
+    assert_eq!(row_state(pool, shift).await, RMR);
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), resumes);
+    assert!(audit_rows(pool, REFUSED).await.is_empty(), "and quietly");
+
+    let mark = audit_mark(pool).await;
+    let resume = ActionRequest::ResumeDelivery {
+        fiscal_number: FN.into(),
+    };
+    let report = press(g, resume).await;
+    assert_eq!(report.exit_code, 64, "{report:?}");
+    let said = report.stderr.join("\n");
+    assert!(
+        said.contains("DELIVERY_RESUME_STOP_ALREADY_RESUMED")
+            && said.contains("was already resumed; the shift's present state has another cause"),
+        "{said}"
+    );
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![
+            (REFUSED.to_string(), "WARNING".to_string()),
+            ("OPERATOR_ACTION".to_string(), "INFO".to_string()),
+        ]
+    );
+    let shown = page(g).await;
+    assert!(
+        shown.contains("теперішній стан зміни має іншу причину"),
+        "{shown}"
+    );
+}
+
+/// D7. The ledger state is CONSTRUCTED (`escalated_without_a_row`). A stop is spent once anything
+/// has returned the shift from it: after the resume that followed it, neither the drain's repair
+/// nor the person's resume takes the shift out of manual reconciliation on the strength of that
+/// old stop (invariant 8).
+#[tokio::test]
+async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, 4).await;
+    refused_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(projection(pool).await.0, "OPENED", "fixture: resumed");
+    escalated_without_a_row(pool, current(pool).await).await;
+    not_returned_again(&g, 1).await;
+}
+
+/// D8. The ledger state is CONSTRUCTED (`escalated_without_a_row`, the second session `DRAINING`
+/// by hand). The same after a RULING returned the shift itself — its own Z refused, no resume
+/// row — and the shift was closed offline again: the old stop recorded the very state the shift
+/// has once more.
+#[tokio::test]
+async fn d8_a_stop_the_ruling_returned_the_shift_from_does_not_return_it_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    refused_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(taken_back_from(pool).await, CLPD, "fixture: by the ruling");
+    ten_minutes(&g, false).await;
+    back_online(&g, "offline-z").await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "again-sell", CASH_SALE).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "again-z", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, CLPD, "fixture");
+    link_back(&g).await;
+    let draining =
+        sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE state = 'OPEN'")
+            .execute(pool)
+            .await
+            .unwrap();
+    assert_eq!(draining.rows_affected(), 1);
+    escalated_without_a_row(pool, current(pool).await).await;
+    not_returned_again(&g, 0).await;
+}
+
+// ─── what does not return by itself says so ─────────────────────────────────
+
+const OWN_DOCUMENT_CANCELLED: &str = "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED";
+const REFUSED: &str = "DELIVERY_RESUME_REFUSED";
+
+/// What the maintenance page shows of the register.
+async fn page(g: &Gateway) -> String {
+    use admin_ui_common::{get, send, visible_text};
+    let router = admin_router(g, runner(g));
+    let (cookie, _csrf) = operator_actions_common::sign_in(&router).await;
+    let r = send(
+        &router,
+        get(&format!("/kasa/{FN}/obsluhovuvannia"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 200);
+    visible_text(&r.body)
+}
+
+/// The ruling said by `report` left the shift to a person because its own document `named` was
+/// cancelled: named in the command's output, in the journal (one row, however many passes) and on
+/// the page, each with the way out — or that there is none.
+async fn names_the_cancelled_document(g: &Gateway, report: &ActionReport, senior_z_closes: bool) {
+    let pool = g.app.db();
+    let said = report.stderr.join("\n");
+    assert!(said.contains(OWN_DOCUMENT_CANCELLED), "{report:?}");
+    let (in_command, on_page) = if senior_z_closes {
+        (
+            "a Z-report by a senior cashier releases the shift",
+            "Зміну закриє Z-звіт, проведений старшим касиром",
+        )
+    } else {
+        ("contact support", "Зверніться до підтримки")
+    };
+    assert!(said.contains(in_command), "{said}");
+    let shown = page(g).await;
+    assert!(
+        shown.contains("скасовано і власний документ зміни"),
+        "{shown}"
+    );
+    assert!(shown.contains(on_page), "{shown}");
+    let rows = audit_rows(pool, REFUSED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["code"], OWN_DOCUMENT_CANCELLED);
+}
+
+/// The senior cashier's Z is refused with `code`, and the register stays where it was.
+async fn senior_z_refused(g: &Gateway, code: &str) {
+    a_is_senior(g).await;
+    let before = ledger(g.app.db()).await;
+    let z = drive(g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
+    assert!(format!("{z:?}").contains(code), "{z:?}");
+    assert_eq!(ledger(g.app.db()).await, before, "nothing changed");
+    clean(g.app.db()).await;
+}
+
+/// E1. The shift's own Z cancelled by the ruling on the session's BEGIN: nothing of the session
+/// reached the tax service, so a senior cashier's Z releases the shift and closes it — the way
+/// out the refusal names.
+#[tokio::test]
+async fn e1_the_shifts_z_cancelled_with_nothing_delivered_a_senior_z_closes() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        sale_and_z(&g).await;
+        failed_send(&g, 0, definite).await;
+        let report = rule_not_accepted(&g).await;
+        assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+        assert_eq!(wire_attempts(pool, "offline-z").await, 0, "never sent");
+        assert_eq!(projection(pool).await.0, RMR);
+        let number = given_back(&g, "offline-z").await;
+        open_shift_shows_no_z(&g).await;
+        stays_stuck(&g).await;
+        names_the_cancelled_document(&g, &report, true).await;
+        a_is_senior(&g).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
+        assert_eq!(projection(pool).await.0, "CLOSED");
+        assert_eq!(node_mode(pool).await, "ONLINE");
+        assert_eq!(session_states(pool).await, vec!["ABORTED"]);
+        carried_again(&g, number, "offline-z", "senior-z").await;
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+        g.tax.assert_nothing_registered_twice();
+        clean(pool).await;
+    }
+}
+
+// ─── the Z number of a ruled-out Z (migration 057) ──────────────────────────
+
+const GAP: &str = "RULED_OUT_Z_NUMBER_LEFT_AS_GAP";
+
+async fn z_number(pool: &SqlitePool, idem: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT fd.z_report_number FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The id of `idem`'s document, as the journal writes it.
+async fn id_hex(pool: &SqlitePool, idem: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The register's counter: the number the next Z takes.
+async fn next_z(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT next_z_report_number FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The ruling gave the number of the dead Z `dead` back: the counter stands on it, the ruling's
+/// one row says so, no gap is reported, the document keeps it as its record. Returns it.
+async fn given_back(g: &Gateway, dead: &str) -> i64 {
+    let pool = g.app.db();
+    let number = z_number(pool, dead).await;
+    assert_eq!(next_z(pool).await, number, "given back to the counter");
+    let rows = audit_rows(pool, "OPERATOR_COMPLETION").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].1["z_numbers_given_back"],
+        serde_json::json!([{"document_id": id_hex(pool, dead).await, "z_report_number": number}]),
+        "the record that outlives the document's column"
+    );
+    assert!(audit_rows(pool, GAP).await.is_empty());
+    number
+}
+
+/// The Z `live` carries `number`, which the dead Z `dead` keeps as its record: the register's
+/// numbering has no gap, and every reader of the numbers takes the live one.
+async fn carried_again(g: &Gateway, number: i64, dead: &str, live: &str) {
+    use prro::db::repositories::register_views;
+    use prro::services::{period_report::period_report, print_view};
+    let pool = g.app.db();
+    assert_eq!(z_number(pool, live).await, number, "no gap");
+    assert_eq!(z_number(pool, dead).await, number, "its record");
+    assert_eq!(next_z(pool).await, number + 1);
+    let live_number = server_number(pool, live).await.unwrap();
+
+    // The shift's page and the shifts list.
+    let shift = current(pool).await;
+    let shown = register_views::shift(pool, FN, shift.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.z_report_number, Some(number));
+    let live_time: String =
+        sqlx::query_scalar("SELECT business_ts FROM fiscal_documents WHERE server_fiscal_no = ?")
+            .bind(&live_number)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(shown.closed_at.as_deref(), Some(live_time.as_str()));
+    // The period report.
+    let today = chrono::Utc::now().date_naive();
+    let report = period_report(
+        pool,
+        FN,
+        today - chrono::Duration::days(30),
+        today + chrono::Duration::days(30),
+    )
+    .await
+    .unwrap();
+    let numbers: Vec<i64> = report
+        .z_reports
+        .iter()
+        .map(|z| z.z_report_number.unwrap())
+        .collect();
+    assert_eq!(numbers, (1..=number).collect::<Vec<_>>(), "each once");
+    let last = report.z_reports.last().unwrap();
+    assert_eq!(last.fiscal_number_of_document.as_ref(), Some(&live_number));
+    // The print route's "last Z".
+    let printed =
+        print_view::document_view(pool, g.app.db_secure(), FN, &print_view::Selector::LastZ)
+            .await
+            .unwrap();
+    assert!(format!("{printed:?}").contains(&live_number), "{printed:?}");
+}
+
+/// The register's shift has only a dead Z: its page shows neither a Z number nor a closing time.
+async fn open_shift_shows_no_z(g: &Gateway) {
+    let pool = g.app.db();
+    let shift = current(pool).await;
+    let shown = prro::db::repositories::register_views::shift(pool, FN, shift.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((shown.z_report_number, shown.closed_at), (None, None));
+}
+
+/// F1. A ruled-out Z stays ruled out, before and after its number is carried again: an `accepted`
+/// ruling on it is refused, «Передати ще раз» finds nothing to send, the resolver passes it by.
+#[tokio::test]
+async fn f1_a_ruled_out_z_can_not_be_issued_any_more() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        sale_and_z(&g).await;
+        failed_send(&g, 2, definite).await;
+        let reservation = pending_reservation_hex(pool).await;
+        rule_not_accepted(&g).await;
+        let number = given_back(&g, "offline-z").await;
+        nothing_issues_it(&g, &reservation).await;
+        ten_minutes(&g, false).await;
+        back_online_and_working(&g, "offline-z").await;
+        carried_again(&g, number, "offline-z", "online-z").await;
+        nothing_issues_it(&g, &reservation).await;
+        clean(pool).await;
+    }
+}
+
+/// Every door that could make the held document of `reservation` issued: nothing changes.
+async fn nothing_issues_it(g: &Gateway, reservation: &str) {
+    let pool = g.app.db();
+    let before = ledger(pool).await;
+    let sends = g.tax.sends();
+    let accepted = press(
+        g,
+        ActionRequest::ResolveOperatorPending {
+            fiscal_number: FN.into(),
+            reservation_id: reservation.into(),
+            resolution: "accepted".into(),
+            accepted_fiscal_number: Some(g.tax.accepted().last().unwrap().clone()),
+            mac_seed: None,
+        },
+    )
+    .await;
+    assert_ne!(accepted.exit_code, 0, "{accepted:?}");
+    let again = press(
+        g,
+        ActionRequest::RetryDelivery {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await;
+    assert_eq!(again.exit_code, 64, "{again:?}");
+    press(
+        g,
+        ActionRequest::CheckHeld {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await;
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(doc_state(pool, "offline-z").await, RMR);
+}
+
+/// F2. The counter is not right after the ruled-out Z's number (raised, as `adopt-register
+/// --next-z-number` raises it; CRAFTED): nothing moves, nothing is renumbered, one row names the
+/// gap.
+#[tokio::test]
+async fn f2_a_number_that_can_not_be_given_back_is_named_as_a_gap() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    lost_send(&g, 2).await;
+    let number = z_number(pool, "offline-z").await;
+    set_next_z(pool, number + 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(next_z(pool).await, number + 2, "not moved");
+    assert_eq!(z_number(pool, "offline-z").await, number);
+    let gaps: Vec<(String, String)> =
+        sqlx::query_as("SELECT severity, event_payload_json FROM audit_log WHERE event_type = ?")
+            .bind(GAP)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].0, "WARNING");
+    let named: serde_json::Value = serde_json::from_str(&gaps[0].1).unwrap();
+    assert_eq!(named["z_report_number"], number);
+    let ruling = &audit_rows(pool, "OPERATOR_COMPLETION").await[0].1;
+    assert!(ruling.get("z_numbers_given_back").is_none(), "{ruling}");
+    ten_minutes(&g, false).await;
+    back_online_and_working(&g, "offline-z").await;
+    assert_eq!(z_number(pool, "online-z").await, number + 2);
+}
+
+/// F3. One ruling takes two numbered documents out of the chain (CRAFTED: today one offline
+/// session holds at most one Z a ruling can cancel, so the sale before it is given the lower
+/// number): both numbers go back, the highest first — in ledger order the guard would refuse the
+/// lower one.
+#[tokio::test]
+async fn f3_several_numbers_are_given_back_highest_first() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    lost_send(&g, 0).await;
+    let number = z_number(pool, "offline-z").await;
+    let higher = format!("z_report_number = {}", number + 1);
+    set_document(pool, "offline-z", &higher).await;
+    let lower = format!("z_report_number = {number}");
+    set_document(pool, "offline-sell-1", &lower).await;
+    set_next_z(pool, number + 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(next_z(pool).await, number, "both given back");
+    assert_eq!(
+        audit_rows(pool, "OPERATOR_COMPLETION").await[0].1["z_numbers_given_back"],
+        serde_json::json!([
+            {"document_id": id_hex(pool, "offline-z").await, "z_report_number": number + 1},
+            {"document_id": id_hex(pool, "offline-sell-1").await, "z_report_number": number},
+        ])
+    );
+    assert!(audit_rows(pool, GAP).await.is_empty());
+}
+
+/// CRAFTED: the register's Z counter.
+async fn set_next_z(pool: &SqlitePool, to: i64) {
+    sqlx::query("UPDATE node_state SET next_z_report_number = ? WHERE fiscal_number = ?")
+        .bind(to)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// Dead ends that REMAIN: no action of the gateway brings the register back. Each test pins what
+// happens today, through the real doors.
+
+/// PIN 1. The shift's own Z cancelled by the ruling on a sale before it, the session's BEGIN
+/// accepted: the senior cashier's Z is refused by P10 (the tax service knows the session).
+#[tokio::test]
+async fn pins_the_shifts_z_cancelled_after_a_delivered_document_is_a_dead_end() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        sale_and_z(&g).await;
+        failed_send(&g, 1, definite).await;
+        let report = rule_not_accepted(&g).await;
+        assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+        assert_eq!(projection(pool).await.0, RMR);
+        stays_stuck(&g).await;
+        names_the_cancelled_document(&g, &report, false).await;
+        senior_z_refused(&g, "SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE").await;
+    }
+}
+
+/// PIN 2. The shift's own offline opening cancelled by the ruling on the session's BEGIN: the
+/// senior cashier's Z is refused by P4 (the tax service never opened the shift).
+#[tokio::test]
+async fn pins_the_shifts_opening_cancelled_is_a_dead_end() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+        link_back(&g).await;
+        failed_send(&g, 0, definite).await;
+        let report = rule_not_accepted(&g).await;
+        assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");
+        assert_eq!(projection(pool).await.0, RMR);
+        stays_stuck(&g).await;
+        names_the_cancelled_document(&g, &report, false).await;
+        senior_z_refused(&g, "SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED").await;
+    }
+}
+
+/// PIN 3. The shift's own offline opening held, its offline Z behind it: no edge takes a shift
+/// opened AND closed offline back, so the ruling itself is refused — by name, nothing changed.
+#[tokio::test]
+async fn pins_a_held_opening_of_a_shift_closed_offline_cannot_be_ruled_out() {
+    for definite in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+        issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+        link_back(&g).await;
+        failed_send(&g, 1, definite).await;
+        let before = ledger(pool).await;
+        let report = ruled(&g).await;
+        assert_eq!(report.exit_code, 65, "{report:?}");
+        assert!(
+            report
+                .stderr
+                .join("\n")
+                .contains("the held document's shift was CLOSING_LOCAL_PENDING_DRAIN"),
+            "{report:?}"
+        );
+        assert_eq!(ledger(pool).await, before, "nothing changed");
+        assert_eq!(node_mode(pool).await, "STOP_MODE");
+        clean(pool).await;
+    }
+}
+
+/// PIN 4. The refusal says the register is not registered any more (`-11`): the register is
+/// `BLOCKED`. The ruling is taken, but it does not lift a block, so the shift is not returned
+/// (`NODE_MODE`, said by name) — and no action lifts this block.
+#[tokio::test]
+async fn pins_a_blocked_register_stays_blocked_after_the_ruling() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, 2).await;
+    g.tax.reject_send_with(1, -11);
+    drain_tick(&g).await.expect("the drain tick");
+    assert_eq!(node_mode(pool).await, "BLOCKED", "fixture");
+    assert_eq!(projection(pool).await.0, RMR, "fixture");
+    let report = ruled(&g).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert!(
+        report
+            .stderr
+            .join("\n")
+            .contains("DELIVERY_RESUME_NODE_MODE"),
+        "{report:?}"
+    );
+    let sends = g.tax.sends();
+    ten_minutes(&g, false).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(projection(pool).await.0, RMR);
+    assert_eq!(session_states(pool).await, vec!["DRAINING"]);
+    let shown = page(&g).await;
+    assert!(shown.contains("або зніміть блокування"), "{shown}");
+    let recheck = press(
+        &g,
+        ActionRequest::RecheckTip {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await;
+    assert_ne!(recheck.exit_code, 0, "{recheck:?}");
+    assert_eq!(node_mode(pool).await, "BLOCKED", "no action lifts it");
+    senior_z_refused(&g, "SHIFT_RELEASE_NODE_MODE").await;
 }

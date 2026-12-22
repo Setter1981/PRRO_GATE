@@ -436,7 +436,8 @@ pub async fn allocate_next_lnd(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sqlx::R
 /// envelope; on retry, stage 3-PRE reads the persisted value back and
 /// does NOT call this allocator again.  Partial UNIQUE index
 /// `ux_fd_fn_zrn` (migration 009; since 050 it does not count a
-/// `REJECTED` document) is the fail-closed downstream guard against any
+/// `REJECTED` document, since 057 nor one a "not accepted" ruling took
+/// out of the chain) is the fail-closed downstream guard against any
 /// drift.
 ///
 /// Returns the allocated z_report_number; returns `RowNotFound` if the
@@ -455,11 +456,12 @@ pub async fn allocate_z_report_number(tx: &mut WriteTxConn<'_>, fn_id: &str) -> 
 }
 
 /// Operator decision 2026-12-13 — give back the Z number `n` of a Z / close the tax
-/// service DEFINITELY refused: the number was never accepted, so the retried Z carries it
+/// service DEFINITELY refused, or a person ruled out (`NotAcceptedOffline`, the ruled-out Z itself
+/// or one cancelled behind it): the number was never accepted, so the retried Z carries it
 /// again (no gap in the numbering).  The inverse of [`allocate_z_report_number`], guarded:
 /// only when the counter is exactly `n + 1` (nothing allocated since); otherwise nothing
-/// moves.  The refused document keeps `n`; migration 050 lets the retry carry it beside a
-/// `REJECTED` one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.
+/// moves.  The refused document keeps `n`; migrations 050 / 057 let the retry carry it beside a
+/// `REJECTED` / ruled-out one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.
 pub async fn give_back_z_report_number(
     tx: &mut WriteTxConn<'_>,
     fn_id: &str,

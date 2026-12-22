@@ -180,7 +180,7 @@ pub async fn run_tick_for_fn_observed(
                 reason: reason.clone(),
             }
         }
-        ProbeOutcome::Unexpected { dps_error } => HeldVerdict::Indeterminate {
+        ProbeOutcome::Unexpected { dps_error, .. } => HeldVerdict::Indeterminate {
             reason: dps_error.clone(),
         },
     };

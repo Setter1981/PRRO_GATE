@@ -112,6 +112,12 @@ the register went `STOP_MODE`, the shift `REQUIRES_MANUAL_RECONCILIATION`; after
 `resolve-operator-pending --resolution not-accepted-offline` the register is `GOING_ONLINE` but every
 sale is refused and nothing (drain, convergence, restart) takes it further.
 
+Most registers do NOT come here: the ruling returns the shift by itself and the register goes `ONLINE`
+(§3.5, "After `not-accepted-offline`"). This section is for the one the ruling could not return
+because the shift's own Z was among the cancelled documents (`DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED`,
+"a Z-report by a senior cashier releases the shift") — and only while nothing of the offline session
+reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escalate).
+
 **Steps** (operator decisions 2026-12-09):
 1. The ruling, as today: `prro admin resolve-operator-pending ... --resolution not-accepted-offline`
    (service stopped), then start the service again.
@@ -181,11 +187,13 @@ ruling's post-step `NOTHING_TO_RESUME` writes nothing):
 |---|---|---|
 | `DELIVERY_RESUME_NOTHING_TO_RESUME` | no shift of the register is in manual reconciliation (e.g. a lost answer, which never escalates a shift) | nothing to do |
 | `DELIVERY_RESUME_NOT_A_DRAIN_STOP` | the register has no offline session being delivered — the stop was not the drain's | escalate (support) |
-| `DELIVERY_RESUME_NODE_MODE` | the register is not `GOING_ONLINE` (still `STOP_MODE`: the held document is not ruled; or `BLOCKED`) | rule first (`resolve-operator-pending`) / lift the block |
+| `DELIVERY_RESUME_NODE_MODE` | the register is not `GOING_ONLINE` (still `STOP_MODE`: the held document is not ruled; or `BLOCKED`) | rule first (`resolve-operator-pending`) / lift the block (a block by the tax service's `-11`, "not registered", has no command that lifts it: escalate) |
 | `DELIVERY_RESUME_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
-| `DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE` | a document of the session is in a state the drain cannot carry on from (e.g. ruled `not-accepted-offline`: that is the rollback path, §3.3) | escalate (support) |
+| `DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE` | a document of the session is in a state the drain cannot carry on from (in manual reconciliation without a ruling, or the session's END not accepted) | escalate (support) |
+| `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the shift's own Z or offline opening was cancelled by a `not-accepted-offline` ruling on a document before it | as the message says: the senior cashier's Z (§3.3), or — the opening, or a document of the session accepted — escalate (support) |
 | `DELIVERY_RESUME_SHIFT_NOT_RESTORABLE` | a shift's state before the stop cannot be derived from its documents | escalate (support) |
 | `DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH` | the journal's record of the stop disagrees with the derived state, or the shift was escalated by something other than the drain | escalate (support) |
+| `DELIVERY_RESUME_STOP_ALREADY_RESUMED` | the shift was already returned from the stop the journal shows (by a resume, or by the ruling on its own Z or opening); it is in manual reconciliation for another reason | escalate (support) |
 
 ### 3.5 A drain stop — which tool when (`retry-delivery`, «Передати ще раз»)
 
@@ -230,22 +238,26 @@ in the same offline session, the receipts numbered and chained after the last on
 limit counted from the session's own start and the offline codes as always. Three causes:
 `lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
 document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
-service's question about it gets no answer; `nothing_may_be_sent` — a code request's answer was lost
-and the drain, before its first send, may send nothing (the WARNING row before it says why:
+service's question about it gets no answer, or one that says nothing; `nothing_may_be_sent` — a code
+request's answer was lost and the drain, before its first send, may send nothing (the WARNING row
+before it says why:
 `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` or `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, §6e; no document
 held). What the cashier sees: sales accepted offline. What
 support sees: the status page's attention `DELIVERY_HELD_SELLING_OFFLINE` while a document is held
 (the register sells, one document waits for the tax service), `OFFLINE` mode, the interrupt's row.
 While a document is held the return-online probe leaves the register alone and `prro admin go-online`
 is refused (`DELIVERY_HELD`, exit 64; on the page: «Документ каси чекає на передачу до ДПС…») — only
-the held document's resolution takes the register back. Once the tax service answers, the service
-first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row, `by` = the resolver /
-the operator / boot) and today's rules apply unchanged: the document there → accepted; the one
-before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
-below — and after such an answer (another tip, an answer the service could not read, a refusal of
-the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row) the drain is
-never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link (the drain
-starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
+the held document's resolution takes the register back. An answer that cannot be read, or says
+nothing about the document — a refusal by the server in front of the service, "could not" (`-3`,
+`-4`), garbage instead of the check — counts as no answer: the register goes on selling offline, the
+question is asked again, no person is needed. Once the tax service answers something that can be
+read, the service first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row,
+`by` = the resolver / the operator / boot) and today's rules apply unchanged: the document there →
+accepted; the one before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
+below — and after a verdict for a person (another tip, "no document" of a register that has some, a
+refusal of the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row)
+the drain is never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link
+(the drain starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
 register sells offline, the return-online probe waiting for the drain to be due. A restart in this
 state first issues offline a sale the process died in the middle of, then puts the classic stop back
 (nothing is sent; the register sells offline again after the first question that gets no answer). An
@@ -265,14 +277,34 @@ taxpayer's cabinet: does the tax service hold the document?
 | The refusal is the chain mismatch (`-12`) | `mac-reseed` (its own ruling) |
 | Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound — INCLUDING the receipts sold while the drain was interrupted (they chain after the document given up) |
 
-**After `not-accepted-offline` on a lost answer** (the shift not in manual reconciliation): the next
-drain ticks send the session's END (none when the session's own BEGIN was the document given up: the
+**After `not-accepted-offline`** the register comes back by itself. A refusal had put the shift in
+manual reconciliation: the ruling returns it to its state before the stop (the same step as after
+`accepted`, §3.4: a CRITICAL `DELIVERY_RESUMED_AFTER_STOP` row, the line `ADMIN_RESUME_DELIVERY OK …`);
+if the service died between the two, its next drain pass does it (the row's actor
+`system:offline-drain`). The document given up was the shift's own Z — the shift is open again and the
+cashier makes a new Z; its own offline opening — the shift is closed. The next
+drain ticks then send the session's END (none when the session's own BEGIN was the document given up: the
 tax service never learned of the session), close the session, and the register is `ONLINE` by itself
 (an `OFFLINE_DRAIN_RECOVERED_FINALIZE` row, `entry_reason: ruled_out_document`). The document given up
 stays in manual reconciliation; the later ones the ruling cancelled (`cancelled_cohort`) stay
-`CANCELLED` — their receipts are rung again online. **The exception**: the shift's own Z (or its
-offline opening) was among the cancelled ones (`orphaned_shift_escalated: true`) — the shift is in
-manual reconciliation and the register stays `GOING_ONLINE`: escalate (support).
+`CANCELLED` — their receipts are rung again online. The number of a Z given up or cancelled goes back to
+the counter in the ruling itself (`z_numbers_given_back` in the `OPERATOR_COMPLETION` row, each number
+with its document — the lasting record: a rollback to a release before migration 057 may clear the number
+of such a dead Z in the ledger, never in the signed document): the shift's
+next Z carries it, so the Z numbering has no gap. If the counter has moved since (e.g. raised by
+`adopt-register --next-z-number`), nothing is renumbered and a WARNING `RULED_OUT_Z_NUMBER_LEFT_AS_GAP`
+row names the number that stays a gap.
+
+**It does not come back by itself** — and the command's output and the maintenance page say why:
+
+| Case | What is said | Way out |
+|---|---|---|
+| The shift's own Z was among the cancelled documents, nothing of the session accepted (the document given up is the session's BEGIN) | `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the senior cashier's Z (§3.3) |
+| The same, but a document of the session was accepted before | the same code | none: escalate (the senior's Z is refused `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`) |
+| The shift's own offline opening was among them | the same code | none: escalate (`SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`) |
+| The document given up is the opening of a shift that was also CLOSED offline | the ruling itself is refused (exit 65), nothing changed | none: escalate |
+| The register is `BLOCKED` by the refusal `-11` | the ruling is stored; `DELIVERY_RESUME_NODE_MODE` | none: escalate |
+| A shift closed offline stands before the current one | the ruling itself is refused (exit 65), nothing changed | none: escalate |
 
 On a register selling offline over a held document (above), «Передати ще раз» and every ruling first
 put the classic stop back (`OFFLINE_DRAIN_INTERRUPT_ENDED`, `by: operator`) and then work exactly as on

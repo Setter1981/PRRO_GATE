@@ -1279,43 +1279,39 @@ async fn d4_a_reservation_awaiting_the_ruling_is_not_resumed_over() {
 }
 
 /// D5: the held document ruled `NotAcceptedOffline` (the rollback path: it rests in manual
-/// reconciliation with `chain_superseded_at`, the later offline sale `CANCELLED`) — not one the
-/// drain carries on from: refused `DOCUMENT_NOT_DELIVERABLE`, naming it; nothing changed but the
-/// Warning row.
+/// reconciliation with `chain_superseded_at`, the later offline sale `CANCELLED`) — the drain
+/// passes over both, so the ruling's post-step returns the shift, and nothing is left to resume.
+/// (The name is from when a ruled-out document stopped the resume; tests are not renamed.)
 #[tokio::test]
 async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     stopped_online_shift(&g).await;
     let rid = pending_reservation(pool).await;
-    prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAcceptedOffline)
-        .await
-        .expect("fixture: the NotAcceptedOffline ruling");
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture: ruled");
+    let ruled = prro::admin::resolve_operator_pending(
+        pool,
+        FN,
+        rid,
+        OperatorResolution::NotAcceptedOffline,
+    )
+    .await
+    .expect("the NotAcceptedOffline ruling");
+    let resumed = resumed_by_the_ruling(&ruled);
+    assert_eq!(resumed.shifts.len(), 1);
+    assert_eq!(resumed.shifts[0].to, "OPENED");
+    assert_eq!(resumed.documents_to_deliver, 0, "the tail is cancelled");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "ruled");
+    assert_eq!(projection(pool).await.0, "OPENED", "the shift is back");
     assert_eq!(doc_state(pool, "offline-sell-2").await, RMR);
     assert_eq!(doc_state(pool, "offline-sell-3").await, "CANCELLED");
     let before = ledger(pool).await;
     let audits = audit_total(pool).await;
 
     let refused = resume(&g).await;
-    match &refused {
-        Err(ResumeError::Refused(ResumeRefused::DocumentNotDeliverable {
-            doc_type,
-            state,
-            ruled_out,
-            ..
-        })) => {
-            assert_eq!(
-                (doc_type.as_str(), state.as_str(), *ruled_out),
-                ("SELL", RMR, true)
-            );
-        }
-        other => panic!("{other:?}"),
-    }
     assert_refused_changing_nothing(
         &g,
         refused,
-        "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
+        "DELIVERY_RESUME_NOTHING_TO_RESUME",
         &before,
         audits,
     )
@@ -1797,7 +1793,7 @@ fn offered(body: &str) -> Vec<String> {
         .collect()
 }
 
-const EXPLAINED: &str = "Податкова прийняла документ, на якому зупинилась передача. Зміни \
+const EXPLAINED: &str = "Щодо документа, на якому зупинилась передача, рішення є. Зміни \
      повернуться до стану перед зупинкою, і каса продовжить передавати офлайн-документи.";
 
 /// The maintenance page: «Продовжити передачу» is offered exactly when `check` passes. Stopped

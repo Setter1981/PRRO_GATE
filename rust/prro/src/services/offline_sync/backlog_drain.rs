@@ -173,6 +173,7 @@ use crate::db::repositories::{
 use crate::db::tx::with_immediate;
 use crate::db::types::DbDocumentId;
 use crate::services::offline_sync::kvt2_confirm;
+use crate::services::reconciliation::delivery_resume;
 use crate::services::reconciliation::guard::ReconcileGuard;
 use crate::services::reconciliation::runtime::RuntimeView;
 use crate::services::shift::transition as shift_transition;
@@ -1224,9 +1225,20 @@ async fn drain_recording<'a>(
     // offline, not the register's current one) in manual reconciliation stops the register as
     // a whole too (operator's decision 3: across a shift boundary the register stops until
     // support). One pool read, only when the current shift is not in manual reconciliation.
+    //
+    // The one thing done here: the shifts' return after a `NotAcceptedOffline` ruling, when the
+    // process died between the ruling's transaction and that second one. The start leaves a
+    // GOING_ONLINE register to this drain, so nothing else would repeat it. Only for a stop whose
+    // own document is ruled out; the next pass then completes the session.
     if ns.shift_state == ShiftState::RequiresManualReconciliation
         || detached_in_manual_reconciliation(pool, fiscal_number).await?
     {
+        delivery_resume::resume_ruled_out_stop(pool, fiscal_number, clock)
+            .await
+            .map_err(|source| BootError::ReconciliationFailed {
+                fiscal_number: fiscal_number.to_string(),
+                source,
+            })?;
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 

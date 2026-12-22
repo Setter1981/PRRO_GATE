@@ -72,6 +72,63 @@ pub const CASH_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quan
 /// What `lastChk` answers: the latest check's number and its signed bytes.
 type Latest = (Option<String>, Option<Vec<u8>>);
 
+/// An answer to `lastChk` other than the latest check. All but the first are made by production's
+/// own decoder from the wire message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastChkReply {
+    /// An error status of the call from the server in front of the service (no answer of the
+    /// service itself).
+    CarrierStatus,
+    /// The service's own status code.
+    Coded(i32),
+    /// A body that does not decode (the status missing on the wire).
+    Undecodable,
+    /// The latest check's true number, and signed data that is not a signed envelope.
+    Unopenable,
+}
+
+/// The answers that tell nothing about what the tax service holds: `-3` and `-4` are the service
+/// saying that it could not answer the question.
+pub const SAYS_NOTHING: [LastChkReply; 5] = [
+    LastChkReply::CarrierStatus,
+    LastChkReply::Coded(-3),
+    LastChkReply::Coded(-4),
+    LastChkReply::Undecodable,
+    LastChkReply::Unopenable,
+];
+
+/// The service's answer to `lastChk` with status `status`, through production's decoder.
+fn last_chk_answer(status: i32, id: &str, data_sign: Vec<u8>) -> Result<CheckAck, DpsError> {
+    prro::transports::dps::dto::scripted_raw_observation(
+        prro::transports::dps::gen::CheckResponse {
+            id: id.to_string(),
+            status,
+            id_sign: Vec::new(),
+            data_sign,
+            error_message: match status {
+                1 => String::new(),
+                _ => "stub: no usable answer".to_string(),
+            },
+        },
+    )
+    .0
+}
+
+impl LastChkReply {
+    fn answer(self, latest_id: &str) -> Result<CheckAck, DpsError> {
+        match self {
+            Self::CarrierStatus => Err(DpsError::RemoteStatus {
+                code: "PermissionDenied".into(),
+                message: "stub: refused before the service".into(),
+                digest: prro_domain::delivery::GrpcStatusDigest::from_transport_digest([0xCD; 32]),
+            }),
+            Self::Coded(code) => last_chk_answer(code, "", Vec::new()),
+            Self::Undecodable => last_chk_answer(0, "", Vec::new()),
+            Self::Unopenable => last_chk_answer(1, latest_id, vec![0x5A; 96]),
+        }
+    }
+}
+
 pub struct TaxService {
     sends: AtomicUsize,
     last_chks: AtomicUsize,
@@ -104,6 +161,8 @@ pub struct TaxService {
     /// It took an offline session's BEGIN and not its END yet.
     holds_session: AtomicBool,
     tells_the_session: AtomicBool,
+    /// The `lastChk` with this number (0-based, every one counted) is answered so, once.
+    last_chk_reply: Mutex<Option<(usize, LastChkReply)>>,
 }
 
 /// The hash inside the `<MAC>` of a document's XML, lower hex.
@@ -151,7 +210,13 @@ impl TaxService {
             last_chk_down_from: Mutex::new(None),
             holds_session: AtomicBool::new(false),
             tells_the_session: AtomicBool::new(false),
+            last_chk_reply: Mutex::new(None),
         })
+    }
+    /// The `lastChk` asked `ahead` questions from now (0 = the next one) is answered with `how`,
+    /// once.
+    pub fn answer_last_chk_in(&self, ahead: usize, how: LastChkReply) {
+        *self.last_chk_reply.lock().unwrap() = Some((self.last_chks() + ahead, how));
     }
     /// `statusRro` answers as the real service does: the register is NOT online while the tax
     /// service holds its offline session — from the session's BEGIN it took to the END it took
@@ -457,6 +522,11 @@ impl DpsChannel for TaxService {
         if self.last_chk_down.load(Ordering::SeqCst) || down_from.is_some_and(|from| asked >= from)
         {
             return Err(DpsError::Transport("stub: no link".into()));
+        }
+        let reply = *self.last_chk_reply.lock().unwrap();
+        if let Some((_, how)) = reply.filter(|(at, _)| *at == asked) {
+            let latest = self.last_id.lock().unwrap().clone();
+            return how.answer(&latest.expect("the tax service holds a document"));
         }
         if self.last_chk_none.load(Ordering::SeqCst) {
             return Err(DpsError::NotFound);

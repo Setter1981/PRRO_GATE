@@ -1222,7 +1222,8 @@ async fn the_drain_does_nothing_while_a_detached_shift_is_in_manual_reconciliati
 /// refused while the register has a detached shift — `SHIFT_RELEASE_DETACHED_SHIFT_PRESENT`,
 /// nothing changed but the `SHIFT_RELEASE_REFUSED` row, nothing sent. CRAFTED ledger: a register
 /// ruled `NotAcceptedOffline` through the real path (online shift, offline sales, the session's
-/// BEGIN refused `-5`), then a detached shift row inserted by hand — the state cannot be
+/// BEGIN refused `-5`) up to the ruling's transaction — the shift's return after it not run, as if
+/// the process died there — then a detached shift row inserted by hand — the state cannot be
 /// produced through the write path (the ruling is refused while a detached shift exists).
 #[tokio::test]
 async fn the_release_after_a_ruling_is_refused_while_a_detached_shift_exists() {
@@ -1243,9 +1244,19 @@ async fn the_release_after_a_ruling_is_refused_while_a_detached_shift_exists() {
         "fixture: the BEGIN refused"
     );
     let rid = pending_reservation(pool).await;
-    prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAcceptedOffline)
-        .await
-        .expect("fixture: the ruling, no detached shift yet");
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            prro::services::reconciliation::operator_completion::complete_operator_resolution(
+                tx,
+                rid,
+                OperatorResolution::NotAcceptedOffline,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .expect("fixture: the ruling, no detached shift yet");
     assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture: ruled");
     assert_eq!(projection(pool).await.0, RMR, "fixture");
     sqlx::query(

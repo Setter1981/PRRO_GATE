@@ -369,6 +369,19 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resolve-operator-pending --resolution not-accepted-offline` on the shift's OWN offline
+    /// `SHIFT_OPEN` / Z, whose shift the ruling cannot take back
+    /// (`delivery_resume::HeldShiftRefused`). Carried as [`AdminError::ResolutionRefused`] is
+    /// (exit 65, nothing mutated); its own variant so the admin page can say what stops it.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {reason} \
+         (nothing was mutated)"
+    )]
+    ResolutionRefusedByItsShift {
+        fiscal_number: String,
+        reason: String,
+    },
+
     /// `resolve-operator-pending --resolution not-accepted` on the held END of the offline session
     /// being delivered: an END is settled only by its delivery
     /// (`OperatorCompletionError::NotAcceptedOverSessionEnd`). Carried as
@@ -578,6 +591,7 @@ impl AdminError {
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
             | AdminError::ResolutionRefusedAcrossShifts { .. }
+            | AdminError::ResolutionRefusedByItsShift { .. }
             | AdminError::ResolutionRefusedOverSessionEnd { .. }
             | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
@@ -625,9 +639,10 @@ pub struct ResolveOutcome {
     /// bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the document's state once the
     /// convergence ran (`ACK` when it reached the end; `None` when no convergence was attempted).
     pub document_state_after: Option<String>,
-    /// bd `PRRO_GATE-frt` — after an `Accepted` ruling, "resume delivery" (the register's shifts
-    /// back to their states before an offline drain's stop): resumed, refused, or failed. `None`
-    /// — not an `Accepted` ruling, or nothing to resume (no shift in manual reconciliation).
+    /// bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, "resume delivery"
+    /// (the register's shifts back to their states before an offline drain's stop): resumed,
+    /// refused, or failed. `None` — another ruling, or nothing to resume (no shift in manual
+    /// reconciliation).
     pub delivery_resume:
         Option<crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
 }
@@ -1231,7 +1246,10 @@ pub async fn resolve_operator_pending_by(
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
-    let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+    let resumes = matches!(
+        resolution,
+        OperatorResolution::Accepted { .. } | OperatorResolution::NotAcceptedOffline
+    );
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
@@ -1250,6 +1268,12 @@ pub async fn resolve_operator_pending_by(
         }
         Ok(oce @ OperatorCompletionError::NotAcceptedOfflineAcrossShifts { .. }) => {
             AdminError::ResolutionRefusedAcrossShifts {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
+        }
+        Ok(oce @ OperatorCompletionError::HeldShift(_)) => {
+            AdminError::ResolutionRefusedByItsShift {
                 fiscal_number: fn_for_err.clone(),
                 reason: oce.to_string(),
             }
@@ -1309,14 +1333,16 @@ pub async fn resolve_operator_pending_by(
         }
     };
 
-    // (4) bd `PRRO_GATE-frt` — after an `Accepted` ruling, "resume delivery": the held document
-    // of an offline drain's stop is ruled, so the register's shifts return to their states before
-    // the stop and the next drain tick carries on (`delivery_resume`, the ONE implementation the
-    // command `resume-delivery` and the maintenance page call too). Own transaction, AFTER the
+    // (4) bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, "resume
+    // delivery": the held document of an offline drain's stop is ruled, so the register's shifts
+    // return to their states before the stop and the next drain tick carries on — or, nothing left
+    // to deliver, completes the session (`delivery_resume`, the ONE implementation the command
+    // `resume-delivery` and the maintenance page call too). Were it lost between the two commits,
+    // the drain's next pass repeats it for a ruled-out document. Own transaction, AFTER the
     // ruling committed: a refusal or a fault never turns the committed ruling into an error — it
     // is logged, recorded (a refusal: one `DELIVERY_RESUME_REFUSED` row; nothing to resume —
     // no shift in manual reconciliation, as after a lost answer — writes nothing) and returned.
-    let delivery_resume = if accepted {
+    let delivery_resume = if resumes {
         use crate::services::reconciliation::delivery_resume::{
             resume_after_ruling, DeliveryResumeOutcome, ResumeError,
         };
@@ -1334,7 +1360,7 @@ pub async fn resolve_operator_pending_by(
                 tracing::warn!(
                     fiscal_number,
                     code = refusal.code(),
-                    "operator completion: delivery not resumed after the Accepted ruling — {}",
+                    "operator completion: delivery not resumed after the ruling — {}",
                     refusal.message()
                 );
                 Some(DeliveryResumeOutcome::Refused(refusal))
@@ -1373,7 +1399,7 @@ pub async fn resolve_operator_pending_by(
 }
 
 /// `prro admin resume-delivery --fn <FN>` (and the maintenance page's «Продовжити передачу»):
-/// after the operator's `Accepted` ruling on the held document of an offline drain's stop, the
+/// after the operator's ruling on the held document of an offline drain's stop, the
 /// register's shifts return to their states before the stop
 /// ([`crate::services::reconciliation::delivery_resume::resume_delivery`]). A register the
 /// database does not know is refused before anything is written; a refusal leaves one

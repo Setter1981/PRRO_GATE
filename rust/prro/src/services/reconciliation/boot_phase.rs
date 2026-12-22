@@ -3233,7 +3233,7 @@ pub async fn run_boot_tip_guard(
             );
             Ok(TipGuardOutcome::ProbeDeferred { reason })
         }
-        ProbeOutcome::Unexpected { dps_error } => {
+        ProbeOutcome::Unexpected { dps_error, .. } => {
             // FINDING (architect): spec §B-1 enumerates 5 ProbeOutcomes and
             // does NOT mention the W9.4-L4 `Unexpected` variant (Authorization
             // / Server{code} / Internal — wire faults that "shouldn't" surface
@@ -3766,7 +3766,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 }
             }
         }
-        ProbeOutcome::Unexpected { dps_error } => {
+        ProbeOutcome::Unexpected { dps_error, .. } => {
             match complete_probe_trace_no_state_change(
                 pool,
                 doc_id,

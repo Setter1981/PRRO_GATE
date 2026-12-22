@@ -348,10 +348,10 @@ enum AdminCmd {
         mac_seed: Option<String>,
     },
 
-    /// Resume delivery after the operator's `Accepted` ruling on the held document of an offline
-    /// drain's stop: the register's shifts return to their states before the stop (derived from
+    /// Resume delivery after the operator's ruling on the held document of an offline drain's
+    /// stop (`accepted` or `not-accepted-offline`): the register's shifts return to their states before the stop (derived from
     /// the ledger, cross-checked with the stop's journal row), in one transaction, and the next
-    /// drain tick carries on. Nothing else changes; no call to the tax service. An `Accepted`
+    /// drain tick carries on. Nothing else changes; no call to the tax service. The
     /// ruling does it by itself — this command is for when that step was refused or failed. Runs
     /// while the service runs (the service does it) or with it stopped. Exit 0 — resumed; 64 —
     /// refused (`DELIVERY_RESUME_*`, nothing changed but the refusal's journal row).
