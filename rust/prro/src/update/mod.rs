@@ -31,6 +31,10 @@
 //!   it ([`second_signature::may_install`], the one decision every path asks).
 //! * [`auto_install`] — "only by the button": the client's switch that forbids the loop's own
 //!   install (checked, downloaded and staged as before; installed only by the operator).
+//! * [`staged_release`] — the staged release's signed files kept on disk, so a start can verify
+//!   it again and install it before it serves.
+//! * [`pending`] — since when a release has been pending (a normal one waiting too long is
+//!   installed as an urgent one).
 
 pub mod apply;
 pub mod auto_install;
@@ -38,10 +42,12 @@ pub mod controller;
 pub mod decision;
 pub mod fetch;
 pub mod manifest;
+pub mod pending;
 pub mod preflight;
 pub mod restart;
 pub mod second_signature;
 pub mod serve;
+pub mod staged_release;
 pub mod state;
 
 pub use manifest::{Release, Trust, Urgency, Version};
@@ -80,6 +86,10 @@ pub mod events {
     /// The operator moved the automatic-install switch (`auto_install`): the old and the new
     /// position and the entrance. Not written when the position was already in force.
     pub const AUTO_INSTALL_SET: &str = "UPDATE_AUTO_INSTALL_SET";
+    /// A normal release waited `[updates] escalate_after_days` for a moment with every shift
+    /// closed and is installed as an urgent one from then on (WARNING, once per release — the
+    /// problem journal's entry, `pending::report_waited`).
+    pub const WAITED_FOR_CLOSED_SHIFT: &str = crate::problems::KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT;
 }
 
 /// Write one `audit_log` row of the self-update. Best-effort: an update step stands or falls

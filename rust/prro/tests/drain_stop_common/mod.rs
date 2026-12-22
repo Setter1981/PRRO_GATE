@@ -98,6 +98,9 @@ pub struct TaxService {
     code_requests: Mutex<Vec<Vec<u8>>>,
     /// A document whose `<MAC>` is not the content hash of its latest check is refused `-12`.
     chain_checked: AtomicBool,
+    /// It took an offline session's BEGIN and not its END yet.
+    holds_session: AtomicBool,
+    status_tells_the_session: AtomicBool,
 }
 
 /// The hash inside the `<MAC>` of a document's XML, lower hex.
@@ -140,7 +143,15 @@ impl TaxService {
             refused: Mutex::new(Vec::new()),
             code_requests: Mutex::new(Vec::new()),
             chain_checked: AtomicBool::new(false),
+            holds_session: AtomicBool::new(false),
+            status_tells_the_session: AtomicBool::new(false),
         })
+    }
+    /// `statusRro` answers as the real tax service does (live experiment E19): `online:false`
+    /// from an offline session's BEGIN until its END. Off unless a test asks for it — by
+    /// default `statusRro` answers `online:true` always.
+    pub fn status_tells_the_session(&self) {
+        self.status_tells_the_session.store(true, Ordering::SeqCst);
     }
     /// From now a document whose `<MAC>` is not the content hash of the latest check is refused
     /// `-12`, as the tax service checks its chain.
@@ -226,6 +237,14 @@ impl TaxService {
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(sign.to_vec());
+        // An offline session's BEGIN is `<C T="109">`, its END `<C T="110">`.
+        let xml = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
+        let is = |tag: &[u8]| xml.windows(tag.len()).any(|w| w == tag);
+        if is(br#"<C T="109">"#) {
+            self.holds_session.store(true, Ordering::SeqCst);
+        } else if is(br#"<C T="110">"#) {
+            self.holds_session.store(false, Ordering::SeqCst);
+        }
     }
     pub fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
@@ -432,9 +451,11 @@ impl DpsChannel for TaxService {
     }
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        let offline_there = self.status_tells_the_session.load(Ordering::SeqCst)
+            && self.holds_session.load(Ordering::SeqCst);
         Ok(StatusSnapshot {
             open_shift: true,
-            online: true,
+            online: !offline_there,
             last_signer: "stub".into(),
         })
     }
