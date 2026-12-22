@@ -354,7 +354,8 @@ enum AdminCmd {
     /// drain tick carries on. Nothing else changes; no call to the tax service. The
     /// ruling does it by itself — this command is for when that step was refused or failed. Runs
     /// while the service runs (the service does it) or with it stopped. Exit 0 — resumed; 64 —
-    /// refused (`DELIVERY_RESUME_*`, nothing changed but the refusal's journal row).
+    /// refused (`DELIVERY_RESUME_*`, nothing changed but the refusal's journal row); 65 — the
+    /// stop the journal shows was already resumed (nothing written).
     ResumeDelivery {
         #[arg(long)]
         config: PathBuf,

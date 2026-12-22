@@ -1055,6 +1055,66 @@ async fn d6_a_restart_between_the_ruling_and_the_return_is_repaired_by_the_drain
     }
 }
 
+/// D7. The ledger state is CONSTRUCTED: today every writer that sends a shift to manual
+/// reconciliation leaves a Critical row about the shift in the same transaction, so the second
+/// escalation below — with no such row — is written by hand. A stop is evidence once: after the
+/// resume that followed it, neither the drain's repair nor «Продовжити передачу» takes the shift
+/// out of manual reconciliation on the strength of that old stop (invariant 8). The repair says
+/// nothing; the person is told why, and nothing is written but the record of the call.
+#[tokio::test]
+async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, 4).await;
+    refused_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(projection(pool).await.0, "OPENED", "fixture: resumed");
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "fixture");
+    let shift = current(pool).await;
+    for sql in [
+        "UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?",
+        "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE current_shift_id = ?",
+    ] {
+        let id = shift.as_bytes().as_slice();
+        let moved = sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+        assert_eq!(moved.rows_affected(), 1);
+    }
+    clean(pool).await;
+
+    let before = ledger(pool).await;
+    ten_minutes(&g, false).await;
+    assert_eq!(projection(pool).await.0, RMR, "still a person's");
+    assert_eq!(row_state(pool, shift).await, RMR);
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "not resumed again");
+    assert!(audit_rows(pool, REFUSED).await.is_empty(), "and quietly");
+
+    let mark = audit_mark(pool).await;
+    let resume = ActionRequest::ResumeDelivery {
+        fiscal_number: FN.into(),
+    };
+    let report = press(&g, resume).await;
+    assert_eq!(report.exit_code, 65, "{report:?}");
+    let said = report.stderr.join("\n");
+    assert!(
+        said.contains("DELIVERY_RESUME_STOP_ALREADY_RESUMED")
+            && said.contains("was already resumed; the shift's present state has another cause"),
+        "{said}"
+    );
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![("OPERATOR_ACTION".to_string(), "INFO".to_string())],
+        "the record of the call alone"
+    );
+    let shown = page(&g).await;
+    assert!(
+        shown.contains("теперішній стан зміни має іншу причину"),
+        "{shown}"
+    );
+}
+
 // ─── what does not return by itself says so ─────────────────────────────────
 
 const OWN_DOCUMENT_CANCELLED: &str = "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED";

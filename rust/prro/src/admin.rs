@@ -417,7 +417,8 @@ pub enum AdminError {
 
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
-    /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
+    /// sentence, its exit code — 64 a precondition, 65 the journal's stop already resumed).
+    /// Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row (65: not even that).
     #[error(
         "admin: fiscal_number {:?}: resume-delivery refused ({}): {} (nothing was changed)",
         .fiscal_number,
@@ -565,8 +566,9 @@ impl AdminError {
             | AdminError::NoSubmittedTip(_)
             | AdminError::NoOperatorKey(_)
             | AdminError::CashierChangeRefused(_)
-            | AdminError::AdoptRefused { .. }
-            | AdminError::DeliveryResumeRefused { .. } => 64,
+            | AdminError::AdoptRefused { .. } => 64,
+            // 64 a precondition, 65 a stop already resumed (`ResumeRefused`).
+            AdminError::DeliveryResumeRefused { refusal, .. } => refusal.exit_code(),
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. }
             | AdminError::AcceptedCheckUnavailable { .. } => 75,

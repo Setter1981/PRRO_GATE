@@ -47,6 +47,8 @@
 //! * D7 `STOP_EVIDENCE_MISMATCH` — the newest Critical `shift` row of each such shift is the
 //!   drain's stop ([`DRAIN_STOP_EVENT`]) and recorded the derived state (`current_shift_state`,
 //!   the state BEFORE the stop). The ledger drives the move; the journal only cross-checks it.
+//!   A stop is evidence once: `STOP_ALREADY_RESUMED` — a resume of the register follows that row
+//!   ([`stop_evidence`]), so what put the shift into manual reconciliation NOW is something else.
 //!
 //! [`resume_delivery`] (an explicit call: `prro admin resume-delivery`, the maintenance page)
 //! and [`resume_after_ruling`] (the post-step of `admin::resolve_operator_pending_by` once an
@@ -59,7 +61,8 @@
 //! ([`transition::release_detached_shift_from_manual_reconciliation`], the row only), and one
 //! Critical `DELIVERY_RESUMED_AFTER_STOP` row (entity: the register). Not the node mode, not the
 //! session, not a document, not the chain seed, not a reservation. A refusal writes one Warning
-//! `DELIVERY_RESUME_REFUSED` row and nothing else (D1 on the automatic call: nothing at all).
+//! `DELIVERY_RESUME_REFUSED` row and nothing else (D1 on the automatic call, and
+//! `STOP_ALREADY_RESUMED`: nothing at all).
 //!
 //! Two more callers of the same checks:
 //! * [`resume_ruled_out_stop`] — the drain's next pass repeats the post-step a `NotAcceptedOffline`
@@ -156,6 +159,9 @@ pub enum ResumeRefused {
         derived: String,
         recorded: String,
     },
+    /// D7 — the stop the journal shows was already resumed: it says nothing about why the shift is
+    /// in manual reconciliation now.
+    StopAlreadyResumed { shift_id: String },
 }
 
 impl ResumeRefused {
@@ -170,6 +176,15 @@ impl ResumeRefused {
             Self::ShiftNotRestorable { .. } => "DELIVERY_RESUME_SHIFT_NOT_RESTORABLE",
             Self::ShiftsDocumentCancelled { .. } => "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED",
             Self::StopEvidenceMismatch { .. } => "DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH",
+            Self::StopAlreadyResumed { .. } => "DELIVERY_RESUME_STOP_ALREADY_RESUMED",
+        }
+    }
+
+    /// The command line's exit code: 65 — the journal's evidence is stale; 64 — a precondition.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::StopAlreadyResumed { .. } => 65,
+            _ => 64,
         }
     }
 
@@ -239,6 +254,10 @@ impl ResumeRefused {
             } => format!(
                 "shift {shift_id}: its documents say it was {derived} before the stop, but the \
                  journal shows {recorded} — delivery is not resumed; contact support"
+            ),
+            Self::StopAlreadyResumed { shift_id } => format!(
+                "shift {shift_id}: the stop this register's journal shows was already resumed; the \
+                 shift's present state has another cause — delivery is not resumed; contact support"
             ),
         }
     }
@@ -531,7 +550,9 @@ pub async fn check(
 
     // D7 — the drain's stop recorded exactly that state for each.
     for shift in &plan {
-        if let Err(refusal) = stop_evidence(conn, shift.shift_id, shift.to).await? {
+        if let Err(refusal) =
+            stop_evidence(conn, fiscal_number, shift.shift_id, shift.to).await?
+        {
             return Ok(Err(refusal));
         }
     }
@@ -722,43 +743,71 @@ async fn derive_current(
     })
 }
 
-/// The newest Critical row about the shift: its event and payload (`null` — none, or not JSON).
+/// The newest Critical row about the shift: its `audit_id`, event and payload (`null` — none, or
+/// not JSON).
 async fn newest_critical(
     conn: &mut SqliteConnection,
     shift_id: ShiftId,
-) -> sqlx::Result<Option<(String, serde_json::Value)>> {
+) -> sqlx::Result<Option<(i64, String, serde_json::Value)>> {
     // ordering-justified: `audit_log.audit_id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — unique
     // and monotonic, a total order on its own.
-    let newest: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT event_type, event_payload_json FROM audit_log \
+    let newest: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT audit_id, event_type, event_payload_json FROM audit_log \
          WHERE entity_type = 'shift' AND entity_id = ? AND severity = 'CRITICAL' \
          ORDER BY audit_id DESC LIMIT 1",
     )
     .bind(hex_lower(shift_id.as_bytes()))
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(newest.map(|(event, payload)| {
+    Ok(newest.map(|(audit_id, event, payload)| {
         let payload = payload
             .and_then(|p| serde_json::from_str(&p).ok())
             .unwrap_or_default();
-        (event, payload)
+        (audit_id, event, payload)
     }))
 }
 
-/// D7: the newest Critical row about the shift is the drain's stop and recorded `derived` as the
-/// state before it.
+/// Whether a resume of the register follows the journal row `stop` (by `audit_id`, the order the
+/// rows were written in — not by time).
+async fn resumed_after(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    stop: i64,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? AND audit_id > ?)",
+    )
+    .bind(fiscal_number)
+    .bind(RESUMED_EVENT)
+    .bind(stop)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// D7: the newest Critical row about the shift is the drain's stop, recorded `derived` as the
+/// state before it, and is not SPENT — no resume of the register follows it. A resume writes no
+/// row about the shift, so after it the old stop stays the newest one: read again, it would take
+/// a shift some other cause sent to manual reconciliation out of it with no person (invariant 8).
+/// The one place the evidence is judged — for `resume-delivery`, the ruling and the drain's repair.
 async fn stop_evidence(
     conn: &mut SqliteConnection,
+    fiscal_number: &str,
     shift_id: ShiftId,
     derived: ShiftState,
 ) -> sqlx::Result<Result<(), ResumeRefused>> {
     let shift_hex = hex_lower(shift_id.as_bytes());
     let recorded = match newest_critical(conn, shift_id).await? {
         None => "no record of a stop".to_string(),
-        Some((event, _)) if event != DRAIN_STOP_EVENT => {
+        Some((_, event, _)) if event != DRAIN_STOP_EVENT => {
             format!("{event} as its newest critical entry, not the drain's stop")
         }
-        Some((_, payload)) => {
+        Some((stop, _, _)) if resumed_after(conn, fiscal_number, stop).await? => {
+            return Ok(Err(ResumeRefused::StopAlreadyResumed {
+                shift_id: shift_hex,
+            }))
+        }
+        Some((_, _, payload)) => {
             let before = payload["current_shift_state"].as_str().map(str::to_string);
             match before {
                 Some(state) if state == derived.as_str() => return Ok(Ok(())),
@@ -787,6 +836,12 @@ fn quiet(call: Call, refusal: &ResumeRefused) -> bool {
     call == Call::AfterRuling && *refusal == ResumeRefused::NothingToResume
 }
 
+/// Whether a refusal gets its `DELIVERY_RESUME_REFUSED` row: every one but `STOP_ALREADY_RESUMED`,
+/// which writes nothing.
+fn recorded(refusal: &ResumeRefused) -> bool {
+    !matches!(refusal, ResumeRefused::StopAlreadyResumed { .. })
+}
+
 fn refusal_payload(fiscal_number: &str, refusal: &ResumeRefused) -> serde_json::Value {
     serde_json::json!({
         "fiscal_number": fiscal_number,
@@ -797,8 +852,8 @@ fn refusal_payload(fiscal_number: &str, refusal: &ResumeRefused) -> serde_json::
 
 /// "Resume delivery" asked explicitly — `prro admin resume-delivery`, the maintenance page. The
 /// caller holds the register's write lease. `Err(Refused)` — refused, a Warning
-/// `DELIVERY_RESUME_REFUSED` row written (D1 too), nothing else changed; `Err(Internal)` — a
-/// database fault, the transaction (if reached) rolled back.
+/// `DELIVERY_RESUME_REFUSED` row written (D1 too; not for `STOP_ALREADY_RESUMED`), nothing else
+/// changed; `Err(Internal)` — a database fault, the transaction (if reached) rolled back.
 pub async fn resume_delivery(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -829,11 +884,12 @@ pub async fn resume_after_ruling(
 /// process died between the ruling's transaction and the post-step's: the start leaves a
 /// `GOING_ONLINE` register to the drain, and the drain does nothing over a shift in manual
 /// reconciliation. Only for that stop — the newest Critical row of the current shift is the
-/// drain's stop on a document that is ruled out now, and every check passes — else a quiet
-/// `Ok(None)`, nothing written (the pass repeats every minute). A ruled-out document is never sent
-/// again, so no later stop can name it: the repair cannot loop. A stop whose document was ruled
-/// `Accepted` is not repeated here: the tax service may not show that document after all and the
-/// drain stops on it again — that is for a person (`resume-delivery`, «Продовжити передачу»).
+/// drain's stop on a document that is ruled out now, and every check passes (D7: no resume has
+/// followed that stop) — else a quiet `Ok(None)`, nothing written (the pass repeats every minute).
+/// A ruled-out document is never sent again, so no later stop can name it: the repair cannot loop.
+/// A stop whose document was ruled `Accepted` is not repeated here: the tax service may not show
+/// that document after all and the drain stops on it again — that is for a person
+/// (`resume-delivery`, «Продовжити передачу»).
 /// The caller holds the register's write lease.
 pub(crate) async fn resume_ruled_out_stop(
     pool: &SqlitePool,
@@ -874,7 +930,7 @@ async fn stopped_on_a_ruled_out_document(
         return Ok(false);
     };
     let document = match newest_critical(&mut *conn, shift_id).await? {
-        Some((event, payload)) if event == DRAIN_STOP_EVENT => {
+        Some((_, event, payload)) if event == DRAIN_STOP_EVENT => {
             match payload["document_id"].as_str() {
                 Some(document) => document.to_string(),
                 None => return Ok(false),
@@ -985,7 +1041,7 @@ async fn before_stop(
             why: "it is not the register's current shift".into(),
         }));
     }
-    Ok(stop_evidence(conn, shift_id, shift.to)
+    Ok(stop_evidence(conn, fiscal_number, shift_id, shift.to)
         .await?
         .map(|()| shift.to))
 }
@@ -1007,16 +1063,18 @@ async fn run(
         if quiet(call, &refusal) {
             return Ok(None);
         }
-        audit_log::append(
-            pool,
-            "node_state",
-            fiscal_number,
-            REFUSED_EVENT,
-            Severity::Warning,
-            actor,
-            Some(&refusal_payload(fiscal_number, &refusal).to_string()),
-        )
-        .await?;
+        if recorded(&refusal) {
+            audit_log::append(
+                pool,
+                "node_state",
+                fiscal_number,
+                REFUSED_EVENT,
+                Severity::Warning,
+                actor,
+                Some(&refusal_payload(fiscal_number, &refusal).to_string()),
+            )
+            .await?;
+        }
         return Err(ResumeError::Refused(refusal));
     }
 
@@ -1029,7 +1087,7 @@ async fn run(
             let plan = match check(tx, &fn_owned).await? {
                 Ok(plan) => plan,
                 Err(refusal) => {
-                    if !quiet(call, &refusal) {
+                    if !quiet(call, &refusal) && recorded(&refusal) {
                         audit_log::append_tx(
                             tx,
                             "node_state",
@@ -1180,11 +1238,22 @@ mod tests {
                 "it was OPENED before the stop, but the journal shows the drain's stop recorded \
                  CLOSING",
             ),
+            (
+                ResumeRefused::StopAlreadyResumed {
+                    shift_id: "0b".into(),
+                },
+                "DELIVERY_RESUME_STOP_ALREADY_RESUMED",
+                "shift 0b: the stop this register's journal shows was already resumed; the shift's \
+                 present state has another cause",
+            ),
         ];
         let mut codes = HashSet::new();
         for (refusal, code, says) in cases {
             assert_eq!(refusal.code(), code);
             assert!(codes.insert(code), "{code} twice");
+            let stale = matches!(refusal, ResumeRefused::StopAlreadyResumed { .. });
+            assert_eq!(refusal.exit_code(), if stale { 65 } else { 64 }, "{code}");
+            assert_eq!(recorded(&refusal), !stale, "{code}");
             let message = refusal.message();
             assert!(message.contains(says), "{code}: {message:?} lacks {says:?}");
         }

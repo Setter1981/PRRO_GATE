@@ -1571,6 +1571,9 @@ fn resume_refusal_text(refusal: &ResumeRefused) -> String {
         ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
              зі станом зміни — зверніться до підтримки."
             .to_string(),
+        ResumeRefused::StopAlreadyResumed { .. } => "Після зупинки, яку показує журнал, передачу \
+             вже продовжено — теперішній стан зміни має іншу причину, зверніться до підтримки."
+            .to_string(),
     }
 }
 

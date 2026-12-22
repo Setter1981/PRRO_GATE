@@ -167,7 +167,8 @@ the tax service's cabinet under a fiscal number).
 3. If the resume was refused (the ruling stands; its stderr — or the page — says why, one WARNING
    `DELIVERY_RESUME_REFUSED` row) or the service stopped before it: `prro admin resume-delivery
    --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
-   the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
+   the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused
+   (65 — `DELIVERY_RESUME_STOP_ALREADY_RESUMED`).
 4. The ruling is checked before it is stored (bd `PRRO_GATE-frt` part 2): the gateway first asks
    the tax service the drain replay's own question about the held document. A number it does not
    confirm is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the
@@ -191,6 +192,7 @@ ruling's post-step `NOTHING_TO_RESUME` writes nothing):
 | `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the shift's own Z or offline opening was cancelled by a `not-accepted-offline` ruling on a document before it | as the message says: the senior cashier's Z (§3.3), or — the opening, or a document of the session accepted — escalate (support) |
 | `DELIVERY_RESUME_SHIFT_NOT_RESTORABLE` | a shift's state before the stop cannot be derived from its documents | escalate (support) |
 | `DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH` | the journal's record of the stop disagrees with the derived state, or the shift was escalated by something other than the drain | escalate (support) |
+| `DELIVERY_RESUME_STOP_ALREADY_RESUMED` (exit 65, no journal row) | delivery was already resumed after the stop the journal shows; the shift is in manual reconciliation for another reason | escalate (support) |
 
 ### 3.5 A drain stop — which tool when (`retry-delivery`, «Передати ще раз»)
 
