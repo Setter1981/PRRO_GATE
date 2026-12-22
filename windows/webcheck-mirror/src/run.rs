@@ -31,7 +31,7 @@ use crate::heartbeat::{counter, kind, Detail, Heartbeat, DEFAULT_DETAIL, TRANSLA
 use crate::server::is_server;
 use crate::spool::{self, SpoolCall, SpoolError};
 use crate::translate::{
-    label, translate, webcheck_call, Config, Outcome, ServerEntrance, Session, Step,
+    label, translate, webcheck_call, AwaitedNumber, Config, Outcome, ServerEntrance, Session, Step,
 };
 
 /// What the gateway answered to one POST.
@@ -155,6 +155,10 @@ pub struct State {
     /// Process id → gateway fiscal number still waiting for WebCheck's.
     #[serde(default)]
     pub awaiting_check_id: BTreeMap<u32, String>,
+    /// The same for the server entrance, by WebCheck register (see `translate::Session`). Not in
+    /// a state file written before that entrance was mirrored.
+    #[serde(default)]
+    pub awaiting_by_register: BTreeMap<String, AwaitedNumber>,
 }
 
 /// Why a run stopped before the end of the spool.
@@ -302,6 +306,7 @@ impl<G: Gateway> Runner<'_, G> {
             cashier_by_fn: state.cashier_by_fn.clone(),
             fiscal_ids: state.fiscal_ids.clone(),
             awaiting_check_id: state.awaiting_check_id.clone(),
+            awaiting_by_register: state.awaiting_by_register.clone(),
         };
         let mut counts = Counts::default();
         // How far behind the tee: only worth the extra read when someone is told.
@@ -378,6 +383,9 @@ impl<G: Gateway> Runner<'_, G> {
                 state
                     .awaiting_check_id
                     .clone_from(&session.awaiting_check_id);
+                state
+                    .awaiting_by_register
+                    .clone_from(&session.awaiting_by_register);
                 save_state(self.state_path, &state).map_err(|e| {
                     self.beat(|h| h.add(counter::STATE_WRITES_FAILED, 1));
                     self.stop(kind::STATE_WRITE_FAILED, e)

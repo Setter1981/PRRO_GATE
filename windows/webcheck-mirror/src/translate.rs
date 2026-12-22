@@ -11,11 +11,12 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::decimal::{self, DecimalError};
 use crate::heartbeat::TRANSLATION_GAP_CODES;
-use crate::server::{self, Read};
+use crate::server::{self, KeptReply, Read};
 use crate::spool::SpoolCall;
 
 /// The gateway's wire schema version (`dto.rs`, `SCHEMA_VERSION`).
@@ -119,6 +120,18 @@ pub struct Session {
     /// Process id → the gateway's fiscal number of the receipt that process has just had
     /// mirrored, until WebCheck's number for it is seen (see [`Session::receipt_mirrored`]).
     pub awaiting_check_id: BTreeMap<u32, String>,
+    /// The same for a receipt made through the server variant's COM class, by WebCheck register:
+    /// one 1C process works several registers there, and each has its own reply to read.
+    pub awaiting_by_register: BTreeMap<String, AwaitedNumber>,
+}
+
+/// A receipt of the server entrance both sides issued, whose WebCheck number is not read yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitedNumber {
+    /// The process that made it: the reply another one reads may be another receipt's.
+    pub pid: u32,
+    /// The gateway's fiscal number of it.
+    pub gateway: String,
 }
 
 /// How many receipt-number pairs are remembered. A return of an older receipt goes to the
@@ -136,14 +149,27 @@ impl Session {
     ///   once;
     /// * through the COM object the call returns only `true`; 1C reads the number from the
     ///   `StatusBarXML` it asks next (`CheckID`, `ClassFiscal.cs:1083`), which is where
-    ///   [`translate`] completes the pair ([`Session::receipt_mirrored`]).
+    ///   [`translate`] completes the pair ([`Session::receipt_mirrored`]);
+    /// * through the server variant's add-in it is in the call itself too (parameter 5);
+    /// * through its COM class it is in the reply kept for the REGISTER, which 1C reads with
+    ///   `StatusBarXML(<that register>)` ([`Session::reply_read`]).
     pub fn receipt_issued(&mut self, call: &SpoolCall, gateway_fiscal_id: &str) {
         if call.verb == ADD_IN_CALL {
             if let Some(webcheck) = add_in_fiscal_number(call) {
                 self.pair(webcheck, gateway_fiscal_id.to_owned());
             }
-        } else if server::is_server(call) {
-            // Not paired yet: a process of the server variant may serve several registers.
+        } else if let Read::Fiscal(restated) = server::read(call) {
+            if restated.add_in {
+                if let Some(webcheck) = server::add_in_receipt_number(call) {
+                    self.pair(webcheck, gateway_fiscal_id.to_owned());
+                }
+            } else if let Some(register) = restated.register() {
+                let awaited = AwaitedNumber {
+                    pid: call.pid,
+                    gateway: gateway_fiscal_id.to_owned(),
+                };
+                self.awaiting_by_register.insert(register, awaited);
+            }
         } else {
             self.receipt_mirrored(call.pid, gateway_fiscal_id);
         }
@@ -154,6 +180,26 @@ impl Session {
     pub fn receipt_mirrored(&mut self, pid: u32, gateway_fiscal_id: &str) {
         self.awaiting_check_id
             .insert(pid, gateway_fiscal_id.to_owned());
+    }
+
+    /// Process `pid` read a register's kept reply (it is handed out once): if that process has a
+    /// receipt of that register waiting for its number and the reply names one, pair them.
+    fn reply_read(&mut self, pid: u32, reply: &KeptReply) {
+        let ours = self
+            .awaiting_by_register
+            .get(&reply.register)
+            .is_some_and(|awaited| awaited.pid == pid);
+        if !ours {
+            return;
+        }
+        let Some(awaited) = self.awaiting_by_register.remove(&reply.register) else {
+            return;
+        };
+        let of_another =
+            server::named_register(&reply.text).is_some_and(|named| named != reply.register);
+        if let (Some(check_id), false) = (check_id_of(&reply.text), of_another) {
+            self.pair(check_id, awaited.gateway);
+        }
     }
 
     fn pair(&mut self, webcheck: String, gateway: String) {
@@ -361,10 +407,21 @@ pub fn webcheck_call(label: &str) -> &str {
 /// guessed: `SERVER_FORMAT_UNKNOWN`, with what the reading stumbled on, or a code of its own.
 fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
     let restated = match server::read(call) {
-        Read::NotServer | Read::Other => return Outcome::Ignored,
+        Read::NotServer | Read::Other => {
+            if let Some(reply) = server::kept_reply(call) {
+                session.reply_read(call.pid, &reply);
+            }
+            return Outcome::Ignored;
+        }
         Read::Unknown((code, detail)) => return not_mirrored(code, detail),
         Read::Fiscal(restated) => *restated,
     };
+    let register = restated.register();
+    if let Some(register) = &register {
+        // The register's kept reply is this operation's from now on, refused or not: a number
+        // still awaited can no longer be read.
+        session.awaiting_by_register.remove(register);
+    }
     if call.accepted() && MODE_SWITCHES.contains(&restated.call.verb.as_str()) {
         // Never sent, whatever its argument looks like.
         return mode_switch();
@@ -372,9 +429,7 @@ fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outc
     let outcome = match restated.problem {
         None => fiscal(&restated.call, config, session),
         Some((code, detail)) => {
-            let unmapped = restated
-                .register
-                .filter(|register| !config.fn_map.contains_key(register));
+            let unmapped = register.filter(|register| !config.fn_map.contains_key(register));
             if let Some(refused) = refusal(call, config) {
                 refused
             } else if let Some(register) = unmapped {

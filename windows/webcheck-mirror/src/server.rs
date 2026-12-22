@@ -99,6 +99,56 @@ pub struct Restated {
     pub add_in: bool,
 }
 
+impl Restated {
+    /// The WebCheck register the call is about: as the call names it, else as its document does.
+    pub fn register(&self) -> Option<String> {
+        self.register
+            .clone()
+            .or_else(|| named_register(self.call.args.first()?.as_deref()?))
+    }
+}
+
+/// The server variant keeps, per register, the reply of the register's LAST operation — the
+/// printed document when it succeeded, a status text otherwise — and hands it out ONCE. This is
+/// one such reply as 1C read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptReply {
+    pub register: String,
+    pub text: String,
+}
+
+/// The reply a recorded call read: `Server.StatusBarXML` (its argument names the register) or
+/// the add-in's `GetDataKKT` (parameter 0; the reply in parameter 1). `None` for every other
+/// call, and when there was none to read.
+pub fn kept_reply(call: &SpoolCall) -> Option<KeptReply> {
+    let (register, text) = if call.verb == "Server.StatusBarXML" {
+        (
+            named_register(call.args.first()?.as_deref()?)?,
+            call.ret.as_deref()?,
+        )
+    } else if call.verb == ADD_IN_CALL && call.args.first()?.as_deref()?.trim() == "12" {
+        (
+            call.args.get(2)?.as_deref()?.trim().to_owned(),
+            call.out.as_ref()?.get(1)?.as_deref()?,
+        )
+    } else {
+        return None;
+    };
+    (!register.is_empty() && !text.trim().is_empty()).then(|| KeptReply {
+        register,
+        text: text.to_owned(),
+    })
+}
+
+/// WebCheck's fiscal number of the receipt an add-in `ProcessCheck` made: its parameter 5.
+pub fn add_in_receipt_number(call: &SpoolCall) -> Option<String> {
+    if call.verb != ADD_IN_CALL || call.args.first()?.as_deref()?.trim() != "14" {
+        return None;
+    }
+    let number = call.out.as_ref()?.get(5)?.as_deref()?.trim();
+    (!number.is_empty()).then(|| number.to_owned())
+}
+
 /// What a recorded call is to the second entrance.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Read {
@@ -152,10 +202,7 @@ fn read_com(call: &SpoolCall, method: &str) -> Read {
                 // Not a check package: the first entrance's document, as it is.
                 Ok(None) => {}
                 Ok(Some(document)) => restated.call.args = vec![Some(document)],
-                Err(problem) => {
-                    restated.register = package_register(argument);
-                    restated.problem = Some(problem);
-                }
+                Err(problem) => restated.problem = Some(problem),
             }
         }
     }
@@ -265,9 +312,9 @@ fn is_zero(amount: &str) -> bool {
     )
 }
 
-/// The register a check package names by itself, if it does: `fn` on its root, its parameters
-/// or a `check` element.
-fn package_register(xml: &str) -> Option<String> {
+/// The register an XML of WebCheck's or 1C's names by itself, if it does: `fn` on its root, its
+/// parameters or a `check` element.
+pub(crate) fn named_register(xml: &str) -> Option<String> {
     let cleaned = clean_xml(xml);
     let doc = roxmltree::Document::parse(&cleaned).ok()?;
     let root = doc.root_element();
@@ -311,7 +358,7 @@ pub fn check_document(xml: &str, register: Option<&str>) -> Result<Option<String
             "a check package without a paymenttype that is a number".to_owned(),
         ));
     };
-    let Some(register) = register.map(str::to_owned).or_else(|| package_register(xml)) else {
+    let Some(register) = register.map(str::to_owned).or_else(|| named_register(xml)) else {
         return Err((
             "MISSING_FN",
             "the check package names no fiscal number".to_owned(),
