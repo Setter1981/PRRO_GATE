@@ -1280,6 +1280,64 @@ async fn r1b_attempts_spent_is_not_a_persons_verdict() {
     clean(pool).await;
 }
 
+/// R1c. The verdict for a person reached AFTER a resend: the tax service took the sale and its
+/// answer was lost; the link back, `lastChk` still lags (the predecessor), the resend of the same
+/// bytes is refused as a copy, and the `lastChk` asked right after shows a document that is
+/// neither the sale nor its predecessor. The refusal of a copy is not a definite refusal, so the
+/// mark is the only record that a person must settle this hold: one Warning
+/// `HELD_NEEDS_A_PERSON` naming it. The link drops again: the register stays stopped and sells
+/// nothing (without the mark it would go back to selling offline over a chain nobody knows).
+#[tokio::test]
+async fn r1c_a_copy_refused_then_a_foreign_latest_check_is_a_persons_verdict() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    held_second_sale(&g, 10, sale_taken_answer_lost).await;
+    interrupted_over_the_hold(&g, "offline-sell-2").await;
+    let held = pending_reservation_hex(pool).await;
+
+    link_is_back(&g).await;
+    g.tax.refuse_copies();
+    g.tax.lag_once(); // the pass's first `lastChk`: the first sale, the held one's predecessor
+    g.tax.show_as_latest(&begin(pool).await.1); // the one after the resend: the BEGIN
+    let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+    held_pass(&g).await;
+    assert_eq!(
+        (g.tax.sends(), g.tax.last_chks()),
+        (sends + 1, asked + 2),
+        "fixture: asked, sent again, asked again"
+    );
+    let resent = audit_rows(pool, "HELD_RESEND_RESULT").await;
+    assert_eq!(resent.len(), 1, "{resent:?}");
+    assert_eq!(resent[0].1["verdict"], "AlreadyHeld", "fixture: a copy");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    clean(pool).await;
+
+    let marked = audit_rows(pool, "HELD_NEEDS_A_PERSON").await;
+    assert_eq!(marked.len(), 1, "marked for a person, once: {marked:?}");
+    assert_eq!(marked[0].0, held, "the mark names the hold");
+    let severity: String =
+        sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ?")
+            .bind("HELD_NEEDS_A_PERSON")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(severity, "WARNING");
+
+    let interrupts = audit_rows(pool, INTERRUPTED).await.len();
+    g.tax.last_chk_down(true);
+    held_pass(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "still stopped");
+    assert_eq!(
+        audit_rows(pool, INTERRUPTED).await.len(),
+        interrupts,
+        "no interrupt over a hold a person must settle"
+    );
+    let refused = refused_sale(&g, "offline-sell-4").await;
+    assert_eq!(refused.code, "NODE_STOP_MODE", "{refused:?}");
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
 // ─── R2: the drain tick's interrupt runs under the register's write lease ──────────────────
 
 /// R2. With the register's write lease held (by the test, as a sale would hold it), the
