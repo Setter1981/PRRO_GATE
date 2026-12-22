@@ -177,14 +177,20 @@ jobs:
           # ~1-3 min per mutant), so legs are fewer and fuller now: per-mutant test
           # selection (run.sh, MUTATION_SELECT) shrinks each mutant's run, and the
           # dependency cache below shrinks the baseline build.
-          PER_SHARD: 6
-          # GitHub runs 20 legs at once; beyond that they queue. Past MAX_SHARDS the
+          # 4, not 6 (2026-12-22): the account's plan now runs 40 jobs at once, not 20. A
+          # typical write-path PR is ~140 mutants: at 6 that was 24 legs of up to 2 h 20 min,
+          # six of them queued for up to an hour behind the limit of 20 (#612: ~3 h in all).
+          # At 4 it is ~36 legs that all start at once and are a third shorter. Not 3: a
+          # write-path leg's baseline alone is 16-26 min, and 48 legs plus the other jobs of
+          # a PR would queue again.
+          PER_SHARD: 4
+          # GitHub runs 40 legs at once on this plan; beyond that they queue. Past MAX_SHARDS the
           # legs simply grow — and may time out, which FAILS the gate (fail-closed).
           # 100, not 30 (2026-12-12): PR #486 (the self-update slice) holds 462 mutants.
           # Capped at 30 legs that was ~15 mutants a leg — 19 of its legs were cancelled at
           # the time limit with no verdict, so the PR could not go green whatever tests it
           # gained. 100 legs keeps a leg at PER_SHARD mutants up to a 600-mutant diff; the
-          # work is the same, it only queues behind the 20 that run at once.
+          # work is the same, it only queues behind the 40 that run at once.
           MAX_SHARDS: 100
         run: |
           set -euo pipefail
