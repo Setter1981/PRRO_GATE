@@ -798,7 +798,8 @@ fn z_reply(wr: WireResponse) -> Result<CheckAck, DpsError> {
 ///
 /// The release asks the tax service ONE `lastChk` (P9) before the Z touches the wire; it is
 /// answered with the peer's latest check — what `answer_last_chk_from_peer` answers at a start —
-/// queued ahead of the Z's own scripted `lastChk`s.
+/// and so is the question that settles a lost code-request answer, should the register be marked;
+/// the Z's own `lastChk`s after its send are scripted.
 pub async fn z_by(
     ctx: &mut FuzzCtx,
     s3: &mut S3Model,
@@ -831,16 +832,9 @@ pub async fn z_by_with_gate(
     } else {
         PLAIN_CASHIER
     };
-    let (dps, peer) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id())
+    let (dps, _peer) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id())
         .expect("ZBy: the register's tax service (the interpreter built none yet)");
-    match peer.latest_check() {
-        Some(lc) => dps.push_last(Ok(CheckAck {
-            id: lc.id,
-            id_sign: Vec::new(),
-            data_sign: lc.data_sign,
-        })),
-        None => dps.push_last(Err(DpsError::NotFound)),
-    }
+    dps.answer_last_chk_before_send_from_peer();
     for (i, wr) in script.0.iter().copied().enumerate() {
         if i == 0 {
             dps.push_send(z_reply(wr));
@@ -902,7 +896,7 @@ pub async fn z_by_with_gate(
         &CheckSignBlob(vec![0xAB, 0xCD]),
         &guard,
         &row,
-        budget_gate,
+        budget_gate.with_unsettled_codes(ctx.unsettled_codes()),
     )
     .await;
     drop(guard);

@@ -429,6 +429,11 @@ struct PeerInner {
     pending_code_request: Option<Vec<u8>>,
     /// How many code requests became the latest check — mints their ids (never learned by us).
     code_requests: u64,
+    /// The tip of a code request this peer PROCESSED while the register recorded nothing
+    /// (`advance_without_us`), until a document chains onto it: then the register followed the
+    /// request after all (its lost answer was settled before that document) and the two sides agree
+    /// again — see `observe_send`.
+    unfollowed_request: Option<Vec<u8>>,
     /// PHASE B — may the peer REFUSE a mismatched send with a derived `-12`?
     ///
     /// OFF by default, and that default is the phase boundary, not timidity. The
@@ -994,6 +999,8 @@ impl PeerLedger {
     pub fn advance_without_us(&self, tip: Vec<u8>, reason: &str) {
         let mut g = self.inner.lock().unwrap();
         g.seen.insert(tip.clone());
+        // Only a fork THIS request opened can be closed by following it.
+        g.unfollowed_request = g.diverged.is_none().then(|| tip.clone());
         g.tip = Some(tip);
         if g.diverged.is_none() {
             g.diverged = Some(reason.to_string());
@@ -1192,6 +1199,16 @@ impl PeerLedger {
                 g.unresolved_sends += 1;
             }
             Some((lnd, doc_type, previous_hash, _)) => {
+                // The document chains onto the very request whose answer was lost: the register
+                // settled it first, so the fork that request opened is closed and the mismatch
+                // assertion has its teeth back.
+                if g.unfollowed_request.is_some()
+                    && g.unfollowed_request == g.tip
+                    && *previous_hash == g.tip
+                {
+                    g.diverged = None;
+                    g.unfollowed_request = None;
+                }
                 if g.diverged.is_none() && previous_hash.as_deref() != g.tip.as_deref() {
                     let record = PeerMismatch {
                         lnd: *lnd,
@@ -1377,6 +1394,9 @@ pub struct ScriptedDps {
     /// When set, `last_chk` answers from the peer's latest check instead of the `last_q` script
     /// (`answer_last_chk_from_peer`).  Peer-only; off by default.
     last_from_peer: std::sync::atomic::AtomicBool,
+    /// When set, a `last_chk` made BEFORE this stub's first `send_chk` is answered from the peer's
+    /// latest check (`answer_last_chk_before_send_from_peer`).  Peer-only; off by default.
+    last_before_send_from_peer: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedDps {
@@ -1400,6 +1420,7 @@ impl ScriptedDps {
             peer: None,
             document_id: None,
             last_from_peer: std::sync::atomic::AtomicBool::new(false),
+            last_before_send_from_peer: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1453,6 +1474,27 @@ impl ScriptedDps {
     /// and the recheck of a tip-guard block), which ask precisely "what is your latest check?".
     pub fn answer_last_chk_from_peer(&self) {
         self.last_from_peer.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer from the peer only the questions asked BEFORE this stub's first `send_chk` — what the
+    /// write path asks when it settles a lost code-request answer before an online document.  The
+    /// document's own questions after its send keep their scripted answers, and so does the hang
+    /// hook (it parks the document's own question, not this one).
+    pub fn answer_last_chk_before_send_from_peer(&self) {
+        self.last_before_send_from_peer
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The tax service's own answer to `lastChk`: its latest check, `NotFound` when it holds none.
+    fn latest_check_of(peer: &PeerLedger) -> Result<CheckAck, DpsError> {
+        match peer.latest_check() {
+            Some(LatestCheck { id, data_sign }) => Ok(CheckAck {
+                id,
+                id_sign: Vec::new(),
+                data_sign,
+            }),
+            None => Err(DpsError::NotFound),
+        }
     }
 
     pub fn push_send(&self, r: Result<CheckAck, DpsError>) {
@@ -1612,6 +1654,17 @@ impl DpsChannel for ScriptedDps {
             .lock()
             .unwrap()
             .push(DpsCall::LastChk(fn_sign.clone()));
+        if self.last_before_send_from_peer.load(Ordering::SeqCst) {
+            let sent = self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, DpsCall::SendChk(_)));
+            if let (false, Some(peer)) = (sent, &self.peer) {
+                return Self::latest_check_of(peer);
+            }
+        }
         let block = self.last_block.lock().unwrap().take();
         if let Some(block) = block {
             if let Some(reached) = self.last_reached.lock().unwrap().take() {
@@ -1621,14 +1674,7 @@ impl DpsChannel for ScriptedDps {
         }
         if self.last_from_peer.load(Ordering::SeqCst) {
             if let Some(peer) = &self.peer {
-                return match peer.latest_check() {
-                    Some(LatestCheck { id, data_sign }) => Ok(CheckAck {
-                        id,
-                        id_sign: Vec::new(),
-                        data_sign,
-                    }),
-                    None => Err(DpsError::NotFound),
-                };
+                return Self::latest_check_of(peer);
             }
         }
         let popped = self.last_q.lock().unwrap().pop_front();

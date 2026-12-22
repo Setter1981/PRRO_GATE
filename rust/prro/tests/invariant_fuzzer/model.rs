@@ -323,8 +323,19 @@ pub struct RefModel {
 
     /// 2026-12-21 — an `AmbiguousUnasked` code request whose answer was lost and whose question
     /// got no answer either: production's OUTSTANDING ambiguity
-    /// (`offline_code_replenish::outstanding_ambiguity`), which the next replenish settles first.
+    /// (`offline_code_replenish::outstanding_ambiguity`), which the next replenish — or, since
+    /// 2026-12-22, the next ONLINE document — settles first.
     pub pending_t112: Option<PendingT112>,
+
+    /// 2026-12-22 — the request's symbol the LAST op settled before its online document
+    /// (production's `CLEARED` row with the trigger `before_document`); `None`: it settled
+    /// nothing. The harness holds the real rows to it.
+    pub settled_before_document: Option<[u8; 32]>,
+
+    /// Does `node_state.current_shift_id` name a shift? A reality-synced PRECONDITION
+    /// (`fence_active`'s pattern): the Z's dispatch refuses a register without one before the
+    /// write path's staged lane, so before the step that settles a lost code-request answer.
+    pub current_shift_known: bool,
 
     /// CS-3 S7-2 — is the FN's **active-reservation fence** raised?  This is a STRICTLY WIDER
     /// predicate than `held_reservation.is_some()` and the two must not be conflated:
@@ -737,6 +748,8 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -774,6 +787,8 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -813,6 +828,8 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -850,6 +867,8 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -1049,10 +1068,14 @@ impl RefModel {
         // PRRO_GATE-91b — a request past a time limit is refused row-less before anything is
         // minted (`inline::enforce_time_budgets`, in the pre-mint lane after the close reserve).
         self.time.refusal = None;
+        self.settled_before_document = None;
         if let Some(doc) = self.time_judged_doc(op) {
             if self.judge_time(doc).is_some() {
                 return ExpectedOutcome::NoMutation;
             }
+        }
+        if self.reaches_the_document_step(op) {
+            self.settle_before_online_document();
         }
         match op {
             // The clock moves; nothing reaches the gateway.
@@ -1196,7 +1219,11 @@ impl RefModel {
                 self.shift_state = ShiftState::Closed;
                 // The time gate runs before the shift guard: judged on the closed shift (its
                 // SHIFT_OPEN still anchors `node_state.current_shift_id`).
-                self.judge_time(DocType::Sell);
+                if self.judge_time(DocType::Sell).is_none() {
+                    // The shift guard is the acquire's: past the time gate the sale still meets
+                    // the step that settles a lost code-request answer.
+                    self.settle_before_online_document();
+                }
                 ExpectedOutcome::NoMutation
             }
             // A true replay (re-runs an already-DONE row) — no fiscal mutation.
@@ -1604,7 +1631,11 @@ impl RefModel {
         // moved; else the request was processed → the seed advances to it (no codes), then the
         // leaf plays on that seed.
         if let Some(pending) = self.pending_t112 {
-            if self.newest_accepted_lnd() > pending.accepted_lnd {
+            if self.newest_accepted_lnd() > pending.accepted_lnd
+                || self.seed == Some(pending.request)
+            {
+                // Lifted by an accepted document, or the seed already is the request's hash
+                // (`already_there`): over, nothing moves.
                 self.pending_t112 = None;
             } else if self.seed != pending.built_on || !pending.peer_latest_is_request {
                 return ExpectedOutcome::Replenish { granted: false };
@@ -1685,6 +1716,74 @@ impl RefModel {
         }
     }
 
+    /// 2026-12-22 — does `op`'s request, the time gate passed, reach the write path's step that
+    /// settles a lost code-request answer before an online document (`inline::run_staged`: after
+    /// the pre-mint gates, before `stage_acquire`)? The guards of the acquire (the shift, the
+    /// drawer, a sibling, a replay) come after it; what comes before it is the interpreter's own
+    /// refusal of an op off its lane, the conversion's, and the Z's dispatch.
+    /// `SellWithClosedShift` forces its state first and settles in its own arm.
+    fn reaches_the_document_step(&self, op: &Op) -> bool {
+        match op {
+            Op::OnlineSell(_)
+            | Op::OfflineSell
+            | Op::OnlineReturn(_)
+            | Op::OfflineReturn
+            | Op::OnlineServiceIn(_)
+            | Op::OnlineServiceOut(_)
+            | Op::OnlineEpz(_)
+            | Op::OnlineShiftOpen(_)
+            | Op::L5Probe(L5Kind::Valid) => true,
+            Op::PaidSell(_) | Op::PaidReturn(_) => {
+                paid_refusal(op, self.drawer_as_read()).is_none()
+            }
+            Op::OnlineZReport(_) => self.z_dispatch_passes(),
+            Op::DuplicateIdemKey => match self.time.replay_doc {
+                Some(DocType::ZReport | DocType::ShiftClose) => self.z_dispatch_passes(),
+                Some(_) => true,
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Does the Z's dispatch let a Z through to the staged lane (`inline::run_z_dispatch`): a
+    /// shift to close, not in manual reconciliation (a senior's Z releases it — `ZBy`'s own), and
+    /// quiescent?
+    fn z_dispatch_passes(&self) -> bool {
+        self.current_shift_known
+            && self.shift_state != ShiftState::RequiresManualReconciliation
+            && !self.has_z_quiescence_blocker()
+    }
+
+    /// 2026-12-22 — production's `offline_code_replenish::settle_before_document`: an outstanding
+    /// ambiguity of a register trading ONLINE is settled before the document is signed. Lifted by
+    /// a document accepted since → nothing written; an undelivered offline backlog or a delivery
+    /// in flight → not asked; the seed already the request's → over, nothing moves; the peer's
+    /// latest check is the request → the seed advances to it; anything else → still outstanding.
+    /// (`not_processed` needs the gap to pass, which no run lives long enough for.) The document
+    /// goes on whatever happened here.
+    fn settle_before_online_document(&mut self) {
+        let Some(pending) = self.pending_t112 else {
+            return;
+        };
+        if self.mode != NodeMode::Online {
+            return;
+        }
+        if self.newest_accepted_lnd() > pending.accepted_lnd {
+            self.pending_t112 = None;
+            return;
+        }
+        if self.undrained_offline_backlog() || self.fence_active {
+            return;
+        }
+        let already_there = self.seed == Some(pending.request);
+        if already_there || (self.seed == pending.built_on && pending.peer_latest_is_request) {
+            self.seed = Some(pending.request);
+            self.pending_t112 = None;
+            self.settled_before_document = Some(pending.request);
+        }
+    }
+
     /// The newest document the tax service has accepted (`SENT` … `ACK`) — production's
     /// `offline_code_replenish::newest_accepted_lnd`, over the model's own documents.
     fn newest_accepted_lnd(&self) -> Option<i64> {
@@ -1737,6 +1836,7 @@ impl RefModel {
     pub fn predict_crash_completed_sell(&mut self) -> ExpectedOutcome {
         // PRRO_GATE-91b — the completed sell passed the time gate first.
         self.time.refusal = None;
+        self.settled_before_document = None;
         if self.judge_time(DocType::Sell).is_some() {
             return ExpectedOutcome::NoMutation;
         }

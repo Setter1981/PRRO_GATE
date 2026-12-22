@@ -571,7 +571,8 @@ impl FuzzCtx {
             self.clock.as_ref(),
             self.limits.toggles,
         )
-        .with_lifted_limits(self.limits.lifted);
+        .with_lifted_limits(self.limits.lifted)
+        .with_unsettled_codes(self.app.unsettled_codes());
         match self.register_keys.as_ref().and_then(|r| r.get(&self.fn_id)) {
             Some(keys) => gate.with_register_keys(keys),
             None => gate,
@@ -1004,10 +1005,67 @@ impl FuzzCtx {
         self.last_calls.load(Ordering::SeqCst)
     }
 
-    fn new_dps(&self) -> ScriptedDps {
+    /// The tax service with every answer from the script: for the ops that ask about documents
+    /// already sent (the drain, the convergence tick).
+    fn script_only_dps(&self) -> ScriptedDps {
         ScriptedDps::new(Arc::clone(&self.send_calls), Arc::clone(&self.last_calls))
             .with_peer(Arc::clone(&self.peer))
             .with_document_id(SERVER_FISCAL_NO)
+    }
+
+    /// The tax service for every other op. A register marked with an unsettled lost code-request
+    /// answer asks `lastChk` BEFORE an online document: that question is answered from the
+    /// simulated service's own ledger, the document's own questions from the script. For an
+    /// unmarked register the two are the same.
+    fn new_dps(&self) -> ScriptedDps {
+        let dps = self.script_only_dps();
+        if self.unsettled_codes().is_set(&self.fn_id) {
+            dps.answer_last_chk_before_send_from_peer();
+        }
+        dps
+    }
+
+    /// The process' marks of registers with a lost code-request answer still to be settled.
+    pub fn unsettled_codes(&self) -> &prro::runtime::fn_gate::UnsettledCodesMarks {
+        self.app.unsettled_codes()
+    }
+
+    /// How many lost code-request answers this register settled before an online document.
+    pub async fn codes_settled_before_a_document(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE entity_type = 'node_state' AND entity_id = ? \
+               AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' \
+               AND json_extract(event_payload_json, '$.trigger') = 'before_document'",
+        )
+        .bind(self.fn_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The seed the newest settling of a lost code-request answer advanced to (its witness).
+    pub async fn newest_confirmed_late_seed(&self) -> Option<Vec<u8>> {
+        sqlx::query_scalar(
+            "SELECT new_seed FROM chain_seed_transitions \
+             WHERE fiscal_number = ? AND source = 'T112_CONFIRMED_LATE' \
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(self.fn_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Does `node_state.current_shift_id` name a shift?
+    pub async fn current_shift_known(&self) -> bool {
+        sqlx::query_scalar(
+            "SELECT current_shift_id IS NOT NULL FROM node_state WHERE fiscal_number = ?",
+        )
+        .bind(self.fn_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 
     // ─── Peer-tip axis phase A: the harness surface ─────────────────────
@@ -3657,7 +3715,9 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
                 ReplenishLeaf::Ambiguous if lost => {}
                 // Processed, the question unanswered: the server's chain re-based onto the real
                 // request (production can settle it later only against that real hash), ours did
-                // not — the former `Ambiguous`.
+                // not — the former `Ambiguous`. The next online document settles it first
+                // (2026-12-22): the peer drops the divergence when that document chains onto the
+                // request (`observe_send`).
                 ReplenishLeaf::AmbiguousUnasked if lost && dps_processed_it => {
                     let request = server
                         .request_hash
@@ -3968,7 +4028,7 @@ async fn offline_z_report(ctx: &mut FuzzCtx) -> RealOutcome {
 /// (Offline → GoingOnline via `status_rro`) THEN `backlog_drain::drain`
 /// (GoingOnline → Online, draining the backlog).  NOT a setter.
 async fn go_online(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
-    let dps = ctx.new_dps();
+    let dps = ctx.script_only_dps();
     dps.push_status(Ok(online_status())); // probe sees DPS online → flip
     let backlog = ctx.full_drain_cohort_count().await; // M1: full cohort, not OLA-only
     load_drain_script(&dps, script, backlog); // one send/last per cohort doc
@@ -3999,7 +4059,7 @@ async fn go_online(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
 /// `Drain` → `backlog_drain::drain` (requires GoingOnline; otherwise a logged
 /// no-op with `backlog_size_before = 0`).
 async fn drain_op(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
-    let dps = ctx.new_dps();
+    let dps = ctx.script_only_dps();
     let backlog = ctx.full_drain_cohort_count().await; // M1: full cohort, not OLA-only
     load_drain_script(&dps, script, backlog); // one send/last per cohort doc
     let guard = drain_test_guard();
@@ -4031,7 +4091,7 @@ pub async fn settle_drain_tick(ctx: &mut FuzzCtx) -> RealOutcome {
         Some(sid) => ctx.drain_cohort_len(sid).await,
         None => 0,
     };
-    let dps = ctx.new_dps();
+    let dps = ctx.script_only_dps();
     // B10: `+ 1` for the drain-time DocType=10 END (minted DURING the drain, not
     // in `cohort`) so its wire submit lands ACK and the drain can FINALIZE.
     for _ in 0..cohort + 1 {
@@ -4064,7 +4124,7 @@ pub async fn run_convergence_tick_with(
     ctx: &FuzzCtx,
     last_responses: &[WireResponse],
 ) -> anyhow::Result<online_convergence::TickSummary> {
-    let dps = ctx.new_dps();
+    let dps = ctx.script_only_dps();
     for wr in last_responses {
         dps.push_last(wire_to_result(*wr));
     }
