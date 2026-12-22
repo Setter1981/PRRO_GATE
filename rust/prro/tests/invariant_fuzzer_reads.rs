@@ -276,6 +276,35 @@ async fn how_long_a_finding_over_a_drained_document_lasts() {
             say(&lane, &format!("{about} a sale, the link down"), Some(&a)).await;
         }
     }
+    // The block a start puts on it, lifted by a start told something late: the register on its way
+    // online, the document in manual reconciliation in its open session.
+    for (what, call) in [("BEGIN", 3), ("sale", 5)] {
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.drop_at(call, true);
+        lane.ticks(1).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+        lane.reboot().await;
+        lane.reboot().await;
+        say(&lane, &format!("the {what}, two starts"), None).await;
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 5);
+        lane.reboot().await;
+        lane.link.clear_read_faults();
+        say(&lane, &format!("the {what}, a third, told late"), None).await;
+        let from: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(audit_id), 0) FROM audit_log")
+            .fetch_one(lane.db())
+            .await
+            .unwrap();
+        lane.ticks(3).await;
+        for row in held_rows(&lane, from).await {
+            eprintln!("TRACE LASTS     {row}");
+        }
+        lane.ticks(87).await;
+        let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+        say(&lane, &format!("the {what}, ninety rounds, a sale"), Some(&a)).await;
+    }
 }
 
 /// "No document" in the shape production's client gives (OK, an empty id) and in the shape the test
