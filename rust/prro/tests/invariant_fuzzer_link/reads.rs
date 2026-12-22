@@ -1226,7 +1226,8 @@ impl Case {
         let Ans::Refused(code) = ans else {
             return false;
         };
-        if lane::replay_refused_by_cash_floor(q.command, ans) {
+        // A recorded request is answered before the cash floor: no finding admits its refusal.
+        if code.starts_with("CASH_INSUFFICIENT") {
             return false;
         }
         // Answered done, and a finding sent its document to manual reconciliation since.

@@ -44,9 +44,8 @@
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
 //! the lane's findings, each masked under the narrowest condition that holds where it was seen
-//! (so the same defect elsewhere is still caught): FINDING-4 (the replay of an issued return /
-//! service cash-out / cash advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5
-//! part: a session END with no answer stops the register for a person),
+//! (so the same defect elsewhere is still caught): FINDING-5 (G2's P5 part: a session END with no
+//! answer stops the register for a person),
 //! FINDING-6 (an online document's hold whose three resends were lost stays stopped: «Передати ще
 //! раз» is for drain holds only), FINDING-7 (an older shift's unconfirmed Z sends the open shift to
 //! manual reconciliation). The masked findings are counted and printed at the end of each test with
@@ -414,20 +413,6 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    production resolves it)",
         still_demanded: "P1, P2, P3, P6; P5 for every other register",
     },
-    Gap {
-        id: "FINDING-4",
-        decision: "none — a defect: the replay of a RETURN / SERVICE_OUT / cash advance that WAS \
-                   issued is refused by the pre-inbox cash floor (runtime/ingress/convert.rs, \
-                   the INV-21 guards, ConvertError::CashInsufficient) when the drawer has moved \
-                   since (seen: no shift open any more), instead of being answered from the \
-                   ledger with the document it made",
-        condition:
-            "a replay of a request of command RETURN / SERVICE_OUT / CASH_ADVANCE_EPZ whose \
-                    own document is issued (answered done, or not answered and issued since), \
-                    answered CASH_INSUFFICIENT or CASH_INSUFFICIENT_IN_LEASE",
-        admitted: "P3 for that replay only (the witness keeps what it had)",
-        still_demanded: "everything else; P2's end holds the document at the server once",
-    },
     // Hides the open shift sent to manual reconciliation over an older shift's Z; removed by the
     // fix (the reproduction: `a_flapping_link_over_an_old_z_leaves_the_open_shift_alone`).
     Gap {
@@ -451,13 +436,6 @@ const SUPERSEDED_BOUND_ROWS: [&str; 2] = [
     "CONVERGE_SUPERSEDED_SHIFT_BOUND_CAS",
     "CONVERGE_SUPERSEDED_SHIFT_BOUND_ESCALATE_MANUAL",
 ];
-
-/// FINDING-4's exact condition: a replay of a request that was answered done, its command one the
-/// pre-inbox cash floor guards, answered by that floor's refusal.
-pub fn replay_refused_by_cash_floor(command: &str, answer: &Ans) -> bool {
-    matches!(command, "RETURN" | "SERVICE_OUT" | "CASH_ADVANCE_EPZ")
-        && matches!(answer, Ans::Refused(code) if code == "CASH_INSUFFICIENT" || code == "CASH_INSUFFICIENT_IN_LEASE")
-}
 
 /// The register's unresolved reservation and its document.
 #[derive(Debug, Clone)]
@@ -1213,29 +1191,7 @@ impl Case {
         if self.reads_admits_replay(idx, &ans).await {
             return;
         }
-        if let Some(finding) = self.p3_answer_is_the_truth(idx, Some(&ans)).await {
-            self.findings.insert(finding);
-            self.note(format!(
-                "{finding}: the replay of r{reg} {command} answered {ans:?}"
-            ));
-            // FINDING-4 masks the replay's answer, not the truth: the request's document is
-            // issued, and P2's end holds it at the server once.
-            if !matches!(before, Ans::Done { .. }) {
-                let fn_id = self.lane.registers[reg].fn_id.clone();
-                let idem = self.w.reqs[idx].idem.clone();
-                if let Some((doc, _, _)) = documents_of(self.lane.db(), &fn_id, &idem)
-                    .await
-                    .into_iter()
-                    .find(|d| d.2)
-                {
-                    self.w.reqs[idx].ans = Ans::Done {
-                        doc,
-                        offline: false,
-                    };
-                }
-            }
-            return;
-        }
+        self.p3_answer_is_the_truth(idx, Some(&ans)).await;
         let new = match (&before, &ans) {
             (_, Ans::NoAnswer) => before.clone(),
             (Ans::Done { .. }, _) => before.clone(),
@@ -1464,13 +1420,8 @@ impl Case {
     }
 
     /// P3 — an answer is the truth. `replayed`: the answer of a replay of request `idx` (`None`:
-    /// its first answer, already recorded). `Some(finding)`: a FINDING row's exact condition
-    /// held and masked what would have failed.
-    async fn p3_answer_is_the_truth(
-        &self,
-        idx: usize,
-        replayed: Option<&Ans>,
-    ) -> Option<&'static str> {
+    /// its first answer, already recorded).
+    async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) {
         let req = &self.w.reqs[idx];
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
@@ -1484,12 +1435,6 @@ impl Case {
         let now = replayed.unwrap_or(&req.ans);
         if let Ans::Refused(code) = now {
             if replayed.is_none() || !matches!(req.ans, Ans::Done { .. }) {
-                if !issued.is_empty()
-                    && replayed.is_some()
-                    && replay_refused_by_cash_floor(req.command, now)
-                {
-                    return Some("FINDING-4");
-                }
                 if !issued.is_empty() {
                     self.fail(
                         "P3 (an answer is the truth)",
@@ -1519,9 +1464,6 @@ impl Case {
             match new {
                 Ans::Done { doc: again, .. } if again == doc => {}
                 Ans::NoAnswer => {}
-                other if replay_refused_by_cash_floor(req.command, other) => {
-                    return Some("FINDING-4");
-                }
                 other => self.fail(
                     "P3 (an answer is the truth)",
                     format!(
@@ -1543,7 +1485,6 @@ impl Case {
                 );
             }
         }
-        None
     }
 
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).
