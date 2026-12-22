@@ -43,7 +43,8 @@
 //! the design's ("not ABORTED, CANCELLED, REJECTED"). An answer `202` (in flight) is the witness's
 //! `NoAnswer`, as a death is.
 //!
-//! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition. The
+//! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition, and
+//! `PRRO_GATE-12fx`, a production behaviour the witness mirrors until it is fixed. The
 //! lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each test prints
 //! the reach counters and the settle's distribution.
 //!
@@ -378,7 +379,21 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
     },
+    Gap {
+        id: "PRRO_GATE-12fx",
+        decision: "today's production behaviour, to be fixed: the BEGIN gate \
+                   (inline::ensure_offline_session_begin) counts a SHIFT_OPEN over an open shift as \
+                   admissible, so the session's BEGIN is issued before the request is refused; this \
+                   row and its rule in witness_after_answer are REMOVED with the fix",
+        condition: "a fresh SHIFT_OPEN answered SHIFT_ALREADY_OPEN with the link not Up",
+        admitted: "P4: K rounds to sell again, as for any register with something in delivery",
+        still_demanded: "P4 from K rounds on; P5; P6",
+    },
 ];
+
+/// The line [`print_stats`] counts the cases of `PRRO_GATE-12fx` under (see [`KNOWN_GAPS`]).
+const BEGIN_OF_A_REFUSED_OPEN: &str =
+    "PRRO_GATE-12fx: a shift open refused SHIFT_ALREADY_OPEN with the link down left a BEGIN";
 
 /// The register's unresolved reservation and its document.
 #[derive(Debug, Clone)]
@@ -906,9 +921,9 @@ impl Case {
         let link_down = self.lane.link.state() != LinkState::Up;
         let r = &mut self.w.regs[reg];
         match ans {
-            // Refused over the shift already open, but with the link down the register went offline
-            // for it and its session's BEGIN was issued before the refusal: P4 gives it [`K`]
-            // rounds, as any register with something to deliver.
+            // PRRO_GATE-12fx (see [`KNOWN_GAPS`]): mirrors today's production behaviour — the BEGIN
+            // gate counts this request as admissible, so the session's BEGIN is issued before the
+            // refusal and is in delivery — and is REMOVED with the fix.
             Ans::Refused(code)
                 if fresh
                     && link_down
@@ -916,6 +931,7 @@ impl Case {
                     && code == "SHIFT_ALREADY_OPEN" =>
             {
                 r.in_delivery = true;
+                self.findings.insert(BEGIN_OF_A_REFUSED_OPEN);
             }
             Ans::Done { offline, .. } => {
                 match command {

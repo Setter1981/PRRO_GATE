@@ -181,6 +181,8 @@ async fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
     );
 }
 
+/// Pins TODAY's behaviour (PRRO_GATE-12fx): expected to change with its fix.
+///
 /// `harness_link_multi_fn` at 2400 cases: a shift open asked with the link down over a shift
 /// already open is refused, yet the register is offline by then and its session's BEGIN was issued
 /// before the refusal. The register has a document to deliver: a link that comes back and breaks at
@@ -230,6 +232,8 @@ async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
     clean(&lane, "selling again").await;
 }
 
+/// Pins TODAY's behaviour (PRRO_GATE-12fx): expected to change with its fix.
+///
 /// The same through the lane: its witness must know the BEGIN a refused shift open left.
 #[test]
 fn witness_a_refused_shift_open_leaves_something_in_delivery() {
