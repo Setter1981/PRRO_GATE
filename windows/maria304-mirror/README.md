@@ -179,7 +179,9 @@ sc start PrroMaria304Mirror
 |---|---|
 | Install | Everything after `--` is `run`'s arguments, checked exactly as `run` checks them: a set `run` refuses is refused with `run`'s own message and nothing is registered. The last argument is the spool **folder** (one; it need not be there yet), not files. `--follow` is implied. Relative paths (`--state`, `--journal`, `--heartbeat-dir`, the spool folder, `--log-dir`) are made full first: a service starts in the Windows system folder. Cyrillic and spaces in the arguments are kept as given. The service runs as LocalSystem, starts with Windows, and after a crash is started again in 60 s, 60 s, then 300 s (the count starts over after a day without one). It is registered, not started: `sc start NAME`. A name already installed is refused. The command line it is started with is `maria304-mirror.exe service run --name NAME --log-dir DIR -- <run's arguments>` (`sc qc NAME` shows it — the cashiers of `--cashier-map` included). |
 | Log | What `run` prints — a line per pass that did something, the reason a pass failed — goes to `DIR\maria304-mirror-service-YYYY-MM-DD.log`, each line after its time (UTC; the file's day is the UTC day). `DIR` is `--log-dir`, by default the folder `logs` beside the journal. The newest 30 of these files are kept; other files are never touched. No receipt content, no cashier. A line that cannot be written is lost; it never stops the mirror. |
-| Gateway down | A pass that fails for a reason that can pass by itself — the gateway not reached, starting or being updated, not saying the register's mode (not set up yet), the spool folder not there yet, a file held by another program — does **not** end the service: the reason goes to the log and the heartbeat, and 20 s later the pass starts again from the operation it stopped at, under the same key. |
+| Gateway down | A pass that fails for a reason that can pass by itself — the gateway not reached, starting or being updated, not saying the register's mode (not set up yet), a file held by another program — does **not** end the service: the reason goes to the log and the heartbeat, and 20 s later the pass starts again from the operation it stopped at, under the same key. |
+| Spool folder missing | Or unreadable: tried again every 20 s with a line in the log; the service does not stop. |
+| When the mode is asked | Before the first command to a register, not at the start: a register that is not a test one stops the service at the first operation recorded, with nothing sent to it. |
 | `--from-now` | Done at the first pass that can read the spool folder and write the state file; at every later start the state file is there and the option has no effect. |
 | What waiting would not mend | A register its gateway says is not a test one (another `fiscal_mode`, or HTTP 403: the address is another register's), a damaged state file, arguments `run` refuses (another version of the program, a hand-edited command line), a heartbeat folder that cannot be made: one line in the log, and the service stops with exit code 2 (`sc query NAME`: `SERVICE_EXIT_CODE : 2`). It is not started again by itself: somebody has to look. |
 | Stop | `sc stop NAME` (or the Services list, or the machine shutting down): no further request is sent; the answer to the one in progress is waited for up to 20 s, and its operation journalled and saved; every wait (for a gateway being updated, between tries, after a failure) ends at once. A request not answered in those 20 s is left: its operation is not done, and the next start sends it again under the same key — the gateway replays what it did. The service manager is told 30 s. The heartbeat's last write says `stopped: 1`. |
@@ -265,7 +267,18 @@ mutations of the code each turned a test red. The Windows build (`x86_64-pc-wind
 old-Windows `i686-win7-windows-gnu` one) compiles; it has not run on Windows (`ver`, the rename
 over a file the gateway reads).
 
+Service (2026-12-22, Linux, on the build server): the command line and its round trip through the
+command line Windows keeps (Cyrillic, spaces, quotes, backslashes), the day's log, and the loop
+the service runs against a stand-in gateway — a stop during a request, during a request never
+answered, during the gateway's "come back" and during the pause after a failure; a gateway not
+reached and a spool folder not there yet tried again; a register that is not a test one and a
+damaged state file ending it with exit code 2; `--from-now` across a restart. Every test of the
+loop has a limit of its own (5 s, the whole service 10 s) and fails at it.
+
 **Not verified** — has never run:
+
+- the service under a real service manager (install, start, stop, restart after a crash,
+  uninstall): `src/service_windows.rs` is compiled for Windows only and no test here runs it;
 
 - `run` over a real Maria-304 recording. The first one (December 2026) gave counts and shapes
   only — the tax key, the four-digit codes and the second `NULL` follow it; every frame in the
