@@ -1007,6 +1007,137 @@ fn translate_shows_what_would_be_sent_and_why_not() {
     );
 }
 
+// ── Commands the site has not sent yet (frames from the format, no recording) ───────────
+
+impl Tap {
+    /// A one-line sale at 25.00 with `inside` sent between the line and the close; the receipt
+    /// comes to `sum`, paid `cash` in cash. Its close is client frame `4 + inside.len()` after a
+    /// fresh login.
+    fn sale_with(&mut self, check: u64, inside: &[&str], sum: u64, cash: u64) {
+        self.call("PREP1", &ok());
+        self.call(&format!("FICD{}", line("Хліб", 2500, 1)), &ok());
+        for text in inside {
+            self.call(text, &ok());
+        }
+        self.call(
+            &format!("COMP{}", comp(sum, 0, cash)),
+            &close_answer(check, sum, 0),
+        );
+    }
+}
+
+#[test]
+fn an_adjusted_receipt_matches_and_its_journal_names_the_kinds_only() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale_with(
+        17,
+        &["mSRT000000500А0Сертифікат 12", "BONS00000010000Подарунок"],
+        2100,
+        2100,
+    );
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(counts.matched, 1, "{counts:?}");
+    let payload = &gateway.posted[0]["payload"];
+    assert_eq!(
+        payload["goods"][0]["discount"],
+        json!({"direction": "DISCOUNT", "name": "Сертифікат 12", "amount_kopecks": 500})
+    );
+    assert_eq!(
+        payload["discount"],
+        json!({"direction": "MARKUP", "name": "Подарунок", "amount_kopecks": 100})
+    );
+    let journal = stand.journal();
+    assert_eq!(
+        journal[0]["notes"],
+        json!(["the receipt had adjustments on the device: \
+                mSRT (gift certificate, on tax letters А), BONS (bonuses)"])
+    );
+}
+
+/// What is printed, shown or asked neither opens a receipt nor becomes a part of one; what was
+/// printed inside one is named in its notes.
+#[test]
+fn non_fiscal_commands_inside_and_outside_a_receipt_change_nothing_of_it() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1); // 0, 1
+    for text in ["GRBGНапої", "PCOD0000", "GCSZ01", "PZKR", "ZSTA", "FEED3"] {
+        tap.call(text, &ok()); // 2..=7
+    }
+    tap.sale_with(17, &["PCOD0000", "TEXT110Дякуємо", "CFOP001"], 2500, 2500); // 8..=13
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.keys(), [key(1, 13)]);
+    assert_eq!((counts.matched, counts.ignored), (1, 11), "{counts:?}");
+    assert!(counts.not_mirrored.is_empty(), "{counts:?}");
+    assert_eq!(
+        stand.journal()[0]["notes"],
+        json!(["no part of what is sent (nothing fiscal in them): PCOD, TEXT"])
+    );
+}
+
+/// The gateway has no field for a cash rounding: equal totals are then not a match.
+#[test]
+fn cash_the_device_may_have_rounded_is_unverified_not_a_match() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale_with(1, &[], 2500, 2505); // before anything allowed it: change
+    tap.call("PZKR050", &ok());
+    tap.sale_with(2, &["SZKR1"], 2500, 2505); // allowed inside the receipt: at most 0.50
+    tap.sale_with(3, &[], 2500, 2551); // change
+    tap.sale_with(4, &[], 2500, 2500); // to the kopeck
+    tap.call("PZKR", &["PZKR005".to_owned(), "READY".to_owned()]); // asked: 0.05
+    tap.sale_with(5, &[], 2500, 2506); // change
+    tap.sale_with(6, &[], 2500, 2495); // short by a rounding: the gateway cannot take it
+    tap.call("SZKR0", &refused("SOFTCHECK")); // still allowed
+    tap.sale_with(7, &[], 2500, 2505);
+    tap.call("SZKR0", &ok());
+    tap.sale_with(8, &[], 2500, 2505); // change again
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    let journal = stand.journal();
+    let receipts: Vec<(&Value, &Value)> = journal
+        .iter()
+        .filter(|line| line["op"] == json!("receipt"))
+        .map(|line| (&line["result"], &line["code"]))
+        .collect();
+    let (matched, none) = (json!("match"), Value::Null);
+    let (unverified, not_mirrored) = (json!("unverified"), json!("not_mirrored"));
+    let rounded = json!("CASH_ROUNDED");
+    assert_eq!(
+        receipts,
+        [
+            (&matched, &none),
+            (&unverified, &rounded),
+            (&matched, &none),
+            (&matched, &none),
+            (&matched, &none),
+            (&not_mirrored, &rounded),
+            (&unverified, &rounded),
+            (&matched, &none),
+        ]
+    );
+    assert_eq!((counts.matched, counts.unverified), (5, 2), "{counts:?}");
+    // The setting itself is said to have no place on the gateway.
+    assert_eq!(counts.not_mirrored.get("CASH_ROUNDING"), Some(&2));
+    // `translate` follows the same settings.
+    let translated = run::translate(&files, &config()).expect("translates");
+    assert_eq!(
+        translated.summary.get("not_mirrored:CASH_ROUNDED"),
+        Some(&1)
+    );
+}
+
 // ── As the first real recording has it (frames invented, shapes real) ───────────────────
 
 impl Tap {

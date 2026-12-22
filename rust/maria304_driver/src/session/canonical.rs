@@ -28,17 +28,21 @@
 //! | `NREP` | `Z_REPORT` |
 //! | `ZREP` | `X_REPORT` |
 //! | `FIRN`, `IREN`, `FIRP`, `IREP` | not mirrored, `PERIOD_REPORT` |
+//! | `PRAV`, `AVLS`, `CAVL`, `PRBA` | not mirrored, `ADVANCE_RECEIPT_NOT_SUPPORTED` |
+//! | `PPRE`, `PSPR`, `PRPR`, `PSUM` | not mirrored, `TRANSFER_RECEIPT_NOT_SUPPORTED` |
 //! | `NALG`, `NNAM` | not mirrored, `DEVICE_TAX_PROGRAMMING` |
-//! | `SZKR`, `PZKR` | not mirrored, `CASH_ROUNDING` |
+//! | `SZKR`, `PZKR` with a number | not mirrored, `CASH_ROUNDING`; what they allow is followed by [`CashRounding`] |
 //! | a receipt frame on its own | not mirrored, `RECEIPT_FRAME_ALONE` |
 //! | an opcode this crate does not know | not mirrored, `UNKNOWN_OPCODE` |
-//! | session, queries, display, drawer, cutter, text documents, article and discount reports, settlement polling, device setup ([`IGNORED`]) | ignored |
+//! | printing, display, drawer, cutter, queries, settlement, the login, device setup ([`opcodes::ignored`]) | ignored |
+//!
+//! Every name and its class: [`opcodes::TABLE`].
 //!
 //! # A receipt
 //!
 //! | Maria | gateway |
 //! |---|---|
-//! | line name without its `digits#` prefix | `goods[].name` |
+//! | line name without its `digits#` prefix, then a space and the line's `FINF` text; at most [`LINE_NAME_MAX`] characters | `goods[].name` |
 //! | the `digits#` prefix of the name (4, 6, 8 or 10 digits) | `goods[].uktzed` |
 //! | quantity (pieces, or thousandths when divisible; `0` = one) | `goods[].quantity_milli` |
 //! | price | `goods[].price_kopecks` |
@@ -47,24 +51,61 @@
 //! | the line's own discount / markup | `goods[].discount` |
 //! | `TGCD` | `goods[].barcode` |
 //! | `ACLD` stamps | `goods[].excise_stamps` |
-//! | one `mDIS` without tax letters | `discount` (the gateway spreads it over the lines) |
+//! | receipt adjustments without tax letters, netted into one | `discount` (the gateway spreads it over the lines) |
+//! | a receipt adjustment with tax letters | `goods[].discount` of the lines with that tax key |
 //! | `COMP` / `comp` payments, form by form | `payments[]` through [`Maps::payment`] |
 //! | `PSDt` slip of a form | that payment's `acquirer_slip` |
 //! | declared sale / return total | `totals.sale_kopecks` / `totals.return_kopecks` |
 //! | `PREP` body | `department` |
+//!
+//! A line of article mode 0 (`FISC` / `BFIS`) gives the same request as the
+//! same line of mode 2 (`FICD` / `BFCD`).  On the wire it differs in the
+//! article code (four characters, at most 35 999), the quantity (five digits)
+//! and the taxes: one slot per group with the kind and the RATE.  The kind is
+//! checked (only a tax inside the price is translated); the rate is not — what
+//! rate the gateway's group has is not known here.
+//!
+//! # Receipt adjustments
+//!
+//! All eleven commands go by one rule.  The names that begin with `m`, and
+//! `BAAR`, take their sum off the receipt; the others add it.  The device puts
+//! the signed sum into the receipt's total and into the turnover of the tax
+//! letters given with it:
+//!
+//! - no letters: every such adjustment of the receipt is netted into one
+//!   receipt `discount` (or markup); a net of nothing sends none;
+//! - letters: the sum is put on the lines whose [`tax_key`] is those letters,
+//!   in proportion to what each line comes to (its own discount taken into
+//!   account), by the largest remainder — the kopecks add up exactly, the
+//!   earlier line wins a tie.  A line's own discount is netted with it.
+//!
+//! The name sent is the first one's: its description, or a fixed word for its
+//! kind.  A note says which adjustments the receipt had.
+//!
+//! # Cash rounding
+//!
+//! The request has no field for a rounding.  While the device was allowed to
+//! round the cash ([`CashRounding`], [`receipt_rounded`]), cash above the total
+//! by no more than the largest rounding is sent as it is — the gateway takes
+//! the difference for change — and marked [`Mirrored::cash_rounded`]; cash
+//! below it, or any such difference on a return, is refused (`CASH_ROUNDED`):
+//! the gateway would take it for an underpayment.
+//!
+//! # Refused, not carried
 //!
 //! Refused (a [`RefusalReason`]): a cancelled or unclosed receipt; sale and
 //! return lines, or a return reference on a sale, in one receipt; a line sum
 //! that is not quantity × price; a tax added on top of the price; tax letters
 //! outside `А`…`З` or not in the map; an `NLPR` that does not order exactly the
 //! line's two taxes; a total, or payments, that do not add up; a payment form not in the map; a
-//! slip with no payment of its form; any receipt adjustment other than one
-//! `mDIS` without tax letters; a modifier that reaches no line; any frame of
-//! the receipt that has no place here (`ARFI`, `ARBF`, `PCOD`, `GCPR`, `CVAL`,
-//! `SZKR`, unknown opcodes).  Not carried, said in [`Mirrored::notes`]:
-//! `FINF` long names, `FOPL` extended payment ids, the close's RRN, text after
-//! a slip's known fields.  Goods groups (`GRBG` / `GREN`) carry no amount and
-//! are dropped.
+//! slip with no payment of its form; an adjustment whose tax letters no line
+//! has, or that takes off more than those lines come to; a modifier that
+//! reaches no line; what the gateway has no document for (programmed articles,
+//! advance and transfer receipts), each with its code; any other frame that
+//! has no place here (`CVAL`, unknown opcodes).  Not carried, said in
+//! [`Mirrored::notes`]: `FOPL` extended payment ids, the close's RRN, text
+//! after a slip's known fields, and the frames of no fiscal meaning (goods
+//! groups, free text, barcodes, `SZKR` …) by their names.
 
 use std::collections::BTreeMap;
 
@@ -73,25 +114,14 @@ use crate::bridge::dto::{
     FiscalLine, PaymentKind, RawFrame, ReceiptDirection, ReceiptPayload, Totals,
 };
 use crate::protocol::commands::Command;
+use crate::session::opcodes::{self, Class};
 use crate::session::receipt::{
     parse_receipt, AdjustmentKind, CardSlip, Close, Issue, Line, OtherFrame, ParseErrorKind,
-    Receipt, ReceiptAdjustment, TaxKind,
+    Receipt, ReceiptAdjustment, TaxKind, LINE_NAME_MAX,
 };
 
 /// `schema_version` of every request (the gateway accepts exactly this).
 pub const SCHEMA_VERSION: &str = "1.0";
-
-/// Opcodes the device answers that are never mirrored, in this order: the
-/// session (`CSIN` … `SVSL`), queries (`CONF` … `ARTD`), text documents
-/// (`DBEG` … `CTXT`), article and discount reports (`ARTZ`, `DIZV`), drawer,
-/// cutter, display and settlement polling (`KASS` … `TSES`), device setup
-/// (`ARMO` … `DSTR`).
-pub const IGNORED: [&str; 37] = [
-    "CSIN", "SYNC", "UPAS", "SVSL", "CONF", "CONf", "GETD", "GLCN", "CCAS", "CFIS", "CNAL", "ARTD",
-    "DBEG", "PRTX", "TEXT", "CTXT", "ARTZ", "DIZV", "KASS", "CUTR", "DISP", "DISp", "DIsp", "MDMD",
-    "TSES", "ARMO", "DEPT", "HEAD", "BOTM", "BOTm", "NPDI", "ZDNM", "CTIM", "STFL", "BLFI", "NCDC",
-    "DSTR",
-];
 
 // ── What the caller supplies ─────────────────────────────────────────────
 
@@ -207,6 +237,44 @@ impl Envelope<'_> {
     }
 }
 
+/// Whether the device may round the cash paid, and by how much: `SZKR1` /
+/// `SZKR0` allow and forbid it, `PZKR` + 3 digits is the largest rounding (the
+/// device answers a bare `PZKR` with the same text).  Both hold until changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CashRounding {
+    allowed: bool,
+    most: Option<u64>,
+}
+
+impl CashRounding {
+    /// The largest rounding `PZKR`'s three digits can say.  Taken when the
+    /// device was never told, nor asked, its own: a difference is then rather
+    /// taken for a rounding than missed.
+    const WIDEST: u64 = 999;
+
+    /// Follow a command the device accepted, or a data frame it answered;
+    /// anything but `SZKR` and `PZKR` changes nothing.
+    pub fn follow(&mut self, text: &str) {
+        match (opcodes::name_of(text), text.get(4..)) {
+            ("SZKR", Some("1")) => self.allowed = true,
+            ("SZKR", Some("0")) => self.allowed = false,
+            ("PZKR", Some(digits)) => {
+                if let Ok(most) = digits.trim().parse() {
+                    self.most = Some(most);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The largest rounding allowed, in kopecks; `None` while rounding is
+    /// forbidden.
+    #[must_use]
+    pub fn limit(self) -> Option<u64> {
+        self.allowed.then(|| self.most.unwrap_or(Self::WIDEST))
+    }
+}
+
 // ── What comes out ───────────────────────────────────────────────────────
 
 /// A request to send.
@@ -220,6 +288,10 @@ pub struct Mirrored {
     /// `NULL`, a zero receipt: it opens the device's shift only when none is
     /// open, so a gateway that answers "shift already open" agrees with it.
     pub zero_receipt: bool,
+    /// The cash is above the total by an amount the device may have rounded it
+    /// by ([`receipt_rounded`]): the gateway takes it for change, and equal
+    /// totals do not show that the two agree.
+    pub cash_rounded: bool,
 }
 
 /// What a command on its own becomes.
@@ -241,7 +313,8 @@ pub enum Translation {
     },
 }
 
-/// The part an opcode plays, for cutting a stream of commands into operations.
+/// The part an opcode plays, for cutting a stream of commands into operations:
+/// [`opcodes::Class`], as coarse as the cutting needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpcodeClass {
     /// `PREP`: opens a receipt.
@@ -254,8 +327,8 @@ pub enum OpcodeClass {
     ReceiptClose,
     /// `CANC`.
     ReceiptCancel,
-    /// A query, the display, a keep-alive or a text line: never mirrored and
-    /// harmless anywhere, also between the frames of an open receipt.
+    /// Of no fiscal meaning ([`opcodes::ignored`]): never mirrored and harmless
+    /// anywhere, also between the frames of an open receipt.
     Status,
     /// Anything else: a command on its own, see [`command`].
     Other,
@@ -264,17 +337,22 @@ pub enum OpcodeClass {
 /// The class of `opcode` (the first four characters of a frame).
 #[must_use]
 pub fn opcode_class(opcode: &str) -> OpcodeClass {
-    match opcode {
-        "PREP" => OpcodeClass::ReceiptOpen,
-        "BCHN" => OpcodeClass::ReturnReference,
-        "COMP" | "comp" => OpcodeClass::ReceiptClose,
-        "CANC" => OpcodeClass::ReceiptCancel,
-        "FICD" | "BFCD" | "FISC" | "BFIS" | "ARFI" | "ARBF" | "NLPR" | "ACLD" | "FINF" | "TGCD"
-        | "GRBG" | "GREN" | "PSDt" | "CSHG" | "FOPL" | "mDIS" | "SERT" | "mSRT" | "BONS"
-        | "mBNS" | "CLCR" | "mCLC" | "AVNS" | "mAVN" | "BAAR" | "BAAV" | "PCOD" | "GCPR"
-        | "CVAL" => OpcodeClass::ReceiptContent,
-        "CONF" | "CONf" | "GETD" | "GLCN" | "CCAS" | "CFIS" | "CNAL" | "ARTD" | "SYNC" | "DISP"
-        | "DISp" | "DIsp" | "MDMD" | "TSES" | "CTXT" | "TEXT" => OpcodeClass::Status,
+    let Some(group) = opcodes::find(opcode) else {
+        return OpcodeClass::Other;
+    };
+    match group.class {
+        Class::ReceiptOpen => OpcodeClass::ReceiptOpen,
+        Class::ReturnReference => OpcodeClass::ReturnReference,
+        Class::Close => OpcodeClass::ReceiptClose,
+        Class::Cancel => OpcodeClass::ReceiptCancel,
+        Class::Line | Class::LineAttribute | Class::Adjustment | Class::PaymentDetail => {
+            OpcodeClass::ReceiptContent
+        }
+        Class::NonFiscal | Class::Read | Class::Session | Class::Setup
+            if group.refused.is_none() =>
+        {
+            OpcodeClass::Status
+        }
         _ => OpcodeClass::Other,
     }
 }
@@ -394,15 +472,31 @@ pub enum RefusalReason {
     /// A second card slip for one form.
     #[error("a second card slip for payment form {0}")]
     SecondSlip(u8),
-    /// A receipt adjustment other than a discount (`mDIS`).
-    #[error("a receipt adjustment other than a discount")]
-    AdjustmentNotMirrored,
-    /// A receipt discount limited to tax letters.
-    #[error("a receipt discount limited to tax letters")]
-    AdjustmentByTaxGroup,
-    /// More than one receipt adjustment.
-    #[error("more than one receipt adjustment")]
-    SecondAdjustment,
+    /// The cash differs from the total by an amount the device may round by,
+    /// and the gateway has no field for it.
+    #[error("due {due}, paid {paid}: the cash is rounded")]
+    CashRounded {
+        /// Due.
+        due: u64,
+        /// Paid, cash and otherwise.
+        paid: u64,
+    },
+    /// A receipt adjustment on tax letters that no line has (in calculation
+    /// order), or only lines that come to nothing.
+    #[error("no line of the receipt has the tax letters {0:?} of the adjustment")]
+    AdjustmentGroupHasNoLines(String),
+    /// A receipt adjustment that takes off more than its lines come to.
+    #[error("an adjustment takes {amount} off lines that come to {lines}")]
+    AdjustmentExceedsGroup {
+        /// The adjustment.
+        amount: u64,
+        /// The lines with its tax letters.
+        lines: i128,
+    },
+    /// The gateway has no command and no document for this; the code says for
+    /// what ([`opcodes::Group::refused`]).
+    #[error("the gateway has nothing for it: {0}")]
+    NotSupported(&'static str),
     /// A modifier that reached no line.
     #[error("a modifier that reached no line")]
     UnattachedModifier,
@@ -444,9 +538,10 @@ impl RefusalReason {
             Self::PaymentFormOutOfRange(_) => "PAYMENT_FORM_OUT_OF_RANGE",
             Self::SlipWithoutPayment(_) => "SLIP_WITHOUT_PAYMENT",
             Self::SecondSlip(_) => "SECOND_SLIP",
-            Self::AdjustmentNotMirrored => "RECEIPT_ADJUSTMENT_NOT_MIRRORED",
-            Self::AdjustmentByTaxGroup => "RECEIPT_DISCOUNT_BY_TAX_GROUP",
-            Self::SecondAdjustment => "SECOND_RECEIPT_ADJUSTMENT",
+            Self::CashRounded { .. } => "CASH_ROUNDED",
+            Self::AdjustmentGroupHasNoLines(_) => "ADJUSTMENT_GROUP_HAS_NO_LINES",
+            Self::AdjustmentExceedsGroup { .. } => "ADJUSTMENT_EXCEEDS_GROUP",
+            Self::NotSupported(code) => code,
             Self::UnattachedModifier => "UNATTACHED_MODIFIER",
             Self::UnhandledFrame => "UNHANDLED_FRAME",
             Self::CashWithdrawalShape(_) => "CASH_WITHDRAWAL_SHAPE",
@@ -465,17 +560,14 @@ impl RefusalReason {
 /// A [`Refusal`] (frame 0, field `parameters`) for a `CAIO` whose parameters
 /// do not parse.
 pub fn command(text: &str, envelope: Envelope<'_>) -> Result<Translation, Refusal> {
-    let opcode: String = text.chars().take(4).collect();
-    let code = match opcode.as_str() {
-        "FIRN" | "IREN" | "FIRP" | "IREP" => Some("PERIOD_REPORT"),
-        "NALG" | "NNAM" => Some("DEVICE_TAX_PROGRAMMING"),
-        "SZKR" | "PZKR" => Some("CASH_ROUNDING"),
-        known if IGNORED.contains(&known) => return Ok(Translation::Ignored { opcode }),
-        receipt_frame if opcode_class(receipt_frame) != OpcodeClass::Other => {
-            Some("RECEIPT_FRAME_ALONE")
-        }
-        _ => None,
-    };
+    let opcode = opcodes::name_of(text).to_string();
+    if opcodes::ignored(text) {
+        return Ok(Translation::Ignored { opcode });
+    }
+    let refused = opcodes::find(&opcode).and_then(|group| group.refused);
+    let code = refused.or_else(|| {
+        (opcode_class(&opcode) != OpcodeClass::Other).then_some("RECEIPT_FRAME_ALONE")
+    });
     if let Some(code) = code {
         return Ok(Translation::NotMirrored { opcode, code });
     }
@@ -523,6 +615,7 @@ pub fn command(text: &str, envelope: Envelope<'_>) -> Result<Translation, Refusa
         command: envelope.command(command_type, None, None, payload),
         notes: Vec::new(),
         zero_receipt,
+        cash_rounded: false,
     })))
 }
 
@@ -546,6 +639,23 @@ pub fn receipt(
     maps: &Maps,
     envelope: Envelope<'_>,
 ) -> Result<Mirrored, Refusal> {
+    receipt_rounded(frames, return_reference, maps, envelope, None)
+}
+
+/// [`receipt`] on a device allowed to round the cash by at most
+/// `rounding_limit` kopecks when it closed the receipt ([`CashRounding::limit`];
+/// `None`: not allowed).
+///
+/// # Errors
+///
+/// As [`receipt`], and [`RefusalReason::CashRounded`].
+pub fn receipt_rounded(
+    frames: &[RawFrame],
+    return_reference: Option<&str>,
+    maps: &Maps,
+    envelope: Envelope<'_>,
+    rounding_limit: Option<u64>,
+) -> Result<Mirrored, Refusal> {
     let parsed = parse_receipt(frames).map_err(|e| Refusal {
         frame_index: e.frame_index,
         opcode: e.opcode,
@@ -561,9 +671,27 @@ pub fn receipt(
         let last = frames.len().saturating_sub(1);
         return Err(at.refuse(last, "close", RefusalReason::NotClosed));
     };
+    // What the gateway has no document for, before the sums: they are not
+    // those of a sale.
+    for other in parsed.other.iter().filter(|other| !skipped(&other.opcode)) {
+        if let Some(code) = opcodes::find(&other.opcode).and_then(|group| group.refused) {
+            return Err(at.refuse(
+                other.frame_index,
+                "opcode",
+                RefusalReason::NotSupported(code),
+            ));
+        }
+    }
     let withdrawal = !parsed.cash_withdrawals.is_empty();
+    let rounded = rounded_cash(close, rounding_limit);
     for issue in parsed.check() {
         if let Some((index, field, reason)) = issue_refusal(&issue, close, withdrawal) {
+            let reason = match (reason, rounded) {
+                (RefusalReason::PaymentMismatch { due, .. }, Some(paid)) if paid < due => {
+                    RefusalReason::CashRounded { due, paid }
+                }
+                (reason, _) => reason,
+            };
             return Err(at.refuse(index, field, reason));
         }
     }
@@ -574,11 +702,55 @@ pub fn receipt(
     {
         return Err(at.refuse(other.frame_index, "opcode", RefusalReason::UnhandledFrame));
     }
-    if withdrawal {
-        cash_advance(&parsed, close, maps, envelope, at)
+    let mut mirrored = if withdrawal {
+        cash_advance(&parsed, close, maps, envelope, at)?
     } else {
-        sale_or_return(&parsed, close, return_reference, maps, envelope, at)
+        let mut mirrored = sale_or_return(&parsed, close, return_reference, maps, envelope, at)?;
+        if let Some(paid) = rounded {
+            if mirrored.command.command_type == CommandType::Return {
+                let due = close.sale_total.abs_diff(close.return_total);
+                let reason = RefusalReason::CashRounded { due, paid };
+                return Err(at.refuse(close.frame_index, "payments", reason));
+            }
+            mirrored.cash_rounded = true;
+        }
+        mirrored
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for frame in frames.iter().filter(|frame| skipped(&frame.opcode)) {
+        if !names.contains(&frame.opcode.as_str()) {
+            names.push(&frame.opcode);
+        }
     }
+    if !names.is_empty() {
+        mirrored.notes.push(format!(
+            "no part of what is sent (nothing fiscal in them): {}",
+            names.join(", ")
+        ));
+    }
+    Ok(mirrored)
+}
+
+/// Frames that may stand in a receipt and change nothing of it: those of no
+/// fiscal meaning, and the settings of the cash rounding.
+fn skipped(opcode: &str) -> bool {
+    matches!(opcode, "SZKR" | "PZKR") || opcodes::ignored(opcode)
+}
+
+/// What was paid, when cash took part and it differs from what is due by no
+/// more than `limit`.
+fn rounded_cash(close: &Close, limit: Option<u64>) -> Option<u64> {
+    let due = close.sale_total.abs_diff(close.return_total);
+    let paid = close
+        .payments
+        .iter()
+        .fold(0u64, |paid, payment| paid.saturating_add(payment.amount));
+    let cash = close
+        .payments
+        .iter()
+        .any(|payment| payment.is_cash() && payment.amount > 0);
+    let difference = paid.abs_diff(due);
+    (cash && difference > 0 && difference <= limit?).then_some(paid)
 }
 
 /// The frames, for naming one in a refusal.
@@ -719,15 +891,14 @@ fn issue_refusal(
 }
 
 /// A frame the parser kept aside that changes nothing the gateway is sent:
-/// a text line, the slip-support probe, a repeat of the close.
+/// one [`skipped`], the slip-support probe, a repeat of the close.
 fn harmless(other: &OtherFrame, close: &Close, frames: &[RawFrame]) -> bool {
     match other.opcode.as_str() {
-        "CTXT" | "TEXT" => true,
         "PSDt" => other.body.is_empty(),
         "COMP" | "comp" => frames
             .get(close.frame_index)
             .is_some_and(|first| first.opcode == other.opcode && first.body == other.body),
-        _ => false,
+        opcode => skipped(opcode),
     }
 }
 
@@ -768,17 +939,7 @@ fn sale_or_return(
     for line in &parsed.lines {
         goods.push(goods_line(line, maps, &mut notes, at)?);
     }
-    let discount = match parsed.adjustments.as_slice() {
-        [] => None,
-        [adjustment] => Some(receipt_discount(adjustment, at)?),
-        [_, second, ..] => {
-            return Err(at.refuse(
-                second.frame_index,
-                "opcode",
-                RefusalReason::SecondAdjustment,
-            ))
-        }
-    };
+    let discount = adjust(parsed, &mut goods, &mut notes, at)?;
     let payments = payments(parsed, close, maps, &mut notes, at)?;
     let (command_type, totals) = match direction {
         ReceiptDirection::Sale => (
@@ -813,6 +974,7 @@ fn sale_or_return(
         command: envelope.command(command_type, department, return_check_number, payload),
         notes,
         zero_receipt: false,
+        cash_rounded: false,
     })
 }
 
@@ -900,14 +1062,15 @@ fn goods_line(
             RefusalReason::TaxLettersNotMapped(key),
         ));
     };
-    if line.long_name.is_some() {
+    let (name, cut) = full_name(line);
+    if cut {
         notes.push(format!(
-            "frame {}: the line's long name (FINF) is not carried",
+            "frame {}: the name with its extra name (FINF) is cut to {LINE_NAME_MAX} characters",
             line.frame_index
         ));
     }
     Ok(FiscalLine {
-        name: line.goods_name.clone(),
+        name,
         uktzed: line.uktzed.clone(),
         quantity_milli: line.quantity.thousandths(),
         price_kopecks: line.price,
@@ -928,26 +1091,189 @@ fn goods_line(
     })
 }
 
-fn receipt_discount(adjustment: &ReceiptAdjustment, at: At<'_>) -> Result<Discount, Refusal> {
-    if adjustment.kind != AdjustmentKind::Discount {
-        return Err(at.refuse(
-            adjustment.frame_index,
-            "opcode",
-            RefusalReason::AdjustmentNotMirrored,
-        ));
+/// The line's name with its extra name (`FINF`) after it, and whether it had to
+/// be cut to the longest name a line itself can carry.
+fn full_name(line: &Line) -> (String, bool) {
+    let extra = line.long_name.as_deref().map_or("", str::trim);
+    if extra.is_empty() {
+        return (line.goods_name.clone(), false);
     }
-    if !adjustment.taxes.is_empty() {
+    let whole = format!("{} {extra}", line.goods_name);
+    let kept: String = whole.trim_start().chars().take(LINE_NAME_MAX).collect();
+    let cut = kept.len() < whole.trim_start().len();
+    (kept.trim_end().to_string(), cut)
+}
+
+/// Discounts and markups added up: the first name, the signed sum (below zero:
+/// off the total).
+#[derive(Debug, Clone, Default)]
+struct Netted {
+    name: String,
+    sum: i128,
+}
+
+impl Netted {
+    fn add(&mut self, sum: i128, name: &str) {
+        if self.name.is_empty() {
+            self.name = name.to_string();
+        }
+        self.sum += sum;
+    }
+
+    /// `None` when nothing is left.
+    fn discount(self) -> Option<Discount> {
+        let direction = if self.sum < 0 {
+            DiscountDirection::Discount
+        } else {
+            DiscountDirection::Markup
+        };
+        let amount_kopecks = u64::try_from(self.sum.unsigned_abs()).unwrap_or(u64::MAX);
+        (amount_kopecks > 0).then_some(Discount {
+            direction,
+            name: self.name,
+            amount_kopecks,
+        })
+    }
+}
+
+/// What a kind of adjustment is called: (in a note, on the receipt when the
+/// device was given no description).
+fn adjustment_words(kind: AdjustmentKind) -> (&'static str, &'static str) {
+    match kind {
+        AdjustmentKind::Discount => ("discount", "Знижка"),
+        AdjustmentKind::GiftCertificate => ("gift certificate", "Подарунковий сертифікат"),
+        AdjustmentKind::Bonus => ("bonuses", "Бонуси"),
+        AdjustmentKind::ClubCard => ("club card", "Клубна картка"),
+        AdjustmentKind::Advance => ("advance", "Аванс"),
+        AdjustmentKind::GoodsReceived => ("advance refund: goods received", "Аванс"),
+        AdjustmentKind::AdvanceRefund => ("advance refund", "Аванс"),
+    }
+}
+
+/// The receipt's adjustments (see the module documentation): those on tax
+/// letters go into the discounts of `goods` (one per line of `parsed`), the
+/// others are returned as the receipt's own.
+fn adjust(
+    parsed: &Receipt,
+    goods: &mut [FiscalLine],
+    notes: &mut Vec<String>,
+    at: At<'_>,
+) -> Result<Option<Discount>, Refusal> {
+    if parsed.adjustments.is_empty() {
+        return Ok(None);
+    }
+    let mut on_receipt = Netted::default();
+    let mut on_lines: Vec<Option<Netted>> = vec![None; parsed.lines.len()];
+    // What each line comes to, the adjustments so far included.
+    let mut sums: Vec<i128> = parsed.lines.iter().map(Line::net).collect();
+    let mut said: Vec<String> = Vec::new();
+    for adjustment in &parsed.adjustments {
+        let letters: String = adjustment.taxes.iter().map(|tax| tax.as_char()).collect();
+        let (kind, word) = adjustment_words(adjustment.kind);
+        said.push(if letters.is_empty() {
+            format!("{} ({kind})", adjustment.opcode)
+        } else {
+            format!("{} ({kind}, on tax letters {letters})", adjustment.opcode)
+        });
+        if adjustment.amount == 0 {
+            continue;
+        }
+        let name = match adjustment.description.trim() {
+            "" => word,
+            description => description,
+        };
+        if letters.is_empty() {
+            on_receipt.add(adjustment.signed_amount(), name);
+            continue;
+        }
+        for (index, share) in line_shares(parsed, &sums, adjustment, &letters, at)? {
+            sums[index] += share;
+            on_lines[index]
+                .get_or_insert_with(|| own_discount(&parsed.lines[index]))
+                .add(share, name);
+        }
+    }
+    notes.push(format!(
+        "the receipt had adjustments on the device: {}",
+        said.join(", ")
+    ));
+    for (line, netted) in goods.iter_mut().zip(on_lines) {
+        if let Some(netted) = netted {
+            line.discount = netted.discount();
+        }
+    }
+    Ok(on_receipt.discount())
+}
+
+/// The line's own discount or markup, to net others with.
+fn own_discount(line: &Line) -> Netted {
+    line.adjustment
+        .as_ref()
+        .filter(|own| own.amount > 0)
+        .map_or_else(Netted::default, |own| Netted {
+            name: own.name.clone(),
+            sum: line.net() - i128::from(line.sum),
+        })
+}
+
+/// An adjustment on tax letters, spread over the lines with that tax key in
+/// proportion to what they come to (`sums`), by the largest remainder: (line,
+/// signed share), the shares adding up to the adjustment.
+fn line_shares(
+    parsed: &Receipt,
+    sums: &[i128],
+    adjustment: &ReceiptAdjustment,
+    letters: &str,
+    at: At<'_>,
+) -> Result<Vec<(usize, i128)>, Refusal> {
+    let lines: Vec<(usize, i128)> = parsed
+        .lines
+        .iter()
+        .zip(sums)
+        .enumerate()
+        .filter(|(_, (line, sum))| **sum > 0 && tax_key(line).is_ok_and(|key| key == letters))
+        .map(|(index, (_, sum))| (index, *sum))
+        .collect();
+    let total: i128 = lines.iter().map(|(_, sum)| sum).sum();
+    if total == 0 {
         return Err(at.refuse(
             adjustment.frame_index,
             "tax_group",
-            RefusalReason::AdjustmentByTaxGroup,
+            RefusalReason::AdjustmentGroupHasNoLines(letters.to_string()),
         ));
     }
-    Ok(Discount {
-        direction: DiscountDirection::Discount,
-        name: adjustment.description.trim_end_matches(' ').to_string(),
-        amount_kopecks: adjustment.amount,
-    })
+    let amount = i128::from(adjustment.amount);
+    if adjustment.negative && amount > total {
+        return Err(at.refuse(
+            adjustment.frame_index,
+            "amount",
+            RefusalReason::AdjustmentExceedsGroup {
+                amount: adjustment.amount,
+                lines: total,
+            },
+        ));
+    }
+    let mut shares: Vec<(usize, i128)> = lines
+        .iter()
+        .map(|(index, sum)| (*index, amount * sum / total))
+        .collect();
+    let left = amount - shares.iter().map(|(_, share)| share).sum::<i128>();
+    // Fewer kopecks are left than there are lines; the sort is stable, so the
+    // earlier line wins a tie.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&position| std::cmp::Reverse(amount * lines[position].1 % total));
+    for &position in order
+        .iter()
+        .take(usize::try_from(left).unwrap_or(usize::MAX))
+    {
+        shares[position].1 += 1;
+    }
+    if adjustment.negative {
+        for (_, share) in &mut shares {
+            *share = -*share;
+        }
+    }
+    Ok(shares)
 }
 
 fn target(maps: &Maps, form: u8, close: &Close, at: At<'_>) -> Result<PaymentTarget, Refusal> {
@@ -968,7 +1294,8 @@ fn payments(
     at: At<'_>,
 ) -> Result<Vec<CanonicalPayment>, Refusal> {
     let mut legs: Vec<(u8, PaymentTarget, u64)> = Vec::with_capacity(close.payments.len());
-    for payment in &close.payments {
+    // `comp` names only the forms paid; one named with nothing is no payment.
+    for payment in close.payments.iter().filter(|payment| payment.amount > 0) {
         let target = target(maps, payment.form, close, at)?;
         if let Some(id) = payment.extended_id {
             notes.push(format!(
@@ -1119,5 +1446,6 @@ fn cash_advance(
         command: envelope.command(CommandType::CashAdvanceEpz, None, None, payload),
         notes: vec!["CSHG carries no operation type: sent empty".to_string()],
         zero_receipt: false,
+        cash_rounded: false,
     })
 }

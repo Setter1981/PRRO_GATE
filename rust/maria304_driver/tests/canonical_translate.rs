@@ -11,10 +11,12 @@ use std::collections::BTreeMap;
 
 use maria304_driver::bridge::dto::CanonicalCommand;
 use maria304_driver::bridge::RawFrame;
+use maria304_driver::bridge::dto::{Discount, DiscountDirection};
 use maria304_driver::session::canonical::{
-    command, opcode_class, receipt, Envelope, Maps, OpcodeClass, PaymentTarget, RefusalReason,
-    Translation, IGNORED,
+    command, opcode_class, receipt, receipt_rounded, CashRounding, Envelope, Maps, Mirrored,
+    OpcodeClass, PaymentTarget, RefusalReason, Translation,
 };
+use maria304_driver::session::opcodes::{self, Class};
 use serde_json::Value;
 
 const FN: &str = "3001234567";
@@ -300,8 +302,12 @@ fn a_sale_becomes_the_golden_sell() {
         include_str!("golden/canonical/sell.json"),
         &mirrored.command,
     );
-    assert!(mirrored.notes.is_empty(), "{:?}", mirrored.notes);
+    assert_eq!(
+        mirrored.notes,
+        ["the receipt had adjustments on the device: mDIS (discount)"]
+    );
     assert!(!mirrored.zero_receipt);
+    assert!(!mirrored.cash_rounded);
 }
 
 #[test]
@@ -385,23 +391,90 @@ fn a_zero_receipt_opens_the_shift_and_is_marked_as_one() {
 
 #[test]
 fn what_is_not_carried_is_said_and_changes_nothing_sent() {
-    // A long name (FINF) before the first line, extended payment ids (FOPL) and an RRN.
+    // Free text in the receipt, extended payment ids (FOPL) and an RRN.
     let mut frames = sale_frames();
-    frames.insert(3, raw("FINF", "Пиво світле пастеризоване 0.5 л"));
+    frames.insert(3, raw("TEXT", "110Дякуємо"));
     frames.insert(8, raw("FOPL", "0012"));
     let last = frames.len() - 1;
     frames[last] = raw("COMP", comp(11_000, 0, [7000, 5000, 0, 0], "R1"));
     let key = key(12);
     let mirrored = receipt(&frames, None, &maps(), envelope(&key)).expect("translates");
     assert_golden(
-        "sell.json (with FINF, FOPL, RRN)",
+        "sell.json (with TEXT, FOPL, RRN)",
         include_str!("golden/canonical/sell.json"),
         &mirrored.command,
     );
     let notes = mirrored.notes.join(" | ");
-    assert_eq!(mirrored.notes.len(), 3, "{notes}");
-    for word in ["FINF", "FOPL", "RRN"] {
+    assert_eq!(mirrored.notes.len(), 4, "{notes}");
+    for word in ["mDIS", "TEXT", "FOPL", "RRN"] {
         assert!(notes.contains(word), "{word}: {notes}");
+    }
+    assert!(!notes.contains("Дякуємо"), "names only: {notes}");
+}
+
+/// `FINF` goes before its line and into that line's name; the longest name is what a line of
+/// mode 2 can carry itself, 24 + 104 characters.
+#[test]
+fn an_extra_name_is_put_after_the_name_of_its_line() {
+    let key = key(12);
+    let sent = |extra: String| {
+        let frames = inserted(sale_frames(), 3, raw("FINF", extra));
+        receipt(&frames, None, &maps(), envelope(&key)).expect("translates")
+    };
+    let mirrored = sent("пастеризоване ".to_string());
+    let goods = &mirrored.command.payload.goods;
+    assert_eq!(goods[0].name, "Пиво світле 0.5 пастеризоване");
+    assert_eq!(goods[0].uktzed.as_deref(), Some("2203001000"));
+    assert_eq!(goods[1].name, "Хліб", "the next line only");
+    assert_eq!(mirrored.notes.len(), 1, "{:?}", mirrored.notes);
+
+    // 15 characters of name, a space, 112 more: exactly 128, whole. One more is cut, and said.
+    let whole = sent("ж".repeat(112));
+    assert_eq!(chars(&whole.command.payload.goods[0].name), 128);
+    assert_eq!(whole.notes.len(), 1, "{:?}", whole.notes);
+    let cut = sent("ж".repeat(113));
+    assert_eq!(
+        cut.command.payload.goods[0].name,
+        whole.command.payload.goods[0].name
+    );
+    assert!(
+        cut.notes.iter().any(|note| note.contains("FINF")),
+        "{:?}",
+        cut.notes
+    );
+}
+
+/// The same line in article mode 0 and in mode 2 gives the same request, sold and returned.
+#[test]
+fn a_line_of_article_mode_0_is_translated_as_the_same_line_of_mode_2() {
+    let key = key(8);
+    let line = LineSpec {
+        name: "0401#Молоко відбірне пастеризоване",
+        sum: 3207,
+        price: 2599,
+        quantity: 1234,
+        divisible: true,
+        article: 35_999,
+        adjustment: Some(('+', "Пакування", 100)),
+    };
+    let slots = [
+        "А02000", NO_SLOT, NO_SLOT, "Г00500", NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT,
+    ];
+    for (mode_0, mode_2, close) in [
+        ("FISC", "FICD", comp(3307, 0, [3307, 0, 0, 0], "")),
+        ("BFIS", "BFCD", comp(0, 3307, [3307, 0, 0, 0], "")),
+    ] {
+        let sent = |frame: RawFrame| {
+            let frames = [raw("PREP", ""), frame, raw("COMP", close.clone())];
+            receipt(&frames, None, &maps(), envelope(&key)).expect("translates")
+        };
+        let short = sent(raw(mode_0, mode0(&line, &slots)));
+        assert_eq!(short, sent(raw(mode_2, mode2(&line, "АГ"))), "{mode_0}");
+        let goods = &short.command.payload.goods[0];
+        assert_eq!(goods.article_code, Some(35_999));
+        assert_eq!(goods.quantity_milli, 1234);
+        assert_eq!(goods.tax_group_1, 4);
+        assert_eq!(goods.name, "Молоко відбірне пастеризоване");
     }
 }
 
@@ -633,36 +706,516 @@ fn a_return_reference_on_a_sale_is_refused() {
     );
 }
 
+/// Every kind of receipt adjustment is translated since; what is still refused is one that does
+/// not fit the lines it names.
 #[test]
 fn receipt_adjustments_other_than_one_plain_discount_are_refused() {
-    let two = inserted(
-        with(
+    let no_such_line = with(
+        sale_frames(),
+        5,
+        raw("mDIS", receipt_adjustment(207, "Б0", "Знижка")),
+    );
+    expect(
+        &no_such_line,
+        (5, "mDIS", "tax_group", "ADJUSTMENT_GROUP_HAS_NO_LINES"),
+    );
+    // The bread (А) comes to 32.07: 32.08 off it is refused, 32.07 is not.
+    let sale = |off: u64| {
+        let due = 8000 + 3207 - off;
+        let frames = with(
             sale_frames(),
             5,
-            raw("mDIS", receipt_adjustment(100, "00", "А")),
+            raw("mSRT", receipt_adjustment(off, "А0", "")),
+        );
+        with(
+            frames,
+            7,
+            raw("COMP", comp(due, 0, [due - 5000, 5000, 0, 0], "")),
+        )
+    };
+    expect(
+        &sale(3208),
+        (5, "mSRT", "amount", "ADJUSTMENT_EXCEEDS_GROUP"),
+    );
+    let key = key(12);
+    let whole = receipt(&sale(3207), None, &maps(), envelope(&key)).expect("translates");
+    assert_eq!(
+        whole.command.payload.goods[1].discount,
+        off("Подарунковий сертифікат", 3207)
+    );
+}
+
+// ── Receipt adjustments ─────────────────────────────────────────────────
+
+fn off(name: &str, amount_kopecks: u64) -> Option<Discount> {
+    Some(Discount {
+        direction: DiscountDirection::Discount,
+        name: name.to_string(),
+        amount_kopecks,
+    })
+}
+
+fn on(name: &str, amount_kopecks: u64) -> Option<Discount> {
+    Some(Discount {
+        direction: DiscountDirection::Markup,
+        name: name.to_string(),
+        amount_kopecks,
+    })
+}
+
+/// A sale of `lines` (mode 2, one piece each: price, letters, own discount) with `adjustments`
+/// (opcode, amount, letters, description), paid `total` in cash.
+fn adjusted(
+    lines: &[(u64, &str, Adjustment)],
+    adjustments: &[(&str, u64, &str, &str)],
+    total: u64,
+) -> Vec<RawFrame> {
+    let mut frames = vec![raw("PREP", "1")];
+    for (article, (price, letters, adjustment)) in (1..).zip(lines) {
+        let line = LineSpec {
+            name: "Товар",
+            sum: *price,
+            price: *price,
+            quantity: 1,
+            divisible: false,
+            article,
+            adjustment: *adjustment,
+        };
+        frames.push(raw("FICD", mode2(&line, letters)));
+    }
+    for (opcode, amount, letters, description) in adjustments {
+        frames.push(raw(
+            opcode,
+            receipt_adjustment(*amount, letters, description),
+        ));
+    }
+    frames.push(raw("COMP", comp(total, 0, [total, 0, 0, 0], "")));
+    frames
+}
+
+fn translated(frames: &[RawFrame]) -> Mirrored {
+    let key = key(7);
+    receipt(frames, None, &maps(), envelope(&key)).unwrap_or_else(|e| panic!("{e}\n{frames:#?}"))
+}
+
+fn line_discounts(mirrored: &Mirrored) -> Vec<Option<Discount>> {
+    mirrored
+        .command
+        .payload
+        .goods
+        .iter()
+        .map(|line| line.discount.clone())
+        .collect()
+}
+
+/// What the adjusted lines and the receipt's own discount come to is the declared total.
+fn assert_adds_up(mirrored: &Mirrored) {
+    let signed = |discount: &Option<Discount>| match discount {
+        None => 0,
+        Some(d) => {
+            let amount = i64::try_from(d.amount_kopecks).expect("small");
+            match d.direction {
+                DiscountDirection::Discount => -amount,
+                DiscountDirection::Markup => amount,
+            }
+        }
+    };
+    let payload = &mirrored.command.payload;
+    let lines: i64 = payload
+        .goods
+        .iter()
+        .map(|line| i64::try_from(line.price_kopecks).expect("small") + signed(&line.discount))
+        .sum();
+    assert_eq!(
+        lines + signed(&payload.discount),
+        i64::try_from(payload.totals.sale_kopecks).expect("small")
+    );
+}
+
+#[test]
+fn a_reduction_on_tax_letters_is_split_over_their_lines_to_the_last_kopeck() {
+    // 1.00 off three lines of 10.00 on А: 33.33… each, the odd kopeck on the first. The line
+    // on АГ and the untouched receipt discount stay as they are.
+    let frames = adjusted(
+        &[
+            (1000, "А0", None),
+            (1000, "АГ", None),
+            (1000, "А0", None),
+            (1000, "А0", None),
+        ],
+        &[("mDIS", 100, "А0", "Знижка на ПДВ")],
+        3900,
+    );
+    let mirrored = translated(&frames);
+    assert_eq!(
+        line_discounts(&mirrored),
+        [
+            off("Знижка на ПДВ", 34),
+            None,
+            off("Знижка на ПДВ", 33),
+            off("Знижка на ПДВ", 33),
+        ]
+    );
+    assert_eq!(mirrored.command.payload.discount, None);
+    assert_adds_up(&mirrored);
+    assert_eq!(
+        mirrored.notes,
+        ["the receipt had adjustments on the device: mDIS (discount, on tax letters А)"]
+    );
+
+    // In proportion to the lines: 1.00 off 1.00 + 2.00 + 4.00 is 14.29, 28.57, 57.14 — the
+    // odd kopeck goes to the largest remainder (the second), not to the largest line.
+    let frames = adjusted(
+        &[(100, "А0", None), (200, "А0", None), (400, "А0", None)],
+        &[("mBNS", 100, "А0", "")],
+        600,
+    );
+    let mirrored = translated(&frames);
+    assert_eq!(
+        line_discounts(&mirrored),
+        [off("Бонуси", 14), off("Бонуси", 29), off("Бонуси", 57)]
+    );
+    assert_adds_up(&mirrored);
+}
+
+#[test]
+fn an_increase_on_tax_letters_is_a_markup_of_their_lines() {
+    let frames = adjusted(
+        &[(1000, "А0", None), (3000, "А0", None), (500, "АГ", None)],
+        &[("SERT", 200, "А0", ""), ("CLCR", 5, "АГ", "Картка")],
+        4705,
+    );
+    let mirrored = translated(&frames);
+    assert_eq!(
+        line_discounts(&mirrored),
+        [
+            on("Подарунковий сертифікат", 50),
+            on("Подарунковий сертифікат", 150),
+            on("Картка", 5),
+        ]
+    );
+    assert_adds_up(&mirrored);
+}
+
+/// Each of the eleven names, alone and without letters: which way it goes and what it is called
+/// when the device was given no description.
+#[test]
+fn every_kind_of_adjustment_goes_its_own_way_under_its_own_name() {
+    for (opcode, reduces, name) in [
+        ("mDIS", true, "Знижка"),
+        ("mSRT", true, "Подарунковий сертифікат"),
+        ("SERT", false, "Подарунковий сертифікат"),
+        ("mBNS", true, "Бонуси"),
+        ("BONS", false, "Бонуси"),
+        ("mCLC", true, "Клубна картка"),
+        ("CLCR", false, "Клубна картка"),
+        ("mAVN", true, "Аванс"),
+        ("AVNS", false, "Аванс"),
+        ("BAAR", true, "Аванс"),
+        ("BAAV", false, "Аванс"),
+    ] {
+        let (total, want) = if reduces {
+            (900, off(name, 100))
+        } else {
+            (1100, on(name, 100))
+        };
+        let frames = adjusted(&[(1000, "А0", None)], &[(opcode, 100, "00", "  ")], total);
+        let mirrored = translated(&frames);
+        assert_eq!(mirrored.command.payload.discount, want, "{opcode}");
+        assert_eq!(line_discounts(&mirrored), [None], "{opcode}");
+        assert_eq!(mirrored.notes.len(), 1, "{opcode}");
+        assert!(mirrored.notes[0].contains(opcode), "{:?}", mirrored.notes);
+    }
+}
+
+#[test]
+fn adjustments_without_tax_letters_are_netted_into_one_under_the_first_name() {
+    let lines: &[(u64, &str, Adjustment)] = &[(1000, "А0", None)];
+    for (adjustments, total, want) in [
+        (
+            vec![
+                ("mBNS", 300, "00", "Бонуси клієнта"),
+                ("SERT", 120, "00", "Сертифікат"),
+            ],
+            820,
+            off("Бонуси клієнта", 180),
         ),
-        6,
-        raw("mDIS", receipt_adjustment(107, "00", "Б")),
+        (
+            vec![("mDIS", 100, "00", ""), ("BONS", 250, "00", "")],
+            1150,
+            on("Знижка", 150),
+        ),
+        (
+            vec![("mDIS", 100, "00", "А"), ("BAAV", 100, "00", "Б")],
+            1000,
+            None,
+        ),
+        // One with a sum of nothing gives no name either.
+        (
+            vec![("mDIS", 0, "00", "А"), ("mAVN", 40, "00", "Б")],
+            960,
+            off("Б", 40),
+        ),
+    ] {
+        let mirrored = translated(&adjusted(lines, &adjustments, total));
+        assert_eq!(
+            mirrored.command.payload.discount, want,
+            "{adjustments:?}: {:?}",
+            mirrored.notes
+        );
+        assert_adds_up(&mirrored);
+        for (opcode, ..) in &adjustments {
+            assert!(mirrored.notes[0].contains(opcode), "{:?}", mirrored.notes);
+        }
+    }
+}
+
+#[test]
+fn a_lines_own_discount_is_netted_with_an_adjustment_on_its_letters() {
+    // 10.00 − 2.00 of its own = 8.00, and 2.00: 1.00 off the two is 0.80 and 0.20.
+    let frames = adjusted(
+        &[(1000, "А0", Some(('-', "Акція", 200))), (200, "А0", None)],
+        &[("mCLC", 100, "А0", "Картка")],
+        900,
     );
-    expect(&two, (6, "mDIS", "opcode", "SECOND_RECEIPT_ADJUSTMENT"));
-    let by_group = with(
-        sale_frames(),
-        5,
-        raw("mDIS", receipt_adjustment(207, "А0", "Знижка")),
+    let mirrored = translated(&frames);
+    assert_eq!(
+        line_discounts(&mirrored),
+        [off("Акція", 280), off("Картка", 20)]
     );
+    assert_adds_up(&mirrored);
+
+    // A markup of its own turned into a discount, and one taken off whole.
+    let frames = adjusted(
+        &[
+            (1000, "А0", Some(('+', "Доставка", 50))),
+            (100, "АГ", Some(('+', "Доставка", 50))),
+        ],
+        &[("mDIS", 80, "А0", ""), ("mDIS", 50, "АГ", "")],
+        1070,
+    );
+    let mirrored = translated(&frames);
+    assert_eq!(line_discounts(&mirrored), [off("Доставка", 30), None]);
+    assert_adds_up(&mirrored);
+
+    // Two adjustments one after another: the second sees what the first left.
+    let twice = |second: u64| {
+        adjusted(
+            &[(1000, "А0", None), (500, "АГ", None)],
+            &[("mDIS", 900, "А0", "Перша"), ("mBNS", second, "А0", "")],
+            600 - second,
+        )
+    };
+    let mirrored = translated(&twice(100));
+    assert_eq!(line_discounts(&mirrored), [off("Перша", 1000), None]);
     expect(
-        &by_group,
-        (5, "mDIS", "tax_group", "RECEIPT_DISCOUNT_BY_TAX_GROUP"),
+        &twice(101),
+        (4, "mBNS", "amount", "ADJUSTMENT_EXCEEDS_GROUP"),
     );
-    let certificate = with(
-        sale_frames(),
-        5,
-        raw("mSRT", receipt_adjustment(207, "00", "Сертифікат")),
+}
+
+/// The letters are compared with the line's key as `--tax-map` forms it: in calculation order.
+#[test]
+fn an_adjustment_finds_its_lines_by_their_letters_in_calculation_order() {
+    let maps = Maps {
+        tax: BTreeMap::from([("БА".to_string(), 4)]),
+        ..maps()
+    };
+    let key = key(3);
+    let sale = |letters: &str| {
+        let frames = inserted(
+            with(
+                excise_frames(Some("БА")),
+                3,
+                raw("COMP", comp(2400, 0, [2400, 0, 0, 0], "")),
+            ),
+            3,
+            raw("mDIS", receipt_adjustment(100, letters, "")),
+        );
+        receipt(&frames, None, &maps, envelope(&key))
+    };
+    let mirrored = sale("БА").expect("translates");
+    assert_eq!(line_discounts(&mirrored), [off("Знижка", 100)]);
+    let refusal = sale("АБ").expect_err("refused");
+    assert_eq!(refusal.reason.code(), "ADJUSTMENT_GROUP_HAS_NO_LINES");
+}
+
+#[test]
+fn an_adjustment_of_a_return_reduces_the_return() {
+    let frames = vec![
+        raw("PREP", "1"),
+        raw("BFCD", mode2(&RYE, "А0")),
+        raw("mBNS", receipt_adjustment(500, "А0", "")),
+        raw("COMP", comp(0, 2000, [2000, 0, 0, 0], "")),
+    ];
+    let mirrored = translated(&frames);
+    assert_eq!(line_discounts(&mirrored), [off("Бонуси", 500)]);
+    assert_eq!(mirrored.command.payload.totals.return_kopecks, 2000);
+}
+
+// ── Closing ──────────────────────────────────────────────────────────────
+
+/// `comp`: sale 10, return 10, then (form 2, amount 10) for each form paid, then `TR`, the
+/// length of the RRN and the RRN.
+fn comp_extended(sale: u64, forms: &[(u64, u64)], rrn: Option<&str>) -> String {
+    let mut body = format!("{}{}", num(sale, 10), num(0, 10));
+    for (form, amount) in forms {
+        body += &format!("{}{}", num(*form, 2), num(*amount, 10));
+    }
+    if let Some(rrn) = rrn {
+        body += &format!("TR{}", prefixed(rrn));
+    }
+    body
+}
+
+#[test]
+fn a_mixed_payment_is_translated_form_by_form_from_both_closes() {
+    let key = key(12);
+    let maps = Maps {
+        payment: BTreeMap::from([
+            (0, PaymentTarget::Cash),
+            (2, PaymentTarget::Cashless1),
+            (3, PaymentTarget::Cashless2),
+            (7, PaymentTarget::Form(9)),
+        ]),
+        ..maps()
+    };
+    let sold = |close: RawFrame| {
+        let frames = [
+            raw("PREP", "1"),
+            raw("FICD", mode2(&RYE, "А0")),
+            raw("FOPL", "000012000000"),
+            close,
+        ];
+        receipt(&frames, None, &maps, envelope(&key))
+    };
+    let paid = |mirrored: &Mirrored| -> Value {
+        serde_json::to_value(&mirrored.command.payload.payments).expect("serialises")
+    };
+
+    // COMP has forms 0..3; the extended id of form 2 is a note, not money.
+    let upper = sold(raw("COMP", comp(2500, 0, [1000, 0, 1200, 300], ""))).expect("translates");
+    assert_eq!(
+        paid(&upper),
+        serde_json::json!([
+            {"type": "CASH", "amount_kopecks": 1000},
+            {"type": "CASHLESS_1", "amount_kopecks": 1200},
+            {"type": "CASHLESS_2", "amount_kopecks": 300},
+        ])
     );
-    expect(
-        &certificate,
-        (5, "mSRT", "opcode", "RECEIPT_ADJUSTMENT_NOT_MIRRORED"),
+    assert_eq!(upper.notes.len(), 1, "{:?}", upper.notes);
+    assert!(upper.notes[0].contains("FOPL"), "{:?}", upper.notes);
+
+    // comp has any of 0..19; a form named with nothing is no payment.
+    let lower = sold(raw(
+        "comp",
+        comp_extended(
+            2500,
+            &[(0, 1000), (2, 1200), (5, 0), (7, 300)],
+            Some("000123"),
+        ),
+    ))
+    .expect("translates");
+    assert_eq!(
+        paid(&lower),
+        serde_json::json!([
+            {"type": "CASH", "amount_kopecks": 1000},
+            {"type": "CASHLESS_1", "amount_kopecks": 1200},
+            {"type": "FORM", "amount_kopecks": 300, "form_index": 9},
+        ])
     );
+    let notes = lower.notes.join(" | ");
+    assert!(notes.contains("FOPL") && notes.contains("RRN"), "{notes}");
+
+    // A form the map does not hold is refused, as from COMP.
+    let refusal = sold(raw("comp", comp_extended(2500, &[(4, 2500)], None))).expect_err("refused");
+    assert_eq!(refusal.opcode, "comp");
+    assert_eq!(refusal.reason, RefusalReason::PaymentFormNotMapped(4));
+}
+
+// ── Cash rounding ────────────────────────────────────────────────────────
+
+/// A sale (or a return) of 25.00 paid `cash` on a device that may round by `limit`.
+fn rounded(returned: bool, cash: u64, limit: Option<u64>) -> Result<Mirrored, &'static str> {
+    let (opcode, sale, back) = if returned {
+        ("BFCD", 0, 2500)
+    } else {
+        ("FICD", 2500, 0)
+    };
+    let frames = [
+        raw("PREP", "1"),
+        raw(opcode, mode2(&RYE, "А0")),
+        raw("COMP", comp(sale, back, [cash, 0, 0, 0], "")),
+    ];
+    let key = key(4);
+    receipt_rounded(&frames, None, &maps(), envelope(&key), limit).map_err(|refusal| {
+        assert_eq!((refusal.frame_index, refusal.field), (2, "payments"));
+        refusal.reason.code()
+    })
+}
+
+#[test]
+fn cash_rounded_up_is_sent_and_marked_and_rounded_down_is_refused_by_name() {
+    // Above the total: change for the gateway — marked, unless it cannot be a rounding.
+    for (cash, limit, marked) in [
+        (2500, Some(50), false),
+        (2505, Some(50), true),
+        (2550, Some(50), true),
+        (2551, Some(50), false),
+        (2505, None, false),
+    ] {
+        let mirrored = rounded(false, cash, limit).expect("translates");
+        assert_eq!(mirrored.cash_rounded, marked, "{cash} {limit:?}");
+        assert_eq!(mirrored.command.payload.payments[0].amount_kopecks, cash);
+    }
+    // Below it the gateway would see an underpayment.
+    for (cash, limit, code) in [
+        (2495, Some(50), "CASH_ROUNDED"),
+        (2450, Some(50), "CASH_ROUNDED"),
+        (2449, Some(50), "PAYMENT_MISMATCH"),
+        (2495, None, "PAYMENT_MISMATCH"),
+    ] {
+        assert_eq!(rounded(false, cash, limit), Err(code), "{cash} {limit:?}");
+    }
+    // A return gives no change, so neither way can be sent.
+    assert_eq!(rounded(true, 2505, Some(50)), Err("CASH_ROUNDED"));
+    assert_eq!(rounded(true, 2495, Some(50)), Err("CASH_ROUNDED"));
+    assert!(!rounded(true, 2500, Some(50)).expect("sent").cash_rounded);
+}
+
+#[test]
+fn only_cash_is_rounded() {
+    let frames = with(
+        return_frames(),
+        3,
+        raw("COMP", comp(0, 2500, [0, 2495, 0, 0], "")),
+    );
+    let key = key(4);
+    let refusal = receipt_rounded(&frames, None, &maps(), envelope(&key), Some(50))
+        .expect_err("a card is not rounded");
+    assert_eq!(refusal.reason.code(), "PAYMENT_MISMATCH");
+}
+
+#[test]
+fn the_rounding_allowed_is_followed_from_the_commands() {
+    let mut rounding = CashRounding::default();
+    assert_eq!(rounding.limit(), None, "forbidden until allowed");
+    for (text, limit) in [
+        ("PZKR050", None),
+        ("SZKR1", Some(50)),
+        ("PZKR", Some(50)),
+        ("PZKR009", Some(9)),
+        ("KASS", Some(9)),
+        ("SZKR0", None),
+        ("SZKR1", Some(9)),
+    ] {
+        rounding.follow(text);
+        assert_eq!(rounding.limit(), limit, "after {text}");
+    }
+    // Allowed, and the largest never said: the widest the command can say.
+    let mut rounding = CashRounding::default();
+    rounding.follow("SZKR1");
+    assert_eq!(rounding.limit(), Some(999));
 }
 
 #[test]
@@ -673,8 +1226,71 @@ fn a_modifier_that_reaches_no_line_is_refused() {
 
 #[test]
 fn a_frame_with_no_place_in_a_mirrored_receipt_is_refused() {
-    let frames = inserted(sale_frames(), 7, raw("PCOD", "123"));
-    expect(&frames, (7, "PCOD", "opcode", "UNHANDLED_FRAME"));
+    for opcode in ["CVAL", "XYZW", "CAIO"] {
+        let frames = inserted(sale_frames(), 7, raw(opcode, "123"));
+        expect(&frames, (7, opcode, "opcode", "UNHANDLED_FRAME"));
+    }
+}
+
+/// Every name of no fiscal meaning, and the rounding's two settings, inside a receipt: the
+/// same request goes out, and a note names the command — its text never.
+#[test]
+fn what_is_not_fiscal_is_skipped_inside_a_receipt_and_named() {
+    let names = opcodes::TABLE
+        .iter()
+        .flat_map(|group| group.names)
+        .copied()
+        .filter(|name| opcodes::ignored(name) || *name == "SZKR")
+        .collect::<Vec<_>>();
+    // The brief's list and the reads, as the format has them.
+    for name in [
+        "GRBG", "GREN", "TEXT", "PCOD", "GCPR", "GCSZ", "GCLN", "CTXT", "HEAD", "BOTM", "BOTm",
+        "COPY", "KASS", "CUTR", "FEED", "BEEP", "DISp", "DIsp", "DBEG", "PRTX", "SLPB", "LUPC",
+        "AUPC", "CHQR", "TMOD", "NCDC", "STFL", "PPOD", "TABL", "DEPT", "NPDI", "ZDNM", "ARMO",
+        "SVSL", "prds", "pset", "SPAS", "UPAS", "CPNX", "CPCL", "CPPR", "PRBF", "PRFN", "CLBF",
+        "CLFN", "FNST", "BFST", "GETD", "ZSTA", "CFOP", "PZKR", "MDMD", "SPKF", "CCAS", "CFIS",
+        "GLCN", "CNAL", "ARTD", "XMLS", "XMLX", "ARTZ", "DIZV", "PFOP", "SZKR",
+    ] {
+        assert!(names.contains(&name), "{name} is not ignored");
+    }
+    let key = key(12);
+    for name in names {
+        let frames = inserted(sale_frames(), 4, raw(name, "1секрет"));
+        let mirrored = receipt(&frames, None, &maps(), envelope(&key))
+            .unwrap_or_else(|e| panic!("{name} refuses the receipt: {e}"));
+        assert_golden(
+            name,
+            include_str!("golden/canonical/sell.json"),
+            &mirrored.command,
+        );
+        assert_eq!(mirrored.notes.len(), 2, "{name}: {:?}", mirrored.notes);
+        let note = &mirrored.notes[1];
+        assert!(note.contains(name) && !note.contains("секрет"), "{note}");
+    }
+}
+
+/// What the gateway has no document for is refused inside a receipt too, each by its own code
+/// and before any sum of it is looked at.
+#[test]
+fn what_the_gateway_has_no_document_for_is_refused_by_name_inside_a_receipt() {
+    for (opcode, code) in [
+        ("PRAV", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("AVLS", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("CAVL", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("PRBA", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("PPRE", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PSPR", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PRPR", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PSUM", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("ARFI", "PROGRAMMED_ARTICLE_NOT_SUPPORTED"),
+        ("ARBF", "PROGRAMMED_ARTICLE_NOT_SUPPORTED"),
+    ] {
+        let frames = [
+            raw(opcode, "000000100"),
+            raw("COMP", comp(100, 0, [100, 0, 0, 0], "")),
+        ];
+        expect(&frames, (0, opcode, "opcode", code));
+    }
 }
 
 #[test]
@@ -767,6 +1383,19 @@ fn what_the_gateway_has_no_command_for_is_named_never_guessed() {
         ("NNAM0ПДВ", "DEVICE_TAX_PROGRAMMING"),
         ("SZKR1", "CASH_ROUNDING"),
         ("PZKR050", "CASH_ROUNDING"),
+        ("PRAV1", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        (
+            "AVLS00000010000000100Аванс",
+            "ADVANCE_RECEIPT_NOT_SUPPORTED",
+        ),
+        ("CAVL000000100Аванс", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("PRBA1", "ADVANCE_RECEIPT_NOT_SUPPORTED"),
+        ("PPRE", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PPRE1", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PSPR", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PRPR", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("PSUM", "TRANSFER_RECEIPT_NOT_SUPPORTED"),
+        ("ARFI", "PROGRAMMED_ARTICLE_NOT_SUPPORTED"),
         ("PREP1", "RECEIPT_FRAME_ALONE"),
         ("BCHN0000000042", "RECEIPT_FRAME_ALONE"),
         ("FICD", "RECEIPT_FRAME_ALONE"),
@@ -783,16 +1412,55 @@ fn what_the_gateway_has_no_command_for_is_named_never_guessed() {
             "{text}"
         );
     }
-    for opcode in IGNORED {
-        let text = format!("{opcode}0");
-        assert_eq!(
-            command(&text, envelope(&key)),
-            Ok(Translation::Ignored {
-                opcode: opcode.to_string()
-            }),
-            "{text}"
-        );
+    for text in ["KASS", "ARTZ", "DIZV", "PFOP", "COPY", "PZKR", "MDMD2301BB"] {
+        assert!(opcodes::ignored(text), "{text}");
     }
+    for name in opcodes::TABLE.iter().flat_map(|group| group.names) {
+        let text = if *name == "PZKR" {
+            "PZKR".to_string()
+        } else {
+            format!("{name}0")
+        };
+        if opcodes::ignored(&text) {
+            assert_eq!(
+                command(&text, envelope(&key)),
+                Ok(Translation::Ignored {
+                    opcode: (*name).to_string()
+                }),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// The table and what a command on its own becomes agree for every name: refused under the
+/// table's code, a receipt's frame refused as one, or translated.
+#[test]
+fn every_name_of_the_table_is_ignored_refused_by_its_code_or_translated() {
+    let key = key(1);
+    let mut names = 0;
+    for group in opcodes::TABLE {
+        for name in group.names {
+            names += 1;
+            let text = match *name {
+                "CAIO" => "CAIOI0000000100".to_string(),
+                "PZKR" => "PZKR050".to_string(),
+                name => name.to_string(),
+            };
+            let got = command(&text, envelope(&key)).expect("no parameters to refuse");
+            let agree = match (&got, group.refused) {
+                (Translation::NotMirrored { code, .. }, Some(refused)) => *code == refused,
+                (Translation::NotMirrored { code, .. }, None) => *code == "RECEIPT_FRAME_ALONE",
+                (Translation::Mirror(_), None) => {
+                    matches!(group.class, Class::ServiceOperation | Class::Report)
+                }
+                (Translation::Ignored { .. }, None) => opcodes::ignored(&text),
+                (_, Some(_)) => false,
+            };
+            assert!(agree, "{name} ({:?}): {got:?}", group.class);
+        }
+    }
+    assert!(names > 100, "{names}");
 }
 
 #[test]
@@ -812,9 +1480,12 @@ fn opcodes_are_classed_for_cutting_a_stream_into_operations() {
         ("CONF", OpcodeClass::Status),
         ("DISP", OpcodeClass::Status),
         ("CTXT", OpcodeClass::Status),
+        ("KASS", OpcodeClass::Status),
+        ("GRBG", OpcodeClass::Status),
         ("CAIO", OpcodeClass::Other),
         ("NREP", OpcodeClass::Other),
-        ("KASS", OpcodeClass::Other),
+        ("SZKR", OpcodeClass::Other),
+        ("PRAV", OpcodeClass::Other),
         ("XYZW", OpcodeClass::Other),
     ] {
         assert_eq!(opcode_class(opcode), class, "{opcode}");

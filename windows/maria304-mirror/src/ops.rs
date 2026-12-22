@@ -15,7 +15,8 @@
 
 use maria304_driver::bridge::RawFrame;
 use maria304_driver::protocol::Command;
-use maria304_driver::session::canonical::{self, opcode_class, Envelope, OpcodeClass, Translation};
+use maria304_driver::session::canonical::{opcode_class, CashRounding, OpcodeClass};
+use maria304_driver::session::opcodes::{self, Class};
 
 use crate::frames::WireFrame;
 use crate::spool::Dir;
@@ -117,17 +118,37 @@ fn answer_of(frames: &[&WireFrame]) -> Answer {
     }
 }
 
-/// Of no fiscal meaning (`session::canonical::command` says `Ignored`).
-fn ignored(text: &str) -> bool {
-    let envelope = Envelope {
-        fiscal_number: "",
-        cashier_id: "",
-        idempotency_key: "",
-    };
-    matches!(
-        canonical::command(text, envelope),
-        Ok(Translation::Ignored { .. })
-    )
+/// How far the device was allowed to round the cash along the connection: from client frame
+/// number `.0` on, at most `.1` kopecks (`None`: not at all). Before the first entry: not at all.
+pub fn cash_rounding(frames: &[WireFrame]) -> Vec<(u64, Option<u64>)> {
+    let mut out = Vec::new();
+    let mut rounding = CashRounding::default();
+    let mut number = 0;
+    let mut rest = frames;
+    while let Some(start) = rest.iter().position(|frame| frame.dir == Dir::C2d) {
+        let (command, after) = (&rest[start], &rest[start + 1..]);
+        let end = after
+            .iter()
+            .position(|frame| frame.dir == Dir::C2d)
+            .unwrap_or(after.len());
+        if matches!(opcodes::name_of(&command.text), "SZKR" | "PZKR") {
+            let replies: Vec<&WireFrame> = after[..end].iter().collect();
+            if let Answer::Accepted(data) = answer_of(&replies) {
+                rounding.follow(&command.text);
+                data.iter().for_each(|text| rounding.follow(text));
+                out.push((number, rounding.limit()));
+            }
+        }
+        number += 1;
+        rest = &after[end..];
+    }
+    out
+}
+
+/// The rounding allowed at client frame `frame`, from [`cash_rounding`]'s list.
+pub fn cash_rounding_at(list: &[(u64, Option<u64>)], frame: u64) -> Option<u64> {
+    let after = list.partition_point(|(from, _)| *from <= frame);
+    list[..after].last().and_then(|(_, limit)| *limit)
 }
 
 /// Cut `frames` (one connection's, in order) into operations. `closed`: the connection ended.
@@ -179,7 +200,14 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
             },
         };
         let class = opcode_class(&opcode);
-        if class == OpcodeClass::Status || (class == OpcodeClass::Other && ignored(text)) {
+        if opcodes::ignored(text) {
+            // No part of the receipt — but what was printed in it goes along, for the
+            // translator to name in its notes.
+            if let (Some(open), Answer::Accepted(_)) = (receipt.as_mut(), &answer) {
+                if opcodes::find(&opcode).is_some_and(|group| group.class == Class::NonFiscal) {
+                    open.frames.push(raw(text));
+                }
+            }
             if opcode == "UPAS" {
                 cashier = match (&answer, Command::parse_text(text)) {
                     (Answer::Accepted(_), Command::Upas { cashier_id, .. }) => {
