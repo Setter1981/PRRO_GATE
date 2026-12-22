@@ -239,7 +239,8 @@ async fn how_long_a_finding_lasts() {
 
 /// The same (printed: `TRACE LASTS`) of a DRAINED document whose confirmation was lost — the
 /// session's BEGIN, the sale, the session's END — when a start asks about it: told the truth, told
-/// something late.
+/// something late. Asserted: told the truth, no document goes to manual reconciliation and the
+/// register sells. (That it stays OFFLINE meanwhile is the link lane's FINDING-1.)
 #[tokio::test]
 async fn how_long_a_finding_over_a_drained_document_lasts() {
     let fn_id = gateway::FNS[0];
@@ -274,6 +275,11 @@ async fn how_long_a_finding_over_a_drained_document_lasts() {
             lane.link.set(link::LinkState::Refused);
             let a = ask(&mut lane, "SELL", "sale-4", gateway::CASH_SALE).await;
             say(&lane, &format!("{about} a sale, the link down"), Some(&a)).await;
+            if !late {
+                let docs = docs(&lane).await;
+                assert!(a.done(), "{about} {a:?}");
+                assert!(!docs.iter().any(|d| d.contains("MANUAL")), "{docs:?}");
+            }
         }
     }
     // The block a start puts on it, lifted by a start told something late: the register on its way
@@ -303,7 +309,12 @@ async fn how_long_a_finding_over_a_drained_document_lasts() {
         }
         lane.ticks(87).await;
         let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
-        say(&lane, &format!("the {what}, ninety rounds, a sale"), Some(&a)).await;
+        say(
+            &lane,
+            &format!("the {what}, ninety rounds, a sale"),
+            Some(&a),
+        )
+        .await;
     }
 }
 
