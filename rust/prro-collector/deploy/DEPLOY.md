@@ -3,7 +3,8 @@
 One binary, one config, one SQLite file. It listens on loopback; the site's web server forwards
 one sub-path (or one host name) to it over TLS. It observes: its answer to a gateway is the
 `[advice]` from the config, which the gateway only shows, and — where it was asked for (section 6)
-— a wish for more frequent reports for a while, or for another update channel. Nothing else.
+— a wish for more frequent reports for a while, for another update channel, or for a register to go
+offline for a term. Nothing else.
 
 ## 1. Install
 
@@ -157,6 +158,9 @@ Going back to an older binary after a migration has run: it refuses the newer da
 - `0014_update_channel` — `channel_wishes`: the update channel wished for an installation, how many
   reports have come since, when one showed it; on `installations`: `updates_json`, what the newest
   report says of the gateway's updates (NULL from an older gateway). Additive.
+- `0015_offline_wishes` — `offline_wishes`: the last wish for each register to go offline for a term
+  or to end that term, and what the gateway said of it; on `offline_sessions`: `held_by` /
+  `held_until`, the register's hold as the newest report says it. Additive.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
@@ -260,6 +264,26 @@ ignores the wish). A refused wish goes on being named, and the gateway tries it 
 interval, until `clear-channel`. The switch changes where releases come from and nothing else:
 updates off, and "only by the button", stand; the program is never downgraded — a PC moved to a
 channel with an older release waits there for a newer one. To move a PC back, wish its old channel.
+
+**A register offline by command**, when the tax service answers, but wrongly (or on the PC's page,
+«Офлайн за командою»):
+
+```sh
+prro-collector force-offline --config … --register <fiscal number> --for 2h   # one register
+prro-collector force-offline --config … --install-id <id>                     # every register of a PC
+prro-collector force-offline --config … --all --for 30m       # every register; asks for a word
+prro-collector return-online --config … --register <fiscal number>            # or as above
+```
+
+The term (2 hours when none is given, no longest one) runs from the command, not from when the PC
+hears of it: that is with its next pulse or report, up to 5 minutes later. Until it ends the
+register sells offline and does not ask the tax service whether it is back; then it asks by itself,
+and goes online when it is answered. `return-online` ends the term early and does no more than that.
+The gateway may refuse, and says why on the page: no offline codes, the month's offline time spent,
+offline off for the register, a document on its way, a term set by a person at the PC, or
+`[offline] collector_may_force = false` in its config. A refused wish goes on being sent until its
+term is over. The gateway ends a term by itself when its offline limits or the last offline codes
+would stop the sales. An older gateway ignores the wish: «строк минув, не виконано».
 
 ## 7. The overview and the days
 

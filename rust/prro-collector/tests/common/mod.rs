@@ -432,6 +432,7 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
         pace: None,
         // … and before the updates were.
         updates: None,
+        offline_wishes: vec![],
     }
 }
 

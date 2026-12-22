@@ -15,8 +15,8 @@ use crate::web::{esc, seg};
 /// report, minutes later.
 const SHORTEST_S: u32 = 60;
 
-/// `90s`, `30m`, `2h` → seconds, within what a gateway accepts.
-pub fn parse_for(text: &str) -> Result<u32, String> {
+/// `90s`, `30m`, `2h` → seconds.
+pub(crate) fn seconds(text: &str) -> Result<u32, String> {
     let bad = || format!("{text:?}: write a duration as 90s, 30m or 2h");
     let t = text.trim();
     let (number, unit) = t.split_at(t.len() - t.chars().last().map_or(0, char::len_utf8));
@@ -26,11 +26,16 @@ pub fn parse_for(text: &str) -> Result<u32, String> {
         "h" => 3600,
         _ => return Err(bad()),
     };
-    let secs = number
+    number
         .parse::<u32>()
         .ok()
         .and_then(|n| n.checked_mul(unit))
-        .ok_or_else(bad)?;
+        .ok_or_else(bad)
+}
+
+/// [`seconds`], within what a gateway accepts.
+pub fn parse_for(text: &str) -> Result<u32, String> {
+    let secs = seconds(text)?;
     if (SHORTEST_S..=LONGEST_FASTER_S).contains(&secs) {
         Ok(secs)
     } else {
@@ -115,17 +120,20 @@ pub async fn wish(
         }))
 }
 
+/// A moment for the page: the time, and the day when it is not today's.
+pub(crate) fn clock(st: &AppState, t: DateTime<Utc>) -> String {
+    let same_day = st.local_day(t) == st.local_day(st.now());
+    t.with_timezone(&st.tz())
+        .format(if same_day { "%H:%M" } else { "%d.%m %H:%M" })
+        .to_string()
+}
+
 /// The installation page's block: what was asked, what the newest report says it was made under,
 /// and the form.
 pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::Result<String> {
     let mut conn = st.pool.acquire().await?;
     let now = st.now();
-    let clock = |t: DateTime<Utc>| {
-        let same_day = st.local_day(t) == st.local_day(now);
-        t.with_timezone(&st.tz())
-            .format(if same_day { "%H:%M" } else { "%d.%m %H:%M" })
-            .to_string()
-    };
+    let clock = |t: DateTime<Utc>| clock(st, t);
     let mut b = String::from("<h2>Частота звітів</h2>");
     match asked(&mut conn, install_id).await? {
         Some((every_s, until)) if until > now => b.push_str(&format!(

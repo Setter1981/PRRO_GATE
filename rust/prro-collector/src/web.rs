@@ -34,6 +34,7 @@ pub fn routes(base: &str) -> Router<Shared> {
         )
         .route(&p("/install/:id/pace"), post(pace_save))
         .route(&p("/install/:id/channel"), post(channel_save))
+        .route(&p("/install/:id/offline"), post(offline_save))
         .route(&p("/problems"), get(problems))
         .route(&p("/problem/:fp"), get(problem).post(problem_save))
         .route(&p("/crashes"), get(crashes))
@@ -588,6 +589,7 @@ async fn installation_body(
     ));
     b.push_str(&crate::pace::block(st, id, csrf).await?);
     b.push_str(&crate::channel::block(st, id, csrf).await?);
+    b.push_str(&crate::forced_offline::block(st, id, csrf).await?);
 
     let regs = sqlx::query(
         "SELECT r.ordinal, r.fiscal_number, r.mode, r.node_mode, r.shift_state, \
@@ -1257,6 +1259,58 @@ async fn channel_save(
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match done {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfflineForm {
+    #[serde(default)]
+    csrf: String,
+    /// Empty — every register of the installation.
+    #[serde(default)]
+    register: String,
+    #[serde(default, rename = "for")]
+    lasts: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Wish the installation's register (or all of them) offline for a term, or that ended (as
+/// `prro-collector force-offline` / `return-online`).
+async fn offline_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<OfflineForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let which = crate::forced_offline::Which {
+        install_id: Some(&id),
+        fiscal_number: (!f.register.is_empty()).then_some(f.register.as_str()),
+    };
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "return" => crate::forced_offline::end(&st.pool, which, st.now()).await,
+        "force" => {
+            let Ok(for_s) = crate::forced_offline::parse_term(&f.lasts) else {
+                return (StatusCode::BAD_REQUEST, "строк: 30m, 2h; від 1m").into_response();
+            };
+            crate::forced_offline::force(&st.pool, which, for_s, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
+        Ok(0) => (StatusCode::NOT_FOUND, "такої каси на цьому ПК немає").into_response(),
         Ok(_) => {
             Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
         }

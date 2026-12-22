@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, Subcommand};
 use prro_collector::config::Config;
 use prro_collector::state::{self, DiskProbe, SystemClock};
-use prro_collector::{auth, channel, export, logfile, pace, router, spawn_loops, store, web};
+use prro_collector::{
+    auth, channel, export, forced_offline, logfile, pace, router, spawn_loops, store, web,
+};
 
 #[derive(Parser)]
 #[command(
@@ -148,6 +150,41 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Send registers offline for a term, though the tax service answers: every register of an
+    /// installation (--install-id), one register (--register, wherever it is), or every register
+    /// known now (--all, asks for a word). Carried in every answer until a report says it is done
+    /// or the term is over; the gateway judges it by its own rules.
+    ForceOffline {
+        #[arg(long)]
+        config: PathBuf,
+        /// The full id.
+        #[arg(long, conflicts_with = "all", required_unless_present_any = ["all", "register"])]
+        install_id: Option<String>,
+        /// The register's fiscal number.
+        #[arg(long, conflicts_with = "all")]
+        register: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// For how long, from now: 30m, 2h.
+        #[arg(long = "for", value_parser = forced_offline::parse_term,
+              default_value = forced_offline::DEFAULT_TERM)]
+        lasts: u32,
+    },
+    /// End the forced offline of registers early (named as in force-offline; one not carried out
+    /// yet is dropped). The gateway then asks the tax service by itself, and goes online when it
+    /// answers. A term ordered at the PC stands.
+    ReturnOnline {
+        #[arg(long)]
+        config: PathBuf,
+        /// The full id.
+        #[arg(long, conflicts_with = "all", required_unless_present_any = ["all", "register"])]
+        install_id: Option<String>,
+        /// The register's fiscal number.
+        #[arg(long, conflicts_with = "all")]
+        register: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
     /// Delete everything recorded about one installation (its registers with their numbers and
     /// names included). The chains set with set-chain stay: they belong to the businesses.
     DeleteInstallation {
@@ -185,6 +222,17 @@ async fn open(config: &Path) -> anyhow::Result<(Config, sqlx::SqlitePool)> {
     let cfg = Config::load(config)?;
     let pool = state::open_db(&cfg.database).await?;
     Ok((cfg, pool))
+}
+
+/// A command for every register known: how many, and `word` typed on standard input — or nothing
+/// happens.
+async fn confirm_all(pool: &sqlx::SqlitePool, word: &str) -> anyhow::Result<()> {
+    let n = forced_offline::count(pool, forced_offline::Which::default()).await?;
+    eprintln!("EVERY register of every installation: {n}. Type {word} to go on:");
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    anyhow::ensure!(line.trim() == word, "not confirmed: nothing was changed");
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -364,6 +412,43 @@ async fn main() -> anyhow::Result<()> {
             let n = channel::clear(&pool, install_id.as_deref()).await?;
             anyhow::ensure!(n > 0, "no wish for another channel is waiting");
             println!("ok, installations: {n}");
+        }
+        Cmd::ForceOffline {
+            config,
+            install_id,
+            register,
+            all,
+            lasts,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let which = forced_offline::Which {
+                install_id: install_id.as_deref(),
+                fiscal_number: register.as_deref(),
+            };
+            if all {
+                confirm_all(&pool, "OFFLINE").await?;
+            }
+            let n = forced_offline::force(&pool, which, lasts, chrono::Utc::now()).await?;
+            anyhow::ensure!(n > 0, "no such register");
+            println!("ok, registers: {n}");
+        }
+        Cmd::ReturnOnline {
+            config,
+            install_id,
+            register,
+            all,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let which = forced_offline::Which {
+                install_id: install_id.as_deref(),
+                fiscal_number: register.as_deref(),
+            };
+            if all {
+                confirm_all(&pool, "RETURN").await?;
+            }
+            let n = forced_offline::end(&pool, which, chrono::Utc::now()).await?;
+            anyhow::ensure!(n > 0, "no such register");
+            println!("ok, registers: {n}");
         }
         Cmd::DeleteInstallation {
             config,

@@ -399,6 +399,7 @@ pub async fn apply_arrived_report(
         .execute(&mut *conn)
         .await?;
         crate::channel::reported(conn, id, r.updates.as_ref(), now).await?;
+        crate::forced_offline::reported(conn, id, &r.offline_wishes, now).await?;
     }
     // The PC's name for this report's alerts — after its host data (a host name) is stored.
     let name = install_name(conn, id).await;
@@ -839,7 +840,9 @@ async fn offline_session_seen(
     })
     .join(", ");
     let whole = if newer {
-        "state = excluded.state, reported_at = excluded.reported_at, "
+        // The hold too: a report without one says it is over.
+        "state = excluded.state, reported_at = excluded.reported_at, \
+         held_by = excluded.held_by, held_until = excluded.held_until, "
     } else {
         ""
     };
@@ -850,8 +853,8 @@ async fn offline_session_seen(
          ended_at, ended_as, link_lost_at, went_offline_by, last_failed_probe_at, \
          probes_failed, link_detected_at, returned_by, operator_go_online_at, drain_started_at, \
          drain_finished_at, node_online_at, documents_json, drain_interrupts, \
-         drain_passes_partial, held, reported_at, updated_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         drain_passes_partial, held, held_by, held_until, reported_at, updated_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
          ON CONFLICT(install_id, register_key, session) DO UPDATE SET {whole}{set}, \
          drain_interrupts = MAX(offline_sessions.drain_interrupts, excluded.drain_interrupts), \
          drain_passes_partial = \
@@ -881,6 +884,8 @@ async fn offline_session_seen(
     .bind(num(o.drain_interrupts))
     .bind(num(o.drain_passes_partial))
     .bind(o.held)
+    .bind(text(&o.held_by))
+    .bind(o.held_until.as_deref().and_then(parse_ts).map(ts))
     .bind(reported_at)
     .bind(now_s)
     .execute(&mut *conn)

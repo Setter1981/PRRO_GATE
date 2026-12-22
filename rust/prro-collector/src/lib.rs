@@ -2,8 +2,9 @@
 //! aggregates in one SQLite file, shows them on simple pages and alerts to Telegram.
 //!
 //! It OBSERVES. Its only answer to a gateway is an [`Advice`]: the configured latest version and
-//! notice, which the gateway only shows, and the two wishes it acts on, within its own limits: more
-//! frequent reports for a while ([`pace`]), and another update channel ([`channel`]).
+//! notice, which the gateway only shows, and the wishes it acts on, within its own limits: more
+//! frequent reports for a while ([`pace`]), another update channel ([`channel`]), and a register
+//! sent offline for a term ([`forced_offline`]).
 //!
 //! [`Advice`]: prro_telemetry_contract::Advice
 
@@ -12,6 +13,7 @@ pub mod auth;
 pub mod channel;
 pub mod config;
 pub mod export;
+pub mod forced_offline;
 pub mod gzip;
 pub mod health;
 pub mod ingest;

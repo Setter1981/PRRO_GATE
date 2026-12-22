@@ -117,8 +117,9 @@ fn internal(e: impl std::fmt::Display) -> Refuse {
 
 /// The only body a gateway ever gets from us — to a report, a repeated one included, and to a
 /// pulse: the configured advice, the more frequent reports asked of this installation while they
-/// last, and the update channel wished for it until a report shows it. A wish that cannot be read
-/// is left out: what arrived is stored, and the next answer carries it again.
+/// last, the update channel wished for it until a report shows it, and its registers to send
+/// offline or to end that for, until a report says it is done. A wish that cannot be read is left
+/// out: what arrived is stored, and the next answer carries it again.
 async fn answer(st: &AppState, install_id: &str) -> Advice {
     let report_faster = crate::pace::wish(&st.pool, install_id, st.now())
         .await
@@ -132,11 +133,20 @@ async fn answer(st: &AppState, install_id: &str) -> Advice {
             tracing::error!(error = %e, "the wished update channel cannot be read");
             None
         });
+    let (forced_offline, return_online) =
+        crate::forced_offline::wishes(&st.pool, install_id, st.now())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "the offline wishes cannot be read");
+                (Vec::new(), Vec::new())
+            });
     Advice {
         latest_version: st.cfg.advice.latest_version.clone(),
         notice: st.cfg.advice.notice.clone(),
         report_faster,
         update_channel,
+        forced_offline,
+        return_online,
     }
 }
 
