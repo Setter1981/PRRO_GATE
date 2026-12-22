@@ -96,11 +96,18 @@ port: when a later command of 1C follows, or the link ends (`DEVICE_NO_ANSWER`).
 untouched by `open` and `close`; the register's `READY` to a probe is not the answer to the command
 before it. Without CRC the last frame of a direction is known to be whole only when more bytes
 follow it, or at an `open`, `close` or `ports_closed`: on such a link the last command before a
-pause is mirrored when the next one comes or 1C closes the port. With CRC on there is no such wait.
+pause is mirrored when the next one comes or 1C closes the port. In a direction known to use CRC
+these events complete nothing — the two CRC bytes may still be on their way — and there is no such
+wait: the frame is whole when they are there.
 
-**Day files.** A link is counted from its first line in the files given: while a state file is in
-use, keep the day file a link began in. A state file written by a build before 2026-12-22 counted
-the frames of a serial link by other rules: start with a new one (and `--from-now`).
+**At a site, two rules for people:**
+
+- With this build start a **new state file** (and `--from-now`). One written by a build before
+  2026-12-22 counted the frames of a serial link by other rules: what it calls done, and the keys,
+  can be shifted.
+- **Do not remove or move away the day file a link began in** while its state file is in use: a
+  link's frames are counted from its first line in the files given. The tap itself never deletes
+  day files.
 
 ## The rules of `run`
 
