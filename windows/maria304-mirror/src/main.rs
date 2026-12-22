@@ -40,10 +40,16 @@ options:
                                cashier's operations are not mirrored)
   --pay-map FORM=TYPE          device payment form (0..19) -> CASH | CASHLESS_1 | CASHLESS_2 |
                                CASHLESS_3 | FORM:n (repeatable; form 0 is CASH unless given)
-  --tax-map LETTERS=GROUP      a line's tax letters, Cyrillic А..З as the line gives them (АГ for
-                               two, - for none) -> the gateway's tax group number (repeatable)
-  --summary                    translate only: print only the counts - no receipt content
+  --tax-map LETTERS=GROUP      a line's tax letters, Cyrillic А..З, in calculation order (БА: Б is
+                               calculated first, then А - the order NLPR gives, else the line's;
+                               - for none) -> the gateway's tax group number (repeatable)
+  --summary                    translate only: print only the counts, and what is to be mapped (the
+                               cashier names, tax letters and payment forms seen) - no receipt
+                               content
   --follow                     run only: keep watching the folder, once a second
+  --from-now                   run only: with no state file yet, leave out everything recorded so
+                               far and start after it (a receipt still open goes when it closes);
+                               with a state file, no effect: the run goes on from it
   --heartbeat-dir DIR          run only: keep DIR\\maria304-mirror.heartbeat.json up to date (the
                                companions folder the gateway reads, e.g.
                                %ProgramData%\\PrroWebCheckTee\\companions; made if missing): alive,
@@ -70,6 +76,7 @@ struct Options {
     gateways: BTreeMap<String, String>,
     summary_only: bool,
     follow: bool,
+    from_now: bool,
     state: Option<PathBuf>,
     journal: Option<PathBuf>,
     heartbeat_dir: Option<PathBuf>,
@@ -107,6 +114,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--summary" => options.summary_only = true,
             "--follow" => options.follow = true,
+            "--from-now" => options.from_now = true,
             "--state" => options.state = Some(PathBuf::from(value()?)),
             "--journal" => options.journal = Some(PathBuf::from(value()?)),
             "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value()?)),
@@ -205,7 +213,11 @@ fn translate_command(options: &Options, out: &mut dyn Write) -> Result<(), Strin
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
         }
     }
-    let summary = json!({"summary": translated.summary, "unreadable_lines": translated.unreadable});
+    let summary = json!({
+        "summary": translated.summary,
+        "unreadable_lines": translated.unreadable,
+        "to_map": translated.vocabulary,
+    });
     writeln!(out, "{summary}").map_err(|e| e.to_string())
 }
 
@@ -265,13 +277,14 @@ fn run_loop(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let mut verified = BTreeSet::new();
+    let mut from_now = options.from_now;
     loop {
         let files = files(&options.paths).inspect_err(|e| {
             if let Some(heartbeat) = heartbeat {
                 heartbeat.error(heartbeat::kind::SPOOL_READ_FAILED, e);
             }
         })?;
-        let counts = Runner {
+        let mut runner = Runner {
             gateway: &mut *gateway,
             config: &options.config,
             retry: Retry::default(),
@@ -279,9 +292,15 @@ fn run_loop(
             journal_path: journal,
             verified: &mut verified,
             heartbeat,
+        };
+        if std::mem::take(&mut from_now) {
+            let left_out = runner.start_from_now(&files).map_err(|e| e.to_string())?;
+            if let Some(operations) = left_out {
+                let line = json!({"from_now": {"operations_left_out": operations}});
+                writeln!(out, "{line}").map_err(|e| e.to_string())?;
+            }
         }
-        .pass(&files)
-        .map_err(|e| e.to_string())?;
+        let counts = runner.pass(&files).map_err(|e| e.to_string())?;
         // While following, an idle pass prints nothing; a single pass always reports.
         if !counts.is_empty() || !options.follow {
             writeln!(out, "{}", json!({"pass": counts.to_json()})).map_err(|e| e.to_string())?;
