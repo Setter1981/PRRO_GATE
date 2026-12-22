@@ -573,7 +573,11 @@ async fn backlog(pool: &SqlitePool, fn_id: &str) -> i64 {
 /// issuance, `fiscal_documents::is_issued` (an online document: its server number stamped; an
 /// offline one: at `OFFLINE_LOCAL_ACK` or beyond). P3 reads it: a document the operator ruled not
 /// accepted rests `REQUIRES_MANUAL_RECONCILIATION` with no number, and is not issued.
-pub async fn documents_of(pool: &SqlitePool, fn_id: &str, idem: &str) -> Vec<(String, String, bool)> {
+pub async fn documents_of(
+    pool: &SqlitePool,
+    fn_id: &str,
+    idem: &str,
+) -> Vec<(String, String, bool)> {
     let rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
         "SELECT lower(hex(fd.document_id)), fd.state, fd.offline_fiscal_no, fd.server_fiscal_no \
          FROM fiscal_documents fd \

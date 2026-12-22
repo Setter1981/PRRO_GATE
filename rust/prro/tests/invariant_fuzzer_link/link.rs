@@ -312,9 +312,7 @@ impl LinkChannel {
             .unwrap()
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.after.is_none() && !e.died && only.is_none_or(|f| f == e.fn_id)
-            })
+            .filter(|(_, e)| e.after.is_none() && !e.died && only.is_none_or(|f| f == e.fn_id))
             .map(|(i, e)| (i, e.fn_id.clone(), e.before.audit))
             .collect();
         for (i, fn_id, from) in open {
@@ -640,8 +638,9 @@ impl DpsChannel for LinkChannel {
             return truth;
         };
         let latest = server.peer.latest_check();
-        let given =
-            read_fault::last_chk_under(kind, latest.as_ref(), |k| server.peer.check_accepted_ago(k));
+        let given = read_fault::last_chk_under(kind, latest.as_ref(), |k| {
+            server.peer.check_accepted_ago(k)
+        });
         let distorted = !read_fault::same_check(&given, &truth);
         let said_nothing = matches!(&given, Ok(a) if a.id.is_empty());
         self.open_read(&fn_id, kind, distorted, said_nothing).await;

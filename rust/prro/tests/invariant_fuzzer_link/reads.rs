@@ -496,9 +496,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                pending Z",
         place: "services/write_path/inline.rs, the Z's quiescence gate (Pending); the shift \
                 guards over an unconfirmed shift document",
-        condition: |e, what| {
-            is_inline_confirm(e) && matches!(what, What::RefusedOverUnconfirmed)
-        },
+        condition: |e, what| is_inline_confirm(e) && matches!(what, What::RefusedOverUnconfirmed),
     },
     // The two below follow from a finding above without a further broken answer: their conditions
     // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`]), not over an event.
@@ -852,7 +850,9 @@ impl Case {
                         let reads = self.r();
                         reads.taint(reg, MANUAL_TIP, Mark::Mode("BLOCKED".into()));
                         reads.stats.finding(MANUAL_TIP);
-                        self.note(format!("   {MANUAL_TIP} on r{reg}: BLOCKED on a true answer"));
+                        self.note(format!(
+                            "   {MANUAL_TIP} on r{reg}: BLOCKED on a true answer"
+                        ));
                     }
                 }
                 for d in gateway::ledger(self.lane.db(), &fn_id).await {
@@ -910,7 +910,8 @@ impl Case {
             .into_iter()
             .filter(|d| lane::RESTING.contains(&d.state.as_str()))
             .collect();
-        let at_kvt2 = |d: &gateway::LedgerDoc| d.state == "KVT2" && refused.contains(&d.document_id);
+        let at_kvt2 =
+            |d: &gateway::LedgerDoc| d.state == "KVT2" && refused.contains(&d.document_id);
         let under_the_tip = self.manual_tip(reg);
         if resting.is_empty()
             || !(resting.iter()).all(|d| at_kvt2(d) || (under_the_tip && d.state == "KVT1"))
@@ -1095,7 +1096,10 @@ impl Case {
                  since ({code})",
                 q.command
             );
-            self.note(format!("the replay of {} refused ({code}): admitted", q.idem));
+            self.note(format!(
+                "the replay of {} refused ({code}): admitted",
+                q.idem
+            ));
             *self.r().stats.follow_ups.entry(line).or_insert(0) += 1;
             return true;
         }
@@ -1106,7 +1110,10 @@ impl Case {
             || reads.document_taint(&doc)
             || reads.mode_taint(q.reg).is_some()
         {
-            self.note(format!("the replay of {} refused ({code}): admitted", q.idem));
+            self.note(format!(
+                "the replay of {} refused ({code}): admitted",
+                q.idem
+            ));
             self.r().stats.replays_refused += 1;
             return true;
         }
@@ -1297,16 +1304,30 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
         }
         for ((_, kind), row) in rows {
             let cells: Vec<String> = row.iter().map(|(did, n)| format!("{n} x {did}")).collect();
-            eprintln!("TRACE   R4 {caller} | {} | {}", kind.label(), cells.join("; "));
+            eprintln!(
+                "TRACE   R4 {caller} | {} | {}",
+                kind.label(),
+                cells.join("; ")
+            );
         }
     }
     for f in KNOWN_READ_FINDINGS {
         let n = s.findings.get(f.id).copied().unwrap_or(0);
         let cases = s.finding_cases.get(f.id).copied().unwrap_or(0);
-        let class = if f.ordinary { "RED (ordinary)" } else { "finding" };
-        eprintln!("TRACE   {} {class}: {n} times in {cases} cases — {}", f.id, f.what);
+        let class = if f.ordinary {
+            "RED (ordinary)"
+        } else {
+            "finding"
+        };
+        eprintln!(
+            "TRACE   {} {class}: {n} times in {cases} cases — {}",
+            f.id, f.what
+        );
         if f.ordinary && n > 0 {
-            red.push(format!("{} ({n} times in {cases} cases): {} — {}", f.id, f.what, f.place));
+            red.push(format!(
+                "{} ({n} times in {cases} cases): {} — {}",
+                f.id, f.what, f.place
+            ));
         }
     }
     eprintln!(

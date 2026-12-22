@@ -144,46 +144,49 @@ async fn mode(lane: &Lane) -> String {
     gateway::node_mode(lane.db(), gateway::FNS[0]).await
 }
 
+/// Print where register 0 stands: its mode, its documents, an answer to its program.
+async fn say(lane: &Lane, when: &str, answer: Option<&gateway::Answer>) {
+    let answer = answer.map_or(String::new(), |a| format!("answered {} {}; ", a.status, a.code));
+    let (mode, docs) = (mode(lane).await, docs(lane).await);
+    eprintln!("TRACE LASTS {when}: {answer}{mode} {docs:?}");
+}
 /// How long each finding lasts, on true answers from then on (printed: `TRACE LASTS`). Asserted is
 /// only what must stay true: the next start lifts READ-4's block, and a late answer at the drain's
 /// confirm heals by itself. What a finding does wrong is not pinned here.
 #[tokio::test]
 async fn how_long_a_finding_lasts() {
     let fn_id = gateway::FNS[0];
-    let say = |line: String| eprintln!("TRACE LASTS {line}");
 
     // READ-4: blocked at a start; ninety rounds; the next start.
     let mut lane = a_register_that_sells().await;
     lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
     lane.reboot().await;
-    say(format!("READ-4 after the start: {}", mode(&lane).await));
+    say(&lane, "READ-4 after the start", None).await;
     lane.ticks(90).await;
     let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(format!("READ-4 ninety rounds later: {}, a sale: {} {}", mode(&lane).await, a.status, a.code));
+    say(&lane, "READ-4 a sale ninety rounds later", Some(&a)).await;
     lane.reboot().await;
-    say(format!("READ-4 after the next start: {}", mode(&lane).await));
+    say(&lane, "READ-4 after the next start", None).await;
     assert_eq!(mode(&lane).await, "ONLINE");
 
     // READ-1 / READ-11: the refused request's document; the shift's Z; a start; the Z again.
     let mut lane = a_register_that_sells().await;
     lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
     let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(format!("READ-1 the sale: {} {}, {:?}", a.status, a.code, docs(&lane).await));
+    say(&lane, "READ-1 the sale", Some(&a)).await;
     let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(format!("READ-1 its replay at once: {} {}", a.status, a.code));
+    say(&lane, "READ-1 its replay at once", Some(&a)).await;
     lane.ticks(1).await;
-    say(format!("READ-11 one round later: {:?}", docs(&lane).await));
+    say(&lane, "READ-11 one round later", None).await;
     lane.ticks(89).await;
-    say(format!("READ-11 ninety rounds later: {:?}", docs(&lane).await));
     let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(format!("READ-11 its replay: {} {}", a.status, a.code));
+    say(&lane, "READ-11 its replay ninety rounds later", Some(&a)).await;
     let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
-    say(format!("READ-11 the shift's Z: {} {} {}", a.status, a.code, a.message));
+    say(&lane, "READ-11 the shift's Z", Some(&a)).await;
     lane.reboot().await;
-    say(format!("READ-11 after a start: {}, {:?}, start errors {:?}", mode(&lane).await, docs(&lane).await, lane.start_errors));
+    say(&lane, "READ-11 after a start", None).await;
     let a = ask(&mut lane, "Z_REPORT", "z-2", gateway::NO_GOODS).await;
-    say(format!("READ-11 the Z after the start: {} {} {}", a.status, a.code, a.message));
-    say(format!("READ-11 at the end: {}, {:?}", mode(&lane).await, docs(&lane).await));
+    say(&lane, "READ-11 the Z after the start", Some(&a)).await;
 
     // READ-2 / READ-12: the document in manual reconciliation; the Z; a start; one more.
     for sale_after in [false, true] {
@@ -192,21 +195,20 @@ async fn how_long_a_finding_lasts() {
         ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
         lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
         lane.ticks(1).await;
-        let at = format!("READ-2 (a sale after it: {sale_after})");
-        say(format!("{at}: {}, {:?}", mode(&lane).await, docs(&lane).await));
+        say(&lane, "READ-2 after the tick", None).await;
         let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-        say(format!("{at} the replay of its request: {} {}", a.status, a.code));
+        say(&lane, "READ-2 the replay of its request", Some(&a)).await;
         if sale_after {
             let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
-            say(format!("{at} the next sale: {} {}", a.status, a.code));
+            say(&lane, "READ-2 one more sale", Some(&a)).await;
         }
         let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
-        say(format!("{at} the shift's Z: {} {}", a.status, a.code));
+        say(&lane, "READ-2 the shift's Z", Some(&a)).await;
         lane.reboot().await;
-        say(format!("{at} after a start: {}", mode(&lane).await));
+        say(&lane, "READ-12 after a start", None).await;
         lane.reboot().await;
         lane.ticks(90).await;
-        say(format!("{at} after one more and ninety rounds: {}, {:?}", mode(&lane).await, docs(&lane).await));
+        say(&lane, "READ-12 one more start, ninety rounds", None).await;
     }
 
     // The drain's confirm told something late, five times running.
@@ -222,12 +224,9 @@ async fn how_long_a_finding_lasts() {
                 lane.ticks(1).await;
                 rounds += 1;
             }
-            say(format!(
-                "the drain's confirm, {} x {calls}: {} after {rounds} rounds, {:?}",
-                kind.label(),
-                mode(&lane).await,
-                did(&lane).await
-            ));
+            let label = kind.label();
+            let when = format!("the drain's confirm, {label} x {calls}, {rounds} rounds later");
+            say(&lane, &when, None).await;
             if kind == FaultKind::Lag(1) {
                 assert_eq!(mode(&lane).await, "ONLINE", "after {rounds} rounds");
             }

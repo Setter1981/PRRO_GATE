@@ -227,11 +227,17 @@ const CALLERS: &[(&[&str], &str)] = &[
         "start: tip guard (boot_phase::run_boot_tip_guard)",
     ),
     (
-        &["held_resolution::converge_after_accept", "dispatch_sent_via_probe"],
+        &[
+            "held_resolution::converge_after_accept",
+            "dispatch_sent_via_probe",
+        ],
         "held resolver: SENT probe after its acceptance (converge_after_accept)",
     ),
     (
-        &["held_resolution::converge_after_accept", "confirm_drain_doc"],
+        &[
+            "held_resolution::converge_after_accept",
+            "confirm_drain_doc",
+        ],
         "held resolver: confirm after its acceptance (converge_after_accept)",
     ),
     (
@@ -299,9 +305,7 @@ pub fn caller_of() -> Result<&'static str, String> {
     let stack: Vec<String> = trace.lines().filter_map(production_function).collect();
     CALLERS
         .iter()
-        .find(|(needles, _)| {
-            (needles.iter()).all(|n| stack.iter().any(|f| f.contains(n)))
-        })
+        .find(|(needles, _)| (needles.iter()).all(|n| stack.iter().any(|f| f.contains(n))))
         .map(|(_, name)| *name)
         .ok_or_else(|| {
             let at: Vec<&str> = (trace.lines().map(str::trim))
@@ -486,7 +490,9 @@ impl ReadEvent {
             }
             match state.as_str() {
                 "REQUIRES_MANUAL_RECONCILIATION" => out.push(Decision::DocumentManual(id.clone())),
-                "REJECTED" | "ABORTED" | "CANCELLED" => out.push(Decision::DocumentDead(id.clone())),
+                "REJECTED" | "ABORTED" | "CANCELLED" => {
+                    out.push(Decision::DocumentDead(id.clone()))
+                }
                 _ => {}
             }
         }
