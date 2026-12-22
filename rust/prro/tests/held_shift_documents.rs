@@ -561,7 +561,11 @@ async fn past_three_attempts_only_the_operator_sends() {
             HeldOutcome::Kept(KeepReason::ResendAttemptsSpent { used: 3 }),
             "{command}"
         );
-        assert_eq!(g.tax.sends(), sends, "{command}: the resolver sends no more");
+        assert_eq!(
+            g.tax.sends(),
+            sends,
+            "{command}: the resolver sends no more"
+        );
 
         let report = press(&g).await;
         assert_eq!(report.exit_code, 0, "{report:?}");
