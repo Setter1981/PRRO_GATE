@@ -249,34 +249,10 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
 /// finding of the report. (Round 2: FINDING-2 was the definition's error and is gone — see
 /// [`shift_stop`]; NOT-IN-TABLE-1 is no row — an unscripted send is "forced by the interpreter",
 /// [`RegRecord::unscripted`].)
-const KNOWN_STOPS: &[KnownStop] = &[
-    KnownStop {
-        // FINDING-3 (round 2, first met on the merged base `0f116a2a`; whether the base made it
-        // reachable is not established — none of its commits touches the codes request or the
-        // tip guard) — row 17 says a restart may not
-        // invent a stop without an earlier crash / lost answer / debt; after a LOST answer to a
-        // codes request (`Replenish(Ambiguous)`, row 19 arms the register) the restart's tip
-        // guard BLOCKS the register: the tax service's latest check is the request, whose content
-        // hash is not our delivered tip (`boot_phase.rs:3285-3326` `tip_consistency` →
-        // `Diverged`, `block_on_stale_tip` :3332, audit `TIP_GUARD_STALE_LEDGER`). The fork row
-        // 19 means, met at a restart instead of at a `-12`. Minimal case
-        // (harness_offline_seeded): `[GoOnline([Ack, Ack]), OnlineZReport([Ack, Ack]),
-        // Replenish(Ambiguous), Reboot]`. Masked: row 17, node `BLOCKED`, row 19 armed.
-        name: "FINDING-3",
-        masks: |red| {
-            matches!(
-                red,
-                Red::Stop {
-                    kind: Kind::Reboot,
-                    row: 17,
-                    mode: "BLOCKED",
-                    rec,
-                    ..
-                } if rec.armed_codes_fork
-            )
-        },
-    },
-];
+///
+/// Empty since 2026-12-22: FINDING-1 and FINDING-3 are fixed in the product, and their minimal
+/// cases run in `directed`.
+const KNOWN_STOPS: &[KnownStop] = &[];
 
 /// One masked finding: its name and the condition it masks (an S1a red: the step's kind, leaves
 /// and row; an S1b red: the register's record and what is not WORKING).
@@ -2078,6 +2054,43 @@ mod directed {
             .await;
             a_start_that_stops_over(&ctx, 2).await;
         });
+    }
+
+    /// The minimal case of the former mask FINDING-1: the register's first document held after a
+    /// crash, not taken by a service that holds nothing. S1b holds the register to WORKING at the
+    /// end (the held resolver reads "holds nothing" as the predecessor of a first document).
+    #[test]
+    fn a_held_first_document_the_service_did_not_take_heals() {
+        let _case = case("directed");
+        crate::drive(&[Op::CrashSend(PeerTruth::NotTook)], false);
+        let rec = record_of(DRIVEN);
+        assert!(rec.crashed_or_lost, "fixture: the crash is recorded");
+        assert!(rec.causes.is_empty() && !rec.forced && !rec.unscripted);
+    }
+
+    /// The former mask FINDING-3: a codes request the tax service processed and whose answer was
+    /// lost, then a start. The start settles the request by the latest check
+    /// (`offline_code_replenish::settle_with_latest_check`) and its tip guard blocks nothing. Both
+    /// losses: the question after the lost answer answered at once, and lost too.
+    #[test]
+    fn a_start_after_a_lost_codes_answer_blocks_nothing() {
+        for leaf in [ReplenishLeaf::Ambiguous, ReplenishLeaf::AmbiguousUnasked] {
+            rt().block_on(async {
+                let _case = case("directed");
+                let mut ctx = FuzzCtx::new_online_open_shift().await;
+                watched(&mut ctx, Op::OnlineSell(DpsScript::ack_path())).await;
+                let before = ctx.read_seed().await;
+                watched(&mut ctx, Op::Replenish(leaf)).await;
+                watched(&mut ctx, Op::Reboot).await;
+                assert_ne!(
+                    ctx.read_seed().await,
+                    before,
+                    "fixture: the service processed the request, and it was settled ({leaf:?})"
+                );
+                assert_eq!(ctx.read_node_mode().await, NodeMode::Online, "{leaf:?}");
+                assert!(!stopped(&ctx).await, "{leaf:?}");
+            });
+        }
     }
 
     /// The table is exact on the rows the design names by example.
