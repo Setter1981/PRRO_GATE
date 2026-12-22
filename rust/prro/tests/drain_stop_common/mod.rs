@@ -92,6 +92,26 @@ pub struct TaxService {
     cut: Mutex<Option<(usize, Arc<prro::transports::dps::GrpcDpsChannel>)>>,
     pub envelopes: Mutex<Vec<CheckEnvelope>>,
     refused: Mutex<Vec<String>>,
+    /// Every code request (T=112) it received, signed; its answer is always lost.
+    code_requests: Mutex<Vec<Vec<u8>>>,
+    /// A document whose `<MAC>` is not the content hash of its latest check is refused `-12`.
+    chain_checked: AtomicBool,
+}
+
+/// The hash inside the `<MAC>` of a document's XML, lower hex.
+pub fn mac_of(xml: &[u8]) -> String {
+    let text = String::from_utf8_lossy(xml);
+    let open = text.rfind("<MAC").expect("a <MAC> element");
+    let inner = open + text[open..].find('>').expect("the element's end") + 1;
+    let close = inner + text[inner..].find("</MAC>").expect("</MAC>");
+    text[inner..close].to_lowercase()
+}
+
+/// `sha256` of the content of a signed document.
+pub fn content_hash(signed: &[u8]) -> [u8; 32] {
+    let content =
+        prro_crypto::cms::signed_data::extract_econtent(signed).expect("an attached CMS");
+    sha2::Sha256::digest(&content).into()
 }
 
 impl TaxService {
@@ -116,7 +136,31 @@ impl TaxService {
             cut: Mutex::new(None),
             envelopes: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            code_requests: Mutex::new(Vec::new()),
+            chain_checked: AtomicBool::new(false),
         })
+    }
+    /// From now a document whose `<MAC>` is not the content hash of the latest check is refused
+    /// `-12`, as the tax service checks its chain.
+    pub fn check_the_chain(&self) {
+        self.chain_checked.store(true, Ordering::SeqCst);
+    }
+    /// The last code request (its answer lost) was PROCESSED: it is the latest check, a link of
+    /// the chain. Returns its number.
+    pub fn process_code_request(&self) -> String {
+        let requests = self.code_requests.lock().unwrap().clone();
+        let id = format!("T112-{}", requests.len());
+        self.show_content_as_latest(&id, requests.last().expect("a code request"));
+        id
+    }
+    /// `lastChk` answers the check `id` with the signed content `signed`.
+    pub fn show_content_as_latest(&self, id: &str, signed: &[u8]) {
+        *self.last_id.lock().unwrap() = Some(id.to_string());
+        *self.last_sign.lock().unwrap() = Some(signed.to_vec());
+    }
+    /// It holds the document `id` with the signed bytes `signed` already, as its latest check.
+    pub fn hold(&self, id: &str, signed: &[u8]) {
+        self.take(id, signed);
     }
     /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
     pub fn drop_send_in(&self, ahead: usize) {
@@ -294,6 +338,25 @@ impl DpsChannel for TaxService {
                 ),
             });
         }
+        if self.chain_checked.load(Ordering::SeqCst) {
+            let store = self.last_sign.lock().unwrap().as_deref().map(content_hash);
+            let store: String = store
+                .unwrap_or([0u8; 32])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let content = prro_crypto::cms::signed_data::extract_econtent(&envelope.check_sign)
+                .expect("an attached CMS");
+            let chk = mac_of(&content);
+            // A register's very first document has no hash in its `<MAC>`.
+            if chk != store && !(chk.is_empty() && store == "00".repeat(32)) {
+                self.refused.lock().unwrap().push(id);
+                return Err(DpsError::Server {
+                    code: -12,
+                    message: format!("ERROR_BAD_HASH_PREV  store {store} chk {chk}"),
+                });
+            }
+        }
         self.take(&id, &envelope.check_sign);
         if *self.lose_answer.lock().unwrap() == Some(n) {
             return Err(DpsError::Transport(
@@ -370,7 +433,11 @@ impl DpsChannel for TaxService {
         Err(DpsError::Transport("stub: no operator list".into()))
     }
 
-    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+    async fn ask_offline_codes(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> Result<OfflineCodesResponse, DpsError> {
+        self.code_requests.lock().unwrap().push(envelope.check_sign);
         Err(DpsError::Transport("stub: no codes".into()))
     }
 }

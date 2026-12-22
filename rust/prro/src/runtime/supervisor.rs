@@ -1517,7 +1517,8 @@ fn spawn_drain_loop(
 
 /// One drain pass over all FNs.  Rebuilds `fn_sign` FRESH per FN (signingTime
 /// must be current at the wire call — NEVER boot-cached) and routes through
-/// the backoff-gated [`App::drain_offline_backlog_scheduled`].  A per-FN
+/// the backoff-gated [`App::drain_offline_backlog_scheduled_with_keys`] (the
+/// register's keys: the drain may have to re-sign its undelivered tail).  A per-FN
 /// `fn_sign` build failure or drain error is logged and skipped — one bad FN
 /// never stops the others or kills the loop.
 async fn drain_tick(
@@ -1554,7 +1555,10 @@ async fn drain_tick(
             signing_ctx: &b.sign_ctx,
             fn_sign: &fn_sign,
         };
-        match app.drain_offline_backlog_scheduled(fn_id, &view).await {
+        match app
+            .drain_offline_backlog_scheduled_with_keys(fn_id, &view, b)
+            .await
+        {
             Ok(outcome) => {
                 tracing::debug!(
                     target: "prro::runtime::supervisor",

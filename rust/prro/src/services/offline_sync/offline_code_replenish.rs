@@ -42,6 +42,10 @@
 //!    old tip settles nothing, and the document goes out on the seed it has — accepted if the tax
 //!    service never took the request, `-12` if it finishes processing it in between, exactly as
 //!    before this step. An OFFLINE document does not ask.
+//! 10. While offline documents chained past the request are undelivered none of the above settles it
+//!    (the seed has moved, the backlog refuses): the DRAIN does, before it sends the first of them —
+//!    the request is the tax service's tip → the tail is re-chained onto it and the ambiguity settled
+//!    in one transaction (`backlog_drain`, `rechain`).
 //!
 //! A seed that already IS the request's hash when the clear reads it (an operator's reseed to the tip
 //! the tax service named) settles the ambiguity without a question
@@ -121,6 +125,9 @@ pub const TRIGGER_BOOT_TIP_GUARD: &str = "boot_tip_guard";
 pub const TRIGGER_TIP_RECHECK: &str = "tip_recheck";
 /// … by the write path, before an online document is signed ([`settle_before_document`]).
 const TRIGGER_BEFORE_DOCUMENT: &str = "before_document";
+/// … by the drain, before its first undelivered document goes on the wire: the undelivered tail is
+/// re-chained onto the request in the same transaction (`rechain`).
+pub(crate) const TRIGGER_BEFORE_DRAIN: &str = "before_drain";
 
 /// How [`clear_locked`] learns the tax service's latest check.
 enum Question<'a> {
@@ -527,7 +534,7 @@ async fn refuse_before_the_wire(
 
 /// The tax service's latest check, asked now: `(id, signed content)`, `None` — it holds no check.
 /// `Err`: why it could not be read.
-async fn ask_latest_check(
+pub(crate) async fn ask_latest_check(
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
@@ -538,6 +545,64 @@ async fn ask_latest_check(
             "the tax service's latest check could not be read: {e}"
         )),
     }
+}
+
+/// The journal row ([`EVENT_CODES_REQUEST_CLEARED`]) of a settled ambiguity.
+pub(crate) fn cleared_row(
+    fiscal_number: &str,
+    ambiguity: &Ambiguity,
+    outcome: &str,
+    last_chk_id: Option<&str>,
+    trigger: &'static str,
+    requested_by: RequestedBy,
+) -> serde_json::Value {
+    serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "outcome": outcome,
+        "request_sha256": hex_of(&ambiguity.request_sha256),
+        "built_on_seed": ambiguity.built_on.as_ref().map(|s| hex_of(s)),
+        "dps_last_chk_id": last_chk_id,
+        "trigger": trigger,
+        "requested_by": requested_by.as_str(),
+    })
+}
+
+/// What a request confirmed late leaves in the ledger beside the seed, inside the caller's write
+/// transaction: the `chain_seed_transitions` witness of `request_sha256` at `lnd_at_write` (source
+/// `T112_CONFIRMED_LATE`) and the Info row `outcome: "processed"` (`row`, from [`cleared_row`]).
+///
+/// `lnd_at_write` is the ordinal of the first document AFTER the request in the chain: the one the
+/// next document takes ([`clear_locked`]), or the first undelivered offline document's when the
+/// tail is re-chained onto the request (`rechain::rechain_tail`). At equal ordinals the document is
+/// the newer element for every reader (`fiscal_documents::active_chain_tip_unsigned_xml_sha256`).
+pub(crate) async fn record_confirmed_late_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    lnd_at_write: i64,
+    request_sha256: &[u8; 32],
+    mut row: serde_json::Value,
+) -> anyhow::Result<()> {
+    chain_seed_transitions::insert_seed_transition_tx(
+        tx,
+        fiscal_number,
+        lnd_at_write,
+        request_sha256,
+        chain_seed_transitions::SOURCE_T112_CONFIRMED_LATE,
+    )
+    .await?;
+    row["lnd_at_write"] = serde_json::json!(lnd_at_write);
+    row["seed_source"] = serde_json::json!(chain_seed_transitions::SOURCE_T112_CONFIRMED_LATE);
+    audit_log::append_tx(
+        tx,
+        "node_state",
+        fiscal_number,
+        EVENT_CODES_REQUEST_CLEARED,
+        Severity::Info,
+        None,
+        Some(&row.to_string()),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Settle `ambiguity` by asking the tax service. The CALLER holds the register's write lease and
@@ -572,17 +637,15 @@ async fn clear_locked(
     trigger: &'static str,
     requested_by: RequestedBy,
 ) -> Result<ClearOutcome, ReplenishError> {
-    // The journal row of a settled ambiguity.
     let payload = |outcome: &str, last_chk_id: Option<&str>| {
-        serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "outcome": outcome,
-            "request_sha256": hex_of(&ambiguity.request_sha256),
-            "built_on_seed": ambiguity.built_on.as_ref().map(|s| hex_of(s)),
-            "dps_last_chk_id": last_chk_id,
-            "trigger": trigger,
-            "requested_by": requested_by.as_str(),
-        })
+        cleared_row(
+            fiscal_number,
+            ambiguity,
+            outcome,
+            last_chk_id,
+            trigger,
+            requested_by,
+        )
     };
     if seed_now == Some(ambiguity.request_sha256) {
         audit_log::append(
@@ -638,7 +701,7 @@ async fn clear_locked(
         let new_seed = ambiguity.request_sha256;
         let expected = ambiguity.built_on;
         let fn_id = fiscal_number.to_string();
-        let mut row = payload("processed", last_chk_id.as_deref());
+        let row = payload("processed", last_chk_id.as_deref());
         let applied = with_immediate(pool, move |tx| {
             Box::pin(async move {
                 // The fail-closed fence of the success path, in this envelope too.
@@ -664,29 +727,7 @@ async fn clear_locked(
                     .map_err(anyhow::Error::from)?
                     .ok_or_else(|| anyhow::anyhow!("node_state row missing for {fn_id}"))?
                     .next_lnd;
-                chain_seed_transitions::insert_seed_transition_tx(
-                    tx,
-                    &fn_id,
-                    next_lnd,
-                    &new_seed,
-                    chain_seed_transitions::SOURCE_T112_CONFIRMED_LATE,
-                )
-                .await
-                .map_err(anyhow::Error::from)?;
-                row["lnd_at_write"] = serde_json::json!(next_lnd);
-                row["seed_source"] =
-                    serde_json::json!(chain_seed_transitions::SOURCE_T112_CONFIRMED_LATE);
-                audit_log::append_tx(
-                    tx,
-                    "node_state",
-                    &fn_id,
-                    EVENT_CODES_REQUEST_CLEARED,
-                    Severity::Info,
-                    None,
-                    Some(&row.to_string()),
-                )
-                .await
-                .map_err(anyhow::Error::from)?;
+                record_confirmed_late_tx(tx, &fn_id, next_lnd, &new_seed, row).await?;
                 Ok(true)
             })
         })

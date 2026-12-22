@@ -1052,6 +1052,7 @@ impl App {
         self.drain_under_reconcile_mutex(
             fiscal_number,
             deps,
+            None,
             crate::services::offline_sync::backlog_drain::SkipRows::Every,
         )
         .await
@@ -1067,6 +1068,7 @@ impl App {
         &self,
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: Option<&crate::runtime::bindings::OperatorBindings>,
         skip_rows: crate::services::offline_sync::backlog_drain::SkipRows,
     ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
         use crate::services::offline_sync::backlog_drain::{self, SkipRows};
@@ -1094,7 +1096,15 @@ impl App {
                 backlog_drain::drain(&recon_guard, self.db(), deps, fiscal_number).await
             }
             SkipRows::NotRepeated => {
-                backlog_drain::drain_on_schedule(&recon_guard, self.db(), deps, fiscal_number).await
+                let signers = keys.map(|keys| backlog_drain::DrainSigners { app: self, keys });
+                backlog_drain::drain_on_schedule(
+                    &recon_guard,
+                    self.db(),
+                    deps,
+                    signers,
+                    fiscal_number,
+                )
+                .await
             }
         }
     }
@@ -1129,6 +1139,29 @@ impl App {
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
     ) -> Result<ScheduledDrainOutcome, BootError> {
+        self.drain_scheduled(fiscal_number, deps, None).await
+    }
+
+    /// [`Self::drain_offline_backlog_scheduled`] handed the register's keys (`keys`, the binding
+    /// `deps` was built from) — the supervisor's entry. With them the drain looks before it sends
+    /// and may re-chain and re-sign the undelivered tail, each document with the key of the cashier
+    /// who signed it (`backlog_drain::DrainSigners`); everything else is the same.
+    pub async fn drain_offline_backlog_scheduled_with_keys<'a>(
+        &self,
+        fiscal_number: &str,
+        deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: &crate::runtime::bindings::OperatorBindings,
+    ) -> Result<ScheduledDrainOutcome, BootError> {
+        self.drain_scheduled(fiscal_number, deps, Some(keys)).await
+    }
+
+    /// The one body of the two scheduled entries above.
+    async fn drain_scheduled<'a>(
+        &self,
+        fiscal_number: &str,
+        deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: Option<&crate::runtime::bindings::OperatorBindings>,
+    ) -> Result<ScheduledDrainOutcome, BootError> {
         use crate::services::offline_sync::backoff;
         use std::time::Instant;
 
@@ -1149,6 +1182,7 @@ impl App {
             .drain_under_reconcile_mutex(
                 fiscal_number,
                 deps,
+                keys,
                 crate::services::offline_sync::backlog_drain::SkipRows::NotRepeated,
             )
             .await?;

@@ -132,6 +132,22 @@
 //!   (`OFFLINE_DRAIN_SKIPPED_HOLD_RESTS`) before the `OPEN → DRAINING` CAS — its send would meet
 //!   the S7-2 fence and escalate a shift. Only the hold's completion takes such a register to
 //!   `GOING_ONLINE`.
+//!
+//! ## The drain looks before it sends (design "the chain heals at delivery", part B)
+//!
+//! A code request (T=112) whose answer was lost, but which the tax service processed, is a link of
+//! ITS chain: the offline documents issued meanwhile chain past it, and the first of them would earn
+//! `-12`. So the supervisor's scheduled drain, handed the register's keys ([`DrainSigners`]), asks
+//! `lastChk` once before the first undelivered document goes on the wire — only while such a request
+//! is outstanding — and when the tip IS that request puts the whole undelivered tail onto it
+//! (`rechain::rechain_tail`: re-chained, re-signed, the ambiguity settled, one transaction, one
+//! Warning row `OFFLINE_TAIL_RECHAINED`), then goes on in the SAME run
+//! ([`look_before_the_first_send`]). It re-chains only onto a tip it can explain: every other
+//! answer, and no answer, leave the drain as it was; a `-12` in the middle of a run stays what it
+//! is. If the tail must be re-chained and may not be (a cashier's key is not loaded, …), nothing is
+//! sent: one Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason, the register
+//! stays `GOING_ONLINE`, the next tick tries again. An explicit [`drain`] is handed no keys and does
+//! not look.
 
 use crate::app::BootError;
 use crate::db::models::enums::{DocState, NodeMode, OfflineSessionState, Severity, ShiftState};
@@ -668,6 +684,26 @@ async fn append_skip_row(
     payload: &serde_json::Value,
     skip_rows: SkipRows,
 ) -> Result<(), BootError> {
+    append_skip_row_as(
+        pool,
+        fiscal_number,
+        event_type,
+        Severity::Info,
+        payload,
+        skip_rows,
+    )
+    .await
+}
+
+/// [`append_skip_row`] with the row's severity.
+async fn append_skip_row_as(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    event_type: &str,
+    severity: Severity,
+    payload: &serde_json::Value,
+    skip_rows: SkipRows,
+) -> Result<(), BootError> {
     if skip_rows == SkipRows::NotRepeated && newest_row_is(pool, fiscal_number, event_type).await? {
         tracing::debug!(
             fiscal_number,
@@ -682,7 +718,7 @@ async fn append_skip_row(
         AUDIT_ENTITY_DRAIN_FN,
         fiscal_number,
         event_type,
-        Severity::Info,
+        severity,
         None,
         Some(&payload.to_string()),
     )
@@ -823,6 +859,7 @@ pub async fn drain_with_clock<'a>(
         recon_guard,
         pool,
         deps,
+        None,
         fiscal_number,
         SkipRows::Every,
         clock,
@@ -837,16 +874,21 @@ pub async fn drain_with_clock<'a>(
 /// per tick (2590 in a day and a half, live).  Any other row on the
 /// register's `node_state` entity in between makes the next skip visible
 /// again.
+///
+/// `signers`: the way to a named cashier's key, with which this drain looks before it sends
+/// ([`DrainSigners`]); `None` — it does not look, as the explicit [`drain`].
 pub async fn drain_on_schedule<'a>(
     recon_guard: &ReconcileGuard<'a>,
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
+    signers: Option<DrainSigners<'_>>,
     fiscal_number: &str,
 ) -> Result<DrainSummary, BootError> {
     drain_recording(
         recon_guard,
         pool,
         deps,
+        signers,
         fiscal_number,
         SkipRows::NotRepeated,
         &SystemClock,
@@ -854,13 +896,165 @@ pub async fn drain_on_schedule<'a>(
     .await
 }
 
+/// What the drain is handed to look before it sends and, when the undelivered tail must be
+/// re-chained, to re-sign it: the register's keys by cashier and the App that owns the register's
+/// write lease. Beside [`RuntimeView`] (whose signing context is the primary's only), not in it.
+#[derive(Clone, Copy)]
+pub struct DrainSigners<'a> {
+    pub app: &'a crate::app::App,
+    pub keys: &'a crate::runtime::bindings::OperatorBindings,
+}
+
+/// What [`look_before_the_first_send`] found.
+enum Look {
+    /// Nothing to change: the drain sends the stored documents, as it always did.
+    SendAsIs,
+    /// The tail was re-chained: the drain goes on in this run, with the backlog read again.
+    Rechained,
+    /// The tail must be re-chained and could not be: sending it as it is would only have its first
+    /// document refused (`-12`) and its bytes leave — after which it may never be re-chained.
+    NothingMayBeSent,
+}
+
+/// Before the first UNDELIVERED document goes on the wire: is the tax service's chain tip what the
+/// document chains from? Looked at only where the answer can change something — a lost code-request
+/// answer of the register is outstanding (`offline_code_replenish::outstanding_ambiguity`), i.e. the
+/// tax service's tip may be OUR request; every other tip leaves the drain as it is, so an ordinary
+/// drain asks nothing more than before.
+///
+/// The question and a re-chain run under the register's write lease (taken here, under the App
+/// reconcile mutex the drain holds — the one lock order, `App::interrupt_drain`); the question is
+/// outside any transaction (invariant #1). The tip is `sha256(eContent(lastChk))`, as the boot tip
+/// guard computes it:
+/// - the first document's `previous_hash` → as it is;
+/// - its OWN hash (the tax service holds it already) → as it is: the evidence path, no re-chain;
+/// - the outstanding request → the tail is re-chained onto it, the ambiguity settled in the same
+///   transaction (`rechain::rechain_tail`), and the drain goes on;
+/// - anything else — a tip we cannot explain, no check, unreadable content, no answer → as it is.
+async fn look_before_the_first_send(
+    pool: &SqlitePool,
+    deps: &RuntimeView<'_>,
+    signers: DrainSigners<'_>,
+    fiscal_number: &str,
+    backlog: &[fiscal_documents::DocumentRow],
+    skip_rows: SkipRows,
+) -> Result<Look, BootError> {
+    use crate::services::offline_sync::offline_code_replenish::{
+        ask_latest_check, outstanding_ambiguity,
+    };
+    use crate::services::offline_sync::rechain::{rechain_tail, RechainCause, RechainError};
+
+    let Some(first) = backlog
+        .first()
+        .filter(|doc| doc.state == DocState::OfflineLocalAck)
+    else {
+        return Ok(Look::SendAsIs);
+    };
+    if outstanding_ambiguity(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+        .is_none()
+    {
+        return Ok(Look::SendAsIs);
+    }
+    let _lease = signers.app.acquire_fn_gate(fiscal_number).await;
+    // Read again under the lease: it is what the re-chain settles.
+    let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+    else {
+        return Ok(Look::SendAsIs);
+    };
+    let (last_chk_id, data_sign) = match ask_latest_check(deps.dps, deps.fn_sign).await {
+        Ok(Some(latest)) => latest,
+        Ok(None) => return Ok(Look::SendAsIs),
+        Err(reason) => {
+            tracing::warn!(
+                fiscal_number,
+                %reason,
+                "drain: a lost code-request answer is outstanding and the tax service could not be \
+                 asked before the first document; the drain goes on as it is"
+            );
+            return Ok(Look::SendAsIs);
+        }
+    };
+    let tip = crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign);
+    if tip.is_none() || tip == first.previous_hash || tip == first.unsigned_xml_sha256 {
+        return Ok(Look::SendAsIs);
+    }
+    if tip != Some(ambiguity.request_sha256) {
+        tracing::warn!(
+            fiscal_number,
+            %last_chk_id,
+            "drain: the tax service's latest check is neither what the first undelivered document \
+             chains from nor our lost code request; the drain goes on as it is"
+        );
+        return Ok(Look::SendAsIs);
+    }
+    let cause = RechainCause::CodesRequestConfirmedLate {
+        ambiguity: &ambiguity,
+        last_chk_id: &last_chk_id,
+    };
+    match rechain_tail(
+        pool,
+        signers.keys,
+        fiscal_number,
+        ambiguity.request_sha256,
+        cause,
+    )
+    .await
+    {
+        Ok(rechained) => {
+            signers.app.unsettled_codes().clear(fiscal_number);
+            tracing::warn!(
+                fiscal_number,
+                documents = rechained.documents.len(),
+                "drain: the tax service processed a code request whose answer was lost; the \
+                 undelivered offline documents were re-chained onto it and re-signed"
+            );
+            Ok(Look::Rechained)
+        }
+        Err(RechainError::Db(e)) => Err(BootError::Database(e)),
+        Err(RechainError::Internal(source)) => Err(BootError::ReconciliationFailed {
+            fiscal_number: fiscal_number.to_string(),
+            source,
+        }),
+        Err(error) => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "cause": cause.as_str(),
+                "code": error.code(),
+                "reason": error.to_string(),
+                "dps_last_chk_id": last_chk_id,
+            });
+            tracing::warn!(
+                fiscal_number,
+                %error,
+                "drain: the undelivered offline documents must be re-chained and could not be; \
+                 nothing was sent"
+            );
+            append_skip_row_as(
+                pool,
+                fiscal_number,
+                "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED",
+                Severity::Warning,
+                &payload,
+                skip_rows,
+            )
+            .await?;
+            Ok(Look::NothingMayBeSent)
+        }
+    }
+}
+
 /// The one drain body behind [`drain`] and [`drain_on_schedule`];
-/// `skip_rows` only decides how the three `OFFLINE_DRAIN_SKIPPED_*` rows are
+/// `skip_rows` only decides how the `OFFLINE_DRAIN_SKIPPED_*` rows are
 /// written; `clock` gives the END's `business_ts` and the session's `closed_at`.
 async fn drain_recording<'a>(
     _recon_guard: &ReconcileGuard<'a>,
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
+    signers: Option<DrainSigners<'_>>,
     fiscal_number: &str,
     skip_rows: SkipRows,
     clock: &dyn Clock,
@@ -1123,6 +1317,35 @@ async fn drain_recording<'a>(
         .await?;
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
+
+    // ─── Step 3c: the drain looks before it sends (design "the chain heals at delivery", B) ──
+    let backlog = match signers {
+        None => backlog,
+        Some(signers) => {
+            match look_before_the_first_send(
+                pool,
+                deps,
+                signers,
+                fiscal_number,
+                &backlog,
+                skip_rows,
+            )
+            .await?
+            {
+                Look::SendAsIs => backlog,
+                Look::Rechained => fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd(
+                    pool,
+                    fiscal_number,
+                    session_id,
+                )
+                .await
+                .map_err(BootError::Database)?,
+                Look::NothingMayBeSent => {
+                    return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+                }
+            }
+        }
+    };
 
     // If session is OPEN, transition to DRAINING + emit W5 audit in
     // one with_immediate envelope (mirrors OfflineSessionService::

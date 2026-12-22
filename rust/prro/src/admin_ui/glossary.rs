@@ -234,6 +234,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_ACK_REFUSED" => "офлайн-документ відхилено",
         "OFFLINE_DRAIN_DOC_ADVANCED" => "офлайн-документ передано в ДПС",
         "OFFLINE_DRAIN_COMPLETED" => "усі офлайн-документи передано в ДПС",
+        "OFFLINE_TAIL_RECHAINED" => {
+            "не передані в ДПС офлайн-документи прив'язано до останнього запису ДПС і підписано знову"
+        }
+        "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
+            "офлайн-документи не передано: їх треба підписати знову, а це зараз неможливо"
+        }
         // Written by `kvt2_confirm` for online and offline documents alike: the journal says
         // which ([`document_event`]); without the document, the word true for both.
         "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила документ",
