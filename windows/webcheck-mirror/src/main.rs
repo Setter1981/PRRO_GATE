@@ -20,7 +20,7 @@ use prro_webcheck_mirror::run::{
 use prro_webcheck_mirror::service;
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
-    add_in_equivalent, translate, Config, Outcome, Session, Step,
+    label, translate, Config, Outcome, ServerEntrance, Session, Step,
 };
 use serde_json::{json, Value};
 
@@ -70,6 +70,12 @@ options:
                         where WebCheck itself cannot work); such calls are journalled as 'rehearsal'
   --drop-acquirer-slip  send card receipts without the terminal's requisites (for a gateway
                         too old to carry them: it refuses such a receipt whole)
+  --server-entrance send|show
+                        run: the calls 1C makes through WebCheck's server variant (recorded as
+                        Server.*). send (the default): sent like the others, when they read
+                        completely as WebCheck's XML; show: only journalled, with the commands
+                        that would go. Switch it with the shift closed: what was shown is not
+                        sent later
   --summary             translate only: print only the counts - no receipt content, safe to share
   --heartbeat-dir DIR   run only: keep DIR\\webcheck-mirror.heartbeat.json up to date (alive,
                         counters, last errors) for the gateway's telemetry; nothing without it
@@ -144,7 +150,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--last" => options.last = true,
             "--no-reconcile" => options.no_reconcile = true,
             "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
-            | "--heartbeat-detail" => {
+            | "--heartbeat-detail" | "--server-entrance" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -157,6 +163,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options.detail = Some(Detail::parse(value).ok_or_else(|| {
                             format!("--heartbeat-detail {value}: expected full | names | off")
                         })?);
+                    }
+                    "--server-entrance" => {
+                        options.config.server_entrance =
+                            ServerEntrance::parse(value).ok_or_else(|| {
+                                format!("--server-entrance {value}: expected send | show")
+                            })?;
                     }
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
@@ -314,12 +326,9 @@ fn translate_command(options: &Options, out: &mut dyn Write) -> Result<(), Strin
             let bucket = match &outcome {
                 Outcome::Ignored => "ignored".to_owned(),
                 Outcome::NotMirrored { code, .. } => format!("not_mirrored:{code}"),
-                // A call that came through the add-in is counted as the WebCheck call it stands
-                // for, marked so the two ways in can be told apart.
-                Outcome::Mirror { .. } => match add_in_equivalent(&call) {
-                    Some(equivalent) => format!("mirror:{} (add-in)", equivalent.verb),
-                    None => format!("mirror:{}", call.verb),
-                },
+                // A call that came through the add-in or the server variant is counted as the
+                // WebCheck call it stands for, marked so the ways in can be told apart.
+                Outcome::Mirror { .. } => format!("mirror:{}", label(&call)),
             };
             *counts.entry(bucket).or_default() += 1;
             if !options.summary_only && outcome != Outcome::Ignored {
@@ -599,7 +608,7 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
             }
             // `parse`'s other options that take a value: the value as it is.
             "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" => {
+            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
@@ -706,6 +715,8 @@ mod tests {
             "4000162281=http://127.0.0.1:18081",
             "--date",
             "2026-12-17",
+            "--server-entrance",
+            "show",
             "--include-refused",
             "--drop-acquirer-slip",
             "--summary",
@@ -737,5 +748,6 @@ mod tests {
         assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
         assert_eq!(settings.config.pay_map[&5], "FORM:5");
         assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
+        assert_eq!(settings.config.server_entrance, ServerEntrance::Show);
     }
 }
