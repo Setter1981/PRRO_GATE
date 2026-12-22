@@ -2,7 +2,7 @@
 //! (one line per read, the login's password and the two bytes after it hidden), frames encoded
 //! with the emulator's own codec, and a stand-in gateway that keeps a shift and a ledger,
 //! replays a key it has seen and answers a key it refused with `INBOX_REJECTED`, as the real
-//! one does. Nothing here is a real recording: none exists yet.
+//! one does. Nothing here is a real recording.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};

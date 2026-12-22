@@ -57,9 +57,9 @@ command line. On a new site run `translate --summary` first and map what is `"ma
 
 ```json
 {"summary":{…},"unreadable_lines":0,"to_map":{
-  "cashiers":{"Касир 1":{"operations":820,"mapped":false}},
-  "tax_keys":{"-":{"operations":3,"mapped":false},"БА":{"operations":566,"mapped":true}},
-  "payment_forms":{"0":{"operations":500,"mapped":true},"2":{"operations":320,"mapped":false}}}}
+  "cashiers":{"Касир 1":{"operations":12,"mapped":false}},
+  "tax_keys":{"А":{"operations":7,"mapped":true},"БА":{"operations":5,"mapped":false}},
+  "payment_forms":{"0":{"operations":8,"mapped":true},"2":{"operations":2,"mapped":false}}}}
 ```
 
 `cashiers` (`--cashier-map`), `tax_keys` (`--tax-map`, in calculation order) and `payment_forms`
@@ -222,8 +222,9 @@ over a file the gateway reads).
 
 **Not verified** — has never run:
 
-- against a real Maria-304 recording. Every frame here is written from the parser's layout
-  tables; the open questions are listed in the report of this slice and in
+- `run` over a real Maria-304 recording. The first one (December 2026) gave counts and shapes
+  only — the tax key, the four-digit codes and the second `NULL` follow it; every frame in the
+  tests is written from the parser's layout tables, and the open questions are
   `session::receipt`'s `LAYOUT-OPEN` notes;
 - against the real gateway, on Windows, or `--follow` over hours;
 - a lost state file after a `NO_OPEN_SHIFT`: the operation is sent under `<key>` again, the
