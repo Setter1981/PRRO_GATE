@@ -125,6 +125,8 @@ fn witness_a_late_replay_of_an_old_z() {
             Op::Kill { n: 2, took: true },
             Op::ZReport { reg: 0 },
             Op::ShiftOpen { reg: 0 },
+            // A round first: without it the old Z's replay is still answered "in flight".
+            Op::Ticks(1),
             Op::Replay { reg: 0, i: 2 },
             Op::Doc {
                 reg: 0,
