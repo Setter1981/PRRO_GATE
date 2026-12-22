@@ -168,13 +168,12 @@ async fn a_is_senior(g: &Gateway) {
 /// The register came back by itself after the ruling on `ruled`: `ONLINE`, the session `CLOSED`,
 /// the ruled-out document still in manual reconciliation, one END — chained on the seed the
 /// ruling rewound to, which is the content hash of the last check the tax service holds, and
-/// taken by it by those bytes. A sale online and the shift's Z afterwards are accepted.
-async fn back_online_and_working(g: &Gateway, ruled: &str) {
+/// taken by it by those bytes.
+async fn back_online(g: &Gateway, ruled: &str) {
     let pool = g.app.db();
     describe(g, "after ten minutes").await;
     assert_eq!(node_mode(pool).await, "ONLINE", "the register is back");
     assert_eq!(session_states(pool).await, vec!["CLOSED"]);
-    assert_eq!(projection(pool).await.0, "OPENED");
     assert_eq!(doc_state(pool, ruled).await, RMR, "still a person's");
     let (rewound_to, superseded) = chain_of(pool, ruled).await;
     assert!(superseded.is_some(), "ruled out");
@@ -195,8 +194,17 @@ async fn back_online_and_working(g: &Gateway, ruled: &str) {
     assert!(end.id_offline.is_empty(), "an online document");
     let content = prro_crypto::cms::signed_data::extract_econtent(&end.check_sign).unwrap();
     assert_eq!(mac_of(&content), lower_hex(rewound_to.as_ref().unwrap()));
+    let finalized = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE").await;
+    assert_eq!(finalized.len(), 1, "{finalized:?}");
+    assert_eq!(finalized[0].1["entry_reason"], "ruled_out_document");
     clean(pool).await;
+}
 
+/// …and it works: a sale online and the shift's Z are accepted.
+async fn back_online_and_working(g: &Gateway, ruled: &str) {
+    let pool = g.app.db();
+    back_online(g, ruled).await;
+    assert_eq!(projection(pool).await.0, "OPENED");
     issue_online(g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
     clean(pool).await;
     issue_online(g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
@@ -286,6 +294,84 @@ async fn r4_a_restart_between_the_ruling_and_the_finalize_ends_the_same() {
     back_online_and_working(&g, "offline-sell-3").await;
 }
 
+/// R5. The shift's own offline Z ruled out: the ruling took the shift back to its state before
+/// the Z, so the finalize leaves a shift `OPENED` — not closed without a Z — and the Z is made
+/// again online.
+#[tokio::test]
+async fn r5_a_ruled_out_z_leaves_the_shift_open_and_the_register_comes_back() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, CLPD, "fixture");
+    link_back(&g).await;
+    lost_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    ten_minutes(&g, false).await;
+    back_online_and_working(&g, "offline-z").await;
+}
+
+/// R6. The shift's own offline opening ruled out: the ruling closed the shift, so the finalize
+/// has no shift to move; the register comes back with no open shift and opens one online.
+#[tokio::test]
+async fn r6_a_ruled_out_shift_opening_the_register_comes_back_without_a_shift() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    // An earlier shift: the register's chain has begun.
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+    link_back(&g).await;
+    lost_send(&g, 1).await;
+    rule_not_accepted(&g).await;
+    eprintln!(
+        "TRACE after the ruling: projection {:?} shifts {:?}",
+        projection(pool).await,
+        shift_rows(pool).await
+    );
+    ten_minutes(&g, false).await;
+    back_online(&g, "offline-open").await;
+    assert_eq!(projection(pool).await.0, "CLOSED", "no shift was opened");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
+/// R7. An exploration of a session whose BEGIN alone was issued.
+#[tokio::test]
+async fn r7_a_session_of_its_begin_alone() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    for codes in 1..=3 {
+        let _ = codes;
+    }
+    prro::admin::seed_dps_offline_codes(pool, FN, &["ONE-0".to_string(), "ONE-1".to_string()])
+        .await
+        .unwrap();
+    let went = prro::admin::go_offline(pool, FN, "the link is lost").await;
+    eprintln!("TRACE go offline: {:?}", went.is_ok());
+    for i in 0..3 {
+        let _ = drive(&g, CASHIER_A, "SELL", &format!("s-{i}"), CASH_SALE).await;
+        let docs: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT doc_type, state, offline_session_id IS NOT NULL FROM fiscal_documents \
+             ORDER BY lnd",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        eprintln!("TRACE docs {i}: {docs:?}");
+    }
+}
+
 // ─── what is not passed over ────────────────────────────────────────────────
 
 /// The register stays where the ruling left it: nothing sent, no END, `GOING_ONLINE`, the
@@ -335,55 +421,12 @@ async fn n1_a_cancelled_document_is_not_passed_over() {
     clean(pool).await;
 }
 
-/// N2. The shift's own offline Z ruled out: the session's finalize would mark the shift `CLOSED`
-/// though the tax service has no Z of it. Not passed over.
-#[tokio::test]
-async fn n2_a_ruled_out_z_is_not_passed_over() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    g.tax.check_the_chain();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    go_offline(&g, 10).await;
-    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
-    issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
-    link_back(&g).await;
-    lost_send(&g, 2).await;
-    rule_not_accepted(&g).await;
-    assert_eq!(doc_state(pool, "offline-z").await, RMR);
-    stays_stuck(&g).await;
-    assert_eq!(projection(pool).await.0, CLPD, "not closed without a Z");
-}
-
-/// N3. The shift's own offline opening ruled out: the finalize would mark the shift `OPENED`
-/// though the tax service has no opening of it. Not passed over.
-#[tokio::test]
-async fn n3_a_ruled_out_shift_opening_is_not_passed_over() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    g.tax.check_the_chain();
-    // An earlier shift: the register's chain has begun.
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
-    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
-    go_offline(&g, 10).await;
-    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
-    link_back(&g).await;
-    lost_send(&g, 1).await;
-    rule_not_accepted(&g).await;
-    assert_eq!(doc_state(pool, "offline-open").await, RMR);
-    stays_stuck(&g).await;
-    assert_eq!(
-        projection(pool).await.0,
-        OLPD,
-        "not opened without an opening"
-    );
-}
-
-/// N4. The definite-refusal twin: the last sale REFUSED (`-5`) after accepted documents, the
+/// N2. The definite-refusal twin: the last sale REFUSED (`-5`) after accepted documents, the
 /// shift in manual reconciliation, ruled out. The drain does nothing for a register in manual
 /// reconciliation, and the exit — a senior cashier's Z — is refused, because the tax service
 /// knows the session. As it was before.
 #[tokio::test]
-async fn n4_the_definite_refusal_twin_is_as_it_was() {
+async fn n2_the_definite_refusal_twin_is_as_it_was() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     backlog(&g, 2).await;

@@ -157,7 +157,7 @@
 use crate::app::BootError;
 use crate::db::models::enums::{DocState, NodeMode, OfflineSessionState, Severity, ShiftState};
 use crate::db::models::ids::{DocumentId, OfflineSessionId, ShiftId};
-use crate::db::repositories::fiscal_documents::TransitionOutcome;
+use crate::db::repositories::fiscal_documents::{DrainCompletable, TransitionOutcome};
 use crate::db::repositories::{
     audit_log, delivery_reservation, fiscal_documents, node_state, offline_sessions, shifts,
 };
@@ -1241,24 +1241,35 @@ async fn drain_recording<'a>(
         // still in pre-finalize states.  Reviewer-flagged MED finding
         // 2026-05-22 (closed in this Δ commit).
         //
-        // Recovery predicate (conservative, operator-pinned):
-        //   - session_state must be `Draining` (Open + all-Ack is
-        //     structural drift — drain Open→Draining mid-pass
-        //     transition would have committed before any doc reached
-        //     Ack, so Open + all-Ack cannot legitimately occur);
-        //   - all session docs must be in terminal `ACK` state
-        //     (`is_session_drain_completable` predicate;
-        //     `REJECTED`/`MANUAL` deliberately NOT included — those
-        //     require explicit operator treatment per session-closure
-        //     semantics).
-        // Both conditions true → finalize via `CrashRecovery` entry
-        // (distinct `OFFLINE_DRAIN_RECOVERED_FINALIZE` audit).
+        // Recovery predicate — `fiscal_documents::session_drain_completable`, the ONE answer to
+        // "nothing of this session is left to deliver": every document of it is `ACK`, or `ACK`
+        // but for the one(s) a person ruled out (`NotAcceptedOffline`). `REJECTED`, `CANCELLED`,
+        // `ABORTED` and a document in manual reconciliation nobody ruled on are deliberately NOT
+        // passed over. Two cases:
+        //   - every document `ACK` → the crash window above, only with the session `Draining`
+        //     (Open + all-Ack is structural drift: the drain's Open→Draining transition commits
+        //     before any document reaches Ack);
+        //   - a ruled-out document → a stopped drain that was ruled on with nothing behind the
+        //     held document (`FinalizeEntry::RuledOut`). The session may also be `Open` here: an
+        //     interrupted drain put it back, and the ruling does not move it — it takes its
+        //     Open→Draining edge first. Without this the register stayed GOING_ONLINE for good.
         // Otherwise → existing empty-backlog skip path.
-        if session_state == OfflineSessionState::Draining
-            && fiscal_documents::is_session_drain_completable(pool, session_id)
+        let finalize_entry = match (
+            session_state,
+            fiscal_documents::session_drain_completable(pool, session_id)
                 .await
-                .map_err(BootError::Database)?
-        {
+                .map_err(BootError::Database)?,
+        ) {
+            (OfflineSessionState::Draining, Some(DrainCompletable::AllAcknowledged)) => {
+                Some(FinalizeEntry::CrashRecovery)
+            }
+            (_, Some(DrainCompletable::RuledOut)) => Some(FinalizeEntry::RuledOut),
+            _ => None,
+        };
+        if let Some(finalize_entry) = finalize_entry {
+            if session_state == OfflineSessionState::Open {
+                start_draining(pool, fiscal_number, session_id).await?;
+            }
             let mut recovery_summary = DrainSummary::new(fiscal_number.to_string(), 0);
             // bd PRRO_GATE-y84 — the predicate above counts the session's own documents; its
             // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
@@ -1314,7 +1325,7 @@ async fn drain_recording<'a>(
                 session_id,
                 &ns,
                 &mut recovery_summary,
-                FinalizeEntry::CrashRecovery,
+                finalize_entry,
                 clock.now_utc(),
             )
             .await?;
@@ -1425,51 +1436,7 @@ async fn drain_recording<'a>(
     // start_drain shape).  Re-entry (state already DRAINING) is a
     // no-op for the session-state branch.
     if session_state == OfflineSessionState::Open {
-        let session_id_for_tx = session_id;
-        let outcome = with_immediate(pool, move |tx| {
-            Box::pin(async move {
-                let outcome = offline_sessions::transition_state(
-                    tx,
-                    session_id_for_tx,
-                    OfflineSessionState::Open,
-                    OfflineSessionState::Draining,
-                    None,
-                )
-                .await?;
-                if outcome == TransitionOutcome::Applied {
-                    let id_hex = hex_lower(session_id_for_tx.as_bytes());
-                    let payload = serde_json::json!({
-                        "offline_session_id": id_hex,
-                        "from": OfflineSessionState::Open.as_str(),
-                        "to": OfflineSessionState::Draining.as_str(),
-                        "reason_abort": serde_json::Value::Null,
-                    });
-                    audit_log::append_tx(
-                        tx,
-                        "offline_session",
-                        &id_hex,
-                        "OFFLINE_SESSION_DRAIN_STARTED",
-                        Severity::Info,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                }
-                Ok::<TransitionOutcome, anyhow::Error>(outcome)
-            })
-        })
-        .await
-        .map_err(|source| BootError::ReconciliationFailed {
-            fiscal_number: fiscal_number.to_string(),
-            source,
-        })?;
-
-        if outcome != TransitionOutcome::Applied {
-            return Err(BootError::Internal(format!(
-                "backlog_drain({fiscal_number}): session {sid} CAS Open→Draining produced {outcome:?} (App reconcile mutex should prevent races; investigate concurrent writers)",
-                sid = hex_lower(session_id.as_bytes()),
-            )));
-        }
+        start_draining(pool, fiscal_number, session_id).await?;
     }
 
     // ─── Step 4: emit OFFLINE_DRAIN_STARTED ──────────────────────────
@@ -3727,7 +3694,10 @@ async fn session_end_status(
 
 /// Whether offline session `session_id` has a live BEGIN — found the way the write path finds a
 /// session's BEGIN ([`crate::services::write_path::inline::session_begin_state_tx`]); live = not
-/// `ABORTED` / `REJECTED` / `CANCELLED`. Only a session with one owes an END (bd PRRO_GATE-y84).
+/// `ABORTED` / `REJECTED` / `CANCELLED` / `REQUIRES_MANUAL_RECONCILIATION` — the last is here
+/// only a BEGIN a person RULED OUT (the caller's `session_drain_completable` passes no other):
+/// the tax service never learned of the session. Only a session with a live one owes an END
+/// (bd PRRO_GATE-y84).
 async fn session_begin_is_live(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -3754,7 +3724,10 @@ async fn session_begin_is_live(
     Ok(state.is_some_and(|s| {
         !matches!(
             s,
-            DocState::Aborted | DocState::Rejected | DocState::Cancelled
+            DocState::Aborted
+                | DocState::Rejected
+                | DocState::Cancelled
+                | DocState::RequiresManualReconciliation
         )
     }))
 }
@@ -4235,7 +4208,7 @@ enum FinalizeEntry {
     /// usual via `FinalizeEligibility::Eligible`.
     NormalEligible,
     /// MED-W12C3-01 crash-recovery entry: empty cohort + session in
-    /// `Draining` + `is_session_drain_completable` proved all session
+    /// `Draining` + `session_drain_completable` proved all session
     /// docs already in `Ack`.  Prior drain tick committed
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
@@ -4244,6 +4217,16 @@ enum FinalizeEntry {
     /// while the session has a live BEGIN (it owes an END), only once the
     /// END step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
     CrashRecovery,
+    /// Empty cohort, and every document of the session is `Ack` but for the
+    /// one(s) a person ruled out (`NotAcceptedOffline`; `session_drain_completable`):
+    /// the stopped drain was ruled on and nothing stood behind the held
+    /// document. The same steps as [`Self::CrashRecovery`] (the END first, then
+    /// the envelope) under the same event name, its own `entry_reason`. The
+    /// ruling has already moved the shift when the ruled-out document was the
+    /// shift's own: a Z → back to `OpenedLocalPendingDrain` (finalized to
+    /// `Opened`: a shift without a Z), a `SHIFT_OPEN` → `Closed` (nothing left
+    /// to move).
+    RuledOut,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
     /// is minted before the first offline document — so nothing of it was
@@ -4262,7 +4245,7 @@ impl FinalizeEntry {
     fn audit_event_name(self) -> &'static str {
         match self {
             Self::NormalEligible => "OFFLINE_DRAIN_COMPLETED",
-            Self::CrashRecovery => "OFFLINE_DRAIN_RECOVERED_FINALIZE",
+            Self::CrashRecovery | Self::RuledOut => "OFFLINE_DRAIN_RECOVERED_FINALIZE",
             Self::EmptySession => "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED",
         }
     }
@@ -4271,6 +4254,7 @@ impl FinalizeEntry {
         match self {
             Self::NormalEligible => "normal_eligible",
             Self::CrashRecovery => "crash_recovery",
+            Self::RuledOut => "ruled_out_document",
             Self::EmptySession => "empty_session",
         }
     }
@@ -4307,6 +4291,61 @@ fn empty_session_may_close(shift_state: ShiftState) -> bool {
         | ShiftState::RequiresManualReconciliation
         | ShiftState::Error => false,
     }
+}
+
+/// The session's `OPEN → DRAINING` edge and its `OFFLINE_SESSION_DRAIN_STARTED` row, one
+/// envelope. Anything but `Applied` is an error (the App's reconcile mutex prevents races).
+async fn start_draining(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> Result<(), BootError> {
+    let session_id_for_tx = session_id;
+    let outcome = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let outcome = offline_sessions::transition_state(
+                tx,
+                session_id_for_tx,
+                OfflineSessionState::Open,
+                OfflineSessionState::Draining,
+                None,
+            )
+            .await?;
+            if outcome == TransitionOutcome::Applied {
+                let id_hex = hex_lower(session_id_for_tx.as_bytes());
+                let payload = serde_json::json!({
+                    "offline_session_id": id_hex,
+                    "from": OfflineSessionState::Open.as_str(),
+                    "to": OfflineSessionState::Draining.as_str(),
+                    "reason_abort": serde_json::Value::Null,
+                });
+                audit_log::append_tx(
+                    tx,
+                    "offline_session",
+                    &id_hex,
+                    "OFFLINE_SESSION_DRAIN_STARTED",
+                    Severity::Info,
+                    None,
+                    Some(&payload.to_string()),
+                )
+                .await?;
+            }
+            Ok::<TransitionOutcome, anyhow::Error>(outcome)
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number: fiscal_number.to_string(),
+        source,
+    })?;
+
+    if outcome != TransitionOutcome::Applied {
+        return Err(BootError::Internal(format!(
+            "backlog_drain({fiscal_number}): session {sid} CAS Open→Draining produced {outcome:?} (App reconcile mutex should prevent races; investigate concurrent writers)",
+            sid = hex_lower(session_id.as_bytes()),
+        )));
+    }
+    Ok(())
 }
 
 /// How many `fiscal_documents` rows belong to offline session `session_id`
@@ -4413,6 +4452,8 @@ async fn commit_finalize_envelope_at(
     let empty_session = matches!(entry, FinalizeEntry::EmptySession);
     let shift_finalize_target: Option<ShiftState> = match shift_state_from {
         _ if empty_session => None,
+        // The ruling on the shift's own `SHIFT_OPEN` closed the shift itself.
+        ShiftState::Closed if matches!(entry, FinalizeEntry::RuledOut) => None,
         ShiftState::OpenedLocalPendingDrain => Some(ShiftState::Opened),
         ShiftState::ClosingLocalPendingDrain => Some(ShiftState::Closed),
         ShiftState::Opened => None,
