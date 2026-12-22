@@ -35,13 +35,16 @@ use prro::services::offline_sync::rechain::{
     rechain_tail, LostRace, RechainCause, RechainError, RechainRefusal, Rechained,
     EVENT_TAIL_RECHAINED,
 };
-use prro::services::reconciliation::RuntimeView;
+use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
 use sqlx::{Row, SqlitePool};
 
 const CLEARED: &str = "OFFLINE_CODES_REQUEST_CLEARED";
 const SKIPPED: &str = "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED";
+const TIP_NOT_READ: &str = "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ";
+const DEFERRED: &str = "TIP_GUARD_DEFERRED_OWN_REQUEST";
+const STALE: &str = "TIP_GUARD_STALE_LEDGER";
 const SERVICE_IN: &str = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":90000,"return_kopecks":0}}"#;
 const SERVICE_OUT: &str = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":0,"return_kopecks":100}}"#;
 const RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":0,"return_kopecks":1500}}"#;
@@ -468,13 +471,7 @@ async fn assert_audit_row(pool: &SqlitePool, before: &[Doc], onto: &str) {
         assert_eq!(recorded["printed_sha256"].as_str(), old.own.as_deref());
         assert_eq!(recorded["new_sha256"].as_str(), new.own.as_deref());
     }
-    let severity: String =
-        sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ?")
-            .bind(EVENT_TAIL_RECHAINED)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(severity, "WARNING");
+    assert_eq!(severity_of(pool, EVENT_TAIL_RECHAINED).await, "WARNING");
 }
 
 // ─── rechain_tail ───────────────────────────────────────────────────────────────────────────────
@@ -1034,8 +1031,8 @@ enum Tip {
     TheLostRequest,
     /// A check we know nothing of.
     Unexplained,
-    /// Our lost request, but `lastChk` cannot be asked.
-    CannotBeAsked,
+    /// It says it holds no check of the register.
+    NoCheckAtAll,
 }
 
 /// The register back online with the tail undelivered and the tax service as `tip` says.
@@ -1053,17 +1050,17 @@ async fn ready_to_drain(tip: Tip) -> (Gateway, Arc<Keys>, Ambiguity, Vec<Doc>) {
         Tip::TheLostRequest => {
             g.tax.process_code_request();
         }
-        Tip::Unexplained => {
-            // Another check: the shift opening's bytes under a number that is not ours.
-            let foreign = docs(g.app.db()).await[0].signed.clone();
-            g.tax.show_content_as_latest("NOT-OURS", &foreign);
-        }
-        Tip::CannotBeAsked => {
-            g.tax.process_code_request();
-            g.tax.last_chk_down(true);
-        }
+        Tip::Unexplained => show_a_foreign_check(&g).await,
+        Tip::NoCheckAtAll => g.tax.last_chk_holds_none(),
     }
     (g, keys, ambiguity, before)
+}
+
+/// The tax service's latest check is one we cannot explain: the shift opening's bytes under a
+/// number that is not ours.
+async fn show_a_foreign_check(g: &Gateway) {
+    let foreign = docs(g.app.db()).await[0].signed.clone();
+    g.tax.show_content_as_latest("NOT-OURS", &foreign);
 }
 
 /// The drain that looks leaves exactly what the drain that did not look leaves; no document was
@@ -1172,10 +1169,253 @@ async fn case_4_an_unexplained_tip_is_never_rechained_onto() {
     drains_as_before(Tip::Unexplained).await;
 }
 
-/// Case 5: `lastChk` cannot be asked — the drain is as it was.
+/// Case 5: the question gets no answer, or one whose content cannot be read — nothing is sent (the
+/// first document's bytes leaving would make the tail un-re-chainable for good): no document's call
+/// started, the session `OPEN`, the register `GOING_ONLINE`, one Warning row over two ticks. The
+/// next tick that is answered goes on: re-chained when the tip is the request, as it is when the tip
+/// is what the tail chains from.
 #[tokio::test]
-async fn case_5_no_answer_drains_as_before() {
-    drains_as_before(Tip::CannotBeAsked).await;
+async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
+    type Answers = fn(&Gateway, bool);
+    let no_answer: Answers = |g, broken| g.tax.last_chk_down(broken);
+    let unreadable: Answers = |g, broken| g.tax.last_chk_without_receipt(broken);
+    for (tip, broken) in [
+        (Tip::TheLostRequest, no_answer),
+        (Tip::WhatTheTailChainsFrom, no_answer),
+        (Tip::TheLostRequest, unreadable),
+        (Tip::WhatTheTailChainsFrom, unreadable),
+    ] {
+        let (g, _, ambiguity, before) = ready_to_drain(tip).await;
+        let pool = g.app.db();
+        let onto = hex_of(&ambiguity.request_sha256);
+        let sends = g.tax.sends();
+        broken(&g, true);
+        for _ in 0..2 {
+            supervisor_drain(&g).await;
+        }
+        assert_eq!(g.tax.sends(), sends, "{tip:?}: nothing sent");
+        assert_eq!(tail(pool).await, before, "{tip:?}: nothing changed");
+        let calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delivery_reservation dr \
+             JOIN fiscal_documents fd USING (document_id) WHERE fd.state = 'OFFLINE_LOCAL_ACK'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(calls, 0, "{tip:?}: no document's call was even prepared");
+        assert_eq!(session_states(pool).await, ["OPEN"], "{tip:?}");
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{tip:?}");
+        let rows = audit_rows(pool, TIP_NOT_READ).await;
+        assert_eq!(rows.len(), 1, "{tip:?}: not repeated: {rows:?}");
+        assert_eq!(rows[0].0, FN);
+        assert_eq!(rows[0].1["request_sha256"], onto);
+        assert!(!rows[0].1["reason"].as_str().unwrap().is_empty());
+        assert_eq!(severity_of(pool, TIP_NOT_READ).await, "WARNING");
+        assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
+        assert_clean(pool).await;
+
+        broken(&g, false);
+        supervisor_drain(&g).await;
+        match tip {
+            Tip::TheLostRequest => assert_healed(&g, &before, &onto).await,
+            _ => {
+                assert_delivered(&g).await;
+                assert_eq!(audit_rows(pool, EVENT_TAIL_RECHAINED).await, []);
+                let after = docs(pool).await;
+                for old in &before {
+                    let new = after.iter().find(|d| d.id == old.id).unwrap();
+                    assert_eq!((&new.own, &new.signed), (&old.own, &old.signed));
+                }
+            }
+        }
+    }
+}
+
+/// Case 6: the tax service says it holds no check of the register — the drain is as it was.
+#[tokio::test]
+async fn case_6_no_check_at_all_drains_as_before() {
+    drains_as_before(Tip::NoCheckAtAll).await;
+}
+
+/// Everything is delivered: the register online, its session closed, every document accepted once.
+async fn assert_delivered(g: &Gateway) {
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, ["CLOSED"]);
+    let after = docs(pool).await;
+    assert!(after.iter().all(|d| d.state == "ACK"), "{after:?}");
+    g.tax.assert_nothing_registered_twice();
+    assert_clean(pool).await;
+}
+
+/// The tail `before` was re-chained onto the request `onto` and everything is delivered.
+async fn assert_healed(g: &Gateway, before: &[Doc], onto: &str) {
+    assert_delivered(g).await;
+    assert_audit_row(g.app.db(), before, onto).await;
+    assert!(outstanding_ambiguity(g.app.db(), FN)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+async fn severity_of(pool: &SqlitePool, event: &str) -> String {
+    sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ?")
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// ─── a start before the drain ───────────────────────────────────────────────────────────────────
+
+/// The start, as the service runs it: the recheck of a tip-guard block, boot reconciliation, the
+/// tip guard — with the register's key.
+async fn restart(g: &Gateway) {
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    g.app
+        .reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+            dps: &*g.tax,
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        }))
+        .await
+        .expect("the start reconciles");
+}
+
+/// The whole story: the answer to the code request lost, offline documents issued after it, the
+/// machine restarted with the link up before any drain. The start finds the tax service's latest
+/// check to be our own request: no block, the mode untouched, one Info row; then the return-online
+/// probe and the supervisor's drain re-chain the tail and deliver it.
+#[tokio::test]
+async fn a_restart_before_the_drain_leaves_our_own_request_to_it() {
+    let (g, _) = recorded_gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let ambiguity = tail_of_four(&g).await;
+    let onto = hex_of(&ambiguity.request_sha256);
+    let before = tail(pool).await;
+    let request_id = g.tax.process_code_request();
+
+    restart(&g).await;
+
+    assert_eq!(node_mode(pool).await, "OFFLINE", "untouched, not blocked");
+    assert_eq!(audit_rows(pool, STALE).await, []);
+    assert_eq!(audit_rows(pool, "TIP_GUARD_OK").await, []);
+    let deferred = audit_rows(pool, DEFERRED).await;
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(deferred[0].0, FN);
+    assert_eq!(deferred[0].1["fiscal_number"], FN);
+    assert_eq!(
+        deferred[0].1["expected_server_fiscal_no"].as_str(),
+        server_number(pool, "online").await.as_deref()
+    );
+    assert_eq!(deferred[0].1["dps_last_chk_id"], request_id);
+    assert_eq!(deferred[0].1["request_sha256"], onto);
+    assert_eq!(severity_of(pool, DEFERRED).await, "INFO");
+    assert_eq!(tail(pool).await, before, "the start changes no document");
+    assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
+    assert_clean(pool).await;
+
+    link_back(&g).await;
+    supervisor_drain(&g).await;
+    assert_healed(&g, &before, &onto).await;
+}
+
+/// A register the tip guard BLOCKED on a MISMATCH while a lost request is outstanding (blocked by
+/// the real guard: the tax service's latest check was one we could not explain). The drain does not
+/// run for it.
+async fn blocked_with_a_tail() -> (Gateway, Ambiguity, Vec<Doc>) {
+    let (g, _) = recorded_gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let ambiguity = tail_of_four(&g).await;
+    show_a_foreign_check(&g).await;
+    restart(&g).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    let stale = audit_rows(pool, STALE).await;
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0].1["divergence"], "MISMATCH");
+    assert_eq!(stale[0].1["dps_last_chk_id"], "NOT-OURS");
+    let sends = g.tax.sends();
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends, "no drain while BLOCKED");
+    let before = tail(pool).await;
+    (g, ambiguity, before)
+}
+
+/// A register already BLOCKED in that state (an earlier version blocked it): the next start sees the
+/// tax service's latest check to be our outstanding request and lifts the block, with no person —
+/// to `GOING_ONLINE`, a session waiting to be drained, from where the drain re-chains and delivers.
+#[tokio::test]
+async fn a_restart_lifts_the_block_of_our_own_request_and_the_drain_delivers() {
+    let (g, ambiguity, before) = blocked_with_a_tail().await;
+    let pool = g.app.db();
+    let request_id = g.tax.process_code_request();
+
+    restart(&g).await;
+
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "lifted");
+    let lifted = audit_rows(pool, "TIP_GUARD_BLOCK_LIFTED_AT_BOOT").await;
+    assert_eq!(lifted.len(), 1, "{lifted:?}");
+    assert_eq!(lifted[0].1["matched_by"], "OWN_OUTSTANDING_REQUEST");
+    assert_eq!(lifted[0].1["dps_last_chk_id"], request_id);
+    assert_eq!(lifted[0].1["mode_after"], "GOING_ONLINE");
+    assert_eq!(audit_rows(pool, DEFERRED).await.len(), 1, "the guard after");
+    assert_eq!(audit_rows(pool, STALE).await.len(), 1, "no new block");
+    assert_clean(pool).await;
+
+    supervisor_drain(&g).await;
+    assert_healed(&g, &before, &hex_of(&ambiguity.request_sha256)).await;
+}
+
+/// The operator's `recheck-tip` (the page's button is the same call) names the reason and changes
+/// what the start's recheck changes — the block — and nothing more.
+#[tokio::test]
+async fn the_operators_recheck_lifts_the_block_of_our_own_request_by_name() {
+    let (g, ambiguity, before) = blocked_with_a_tail().await;
+    let pool = g.app.db();
+    let request_id = g.tax.process_code_request();
+
+    let outcome = prro::admin::recheck_tip(pool, FN, &*g.tax, &fn_sign())
+        .await
+        .expect("rechecked");
+
+    let expected = server_number(pool, "online").await.unwrap();
+    assert_eq!(
+        outcome,
+        prro::admin::RecheckTipOutcome::Lifted {
+            fiscal_number: FN.to_string(),
+            expected_server_fiscal_no: expected,
+            dps_last_chk_id: request_id,
+            matched_by: "OWN_OUTSTANDING_REQUEST",
+            mode_after: "GOING_ONLINE",
+        }
+    );
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(audit_rows(pool, "ADMIN_TIP_BLOCK_LIFTED").await.len(), 1);
+    assert_eq!(tail(pool).await, before);
+    assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
+    assert_eq!(witnesses(pool).await, []);
+
+    supervisor_drain(&g).await;
+    assert_healed(&g, &before, &hex_of(&ambiguity.request_sha256)).await;
+}
+
+/// An outstanding request explains only ITSELF: with a third check as the tax service's latest the
+/// start blocks as it always did, and the next start keeps the block.
+#[tokio::test]
+async fn an_outstanding_request_does_not_excuse_a_foreign_tip() {
+    let (g, _, before) = blocked_with_a_tail().await;
+    let pool = g.app.db();
+    restart(&g).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(
+        audit_rows(pool, "TIP_GUARD_BLOCK_KEPT_AT_BOOT").await.len(),
+        1
+    );
+    assert_eq!(audit_rows(pool, DEFERRED).await, []);
+    assert_eq!(tail(pool).await, before);
+    assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
+    assert_clean(pool).await;
 }
 
 /// With no lost request outstanding the drain asks nothing it did not ask before.

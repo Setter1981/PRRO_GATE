@@ -85,6 +85,8 @@ pub struct TaxService {
     other_id: Mutex<Option<usize>>,
     last_chk_down: AtomicBool,
     last_chk_without_receipt: AtomicBool,
+    /// `lastChk` answers that it holds no check of the register, until it takes one.
+    last_chk_none: AtomicBool,
     copy_refused: AtomicBool,
     held: Mutex<HashSet<String>>,
     signs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -128,6 +130,7 @@ impl TaxService {
             other_id: Mutex::new(None),
             last_chk_down: AtomicBool::new(false),
             last_chk_without_receipt: AtomicBool::new(false),
+            last_chk_none: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             held: Mutex::new(HashSet::new()),
             signs: Mutex::new(std::collections::HashMap::new()),
@@ -218,6 +221,7 @@ impl TaxService {
             self.last_sign.lock().unwrap().clone(),
         );
         *self.previous.lock().unwrap() = Some(before);
+        self.last_chk_none.store(false, Ordering::SeqCst);
         self.held.lock().unwrap().insert(id.to_string());
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
@@ -251,6 +255,10 @@ impl TaxService {
     pub fn last_chk_without_receipt(&self, without: bool) {
         self.last_chk_without_receipt
             .store(without, Ordering::SeqCst);
+    }
+    /// `lastChk` answers that it holds no check of the register — until it takes a document.
+    pub fn last_chk_holds_none(&self) {
+        self.last_chk_none.store(true, Ordering::SeqCst);
     }
     /// A document it holds, sent again, is refused `-12` naming its own hash.
     pub fn refuse_copies(&self) {
@@ -387,6 +395,9 @@ impl DpsChannel for TaxService {
         self.last_chks.fetch_add(1, Ordering::SeqCst);
         if self.last_chk_down.load(Ordering::SeqCst) {
             return Err(DpsError::Transport("stub: no link".into()));
+        }
+        if self.last_chk_none.load(Ordering::SeqCst) {
+            return Err(DpsError::NotFound);
         }
         let (id, sign) = match self.lag_once.swap(false, Ordering::SeqCst) {
             true => self

@@ -143,10 +143,12 @@
 //! (`rechain::rechain_tail`: re-chained, re-signed, the ambiguity settled, one transaction, one
 //! Warning row `OFFLINE_TAIL_RECHAINED`), then goes on in the SAME run
 //! ([`look_before_the_first_send`]). It re-chains only onto a tip it can explain: every other
-//! answer, and no answer, leave the drain as it was; a `-12` in the middle of a run stays what it
-//! is. If the tail must be re-chained and may not be (a cashier's key is not loaded, …), nothing is
-//! sent: one Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason, the register
-//! stays `GOING_ONLINE`, the next tick tries again. An explicit [`drain`] is handed no keys and does
+//! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
+//! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
+//! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason, the register stays
+//! `GOING_ONLINE`, the next tick tries again. With no answer to the question nothing is sent either
+//! (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): the first document's bytes leaving is the one thing that
+//! would make the tail un-re-chainable for good. An explicit [`drain`] is handed no keys and does
 //! not look.
 
 use crate::app::BootError;
@@ -911,8 +913,9 @@ enum Look {
     SendAsIs,
     /// The tail was re-chained: the drain goes on in this run, with the backlog read again.
     Rechained,
-    /// The tail must be re-chained and could not be: sending it as it is would only have its first
-    /// document refused (`-12`) and its bytes leave — after which it may never be re-chained.
+    /// The tail must be re-chained and could not be, or whether it must could not be read: sending
+    /// it as it is could have its first document refused (`-12`) and its bytes leave — after which
+    /// it may never be re-chained.
     NothingMayBeSent,
 }
 
@@ -930,7 +933,10 @@ enum Look {
 /// - its OWN hash (the tax service holds it already) → as it is: the evidence path, no re-chain;
 /// - the outstanding request → the tail is re-chained onto it, the ambiguity settled in the same
 ///   transaction (`rechain::rechain_tail`), and the drain goes on;
-/// - anything else — a tip we cannot explain, no check, unreadable content, no answer → as it is.
+/// - no answer, or a check whose content cannot be read → NOTHING is sent in this tick: whether the
+///   tail must be re-chained is not known, and once the first document's bytes have left it never can
+///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next tick asks again;
+/// - anything else — a tip we cannot explain, no check at all → as it is.
 async fn look_before_the_first_send(
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
@@ -965,24 +971,47 @@ async fn look_before_the_first_send(
     else {
         return Ok(Look::SendAsIs);
     };
-    let (last_chk_id, data_sign) = match ask_latest_check(deps.dps, deps.fn_sign).await {
-        Ok(Some(latest)) => latest,
+    let read = match ask_latest_check(deps.dps, deps.fn_sign).await {
         Ok(None) => return Ok(Look::SendAsIs),
+        Ok(Some((last_chk_id, data_sign))) => {
+            crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign)
+                .map(|tip| (last_chk_id, tip))
+                .ok_or_else(|| {
+                    "the content of the tax service's latest check could not be read".to_string()
+                })
+        }
+        Err(reason) => Err(reason),
+    };
+    let (last_chk_id, tip) = match read {
+        Ok(read) => read,
         Err(reason) => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "reason": reason,
+                "request_sha256": hex_lower(&ambiguity.request_sha256),
+            });
             tracing::warn!(
                 fiscal_number,
                 %reason,
-                "drain: a lost code-request answer is outstanding and the tax service could not be \
-                 asked before the first document; the drain goes on as it is"
+                "drain: a lost code-request answer is outstanding and the tax service's tip could \
+                 not be read before the first document; nothing was sent"
             );
-            return Ok(Look::SendAsIs);
+            append_skip_row_as(
+                pool,
+                fiscal_number,
+                "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ",
+                Severity::Warning,
+                &payload,
+                skip_rows,
+            )
+            .await?;
+            return Ok(Look::NothingMayBeSent);
         }
     };
-    let tip = crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign);
-    if tip.is_none() || tip == first.previous_hash || tip == first.unsigned_xml_sha256 {
+    if Some(tip) == first.previous_hash || Some(tip) == first.unsigned_xml_sha256 {
         return Ok(Look::SendAsIs);
     }
-    if tip != Some(ambiguity.request_sha256) {
+    if tip != ambiguity.request_sha256 {
         tracing::warn!(
             fiscal_number,
             %last_chk_id,

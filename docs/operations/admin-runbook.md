@@ -311,6 +311,8 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
 | `OFFLINE_TAIL_RECHAINED` | Warning | The undelivered offline documents were put onto the tax service's real chain tip and signed again before the first of them was sent (§6e). `documents` lists each with the hash PRINTED on the customer's paper (`printed_sha256`) and the one it was delivered with (`new_sha256`): this row is the only place the printed hash is kept — never delete it. No action |
 | `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register stays `GOING_ONLINE` and every next drain tick tries again (§6e) |
+| `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register stays `GOING_ONLINE` — it refuses sales meanwhile — and every next drain tick asks again (§6e) |
+| `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
 
 ---
 
@@ -816,13 +818,22 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
     is settled with it, `"trigger": "before_drain"`), and delivered in the same run. Content,
     numbers, offline codes and times stay as printed; only the document's own hash differs from
     the paper, and a reprint shows the new one — the printed one is in that journal row;
-  - anything else, or no answer → nothing is re-chained, the documents go as they are;
+  - no answer, or an answer whose content cannot be read → nothing is sent in this tick
+    (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): once a document's bytes have left it can never be put
+    onto another tip. The next tick asks again; until it is answered the register stays
+    `GOING_ONLINE` and refuses sales;
+  - anything else → nothing is re-chained, the documents go as they are;
   - the request is the latest check but the documents may not be signed again → nothing is sent
     (`OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`), the register stays `GOING_ONLINE`. `code`
     `SIGNER_UNAVAILABLE`: load the key of the cashier the row names the document of — the next tick
     goes on by itself; `INPUTS_DIFFER`: the register's tax number was changed since the documents
     were issued — put it back; `BYTES_HAVE_LEFT` / `UNEXPECTED_DOCUMENT` / `DELIVERY_UNRESOLVED`:
     a document of the tail was already sent once or is held — support;
+- a restart before that drain: the tip guard finds the tax service's latest check to be this very
+  request and leaves the register to the drain (`TIP_GUARD_DEFERRED_OWN_REQUEST`, no block). A
+  register an earlier version BLOCKED in that state is lifted by the next start (or by
+  «Перевірити в ДПС» / `prro admin recheck-tip`), the row's `matched_by` =
+  `OWN_OUTSTANDING_REQUEST`, to `GOING_ONLINE` — the drain goes on from there;
 - the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
   hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
   version carries neither and waits for nothing.

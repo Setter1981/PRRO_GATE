@@ -662,7 +662,11 @@ pub async fn release_after_ruling(
             dps_last_chk_id,
             matched_by,
         } => (dps_last_chk_id, matched_by.as_str()),
-        TipConsistency::Diverged { dps_last_chk_id } => {
+        // Our outstanding code request is not our tip either: the release needs OUR tip confirmed.
+        TipConsistency::Diverged { dps_last_chk_id }
+        | TipConsistency::OwnOutstandingRequest {
+            dps_last_chk_id, ..
+        } => {
             let refusal = ReleaseRefused::TipDiverged {
                 expected,
                 dps_last_chk_id,

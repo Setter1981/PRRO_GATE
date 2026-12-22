@@ -45,7 +45,10 @@
 //! 10. While offline documents chained past the request are undelivered none of the above settles it
 //!     (the seed has moved, the backlog refuses): the DRAIN does, before it sends the first of them —
 //!     the request is the tax service's tip → the tail is re-chained onto it and the ambiguity
-//!     settled in one transaction (`backlog_drain`, `rechain`).
+//!     settled in one transaction (`backlog_drain`, `rechain`); the tip cannot be read → nothing is
+//!     sent, the next tick asks again. A start in between leaves such a register to the drain: its
+//!     tip guard does not block a tip that is this very request, and the recheck lifts a block put
+//!     on it before (`boot_phase::TipConsistency::OwnOutstandingRequest`).
 //!
 //! A seed that already IS the request's hash when the clear reads it (an operator's reseed to the tip
 //! the tax service named) settles the ambiguity without a question

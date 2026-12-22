@@ -883,8 +883,9 @@ pub use crate::services::reconciliation::tip_block::BLOCK_CAUSE_EVENTS;
 /// The result of `recheck-tip` that is not an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecheckTipOutcome {
-    /// The tax service confirmed our tip; the block was lifted to `mode_after`
-    /// (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
+    /// The tax service confirmed our tip — or its latest check is our own code request whose
+    /// answer was lost (`matched_by` = `tip_block::MATCHED_BY_OWN_REQUEST`); the block was lifted
+    /// to `mode_after` (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
     Lifted {
         fiscal_number: String,
         expected_server_fiscal_no: String,

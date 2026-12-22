@@ -240,6 +240,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
             "офлайн-документи не передано: їх треба підписати знову, а це зараз неможливо"
         }
+        "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ" => {
+            "офлайн-документи поки не передано: ДПС не відповіла, який документ у неї останній"
+        }
         // Written by `kvt2_confirm` for online and offline documents alike: the journal says
         // which ([`document_event`]); without the document, the word true for both.
         "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила документ",
@@ -304,6 +307,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "RETURN_ONLINE_PROBE_SUCCESS" => "зв'язок з ДПС відновлено",
         "RETURN_ONLINE_PROBE_FAILED" => "зв'язку з ДПС немає",
         "TIP_GUARD_OK" => "ланцюжок документів звірено з ДПС",
+        "TIP_GUARD_DEFERRED_OWN_REQUEST" => {
+            "останній запис у ДПС — наш запит кодів: офлайн-документи буде прив'язано до нього під час передачі"
+        }
         "TIP_GUARD_STALE_LEDGER" => {
             "касу заблоковано під час запуску: документи в ДПС не збігаються з документами шлюза"
         }

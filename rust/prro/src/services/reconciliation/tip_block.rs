@@ -13,6 +13,11 @@
 //! The verdict is [`boot_phase::tip_consistency`] — the SAME decision the guard makes — so
 //! the guard, the start and the operator cannot drift apart. A real divergence (a stale
 //! restore, someone else fiscalising on our register) stays blocked whoever asks.
+//!
+//! A tip that is our OWN outstanding code request (its answer was lost, offline documents were
+//! chained past it) lifts the block exactly as a confirmed tip does, named
+//! [`MATCHED_BY_OWN_REQUEST`]: the guard would not block it now, and only the drain, which a
+//! `BLOCKED` register never runs, can settle it.
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -45,6 +50,10 @@ pub const BLOCK_CAUSE_EVENTS: [&str; 3] = [
     "STAGE_SEND_NODE_BLOCKED",
 ];
 
+/// `matched_by` of a lift whose reason is not our tip but our own outstanding code request
+/// (`TipConsistency::OwnOutstandingRequest`): the drain has still to settle it.
+pub const MATCHED_BY_OWN_REQUEST: &str = "OWN_OUTSTANDING_REQUEST";
+
 /// Who asks for the recheck — decides only the audit event names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asker {
@@ -74,7 +83,8 @@ impl Asker {
 /// and `Unavailable` asked the tax service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recheck {
-    /// The tax service confirmed our tip; the block was lifted to `mode_after`
+    /// The tax service confirmed our tip — or its latest check is our own outstanding code
+    /// request ([`MATCHED_BY_OWN_REQUEST`]); the block was lifted to `mode_after`
     /// (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
     Lifted {
         expected_server_fiscal_no: String,
@@ -200,7 +210,7 @@ async fn newest_block_cause(
 /// 3. No `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation.
 /// 4. A submitted tip exists (`last_submitted_server_fiscal_no`).
 /// 5. ONE `lastChk`, outside any transaction (invariant #1).
-/// 6. Our tip → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
+/// 6. Our tip, or our own outstanding code request → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
 ///    offline session to drain (`OPENING`/`OPEN`/`DRAINING`), else `BLOCKED → ONLINE`
 ///    (operator completion's rule — the drain never promotes a session-less
 ///    `GOING_ONLINE` register); exactly one row or the envelope rolls back (`Err`); plus a
@@ -304,7 +314,14 @@ pub async fn recheck_as(
         }
     };
 
-    match verdict {
+    let (dps_last_chk_id, matched_by) = match verdict {
+        TipConsistency::Consistent {
+            dps_last_chk_id,
+            matched_by,
+        } => (dps_last_chk_id, matched_by.as_str()),
+        TipConsistency::OwnOutstandingRequest {
+            dps_last_chk_id, ..
+        } => (dps_last_chk_id, MATCHED_BY_OWN_REQUEST),
         TipConsistency::Diverged { dps_last_chk_id } => {
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
@@ -322,79 +339,74 @@ pub async fn recheck_as(
                 Some(&payload.to_string()),
             )
             .await?;
-            Ok(Recheck::Kept {
+            return Ok(Recheck::Kept {
                 expected_server_fiscal_no: expected,
                 dps_last_chk_id,
-            })
+            });
         }
-        TipConsistency::Consistent {
-            dps_last_chk_id,
-            matched_by,
-        } => {
-            // (6) The lift: target mode + CAS + audit in ONE envelope.
-            let fn_owned = fiscal_number.to_string();
-            let expected_owned = expected.clone();
-            let id_owned = dps_last_chk_id.clone();
-            let matched_by = matched_by.as_str();
-            let lifted_event = asker.lifted_event();
-            let actor_owned = actor.map(str::to_string);
-            let mode_after: &'static str = with_immediate(pool, move |tx| {
-                Box::pin(async move {
-                    let active_session: Option<String> = sqlx::query_scalar(
-                        "SELECT state FROM offline_sessions \
-                         WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
-                    )
-                    .bind(&fn_owned)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-                    let mode_after = if active_session.is_some() {
-                        "GOING_ONLINE"
-                    } else {
-                        "ONLINE"
-                    };
-                    let moved = sqlx::query(
-                        "UPDATE node_state SET mode = ? WHERE fiscal_number = ? AND mode = 'BLOCKED'",
-                    )
-                    .bind(mode_after)
-                    .bind(&fn_owned)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
-                    anyhow::ensure!(
-                        moved == 1,
-                        "the register left BLOCKED while its tip was rechecked (rows moved: \
-                         {moved}) — nothing was changed"
-                    );
-                    let payload = serde_json::json!({
-                        "fiscal_number": fn_owned,
-                        "expected_server_fiscal_no": expected_owned,
-                        "dps_last_chk_id": id_owned,
-                        "matched_by": matched_by,
-                        "mode_before": "BLOCKED",
-                        "mode_after": mode_after,
-                    });
-                    audit_log::append_tx(
-                        tx,
-                        "node_state",
-                        &fn_owned,
-                        lifted_event,
-                        Severity::Critical,
-                        actor_owned.as_deref(),
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok::<&'static str, anyhow::Error>(mode_after)
-                })
-            })
+    };
+
+    // (6) The lift: target mode + CAS + audit in ONE envelope.
+    let fn_owned = fiscal_number.to_string();
+    let expected_owned = expected.clone();
+    let id_owned = dps_last_chk_id.clone();
+    let lifted_event = asker.lifted_event();
+    let actor_owned = actor.map(str::to_string);
+    let mode_after: &'static str = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let active_session: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM offline_sessions \
+                 WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
+            )
+            .bind(&fn_owned)
+            .fetch_optional(&mut **tx)
             .await?;
-            Ok(Recheck::Lifted {
-                expected_server_fiscal_no: expected,
-                dps_last_chk_id,
-                matched_by,
-                mode_after,
-            })
-        }
-    }
+            let mode_after = if active_session.is_some() {
+                "GOING_ONLINE"
+            } else {
+                "ONLINE"
+            };
+            let moved = sqlx::query(
+                "UPDATE node_state SET mode = ? WHERE fiscal_number = ? AND mode = 'BLOCKED'",
+            )
+            .bind(mode_after)
+            .bind(&fn_owned)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            anyhow::ensure!(
+                moved == 1,
+                "the register left BLOCKED while its tip was rechecked (rows moved: \
+                 {moved}) — nothing was changed"
+            );
+            let payload = serde_json::json!({
+                "fiscal_number": fn_owned,
+                "expected_server_fiscal_no": expected_owned,
+                "dps_last_chk_id": id_owned,
+                "matched_by": matched_by,
+                "mode_before": "BLOCKED",
+                "mode_after": mode_after,
+            });
+            audit_log::append_tx(
+                tx,
+                "node_state",
+                &fn_owned,
+                lifted_event,
+                Severity::Critical,
+                actor_owned.as_deref(),
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<&'static str, anyhow::Error>(mode_after)
+        })
+    })
+    .await?;
+    Ok(Recheck::Lifted {
+        expected_server_fiscal_no: expected,
+        dps_last_chk_id,
+        matched_by,
+        mode_after,
+    })
 }
 
 /// The start's recheck of ONE register, run by `App::reconcile_one_fn` BEFORE the register's
@@ -422,7 +434,7 @@ pub async fn recheck_at_boot(
             fiscal_number = %fiscal_number,
             matched_by = %matched_by,
             mode_after = %mode_after,
-            "start: the tax service confirmed our tip — the tip-guard block is lifted"
+            "start: the tax service's latest check is ours — the tip-guard block is lifted"
         ),
         Recheck::Kept {
             expected_server_fiscal_no,
