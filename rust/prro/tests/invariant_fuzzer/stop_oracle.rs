@@ -251,30 +251,6 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
 /// [`RegRecord::unscripted`].)
 const KNOWN_STOPS: &[KnownStop] = &[
     KnownStop {
-        // FINDING-1 — a held document with no predecessor cannot be resolved (the tax service
-        // holds nothing). Rows 3 / 16 / 17 say `Heals`: a register's first document whose send
-        // crashed or whose answer was lost while the tax service did not take it rests held for
-        // ever. The held resolver keeps on `lastChk` `NotFound` (`ProbeOutcome::NotFound` →
-        // `KeepReason::NoChecks`, `held_resolution.rs:362`), and only a `lastChk` showing the
-        // held document's predecessor opens a resend — a document with none never gets one. Its
-        // real-life shape: the first document of a brand-new register; common in the lanes only
-        // because the seeded fixtures start with an open shift whose open the simulated service
-        // never saw. A product fix is on the stack (the service holding nothing IS the
-        // predecessor of a document that has none): when it lands, this mask must go. Minimal
-        // case (harness_online_seeded): `[CrashSend(NotTook)]`.
-        name: "FINDING-1",
-        masks: |red| {
-            matches!(
-                red,
-                Red::NotWorking {
-                    rec,
-                    why,
-                    genesis_hold: true,
-                } if rec.crashed_or_lost && why.starts_with("node STOP_MODE")
-            )
-        },
-    },
-    KnownStop {
         // FINDING-3 (round 2, first met on the merged base `0f116a2a`; whether the base made it
         // reachable is not established — none of its commits touches the codes request or the
         // tip guard) — row 17 says a restart may not
@@ -309,7 +285,9 @@ pub struct KnownStop {
     pub masks: fn(&Red) -> bool,
 }
 
-/// A red the oracle is about to raise, as `KNOWN_STOPS` sees it.
+/// A red the oracle is about to raise, as `KNOWN_STOPS` sees it (what no mask reads now stays for
+/// the next one).
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum Red<'a> {
     /// S1a: a step stopped a register and the table says `Never`.
@@ -324,13 +302,7 @@ pub enum Red<'a> {
         rec: &'a RegRecord,
     },
     /// S1b: a register with no `Person` record is not WORKING after the settle.
-    NotWorking {
-        rec: &'a RegRecord,
-        why: &'a str,
-        /// The register rests a hold of a document with no predecessor (the register's first
-        /// document: `previous_hash` NULL) and its simulated service holds no document at all.
-        genesis_hold: bool,
-    },
+    NotWorking { rec: &'a RegRecord, why: &'a str },
 }
 
 fn known_stop(red: &Red) -> Option<&'static str> {
@@ -1083,24 +1055,6 @@ async fn third_attempt_of_last_send(ctx: &FuzzCtx) -> bool {
     attempts >= prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS
 }
 
-/// FINDING-1's signature: a hold rests over a document with no predecessor, and the register's
-/// simulated service holds no document.
-async fn genesis_hold(ctx: &FuzzCtx) -> bool {
-    let held_genesis: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_reservation dr \
-           JOIN fiscal_documents fd ON fd.document_id = dr.document_id \
-          WHERE dr.fiscal_number = ? AND dr.state = 'OUTCOME_OBSERVED' \
-            AND dr.apply_state = 'PENDING_APPLY' AND fd.previous_hash IS NULL)",
-    )
-    .bind(ctx.fn_id())
-    .fetch_one(&ctx.pool)
-    .await
-    .expect("the register's hold");
-    let holds_nothing =
-        crate::oracle::wire_log(&ctx.pool, ctx.fn_id()).is_none_or(|(_, issues)| issues.is_empty());
-    held_genesis && holds_nothing
-}
-
 /// Has the lane marked the register's case diverged (the peer's ledger is not the truth)?
 fn diverged(ctx: &FuzzCtx) -> bool {
     ctx.peer_diverged().is_some()
@@ -1748,11 +1702,9 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
             continue;
         }
         if let Err(why) = working(ctx).await {
-            let genesis_hold = genesis_hold(ctx).await;
             let seen = Red::NotWorking {
                 rec: &rec,
                 why: &why,
-                genesis_hold,
             };
             match known_stop(&seen) {
                 Some(name) => with_totals(lane, |t| *t.masked.entry(name).or_default() += 1),
