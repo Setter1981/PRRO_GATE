@@ -544,6 +544,20 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   the loop reads it at every look, so a change needs no restart. Each change is audited
   `UPDATE_AUTO_INSTALL_SET` (old, new, entrance); the position already in force changes
   nothing. Answered by the running service; with the service stopped, set in its database.
+* **The update channel** — `prro admin update channel <name> --config <prro.toml>` and, on the
+  same block, «Канал оновлень» (one implementation, `update::channel`). The channel is the
+  `/channels/<name>/` segment of `[updates] manifest_url`; a switch replaces that one segment
+  and nothing else. The gateway first checks that the channel has a properly signed release and
+  otherwise changes nothing (publish first, then switch). It never installs an older version,
+  and it does not switch on updates that are off or set to "only by the button". What was
+  staged from the old channel is forgotten. Kept in the main database (`gateway_meta`, key
+  `update.channel`); another `manifest_url` in the config file drops the switch.
+  The developer's collector can move an installation to another channel too: it sends only the
+  channel's name — the server address, the signature keys and the install rules stay those of
+  this PC. To limit it, list the permitted channels in `[updates] collector_channels` (default
+  `["any"]`); to forbid it on this PC, make the list empty. Who changed the channel and when is
+  shown on the page, in `prro admin update status` and in the audit log (`UPDATE_CHANNEL_SET`,
+  `UPDATE_CHANNEL_REFUSED`).
 
 ## Known limits of this slice
 
@@ -584,7 +598,7 @@ the service (the new program confirms itself or is rolled back), or, after a ref
 
 ## Not in this slice
 
-Channels and staged rollout; the licence server as the manifest carrier; Windows code
+Staged rollout; the licence server as the manifest carrier; Windows code
 signing; updating the 1C-side components; a "withdrawn versions" list; a signed downgrade.
 
 ## The way back: reverse scripts
