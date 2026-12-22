@@ -429,6 +429,23 @@ fn resale_details(payload: &str) -> Option<String> {
     Some(lines.join("; "))
 }
 
+/// Why the undelivered offline documents could not be signed again, by the `code` of the
+/// `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row, and what a person can do about it.
+pub fn rechain_refusal(code: &str) -> String {
+    match code {
+        "SIGNER_UNAVAILABLE" => "ключ касира, який їх підписав, не завантажено. Завантажте ключ — \
+                                 служба спробує ще раз сама."
+            .to_string(),
+        "INPUTS_DIFFER" => "дані каси змінено після того, як їх видано. Поверніть податковий \
+                            номер, під яким каса їх видала, — служба спробує ще раз сама."
+            .to_string(),
+        "CONCURRENT_CHANGE" | "SIGNING_FAILED" => {
+            "підписати не вдалося; служба спробує ще раз сама.".to_string()
+        }
+        other => format!("{other}. Зверніться до підтримки: документи збережено, їх не скасовано."),
+    }
+}
+
 /// The action that takes a register back after the tip guard's block (rehearsal 2, F7).
 pub const READOPT_ACTION: &str = "Прийняти касу заново";
 

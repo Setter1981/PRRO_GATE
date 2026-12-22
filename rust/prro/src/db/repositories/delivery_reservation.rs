@@ -1843,6 +1843,13 @@ pub enum OperatorResolution {
     /// signing), and every LATER offline `OFFLINE_LOCAL_ACK` successor in the session is cancelled
     /// atomically (any later ISSUED successor fails the completion closed — a fork guard).
     NotAcceptedOffline,
+    /// An OFFLINE-origin document DPS did not accept, and the offline documents behind it are still
+    /// to be delivered: the held document is ruled out exactly as by [`Self::NotAcceptedOffline`],
+    /// but its later `OFFLINE_LOCAL_ACK` successors are KEPT and the seed stays on the last of them.
+    /// The drain re-chains them onto what the tax service last took before it sends the first one
+    /// (`backlog_drain::look_before_the_first_send`). With no successor it IS `NotAcceptedOffline`
+    /// (the seed rewound). Only a person's: the held resolver never rules it.
+    NotAcceptedOfflineDeliverRest,
     /// `MacReseedPending` (-12): the operator supplies the corrected chain seed. ONLINE origin only.
     MacReseed { seed: [u8; 32] },
 }
@@ -1885,6 +1892,22 @@ pub struct CompletionResult {
     /// completion: `None` = no rewind (any other resolution); `Some(None)` = rewound to GENESIS
     /// (the document chained off genesis); `Some(Some(h))` = rewound to the 32-byte predecessor hash.
     pub rewound_predecessor_seed: Option<Option<[u8; 32]>>,
+    /// The offline documents behind the held one that a `NotAcceptedOfflineDeliverRest` completion
+    /// left to be delivered (`(document_id, lnd)`, in `lnd` order) — then nothing was cancelled and
+    /// the seed was not rewound. Empty for every other resolution, and for that one with nothing
+    /// behind the held document.
+    pub kept_tail: Vec<(DocumentId, i64)>,
+}
+
+impl OperatorResolution {
+    /// A ruling that an OFFLINE-origin document was not accepted — with the documents behind it
+    /// cancelled or kept.
+    pub fn rules_out_offline(&self) -> bool {
+        matches!(
+            self,
+            Self::NotAcceptedOffline | Self::NotAcceptedOfflineDeliverRest
+        )
+    }
 }
 
 /// Why [`complete_operator_pending`] refused (nothing is mutated on any of these).
@@ -2064,9 +2087,7 @@ pub async fn complete_operator_pending(
     // shift-family is likewise doc/cohort/seed here + the OLPD/CLPD rollback in the service.
     match &resolution {
         OperatorResolution::NotAccepted if !online => return Err(CompletionError::OriginMismatch),
-        OperatorResolution::NotAcceptedOffline if online => {
-            return Err(CompletionError::OriginMismatch)
-        }
+        r if r.rules_out_offline() && online => return Err(CompletionError::OriginMismatch),
         OperatorResolution::MacReseed { .. } if !online => {
             return Err(CompletionError::MacReseedNotOfflineDefined)
         }
@@ -2144,6 +2165,7 @@ pub async fn complete_operator_pending(
     let mut stamped_sfn: Option<String> = None;
     let mut cancelled_cohort: Vec<(DocumentId, i64)> = Vec::new();
     let mut rewound_predecessor_seed: Option<Option<[u8; 32]>> = None;
+    let mut kept_tail: Vec<(DocumentId, i64)> = Vec::new();
     match &resolution {
         OperatorResolution::Accepted { fiscal_number: f } => {
             if f.is_empty() {
@@ -2178,7 +2200,8 @@ pub async fn complete_operator_pending(
             // seed unchanged.
             doc_to_rmr(tx, doc_id).await?;
         }
-        OperatorResolution::NotAcceptedOffline => {
+        OperatorResolution::NotAcceptedOffline
+        | OperatorResolution::NotAcceptedOfflineDeliverRest => {
             // CS-3 gap 4b (the cross-check ensured `!online`): atomically cancel the later OLA
             // cohort (fork guard — any later ISSUED successor fails closed) + rewind the chain to
             // THIS document's own immutable `previous_hash`, then move the doc manual/terminal.
@@ -2187,34 +2210,60 @@ pub async fn complete_operator_pending(
                     "offline not-accepted document has no offline_session_id".into(),
                 ))
             })?;
-            let cancelled = offline_cohort_cleanup(tx, &fiscal_number, session, doc_lnd).await?;
-            let prev: Option<[u8; 32]> = match &doc_previous_hash {
-                Some(v) => Some(v.as_slice().try_into().map_err(|_| {
-                    CompletionError::Db(sqlx::Error::Decode("previous_hash != 32 bytes".into()))
-                })?),
-                None => None,
-            };
-            // Rewind (Some -> predecessor, None -> genesis NULL). `false` = missing FN -> breach.
-            let ok = crate::db::repositories::node_state::set_last_known_xml_sha_nullable_tx(
-                tx,
-                &fiscal_number,
-                prev.as_ref(),
-            )
-            .await
-            .map_err(CompletionError::Db)?;
-            if !ok {
-                return Err(CompletionError::NodeStateMissing);
+            let successors =
+                undelivered_successors(tx, &fiscal_number, session, doc_lnd).await?;
+            let deliver_rest =
+                matches!(resolution, OperatorResolution::NotAcceptedOfflineDeliverRest);
+            if deliver_rest && !successors.is_empty() {
+                // «Deliver the rest»: nothing is cancelled and the seed is NOT rewound — the
+                // register's next document chains after the last kept one. The first kept document
+                // chains from the held one's own hash until the drain re-chains the tail.
+                kept_tail = successors;
+            } else {
+                cancel_successors(tx, &successors).await?;
+                // The held document may itself be one a «deliver the rest» ruling kept, sent and
+                // held before any re-chain: then its `previous_hash` is a ruled-out document's own
+                // hash, and the chain goes back to what the tax service last took.
+                let prev: Option<[u8; 32]> =
+                    match crate::db::repositories::fiscal_documents::last_taken_before(
+                        &mut **tx,
+                        &fiscal_number,
+                        doc_previous_hash,
+                    )
+                    .await
+                    .map_err(CompletionError::Db)?
+                    .hash
+                    {
+                        Some(v) => Some(v.as_slice().try_into().map_err(|_| {
+                            CompletionError::Db(sqlx::Error::Decode(
+                                "previous_hash != 32 bytes".into(),
+                            ))
+                        })?),
+                        None => None,
+                    };
+                // Rewind (Some -> predecessor, None -> genesis NULL). `false` = missing FN -> breach.
+                let ok = crate::db::repositories::node_state::set_last_known_xml_sha_nullable_tx(
+                    tx,
+                    &fiscal_number,
+                    prev.as_ref(),
+                )
+                .await
+                .map_err(CompletionError::Db)?;
+                if !ok {
+                    return Err(CompletionError::NodeStateMissing);
+                }
+                cancelled_cohort = successors;
+                rewound_predecessor_seed = Some(prev);
             }
-            cancelled_cohort = cancelled;
-            rewound_predecessor_seed = Some(prev);
             // Mark the held doc CHAIN-SUPERSEDED: its MAC contribution was rewound away, so the
             // active-chain-tip projection (`active_chain_tip_unsigned_xml_sha256`, used by NC-03 boot +
             // MacReseed guard-B + the `invariant_scan` seed check) reads THIS doc's `previous_hash` as
             // the tip — otherwise an NC-03 boot resurrects THIS doc's hash instead of the rewound seed
             // (H0). SAME tx as the rewind + `doc_to_rmr` (atomicity is load-bearing:
             // a crash between a committed rewind and a separate marker write would leave seed=H0 with
-            // no marker → boot re-picks H1). Set once; ONLY this NotAcceptedOffline arm sets it —
-            // `is_issued`/RMR-state alone never marks (bd PRRO_GATE-2nk).
+            // no marker → boot re-picks H1). Set once; ONLY this arm sets it —
+            // `is_issued`/RMR-state alone never marks (bd PRRO_GATE-2nk). With the tail kept it
+            // says the same — the tax service never took it — and the tip is the tail's last.
             sqlx::query(
                 "UPDATE fiscal_documents SET chain_superseded_at = datetime('now') \
                  WHERE document_id = ? AND chain_superseded_at IS NULL",
@@ -2355,29 +2404,29 @@ pub async fn complete_operator_pending(
         server_fiscal_no: stamped_sfn,
         cancelled_cohort,
         rewound_predecessor_seed,
+        kept_tail,
     })
 }
 
-/// CS-3 gap 4b — atomically clean the OFFLINE OLA cohort of successors LATER than `this_lnd` in
-/// the same offline session, on the caller's `WriteTxConn` (design §3.4, fork-safety rev2 §2.2).
+/// CS-3 gap 4b — the OFFLINE OLA cohort of successors LATER than `this_lnd` in the same offline
+/// session, on the caller's `WriteTxConn` (design §3.4, fork-safety rev2 §2.2). Reads only.
 ///
 /// **Fork fence.** The later-successor read is TX-BOUND — the same `BEGIN IMMEDIATE` snapshot the
 /// RESERVED write-lock already froze against concurrent drain writers (NEVER the pool-bound
 /// `list_pending_for_session`). ALL rows are classified BEFORE any mutation: only a later
-/// `OFFLINE_LOCAL_ACK` successor is cancellable (via the sole `(OfflineLocalAck, Cancelled)` edge);
+/// `OFFLINE_LOCAL_ACK` successor may be cancelled or kept to be delivered (it never left);
 /// a `CANCELLED` / `ABORTED` successor is dead and ignored; a `SENDING` successor is in-flight; a
 /// pre-OLA `PREPARED` / `SIGNED` / `ENCRYPTED` successor is a structural breach; anything else is
 /// ISSUED (advanced the local MAC seed at OLA — `OFFLINE_ISSUED_STATES`) and rewinding this
 /// predecessor would fork the chain. Each of those fails the completion closed, mutating nothing
-/// (a late `Err` still rolls the whole tx back). Each cancel CAS is asserted `Applied` (the in-tx
-/// TOCTOU re-check). Returns the cancelled `(document_id, lnd)` list for the caller's P4 audit.
-async fn offline_cohort_cleanup(
+/// (a late `Err` still rolls the whole tx back). Returns the `(document_id, lnd)` list for the
+/// caller's P4 audit.
+async fn undelivered_successors(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
     offline_session_id: &[u8],
     this_lnd: i64,
 ) -> Result<Vec<(DocumentId, i64)>, CompletionError> {
-    use crate::db::repositories::fiscal_documents::{transition_state, TransitionOutcome};
     // C2 — tx-bound later-successor read (same snapshot as the RESERVED lock).
     let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
         "SELECT document_id, state, lnd FROM fiscal_documents \
@@ -2391,7 +2440,7 @@ async fn offline_cohort_cleanup(
     .map_err(CompletionError::Db)?;
 
     // C3 — classify ALL rows first (fork fence); never mutate mid-scan.
-    let mut cancellable: Vec<(DocumentId, i64)> = Vec::new();
+    let mut undelivered: Vec<(DocumentId, i64)> = Vec::new();
     for (id_blob, state, lnd) in &rows {
         let arr: [u8; 16] = id_blob.as_slice().try_into().map_err(|_| {
             CompletionError::Db(sqlx::Error::Decode(
@@ -2401,7 +2450,7 @@ async fn offline_cohort_cleanup(
         let id = DocumentId::from_bytes(arr);
         let id_hex = hex_lower_bytes(id_blob);
         match state.as_str() {
-            "OFFLINE_LOCAL_ACK" => cancellable.push((id, *lnd)),
+            "OFFLINE_LOCAL_ACK" => undelivered.push((id, *lnd)),
             // Dead / non-issued — not a live fork, ignore.
             "CANCELLED" | "ABORTED" => {}
             // Mid-wire on the online ladder.
@@ -2425,8 +2474,17 @@ async fn offline_cohort_cleanup(
         }
     }
 
-    // C4 — cancel every cancellable OLA successor; assert `Applied` (in-tx TOCTOU re-check).
-    for (id, _lnd) in &cancellable {
+    Ok(undelivered)
+}
+
+/// CS-3 gap 4b — cancel every one of [`undelivered_successors`] (the sole
+/// `(OfflineLocalAck, Cancelled)` edge), each CAS asserted `Applied` (the in-tx TOCTOU re-check).
+async fn cancel_successors(
+    tx: &mut WriteTxConn<'_>,
+    successors: &[(DocumentId, i64)],
+) -> Result<(), CompletionError> {
+    use crate::db::repositories::fiscal_documents::{transition_state, TransitionOutcome};
+    for (id, _lnd) in successors {
         let outcome = transition_state(tx, *id, DocState::OfflineLocalAck, DocState::Cancelled)
             .await
             .map_err(CompletionError::Db)?;
@@ -2434,7 +2492,7 @@ async fn offline_cohort_cleanup(
             return Err(CompletionError::DocTransitionFailed(outcome));
         }
     }
-    Ok(cancellable)
+    Ok(())
 }
 
 /// Lowercase-hex a byte slice (for typed-error document ids). Local — avoids a repo→service

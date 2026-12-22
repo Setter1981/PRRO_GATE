@@ -151,7 +151,11 @@
 //! is outstanding — and when the tip IS that request puts the whole undelivered tail onto it
 //! (`rechain::rechain_tail`: re-chained, re-signed, the ambiguity settled, one transaction, one
 //! Warning row `OFFLINE_TAIL_RECHAINED`), then goes on in the SAME run
-//! ([`look_before_the_first_send`]). It re-chains only onto a tip it can explain: every other
+//! ([`look_before_the_first_send`]). The same after a person ruled a held document "not accepted —
+//! deliver the rest" (`OperatorResolution::NotAcceptedOfflineDeliverRest`): the first undelivered
+//! document chains from one the tax service never took, so the drain asks, and when the tip is what
+//! stands before the ruled-out document the tail is put onto it.
+//! It re-chains only onto a tip it can explain: every other
 //! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
 //! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
 //! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason. With no answer to the
@@ -1009,8 +1013,10 @@ enum Look {
 /// Before the first UNDELIVERED document goes on the wire: is the tax service's chain tip what the
 /// document chains from? Looked at only where the answer can change something — a lost code-request
 /// answer of the register is outstanding (`offline_code_replenish::outstanding_ambiguity`), i.e. the
-/// tax service's tip may be OUR request; every other tip leaves the drain as it is, so an ordinary
-/// drain asks nothing more than before.
+/// tax service's tip may be OUR request, or the document chains from one that a person ruled out
+/// with the rest kept (`fiscal_documents::last_taken_before`), i.e. the tax service's tip should be
+/// what stands BEFORE it; every other tip leaves the drain as it is, so an ordinary drain asks
+/// nothing more than before.
 ///
 /// The question and a re-chain run under the register's write lease (taken here, under the App
 /// reconcile mutex the drain holds — the one lock order, `App::interrupt_drain`); the question is
@@ -1020,6 +1026,8 @@ enum Look {
 /// - its OWN hash (the tax service holds it already) → as it is: the evidence path, no re-chain;
 /// - the outstanding request → the tail is re-chained onto it, the ambiguity settled in the same
 ///   transaction (`rechain::rechain_tail`), and the drain goes on;
+/// - what the tax service last took before the ruled-out documents the first one chains from → the
+///   tail is re-chained onto it (`RechainCause::RulingNotAccepted`), and the drain goes on;
 /// - no answer, or a check whose content cannot be read → NOTHING is sent in this tick: whether the
 ///   tail must be re-chained is not known, and once the first document's bytes have left it never can
 ///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
@@ -1043,21 +1051,32 @@ async fn look_before_the_first_send(
     else {
         return Ok(Look::SendAsIs);
     };
-    if outstanding_ambiguity(pool, fiscal_number)
-        .await
-        .map_err(BootError::Database)?
-        .is_none()
+    // Nothing changes it before the lease: a ruling needs a held document (step 3b found none), and
+    // a sale is only added behind the first.
+    let before_the_first = fiscal_documents::last_taken_before(
+        pool,
+        fiscal_number,
+        first.previous_hash.map(|h| h.to_vec()),
+    )
+    .await
+    .map_err(BootError::Database)?;
+    let ruled_out = &before_the_first.passed;
+    if ruled_out.is_empty()
+        && outstanding_ambiguity(pool, fiscal_number)
+            .await
+            .map_err(BootError::Database)?
+            .is_none()
     {
         return Ok(Look::SendAsIs);
     }
     let _lease = signers.app.acquire_fn_gate(fiscal_number).await;
     // Read again under the lease: it is what the re-chain settles.
-    let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
+    let ambiguity = outstanding_ambiguity(pool, fiscal_number)
         .await
-        .map_err(BootError::Database)?
-    else {
+        .map_err(BootError::Database)?;
+    if ruled_out.is_empty() && ambiguity.is_none() {
         return Ok(Look::SendAsIs);
-    };
+    }
     let read = match ask_latest_check(deps.dps, deps.fn_sign).await {
         Ok(None) => return Ok(Look::SendAsIs),
         Ok(Some((last_chk_id, data_sign))) => {
@@ -1072,16 +1091,24 @@ async fn look_before_the_first_send(
     let (last_chk_id, tip) = match read {
         Ok(read) => read,
         Err(reason) => {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
                 "reason": reason,
-                "request_sha256": hex_lower(&ambiguity.request_sha256),
             });
+            if let Some(ambiguity) = &ambiguity {
+                payload["request_sha256"] =
+                    serde_json::json!(hex_lower(&ambiguity.request_sha256));
+            }
+            if !ruled_out.is_empty() {
+                payload["ruled_out_lnds"] =
+                    ruled_out.iter().map(|(_, lnd)| *lnd).collect::<Vec<_>>().into();
+            }
             tracing::warn!(
                 fiscal_number,
                 %reason,
-                "drain: a lost code-request answer is outstanding and the tax service's tip could \
-                 not be read before the first document; nothing was sent"
+                "drain: the first document may not chain from the tax service's tip (a lost \
+                 code-request answer, or a ruled-out document before it) and the tip could not be \
+                 read; nothing was sent"
             );
             append_skip_row_as(
                 pool,
@@ -1098,35 +1125,42 @@ async fn look_before_the_first_send(
     if Some(tip) == first.previous_hash || Some(tip) == first.unsigned_xml_sha256 {
         return Ok(Look::SendAsIs);
     }
-    if tip != ambiguity.request_sha256 {
-        tracing::warn!(
-            fiscal_number,
-            %last_chk_id,
-            "drain: the tax service's latest check is neither what the first undelivered document \
-             chains from nor our lost code request; the drain goes on as it is"
-        );
-        return Ok(Look::SendAsIs);
-    }
-    let cause = RechainCause::CodesRequestConfirmedLate {
-        ambiguity: &ambiguity,
-        last_chk_id: &last_chk_id,
-    };
-    match rechain_tail(
-        pool,
-        signers.keys,
-        fiscal_number,
-        ambiguity.request_sha256,
-        cause,
-    )
-    .await
-    {
-        Ok(rechained) => {
-            signers.app.unsettled_codes().clear(fiscal_number);
+    let cause = match &ambiguity {
+        Some(ambiguity) if tip == ambiguity.request_sha256 => {
+            RechainCause::CodesRequestConfirmedLate {
+                ambiguity,
+                last_chk_id: &last_chk_id,
+            }
+        }
+        _ if !ruled_out.is_empty() && before_the_first.hash.as_deref() == Some(&tip[..]) => {
+            RechainCause::RulingNotAccepted {
+                ruled_out,
+                last_taken: tip,
+                last_chk_id: &last_chk_id,
+            }
+        }
+        _ => {
             tracing::warn!(
                 fiscal_number,
+                %last_chk_id,
+                "drain: the tax service's latest check is neither what the first undelivered \
+                 document chains from, nor our lost code request, nor what stands before a \
+                 ruled-out document; the drain goes on as it is"
+            );
+            return Ok(Look::SendAsIs);
+        }
+    };
+    match rechain_tail(pool, signers.keys, fiscal_number, tip, cause).await {
+        Ok(rechained) => {
+            if matches!(cause, RechainCause::CodesRequestConfirmedLate { .. }) {
+                signers.app.unsettled_codes().clear(fiscal_number);
+            }
+            tracing::warn!(
+                fiscal_number,
+                cause = cause.as_str(),
                 documents = rechained.documents.len(),
-                "drain: the tax service processed a code request whose answer was lost; the \
-                 undelivered offline documents were re-chained onto it and re-signed"
+                "drain: the undelivered offline documents were re-chained onto the tax service's \
+                 tip and re-signed"
             );
             Ok(Look::Rechained)
         }

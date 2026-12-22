@@ -85,6 +85,20 @@ pub enum RechainCause<'a> {
         /// The id of the tax service's latest check that proved it.
         last_chk_id: &'a str,
     },
+    /// A person ruled the document before the tail "not accepted — deliver the rest"
+    /// (`OperatorResolution::NotAcceptedOfflineDeliverRest`): the tail chains from a document the
+    /// tax service never took, and its latest check is what it last took before that one. The
+    /// ruled-out documents are named in the audit row; nothing else is recorded (the new previous
+    /// hash is already an element of the ledger's chain).
+    RulingNotAccepted {
+        /// The ruled-out documents between the tail and `last_taken`, `(document_id, lnd)`, the
+        /// nearest to the tail first — one, unless a kept document was itself ruled out before the
+        /// tail was re-chained (`fiscal_documents::last_taken_before`).
+        ruled_out: &'a [(DocumentId, i64)],
+        last_taken: [u8; 32],
+        /// The id of the tax service's latest check that proved it.
+        last_chk_id: &'a str,
+    },
 }
 
 impl RechainCause<'_> {
@@ -92,6 +106,15 @@ impl RechainCause<'_> {
     pub fn as_str(&self) -> &'static str {
         match self {
             RechainCause::CodesRequestConfirmedLate { .. } => "codes_request_confirmed_late",
+            RechainCause::RulingNotAccepted { .. } => "ruling_not_accepted",
+        }
+    }
+
+    /// The tip the cause explains — the only one the tail may be put onto.
+    fn explained_tip(&self) -> [u8; 32] {
+        match self {
+            RechainCause::CodesRequestConfirmedLate { ambiguity, .. } => ambiguity.request_sha256,
+            RechainCause::RulingNotAccepted { last_taken, .. } => *last_taken,
         }
     }
 }
@@ -254,13 +277,9 @@ pub async fn rechain_tail(
     new_previous_hash: [u8; 32],
     cause: RechainCause<'_>,
 ) -> Result<Rechained, RechainError> {
-    let RechainCause::CodesRequestConfirmedLate {
-        ambiguity,
-        last_chk_id,
-    } = cause;
-    if new_previous_hash != ambiguity.request_sha256 {
+    if new_previous_hash != cause.explained_tip() {
         return Err(RechainError::Internal(anyhow::anyhow!(
-            "rechain_tail({fiscal_number}): the new previous hash is not the confirmed request's"
+            "rechain_tail({fiscal_number}): the new previous hash is not the one its cause explains"
         )));
     }
 
@@ -395,7 +414,7 @@ pub async fn rechain_tail(
             new_sha256: d.new_sha256,
         })
         .collect();
-    let audit_row = serde_json::json!({
+    let mut audit_row = serde_json::json!({
         "fiscal_number": fiscal_number,
         "cause": cause.as_str(),
         "offline_session_id": hex_encode_lower(session_id.as_bytes()),
@@ -413,16 +432,39 @@ pub async fn rechain_tail(
                 "new_sha256": hex_encode_lower(&d.new_sha256),
             }))
             .collect::<Vec<_>>(),
-    })
-    .to_string();
-    let cleared_row = offline_code_replenish::cleared_row(
-        fiscal_number,
-        ambiguity,
-        "processed",
-        Some(last_chk_id),
-        offline_code_replenish::TRIGGER_BEFORE_DRAIN,
-        offline_code_replenish::RequestedBy::Service,
-    );
+    });
+    // What the cause records: the settled code request, or the ruled-out documents by name.
+    let cleared_row = match cause {
+        RechainCause::CodesRequestConfirmedLate {
+            ambiguity,
+            last_chk_id,
+        } => Some(offline_code_replenish::cleared_row(
+            fiscal_number,
+            ambiguity,
+            "processed",
+            Some(last_chk_id),
+            offline_code_replenish::TRIGGER_BEFORE_DRAIN,
+            offline_code_replenish::RequestedBy::Service,
+        )),
+        RechainCause::RulingNotAccepted {
+            ruled_out,
+            last_chk_id,
+            ..
+        } => {
+            audit_row["dps_last_chk_id"] = serde_json::json!(last_chk_id);
+            audit_row["ruled_out_documents"] = ruled_out
+                .iter()
+                .map(|(id, lnd)| {
+                    serde_json::json!({
+                        "document_id": hex_encode_lower(id.as_bytes()),
+                        "lnd": lnd,
+                    })
+                })
+                .collect();
+            None
+        }
+    };
+    let audit_row = audit_row.to_string();
     let fn_id = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -485,14 +527,16 @@ pub async fn rechain_tail(
             if !node_state::cas_last_known_xml_sha_tx(tx, &fn_id, Some(&old_tip), &new_tip).await? {
                 return Err(anyhow::Error::new(LostRace::SeedMoved));
             }
-            offline_code_replenish::record_confirmed_late_tx(
-                tx,
-                &fn_id,
-                first_lnd,
-                &new_previous_hash,
-                cleared_row,
-            )
-            .await?;
+            if let Some(cleared_row) = cleared_row {
+                offline_code_replenish::record_confirmed_late_tx(
+                    tx,
+                    &fn_id,
+                    first_lnd,
+                    &new_previous_hash,
+                    cleared_row,
+                )
+                .await?;
+            }
             audit_log::append_tx(
                 tx,
                 "node_state",

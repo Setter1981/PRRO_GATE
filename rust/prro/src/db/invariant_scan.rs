@@ -16,6 +16,8 @@
 //!      final seed equals `node_state.last_known_unsigned_xml_sha256`.
 //!      Each doc's own hash is the one its journal says it was signed with —
 //!      a re-chained offline tail only with its `OFFLINE_TAIL_RECHAINED` row.
+//!      One link may wait for that re-chain: the first document a «not accepted —
+//!      deliver the rest» ruling kept, while it never left.
 //!   5. A terminally-failed inbox row (`REJECTED` or `ERROR`) never
 //!      coexists with an ACCEPTED ledger doc for the same `request_id`
 //!      (replay would short-circuit `Failed` for a fiscalized receipt —
@@ -36,6 +38,7 @@
 
 use sqlx::SqlitePool;
 
+use crate::db::repositories::fiscal_documents::{pass_back_over_superseded, superseded_documents};
 use crate::services::write_path::types::hex_encode_lower;
 
 /// One detected breach of a ledger-level invariant.
@@ -321,6 +324,7 @@ fn hex32_opt(b: &Option<Vec<u8>>) -> String {
 /// and so advances the seed from that state onward.  `chain_superseded_at` (migration
 /// 039) marks a doc whose MAC contribution was REWOUND away by a `NotAcceptedOffline`
 /// completion — historical-issued, but NOT the active chain tip (excluded from the walk).
+/// Last, the document's id (lower hex): how a ruling's row names it.
 type ChainRow = (
     i64,
     String,
@@ -329,7 +333,34 @@ type ChainRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    String,
 );
+
+/// The documents (lower hex) a "not accepted — deliver the rest" ruling left to be delivered: named
+/// in the `kept_tail` of its `OPERATOR_COMPLETION` row.
+async fn kept_by_a_ruling(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::HashSet<String>> {
+    let rows: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'OPERATOR_COMPLETION'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut kept = std::collections::HashSet::new();
+    for (payload,) in rows {
+        let payload: serde_json::Value = payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+        if payload["resolution"] != "NotAcceptedOfflineDeliverRest" {
+            continue;
+        }
+        for d in payload["kept_tail"].as_array().into_iter().flatten() {
+            kept.extend(d["doc"].as_str().map(str::to_string));
+        }
+    }
+    Ok(kept)
+}
 
 /// Run every check; return ALL violations found (empty = clean).
 pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
@@ -528,10 +559,12 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         sqlx::query_as("SELECT fiscal_number, last_known_unsigned_xml_sha256 FROM node_state")
             .fetch_all(pool)
             .await?;
+    let kept = kept_by_a_ruling(pool).await?;
     for (fiscal_number, node_seed) in fns {
+        let superseded = superseded_documents(pool, &fiscal_number).await?;
         let docs: Vec<ChainRow> = sqlx::query_as(
             "SELECT lnd, state, previous_hash, unsigned_xml_sha256, offline_fiscal_no, \
-                    server_fiscal_no, chain_superseded_at \
+                    server_fiscal_no, chain_superseded_at, lower(hex(document_id)) \
              FROM fiscal_documents \
              WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL \
              ORDER BY lnd ASC",
@@ -575,6 +608,7 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             offline_fiscal_no,
             server_fiscal_no,
             chain_superseded_at,
+            document_id_hex,
         ) in docs
         {
             // A `chain_superseded_at` doc (migration 039) had its MAC contribution REWOUND away by a
@@ -594,9 +628,11 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             // fork this whole fix exists to make detectable).  The marker's OWN back-pointer is NOT
             // checked against `expected` here: a T=112 replenish advanced the seed to `previous_hash`
             // WITHOUT a doc, so that transition is invisible to the walk and cannot be validated from
-            // the ledger — only re-anchored onto.
+            // the ledger — only re-anchored onto.  A document that itself chained from a superseded one
+            // (kept by a «deliver the rest» ruling, sent and ruled out before any re-chain) was rewound
+            // past it, by the ruling and by the active-tip projection alike (one walk back).
             if chain_superseded_at.is_some() {
-                expected = previous_hash;
+                expected = pass_back_over_superseded(previous_hash, &superseded).hash;
                 last_advance_ordinal = lnd;
                 prev_row_unsigned = unsigned_sha;
                 in_rewound_region = true;
@@ -645,7 +681,19 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                 now != previous_hash
                     && (now == expected || (in_rewound_region && now == prev_row_unsigned))
             };
-            if previous_hash != expected && !aborted_before_the_rewind && !aborted_before_a_rechain
+            // The first document a «not accepted — deliver the rest» ruling kept chains from the
+            // ruled-out document's own hash until the drain re-chains the tail onto what stands
+            // before it (`expected`).  No break when ALL hold: the ruling's row names it, its bytes
+            // never left (`OFFLINE_LOCAL_ACK`), and between it and the live tip there is nothing but
+            // superseded documents.  Once sent, its link must be the re-chained one.
+            let kept_and_not_rechained_yet = kept.contains(&document_id_hex)
+                && state == "OFFLINE_LOCAL_ACK"
+                && previous_hash != expected
+                && pass_back_over_superseded(previous_hash.clone(), &superseded).hash == expected;
+            if previous_hash != expected
+                && !aborted_before_the_rewind
+                && !aborted_before_a_rechain
+                && !kept_and_not_rechained_yet
             {
                 out.push(Violation::ChainBreak {
                     fiscal_number: fiscal_number.clone(),

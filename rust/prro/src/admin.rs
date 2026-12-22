@@ -396,6 +396,19 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resolve-operator-pending --resolution not-accepted-offline-deliver-rest` on a document
+    /// without which the rest cannot be delivered, or one with no rest
+    /// (`operator_completion::DeliverRestRefused`). Carried as [`AdminError::ResolutionRefused`] is
+    /// (exit 65, nothing mutated); its own variant so the admin page can say which.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {refusal} \
+         (nothing was mutated)"
+    )]
+    DeliverRestRefused {
+        fiscal_number: String,
+        refusal: crate::services::reconciliation::operator_completion::DeliverRestRefused,
+    },
+
     /// `resolve-operator-pending --resolution accepted` on the held document of an offline
     /// drain's stop: the tax service, asked the drain replay's own question before the ruling is
     /// stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
@@ -593,6 +606,7 @@ impl AdminError {
             | AdminError::ResolutionRefusedAcrossShifts { .. }
             | AdminError::ResolutionRefusedByItsShift { .. }
             | AdminError::ResolutionRefusedOverSessionEnd { .. }
+            | AdminError::DeliverRestRefused { .. }
             | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
@@ -633,6 +647,8 @@ pub struct ResolveOutcome {
     pub server_fiscal_no: Option<String>,
     /// gap-4b offline-cohort successors cancelled (non-zero only for an offline not-accepted).
     pub cancelled_cohort_count: usize,
+    /// The offline documents a "not accepted — deliver the rest" ruling left to be delivered.
+    pub kept_tail_count: usize,
     /// bd PRRO_GATE-wcq — the ruling left the pending-drain shift without its anchor document
     /// (it was in the cancelled cohort), and the shift was escalated to manual reconciliation.
     pub orphaned_shift_escalated: bool,
@@ -1246,10 +1262,8 @@ pub async fn resolve_operator_pending_by(
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
-    let resumes = matches!(
-        resolution,
-        OperatorResolution::Accepted { .. } | OperatorResolution::NotAcceptedOffline
-    );
+    let resumes = matches!(resolution, OperatorResolution::Accepted { .. })
+        || resolution.rules_out_offline();
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
@@ -1284,6 +1298,10 @@ pub async fn resolve_operator_pending_by(
                 reason: oce.to_string(),
             }
         }
+        Ok(OperatorCompletionError::DeliverRest(refusal)) => AdminError::DeliverRestRefused {
+            fiscal_number: fn_for_err.clone(),
+            refusal,
+        },
         Ok(oce) => AdminError::ResolutionRefused {
             fiscal_number: fn_for_err.clone(),
             reason: oce.to_string(),
@@ -1392,6 +1410,7 @@ pub async fn resolve_operator_pending_by(
         seed_advanced: result.seed_advanced,
         server_fiscal_no: result.server_fiscal_no,
         cancelled_cohort_count: result.cancelled_cohort.len(),
+        kept_tail_count: result.kept_tail.len(),
         orphaned_shift_escalated,
         document_state_after: None,
         delivery_resume,
@@ -4478,6 +4497,7 @@ mod tests {
             seed_advanced: sfn.is_some(),
             server_fiscal_no: sfn.map(str::to_string),
             cancelled_cohort_count: 0,
+            kept_tail_count: 0,
             orphaned_shift_escalated: false,
             document_state_after: after.map(str::to_string),
             delivery_resume: None,
