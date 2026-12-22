@@ -12,8 +12,9 @@
 //! faults; the link is up for the whole case and nobody dies, so every stop, block, manual
 //! reconciliation, refused or failed request is unjustified. [`reads_and_link`] — the link lane's
 //! whole alphabet and read faults: the only way to the callers that work after a link fault. A
-//! quarter of the cases is `bare`: no prefix, so the tax service holds no document of the
-//! register at first.
+//! quarter of the cases is `bare`: no prefix, the case's first steps are the online shift opens —
+//! the tax service holds no document of the register at first (a first shift is never opened
+//! offline).
 //!
 //! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
 //! and:

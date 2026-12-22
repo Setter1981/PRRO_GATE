@@ -146,10 +146,13 @@ async fn mode(lane: &Lane) -> String {
 
 /// Print where register 0 stands: its mode, its documents, an answer to its program.
 async fn say(lane: &Lane, when: &str, answer: Option<&gateway::Answer>) {
-    let answer = answer.map_or(String::new(), |a| format!("answered {} {}; ", a.status, a.code));
+    let answer = answer.map_or(String::new(), |a| {
+        format!("answered {} {}; ", a.status, a.code)
+    });
     let (mode, docs) = (mode(lane).await, docs(lane).await);
     eprintln!("TRACE LASTS {when}: {answer}{mode} {docs:?}");
 }
+
 /// How long each finding lasts, on true answers from then on (printed: `TRACE LASTS`). Asserted is
 /// only what must stay true: the next start lifts READ-4's block, and a late answer at the drain's
 /// confirm heals by itself. What a finding does wrong is not pinned here.
@@ -256,7 +259,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.reboot().await;
-        put("the start, the tip ACK", "start: tip guard", did(&lane).await);
+        put(
+            "the start, the tip ACK",
+            "start: tip guard",
+            did(&lane).await,
+        );
         // The start over a tip SENT (its confirmation was silent).
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
@@ -264,7 +271,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         did(&lane).await;
         lane.link.set_read_fault(fn_id, shape, 5);
         lane.reboot().await;
-        put("the start, the tip SENT", "start: SENT probe", did(&lane).await);
+        put(
+            "the start, the tip SENT",
+            "start: SENT probe",
+            did(&lane).await,
+        );
         // The convergence's tick over the same.
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
@@ -272,7 +283,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         did(&lane).await;
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.ticks(1).await;
-        put("the tick, a document SENT", "tick: SENT probe", did(&lane).await);
+        put(
+            "the tick, a document SENT",
+            "tick: SENT probe",
+            did(&lane).await,
+        );
         // The inline confirm.
         let mut lane = a_register_that_sells().await;
         lane.link.set_read_fault(fn_id, shape, 1);
@@ -297,7 +312,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         lane.link.set(link::LinkState::Up);
         lane.link.set_read_fault(fn_id, shape, 2);
         lane.ticks(2).await;
-        put("the drain's next pass", "drain: confirm replay", did(&lane).await.split_off(1));
+        put(
+            "the drain's next pass",
+            "drain: confirm replay",
+            did(&lane).await.split_off(1),
+        );
         // The held resolver over a drain hold the service does hold.
         let mut lane = a_register_that_sells().await;
         lane.link.set(link::LinkState::Refused);
@@ -307,7 +326,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         lane.link.set(link::LinkState::Up);
         lane.link.set_read_fault(fn_id, shape, 1);
         lane.ticks(8).await;
-        put("the held resolver, a drain hold", "held probe", did(&lane).await);
+        put(
+            "the held resolver, a drain hold",
+            "held probe",
+            did(&lane).await,
+        );
         rows.push(format!(
             "{} | ... and eight rounds later the register is {}",
             shape.label(),
@@ -336,7 +359,11 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
         rows.push(format!(
             "THE TRUTH, {} | the held resolver, the service holds nothing | 30 rounds later the \
              register is {}, the service holds {} documents",
-            if production { "OK with an empty id" } else { "Err(NotFound)" },
+            if production {
+                "OK with an empty id"
+            } else {
+                "Err(NotFound)"
+            },
             gateway::node_mode(lane.db(), fn_id).await,
             lane.link.peer(fn_id).wire_issues().len()
         ));
