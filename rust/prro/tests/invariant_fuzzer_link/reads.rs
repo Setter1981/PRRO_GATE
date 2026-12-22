@@ -357,8 +357,8 @@ pub enum What<'a> {
     Decided(&'a Decision),
     /// The request that asked was refused though the tax service had taken its document (R2).
     RefusedThoughTaken,
-    /// A request asked in its turn was refused while an earlier document of the register, taken by
-    /// the tax service, is not confirmed because of this broken answer (`reads_only`).
+    /// A Z asked in its turn was refused while an earlier document of the register, taken by the
+    /// tax service, is not confirmed because of this broken answer (`reads_only`).
     RefusedOverUnconfirmed,
 }
 
@@ -491,12 +491,9 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
     ReadFinding {
         id: "READ-10",
         ordinary: true,
-        what: "a request asked in its turn is refused while an earlier taken document waits for \
-               its confirmation (answered 202): a Z over a pending document \
-               (Z_QUIESCENCE_PENDING), a document over a pending shift open, a shift open over a \
-               pending Z",
-        place: "services/write_path/inline.rs, the Z's quiescence gate (Pending); the shift \
-                guards over an unconfirmed shift document",
+        what: "a Z asked in its turn is refused (503 Z_QUIESCENCE_PENDING) while an earlier taken \
+               document waits for its confirmation (answered 202)",
+        place: "services/write_path/inline.rs, quiesce_shift_before_z -> Pending",
         condition: |e, what| is_inline_confirm(e) && matches!(what, What::RefusedOverUnconfirmed),
     },
     // The two below follow from a finding above without a further broken answer: their conditions
@@ -1019,8 +1016,8 @@ impl Case {
 
     /// `reads_only`: a request the tax service was not even sent was refused. Out of turn (the
     /// program opens an open shift, sells with none) it is the program's own; in its turn it is
-    /// unjustified: READ-10 over a document an ordinary fault left unconfirmed, admitted over what
-    /// a finding left behind, else a red.
+    /// unjustified: a Z — and no other request — is READ-10 over a document an ordinary fault left
+    /// unconfirmed, admitted over what a finding left behind; else a red.
     async fn refused_in_its_turn(&mut self, reg: usize, idem: &str, command: &str, code: &str) {
         let reads = self.reads.as_ref().expect("a read-answers case");
         let open = match self.w.regs[reg].shift {
@@ -1030,6 +1027,13 @@ impl Case {
         };
         if open == (command == "SHIFT_OPEN") {
             return;
+        }
+        let internal = code == "Z_DISPATCH_INTERNAL";
+        if command != "Z_REPORT" || !(internal || code == "Z_QUIESCENCE_PENDING") {
+            self.fail(
+                R1,
+                format!("under read faults alone {idem} {command} is refused: {code}"),
+            );
         }
         let docs = gateway::ledger(self.lane.db(), &self.lane.registers[reg].fn_id).await;
         let mut waiting: Vec<(String, String, &ReadEvent)> = Vec::new();
@@ -1049,9 +1053,11 @@ impl Case {
             }
         }
         // An ordinary fault first: the red is not hidden by a finding's leftovers beside it. (The
-        // internal refusal of a Z is READ-11's document's: it cannot be finalized.)
-        let internal = code == "Z_DISPATCH_INTERNAL";
-        waiting.sort_by_key(|(_, state, e)| (internal && state != "KVT2", !e.kind.ordinary()));
+        // internal refusal is READ-11's document's only: it cannot be finalized.)
+        if internal {
+            waiting.retain(|(_, state, e)| state == "KVT2" && !e.kind.ordinary());
+        }
+        waiting.sort_by_key(|(_, _, e)| !e.kind.ordinary());
         let Some((doc_type, state, e)) = waiting.first() else {
             self.fail(
                 R1,
