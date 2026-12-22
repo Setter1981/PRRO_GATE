@@ -251,6 +251,11 @@ pub struct Register {
     /// Absent when not set, and from older senders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// How many DETACHED shifts the register holds at report time — shifts closed offline whose
+    /// Z the tax service has not received yet, after which the next shift was opened (a long
+    /// outage). Absent when there are none, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_shifts: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -683,6 +688,95 @@ mod tests {
         let read: OldRegister =
             serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!((read.ordinal, read.held_documents), (1, 0));
+    }
+
+    /// The detached-shift count is additive both ways: an older sender's register reads without
+    /// it, a register without detached shifts sends no key (its line is byte-for-byte as before),
+    /// and a reader of before — every field of `Register` as it was, no `deny_unknown_fields` —
+    /// reads a newer register and a newer whole report.
+    #[test]
+    fn the_detached_shift_count_is_additive_both_ways() {
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"OFFLINE",
+            "shift_state":"OPENED_LOCAL_PENDING_DRAIN","free_offline_codes":5,
+            "offline_seconds_this_month":60,"held_documents":0,"oldest_non_terminal_age_s":null,
+            "key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!(old.detached_shifts, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("detached_shifts"));
+        let new = Register {
+            detached_shifts: Some(2),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains("\"detached_shifts\":2"), "{text}");
+        assert_eq!(serde_json::from_str::<Register>(&text).unwrap(), new);
+
+        /// `Register` before the count: every field it had, as it had them.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct RegisterBefore {
+            ordinal: u32,
+            fiscal_number: String,
+            mode: String,
+            node_mode: String,
+            shift_state: String,
+            free_offline_codes: u64,
+            offline_seconds_this_month: u64,
+            held_documents: u64,
+            oldest_non_terminal_age_s: Option<u64>,
+            #[serde(default)]
+            not_final_documents: Option<u64>,
+            key_expires_in_days: Option<i64>,
+            #[serde(default)]
+            shift_ever_opened: Option<bool>,
+            #[serde(default)]
+            shift_opened_at: Option<String>,
+            #[serde(default)]
+            shift_open_s: Option<u64>,
+            #[serde(default)]
+            tax_number: Option<String>,
+            #[serde(default)]
+            org_name: Option<String>,
+            #[serde(default)]
+            point_name: Option<String>,
+            #[serde(default)]
+            address: Option<String>,
+        }
+        let read: RegisterBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (
+                read.ordinal,
+                read.shift_state.as_str(),
+                read.free_offline_codes
+            ),
+            (1, "OPENED_LOCAL_PENDING_DRAIN", 5)
+        );
+
+        /// A whole report as a reader of before takes it: its registers as they were.
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            install_id: String,
+            #[serde(default)]
+            registers: Vec<RegisterBefore>,
+        }
+        let report = format!(
+            r#"{{"schema_version":1,"consent_level":1,"install_id":"00112233445566778899aabbccddeeff",
+                "seq":1,"sent_at":"2026-12-21T00:00:00Z",
+                "period":{{"from":"2026-12-20T23:45:00Z","to":"2026-12-21T00:00:00Z"}},
+                "gateway":{{"version":"0.2.2","git_sha":null,"started_at":"2026-12-20T00:00:00Z",
+                            "uptime_s":1}},
+                "pc_clock":null,"registers":[{text}]}}"#
+        );
+        let both: Report = serde_json::from_str(&report).unwrap();
+        assert_eq!(both.registers, vec![new]);
+        let read: ReportBefore = serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            (read.install_id.len(), read.registers.len()),
+            (32, 1),
+            "the reader of before reads the newer report"
+        );
     }
 
     /// The offline codes per register are additive: an older sender's counters read without

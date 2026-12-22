@@ -788,9 +788,28 @@ fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -
         ));
     }
     out.push_str("</dl>");
+    // Shifts closed offline whose Z the tax service has not received yet, after which the next
+    // shift was opened (design "a new shift during a long outage") — only when there are any.
+    out.push_str(&detached_shifts_line(
+        s.detached_shifts,
+        "<p class=\"sub\">",
+        "</p>",
+    ));
     out.push_str(&attention_html(v, s));
     out.push_str("</section>");
     out
+}
+
+/// The one line about a register's DETACHED shifts — shifts closed offline whose Z the tax
+/// service has not received yet, after which the next shift was opened — between `open` and
+/// `close`; empty when there are none. The register page, the cashier console and the
+/// diagnostics report say it in these same words.
+pub(crate) fn detached_shifts_line(n: i64, open: &str, close: &str) -> String {
+    if n > 0 {
+        format!("{open}Закриті офлайн зміни, ще не передані до податкової: {n}{close}")
+    } else {
+        String::new()
+    }
 }
 
 /// The attention codes a register's card and its overview row list. With the 168 h limit lifted
@@ -1765,6 +1784,7 @@ mod tests {
             offline_month_seconds_used: 0,
             offline_month_seconds_limit: OFFLINE_MONTH_MAX_SECONDS,
             attention: attention.iter().map(|a| a.to_string()).collect(),
+            detached_shifts: 0,
         }
     }
 

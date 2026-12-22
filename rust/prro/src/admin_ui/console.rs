@@ -1155,6 +1155,18 @@ async fn render(
                 badge(mw, mt),
                 badge(sw, stt)
             ));
+            // Shifts closed offline and not yet delivered, after which the next shift was
+            // opened (design "a new shift during a long outage") — only when there are any.
+            match crate::db::repositories::shifts::detached_for_fn(&st.inner.main, fiscal_number)
+                .await
+            {
+                Ok(detached) => body.push_str(&super::pages::detached_shifts_line(
+                    i64::try_from(detached.len()).unwrap_or(i64::MAX),
+                    "<p>",
+                    "</p>",
+                )),
+                Err(e) => return internal_error("shifts", &e),
+            }
         }
         Ok(None) => body.push_str("<p class=\"small\">Каса ще не має робочого стану.</p>"),
         Err(e) => return internal_error("node_state", &e),

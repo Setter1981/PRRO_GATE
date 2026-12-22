@@ -12,8 +12,8 @@
 //! register, too few offline codes (the close reserve of the shift it opens), the closing shift's
 //! Z not in the register's open offline session, a row that is not the projection's. The opening
 //! cash under CARRY is the closing shift's drawer (operator's decision 1), under RESET 0; the
-//! 24 h count starts again at the new open. And what a drain does today with a session holding a
-//! detached shift (slice 3 owns the drain; this pins today's answer, not a rule).
+//! 24 h count starts again at the new open. (What the drain does with a session holding a
+//! detached shift is slice 3's: `shift_detached_drain.rs`.)
 //!
 //! Through the REAL ingress core (`handle_command`), the production binding and write path,
 //! over a stub tax service that accepts everything. Made-up registers and names.
@@ -40,8 +40,6 @@ use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
-use prro::services::offline_sync::return_online_probe;
-use prro::services::reconciliation::RuntimeView;
 use prro::services::shift::transition;
 use prro::services::time_budget::{compute_budgets_for_fn, SystemClock};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -163,7 +161,6 @@ enum Seam {
 struct Gateway {
     app: App,
     wp: Arc<dyn WritePathEntry>,
-    tax: Arc<TaxService>,
 }
 
 async fn gateway(seam: Seam, carry: bool) -> Gateway {
@@ -255,7 +252,7 @@ async fn gateway(seam: Seam, carry: bool) -> Gateway {
         Seam::Closed => Arc::new(binding),
         Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
     };
-    Gateway { app, wp, tax }
+    Gateway { app, wp }
 }
 
 #[derive(Debug)]
@@ -979,130 +976,6 @@ async fn with_the_seam_open_the_detaching_open_needs_the_projections_row_closing
     assert_eq!(footprint(pool).await, before, "nothing minted");
 }
 
-// ─── what the drain does today with a detached shift (slice 3 owns it) ───────
-
-/// Shift 1 (A: open, sale, Z) closing; shift 2 (B) opened beside it, with a sale; then the link
-/// returns and the drain runs. Slice 3 has not taught the drain about detached shifts: this pins
-/// what happens TODAY — the drain's answer, the shifts, the session and the oracle — so slice 3
-/// changes it consciously. Today: one tick delivers all six documents and finalizes (the END
-/// issued, the session CLOSED, the register ONLINE, the current shift 2 `OPENED`), and shift 1
-/// stays `CLOSING_LOCAL_PENDING_DRAIN` for good — its Z delivered, nothing closes it (slice 3's
-/// finalize). The oracle reports nothing, before or after (slice 5 teaches it the detached
-/// shift).
-#[tokio::test]
-async fn with_the_seam_open_a_drained_session_with_a_detached_shift_today() {
-    let g = gateway(Seam::Open, false).await;
-    let pool = g.app.db();
-    let first = shift_closing_in_the_drain(&g, 12, true).await;
-    issue(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
-    let second = projection(pool).await.1.unwrap();
-    issue(&g, CASHIER_B, "SELL", "b-sell", CASH_SALE).await;
-    let at_the_open = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!(
-        "TRACE scan before the drain: {} finding(s)",
-        at_the_open.len()
-    );
-    for finding in &at_the_open {
-        trace("before", &format!("{finding:?}"));
-    }
-
-    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
-    let probe = return_online_probe::run_tick_for_fn(pool, &*g.tax, FN, &fn_sign).await;
-    trace("return-online probe", &format!("{probe:?}"));
-    let ctx = det_signing_ctx_for(CASHIER_A);
-    let view = RuntimeView {
-        dps: &*g.tax,
-        signing_ctx: &ctx,
-        fn_sign: &fn_sign,
-    };
-    assert!(probe.is_ok(), "{probe:?}");
-    let mut finalized = Vec::new();
-    for tick in 0..3 {
-        let ran = g.app.drain_offline_backlog_with(FN, &view).await;
-        trace(&format!("drain tick {tick}"), &format!("{ran:?}"));
-        let summary = ran.expect("a drain tick");
-        finalized.push((
-            summary.backlog_size_before(),
-            summary.advanced_to_ack(),
-            summary.finalized(),
-        ));
-    }
-    assert_eq!(
-        finalized,
-        vec![(6, 6, true), (0, 0, false), (0, 0, false)],
-        "one tick delivers the six documents and finalizes"
-    );
-    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
-        .bind(FN)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let sessions: Vec<String> =
-        sqlx::query_scalar("SELECT state FROM offline_sessions WHERE fiscal_number = ?")
-            .bind(FN)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    let docs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT doc_type, state FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
-    )
-    .bind(FN)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    eprintln!("TRACE after the drain: mode {mode}, sessions {sessions:?}");
-    eprintln!(
-        "TRACE after the drain: projection {:?}",
-        projection(pool).await
-    );
-    eprintln!(
-        "TRACE after the drain: shift 1 {}, shift 2 {}",
-        row_state(pool, first).await,
-        row_state(pool, second).await,
-    );
-    for (doc_type, state) in &docs {
-        eprintln!("TRACE   document {doc_type} {state}");
-    }
-    let after = prro::db::invariant_scan::scan(pool).await.unwrap();
-    eprintln!("TRACE scan after the drain: {} finding(s)", after.len());
-    for finding in &after {
-        trace("after", &format!("{finding:?}"));
-    }
-
-    assert_eq!(mode, "ONLINE");
-    assert_eq!(sessions, vec!["CLOSED".to_string()]);
-    assert_eq!(
-        projection(pool).await,
-        ("OPENED".to_string(), Some(second)),
-        "the current shift's open delivered: edge 5"
-    );
-    assert_eq!(
-        row_state(pool, first).await,
-        "CLOSING_LOCAL_PENDING_DRAIN",
-        "TODAY the detached shift is not closed by the drain (slice 3)"
-    );
-    let kinds: Vec<String> = docs.iter().map(|(t, s)| format!("{t}:{s}")).collect();
-    assert_eq!(
-        kinds,
-        [
-            "OFFLINE_SESSION_BEGIN:ACK",
-            "SHIFT_OPEN:ACK",
-            "SELL:ACK",
-            "Z_REPORT:ACK",
-            "SHIFT_OPEN:ACK",
-            "SELL:ACK",
-            "OFFLINE_SESSION_END:ACK",
-        ]
-        .map(String::from)
-        .to_vec()
-    );
-    assert!(at_the_open.is_empty(), "TODAY's oracle before the drain");
-    assert!(after.is_empty(), "TODAY's oracle after the drain (slice 5)");
-}
-
-/// A TRACE line per 200 bytes of `text` (the build server's log keeps 300 per line).
-fn trace(label: &str, text: &str) {
-    for (i, chunk) in text.as_bytes().chunks(200).enumerate() {
-        eprintln!("TRACE {label} [{i}]: {}", String::from_utf8_lossy(chunk));
-    }
-}
+// What the drain does with a session holding a detached shift is slice 3's:
+// `tests/shift_detached_drain.rs` (the slice-2 characterisation of today's drain was replaced by
+// it — `docs/cs1r/inventory/superseded_removals.tsv`).

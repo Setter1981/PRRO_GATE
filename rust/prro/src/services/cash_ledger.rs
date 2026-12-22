@@ -454,11 +454,15 @@ pub async fn opening_carry_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sql
         // close seam (`shifts::senior_cashier_close_shift_with_audit`), which has no
         // production caller.  So in production every CLOSED row has `closed_at = NULL`
         // and the order is decided by `rowid` — the shift rows' creation order, which is
-        // their close order because a register holds at most one unclosed shift at a time
-        // (`ux_shifts_one_open_per_fn`, and a new shift is created only from a CLOSED
-        // projection).  Should the senior seam ever get a production caller, its stamped
-        // row would sort ahead of every NULL row here (SQLite orders NULL lowest) — this
-        // order must be revisited then.
+        // their close order: a new shift is created only from a CLOSED projection, or beside
+        // a shift closing in the offline drain (the detaching open, design "a new shift
+        // during a long outage" — migration 053's `ux_shifts_one_working_per_fn` no longer
+        // counts `CLOSING_LOCAL_PENDING_DRAIN`), and such DETACHED shifts are closed by the
+        // drain's finalize oldest first, no later than the shift opened after them.  This
+        // function serves only an open from a CLOSED projection ([`opening_for_new_shift`]
+        // takes the closing shift's drawer otherwise).  Should the senior seam ever get a
+        // production caller, its stamped row would sort ahead of every NULL row here
+        // (SQLite orders NULL lowest) — this order must be revisited then.
         "SELECT cash_balance_kop FROM shifts \
              WHERE fiscal_number = ? AND state = 'CLOSED' \
              ORDER BY closed_at DESC, rowid DESC LIMIT 1",
@@ -563,12 +567,21 @@ pub async fn cash_on_hand_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sqlx
 /// Re-derive the opening anchor of the CURRENT open shift from the journal.
 ///
 /// Algorithm:
-///  1. Walk closed shifts for `fiscal_number` in close order.
-///  2. Re-derive each shift's opening under the mode it was opened in
-///     (`shifts.opening_cash_mode`, migration 052 — [`CashCarryMode::opening_kop`]: CARRY → the
-///     carry so far, RESET → 0), and its closing cash from that opening and its docs.
-///  3. The open shift's opening SHOULD be its own mode's opening after the last closed
-///     shift's closing (the carry).
+///  1. The shift checked: the register's CURRENT shift (`node_state.current_shift_id`) when it
+///     is in a state checked here (not `CLOSED` / `REQUIRES_MANUAL_RECONCILIATION` / `ERROR` /
+///     `CREATED`). With no pointer (no `node_state` row, or a NULL pointer — e.g. the NC-03
+///     reconstruction) the NEWEST row in those states (`rowid`), which for a register holding
+///     at most one such row is the only one, as before.
+///  2. Walk the register's rows OLDER than it (`rowid`), in close order: a `CLOSED` row's
+///     opening is re-derived under the mode it was opened in (`shifts.opening_cash_mode`,
+///     migration 052 — [`CashCarryMode::opening_kop`]: CARRY → the carry so far, RESET → 0) and
+///     its closing cash from that opening and its docs; a DETACHED row (closed offline, not yet
+///     delivered: `CLOSING_LOCAL_PENDING_DRAIN`, or `REQUIRES_MANUAL_RECONCILIATION` after a
+///     stop — design "a new shift during a long outage") hands on its drawer as production
+///     derived it for the shift opened beside it ([`closing_shift_drawer_for_fn`]): its OWN
+///     stored opening plus its docs ([`derive_closing_cash`]). `ERROR` rows are skipped, as
+///     before (production's next opening never reads them).
+///  3. The checked shift's opening SHOULD be its own mode's opening after the walk (the carry).
 ///  4. Return `Some((re_derived, stored))` so the caller can detect drift.
 ///
 /// The mode is read from each shift, not from the register's setting: a change of the setting
@@ -585,44 +598,55 @@ pub async fn reconcile_opening_anchor(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(i64, i64)>> {
-    // Find the current open shift, its stored opening and the mode it was opened in.
-    let open_shift: Option<(Vec<u8>, i64, String)> = sqlx::query_as(
-        // bd PRRO_GATE-seb: no ordering needed — these states are a subset of the
-        // partial UNIQUE index `ux_shifts_one_open_per_fn(fiscal_number) WHERE state IN
-        // (CREATED, OPENING, OPENED_LOCAL_PENDING_DRAIN, OPENED,
-        // CLOSING_LOCAL_PENDING_DRAIN, CLOSING)`, so AT MOST ONE row can match and
-        // `LIMIT 1` is deterministic.  The former `ORDER BY serial DESC` was phantom
-        // (serial is NULL in production).
-        "SELECT shift_id, cash_balance_kop, opening_cash_mode \
-         FROM shifts \
-         WHERE fiscal_number = ? \
-           AND state NOT IN ('CLOSED','REQUIRES_MANUAL_RECONCILIATION','ERROR','CREATED') \
-         LIMIT 1",
+    // The shift checked, its place, its stored opening and the mode it was opened in.
+    let open_shift: Option<(i64, i64, String)> = sqlx::query_as(
+        // ordering-justified: `rowid` is unique. Since migration 053 a DETACHED shift
+        // (`CLOSING_LOCAL_PENDING_DRAIN`, not current) may stand in these states beside the
+        // current one, so the current shift is taken by its pointer, never "some row that is not
+        // closed"; the newest row only when there is no pointer.
+        "SELECT s.rowid, s.cash_balance_kop, s.opening_cash_mode \
+         FROM shifts s \
+         WHERE s.fiscal_number = ?1 \
+           AND s.state NOT IN ('CLOSED','REQUIRES_MANUAL_RECONCILIATION','ERROR','CREATED') \
+           AND (s.shift_id = (SELECT current_shift_id FROM node_state WHERE fiscal_number = ?1) \
+                OR (SELECT current_shift_id FROM node_state WHERE fiscal_number = ?1) IS NULL) \
+         ORDER BY s.rowid DESC LIMIT 1",
     )
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await?;
 
-    let Some((_, stored_opening, open_mode)) = open_shift else {
+    let Some((open_rowid, stored_opening, open_mode)) = open_shift else {
         return Ok(None);
     };
 
-    // Walk closed shifts in close order to accumulate carry.
-    let closed: Vec<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT shift_id, opening_cash_mode FROM shifts \
-         WHERE fiscal_number = ? AND state = 'CLOSED' \
+    // Walk the older closed and detached rows in close order to accumulate carry. (`closed_at`
+    // is stamped only by the senior-cashier close seam, which has no production caller; a
+    // detached row has none — so in production this is `rowid` order.)
+    let older: Vec<(Vec<u8>, String, String, i64)> = sqlx::query_as(
+        "SELECT shift_id, state, opening_cash_mode, cash_balance_kop FROM shifts \
+         WHERE fiscal_number = ? AND rowid < ? \
+           AND state IN ('CLOSED', 'CLOSING_LOCAL_PENDING_DRAIN', \
+                         'REQUIRES_MANUAL_RECONCILIATION') \
          ORDER BY closed_at ASC, rowid ASC",
     )
     .bind(fiscal_number)
+    .bind(open_rowid)
     .fetch_all(pool)
     .await?;
 
     let mut carry: i64 = 0;
-    for (shift_id_bytes, mode) in closed {
+    for (shift_id_bytes, state, mode, stored_kop) in older {
         let arr: [u8; 16] = shift_id_bytes
             .try_into()
             .map_err(|_| sqlx::Error::Decode("shift_id not 16 bytes".into()))?;
         let shift_id = ShiftId::from_bytes(arr);
+        if state != "CLOSED" {
+            // A detached row (older than the checked shift, so not current): the drawer it
+            // handed on — its own stored opening plus its counted cash.
+            carry = derive_closing_cash(pool, fiscal_number, shift_id, stored_kop).await?;
+            continue;
+        }
         let (sell, ret, svc_in, svc_out, epz_out) =
             aggregate_shift_cash(pool, fiscal_number, shift_id).await?;
         // opening = the prior carry under this shift's own mode; carry-out = closing.

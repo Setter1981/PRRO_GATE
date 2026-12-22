@@ -341,6 +341,21 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// `resolve-operator-pending --resolution not-accepted-offline` on a register with a
+    /// DETACHED shift (design "a new shift during a long outage", slice 3: a shift closed
+    /// offline and not yet delivered, after which the next shift was opened) — the ruling's
+    /// rollback is not built across a shift boundary (operator's decision 3). Carried as
+    /// [`AdminError::ResolutionRefused`] is (exit 65, nothing mutated, `reason` the completion
+    /// error's sentence); its own variant only so the admin page can say it in plain words.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {reason} \
+         (nothing was mutated)"
+    )]
+    ResolutionRefusedAcrossShifts {
+        fiscal_number: String,
+        reason: String,
+    },
+
     /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
     #[error(
         "admin: fiscal_number {fiscal_number:?} current mode is {observed_mode:?}, expected BLOCKED \
@@ -467,7 +482,8 @@ impl AdminError {
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
-            AdminError::ResolutionRefused { .. } => 65,
+            AdminError::ResolutionRefused { .. }
+            | AdminError::ResolutionRefusedAcrossShifts { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
             // EX_IOERR (74): input device failure.
@@ -1128,6 +1144,12 @@ pub async fn resolve_operator_pending_by(
         }
         Ok(OperatorCompletionError::Completion(CompletionError::Db(dbe))) => {
             AdminError::Infrastructure(format!("resolve envelope db: {dbe}"))
+        }
+        Ok(oce @ OperatorCompletionError::NotAcceptedOfflineAcrossShifts { .. }) => {
+            AdminError::ResolutionRefusedAcrossShifts {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
         }
         Ok(oce) => AdminError::ResolutionRefused {
             fiscal_number: fn_for_err.clone(),

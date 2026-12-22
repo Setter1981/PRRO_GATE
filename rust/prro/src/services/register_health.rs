@@ -86,6 +86,35 @@ pub async fn counters(
     })
 }
 
+/// The register's DETACHED shifts (design "a new shift during a long outage"): shifts closed
+/// offline whose Z the tax service has not received yet, after which the next shift was opened —
+/// rows in `CLOSING_LOCAL_PENDING_DRAIN`, or in `REQUIRES_MANUAL_RECONCILIATION` after a stop,
+/// that are not the register's current shift (`shifts::detached_for_fn`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetachedShifts {
+    /// How many.
+    pub total: i64,
+    /// How many of them are in manual reconciliation.
+    pub in_manual_reconciliation: i64,
+}
+
+/// Read the detached shifts of `fiscal_number`.
+pub async fn detached_shifts(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<DetachedShifts> {
+    let rows = crate::db::repositories::shifts::detached_for_fn(pool, fiscal_number).await?;
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    Ok(DetachedShifts {
+        total: count(rows.len()),
+        in_manual_reconciliation: count(
+            rows.iter()
+                .filter(|r| r.state == ShiftState::RequiresManualReconciliation)
+                .count(),
+        ),
+    })
+}
+
 /// Why the register needs a person — stable codes, in a fixed order; empty when it does not.
 ///
 /// Working offline is NOT a reason: the register sells and returns by itself. A reason is
@@ -97,6 +126,28 @@ pub fn attention(
     key_expiring: bool,
     counters: &Counters,
 ) -> Vec<&'static str> {
+    attention_with_detached(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        DetachedShifts::default(),
+    )
+}
+
+/// [`attention`] for a register that may hold detached shifts: a detached shift in manual
+/// reconciliation needs a person exactly as the current shift in that state does, and raises
+/// the same code, `SHIFT_REQUIRES_MANUAL_RECONCILIATION` (once). With no detached shift in
+/// manual reconciliation the answer is [`attention`]'s.
+pub fn attention_with_detached(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     match mode {
         NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
@@ -104,12 +155,13 @@ pub fn attention(
         NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
     }
-    match shift_state {
-        ShiftState::RequiresManualReconciliation => {
-            reasons.push("SHIFT_REQUIRES_MANUAL_RECONCILIATION")
-        }
-        ShiftState::Error => reasons.push("SHIFT_ERROR"),
-        _ => {}
+    if shift_state == ShiftState::RequiresManualReconciliation
+        || detached.in_manual_reconciliation > 0
+    {
+        reasons.push("SHIFT_REQUIRES_MANUAL_RECONCILIATION");
+    }
+    if shift_state == ShiftState::Error {
+        reasons.push("SHIFT_ERROR");
     }
     // The shift a sale can still be issued in has run 23 h or more: at 24 h every document but
     // the close is refused (`SHIFT_DURATION_LIMIT_EXCEEDED`) and the automatic Z closes the

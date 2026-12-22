@@ -197,3 +197,10 @@ prro_escpos_daemon::api	profiles_lists_bundled	print-service::status	the_list_sh
 # OFFLINE_CODES_TOO_FEW_FOR_SHIFT, nothing minted; one code more and the same request opens the
 # shift, whose Z then closes it).
 prro::offline_close_reserve_covers_every_code_document	today_an_offline_shift_open_on_two_codes_leaves_the_shift_without_a_code_for_its_z	prro::offline_close_reserve_covers_every_code_document	an_offline_shift_open_on_two_codes_is_refused_and_opens_once_its_z_has_a_code	operator's decision 2 of 2026-12-20: two codes cannot carry the BEGIN, the open and its Z — refused `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` (2 held, 3 needed), nothing minted, no code drawn; with a third the same request opens the shift and its Z takes the code kept for it
+#
+# Pending (branch feat/shift-detached-s3, design "a new shift during a long outage", slice 3): the
+# drain's finalize closes every detached shift. The slice-2 characterisation of shift_open_beside_
+# closing.rs pinned TODAY's drain of a session holding a detached shift ("the detached shift is not
+# closed by the drain") — a claim no longer true. Replaced in the new shift_detached_drain.rs by the
+# test of the same flow and the new answer; the old body's facts that still hold are asserted there.
+prro::shift_open_beside_closing	with_the_seam_open_a_drained_session_with_a_detached_shift_today	prro::shift_detached_drain	two_shifts_in_one_session_one_drain_delivers_everything_and_closes_the_detached_shift	design slice 3: the finalize closes the detached shift in its one transaction (edge 13, its closing drawer stored — under CARRY the next shift's opening); still asserted: one tick delivers the six documents and finalizes, the END issued, the session CLOSED, the register ONLINE, the current shift OPENED (edge 5), the oracle clean

@@ -606,6 +606,51 @@ pub async fn run_with(
                 None
             };
 
+            // [Step 5″] Design "a new shift during a long outage", slice 4 — an ORDINARY shift
+            //           open (the projection `CLOSED`; `ERROR` is refused by Step 4) on a register
+            //           that still holds a DETACHED shift (closed offline, not yet delivered, not
+            //           the current one — `shifts::detached_for_fn_tx`) is refused, nothing
+            //           minted: its opening would be read from the last CLOSED row (the detached
+            //           drawers dropped) and the register would trade beside an undelivered shift
+            //           without Step 5′'s checks. Only a whole-register move that bypasses the
+            //           drain's finalize (e.g. a lost `node_state` rebuilt as `CLOSED`) can get here
+            //           — the POS gets the answer it gets on a closing register,
+            //           `SHIFT_CLOSING_IN_FLIGHT`. Without a detached shift: one read, nothing else.
+            if command.doc_type == DocType::ShiftOpen
+                && node_state.shift_state == ShiftState::Closed
+            {
+                let detached = shifts::detached_for_fn_tx(tx, &fn_id).await?;
+                if !detached.is_empty() {
+                    let mut context = shift_guard_refusal_context(
+                        &fn_id,
+                        command.doc_type,
+                        node_state.shift_state,
+                        channel,
+                        node_state.current_shift_id.as_ref(),
+                    );
+                    if let Value::Object(map) = &mut context {
+                        map.insert(
+                            "detached_shifts".to_string(),
+                            Value::Array(
+                                detached
+                                    .iter()
+                                    .map(|s| Value::String(hex_encode(s.shift_id.as_bytes())))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    return reject(
+                        tx,
+                        &request_id,
+                        RejectionReason::ShiftClosingInFlight,
+                        "guard_rejected",
+                        Severity::Warning,
+                        Some(context),
+                    )
+                    .await;
+                }
+            }
+
             // [Step 6] Resume-detect — pending lookup only.  Terminal
             //          rows (ACK / REJECTED / CANCELLED /
             //          OFFLINE_LOCAL_ACK / REQUIRES_MANUAL_RECONCILIATION)

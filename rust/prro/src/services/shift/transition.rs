@@ -400,7 +400,10 @@ pub async fn create_shift_in_mode_tx(
 // them only the detaching open writes `node_state` (it moves the projection to the new shift).
 // The detaching open is called by `stage_acquire` (slice 2), reachable only through the
 // test-only seam `write_path::shift_beside_closing` — a production build still refuses a shift
-// open on a closing register. The two row-only moves wait for the drain (slice 3).
+// open on a closing register. Slice 3: the drain's finalize closes every detached shift (edge 13,
+// `backlog_drain::close_detached_shifts_tx`) and a stop moves every one still closing (edge 14,
+// `backlog_drain::escalate_fn_to_manual_recon`); the release back has no production caller (the
+// way out of a stop across a shift boundary awaits the operator's decision).
 //
 // Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
 

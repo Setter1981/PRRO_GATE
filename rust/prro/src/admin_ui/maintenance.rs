@@ -1320,6 +1320,10 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::ResolutionRefused { .. } => "Рішення не прийнято: стан документа змінився \
              або рішення йому не підходить. Нічого не змінено. Оновіть сторінку."
             .to_string(),
+        AdminError::ResolutionRefusedAcrossShifts { .. } => "На касі є зміна, закрита офлайн і \
+             ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
+             недоступне, зверніться до підтримки. Нічого не змінено."
+            .to_string(),
         AdminError::NotBlocked { observed_mode, .. } => {
             format!("Каса не заблокована (зараз: {}).", mode_word(observed_mode))
         }
@@ -1592,6 +1596,32 @@ mod tests {
         assert!(
             three.contains("Скасовано наступних офлайн-документів: 3"),
             "{three}"
+        );
+    }
+
+    /// Design "a new shift during a long outage", slice 3: a "not accepted offline" ruling refused
+    /// because of a shift closed offline before the current one reads in plain words — the fact
+    /// and what to do — and leaves the exit code of every refused ruling (65).
+    #[test]
+    fn a_not_accepted_offline_ruling_refused_across_shifts_says_so_in_plain_words() {
+        let refused = AdminError::ResolutionRefusedAcrossShifts {
+            fiscal_number: "4000000001".into(),
+            reason: "a not-accepted-offline ruling is refused".into(),
+        };
+        assert_eq!(
+            refusal_text(&refused),
+            "На касі є зміна, закрита офлайн і ще не доставлена, після якої відкрито наступну: \
+             рішення «не прийнято» тут недоступне, зверніться до підтримки. Нічого не змінено."
+        );
+        assert_eq!(refused.exit_code(), 65);
+        assert_eq!(
+            refused.exit_code(),
+            AdminError::ResolutionRefused {
+                fiscal_number: "4000000001".into(),
+                reason: "x".into(),
+            }
+            .exit_code(),
+            "carried as every refused ruling is"
         );
     }
 

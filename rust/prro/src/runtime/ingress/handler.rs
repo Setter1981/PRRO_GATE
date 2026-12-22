@@ -197,6 +197,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SHIFT_RELEASE_NO_SUBMITTED_TIP"
         | "SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"
         | "SHIFT_RELEASE_SESSION_UNDELIVERED"
+        | "SHIFT_RELEASE_DETACHED_SHIFT_PRESENT"
         // L1 INV-21 — RETURN would drive cash below zero; pre-inbox, row-less.
         | "CASH_INSUFFICIENT"
         // HOLE 2 — in-lease re-check (closes the TOCTOU after concurrent RETURNs).

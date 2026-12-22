@@ -362,6 +362,18 @@ pub struct StatusResponse {
     /// (`services::register_health::attention`); EMPTY when it does not. Working offline
     /// is not a reason. A monitoring script needs only `attention != []`. Additive.
     pub attention: Vec<String>,
+    /// How many DETACHED shifts the register holds — shifts closed offline whose Z the tax
+    /// service has not received yet, after which the next shift was opened (design "a new shift
+    /// during a long outage"; `shifts::detached_for_fn`). Additive, and the ONE exception to the
+    /// null policy above: OMITTED when 0, so the answer for a register without one is
+    /// byte-for-byte what it was before the field existed; read as 0 when absent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub detached_shifts: i64,
+}
+
+/// `skip_serializing_if` of [`StatusResponse::detached_shifts`].
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// The active offline session indicator on [`StatusResponse`].  Read-only

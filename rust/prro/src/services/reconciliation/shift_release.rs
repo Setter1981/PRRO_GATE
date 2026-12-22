@@ -13,7 +13,7 @@
 //! tax service and our ledger agree on the chain tip.
 //!
 //! [`release_after_ruling`] is that proof plus the release, one call:
-//! 1. read-only preconditions P1–P8 and P10 (fail-closed; a refusal writes a WARNING
+//! 1. read-only preconditions P1–P8, P10 and P11 (fail-closed; a refusal writes a WARNING
 //!    `SHIFT_RELEASE_REFUSED` row and nothing else);
 //! 2. P9 — ONE `lastChk` outside any transaction (invariant #1): the tax service's latest
 //!    check must be our tip ([`boot_phase::tip_consistency`], the decision the boot tip guard
@@ -39,7 +39,7 @@ use super::last_chk_probe::{self, ProbeOutcome};
 use crate::db::models::enums::{OfflineSessionState, Severity};
 use crate::db::models::ids::{OfflineSessionId, ShiftId};
 use crate::db::repositories::shifts::TransitionOutcome;
-use crate::db::repositories::{audit_log, fiscal_documents, offline_sessions};
+use crate::db::repositories::{audit_log, fiscal_documents, offline_sessions, shifts};
 use crate::db::tx::with_immediate;
 use crate::db::types::DbShiftId;
 use crate::services::shift::transition;
@@ -87,6 +87,11 @@ pub enum ReleaseRefused {
     SessionReachedTaxService { lnd: i64 },
     /// P10 — a document of the register's open offline session is still to be delivered.
     SessionUndelivered { lnd: i64, state: String },
+    /// P11 — the register has a DETACHED shift (design "a new shift during a long outage",
+    /// slice 3: a shift closed offline, not the current one, in any state): the current shift
+    /// is never released while a detached one stays behind (operator's decision 3 — across a
+    /// shift boundary the register stops until support).
+    DetachedShiftPresent { count: usize },
 }
 
 impl ReleaseRefused {
@@ -106,6 +111,7 @@ impl ReleaseRefused {
             Self::NoSubmittedTip => "SHIFT_RELEASE_NO_SUBMITTED_TIP",
             Self::SessionReachedTaxService { .. } => "SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE",
             Self::SessionUndelivered { .. } => "SHIFT_RELEASE_SESSION_UNDELIVERED",
+            Self::DetachedShiftPresent { .. } => "SHIFT_RELEASE_DETACHED_SHIFT_PRESENT",
         }
     }
 
@@ -162,6 +168,11 @@ impl ReleaseRefused {
             ),
             Self::SessionUndelivered { lnd, state } => format!(
                 "the open offline session still has a document to deliver (lnd {lnd}, {state})"
+            ),
+            Self::DetachedShiftPresent { count } => format!(
+                "the register has {count} shift(s) closed offline before the current one and \
+                 not closed yet — the current shift is not released while they stay; contact \
+                 support"
             ),
         }
     }
@@ -472,6 +483,18 @@ async fn check(
             }));
         }
         session = Some((OfflineSessionId::from_bytes(id), state));
+    }
+
+    // P11 — no detached shift (design "a new shift during a long outage", slice 3): a shift
+    // closed offline before the current one, in any state, is never left behind by the release
+    // of the current one. Unreachable through the write path today (P7 needs a
+    // `NotAcceptedOffline` ruling, which is refused while a detached shift exists); kept so the
+    // current shift cannot be released while a detached one stays in manual reconciliation.
+    let detached = shifts::detached_for_fn(&mut *conn, fiscal_number).await?;
+    if !detached.is_empty() {
+        return Ok(Err(ReleaseRefused::DetachedShiftPresent {
+            count: detached.len(),
+        }));
     }
 
     Ok(Ok(Facts {
@@ -911,5 +934,19 @@ mod tests {
                 refusal.code()
             );
         }
+    }
+
+    /// P11 (design "a new shift during a long outage", slice 3): the refusal over a detached
+    /// shift names it and what to do, under its own stable code.
+    #[test]
+    fn a_detached_shift_refusal_says_what_stops_the_release() {
+        let refusal = ReleaseRefused::DetachedShiftPresent { count: 2 };
+        assert_eq!(refusal.code(), "SHIFT_RELEASE_DETACHED_SHIFT_PRESENT");
+        let message = refusal.message();
+        assert!(
+            message.contains("2 shift(s) closed offline before the current one")
+                && message.contains("contact support"),
+            "{message:?}"
+        );
     }
 }
