@@ -232,14 +232,14 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 ops
             }
         ),
-        // A drained document a start brought to KVT1, its register still GOING_ONLINE: the drain's
-        // re-entry.
+        // The drain's first confirm lost, the drain interrupted, a start over the OFFLINE register
+        // (its SENT probe brings the document to KVT1): the next drain's re-entry.
         2 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![
             Op::LinkDown(Down::Refused),
             Op::Doc { reg, kind: Kind::Sale },
-            Op::LinkUp,
-            Op::ReadFault { reg, kind: FaultKind::Lag(1), calls: 1 },
+            Op::DropAt { n: 3, took: true },
             Op::Ticks(1),
+            Op::LinkUp,
             Op::Reboot,
             f.on(reg),
             Op::Ticks(n),
