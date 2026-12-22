@@ -479,6 +479,8 @@ async fn check(
         if let Some(lnd) = session_reached_tax_service(&mut *conn, &id).await? {
             return Ok(Err(ReleaseRefused::SessionReachedTaxService { lnd }));
         }
+        // ordering-justified: a session is one register's, `lnd` is unique per register
+        // (`ux_fd_fn_lnd`) — a total order.
         let undelivered: Option<(i64, String)> = sqlx::query_as(&format!(
             "SELECT lnd, state FROM fiscal_documents WHERE offline_session_id = ? \
                AND NOT {RULED_OUT_SQL} ORDER BY lnd LIMIT 1"
