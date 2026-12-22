@@ -1257,10 +1257,12 @@ pub async fn resolve_operator_pending_by(
                 reason: oce.to_string(),
             }
         }
-        Ok(oce @ OperatorCompletionError::HeldShift(_)) => AdminError::ResolutionRefusedByItsShift {
-            fiscal_number: fn_for_err.clone(),
-            reason: oce.to_string(),
-        },
+        Ok(oce @ OperatorCompletionError::HeldShift(_)) => {
+            AdminError::ResolutionRefusedByItsShift {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
+        }
         Ok(oce) => AdminError::ResolutionRefused {
             fiscal_number: fn_for_err.clone(),
             reason: oce.to_string(),

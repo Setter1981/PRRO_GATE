@@ -219,7 +219,11 @@ async fn the_way_back_puts_the_index_and_the_counter_back() {
             "{index}"
         );
         assert_eq!(z_rows(&pool).await, rows, "no document changed");
-        assert_eq!(next_z(&pool).await, counter_after, "given_back={given_back}");
+        assert_eq!(
+            next_z(&pool).await,
+            counter_after,
+            "given_back={given_back}"
+        );
         // The number the previous program would sign the next Z with is free under its index.
         insert_z(&pool, 7, "SENDING", false, counter_after)
             .await

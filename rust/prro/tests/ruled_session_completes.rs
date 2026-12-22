@@ -822,7 +822,10 @@ async fn n5_a_ruling_whose_shift_escalation_was_lost_does_not_close_the_shift() 
     .await;
     assert_eq!(escalated.len(), 1, "{escalated:?}");
     let shown = page(&g).await;
-    assert!(shown.contains("скасовано і власний документ зміни"), "{shown}");
+    assert!(
+        shown.contains("скасовано і власний документ зміни"),
+        "{shown}"
+    );
 }
 
 /// A shift opened online, an offline sale and the shift's Z; the sale's send lost.
@@ -1088,7 +1091,10 @@ async fn names_the_cancelled_document(g: &Gateway, report: &ActionReport, senior
     };
     assert!(said.contains(in_command), "{said}");
     let shown = page(g).await;
-    assert!(shown.contains("скасовано і власний документ зміни"), "{shown}");
+    assert!(
+        shown.contains("скасовано і власний документ зміни"),
+        "{shown}"
+    );
     assert!(shown.contains(on_page), "{shown}");
     let rows = audit_rows(pool, REFUSED).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1221,14 +1227,10 @@ async fn carried_again(g: &Gateway, number: i64, dead: &str, live: &str) {
     let last = report.z_reports.last().unwrap();
     assert_eq!(last.fiscal_number_of_document.as_ref(), Some(&live_number));
     // The print route's "last Z".
-    let printed = print_view::document_view(
-        pool,
-        g.app.db_secure(),
-        FN,
-        &print_view::Selector::LastZ,
-    )
-    .await
-    .unwrap();
+    let printed =
+        print_view::document_view(pool, g.app.db_secure(), FN, &print_view::Selector::LastZ)
+            .await
+            .unwrap();
     assert!(format!("{printed:?}").contains(&live_number), "{printed:?}");
 }
 
@@ -1318,13 +1320,12 @@ async fn f2_a_number_that_can_not_be_given_back_is_named_as_a_gap() {
     rule_not_accepted(&g).await;
     assert_eq!(next_z(pool).await, number + 2, "not moved");
     assert_eq!(z_number(pool, "offline-z").await, number);
-    let gaps: Vec<(String, String)> = sqlx::query_as(
-        "SELECT severity, event_payload_json FROM audit_log WHERE event_type = ?",
-    )
-    .bind(GAP)
-    .fetch_all(pool)
-    .await
-    .unwrap();
+    let gaps: Vec<(String, String)> =
+        sqlx::query_as("SELECT severity, event_payload_json FROM audit_log WHERE event_type = ?")
+            .bind(GAP)
+            .fetch_all(pool)
+            .await
+            .unwrap();
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert_eq!(gaps[0].0, "WARNING");
     let named: serde_json::Value = serde_json::from_str(&gaps[0].1).unwrap();

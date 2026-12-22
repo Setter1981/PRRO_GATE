@@ -466,9 +466,7 @@ pub async fn check(
         let deliverable = if ruled_out {
             state == RMR
         } else {
-            state == "ACK"
-                || PASSED_OVER.contains(&state.as_str())
-                || cohort.contains(&document_id)
+            state == "ACK" || PASSED_OVER.contains(&state.as_str()) || cohort.contains(&document_id)
         };
         if !deliverable {
             return Ok(Err(ResumeRefused::DocumentNotDeliverable {
@@ -578,10 +576,7 @@ async fn current_before_stop(
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Result<ShiftToRestore, ResumeRefused>> {
     let row_rmr = reads.current_row.as_deref() == Some(RMR);
-    let Some(shift_id) = reads
-        .current
-        .filter(|_| reads.projection_rmr && row_rmr)
-    else {
+    let Some(shift_id) = reads.current.filter(|_| reads.projection_rmr && row_rmr) else {
         return Ok(Err(ResumeRefused::ShiftNotRestorable {
             shift_id: reads
                 .current
