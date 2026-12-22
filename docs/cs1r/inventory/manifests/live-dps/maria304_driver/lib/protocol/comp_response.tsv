@@ -1,3 +1,4 @@
+live-dps	maria304_driver	maria304_driver	protocol::comp_response::tests::a_devices_answer_is_read_by_its_own_layout	false
 live-dps	maria304_driver	maria304_driver	protocol::comp_response::tests::body_is_exactly_90_chars	false
 live-dps	maria304_driver	maria304_driver	protocol::comp_response::tests::dps_consistency_formula_holds_for_builder_output	false
 live-dps	maria304_driver	maria304_driver	protocol::comp_response::tests::first_segment_is_zero_padded_check_number	false
