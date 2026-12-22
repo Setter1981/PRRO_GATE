@@ -536,6 +536,11 @@ impl Rig {
         .map(|_| ())
     }
 
+    /// Is the register marked: worth asking about before its next online document?
+    fn marked(&self) -> bool {
+        self.app.unsettled_codes().is_set(FN)
+    }
+
     /// A code request whose answer is lost and whose own question goes unanswered too.
     async fn lose_a_code_answer_unasked(&self) -> [u8; 32] {
         self.tax.push_codes(lost());
@@ -735,6 +740,7 @@ async fn a_processed_request_is_settled_before_the_next_online_sale() {
         first_of_the_sale.expect("the sale leaves audit rows") > cleared[0].0,
         "the clear's row precedes every row of the sale"
     );
+    assert!(!rig.marked(), "settled: the mark went with it");
     assert_ledger_clean(pool).await;
 }
 
@@ -761,6 +767,7 @@ async fn a_request_not_processed_is_settled_before_the_next_sale_once_the_gap_ha
     let (_, previous, _) = newest_document(pool).await;
     assert_eq!(previous, Some(seed_before.to_vec()), "nothing moved");
     assert!(witnesses(pool).await.is_empty(), "no seed witness");
+    assert!(!rig.marked(), "settled: the mark went with it");
     assert_ledger_clean(pool).await;
 }
 
@@ -823,6 +830,7 @@ async fn an_unanswered_question_before_the_sale_writes_nothing_and_the_sale_goes
         1,
         "it WAS asked before the sale (a held sale asks nothing itself)"
     );
+    assert!(rig.marked(), "not settled: still worth asking");
 }
 
 // ─── 5: no mark ───
@@ -864,6 +872,7 @@ async fn an_unmarked_register_is_not_asked_about() {
     .await
     .unwrap();
     assert!(outstanding(pool).await, "outstanding in the ledger");
+    assert!(!rig.marked(), "and not marked");
 
     let lasts_before = rig.tax.lasts();
     assert_eq!(rig.sale("unmarked").await, DocState::Ack);
@@ -899,6 +908,7 @@ async fn a_stale_mark_asks_nothing() {
     .await
     .unwrap();
     assert!(!outstanding(pool).await, "nothing outstanding any more");
+    assert!(rig.marked(), "the mark outlived it");
 
     let lasts_before = rig.tax.lasts();
     assert_eq!(rig.sale("stale-mark").await, DocState::Ack);
@@ -907,6 +917,7 @@ async fn a_stale_mark_asks_nothing() {
         rig.asked_by_a_sale,
         "nothing outstanding, nothing asked"
     );
+    assert!(!rig.marked(), "and the stale mark is gone");
 }
 
 // ─── 7: a restart ───
@@ -925,6 +936,7 @@ async fn after_a_restart_that_could_not_settle_it_the_next_sale_does() {
     assert_eq!(mode(pool).await, "ONLINE", "offline-first: not blocked");
     assert!(rows(pool, CLEARED).await.is_empty());
     assert!(outstanding(pool).await, "the start could not settle it");
+    assert!(rig.marked(), "the start marked the register again");
 
     assert_eq!(rig.sale("after-the-restart").await, DocState::Ack);
     let cleared = rows(pool, CLEARED).await;
@@ -969,6 +981,7 @@ async fn a_seed_that_is_already_the_requests_hash_settles_the_ambiguity() {
     let w = witnesses(pool).await;
     assert_eq!(w.len(), 1, "only the granted request's witness: {w:?}");
     assert_eq!(w[0].1, "T112");
+    assert!(!rig.marked(), "settled: the mark went with it");
 }
 
 // ─── 9: an offline document ───
@@ -999,6 +1012,7 @@ async fn a_sale_issued_offline_asks_nothing() {
     assert_eq!(rig.tax.lasts(), lasts_before, "nothing asked");
     assert_eq!(rig.tax.sends(), sends_before, "nothing sent");
     assert!(rows(pool, CLEARED).await.is_empty(), "nothing written");
+    assert!(rig.marked(), "kept for the next online document");
 }
 
 // ─── 10: the automatic Z ───

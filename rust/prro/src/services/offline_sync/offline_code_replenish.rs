@@ -32,6 +32,20 @@
 //!    (`CODES_REQUEST_PENDING_CLEAR`, nothing signed, nothing sent) if it cannot. The start
 //!    settles it too, with the answer its tip guard (and the recheck of a block) already asked
 //!    for ([`settle_with_latest_check`]), before that answer is judged.
+//! 9. So does the next ONLINE document, BEFORE it is signed on a seed that may be stale
+//!    ([`settle_before_document`], called by the write path under the lease it holds, before
+//!    anything of the document exists). Only for a register MARKED in memory
+//!    ([`UnsettledCodesMarks`]: set where step 7 leaves the ambiguity outstanding and by the start,
+//!    [`mark_from_the_ledger`]; cleared when it is settled or the ledger holds none), so an
+//!    ordinary receipt reads nothing for it. It never refuses the document and writes nothing of its
+//!    own: whatever the question shows, the document goes on. In particular INSIDE the gap: the
+//!    old tip settles nothing, and the document goes out on the seed it has — accepted if the tax
+//!    service never took the request, `-12` if it finishes processing it in between, exactly as
+//!    before this step. An OFFLINE document does not ask.
+//!
+//! A seed that already IS the request's hash when the clear reads it (an operator's reseed to the tip
+//! the tax service named) settles the ambiguity without a question
+//! ([`ClearOutcome::AlreadyThere`]).
 //!
 //! ## Invariant preservation
 //!
@@ -57,14 +71,15 @@ use sqlx::SqlitePool;
 use crate::app::App;
 use crate::crypto::errors::CryptoError;
 use crate::crypto::provider::SignCmsRequest;
-use crate::db::models::enums::Severity;
+use crate::db::models::enums::{NodeMode, Severity};
 use crate::db::repositories::{
     audit_log, chain_seed_transitions, delivery_reservation, node_state, offline_sessions,
 };
 use crate::db::tx::with_immediate;
+use crate::runtime::fn_gate::UnsettledCodesMarks;
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
-use crate::transports::dps::dto::{CheckEnvelope, DpsCheckType};
+use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
 use crate::transports::dps::error::DpsError;
 use crate::transports::dps::t112;
 use crate::transports::dps::t112::T112Error;
@@ -85,7 +100,9 @@ pub const EVENT_CODES_REQUEST_REFUSED: &str = "OFFLINE_CODES_REQUEST_REFUSED";
 pub const EVENT_CODES_REQUEST_AMBIGUOUS: &str = "OFFLINE_CODES_REQUEST_AMBIGUOUS";
 /// An ambiguous request settled by asking the tax service ([`clear_ambiguity`]), Info:
 /// `outcome: "processed"` (the seed advanced to the request's hash in the same transaction, with
-/// its `T112_CONFIRMED_LATE` witness; no codes) or `outcome: "not_processed"` (nothing moved).
+/// its `T112_CONFIRMED_LATE` witness; no codes), `outcome: "not_processed"` (nothing moved) or
+/// `outcome: "already_there"` (the seed already was the request's hash: nothing asked, nothing
+/// moved).
 pub const EVENT_CODES_REQUEST_CLEARED: &str = "OFFLINE_CODES_REQUEST_CLEARED";
 /// The refusal code of a request made while an earlier one's lost answer is not settled yet
 /// ([`ReplenishError::PendingClear`]).
@@ -102,6 +119,8 @@ pub const TRIGGER_BOOT_TIP_GUARD: &str = "boot_tip_guard";
 /// … by the recheck of a tip-guard block (the start's, or the operator's), with the answer to its
 /// own `lastChk` (`tip_block`).
 pub const TRIGGER_TIP_RECHECK: &str = "tip_recheck";
+/// … by the write path, before an online document is signed ([`settle_before_document`]).
+const TRIGGER_BEFORE_DOCUMENT: &str = "before_document";
 
 /// How [`clear_locked`] learns the tax service's latest check.
 enum Question<'a> {
@@ -109,6 +128,12 @@ enum Question<'a> {
     Ask {
         dps: &'a dyn DpsChannel,
         sign_ctx: &'a SigningContext,
+    },
+    /// Ask it now with the `rro_fn_sign` the caller has built for this very request (the write
+    /// path: the one its document's own `lastChk` confirmation uses).
+    AskSigned {
+        dps: &'a dyn DpsChannel,
+        fn_sign: &'a CheckSignBlob,
     },
     /// Already asked by the caller: its answer.
     Answered { id: &'a str, data_sign: &'a [u8] },
@@ -343,8 +368,18 @@ pub enum ClearOutcome {
     Processed { new_seed: [u8; 32] },
     /// It did not: the Info row only, nothing else moves.
     NotProcessed,
+    /// The chain seed already IS the request's hash (it got there another way, e.g. an operator's
+    /// reseed to the tip the tax service named): the Info row only, nothing asked, nothing moves.
+    AlreadyThere,
     /// Not settled, and nothing was written: the reason.
     StillOutstanding(String),
+}
+
+impl ClearOutcome {
+    /// Settled: its `OFFLINE_CODES_REQUEST_CLEARED` row is written and nothing is outstanding.
+    fn is_settled(&self) -> bool {
+        !matches!(self, ClearOutcome::StillOutstanding(_))
+    }
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -490,9 +525,26 @@ async fn refuse_before_the_wire(
     Ok(())
 }
 
+/// The tax service's latest check, asked now: `(id, signed content)`, `None` — it holds no check.
+/// `Err`: why it could not be read.
+async fn ask_latest_check(
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    match dps.last_chk(fn_sign).await {
+        Ok(ack) => Ok(Some((ack.id, ack.data_sign))),
+        Err(DpsError::NotFound) => Ok(None),
+        Err(e) => Err(format!(
+            "the tax service's latest check could not be read: {e}"
+        )),
+    }
+}
+
 /// Settle `ambiguity` by asking the tax service. The CALLER holds the register's write lease and
 /// has applied [`refuse_before_the_wire`]; `seed_now` is the chain seed it read under that lease.
 ///
+/// - `seed_now` IS the request's hash → settled as it stands: the Info row
+///   `outcome: "already_there"`, nothing asked, nothing else;
 /// - `seed_now` is not the seed the request was built on (documents were issued, or another mover
 ///   ran, since) → nothing asked, nothing written;
 /// - `lastChk` (outside any transaction — frozen invariant #1), the tip computed as the boot tip
@@ -520,35 +572,54 @@ async fn clear_locked(
     trigger: &'static str,
     requested_by: RequestedBy,
 ) -> Result<ClearOutcome, ReplenishError> {
+    // The journal row of a settled ambiguity.
+    let payload = |outcome: &str, last_chk_id: Option<&str>| {
+        serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "outcome": outcome,
+            "request_sha256": hex_of(&ambiguity.request_sha256),
+            "built_on_seed": ambiguity.built_on.as_ref().map(|s| hex_of(s)),
+            "dps_last_chk_id": last_chk_id,
+            "trigger": trigger,
+            "requested_by": requested_by.as_str(),
+        })
+    };
+    if seed_now == Some(ambiguity.request_sha256) {
+        audit_log::append(
+            pool,
+            "node_state",
+            fiscal_number,
+            EVENT_CODES_REQUEST_CLEARED,
+            Severity::Info,
+            None,
+            Some(&payload("already_there", None).to_string()),
+        )
+        .await
+        .map_err(ReplenishError::Db)?;
+        return Ok(ClearOutcome::AlreadyThere);
+    }
     if seed_now != ambiguity.built_on {
         return Ok(ClearOutcome::StillOutstanding(
             "the chain seed has moved since the request was made".to_string(),
         ));
     }
     // The latest check: `(id, signed content)`, `None` = the tax service holds no check.
-    let latest: Option<(String, Vec<u8>)> = match question {
-        Question::Answered { id, data_sign } => Some((id.to_string(), data_sign.to_vec())),
+    let asked = match question {
+        Question::Answered { id, data_sign } => Ok(Some((id.to_string(), data_sign.to_vec()))),
         Question::Ask { dps, sign_ctx } => {
             // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
-            let fn_sign =
-                match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Ok(ClearOutcome::StillOutstanding(format!(
-                            "the register's signature for the question could not be built: {e:?}"
-                        )))
-                    }
-                };
-            match dps.last_chk(&fn_sign).await {
-                Ok(ack) => Some((ack.id, ack.data_sign)),
-                Err(DpsError::NotFound) => None,
-                Err(e) => {
-                    return Ok(ClearOutcome::StillOutstanding(format!(
-                        "the tax service's latest check could not be read: {e}"
-                    )))
-                }
+            match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number) {
+                Ok(fn_sign) => ask_latest_check(dps, &fn_sign).await,
+                Err(e) => Err(format!(
+                    "the register's signature for the question could not be built: {e:?}"
+                )),
             }
         }
+        Question::AskSigned { dps, fn_sign } => ask_latest_check(dps, fn_sign).await,
+    };
+    let latest: Option<(String, Vec<u8>)> = match asked {
+        Ok(latest) => latest,
+        Err(reason) => return Ok(ClearOutcome::StillOutstanding(reason)),
     };
     let (tip, last_chk_id): (Option<[u8; 32]>, Option<String>) = match latest {
         None => (None, None),
@@ -563,22 +634,11 @@ async fn clear_locked(
             }
         }
     };
-    let payload = |outcome: &str| {
-        serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "outcome": outcome,
-            "request_sha256": hex_of(&ambiguity.request_sha256),
-            "built_on_seed": ambiguity.built_on.as_ref().map(|s| hex_of(s)),
-            "dps_last_chk_id": last_chk_id,
-            "trigger": trigger,
-            "requested_by": requested_by.as_str(),
-        })
-    };
     if tip == Some(ambiguity.request_sha256) {
         let new_seed = ambiguity.request_sha256;
         let expected = ambiguity.built_on;
         let fn_id = fiscal_number.to_string();
-        let mut row = payload("processed");
+        let mut row = payload("processed", last_chk_id.as_deref());
         let applied = with_immediate(pool, move |tx| {
             Box::pin(async move {
                 // The fail-closed fence of the success path, in this envelope too.
@@ -658,7 +718,7 @@ async fn clear_locked(
             EVENT_CODES_REQUEST_CLEARED,
             Severity::Info,
             None,
-            Some(&payload("not_processed").to_string()),
+            Some(&payload("not_processed", last_chk_id.as_deref()).to_string()),
         )
         .await
         .map_err(ReplenishError::Db)?;
@@ -691,6 +751,7 @@ pub async fn clear_ambiguity(
         .await
         .map_err(ReplenishError::Db)?
     else {
+        app.unsettled_codes().clear(fiscal_number);
         return Ok(None);
     };
     refuse_before_the_wire(pool, fiscal_number).await?;
@@ -698,7 +759,7 @@ pub async fn clear_ambiguity(
         .await
         .map_err(ReplenishError::Db)?
         .ok_or(ReplenishError::NodeStateMissing)?;
-    clear_locked(
+    let outcome = clear_locked(
         pool,
         Question::Ask { dps, sign_ctx },
         fiscal_number,
@@ -707,8 +768,107 @@ pub async fn clear_ambiguity(
         TRIGGER_SERVICE_TICK,
         requested_by,
     )
-    .await
-    .map(Some)
+    .await?;
+    if outcome.is_settled() {
+        app.unsettled_codes().clear(fiscal_number);
+    }
+    Ok(Some(outcome))
+}
+
+/// Settle a lost code-request answer BEFORE a document of `fiscal_number` is signed for ONLINE
+/// issuance — called by the write path (`inline::run_staged`) for a MARKED register, under the
+/// register's write lease the caller holds (never taken here a second time), before anything of the
+/// document exists.
+///
+/// The ledger first: nothing outstanding ([`outstanding_ambiguity`]) → the mark is cleared,
+/// nothing asked. A register that is not `ONLINE` issues nothing online now → nothing asked, the
+/// mark stays for the next online document. Otherwise the clear's own rule and preconditions
+/// ([`refuse_before_the_wire`], [`clear_locked`]): the question outside any transaction (invariant
+/// #1), the writes in the clear's own short transaction.
+///
+/// Returns nothing on purpose: the document goes on whatever happened here. A fault of the step is
+/// logged; nothing but the clear's own row is written.
+pub(crate) async fn settle_before_document(
+    pool: &SqlitePool,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    marks: &UnsettledCodesMarks,
+    fiscal_number: &str,
+) {
+    let settled: Result<Option<ClearOutcome>, ReplenishError> = async {
+        let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+        else {
+            marks.clear(fiscal_number);
+            return Ok(None);
+        };
+        let ns = node_state::get(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+            .ok_or(ReplenishError::NodeStateMissing)?;
+        if ns.mode != NodeMode::Online {
+            return Ok(None);
+        }
+        refuse_before_the_wire(pool, fiscal_number).await?;
+        clear_locked(
+            pool,
+            Question::AskSigned { dps, fn_sign },
+            fiscal_number,
+            &ambiguity,
+            ns.last_known_unsigned_xml_sha256,
+            TRIGGER_BEFORE_DOCUMENT,
+            RequestedBy::Service,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    match settled {
+        Ok(None) => {}
+        Ok(Some(ClearOutcome::StillOutstanding(reason))) => tracing::warn!(
+            fiscal_number,
+            %reason,
+            "a lost code-request answer is still not settled; the document goes on as it is"
+        ),
+        Ok(Some(outcome)) => {
+            marks.clear(fiscal_number);
+            tracing::info!(
+                fiscal_number,
+                ?outcome,
+                "a lost code-request answer was settled before the document"
+            );
+        }
+        Err(error) => tracing::warn!(
+            fiscal_number,
+            %error,
+            "a lost code-request answer could not be settled before the document; the document \
+             goes on as it is"
+        ),
+    }
+}
+
+/// Bring the register's in-memory mark in line with the ledger: marked exactly when an ambiguity is
+/// outstanding. For the start (the mark does not survive a restart) and for a settle that holds the
+/// pool only. Asks nobody. A ledger that could not be read marks the register: worth asking, and
+/// the step reads the ledger again.
+pub(crate) async fn mark_from_the_ledger(
+    pool: &SqlitePool,
+    marks: &UnsettledCodesMarks,
+    fiscal_number: &str,
+) {
+    match outstanding_ambiguity(pool, fiscal_number).await {
+        Ok(None) => marks.clear(fiscal_number),
+        Ok(Some(_)) => marks.set(fiscal_number),
+        Err(error) => {
+            tracing::warn!(
+                fiscal_number,
+                %error,
+                "whether a lost code-request answer is outstanding could not be read"
+            );
+            marks.set(fiscal_number);
+        }
+    }
 }
 
 /// Item 4(d) — the START settles an outstanding ambiguity with the answer it already has: the
@@ -948,7 +1108,7 @@ impl OfflineCodeReplenishService {
             .await?
             {
                 ClearOutcome::Processed { new_seed } => seed_now = Some(new_seed),
-                ClearOutcome::NotProcessed => {}
+                ClearOutcome::NotProcessed | ClearOutcome::AlreadyThere => {}
                 ClearOutcome::StillOutstanding(reason) => {
                     return Err(ReplenishError::PendingClear {
                         fiscal_number: fiscal_number.to_string(),
@@ -957,6 +1117,8 @@ impl OfflineCodeReplenishService {
                 }
             }
         }
+        // Nothing is outstanding from here on: settled just now, or nothing was.
+        app.unsettled_codes().clear(fiscal_number);
         let mac_hex: String = seed_now.as_ref().map(|s| hex_of(s)).unwrap_or_default();
         // What the AMBIGUOUS row records if this request's answer is lost (read under the lease,
         // before the wire): the newest document the tax service has accepted.
@@ -1137,24 +1299,33 @@ impl OfflineCodeReplenishService {
                 )
                 .await;
                 // Once, in this same call, under the same lease: ask.
+                let asked = clear_locked(
+                    pool,
+                    Question::Ask { dps, sign_ctx },
+                    fiscal_number,
+                    &ambiguity,
+                    seed_now,
+                    TRIGGER_ANSWER_LOST,
+                    requested_by,
+                )
+                .await;
+                // Not settled: the next online document asks first (`settle_before_document`).
+                if !matches!(&asked, Ok(outcome) if outcome.is_settled()) {
+                    app.unsettled_codes().set(fiscal_number);
+                }
                 return Err(
-                    match clear_locked(
-                        pool,
-                        Question::Ask { dps, sign_ctx },
-                        fiscal_number,
-                        &ambiguity,
-                        seed_now,
-                        TRIGGER_ANSWER_LOST,
-                        requested_by,
-                    )
-                    .await
-                    {
+                    match asked {
                         Ok(ClearOutcome::Processed { new_seed }) => {
                             ReplenishError::AnswerLostConfirmedLate {
                                 error,
                                 new_seed_hex: hex_of(&new_seed),
                             }
                         }
+                        // The seed is the one this request was built on, so it is not its hash.
+                        Ok(ClearOutcome::AlreadyThere) => ReplenishError::AnswerLostConfirmedLate {
+                            error,
+                            new_seed_hex: hex_of(&ambiguity.request_sha256),
+                        },
                         Ok(ClearOutcome::NotProcessed) => ReplenishError::DpsTransport(format!(
                             "{error} — the tax service's latest check shows it did not process \
                              the request: nothing changed, codes may be requested again"

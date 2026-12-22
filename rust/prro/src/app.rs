@@ -206,6 +206,9 @@ struct Inner {
     /// ONE instance.  Distinct from `reconcile_mutex` (App-wide drain/reconcile
     /// gate) — see [`crate::runtime::fn_gate::FnWriteGate`].
     fn_write_gate: crate::runtime::fn_gate::FnWriteGate,
+    /// The registers whose lost code-request answer is worth asking about before the next online
+    /// document ([`App::unsettled_codes`]).
+    unsettled_codes: crate::runtime::fn_gate::UnsettledCodesMarks,
     /// The write paths running detached from the request that started them
     /// ([`App::write_path_tasks`]).
     write_path_tasks: tokio_util::task::TaskTracker,
@@ -409,6 +412,7 @@ impl App {
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
+                unsettled_codes: Default::default(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
                 updates: std::sync::OnceLock::new(),
             }),
@@ -445,6 +449,14 @@ impl App {
     /// contracts.
     pub async fn acquire_fn_gate(&self, fiscal_number: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.fn_write_gate.acquire(fiscal_number).await
+    }
+
+    /// The in-memory marks of the registers whose lost code-request answer is worth asking the tax
+    /// service about before the next online document (a hint; the ledger is the truth — see
+    /// [`UnsettledCodesMarks`](crate::runtime::fn_gate::UnsettledCodesMarks)). Set by the request
+    /// that lost its answer and by the start; read by the write path.
+    pub fn unsettled_codes(&self) -> &crate::runtime::fn_gate::UnsettledCodesMarks {
+        &self.inner.unsettled_codes
     }
 
     /// Per-FN decision tree (W0-3 §4.3, 6 branches).
@@ -915,6 +927,15 @@ impl App {
                 }
             }
         }
+        // A lost code-request answer the start did not settle (its guard's question unanswered,
+        // skipped, or shown the old tip inside the gap) is worth asking about before the next
+        // online document: the mark lives in memory, so the start takes it from the ledger.
+        crate::services::offline_sync::offline_code_replenish::mark_from_the_ledger(
+            pool,
+            self.unsettled_codes(),
+            &fn_cfg.fiscal_number,
+        )
+        .await;
         Ok(())
     }
 
@@ -1294,6 +1315,7 @@ impl App {
             &gate,
             fiscal_number,
             clock,
+            self.unsettled_codes(),
         )
         .await
     }

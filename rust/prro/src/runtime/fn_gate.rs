@@ -61,7 +61,7 @@
 //!      A2.4 integration (cross-refs: `App::drain_offline_backlog_with`,
 //!      `online_convergence::converge_one_doc`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -109,6 +109,42 @@ impl FnWriteGate {
     #[cfg(test)]
     fn tracked_fns(&self) -> usize {
         self.gates.lock().expect("FnWriteGate map poisoned").len()
+    }
+}
+
+/// The registers whose lost code-request answer is worth asking the tax service about before the
+/// next ONLINE document is signed
+/// ([`offline_code_replenish::settle_before_document`](crate::services::offline_sync::offline_code_replenish::settle_before_document))
+/// — an in-memory mark per `fiscal_number`, one instance per [`App`](crate::App)
+/// ([`App::unsettled_codes`](crate::App::unsettled_codes)), beside the per-register gate whose
+/// holders set and clear it.
+///
+/// A HINT, never the truth: the truth is the ledger's `outstanding_ambiguity`, which the step reads
+/// first and which this mark only saves an ordinary receipt from reading. A mark that outlived its
+/// ambiguity costs that one read; a missing mark costs what there was before the step existed. A
+/// restart sets it from the ledger again (`App::reconcile_one_fn`).
+#[derive(Debug, Default)]
+pub struct UnsettledCodesMarks {
+    /// Held only for one set operation, never across an `.await`. A poisoned lock is read through:
+    /// a hint must not take the write path down.
+    marked: Mutex<HashSet<String>>,
+}
+
+impl UnsettledCodesMarks {
+    pub fn set(&self, fiscal_number: &str) {
+        self.lock().insert(fiscal_number.to_string());
+    }
+
+    pub fn clear(&self, fiscal_number: &str) {
+        self.lock().remove(fiscal_number);
+    }
+
+    pub fn is_set(&self, fiscal_number: &str) -> bool {
+        self.lock().contains(fiscal_number)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.marked.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -212,6 +248,20 @@ mod tests {
             5,
             "every waiter must eventually proceed (no starvation/deadlock)"
         );
+    }
+
+    /// A mark is the register's own: set, read and cleared without touching another's.
+    #[test]
+    fn a_mark_belongs_to_one_register() {
+        let marks = UnsettledCodesMarks::default();
+        assert!(!marks.is_set(FN_A));
+        marks.set(FN_A);
+        marks.set(FN_A);
+        assert!(marks.is_set(FN_A) && !marks.is_set(FN_B));
+        marks.clear(FN_B);
+        assert!(marks.is_set(FN_A));
+        marks.clear(FN_A);
+        assert!(!marks.is_set(FN_A));
     }
 
     /// One map entry per distinct FN, regardless of how many times it is

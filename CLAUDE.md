@@ -143,8 +143,10 @@ Every mover that leaves no issued document behind writes its witness in the SAME
    `boot_phase::last_chk_content_hash`) IS that request: to `sha256(request_xml)` by a CAS on the
    seed the request was built on, witness source `T112_CONFIRMED_LATE`, no codes
    (`offline_code_replenish::clear_ambiguity`; asked in the same call, before every later
-   request while the ambiguity is outstanding, by the automatic tick, and at the START with the
-   boot tip guard's / the block recheck's own `lastChk` answer, `settle_with_latest_check`);
+   request while the ambiguity is outstanding, by the automatic tick, at the START with the
+   boot tip guard's / the block recheck's own `lastChk` answer, `settle_with_latest_check`, and
+   BEFORE the next ONLINE document of a register marked in memory, `settle_before_document`,
+   which never refuses the document);
    "not processed" (the old tip — nothing moves) is concluded only by a question asked at least
    `held_resolution::HELD_RESEND_MIN_GAP_SECS` after the loss (judged by SQLite's clock on the
    loss's `OFFLINE_CODES_REQUEST_AMBIGUOUS` row); earlier, the old tip writes nothing;

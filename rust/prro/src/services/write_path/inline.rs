@@ -1488,6 +1488,30 @@ async fn run_staged(
     )
     .await?;
 
+    // A code request (T=112) whose answer was lost is a link of the tax service's chain it may
+    // have taken while our seed stayed behind: settle it BEFORE this document is signed on that
+    // seed (`stage_sign` reads it into `previous_hash`).  HERE because the register's mode is
+    // final now — the automatic offline entry, the one thing in this lane that changes it, ran
+    // first — while nothing of the document exists yet: no row, no local number, no reservation.
+    // For a register trading ONLINE and MARKED only (an unmarked one costs a set lookup); an
+    // offline document is not the subject.  Under the caller's per-FN lease, the question outside
+    // every write tx (INV-1).  Never refuses: whatever it finds, the document goes on as before.
+    // Boxed so that this future does not grow by the question's (the stack note in `run`).
+    if let Some(marks) = budget_gate.unsettled_codes {
+        if marks.is_set(&row.fiscal_number) {
+            Box::pin(
+                crate::services::offline_sync::offline_code_replenish::settle_before_document(
+                    pool,
+                    dps,
+                    fn_sign,
+                    marks,
+                    &row.fiscal_number,
+                ),
+            )
+            .await;
+        }
+    }
+
     let acq = match stage_acquire::run_with(
         pool,
         pool_secure,

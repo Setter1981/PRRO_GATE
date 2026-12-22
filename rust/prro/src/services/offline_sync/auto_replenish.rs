@@ -490,7 +490,14 @@ pub async fn tick_for_register(
         )
         .await
         {
-            Ok(None | Some(ClearOutcome::Processed { .. } | ClearOutcome::NotProcessed)) => {}
+            Ok(
+                None
+                | Some(
+                    ClearOutcome::Processed { .. }
+                    | ClearOutcome::NotProcessed
+                    | ClearOutcome::AlreadyThere,
+                ),
+            ) => {}
             Ok(Some(ClearOutcome::StillOutstanding(_))) | Err(_) => {
                 memory.rest(fiscal_number, now + settings.backoff);
                 return Outcome::NotAsked(Why::PendingClear);

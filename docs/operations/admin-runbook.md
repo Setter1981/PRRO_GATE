@@ -796,6 +796,14 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   (`prro admin request-offline-codes`: exit as for a failed request; try again later). The
   automatic request does the same on each of its passes after its back-off, writes no row for a
   pass that could not ask, and requests codes as soon as it is settled;
+- while it waits, the next document issued ONLINE (a sale, a Z, the automatic Z) asks first as well,
+  before it is signed: settled, the document is accepted (journal row `"trigger":
+  "before_document"`). The question never refuses the document: unanswered again, or showing the old
+  tip too soon after the loss, the document goes out as it is — and earns `-12` only if the tax
+  service did process the request (or processes it in between). A document issued offline does not
+  ask;
+- `"outcome": "already_there"`: the register's chain seed had got to the request's hash another way
+  (an operator's reseed to the tip the tax service named) — settled, nothing asked, nothing moved;
 - what still refuses it: an undelivered offline backlog (drain first) and a document in flight —
   the same preconditions as a request. A document the tax service accepts after the lost request
   also settles it (the two chains met again);
