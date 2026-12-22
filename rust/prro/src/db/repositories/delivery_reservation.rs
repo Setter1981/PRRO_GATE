@@ -989,10 +989,7 @@ pub(crate) async fn authorize_resend(
         ResendAuthority::HeldResolver { .. } => {
             // E2: a drain hold is the resolver's whatever its type; any other hold only of the
             // resolver's types (or the session's held END) and of ONLINE origin (E1a, unchanged).
-            if !drain_hold
-                && !held_end
-                && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str())
-            {
+            if !drain_hold && !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
                 return Err(ResendRefused::NotResendableType { doc_type });
             }
             if offline_fiscal_no.is_some() && !drain_hold {

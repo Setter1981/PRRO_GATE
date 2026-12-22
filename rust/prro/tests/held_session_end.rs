@@ -754,7 +754,10 @@ async fn a_refused_end_still_escalates_every_shift() {
             let (sends, before) = (g.tax.sends(), ledger(pool).await);
             if code == ANOTHER_ID {
                 let r = resolver_pass(&g).await;
-                assert!(matches!(r.outcome, HeldOutcome::NotEligible { .. }), "{r:?}");
+                assert!(
+                    matches!(r.outcome, HeldOutcome::NotEligible { .. }),
+                    "{r:?}"
+                );
             }
             assert_eq!(press(&g).await.exit_code, 64, "{shape:?} {code}");
             assert_eq!(tick(&g).await, (0, 0, false));
