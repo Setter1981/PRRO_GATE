@@ -315,7 +315,9 @@ impl Refused {
                 "[updates] manifest_url has no /channels/<name>/ to replace".into()
             }
             Refused::NotProven(why) => {
-                format!("the channel's manifest was not verified ({why}); publish first, then switch")
+                format!(
+                    "the channel's manifest was not verified ({why}); publish first, then switch"
+                )
             }
             Refused::Busy => "an update is being checked or installed; try again".into(),
             Refused::NotServing => "the service is not serving".into(),
@@ -474,7 +476,15 @@ mod tests {
             assert!(valid_name(good), "{good}");
         }
         for bad in [
-            "", "-demo", "Demo", "a/b", "..", "a b", "демо", "a_b", &"x".repeat(33),
+            "",
+            "-demo",
+            "Demo",
+            "a/b",
+            "..",
+            "a b",
+            "демо",
+            "a_b",
+            &"x".repeat(33),
         ] {
             assert!(!valid_name(bad), "{bad}");
         }

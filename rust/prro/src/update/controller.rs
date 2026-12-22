@@ -596,7 +596,11 @@ impl UpdateController {
     /// and verified FIRST; refused — nothing is changed. Then what was staged from the channel in
     /// force until now is forgotten, the switch is stored, and the loop looks at once. A refusal
     /// is recorded for the next report; the collector's, by [`Self::collector_wish`].
-    pub async fn set_channel(&self, name: &str, via: &str) -> Result<channel::Set, channel::Refused> {
+    pub async fn set_channel(
+        &self,
+        name: &str,
+        via: &str,
+    ) -> Result<channel::Set, channel::Refused> {
         let done = self.switch_channel(name, via).await;
         if let (Err(refused), Some(pool)) = (&done, self.audit_pool()) {
             if via != channel::VIA_COLLECTOR && !refused.passing() {
@@ -630,8 +634,7 @@ impl UpdateController {
         }
         let pool = self.audit_pool().ok_or(Refused::NotServing)?;
         let configured = self.cfg.manifest_url.as_deref().ok_or(Refused::NoSource)?;
-        let address =
-            channel::with_channel(configured, name).ok_or(Refused::NoChannelInAddress)?;
+        let address = channel::with_channel(configured, name).ok_or(Refused::NoChannelInAddress)?;
         // No check runs beside a switch: one begun on the old channel would stage from it after.
         let _one = self.check_gate.try_lock().map_err(|_| Refused::Busy)?;
         let from = self.channel(&pool).await.map_err(database)?.name;
@@ -648,9 +651,16 @@ impl UpdateController {
             }
         };
         self.forget_staged(&pool).await?;
-        channel::store(&pool, from.as_deref(), configured, name, via, chrono::Utc::now())
-            .await
-            .map_err(database)?;
+        channel::store(
+            &pool,
+            from.as_deref(),
+            configured,
+            name,
+            via,
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(database)?;
         tracing::info!(target: "prro::update", channel = name, via, "the updates come from another channel now: {offers}");
         if !self.cfg.enabled {
             offers.push_str("; updates are off ([updates] enabled = false): nothing is installed");

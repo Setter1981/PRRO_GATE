@@ -140,11 +140,12 @@ fn refused_words(code: &str) -> &str {
 /// the form.
 pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::Result<String> {
     let mut conn = st.pool.acquire().await?;
-    let (json, reported): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT updates_json, latest_report_at FROM installations WHERE install_id = ?")
-            .bind(install_id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let (json, reported): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT updates_json, latest_report_at FROM installations WHERE install_id = ?",
+    )
+    .bind(install_id)
+    .fetch_one(&mut *conn)
+    .await?;
     let wished: Option<(String, i64)> = sqlx::query_as(
         "SELECT channel, reports FROM channel_wishes WHERE install_id = ? AND done_at IS NULL",
     )
@@ -190,9 +191,7 @@ pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::
                 (Some(by), at) => format!(
                     "канал вибрано {}{}",
                     chosen_by(by),
-                    at.as_deref()
-                        .map(|a| format!(", {a}"))
-                        .unwrap_or_default()
+                    at.as_deref().map(|a| format!(", {a}")).unwrap_or_default()
                 ),
                 _ => "канал із файлу налаштувань".to_string(),
             });

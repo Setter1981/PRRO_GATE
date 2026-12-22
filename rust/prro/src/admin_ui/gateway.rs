@@ -507,7 +507,10 @@ async fn channel_block(
     let now = match updates.channel(&st.inner.main).await {
         Ok(now) => now,
         Err(e) => {
-            b.push_str(&format!("<p>Не прочитано: {}</p></div>", esc(&e.to_string())));
+            b.push_str(&format!(
+                "<p>Не прочитано: {}</p></div>",
+                esc(&e.to_string())
+            ));
             return b;
         }
     };
@@ -573,7 +576,9 @@ pub(super) async fn set_channel(
     };
     let name = form.get("channel").map_or("", |c| c.trim());
     let (tone, text) = match updates.set_channel(name, super::AUDIT_ACTOR).await {
-        Ok(Set::Changed { to, offers, .. }) => (Tone::Ok, format!("Збережено: канал {to}. {offers}")),
+        Ok(Set::Changed { to, offers, .. }) => {
+            (Tone::Ok, format!("Збережено: канал {to}. {offers}"))
+        }
         Ok(Set::Unchanged(_)) => (Tone::Info, "Без змін: цей канал уже вибрано.".to_string()),
         Err(refused) => {
             let why = match &refused {
