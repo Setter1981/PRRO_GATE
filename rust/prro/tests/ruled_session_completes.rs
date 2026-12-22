@@ -344,32 +344,41 @@ async fn r6_a_ruled_out_shift_opening_the_register_comes_back_without_a_shift() 
     clean(pool).await;
 }
 
-/// R7. An exploration of a session whose BEGIN alone was issued.
+/// R7. The session's BEGIN itself ruled out, and it is all the session has: the tax service never
+/// learned of the session, so no END is sent — it is closed here and the register comes back.
+/// The state is a process that died between the BEGIN and the sale behind it (the write path
+/// issues the two one after the other); CRAFTED here by taking the cancelled sale out of the
+/// session.
 #[tokio::test]
-async fn r7_a_session_of_its_begin_alone() {
+async fn r7_a_ruled_out_begin_alone_closes_without_an_end() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
-    g.tax.check_the_chain();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    for codes in 1..=3 {
-        let _ = codes;
-    }
-    prro::admin::seed_dps_offline_codes(pool, FN, &["ONE-0".to_string(), "ONE-1".to_string()])
-        .await
-        .unwrap();
-    let went = prro::admin::go_offline(pool, FN, "the link is lost").await;
-    eprintln!("TRACE go offline: {:?}", went.is_ok());
-    for i in 0..3 {
-        let _ = drive(&g, CASHIER_A, "SELL", &format!("s-{i}"), CASH_SALE).await;
-        let docs: Vec<(String, String, bool)> = sqlx::query_as(
-            "SELECT doc_type, state, offline_session_id IS NOT NULL FROM fiscal_documents \
-             ORDER BY lnd",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        eprintln!("TRACE docs {i}: {docs:?}");
-    }
+    backlog(&g, 1).await;
+    lost_send(&g, 0).await;
+    rule_not_accepted(&g).await;
+    set_document(pool, "offline-sell-1", "offline_session_id = NULL").await;
+    let sends = g.tax.sends();
+    ten_minutes(&g, false).await;
+    describe(&g, "after ten minutes").await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    assert!(ends(pool).await.is_empty(), "no END");
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    issue_online(&g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+    clean(pool).await;
+}
+
+/// CRAFTED: `set` applied to the document of request `idem`.
+async fn set_document(pool: &SqlitePool, idem: &str, set: &str) {
+    sqlx::query(&format!(
+        "UPDATE fiscal_documents SET {set} WHERE request_id = \
+           (SELECT request_id FROM ingress_inbox WHERE idempotency_key = ? AND fiscal_number = ?)"
+    ))
+    .bind(idem)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 // ─── what is not passed over ────────────────────────────────────────────────
@@ -446,4 +455,63 @@ async fn n2_the_definite_refusal_twin_is_as_it_was() {
         "{z:?}"
     );
     clean(pool).await;
+}
+
+/// N3. The one predicate, document state by document state: the session of the BEGIN and one sale
+/// (`ACK`), a ruled-out sale, and a third document whose state is put by hand.
+#[tokio::test]
+async fn n3_the_predicate_passes_over_the_ruled_out_document_and_nothing_else() {
+    use prro::db::models::ids::OfflineSessionId;
+    use prro::db::repositories::fiscal_documents::{session_drain_completable, DrainCompletable};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, 3).await;
+    lost_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    let session: Vec<u8> = sqlx::query_scalar("SELECT offline_session_id FROM offline_sessions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let session = OfflineSessionId::from_bytes(session.try_into().unwrap());
+
+    for state in [
+        "CANCELLED",
+        "REJECTED",
+        "ABORTED",
+        RMR, // nobody ruled on it
+        "OFFLINE_LOCAL_ACK",
+        "SENDING",
+        "SENT",
+        "ERROR_RETRYABLE",
+    ] {
+        set_document(pool, "offline-sell-3", &format!("state = '{state}'")).await;
+        assert_eq!(
+            session_drain_completable(pool, session).await.unwrap(),
+            None,
+            "{state}"
+        );
+    }
+    set_document(pool, "offline-sell-3", "state = 'ACK'").await;
+    assert_eq!(
+        session_drain_completable(pool, session).await.unwrap(),
+        Some(DrainCompletable::RuledOut)
+    );
+    // The held document in manual reconciliation, not ruled on.
+    set_document(pool, "offline-sell-2", "chain_superseded_at = NULL").await;
+    assert_eq!(
+        session_drain_completable(pool, session).await.unwrap(),
+        None
+    );
+    set_document(pool, "offline-sell-2", "state = 'ACK'").await;
+    assert_eq!(
+        session_drain_completable(pool, session).await.unwrap(),
+        Some(DrainCompletable::AllAcknowledged)
+    );
+    assert_eq!(
+        session_drain_completable(pool, OfflineSessionId::from_bytes([9u8; 16]))
+            .await
+            .unwrap(),
+        None,
+        "a session with no documents"
+    );
 }
