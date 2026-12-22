@@ -128,7 +128,6 @@ async fn only_a_dead_z_gives_its_number_up() {
     // The cancelled Z of before the upgrade: its number is free now.
     insert_z(&pool, 2, "ACK", false, 3).await.unwrap();
     let mut lnd = 10;
-    let mut number = 100;
     for (state, ruled_out, holds) in [
         ("REJECTED", false, false),
         ("CANCELLED", false, false),
@@ -149,6 +148,8 @@ async fn only_a_dead_z_gives_its_number_up() {
         ("ERROR_RETRYABLE", false, true),
         ("ABORTED", false, true),
     ] {
+        // A number of its own for every case.
+        let number = 90 + lnd;
         insert_z(&pool, lnd, state, ruled_out, number)
             .await
             .unwrap();
@@ -167,7 +168,6 @@ async fn only_a_dead_z_gives_its_number_up() {
             assert!(taken(risen), "{state}");
         }
         lnd += 2;
-        number += 1;
     }
 }
 
