@@ -4279,8 +4279,8 @@ mod tests {
             ),
         ] {
             assert_eq!(serde_json::to_string(&request).unwrap(), body);
-            assert_eq!(UpdateRequest::from_body(body.as_bytes()), Some(request));
             assert_eq!(request.command(), command);
+            assert_eq!(UpdateRequest::from_body(body.as_bytes()), Some(request));
         }
         assert_eq!(
             UpdateRequest::from_body(br#"{"command":"auto-off","auto_install":true}"#),
