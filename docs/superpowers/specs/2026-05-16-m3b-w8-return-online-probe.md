@@ -1,5 +1,16 @@
 # M3b W8 — return-online detection probe — design freeze
 
+> **2026-12-22 — the success rule below (§2, "hard line 1") is amended.** `online == true` is no
+> longer the only success. From an offline session's BEGIN until its END the tax service reports
+> the register as not online (live experiment E19, `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`,
+> recorded after this spec), so after an interrupted drain the probe failed for ever. Now
+> `online == false` is also a success when the session held there is the register's own live one:
+> its `OPEN` session's BEGIN is `SENT` / `KVT1` / `KVT2` / `ACK`. Any other `online == false` stays
+> the failure described here. The `RETURN_ONLINE_PROBE_SUCCESS` row gained
+> `own_session_held_by_tax_service` (the session's id, or `null`). The rule in force is the module
+> doc of `rust/prro/src/services/offline_sync/return_online_probe.rs`; the rest of this spec is
+> unchanged.
+
 **Date**: 2026-05-16
 **Author**: implementation pass post-W7b merge (`rust-gateway` `12a14bb`)
 **Status**: design freeze; pending operator GO before implementation.
