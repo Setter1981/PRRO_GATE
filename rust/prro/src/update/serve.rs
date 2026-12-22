@@ -45,6 +45,25 @@ pub type ServeFailure = (i32, String);
 /// Exit code of a start that found the database held by another process (EX_TEMPFAIL).
 pub const EXIT_DATABASE_BUSY: i32 = 75;
 
+/// Exit code of a start whose rollback stopped on something that may pass by itself
+/// ([`apply::FailureKind::MayPass`]): "start me again", the code a hand-over already exits with
+/// for a service manager.
+pub const EXIT_ROLLBACK_UNFINISHED: i32 = super::restart::EXIT_CODE_RESTART;
+
+/// How a start ends whose update side did not let it start, by the failure's kind: a rollback
+/// stopped on something that may pass — [`EXIT_ROLLBACK_UNFINISHED`] (75): the Windows service
+/// ends WITHOUT reporting "stopped", so the service manager's restart actions start it again
+/// ([`super::restart::service_end`]); `prro serve` exits 75 — a systemd unit with
+/// `Restart=on-failure` starts it again, a plain console or a scheduled task does not. Anything
+/// else — 70: the Windows service reports "stopped" and stays stopped. The words stay what
+/// they are.
+pub fn start_failed(failure: apply::StartFailure) -> ServeFailure {
+    match failure.kind {
+        apply::FailureKind::MayPass => (EXIT_ROLLBACK_UNFINISHED, failure.message),
+        apply::FailureKind::NeedsAPerson => (70, failure.message),
+    }
+}
+
 /// How the serving process runs.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -170,7 +189,9 @@ where
         })?
     };
     // Self-update (f)(g): BEFORE anything binds or any migration runs.
-    let start = apply::on_start(&layout, &lock).await.map_err(|e| (70, e))?;
+    let start = apply::on_start(&layout, &lock)
+        .await
+        .map_err(start_failed)?;
     if start == StartAction::RolledBack {
         return Ok(hand_over);
     }
