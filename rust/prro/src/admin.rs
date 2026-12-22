@@ -1388,9 +1388,7 @@ pub async fn go_offline_by(
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
     let by = actor.unwrap_or(offline_hold::BY_CLI);
-    if hold_s > 0
-        && !reason.trim().is_empty()
-        && read_mode(pool, fiscal_number).await? == "OFFLINE"
+    if hold_s > 0 && !reason.trim().is_empty() && read_mode(pool, fiscal_number).await? == "OFFLINE"
     {
         let now = clock.now_utc();
         let standing = offline_hold::shown(pool, fiscal_number, now)

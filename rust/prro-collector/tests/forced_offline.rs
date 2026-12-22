@@ -96,10 +96,7 @@ async fn a_wish_is_carried_until_done_and_never_again() {
     assert_eq!(asked(&h.report(&two(1)).await), nothing());
     other(&h, 1, "4000000009").await;
     let p = &h.st.pool;
-    assert_eq!(
-        forced::force(p, on(FN_A), 7_200, h.now()).await.unwrap(),
-        1
-    );
+    assert_eq!(forced::force(p, on(FN_A), 7_200, h.now()).await.unwrap(), 1);
     let first = advice(&h.pulse(&pulse(ID, 1, None)).await).forced_offline;
     assert_eq!(first[0].for_s, 7_200, "the whole term");
     assert_eq!(asked(&other(&h, 2, "4000000009").await), nothing());
@@ -321,10 +318,7 @@ async fn the_page_says_what_waits_what_stands_and_what_came_of_it() {
             until(0)
         )
     );
-    assert_eq!(
-        post(format!("csrf={csrf}&register=&act=return")).await,
-        303
-    );
+    assert_eq!(post(format!("csrf={csrf}&register=&act=return")).await, 303);
     assert_eq!(
         rows(&h, &cookie).await,
         ["— | повернути — очікує", "— | повернути — очікує"]

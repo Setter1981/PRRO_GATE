@@ -242,7 +242,10 @@ pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::
                 }
                 _ => "повернути".to_string(),
             };
-            let over = until.as_deref().and_then(parse_ts).is_some_and(|u| u <= now);
+            let over = until
+                .as_deref()
+                .and_then(parse_ts)
+                .is_some_and(|u| u <= now);
             let state = match (text(8).as_deref(), over) {
                 (Some(DONE), _) => format!("виконано {}", clock(text(9).as_deref())),
                 (Some(code), false) => format!("відмовлено: {}", refused_words(code)),

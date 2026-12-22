@@ -148,14 +148,8 @@ async fn one(
     .await?;
     match &answered {
         Ok(()) => {
-            crate::operator_actions::record_call(
-                pool,
-                Entry::Collector,
-                command,
-                fiscal_number,
-                0,
-            )
-            .await;
+            crate::operator_actions::record_call(pool, Entry::Collector, command, fiscal_number, 0)
+                .await;
         }
         Err((code, why)) => {
             tracing::warn!(target: "prro::offline", fiscal_number, code, "the collector's offline wish is refused: {why}");

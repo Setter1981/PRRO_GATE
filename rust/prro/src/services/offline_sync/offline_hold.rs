@@ -371,9 +371,7 @@ pub async fn standing(
     let over = match &hold {
         None => Some(why::SESSION_OVER),
         Some(hold) if !session_open(pool, fiscal_number, hold).await? => Some(why::SESSION_OVER),
-        Some(hold)
-            if mono >= deadlines.of(fiscal_number, &text, hold, clock.now_utc(), mono) =>
-        {
+        Some(hold) if mono >= deadlines.of(fiscal_number, &text, hold, clock.now_utc(), mono) => {
             Some(why::TERM_ENDED)
         }
         Some(_) => selling_stops(pool, clock, toggles, fiscal_number).await?,
