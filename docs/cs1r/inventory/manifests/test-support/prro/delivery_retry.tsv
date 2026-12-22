@@ -2,6 +2,7 @@ test-support	prro	prro::delivery_retry	a_copy_refusal_then_last_chk_showing_ours
 test-support	prro	prro::delivery_retry	a_latest_check_elsewhere_is_refused_chain_position_unknown	false
 test-support	prro	prro::delivery_retry	a_lost_answer_the_tax_service_did_not_get_is_sent_again	false
 test-support	prro	prro::delivery_retry	a_lost_answer_the_tax_service_got_is_accepted_without_a_send	false
+test-support	prro	prro::delivery_retry	a_not_accepted_ruling_waits_out_the_window_of_a_resend_the_process_died_in	false
 test-support	prro	prro::delivery_retry	a_not_accepted_ruling_waits_out_the_window_of_an_operator_resend	false
 test-support	prro	prro::delivery_retry	a_refused_sale_is_sent_again_with_the_same_bytes_and_delivery_goes_on	false
 test-support	prro	prro::delivery_retry	a_refused_session_begin_is_sent_again	false
@@ -16,6 +17,7 @@ test-support	prro	prro::delivery_retry	other_stored_bytes_are_never_sent	false
 test-support	prro	prro::delivery_retry	refused_again_changes_nothing_and_four_presses_are_possible	false
 test-support	prro	prro::delivery_retry	t1_a_held_session_end_is_refused	false
 test-support	prro	prro::delivery_retry	t1_a_register_with_nothing_held_is_refused	false
+test-support	prro	prro::delivery_retry	t1_a_register_working_offline_is_refused_naming_its_session	false
 test-support	prro	prro::delivery_retry	t1_an_online_held_document_is_refused	false
 test-support	prro	prro::delivery_retry	t2_a_blocked_register_is_refused	false
 test-support	prro	prro::delivery_retry	t3_an_unreadable_answer_is_not_sent_again	false
