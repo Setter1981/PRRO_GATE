@@ -95,10 +95,7 @@ impl Rig {
         let collector = MockServer::start().await;
         let says = Arc::new(Mutex::new(PLAIN.to_string()));
         let says_to_pulses = Arc::new(Mutex::new(PLAIN.to_string()));
-        for (path, answer) in [
-            (c::REPORTS_PATH, &says),
-            (c::PULSE_PATH, &says_to_pulses),
-        ] {
+        for (path, answer) in [(c::REPORTS_PATH, &says), (c::PULSE_PATH, &says_to_pulses)] {
             Mock::given(method("POST"))
                 .and(wiremock::matchers::path(path))
                 .respond_with(Answer(answer.clone()))
@@ -117,10 +114,7 @@ impl Rig {
             .unwrap();
         let mut updates_cfg = UpdatesCfg {
             enabled: true,
-            manifest_url: Some(format!(
-                "{}/channels/demo/t/manifest.json",
-                source.uri()
-            )),
+            manifest_url: Some(format!("{}/channels/demo/t/manifest.json", source.uri())),
             ..UpdatesCfg::default()
         };
         change(&mut updates_cfg);
@@ -372,7 +366,11 @@ async fn the_collectors_wish_switches_the_channel_once_and_the_reports_say_it() 
     assert!(said.channel_set_at.is_some() && said.last_check_at.is_some());
     assert_eq!(said.last_check.as_deref(), Some("staged"));
     assert_eq!(said.channel_refused, None);
-    assert_eq!(r.switches().await.len(), 1, "the wish repeated does nothing");
+    assert_eq!(
+        r.switches().await.len(),
+        1,
+        "the wish repeated does nothing"
+    );
 
     // A person at the PC moves on; the same wish, still repeated, does not take it back.
     r.updates.set_channel("demo", "cli").await.unwrap();
@@ -558,7 +556,11 @@ async fn a_restart_keeps_the_switch_and_another_configured_address_drops_it() {
     r.updates.check().await.unwrap();
     assert_eq!(r.a_start_installs().await.as_deref(), Some("0.3.0"));
     r.report_at(5).await;
-    assert_eq!(r.switches().await.len(), 1, "the wish is remembered as done");
+    assert_eq!(
+        r.switches().await.len(),
+        1,
+        "the wish is remembered as done"
+    );
 
     let was = r.updates_cfg.manifest_url.clone();
     r.updates_cfg.manifest_url = Some(format!("{}/channels/demo/t/m.json", r.source.uri()));
@@ -601,9 +603,7 @@ async fn the_command_line_switches_the_channel_the_same_way() {
         status.stdout.last().unwrap(),
         "channel=demo (the config file's)"
     );
-    let done = r
-        .command(r#"{"command":"channel","name":"pilot"}"#)
-        .await;
+    let done = r.command(r#"{"command":"channel","name":"pilot"}"#).await;
     assert_eq!(
         (done.exit_code, done.stdout[0].as_str()),
         (
@@ -612,9 +612,7 @@ async fn the_command_line_switches_the_channel_the_same_way() {
         )
     );
     assert_eq!(r.channel().await, ("pilot".into(), by("cli")));
-    let again = r
-        .command(r#"{"command":"channel","name":"pilot"}"#)
-        .await;
+    let again = r.command(r#"{"command":"channel","name":"pilot"}"#).await;
     assert_eq!(
         (again.exit_code, again.stdout[0].as_str()),
         (0, "UPDATE_CHANNEL OK already pilot: nothing changed")
