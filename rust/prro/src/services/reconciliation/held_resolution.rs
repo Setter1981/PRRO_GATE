@@ -520,7 +520,9 @@ fn content_of(data_sign: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Everything else is an answer: a check that opens, "no document of this register"
 /// ([`ProbeOutcome::holds_no_document`]), and a code that speaks about the register or the request.
-fn says_nothing(probe: &ProbeOutcome) -> bool {
+/// Read by this resolver and by the online convergence's chain proof of a `KVT1` document
+/// (`online_convergence::complete_kvt1_held_by_newer_chain_check`).
+pub(super) fn says_nothing(probe: &ProbeOutcome) -> bool {
     match probe {
         ProbeOutcome::TransportRetry { .. } | ProbeOutcome::DecodeEscalate { .. } => true,
         ProbeOutcome::Unexpected { class, .. } => *class == RetryClass::TransientRetry,

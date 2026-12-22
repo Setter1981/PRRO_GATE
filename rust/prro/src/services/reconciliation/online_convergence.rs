@@ -328,7 +328,9 @@ async fn converge_one_doc(
                 // chain): then it completes with the KVT1 evidence it already has, instead of
                 // resting `KVT1` for good (its own `lastChk` answer can never come back) and
                 // blocking the shift's Z quiescence.
-                if complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await? {
+                let proof =
+                    complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await?;
+                if proof == ChainProof::Completed {
                     summary.acked_held_by_newer_chain_check += 1;
                     return Ok(());
                 }
@@ -356,10 +358,16 @@ async fn converge_one_doc(
                 // ChainSeedMismatch arm uses (doc state untouched).  A confirm-
                 // success on a later tick advances the doc to ACK ⇒ it leaves
                 // the pending cohort ⇒ the counter is never revisited (reset).
-                if matches!(
-                    doc.doc_type,
-                    DocType::ShiftOpen | DocType::ZReport | DocType::ShiftClose
-                ) {
+                //
+                // Only a tick that LEARNT the proof does not hold counts: a proof
+                // that could not be asked (`NotAsked`) says nothing about a wedge —
+                // the hold above, and no marker row.
+                if proof == ChainProof::NotProven
+                    && matches!(
+                        doc.doc_type,
+                        DocType::ShiftOpen | DocType::ZReport | DocType::ShiftClose
+                    )
+                {
                     let escalated =
                         handle_superseded_shift_hold(pool, &fiscal_number, &doc).await?;
                     if escalated {
@@ -425,6 +433,21 @@ async fn converge_one_doc(
 /// a newer element of our own chain ([`complete_kvt1_held_by_newer_chain_check`]).
 pub const KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "KVT1_HELD_BY_NEWER_CHAIN_CHECK";
 
+/// What one tick learnt from the chain proof of a superseded `KVT1` document
+/// ([`complete_kvt1_held_by_newer_chain_check`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainProof {
+    /// Proven: the document went `KVT1 → ACK`.
+    Completed,
+    /// The proof cannot hold (our delivered tip is not strictly newer than the document — not even
+    /// asked; no `KVT1_RAW` evidence row) or did not hold on an answer that can be read.
+    NotProven,
+    /// The proof could not be asked: the second `lastChk` said nothing about what the tax service
+    /// holds (`held_resolution::says_nothing`: no answer, an error status, `-3` / `-4`, a body that
+    /// does not decode, a check that cannot be opened). Nothing learnt, nothing written.
+    NotAsked,
+}
+
 /// The KVT1 twin of the SENT probe's chain proof: a `KVT1` document whose confirm came back
 /// `SupersededHeld` (the latest check is a newer submitted document of ours, matched by id).
 ///
@@ -434,32 +457,36 @@ pub const KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "KVT1_HELD_BY_NEWER_CHAIN
 /// is our delivered chain tip, strictly newer than this document).  Proven → one short tx writes the
 /// [`KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT`] audit row, then `kvt2_advance::advance_to_ack` from
 /// `Kvt1` completes it with the document's OWN `KVT1_RAW` (persisted when the start's probe matched
-/// it) — no send, the evidence unchanged.  Anything else (no proof, no evidence row, a failed
-/// probe) → `false`: the caller keeps its existing superseded hold.
+/// it) — no send, the evidence unchanged.  Anything else → [`ChainProof::NotProven`] or, when the
+/// `lastChk` said nothing, [`ChainProof::NotAsked`]: the caller keeps its existing superseded hold,
+/// and only the former counts towards the T1 bound.
 async fn complete_kvt1_held_by_newer_chain_check(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     doc: &DocumentRow,
     server_fiscal_no: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ChainProof> {
     use super::last_chk_probe::{self, ProbeOutcome};
     // A proof needs our delivered chain tip to be strictly newer than this document (the check's
     // content must equal it and differ from this document's own).  If locally it is not, no
     // `lastChk` answer can prove anything — do not ask (no wire call that cannot succeed).
     let Some(own) = doc.unsigned_xml_sha256 else {
-        return Ok(false);
+        return Ok(ChainProof::NotProven);
     };
     let delivered =
         fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, &doc.fiscal_number).await?;
     if delivered.is_none_or(|tip| tip.as_slice() == own.as_slice()) {
-        return Ok(false);
+        return Ok(ChainProof::NotProven);
     }
     let outcome = last_chk_probe::probe(view.dps, view.fn_sign, server_fiscal_no).await;
+    if super::held_resolution::says_nothing(&outcome) {
+        return Ok(ChainProof::NotAsked);
+    }
     if !boot_phase::held_by_newer_chain_check(pool, doc, &outcome).await? {
-        return Ok(false);
+        return Ok(ChainProof::NotProven);
     }
     let ProbeOutcome::Mismatch { actual_id, .. } = &outcome else {
-        return Ok(false);
+        return Ok(ChainProof::NotProven);
     };
     let own_kvt1_raw: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT content FROM document_files WHERE document_id = ? AND kind = 'KVT1_RAW'",
@@ -468,7 +495,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
     .fetch_optional(pool)
     .await?;
     let Some(own_kvt1_raw) = own_kvt1_raw.filter(|bytes| !bytes.is_empty()) else {
-        return Ok(false);
+        return Ok(ChainProof::NotProven);
     };
     let id_hex = crate::services::write_path::types::hex_encode_lower(doc.document_id.as_bytes());
     let payload = serde_json::json!({
@@ -500,7 +527,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
     )
     .await
     .map_err(|e| anyhow::anyhow!("chain-proven KVT1 doc {:?} -> ACK: {e}", doc.document_id))?;
-    Ok(true)
+    Ok(ChainProof::Completed)
 }
 
 // ─── T1 (RULING 1 / PRRO_GATE-eid) — bounded superseded-hold for shift docs ───
@@ -544,6 +571,11 @@ const CONVERGE_SUPERSEDED_SHIFT_NO_SHIFT: &str = "CONVERGE_SUPERSEDED_SHIFT_NO_S
 /// `escalate_fn_to_manual_recon` CAS (doc state untouched).  Returns `true` iff
 /// the FN was escalated this tick.
 ///
+/// Only a document of the register's CURRENT shift counts: the escalation moves the current
+/// shift, and a document of any other shift (an old Z resting `KVT1` under the next shift)
+/// wedges nothing of it.  Such a document — and one with no shift, or a register with no
+/// current shift — rests like a receipt's benign hold: nothing is written here.
+///
 /// Durability: the bound is the COUNT of `CONVERGE_SUPERSEDED_SHIFT_HELD` audit
 /// rows for the doc — a crash between ticks is transparent (the rows persist;
 /// the count on reboot equals the pre-reboot count).  No in-memory tick state.
@@ -563,6 +595,19 @@ async fn handle_superseded_shift_hold(
 ) -> anyhow::Result<bool> {
     let doc_id = doc.document_id;
     let entity = doc_hex(doc_id);
+
+    // 0) The bound is the current shift's own — before anything is written.  This read
+    //    is also the shift context of the escalation below (the caller holds the
+    //    register's write lease: nothing moves the shift in between).
+    let Some(ns) = node_state::get(pool, fiscal_number).await? else {
+        anyhow::bail!(
+            "online-convergence: node_state row vanished for {fiscal_number} \
+             during a superseded-shift hold"
+        );
+    };
+    if doc.shift_id.is_none() || doc.shift_id != ns.current_shift_id {
+        return Ok(false);
+    }
 
     // 1) Record this tick's durable held marker (the audit-derived counter).
     let held_marker = serde_json::json!({
@@ -588,14 +633,7 @@ async fn handle_superseded_shift_hold(
         return Ok(false);
     }
 
-    // 3) Bound reached → escalate the FN to Manual via the shared CAS.  Re-read
-    //    node_state for the shift context (as the ChainSeedMismatch arm does).
-    let Some(ns) = node_state::get(pool, fiscal_number).await? else {
-        anyhow::bail!(
-            "online-convergence: node_state row vanished for {fiscal_number} \
-             during superseded-shift bound escalation"
-        );
-    };
+    // 3) Bound reached → escalate the FN to Manual via the shared CAS.
     let payload = serde_json::json!({
         "document_id": entity,
         "doc_type": doc.doc_type.as_str(),
