@@ -2053,45 +2053,57 @@ where
 pub enum DrainCompletable {
     /// Every document of the session is `ACK` (the crash between the last `ACK` and the finalize).
     AllAcknowledged,
-    /// At least one document of it is RULED OUT; every other one is `ACK`.
+    /// The same, with documents never owed to the tax service (`CANCELLED` / `ABORTED`) among them.
+    NeverOwed,
+    /// At least one document of it is RULED OUT; every other one is `ACK` or never owed.
     RuledOut,
 }
 
 /// The one answer to "is there nothing left of this offline session to deliver?" for a session
 /// whose backlog is empty (the drain's empty-backlog branch, MED-W12C3-01, its only caller).
 ///
-/// `Some` iff the session has at least one document (`offline_session_id = ?`,
-/// `fs_mode = 'OFFLINE'`) and EVERY one of them is `ACK` or RULED OUT. Ruled out = in
-/// `REQUIRES_MANUAL_RECONCILIATION` with `chain_superseded_at`: a person ruled it
-/// `NotAcceptedOffline` — the tax service does not have it, the chain was rewound to before it,
-/// nothing will ever send it — so it is settled for the DELIVERY of the session, while the
-/// document itself stays a person's.
+/// `Some` iff EVERY document of the session (`offline_session_id = ?`, `fs_mode = 'OFFLINE'`) is
+/// one of these, and at least one is of the first two:
+/// 1. `ACK`;
+/// 2. RULED OUT: `REQUIRES_MANUAL_RECONCILIATION` with `chain_superseded_at` — a person ruled it
+///    `NotAcceptedOffline`: the tax service does not have it, the chain was rewound to before it,
+///    nothing will ever send it. It is settled for the DELIVERY of the session, while the
+///    document itself stays a person's;
+/// 3. never owed to the tax service: `CANCELLED` — an offline document that stood behind a
+///    ruled-out one, cancelled by that ruling out of `OFFLINE_LOCAL_ACK`, which a document leaves
+///    before its first send and never re-enters — or `ABORTED` — refused before it was issued
+///    (the one abort after a send, a send that provably never left, is an online document's).
 ///
-/// Nothing else is passed over: `REJECTED`, `CANCELLED` (a document that stood behind a ruled-out
-/// one included), `ABORTED`, a document in manual reconciliation nobody ruled on, and anything
-/// still on its way make it `None`, and so does a session with no documents at all.
+/// Everything else makes it `None`: anything still on its way, `REJECTED`, a document in manual
+/// reconciliation nobody ruled on. So does a session none of whose documents was ever owed (or
+/// with none at all): that is the drain's empty-session close.
 pub async fn session_drain_completable(
     pool: &SqlitePool,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DrainCompletable>> {
-    let (total, acknowledged, ruled_out): (i64, i64, i64) = sqlx::query_as(
+    let (total, acknowledged, ruled_out, never_owed): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), \
                 COUNT(CASE WHEN state = 'ACK' THEN 1 END), \
                 COUNT(CASE WHEN state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                            AND chain_superseded_at IS NOT NULL THEN 1 END) \
+                            AND chain_superseded_at IS NOT NULL THEN 1 END), \
+                COUNT(CASE WHEN state IN ('CANCELLED', 'ABORTED') THEN 1 END) \
          FROM fiscal_documents \
          WHERE offline_session_id = ? AND fs_mode = 'OFFLINE'",
     )
     .bind(DbOfflineSessionId(session_id))
     .fetch_one(pool)
     .await?;
-    Ok(if total == 0 || acknowledged + ruled_out != total {
-        None
-    } else if ruled_out == 0 {
-        Some(DrainCompletable::AllAcknowledged)
-    } else {
-        Some(DrainCompletable::RuledOut)
-    })
+    Ok(
+        if acknowledged + ruled_out == 0 || acknowledged + ruled_out + never_owed != total {
+            None
+        } else if ruled_out != 0 {
+            Some(DrainCompletable::RuledOut)
+        } else if never_owed != 0 {
+            Some(DrainCompletable::NeverOwed)
+        } else {
+            Some(DrainCompletable::AllAcknowledged)
+        },
+    )
 }
 
 /// W5 / W0-1 §3.1 stage 1 — resume-detect lookup by `request_id`

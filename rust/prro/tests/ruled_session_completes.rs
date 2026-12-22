@@ -3,6 +3,8 @@
 //! person rules it out (`NotAcceptedOffline`: the tax service does not have it). Nothing is left
 //! to deliver, so the session must end as any delivered session does: its END sent, the session
 //! `CLOSED`, the register `ONLINE` — the ruled-out document staying in manual reconciliation.
+//! The same when later documents of the session were `CANCELLED` by the ruling, or `ABORTED`
+//! before they were ever issued: nobody owes them to the tax service.
 //! Before the fix the drain found an empty backlog, saw a document that is not `ACK`, and skipped
 //! on every tick: `GOING_ONLINE` for good, every sale refused.
 //!
@@ -344,28 +346,287 @@ async fn r6_a_ruled_out_shift_opening_the_register_comes_back_without_a_shift() 
     clean(pool).await;
 }
 
-/// R7. The session's BEGIN itself ruled out, and it is all the session has: the tax service never
-/// learned of the session, so no END is sent — it is closed here and the register comes back.
-/// The state is a process that died between the BEGIN and the sale behind it (the write path
-/// issues the two one after the other); CRAFTED here by taking the cancelled sale out of the
-/// session.
-#[tokio::test]
-async fn r7_a_ruled_out_begin_alone_closes_without_an_end() {
-    let g = gateway(Seam::Closed).await;
+/// The session was closed here and nothing of it was sent: no END, no send at all; `CLOSED` with
+/// its own end mark (`closed_at`, no `aborted_at`), so the month counts its own length and not the
+/// time since; the register `ONLINE`, a sale and the shift's Z accepted.
+async fn closed_without_an_end(g: &Gateway, sends_before: usize) {
+    use prro::services::time_budget::{compute_budgets_for_fn, FixedClock};
     let pool = g.app.db();
-    backlog(&g, 1).await;
-    lost_send(&g, 0).await;
-    rule_not_accepted(&g).await;
-    set_document(pool, "offline-sell-1", "offline_session_id = NULL").await;
-    let sends = g.tax.sends();
-    ten_minutes(&g, false).await;
-    describe(&g, "after ten minutes").await;
+    describe(g, "after ten minutes").await;
     assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(session_states(pool).await, vec!["CLOSED"]);
     assert!(ends(pool).await.is_empty(), "no END");
-    assert_eq!(g.tax.sends(), sends, "nothing sent");
-    issue_online(&g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+    assert_eq!(g.tax.sends(), sends_before, "nothing sent");
+    let (closed_at, aborted_at): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT closed_at, aborted_at FROM offline_sessions")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(closed_at.is_some() && aborted_at.is_none());
+    let now = chrono::Utc::now();
+    let an_hour_later = FixedClock::new(now + chrono::Duration::hours(1));
+    let month = compute_budgets_for_fn(pool, &an_hour_later, FN)
+        .await
+        .unwrap()
+        .month_seconds
+        .unwrap();
+    assert!(month < 600, "its own length, not the hour since: {month} s");
+    let next_months = FixedClock::new(now + chrono::Duration::days(40));
+    assert_eq!(
+        compute_budgets_for_fn(pool, &next_months, FN)
+            .await
+            .unwrap()
+            .month_seconds,
+        Some(0)
+    );
     clean(pool).await;
+    issue_online(g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+    issue_online(g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
+/// R7. The session's BEGIN itself ruled out, the sales behind it `CANCELLED` by the ruling: the
+/// tax service never learned of the session, so no END is sent — it is closed here and the
+/// register comes back.
+#[tokio::test]
+async fn r7_a_ruled_out_begin_alone_closes_without_an_end() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog(&g, 2).await;
+        lost_send(&g, 0).await;
+        rule_not_accepted(&g).await;
+        for sale in ["offline-sell-1", "offline-sell-2"] {
+            assert_eq!(doc_state(pool, sale).await, "CANCELLED", "fixture");
+        }
+        let sends = g.tax.sends();
+        ten_minutes(&g, probe_first).await;
+        let finalized = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE").await;
+        assert_eq!(finalized.len(), 1, "{finalized:?}");
+        assert_eq!(finalized[0].1["entry_reason"], "ruled_out_document");
+        closed_without_an_end(&g, sends).await;
+    }
+}
+
+/// R8. An offline sale the signer refused (a tax group the register's table does not know; the
+/// real path of `delivery_resume.rs`'s D5): bound to the session, `ABORTED`, never issued. The
+/// sale after it is lost and ruled out, the one behind that `CANCELLED`: the session completes
+/// over all three.
+#[tokio::test]
+async fn r8_an_aborted_sale_of_the_session_does_not_hold_the_register() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        let unknown_group = CASH_SALE.replace("\"tax_group_1\":1", "\"tax_group_1\":99");
+        let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-bad", &unknown_group).await;
+        assert_ne!(refused.status, 200, "fixture: {refused:?}");
+        issue(&g, CASHIER_A, "SELL", "offline-sell-3", CASH_SALE).await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+        assert_eq!(doc_state(pool, "offline-sell-bad").await, "ABORTED");
+        assert!(in_the_session(pool, "offline-sell-bad").await, "fixture");
+        link_back(&g).await;
+        lost_send(&g, 2).await; // the BEGIN, sale 1, sale 3 ← lost
+        rule_not_accepted(&g).await;
+        assert_eq!(doc_state(pool, "offline-sell-1").await, "ACK", "fixture");
+        assert_eq!(doc_state(pool, "offline-sell-4").await, "CANCELLED");
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-3").await;
+        assert_eq!(doc_state(pool, "offline-sell-bad").await, "ABORTED");
+    }
+}
+
+/// R9. The key failed at the first offline sale: the session's BEGIN is `ABORTED` (bound to the
+/// session), the sale refused — and every later one, a session's BEGIN has one identity. Nothing
+/// was issued; the link back, the session is closed here as one without documents is, no END.
+#[tokio::test]
+async fn r9_a_session_whose_begin_was_aborted_closes_without_an_end() {
+    for probe_first in [false, true] {
+        let mut g = gateway(Seam::Closed).await;
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        go_offline(&g, 10).await;
+        let working = g.wp.clone();
+        g.wp = broken_key::write_path(&g).await;
+        let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        assert_eq!(refused.code, "OFFLINE_SESSION_BEGIN_PENDING", "{refused:?}");
+        g.wp = working;
+        let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+        assert_eq!(refused.code, "OFFLINE_SESSION_BEGIN_PENDING", "{refused:?}");
+        let pool = g.app.db();
+        let of_the_session: Vec<(String, String)> = sqlx::query_as(
+            "SELECT doc_type, state FROM fiscal_documents WHERE offline_session_id IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            of_the_session,
+            vec![("OFFLINE_SESSION_BEGIN".into(), "ABORTED".into())],
+            "fixture"
+        );
+        clean(pool).await;
+        link_back(&g).await;
+        let sends = g.tax.sends();
+        ten_minutes(&g, probe_first).await;
+        let closed = audit_rows(pool, "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED").await;
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        closed_without_an_end(&g, sends).await;
+    }
+}
+
+/// R10. The drain interrupted over the hold, a sale made meanwhile (it chains behind the held
+/// one), then the held one ruled out: both sales behind it `CANCELLED`, the session — `OPEN` —
+/// completes.
+#[tokio::test]
+async fn r10_an_interrupted_session_with_a_sale_made_meanwhile_comes_back() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog(&g, 3).await;
+        lost_send(&g, 2).await;
+        g.tax.last_chk_down(true);
+        HeldProbeLoopForTesting::default()
+            .tick(&g.app, &g.registry, &[FN.to_string()])
+            .await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+        g.tax.last_chk_down(false);
+        rule_not_accepted(&g).await;
+        assert_eq!(session_states(pool).await, vec!["OPEN"], "still OPEN");
+        for sale in ["offline-sell-3", "offline-sell-4"] {
+            assert_eq!(doc_state(pool, sale).await, "CANCELLED");
+        }
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-2").await;
+    }
+}
+
+/// R11. No ruling: a session with an `ABORTED` sale, everything else `ACK`, and the process dead
+/// before the finalize (CRAFTED on the finished session, as `backlog_drain_finalize.rs` sets this
+/// window): the crash-recovery finalize closes it over the aborted row.
+#[tokio::test]
+async fn r11_the_crash_window_over_an_aborted_sale_is_recovered() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    let unknown_group = CASH_SALE.replace("\"tax_group_1\":1", "\"tax_group_1\":99");
+    drive(&g, CASHIER_A, "SELL", "offline-sell-bad", &unknown_group).await;
+    assert_eq!(doc_state(pool, "offline-sell-bad").await, "ABORTED");
+    link_back(&g).await;
+    assert!(tick(&g).await.2, "fixture: delivered");
+    for sql in [
+        "UPDATE offline_sessions SET state = 'DRAINING', closed_at = NULL",
+        "UPDATE node_state SET mode = 'GOING_ONLINE'",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    let sends = g.tax.sends();
+    ten_minutes(&g, false).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    assert_eq!(g.tax.sends(), sends, "the END is there already");
+    let finalized = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE").await;
+    assert_eq!(finalized.len(), 1, "{finalized:?}");
+    assert_eq!(finalized[0].1["entry_reason"], "crash_recovery");
+}
+
+/// Whether the document of request `idem` is bound to an offline session.
+async fn in_the_session(pool: &SqlitePool, idem: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT fd.offline_session_id IS NOT NULL FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The register's write path with a key that signs nothing.
+mod broken_key {
+    use super::*;
+    use prro::crypto::errors::{CryptoError, SignKind};
+    use prro::crypto::provider::{
+        CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+    };
+    use prro::crypto::session::SigningSession;
+    use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+    use prro::runtime::ingress::inline_binding::InlineWritePath;
+    use prro::runtime::ingress::seam::WritePathEntry;
+    use prro::services::write_path::stage_sign::SigningContext;
+    use prro::transports::dps::channel::DpsChannel;
+    use std::sync::Arc;
+
+    struct NoSignature;
+    #[async_trait::async_trait]
+    impl CryptoProvider for NoSignature {
+        async fn sign_cms_detached(
+            &self,
+            _: SignCmsRequest<'_>,
+        ) -> Result<SignedCmsBytes, CryptoError> {
+            Err(CryptoError::CmsSign {
+                reason: SignKind::BackendError,
+            })
+        }
+        async fn verify_dstu(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<DstuVerifyResult, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn unwrap_envelope(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &SigningSession,
+        ) -> Result<Vec<u8>, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn fetch_cert_by_ski(
+            &self,
+            _: &[String],
+            _: &[u8; 32],
+            _: std::time::Duration,
+        ) -> Result<CertDer, CryptoError> {
+            unreachable!("not exercised")
+        }
+    }
+
+    struct Loader;
+    #[async_trait::async_trait]
+    impl OperatorKeyLoader for Loader {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _: &std::path::Path,
+            _: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            let mut ctx = signing_ctx_for(operator_id);
+            ctx.provider = Arc::new(NoSignature);
+            Ok(ctx)
+        }
+    }
+
+    pub async fn write_path(g: &Gateway) -> Arc<dyn WritePathEntry> {
+        let dps: Arc<dyn DpsChannel> = g.tax.clone();
+        let registry =
+            BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+                .await
+                .expect("build_from_db");
+        Arc::new(InlineWritePath::new(g.app.clone(), Arc::new(registry)))
+    }
 }
 
 /// CRAFTED: `set` applied to the document of request `idem`.
@@ -399,35 +660,26 @@ async fn stays_stuck(g: &Gateway) {
     clean(pool).await;
 }
 
-/// N1. A document stood behind the ruled-out one and was `CANCELLED` by the ruling: a cancelled
-/// sale is not passed over — what becomes of the documents behind a ruled-out one is the
-/// operator's open decision. `resume-delivery` finds nothing to resume, a senior cashier's Z is
-/// refused like any operation.
+/// N1. Two sales stood behind the ruled-out one and were `CANCELLED` by the ruling: nobody owes
+/// them to the tax service, the session completes and the register comes back. (The name is from
+/// when a cancelled document still held the register; tests are not renamed.)
 #[tokio::test]
 async fn n1_a_cancelled_document_is_not_passed_over() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    backlog(&g, 3).await;
-    lost_send(&g, 2).await;
-    rule_not_accepted(&g).await;
-    assert_eq!(doc_state(pool, "offline-sell-3").await, "CANCELLED");
-    stays_stuck(&g).await;
-
-    let resume = press(
-        &g,
-        ActionRequest::ResumeDelivery {
-            fiscal_number: FN.into(),
-        },
-    )
-    .await;
-    assert!(
-        format!("{resume:?}").contains("DELIVERY_RESUME_NOTHING_TO_RESUME"),
-        "{resume:?}"
-    );
-    a_is_senior(&g).await;
-    let z = drive(&g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
-    assert_eq!(z.code, "NODE_GOING_ONLINE", "{z:?}");
-    clean(pool).await;
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        backlog(&g, 4).await;
+        lost_send(&g, 2).await;
+        rule_not_accepted(&g).await;
+        for sale in ["offline-sell-3", "offline-sell-4"] {
+            assert_eq!(doc_state(pool, sale).await, "CANCELLED", "fixture");
+        }
+        ten_minutes(&g, probe_first).await;
+        back_online_and_working(&g, "offline-sell-2").await;
+        for sale in ["offline-sell-3", "offline-sell-4"] {
+            assert_eq!(doc_state(pool, sale).await, "CANCELLED");
+        }
+    }
 }
 
 /// N2. The definite-refusal twin: the last sale REFUSED (`-5`) after accepted documents, the
@@ -458,7 +710,8 @@ async fn n2_the_definite_refusal_twin_is_as_it_was() {
 }
 
 /// N3. The one predicate, document state by document state: the session of the BEGIN and one sale
-/// (`ACK`), a ruled-out sale, and a third document whose state is put by hand.
+/// (`ACK`), a ruled-out sale, and a third document whose state is put by hand. Passed over: the
+/// ruled-out document and the ones never owed to the tax service (`CANCELLED`, `ABORTED`).
 #[tokio::test]
 async fn n3_the_predicate_passes_over_the_ruled_out_document_and_nothing_else() {
     use prro::db::models::ids::OfflineSessionId;
@@ -473,40 +726,55 @@ async fn n3_the_predicate_passes_over_the_ruled_out_document_and_nothing_else() 
         .await
         .unwrap();
     let session = OfflineSessionId::from_bytes(session.try_into().unwrap());
+    let answer = || async { session_drain_completable(pool, session).await.unwrap() };
 
-    for state in [
-        "CANCELLED",
+    let blocking = [
         "REJECTED",
-        "ABORTED",
         RMR, // nobody ruled on it
+        "PREPARED",
+        "SIGNED",
+        "ENCRYPTED",
         "OFFLINE_LOCAL_ACK",
         "SENDING",
         "SENT",
+        "KVT1",
+        "KVT2",
         "ERROR_RETRYABLE",
-    ] {
-        set_document(pool, "offline-sell-3", &format!("state = '{state}'")).await;
-        assert_eq!(
-            session_drain_completable(pool, session).await.unwrap(),
-            None,
-            "{state}"
-        );
+    ];
+    let third = |state: &'static str| async move {
+        set_document(pool, "offline-sell-3", &format!("state = '{state}'")).await
+    };
+    for state in blocking {
+        third(state).await;
+        assert_eq!(answer().await, None, "{state}");
     }
-    set_document(pool, "offline-sell-3", "state = 'ACK'").await;
-    assert_eq!(
-        session_drain_completable(pool, session).await.unwrap(),
-        Some(DrainCompletable::RuledOut)
-    );
+    for state in ["ACK", "CANCELLED", "ABORTED"] {
+        third(state).await;
+        assert_eq!(answer().await, Some(DrainCompletable::RuledOut), "{state}");
+    }
     // The held document in manual reconciliation, not ruled on.
     set_document(pool, "offline-sell-2", "chain_superseded_at = NULL").await;
-    assert_eq!(
-        session_drain_completable(pool, session).await.unwrap(),
-        None
-    );
+    assert_eq!(answer().await, None);
+    // No ruled-out document.
     set_document(pool, "offline-sell-2", "state = 'ACK'").await;
-    assert_eq!(
-        session_drain_completable(pool, session).await.unwrap(),
-        Some(DrainCompletable::AllAcknowledged)
-    );
+    for state in blocking {
+        third(state).await;
+        assert_eq!(answer().await, None, "{state}");
+    }
+    for state in ["CANCELLED", "ABORTED"] {
+        third(state).await;
+        assert_eq!(answer().await, Some(DrainCompletable::NeverOwed), "{state}");
+    }
+    third("ACK").await;
+    assert_eq!(answer().await, Some(DrainCompletable::AllAcknowledged));
+    // Nothing accepted, nothing ruled out: the empty-session close's.
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'ABORTED' WHERE offline_session_id IS NOT NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(answer().await, None, "nothing of it was ever owed");
     assert_eq!(
         session_drain_completable(pool, OfflineSessionId::from_bytes([9u8; 16]))
             .await
@@ -514,4 +782,74 @@ async fn n3_the_predicate_passes_over_the_ruled_out_document_and_nothing_else() 
         None,
         "a session with no documents"
     );
+}
+
+/// N4. The shift's own Z in the cancelled tail: the ruling hands the shift to a person, and the drain
+/// does nothing for such a register — not completed, and above all the shift not closed without a
+/// Z the tax service has. As it was before.
+#[tokio::test]
+async fn n4_the_shifts_own_z_cancelled_leaves_the_shift_to_a_person() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z_the_sale_lost(&g).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+    assert_eq!(projection(pool).await.0, RMR, "escalated with the ruling");
+    stays_stuck(&g).await;
+    assert_eq!(projection(pool).await.0, RMR);
+}
+
+/// N5. The same, the process dead between the ruling's commit and the escalation of the shift it
+/// left without a Z (two transactions). The start leaves a `GOING_ONLINE` register to the drain,
+/// so the drain escalates it: the same end as N4, no shift closed, nothing sent.
+#[tokio::test]
+async fn n5_a_ruling_whose_shift_escalation_was_lost_does_not_close_the_shift() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    use prro::services::reconciliation::operator_completion::complete_operator_resolution;
+    let g = gateway(Seam::Closed).await;
+    sale_and_z_the_sale_lost(&g).await;
+    let_the_window_pass(g.app.db()).await;
+    let reservation: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation WHERE apply_state = 'PENDING_APPLY'",
+    )
+    .fetch_one(g.app.db())
+    .await
+    .unwrap();
+    let reservation = <[u8; 16]>::try_from(reservation).unwrap();
+    prro::db::tx::with_immediate(g.app.db(), move |tx| {
+        Box::pin(async move {
+            complete_operator_resolution(tx, reservation, OperatorResolution::NotAcceptedOffline)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .unwrap();
+    let g = g.restart().await;
+    let pool = g.app.db();
+    describe(&g, "after the restart").await;
+    assert_eq!(
+        projection(pool).await.0,
+        CLPD,
+        "the start left it to the drain"
+    );
+    stays_stuck(&g).await;
+    assert_eq!(projection(pool).await.0, RMR, "escalated by the drain");
+    let escalated = audit_rows(
+        pool,
+        "OFFLINE_DRAIN_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+    )
+    .await;
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+}
+
+/// A shift opened online, an offline sale and the shift's Z; the sale's send lost.
+async fn sale_and_z_the_sale_lost(g: &Gateway) {
+    g.tax.check_the_chain();
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(g, 10).await;
+    issue(g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    issue(g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+    link_back(g).await;
+    lost_send(g, 1).await;
 }

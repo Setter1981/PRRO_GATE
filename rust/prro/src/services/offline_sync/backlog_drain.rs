@@ -1242,27 +1242,49 @@ async fn drain_recording<'a>(
         // 2026-05-22 (closed in this Δ commit).
         //
         // Recovery predicate — `fiscal_documents::session_drain_completable`, the ONE answer to
-        // "nothing of this session is left to deliver": every document of it is `ACK`, or `ACK`
-        // but for the one(s) a person ruled out (`NotAcceptedOffline`). `REJECTED`, `CANCELLED`,
-        // `ABORTED` and a document in manual reconciliation nobody ruled on are deliberately NOT
-        // passed over. Two cases:
-        //   - every document `ACK` → the crash window above, only with the session `Draining`
+        // "nothing of this session is left to deliver": every document of it is `ACK`, ruled out
+        // by a person (`NotAcceptedOffline`) or never owed to the tax service (`CANCELLED` /
+        // `ABORTED`). `REJECTED` and a document in manual reconciliation nobody ruled on are
+        // deliberately NOT passed over. Two cases:
+        //   - no ruled-out document → the crash window above, only with the session `Draining`
         //     (Open + all-Ack is structural drift: the drain's Open→Draining transition commits
         //     before any document reaches Ack);
-        //   - a ruled-out document → a stopped drain that was ruled on with nothing behind the
-        //     held document (`FinalizeEntry::RuledOut`). The session may also be `Open` here: an
-        //     interrupted drain put it back, and the ruling does not move it — it takes its
-        //     Open→Draining edge first. Without this the register stayed GOING_ONLINE for good.
-        // Otherwise → existing empty-backlog skip path.
-        let finalize_entry = match (
-            session_state,
-            fiscal_documents::session_drain_completable(pool, session_id)
-                .await
-                .map_err(BootError::Database)?,
-        ) {
-            (OfflineSessionState::Draining, Some(DrainCompletable::AllAcknowledged)) => {
-                Some(FinalizeEntry::CrashRecovery)
-            }
+        //   - a ruled-out document → a stopped drain that was ruled on (`FinalizeEntry::RuledOut`),
+        //     the documents that stood behind the held one cancelled by the ruling. The session may
+        //     also be `Open` here: an interrupted drain put it back, and the ruling does not move
+        //     it — it takes its Open→Draining edge first. Without this the register stayed
+        //     GOING_ONLINE for good.
+        // Otherwise → the empty-session close or the existing empty-backlog skip path.
+        let completable = fiscal_documents::session_drain_completable(pool, session_id)
+            .await
+            .map_err(BootError::Database)?;
+        // A document passed over may be the anchor of a pending-drain shift: its own Z (or
+        // SHIFT_OPEN) `CANCELLED` / `ABORTED`. Such a shift is a person's, and whoever killed the
+        // anchor escalates it — in a transaction of its own, after the one that did. Were that
+        // second step lost (the start leaves a GOING_ONLINE register to the drain, so sweep SW-2
+        // does not run for it), the finalize below would close a shift whose Z the tax service
+        // does not have. So the step is run again here first; nothing is then finalized.
+        if matches!(
+            completable,
+            Some(DrainCompletable::NeverOwed | DrainCompletable::RuledOut)
+        ) && escalate_orphaned_pending_drain_shift(
+            pool,
+            fiscal_number,
+            &ns,
+            "orphaned_pending_drain_shift",
+            "OFFLINE_DRAIN_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+            "OFFLINE_DRAIN_ORPHANED_PENDING_DRAIN_SHIFT_NO_SHIFT",
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+        }
+        let finalize_entry = match (session_state, completable) {
+            (
+                OfflineSessionState::Draining,
+                Some(DrainCompletable::AllAcknowledged | DrainCompletable::NeverOwed),
+            ) => Some(FinalizeEntry::CrashRecovery),
             (_, Some(DrainCompletable::RuledOut)) => Some(FinalizeEntry::RuledOut),
             _ => None,
         };
@@ -1332,14 +1354,17 @@ async fn drain_recording<'a>(
             return Ok(recovery_summary);
         }
         // An offline session with NO documents at all (OPEN, or DRAINING
-        // with none): nothing of it reached anyone, so it is closed locally
+        // with none) — or none that was ever owed to the tax service, its
+        // BEGIN `ABORTED` at sign —: nothing of it reached anyone, so it is
+        // closed locally
         // and the register returns ONLINE (operator ruling 2026-12-12) —
         // before this, it was skipped on every tick and the register stayed
         // GOING_ONLINE for good, refusing every operation. The crash-recovery
         // finalize above never takes such a session (its predicate needs at
-        // least one document). The envelope re-checks "no documents" itself.
+        // least one accepted or ruled-out document). The envelope re-checks
+        // "no documents" itself.
         if empty_session_may_close(ns.shift_state)
-            && session_document_count(pool, session_id)
+            && session_owed_document_count(pool, session_id)
                 .await
                 .map_err(BootError::Database)?
                 == 0
@@ -4209,7 +4234,8 @@ enum FinalizeEntry {
     NormalEligible,
     /// MED-W12C3-01 crash-recovery entry: empty cohort + session in
     /// `Draining` + `session_drain_completable` proved all session
-    /// docs already in `Ack`.  Prior drain tick committed
+    /// docs already in `Ack` (but for ones never owed to the tax
+    /// service).  Prior drain tick committed
     /// `stage_finalize::run` Kvt2 → Ack durably but crashed before
     /// reaching `finalize_drain`.  This tick closes the session via
     /// the same 5-write envelope with distinct audit shape — and, when
@@ -4218,9 +4244,11 @@ enum FinalizeEntry {
     /// END step run first in that tick brought it to `Ack` (bd PRRO_GATE-y84).
     CrashRecovery,
     /// Empty cohort, and every document of the session is `Ack` but for the
-    /// one(s) a person ruled out (`NotAcceptedOffline`; `session_drain_completable`):
-    /// the stopped drain was ruled on and nothing stood behind the held
-    /// document. The same steps as [`Self::CrashRecovery`] (the END first, then
+    /// one(s) a person ruled out (`NotAcceptedOffline`; `session_drain_completable`)
+    /// and the ones never owed to the tax service (what stood behind the
+    /// ruled-out document, `CANCELLED` by the ruling; an `ABORTED` one): the
+    /// stopped drain was ruled on. The same steps as [`Self::CrashRecovery`]
+    /// (the END first — none if the session has no live BEGIN —, then
     /// the envelope) under the same event name, its own `entry_reason`. The
     /// ruling has already moved the shift when the ruled-out document was the
     /// shift's own: a Z → back to `OpenedLocalPendingDrain` (finalized to
@@ -4231,7 +4259,10 @@ enum FinalizeEntry {
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
     /// is minted before the first offline document — so nothing of it was
     /// signed, numbered, given an offline code or sent: for the tax service
-    /// it never existed. It is closed locally (`OPEN → DRAINING → CLOSED`,
+    /// it never existed. Nor did a session whose every document was
+    /// `ABORTED` before it was issued (its BEGIN, when the key failed at
+    /// the first offline document: a session with an `ABORTED` BEGIN issues
+    /// nothing more). It is closed locally (`OPEN → DRAINING → CLOSED`,
     /// `closed_at` stamped) and the node returns `GOING_ONLINE → ONLINE`,
     /// in one envelope that re-checks "no documents" itself. The shift is
     /// NOT touched and its state is not consulted by the envelope (the
@@ -4348,17 +4379,24 @@ async fn start_draining(
     Ok(())
 }
 
-/// How many `fiscal_documents` rows belong to offline session `session_id`
-/// (any state, any `fs_mode`) — `0` is the "empty session" fact
-/// [`FinalizeEntry::EmptySession`] stands on.
-async fn session_document_count<'e, E>(exec: E, session_id: OfflineSessionId) -> sqlx::Result<i64>
+/// How many `fiscal_documents` rows of offline session `session_id` (any
+/// `fs_mode`) are not of the never-owed kind (`CANCELLED` / `ABORTED`, see
+/// [`fiscal_documents::session_drain_completable`]) — `0` is the "empty
+/// session" fact [`FinalizeEntry::EmptySession`] stands on.
+async fn session_owed_document_count<'e, E>(
+    exec: E,
+    session_id: OfflineSessionId,
+) -> sqlx::Result<i64>
 where
     E: sqlx::SqliteExecutor<'e>,
 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE offline_session_id = ?")
-        .bind(crate::db::types::DbOfflineSessionId(session_id))
-        .fetch_one(exec)
-        .await
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents \
+         WHERE offline_session_id = ? AND state NOT IN ('CANCELLED', 'ABORTED')",
+    )
+    .bind(crate::db::types::DbOfflineSessionId(session_id))
+    .fetch_one(exec)
+    .await
 }
 
 /// Eligible-arm helper: atomic node-mode CAS + session CAS +
@@ -4512,7 +4550,7 @@ async fn commit_finalize_envelope_at(
             // other state fails the DRAINING → CLOSED CAS below and the
             // envelope rolls back.
             if empty_session {
-                let docs = session_document_count(&mut **tx, session_id).await?;
+                let docs = session_owed_document_count(&mut **tx, session_id).await?;
                 if docs != 0 {
                     return Err(anyhow::anyhow!(
                         "backlog_drain({fn_id}): empty-session close refused — session \
