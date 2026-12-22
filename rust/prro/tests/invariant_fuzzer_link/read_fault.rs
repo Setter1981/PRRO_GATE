@@ -303,7 +303,13 @@ pub fn caller_of() -> Result<&'static str, String> {
             (needles.iter()).all(|n| stack.iter().any(|f| f.contains(n)))
         })
         .map(|(_, name)| *name)
-        .ok_or_else(|| stack.join(" <- "))
+        .ok_or_else(|| {
+            let at: Vec<&str> = (trace.lines().map(str::trim))
+                .filter(|l| l.starts_with("at ") && !l.contains("/rustc/"))
+                .take(12)
+                .collect();
+            format!("{} / the frames: {}", stack.join(" <- "), at.join(" "))
+        })
 }
 
 /// `module::function` of a backtrace's `at <file>:<line>:<column>` line, if the file is one of the
@@ -312,7 +318,8 @@ pub fn caller_of() -> Result<&'static str, String> {
 fn production_function(line: &str) -> Option<String> {
     static FILES: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
     let at = line.trim().strip_prefix("at ")?.replace('\\', "/");
-    let (_, inside) = at.split_once("prro/src/")?;
+    // The printer shortens a path under the working directory (a test's: the crate's folder).
+    let (_, inside) = at.split_once("prro/src/").or(at.split_once("./src/"))?;
     let mut parts = inside.rsplitn(3, ':');
     let (_column, number, file) = (parts.next()?, parts.next()?, parts.next()?);
     let number: usize = number.parse().ok()?;
