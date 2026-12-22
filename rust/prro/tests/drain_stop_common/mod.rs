@@ -109,8 +109,7 @@ pub fn mac_of(xml: &[u8]) -> String {
 
 /// `sha256` of the content of a signed document.
 pub fn content_hash(signed: &[u8]) -> [u8; 32] {
-    let content =
-        prro_crypto::cms::signed_data::extract_econtent(signed).expect("an attached CMS");
+    let content = prro_crypto::cms::signed_data::extract_econtent(signed).expect("an attached CMS");
     sha2::Sha256::digest(&content).into()
 }
 

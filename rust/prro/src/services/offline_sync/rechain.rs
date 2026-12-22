@@ -105,7 +105,9 @@ pub enum RechainRefusal {
     DocumentInFlight { lnd: i64, state: String },
     #[error("a delivery of the register is not resolved (an active reservation)")]
     DeliveryUnresolved,
-    #[error("document {lnd} ({state}) stands behind the tail's first document and is not of the tail")]
+    #[error(
+        "document {lnd} ({state}) stands behind the tail's first document and is not of the tail"
+    )]
     UnexpectedDocument { lnd: i64, state: String },
     #[error("the bytes of document {lnd} have already left")]
     BytesHaveLeft { lnd: i64 },
@@ -344,7 +346,9 @@ pub async fn rechain_tail(
     let seed = node_state::get(pool, fiscal_number)
         .await?
         .ok_or_else(|| {
-            RechainError::Internal(anyhow::anyhow!("node_state row missing for {fiscal_number}"))
+            RechainError::Internal(anyhow::anyhow!(
+                "node_state row missing for {fiscal_number}"
+            ))
         })?
         .last_known_unsigned_xml_sha256;
     if seed != Some(old_tip) {
@@ -373,15 +377,8 @@ pub async fn rechain_tail(
     let mut previous_hash = new_previous_hash;
     let mut rebuilt: Vec<Rebuilt> = Vec::with_capacity(tail.len());
     for (row, ctx) in tail.iter().zip(signed_with) {
-        let document = rebuild_and_sign(
-            pool,
-            ctx,
-            fiscal_number,
-            &tax_number,
-            row,
-            previous_hash,
-        )
-        .await?;
+        let document =
+            rebuild_and_sign(pool, ctx, fiscal_number, &tax_number, row, previous_hash).await?;
         previous_hash = document.new_sha256;
         rebuilt.push(document);
     }
@@ -528,7 +525,8 @@ async fn rebuild_and_sign(
     previous_hash: [u8; 32],
 ) -> Result<Rebuilt, RechainError> {
     let lnd = row.lnd;
-    let differs = |detail: String| RechainError::Refused(RechainRefusal::InputsDiffer { lnd, detail });
+    let differs =
+        |detail: String| RechainError::Refused(RechainRefusal::InputsDiffer { lnd, detail });
     let old_sha256 = hash32(row.unsigned_xml_sha256.as_deref(), lnd, "own hash")?;
     let old_previous: Option<[u8; 32]> = match row.previous_hash.as_deref() {
         None => None,
@@ -617,6 +615,8 @@ fn signer_of<'k>(
         SignerSelectError::CashierNotRegistered => {
             "the cashier who signed it is not registered on the register"
         }
-        SignerSelectError::CashierKeyUnavailable => "the key of the cashier who signed it is not loaded",
+        SignerSelectError::CashierKeyUnavailable => {
+            "the key of the cashier who signed it is not loaded"
+        }
     })
 }

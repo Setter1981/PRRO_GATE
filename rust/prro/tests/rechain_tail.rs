@@ -298,7 +298,9 @@ async fn docs(pool: &SqlitePool) -> Vec<Doc> {
             lnd: r.get("lnd"),
             doc_type: r.get("doc_type"),
             state: r.get("state"),
-            previous: r.get::<Option<String>, _>("previous").filter(|h| !h.is_empty()),
+            previous: r
+                .get::<Option<String>, _>("previous")
+                .filter(|h| !h.is_empty()),
             own: r.get::<Option<String>, _>("own").filter(|h| !h.is_empty()),
             xml: r.get::<Option<Vec<u8>>, _>("xml").unwrap_or_default(),
             signed: r.get::<Option<Vec<u8>>, _>("signed").unwrap_or_default(),
@@ -396,15 +398,30 @@ async fn assert_rechained(pool: &SqlitePool, keys: &Keys, before: &[Doc], onto: 
     for (old, new) in before.iter().zip(&after) {
         let kind = &old.doc_type;
         assert_eq!((&old.id, old.lnd), (&new.id, new.lnd));
-        assert_eq!(new.previous.as_deref(), Some(previous.as_str()), "{kind}: the link");
+        assert_eq!(
+            new.previous.as_deref(),
+            Some(previous.as_str()),
+            "{kind}: the link"
+        );
         assert_eq!(mac_of(&new.xml), previous, "{kind}: the hash in <MAC>");
-        let own = hex_of(&<[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&new.xml)));
-        assert_eq!(new.own.as_deref(), Some(own.as_str()), "{kind}: its own hash");
-        assert_eq!(hex_of(&content_hash(&new.signed)), own, "{kind}: the signed file");
+        let own = hex_of(&<sha2::Sha256 as sha2::Digest>::digest(&new.xml));
+        assert_eq!(
+            new.own.as_deref(),
+            Some(own.as_str()),
+            "{kind}: its own hash"
+        );
+        assert_eq!(
+            hex_of(&content_hash(&new.signed)),
+            own,
+            "{kind}: the signed file"
+        );
         assert_ne!(new.own, old.own, "{kind}: re-chained");
         // Everything outside the hash inside `<MAC>` is byte for byte the printed document.
         let as_printed = replace_once(&new.xml, &previous, &mac_of(&old.xml));
-        assert!(as_printed == old.xml, "{kind}: only the hash inside <MAC> differs");
+        assert!(
+            as_printed == old.xml,
+            "{kind}: only the hash inside <MAC> differs"
+        );
         assert_eq!(
             keys.signer_of(&new.xml),
             keys.signer_of(&old.xml),
@@ -412,7 +429,11 @@ async fn assert_rechained(pool: &SqlitePool, keys: &Keys, before: &[Doc], onto: 
         );
         previous = own;
     }
-    assert_eq!(seed(pool).await, previous, "the seed is the last document's hash");
+    assert_eq!(
+        seed(pool).await,
+        previous,
+        "the seed is the last document's hash"
+    );
 }
 
 /// `xml` with its one occurrence of `from` (a hash in `<MAC>`) replaced by `to`.
@@ -433,7 +454,10 @@ async fn assert_audit_row(pool: &SqlitePool, before: &[Doc], onto: &str) {
     assert_eq!(row["cause"], "codes_request_confirmed_late");
     assert_eq!(row["new_previous_hash"], onto);
     assert_eq!(row["count"], before.len());
-    assert_eq!(row["old_tip"].as_str(), before.last().unwrap().own.as_deref());
+    assert_eq!(
+        row["old_tip"].as_str(),
+        before.last().unwrap().own.as_deref()
+    );
     let after = docs(pool).await;
     let recorded = row["documents"].as_array().unwrap();
     assert_eq!(recorded.len(), before.len());
@@ -578,7 +602,10 @@ async fn an_aborted_document_inside_the_tail_is_passed_over() {
     rechain(&g, &ambiguity).await.expect("re-chained");
 
     assert_rechained(pool, &keys, &before, &hex_of(&ambiguity.request_sha256)).await;
-    assert!(docs(pool).await.contains(&aborted), "the dead document is untouched");
+    assert!(
+        docs(pool).await.contains(&aborted),
+        "the dead document is untouched"
+    );
     assert_clean(pool).await;
 }
 
@@ -588,10 +615,16 @@ async fn refused_no_tail() {
     let (g, _) = recorded_gateway(Seam::Closed).await;
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
     let ambiguity = lose_a_code_request(&g).await;
-    assert_eq!(refused_unchanged(&g, &ambiguity).await, RechainRefusal::NoTail);
+    assert_eq!(
+        refused_unchanged(&g, &ambiguity).await,
+        RechainRefusal::NoTail
+    );
     // … and with an offline session that has no document yet.
     go_offline(&g, 20).await;
-    assert_eq!(refused_unchanged(&g, &ambiguity).await, RechainRefusal::NoTail);
+    assert_eq!(
+        refused_unchanged(&g, &ambiguity).await,
+        RechainRefusal::NoTail
+    );
 }
 
 #[tokio::test]
@@ -603,7 +636,10 @@ async fn refused_a_document_in_flight() {
         let last = tail(pool).await.pop().unwrap();
         execute(
             pool,
-            &format!("UPDATE fiscal_documents SET state = '{state}' WHERE lnd = {}", last.lnd),
+            &format!(
+                "UPDATE fiscal_documents SET state = '{state}' WHERE lnd = {}",
+                last.lnd
+            ),
         )
         .await;
         assert_eq!(
@@ -625,7 +661,10 @@ async fn refused_another_live_document_behind_the_first() {
         let second = tail(pool).await[1].clone();
         execute(
             pool,
-            &format!("UPDATE fiscal_documents SET state = '{state}' WHERE lnd = {}", second.lnd),
+            &format!(
+                "UPDATE fiscal_documents SET state = '{state}' WHERE lnd = {}",
+                second.lnd
+            ),
         )
         .await;
         assert_eq!(
@@ -954,7 +993,8 @@ async fn drain_as_before(g: &Gateway) {
     assert!(matches!(ran, ScheduledDrainOutcome::Ran(_)), "{ran:?}");
 }
 
-/// What a drain left: the documents' states, the register's mode, its sessions, how many sends.
+/// What a drain left: the documents' states, the register's mode, its sessions, how many sends,
+/// whether the lost request still waits for its check (an accepted document settles it too).
 async fn outcome(g: &Gateway) -> String {
     let pool = g.app.db();
     let states: Vec<(i64, String, String)> = docs(pool)
@@ -963,10 +1003,11 @@ async fn outcome(g: &Gateway) -> String {
         .map(|d| (d.lnd, d.doc_type, d.state))
         .collect();
     format!(
-        "{states:?} {} {:?} sends={}",
+        "{states:?} {} {:?} sends={} waits={}",
         node_mode(pool).await,
         session_states(pool).await,
-        g.tax.sends()
+        g.tax.sends(),
+        outstanding_ambiguity(pool, FN).await.unwrap().is_some()
     )
 }
 
@@ -1020,7 +1061,7 @@ async fn drains_as_before(tip: Tip) -> (Gateway, Vec<Doc>) {
     drain_as_before(&twin).await;
     let expected = outcome(&twin).await;
 
-    let (g, _, ambiguity, before) = ready_to_drain(tip).await;
+    let (g, _, _, before) = ready_to_drain(tip).await;
     let pool = g.app.db();
     let asked = g.tax.last_chks();
     supervisor_drain(&g).await;
@@ -1029,14 +1070,6 @@ async fn drains_as_before(tip: Tip) -> (Gateway, Vec<Doc>) {
     assert_eq!(audit_rows(pool, SKIPPED).await, [], "{tip:?}");
     assert_eq!(audit_rows(pool, CLEARED).await, [], "{tip:?}");
     assert_eq!(witnesses(pool).await, [], "{tip:?}");
-    assert_eq!(
-        outstanding_ambiguity(pool, FN)
-            .await
-            .unwrap()
-            .map(|a| a.request_sha256),
-        Some(ambiguity.request_sha256),
-        "{tip:?}: still unsettled"
-    );
     let after = docs(pool).await;
     for old in &before {
         let new = after.iter().find(|d| d.id == old.id).unwrap();
