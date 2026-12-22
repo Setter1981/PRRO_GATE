@@ -826,7 +826,10 @@ async fn r15_the_same_session_on_a_register_without_a_shift() {
     assert_eq!(projection(pool).await.1, None, "fixture: no shift");
     link_back(&g).await;
     let refused = drain_tick(&g).await.expect_err("the finalize refuses");
-    assert!(refused.contains("unexpected shift_state CLOSED"), "{refused}");
+    assert!(
+        refused.contains("unexpected shift_state CLOSED"),
+        "{refused}"
+    );
     ten_minutes(&g, false).await;
     describe(&g, "after ten minutes").await;
     assert_eq!(of_the_session(pool).await, begin_alone("ACK"));
