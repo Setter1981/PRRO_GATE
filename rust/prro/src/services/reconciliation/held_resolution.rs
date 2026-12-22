@@ -132,8 +132,9 @@
 //! `lastChk` shows the END → accepted with the tax service's id; `lastChk` shows the document
 //! before it (the last of the backlog) → the same bytes are sent again — the seed check, the cap,
 //! the gap and the never-left rule as above; anything else → the hold stays, a verdict for a person
-//! marked as over a drain hold ([`HELD_NEEDS_A_PERSON_EVENT`]). After the acceptance — this
-//! resolver's, «Передати ще раз»'s or a person's `Accepted` — the END rests `SENT` and the register
+//! (never an answer that cannot be read) marked as over a drain hold
+//! ([`HELD_NEEDS_A_PERSON_EVENT`]). After the acceptance — this resolver's, «Передати ще раз»'s or
+//! a person's `Accepted` — the END rests `SENT` and the register
 //! goes `STOP_MODE → GOING_ONLINE`; the drain's next tick finalizes over the issued END (its
 //! crash-recovery path: session `CLOSED`, the shifts moved, node `ONLINE`), and the online
 //! convergence takes the END to `ACK`. A person's `NotAccepted` of such an END is refused
@@ -142,8 +143,11 @@
 //!
 //! ## While the tax service cannot be asked (bd `PRRO_GATE-e69` step 3)
 //!
-//! The register sells offline while the tax service cannot be asked; once it answers, today's
-//! rules apply unchanged. A pass whose `lastChk` could not be asked (a transport-level no-answer)
+//! The register sells offline while the tax service cannot be asked; once it answers something
+//! that can be read, today's rules apply unchanged. An answer that says nothing about what the tax
+//! service holds ([`says_nothing`]: an error status of the call, `-3` / `-4`, a body that does not
+//! decode, a check that cannot be opened) is no answer: it neither stops the register nor marks
+//! the hold for a person. A pass whose `lastChk` could not be asked, or answered so,
 //! does nothing by itself and spends no attempt: it REPORTS it
 //! ([`HeldResolution::last_chk_not_asked`]), and the supervisor's held-probe tick interrupts the
 //! drain stopped over its hold (`offline_sync::drain_interrupt::interrupt`: `STOP_MODE →
@@ -232,7 +236,9 @@ use crate::db::repositories::fiscal_documents;
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
 use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::write_path::error_routing::RetryClass;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
+use crate::transports::dps::dto::CheckAck;
 
 /// How often the supervisor asks about a resting hold. Hardcoded (the D6 no-knob precedent). With
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
@@ -430,7 +436,7 @@ pub enum KeepReason {
     Predecessor { actual_id: String },
     /// The latest check is neither the held document nor its predecessor.
     Foreign { actual_id: String },
-    /// The latest check's content cannot be read (not an attached CMS).
+    /// The latest check's content cannot be read (not an attached CMS): nothing learnt.
     Unreadable { actual_id: String },
     /// Ours by content, but with no id — there is no server fiscal number to stamp.
     NoFiscalId,
@@ -441,7 +447,8 @@ pub enum KeepReason {
     /// FIRST ([`HeldPredecessor::Nothing`]): for it "nothing" is the predecessor — not taken, or
     /// the tax service lags.
     NoChecksBeforeFirst,
-    /// The probe failed (transport, decode, an unexpected error such as `-4`): nothing learnt.
+    /// The probe got no check: no answer, an answer that does not decode, an error. Whether that
+    /// says nothing or is an answer about the register is `says_nothing`'s to tell.
     Indeterminate { reason: String },
     /// E1a: the latest check was the predecessor; the resend got no answer.
     ResendUnanswered { detail: String },
@@ -497,6 +504,36 @@ pub(crate) async fn held_predecessor(
     Ok(HeldPredecessor::Nothing)
 }
 
+/// The XML inside a check's signed data, or `None` when it cannot be opened (not an attached CMS).
+fn content_of(data_sign: &[u8]) -> Option<Vec<u8>> {
+    prro_crypto::cms::signed_data::extract_econtent(data_sign).ok()
+}
+
+/// "AN ANSWER THAT SAYS NOTHING" about what the tax service holds — for a pass the same as no
+/// answer at all ([`HeldResolution::last_chk_not_asked`]):
+///
+///   * no answer, or a body that does not decode;
+///   * an error that settles nothing: an error status of the call (the server in front of the
+///     service refused it), and the service's own `-3` / `-4` — it could not answer the question.
+///     The class is the write path's own (`RetryClass::TransientRetry`), not a second list here;
+///   * a latest check whose signed data cannot be opened.
+///
+/// Everything else is an answer: a check that opens, "no document of this register"
+/// ([`ProbeOutcome::holds_no_document`]), and a code that speaks about the register or the request.
+fn says_nothing(probe: &ProbeOutcome) -> bool {
+    match probe {
+        ProbeOutcome::TransportRetry { .. } | ProbeOutcome::DecodeEscalate { .. } => true,
+        ProbeOutcome::Unexpected { class, .. } => *class == RetryClass::TransientRetry,
+        ProbeOutcome::NotFound => false,
+        ProbeOutcome::Match {
+            ack: CheckAck { data_sign, .. },
+        }
+        | ProbeOutcome::Mismatch { data_sign, .. } => {
+            !probe.holds_no_document() && content_of(data_sign).is_none()
+        }
+    }
+}
+
 /// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
 /// `predecessor` what stands before it in the register's own chain.
 pub fn decide(
@@ -525,13 +562,13 @@ pub fn decide(
                 reason: reason.clone(),
             })
         }
-        ProbeOutcome::Unexpected { dps_error } => {
+        ProbeOutcome::Unexpected { dps_error, .. } => {
             return Decision::Keep(KeepReason::Indeterminate {
                 reason: dps_error.clone(),
             })
         }
     };
-    let Ok(content) = prro_crypto::cms::signed_data::extract_econtent(data_sign) else {
+    let Some(content) = content_of(data_sign) else {
         return Decision::Keep(KeepReason::Unreadable {
             actual_id: id.to_string(),
         });
@@ -583,9 +620,11 @@ pub struct HeldResolution {
     pub wire_attempts: i64,
     /// E1a: the verdict of the hold's latest `HELD_RESEND_RESULT`, if it was ever resent.
     pub last_resend_verdict: Option<String>,
-    /// bd `PRRO_GATE-e69` step 3: the pass's `lastChk` could not be asked (a transport-level
-    /// no-answer). Reported only — the supervisor's held-probe tick interrupts a drain stopped
-    /// over its hold on it (`offline_sync::drain_interrupt`); the pass itself does not.
+    /// bd `PRRO_GATE-e69` step 3: the pass learnt nothing from its `lastChk`. Wider than its name:
+    /// it could not be asked, or its answer says nothing about what the tax service holds
+    /// ([`says_nothing`] — an answer that cannot be read is treated as no answer). Reported only —
+    /// the supervisor's held-probe tick interrupts a drain stopped over its hold on it
+    /// (`offline_sync::drain_interrupt`); the pass itself does not.
     pub last_chk_not_asked: bool,
 }
 
@@ -604,11 +643,12 @@ pub async fn resolve_held_for_fn(
     else {
         return Ok(None);
     };
-    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked — reported, nothing else (the
-    // supervisor decides about the mode). It answered and the drain is interrupted over this
-    // hold — the classic stop first, in its own short transaction, then the logic below exactly
-    // as it is: a register the tax service does not heal stays stopped, as before.
-    let last_chk_not_asked = matches!(probe, ProbeOutcome::TransportRetry { .. });
+    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked, or its answer says nothing —
+    // reported, nothing else (the supervisor decides about the mode). It answered and the drain is
+    // interrupted over this hold — the classic stop first, in its own short transaction, then the
+    // logic below exactly as it is: a register the tax service does not heal stays stopped, as
+    // before.
+    let last_chk_not_asked = says_nothing(&probe);
     if !last_chk_not_asked {
         crate::services::offline_sync::drain_interrupt::restore_stop(
             pool,
@@ -779,21 +819,21 @@ async fn resolve_observed(
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
 /// over a hold of the delivery (a drain hold, the session's held END) that ended in a verdict for a
 /// person: the tax service's latest check is neither the held document nor its predecessor (a
-/// foreign tip), it holds no document at all of a register with history, or its answer cannot be
-/// read (bd
-/// `PRRO_GATE-e69` step 3, review round R1). A definite refusal of a resend is already recorded
+/// foreign tip), or it holds no document at all of a register with history (bd
+/// `PRRO_GATE-e69` step 3, review round R1). An answer that cannot be read is no verdict and marks
+/// nothing; a mark written before that rule stays. A definite refusal of a resend is already recorded
 /// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
 /// by [`hold_needs_a_person`].
 pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
 
-/// The reasons a pass keeps a hold for a PERSON (review round R1): a foreign tip, an unreadable
-/// answer, "no document" about a register with history — and the same shown by the `lastChk` asked
-/// after a resend refused as a copy. Not "the attempts are spent" (nothing was refused), not a
-/// lagging or missing answer. (The real service's "no document" is an empty OK, which was marked as
-/// unreadable before it had a name; it stays marked.)
+/// The reasons a pass keeps a hold for a PERSON (review round R1): what the tax service SAID — a
+/// foreign tip, "no document" about a register with history — and the same shown by the `lastChk`
+/// asked after a resend refused as a copy. Not "the attempts are spent" (nothing was refused), not
+/// a lagging or missing answer, not one that cannot be read ([`says_nothing`]): the mark ends the
+/// interrupts of this hold for good, and nothing was learnt.
 fn needs_a_person(reason: &KeepReason) -> bool {
     match reason {
-        KeepReason::Foreign { .. } | KeepReason::Unreadable { .. } | KeepReason::NoChecks => true,
+        KeepReason::Foreign { .. } | KeepReason::NoChecks => true,
         KeepReason::DuplicateNotShown { after } => needs_a_person(after),
         _ => false,
     }

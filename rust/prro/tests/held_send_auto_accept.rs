@@ -42,6 +42,7 @@ use prro::services::reconciliation::held_resolution::{
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+use prro::services::write_path::error_routing::RetryClass;
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_send::{resend_verdict, ResendVerdict};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -4206,7 +4207,7 @@ async fn g7_the_first_document_held_in_the_drain_is_sent_again_and_the_drain_goe
 }
 
 /// G8 — a drain hold WITH a predecessor, and the tax service says it holds nothing: kept, and
-/// marked for a person once (`HELD_NEEDS_A_PERSON`) — as an answer that cannot be read was.
+/// marked for a person once (`HELD_NEEDS_A_PERSON`).
 #[tokio::test]
 async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
     for (shape, nothing) in no_document_answers() {
@@ -4393,6 +4394,7 @@ fn decide_table() {
         (
             ProbeOutcome::Unexpected {
                 dps_error: "-4".into(),
+                class: RetryClass::TransientRetry,
             },
             Decision::Keep(KeepReason::Indeterminate {
                 reason: "-4".into(),

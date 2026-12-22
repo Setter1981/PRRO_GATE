@@ -652,7 +652,7 @@ pub async fn release_after_ruling(
             let refusal = ReleaseRefused::TaxServiceUnavailable { reason };
             return refuse(pool, fiscal_number, requested_by, refusal).await;
         }
-        ProbeOutcome::Unexpected { dps_error } => {
+        ProbeOutcome::Unexpected { dps_error, .. } => {
             let refusal = ReleaseRefused::TaxServiceUnavailable { reason: dps_error };
             return refuse(pool, fiscal_number, requested_by, refusal).await;
         }

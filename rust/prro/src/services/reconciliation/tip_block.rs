@@ -309,7 +309,7 @@ pub async fn recheck_as(
         ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
             return Ok(Recheck::Unavailable { reason });
         }
-        ProbeOutcome::Unexpected { dps_error } => {
+        ProbeOutcome::Unexpected { dps_error, .. } => {
             return Ok(Recheck::Unavailable { reason: dps_error });
         }
     };
