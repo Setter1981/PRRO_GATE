@@ -1389,9 +1389,9 @@ async fn drain_recording<'a>(
             // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
             // that predicate. Closing over an END the tax service does not have would leave its
             // offline session open there. So the normal tick's END step runs first (it decides
-            // whether the session gets an END — none without a current shift —, mints it if
-            // absent, adopts it by its request id if not: signs and sends it if PREPARED /
-            // SIGNED, any other state the stop), and the session is finalized only if there is
+            // whether the session gets an END — without a current shift only over a live BEGIN
+            // on a `CLOSED` projection —, mints it if absent, adopts it by its request id if
+            // not: signs and sends it if PREPARED / SIGNED, any other state the stop), and the session is finalized only if there is
             // then no END or it is ACK — else PARTIAL, as the normal tick's finalize, and the
             // session stays DRAINING. It runs:
             //   * for an END minted and not ISSUED (no server fiscal number: not signed, not
@@ -3618,7 +3618,8 @@ async fn escalate_drain_to_manual(
 ///     absent → mint (STEP A).
 ///   - **STEP A** — direct `insert_prepared_tx` (NOT `stage_acquire`, which
 ///     rejects under `GoingOnline`): `fs_mode='OFFLINE'`, `doc_type=END`,
-///     bound to the ClosingLocalPendingDrain/Opened shift, `lnd=next` (highest
+///     bound to the register's current shift (to none, when the session's BEGIN
+///     was issued on a register that has none), `lnd=next` (highest
 ///     ⇒ drains last).  D2: no `server_fiscal_no`, no online seed.
 ///   - **STEP B** — `stage_sign::run` (the boundary-END forced offline-code
 ///     path stamps the pool code + `<MAC ID>` even under GoingOnline/Draining).
@@ -3645,16 +3646,21 @@ async fn ensure_and_drain_session_end(
 ) -> Result<(), BootError> {
     // The END is bound to the register's CURRENT shift — the newest one — never to a detached
     // shift of the same session (design "a new shift during a long outage", slice 3; pinned by
-    // `tests/shift_detached_drain.rs`).
+    // `tests/shift_detached_drain.rs`); to no shift, when the register has none (below).
     let shift_id = match ns.current_shift_id {
-        Some(s) => s,
-        // No shift bound → this is NOT a B10-eligible offline session: the
-        // boundary docs are shift-scoped (a real offline session is always
-        // opened within a shift — boot→SHIFT_OPEN→go_offline→sells).  A
-        // shiftless session at finalize is a synthetic / pre-B10 drain shape;
-        // SKIP the END (do NOT wedge the finalize) — proceed to close normally.
-        // Fail-closing here would strand any such session forever with no
-        // operator remedy.
+        Some(s) => Some(s),
+        // No shift at all, and the session's BEGIN is live: it was issued between shifts, for a
+        // shift opening that was then refused (or the process died between the two) — on a new
+        // register, or after an online opening the tax service refused. The tax service knows
+        // the session by that BEGIN, so it is owed the END: bound to no shift, as the BEGIN is.
+        None if ns.shift_state == ShiftState::Closed
+            && session_begin_is_live(pool, fiscal_number, session_id).await? =>
+        {
+            None
+        }
+        // Any other session without a shift gets no END: with no live BEGIN the tax service
+        // never learned of it, and a projection that names an active shift but not which one is
+        // no state the write path leaves.
         None => return Ok(()),
     };
 
@@ -3853,7 +3859,7 @@ async fn mint_session_end_prepared(
         pool,
         fiscal_number,
         session_id,
-        shift_id,
+        Some(shift_id),
         chrono::Utc::now(),
     )
     .await
@@ -3865,7 +3871,7 @@ async fn mint_session_end_prepared_at(
     pool: &SqlitePool,
     fiscal_number: &str,
     session_id: OfflineSessionId,
-    shift_id: ShiftId,
+    shift_id: Option<ShiftId>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<crate::db::models::ids::RequestId, BootError> {
     use crate::db::models::enums::DocType;
@@ -3953,7 +3959,7 @@ async fn mint_session_end_prepared_at(
                 document_id: DocumentId::new(),
                 request_id,
                 fiscal_number: fiscal_number_owned.clone(),
-                shift_id: Some(shift_id),
+                shift_id,
                 offline_session_id: None,
                 lnd,
                 doc_type: DocType::OfflineSessionEnd,
