@@ -95,6 +95,8 @@ pub struct TaxService {
     says_no_document: AtomicBool,
     dies_in_send: Mutex<Option<(usize, bool)>>,
     last_chk_down_from: Mutex<Option<usize>>,
+    holds_session: AtomicBool,
+    tells_the_session: AtomicBool,
 }
 
 impl TaxService {
@@ -122,7 +124,19 @@ impl TaxService {
             says_no_document: AtomicBool::new(false),
             dies_in_send: Mutex::new(None),
             last_chk_down_from: Mutex::new(None),
+            holds_session: AtomicBool::new(false),
+            tells_the_session: AtomicBool::new(false),
         })
+    }
+    /// `statusRro` answers as the real service does: the register is NOT online while the tax
+    /// service holds its offline session — from the session's BEGIN it took to the END it took
+    /// (without this — always online).
+    pub fn tell_the_session(&self) {
+        self.tells_the_session.store(true, Ordering::SeqCst);
+    }
+    /// It holds an offline session of the register: a BEGIN taken, its END not.
+    pub fn holds_an_offline_session(&self) -> bool {
+        self.holds_session.load(Ordering::SeqCst)
     }
     /// While it holds no document of the register, `lastChk` says so as the real service does: an
     /// OK with neither an id nor a content (without this — "cannot be reached").
@@ -201,6 +215,14 @@ impl TaxService {
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(sign.to_vec());
+        // What it reads in the document itself: a session's BEGIN opens it, its END closes it.
+        let content = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
+        let xml = String::from_utf8_lossy(&content);
+        if xml.contains(r#"<C T="109">"#) {
+            self.holds_session.store(true, Ordering::SeqCst);
+        } else if xml.contains(r#"<C T="110">"#) {
+            self.holds_session.store(false, Ordering::SeqCst);
+        }
     }
     pub fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
@@ -399,7 +421,8 @@ impl DpsChannel for TaxService {
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         Ok(StatusSnapshot {
             open_shift: true,
-            online: true,
+            online: !(self.tells_the_session.load(Ordering::SeqCst)
+                && self.holds_an_offline_session()),
             last_signer: "stub".into(),
         })
     }
