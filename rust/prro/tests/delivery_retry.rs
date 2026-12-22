@@ -605,6 +605,9 @@ async fn t1_an_online_held_document_is_refused() {
     );
 }
 
+/// The name is historical (a rename is a removal for the test inventory): since the held session END
+/// became a hold like any other (2026-12-22) a held END is taken by «Передати ще раз», not refused.
+///
 /// T1 — the session's END held (its answer lost): an online issuance, and still taken — by the
 /// resolver's own definition of it (the whole of it: `held_session_end.rs`). Refused, changing
 /// nothing, only when its stop put the shift in manual reconciliation: such an END waits for its

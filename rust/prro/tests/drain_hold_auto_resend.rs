@@ -761,6 +761,9 @@ async fn a_restored_drain_hold_is_refused_as_before() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
 }
 
+/// The name is historical (a rename is a removal for the test inventory): since the held session END
+/// became a hold like any other (2026-12-22) a held END is the resolver's, not the operator's.
+///
 /// Case 8b. The session's END held (its answer lost): not a drain hold — an ONLINE issuance (no
 /// offline number, no session) — and no longer left to the operator: the resolver takes it by its
 /// own definition (`held_resolution::is_held_session_end`) and sends it again. The whole of it:

@@ -301,16 +301,17 @@ fn drain_carriers(n_docs: usize) -> DrainCarriers {
     }
 }
 
-/// Like `drain_carriers` but the LAST send (the session-END) FAILS with a transport error.
+/// Like `drain_carriers` but the LAST send (the session-END) FAILS with a definite refusal.
 /// Exercises the B2 re-audit escalation: a stuck session-END → RequiresManualReconciliation,
 /// NOT the old silent `_ => Ok(false)` that spun the drain forever (session Draining, no RMR/STOP).
 fn drain_carriers_end_send_fails(n_docs: usize) -> DrainCarriers {
     let mut sends: Vec<Result<CheckAck, DpsError>> = (0..n_docs.saturating_sub(1))
         .map(|i| Ok(ack(&format!("DPS-DRAIN-{i}"))))
         .collect();
-    sends.push(Err(DpsError::Transport(
-        "net drop on session-END send".into(),
-    )));
+    sends.push(Err(DpsError::Server {
+        code: -5,
+        message: "stub: refused".into(),
+    }));
     let lasts: Vec<_> = (0..n_docs)
         .map(|i| {
             Ok(CheckAck {
