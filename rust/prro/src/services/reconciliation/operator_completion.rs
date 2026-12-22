@@ -40,7 +40,7 @@
 //! paragraph used to cite are gone from `CompletionError` — corrected under bd PRRO_GATE-k3y.)
 
 use super::held_resolution::{is_held_session_end, resolution_severity};
-use crate::db::models::enums::{DocType, ShiftState};
+use crate::db::models::enums::{DocType, Severity, ShiftState};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
