@@ -43,9 +43,9 @@
 //!    service never took the request, `-12` if it finishes processing it in between, exactly as
 //!    before this step. An OFFLINE document does not ask.
 //! 10. While offline documents chained past the request are undelivered none of the above settles it
-//!    (the seed has moved, the backlog refuses): the DRAIN does, before it sends the first of them —
-//!    the request is the tax service's tip → the tail is re-chained onto it and the ambiguity settled
-//!    in one transaction (`backlog_drain`, `rechain`).
+//!     (the seed has moved, the backlog refuses): the DRAIN does, before it sends the first of them —
+//!     the request is the tax service's tip → the tail is re-chained onto it and the ambiguity
+//!     settled in one transaction (`backlog_drain`, `rechain`).
 //!
 //! A seed that already IS the request's hash when the clear reads it (an operator's reseed to the tip
 //! the tax service named) settles the ambiguity without a question
