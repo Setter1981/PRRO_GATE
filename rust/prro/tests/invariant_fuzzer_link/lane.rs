@@ -44,10 +44,10 @@
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
 //! the lane's findings, each masked under the narrowest condition that holds where it was seen
-//! (so the same defect elsewhere is still caught): FINDING-6 (an online document's hold whose three
-//! resends were lost stays stopped: «Передати ще раз» is for drain holds only), FINDING-7 (an older shift's unconfirmed Z sends the open shift to
-//! manual reconciliation). The masked findings are counted and printed at the end of each test with
-//! the reach counters and the settle's distribution.
+//! (so the same defect elsewhere is still caught): FINDING-7 (an older shift's unconfirmed Z sends
+//! the open shift to manual reconciliation; FINDING-1 … FINDING-6 are fixed). The masked findings
+//! are counted and printed at the end of each test with the reach counters and the settle's
+//! distribution.
 //!
 //! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
 //! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`;
@@ -379,22 +379,6 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P4: a refusal while it rests; P5: after 8 rounds of Up the lane gives the \
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
-    },
-    Gap {
-        id: "FINDING-6",
-        decision: "none — a defect: an ONLINE document's hold whose resolver resends are spent \
-                   (3, their answers lost) and that the tax service does not hold stays stopped \
-                   for a person; the resolver then only asks lastChk, and G3's action «Передати \
-                   ще раз» refuses it (DELIVERY_RETRY_NOT_A_DRAIN_HOLD: it is for an offline \
-                   drain hold only — services/reconciliation/delivery_retry.rs), though \
-                   held_resolution.rs's docs name it as the way on after the cap",
-        condition: "at the end of the settle the register is STOP_MODE over an unresolved \
-                    reservation of an ONLINE-origin sale / return / service cash / cash advance \
-                    whose sends the link delivered or lost number 3 or more, and the tax \
-                    service does not hold it",
-        admitted: "P5 for that register (the settle stops after G4's wait: nothing in \
-                   production resolves it)",
-        still_demanded: "P1, P2, P3, P6; P5 for every other register",
     },
     // Hides the open shift sent to manual reconciliation over an older shift's Z; removed by the
     // fix (the reproduction: `a_flapping_link_over_an_old_z_leaves_the_open_shift_alone`).
@@ -730,7 +714,7 @@ pub struct Case {
     pub settle_rounds: usize,
     /// Registers a FINDING row masks P5 / P2's end for.
     masked_regs: HashSet<usize>,
-    /// Registers FINDING-6 / FINDING-7 left stopped.
+    /// Registers FINDING-7 left stopped.
     stopped_regs: HashSet<usize>,
     /// The "read answers" lane's part of the case (`None`: this lane's own case).
     pub reads: Option<Reads>,
@@ -1579,14 +1563,12 @@ impl Case {
             if not_working.is_empty() {
                 break;
             }
-            // FINDING-6 / FINDING-7: states nothing in production leaves; the settle stops for
-            // them (after G4_WAIT rounds of Up, so a register that heals by itself has).
+            // FINDING-7: a state nothing in production leaves; the settle stops for it (after
+            // G4_WAIT rounds of Up, so a register that heals by itself has).
             if rounds >= G4_WAIT {
                 let mut masked: Vec<(usize, &'static str)> = Vec::new();
                 for (reg, _) in &not_working {
-                    if self.finding_6(*reg).await {
-                        masked.push((*reg, "FINDING-6"));
-                    } else if self.finding_7(*reg).await {
+                    if self.finding_7(*reg).await {
                         masked.push((*reg, "FINDING-7"));
                     } else if let Some(finding) = self.reads_explains(*reg) {
                         masked.push((*reg, finding));
@@ -1704,27 +1686,6 @@ impl Case {
         .fetch_one(self.lane.db())
         .await
         .unwrap()
-    }
-
-    /// FINDING-6's exact condition for register `reg` now.
-    async fn finding_6(&self, reg: usize) -> bool {
-        let pool = self.lane.db();
-        let fn_id = self.lane.registers[reg].fn_id.as_str();
-        if gateway::node_mode(pool, fn_id).await != "STOP_MODE" {
-            return false;
-        }
-        let gaps = self.gaps(reg).await;
-        let Some(h) = &gaps.hold else {
-            return false;
-        };
-        let at_server = self
-            .lane
-            .link
-            .peer(fn_id)
-            .wire_issues()
-            .iter()
-            .any(|w| w.document_id.as_deref() == Some(h.document_id.as_str()));
-        gaps.g1 && gaps.g3 && !at_server
     }
 
     /// G4's settle action: the operator's ruling that matches the truth the link knows.
