@@ -16,6 +16,14 @@ use prro::operator_actions::{self, run_command, ActionReport, ActionRequest, Ent
 use prro::services::reconciliation::delivery_retry::{
     OPERATOR_DELIVERY_RETRY_EVENT, RETRY_ACCEPTED_EVENT, RETRY_REFUSED_EVENT,
 };
+use prro::services::time_budget::SystemClock;
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    scripted_observation, CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo,
+    StatusSnapshot,
+};
+use prro::transports::dps::error::DpsError;
+use prro::transports::dps::raw_reply::RawSendObservation;
 use sqlx::SqlitePool;
 
 /// One press of «Передати ще раз» through the service's runner, as the control channel runs it
@@ -569,6 +577,29 @@ async fn t1_a_register_with_nothing_held_is_refused() {
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
 }
 
+/// T1 — the register at work OFFLINE (its session still `OPEN`, a sale issued in it): nothing is
+/// being delivered yet. Since an `OPEN` session may be a drain hold's (after an interrupted drain,
+/// `held_resolution::DRAIN_HOLD_SESSION_STATES`), its state alone no longer refuses: the operator
+/// is told that no document is held. (The name is from before that; a test is not renamed.)
+#[tokio::test]
+async fn t1_a_register_working_offline_is_refused_naming_its_session() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
+    assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
+    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains("no document of the register is held for a ruling"),
+        "{row}"
+    );
+}
+
 /// T1 — an ONLINE held document (a lost answer of an online sale): no offline session is being
 /// delivered.
 #[tokio::test]
@@ -769,6 +800,114 @@ async fn a_not_accepted_ruling_waits_out_the_window_of_an_operator_resend() {
     let message = format!("{refused:?}");
     assert!(message.contains("still inside its window"), "{message}");
     assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING");
+}
+
+/// The stub tax service on whose wire the process dies: a send leaves (`left` says so) and its
+/// call never returns; every other question is answered by the stub.
+struct DiesInTheSend<'a> {
+    tax: &'a TaxService,
+    left: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl DpsChannel for DiesInTheSend<'_> {
+    async fn send_chk(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.left.notify_one();
+        std::future::pending().await
+    }
+    async fn send_chk_observed(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        scripted_observation(self.send_chk(envelope).await)
+    }
+    async fn last_chk(&self, sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.tax.last_chk(sign).await
+    }
+    async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.tax.ping(envelope).await
+    }
+    async fn status_rro(&self, sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.tax.status_rro(sign).await
+    }
+    async fn info_rro(&self, sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.tax.info_rro(sign).await
+    }
+    async fn ask_offline_codes(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> Result<OfflineCodesResponse, DpsError> {
+        self.tax.ask_offline_codes(envelope).await
+    }
+}
+
+/// The process dies between the operator's re-send and its result: the second send's trace row and
+/// the intent row are there, the `OPERATOR_DELIVERY_RETRY` row (written only with the result) is
+/// not. The hold is a definite refusal's, not a transient one. The tax service may still be taking
+/// that send, so a "not accepted offline" ruling inside its window is refused and changes nothing
+/// (with it the sale would be written off and the later ones cancelled while the tax service
+/// registers it); after the window the ruling passes.
+#[tokio::test]
+async fn a_not_accepted_ruling_waits_out_the_window_of_a_resend_the_process_died_in() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    stopped_online_shift(&g, -5).await;
+    let_the_window_pass(pool).await;
+
+    // The real door, its future dropped inside the wire call.
+    let wire = DiesInTheSend {
+        tax: &g.tax,
+        left: tokio::sync::Notify::new(),
+    };
+    let sign = fn_sign();
+    tokio::select! {
+        done = prro::admin::retry_delivery_by(pool, &wire, &sign, FN, None, &SystemClock) => {
+            panic!("fixture: the re-send must not return: {done:?}")
+        }
+        () = wire.left.notified() => {}
+    }
+    assert_eq!(wire_attempts(pool, "offline-sell-2").await, 2, "fixture");
+    assert_eq!(rows(pool, "HELD_RESEND_INTENT").await.len(), 1, "fixture");
+    assert!(rows(pool, "HELD_RESEND_RESULT").await.is_empty(), "fixture");
+    assert!(
+        rows(pool, OPERATOR_DELIVERY_RETRY_EVENT).await.is_empty(),
+        "fixture: the death left no mark of the operator's re-send"
+    );
+    let (rid, class): (Vec<u8>, Option<String>) = sqlx::query_as(
+        "SELECT reservation_id, routing_class FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(class.as_deref(), Some("TerminalReject"), "fixture");
+    let rid: [u8; 16] = rid.try_into().unwrap();
+
+    let before = ledger(pool).await;
+    let refused = prro::admin::resolve_operator_pending(
+        pool,
+        FN,
+        rid,
+        OperatorResolution::NotAcceptedOffline,
+    )
+    .await;
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("still inside its window (attempt 2, open=true)"),
+        "{message}"
+    );
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert!(rows(pool, "OPERATOR_COMPLETION").await.is_empty());
+
+    let_the_window_pass(pool).await;
+    prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAcceptedOffline)
+        .await
+        .expect("allowed once the window has passed, the row still open");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, RMR);
+    assert_eq!(doc_state(pool, "offline-sell-3").await, "CANCELLED");
 }
 
 // ─── 8. the automatic resolver is unchanged ─────────────────────────────────────

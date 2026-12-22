@@ -204,3 +204,7 @@ prro-updater/src/scheduler/sddl.rs:19:40: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:50: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:60: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:74: replace | with ^
+prro/src/services/reconciliation/delivery_resume.rs:327:38: replace || with && in check
+prro/src/services/reconciliation/delivery_resume.rs:436:64: replace && with || in check
+prro/src/services/reconciliation/delivery_resume.rs:535:36: replace match guard session.as_slice() == session_id.as_bytes().as_slice() with true in closing_state
+prro/src/services/reconciliation/delivery_retry.rs:260:9: replace RetryRefused::recorded -> bool with true
