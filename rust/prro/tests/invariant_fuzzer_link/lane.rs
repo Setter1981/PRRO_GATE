@@ -53,6 +53,20 @@
 //! three resends were lost stays stopped: «Передати ще раз» is for drain holds only). The masked
 //! findings are counted and printed at
 //! the end of each test with the reach counters and the settle's distribution.
+//!
+//! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
+//! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`):
+//!
+//! | what | why not reachable here | which lane covers it |
+//! |---|---|---|
+//! | R1: no interrupt over a hold the tax service answered about for a person | needs a foreign or unreadable latest check, or a definite refusal of the resend; the server holds only this gateway's documents, and a resend goes out only when its latest check is the predecessor, where no rule refuses it | foreign documents and scripted refusals |
+//! | R2: the drain tick's interrupt waits for the register's write lease | a race; the lane runs one step at a time, never a sale beside a tick | concurrency |
+//! | R3: a half-open link must not cycle the drain to its Tier-2 stop | the cycle needs the session's BEGIN at the server, and then the server reports `online: false`, so the probe never moves the register again: hidden behind FINDING-1 | this one, once FINDING-1 is fixed and its mask gone (`HalfOpen` for 60 and 120 rounds is generated) |
+//! | R4: the close's code reserve over a held BEGIN | needs 0–3 free codes; [`gateway::CODES`] = 300, a case has at most 30 steps | limits × link |
+//! | R5: the oracle's arm for a hold under an interrupted drain, exact | a property of `invariant_scan`, not of the gateway: only a deliberately wrong ledger shows it, the lane reads the ledgers production writes | none: a directed test (B13) |
+//! | R6: a crash in the middle of a sale issued during an interruption | an offline sale makes no wire call, and [`Op::Kill`] kills only at one | kill points (a death after any commit) |
+//! | #608: a session finalized over an END never minted, or minted and not sent | needs a death between the last receipt's `ACK` and the END's send — commits with no wire call between them; killed AT the END's send, the register is stopped over the END (FINDING-5) and the drain does not run | kill points |
+//! | an offline session closed in the ledger and open at the server, at the very end of a case | WORKING reads the ledger only; the server refuses the next online document, but only if the case still sends one | a rule for P5 / P2's end (the planner's) |
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
