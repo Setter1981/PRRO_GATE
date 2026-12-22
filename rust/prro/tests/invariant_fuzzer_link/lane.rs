@@ -1201,7 +1201,20 @@ impl Case {
         self.w.reqs[idx].ans = new.clone();
         if before == Ans::NoAnswer {
             match &ans {
-                Ans::Done { .. } => self.witness_after_answer(reg, command, &ans, false),
+                Ans::Done { .. } => {
+                    // A late answer about an OLD shift document does not move the shift past a
+                    // newer one of the register (answered done, or not answered: then `Unknown`).
+                    let newer = self.w.reqs[idx + 1..].iter().any(|q| {
+                        q.reg == reg
+                            && matches!(q.command, "SHIFT_OPEN" | "Z_REPORT")
+                            && !matches!(q.ans, Ans::Refused(_))
+                    });
+                    let shift = self.w.regs[reg].shift;
+                    self.witness_after_answer(reg, command, &ans, false);
+                    if newer {
+                        self.w.regs[reg].shift = shift;
+                    }
+                }
                 Ans::Refused(_) | Ans::NoAnswer => {}
             }
         }

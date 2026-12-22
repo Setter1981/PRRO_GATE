@@ -114,6 +114,26 @@ fn harness_link_multi_fn() {
     );
 }
 
+/// The witness: a Z with no answer (the process died at its `lastChk`), the next shift opened and
+/// answered, then the old Z replayed and answered done — the shift is the NEW one, open.
+#[test]
+fn witness_a_late_replay_of_an_old_z() {
+    use lane::{Kind, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::Kill { n: 2, took: true },
+            Op::ZReport { reg: 0 },
+            Op::ShiftOpen { reg: 0 },
+            Op::Replay { reg: 0, i: 2 },
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+        ],
+    );
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;
