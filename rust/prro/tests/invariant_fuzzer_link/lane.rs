@@ -780,7 +780,7 @@ pub struct Case {
     reach: BTreeSet<&'static str>,
     provisional: Vec<String>,
     findings: BTreeSet<&'static str>,
-    audit_mark: i64,
+    pub audit_mark: i64,
     pub settle_rounds: usize,
     /// Registers a FINDING row masks P5 / P2's end for.
     masked_regs: HashSet<usize>,
