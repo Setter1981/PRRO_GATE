@@ -1762,7 +1762,8 @@ pub async fn superseded_documents<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let rows: Vec<(DbDocumentId, i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+    type Link = (DbDocumentId, i64, Vec<u8>, Option<Vec<u8>>);
+    let rows: Vec<Link> = sqlx::query_as(&format!(
         "SELECT document_id, lnd, unsigned_xml_sha256, previous_hash FROM fiscal_documents \
           WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL \
             AND {NOT_HELD_BY_THE_TAX_SERVICE}"

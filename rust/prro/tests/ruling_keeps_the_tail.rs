@@ -539,7 +539,28 @@ async fn c5_a_kept_z_is_delivered_as_printed_and_the_difference_is_named() {
     works(&g, CASHIER_A).await;
 }
 
-// ─── c6: the service stops in between ───────────────────────────────────────────────────────────
+/// What a ruled-out document added to its Z, by type: a receipt — every form of payment, less the
+/// change; service cash and an EPZ — the amount; a document no Z sums, an unreadable one — nothing.
+#[test]
+fn what_a_document_adds_to_its_z() {
+    use prro::db::models::enums::DocType;
+    use prro::services::cash_ledger::z_contribution_kop;
+    let receipt = r#"{"payments":[{"type_code":"0","sum_kop":2000,"rm":500},
+                                  {"type_code":"1","sum_kop":700}]}"#;
+    for (doc_type, payload, adds) in [
+        (DocType::Sell, receipt, Some(2200)),
+        (DocType::Return, receipt, Some(2200)),
+        (DocType::ServiceIn, r#"{"amount_kop":900}"#, Some(900)),
+        (DocType::ServiceOut, r#"{"amount_kop":800}"#, Some(800)),
+        (DocType::CashAdvanceEpz, r#"{"sum_kop":300}"#, Some(300)),
+        (DocType::ZReport, receipt, None),
+        (DocType::Sell, "{}", None),
+    ] {
+        assert_eq!(z_contribution_kop(doc_type, payload), adds, "{doc_type:?}");
+    }
+}
+
+// ─── c6: the service stops in between───────────────────────────────────────────────────────────
 
 /// The ruling's transaction alone: the process dies before the steps after it.
 async fn rule_and_die(g: Gateway) -> Gateway {

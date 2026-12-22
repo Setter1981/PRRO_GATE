@@ -515,6 +515,20 @@ mod tests {
         }
     }
 
+    /// Why the kept receipts wait: the reason a person can remove names what to do, one that passes
+    /// by itself says so, any other carries its code and sends to support.
+    #[test]
+    fn a_refused_rechain_says_what_to_do() {
+        assert!(rechain_refusal("SIGNER_UNAVAILABLE").contains("Завантажте ключ"));
+        assert!(rechain_refusal("INPUTS_DIFFER").contains("податковий номер"));
+        for retried in ["CONCURRENT_CHANGE", "SIGNING_FAILED"] {
+            let said = rechain_refusal(retried);
+            assert!(said.contains("спробує ще раз сама") && !said.contains("підтримки"));
+        }
+        let said = rechain_refusal("BYTES_HAVE_LEFT");
+        assert!(said.starts_with("BYTES_HAVE_LEFT") && said.contains("підтримки"));
+    }
+
     /// F7 — the confirmation `kvt2_confirm` writes reads «…офлайн-документ» only for a document
     /// issued offline; an online one, or one not found, reads «ДПС підтвердила документ».
     #[test]
