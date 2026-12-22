@@ -67,6 +67,7 @@
 //! | R6: a crash in the middle of a sale issued during an interruption | an offline sale makes no wire call, and [`Op::Kill`] kills only at one | kill points (a death after any commit) |
 //! | #608: a session finalized over an END never minted, or minted and not sent | needs a death between the last receipt's `ACK` and the END's send — commits with no wire call between them; killed AT the END's send, the register is stopped over the END (FINDING-5) and the drain does not run | kill points |
 //! | an offline session closed in the ledger and open at the server, at the very end of a case | WORKING reads the ledger only; the server refuses the next online document, but only if the case still sends one | a rule for P5 / P2's end (the planner's) |
+//! | the first passes of the return-online probe, the drain and the convergence at a start | production fires them at once too (`tokio::time::interval`: the first tick is immediate); the lane's start runs only the held loop's, and the others come with the next round, a minute of the clock later. Unseen: a defect of the first minute after a start — a request asked right after it that meets what those passes have just done (the register already `GOING_ONLINE`, its session `DRAINING`), a death at a wire call of one of them, a wrong result of the four first passes meeting each other | a start as production runs it (all the loops' first passes), with concurrency |
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
@@ -653,7 +654,8 @@ struct Stats {
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 
-/// Every reach counter the design's §6 asks for: a zero after a test is a generator defect.
+/// Every reach counter the design's §6 asks for: a zero after a run of at least 256 new cases is a
+/// generator defect and fails it; on a smaller sample it is marked in the summary.
 pub const REACH: &[&str] = &[
     "drop: a drained document at position 1",
     "drop: a drained document at position >= 2",
@@ -683,8 +685,9 @@ pub const REACH: &[&str] = &[
 
 /// Print the lane's statistics (how many cases ran to their end, the reach counters, the settle's
 /// rounds, the provisional list). `asked` — the new cases the harness asked for out of
-/// `fuzz_cases`; the committed regression seeds run besides them.
-pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) {
+/// `fuzz_cases`; the committed regression seeds run besides them. Gives the reach counters at zero,
+/// each marked in its line; whether they fail the run is the harness's (`reach_is_demanded`).
+pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str> {
     let guard = STATS.lock().unwrap();
     let ran = guard.as_ref().map_or(0, |s| s.cases);
     eprintln!(
@@ -692,13 +695,18 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) {
          {fuzz_cases}; the rest: the regression seeds)"
     );
     let Some(s) = guard.as_ref() else {
-        return;
+        return REACH.to_vec();
     };
+    let mut not_reached = Vec::new();
     for name in REACH {
-        eprintln!(
-            "TRACE   reach {:>5}  {name}",
-            s.reach.get(name).copied().unwrap_or(0)
-        );
+        let n = s.reach.get(name).copied().unwrap_or(0);
+        let mark = if n == 0 {
+            not_reached.push(*name);
+            "   <-- ZERO: not reached in this run"
+        } else {
+            ""
+        };
+        eprintln!("TRACE   reach {n:>5}  {name}{mark}");
     }
     let max = s.settle.iter().copied().max().unwrap_or(0);
     let bucket = |lo: usize, hi: usize| s.settle.iter().filter(|r| **r > lo && **r <= hi).count();
@@ -715,6 +723,7 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) {
     for (what, n) in &s.findings {
         eprintln!("TRACE   masked {n:>5}  {what}");
     }
+    not_reached
 }
 
 // ─── a case ───────────────────────────────────────────────────────────────────────

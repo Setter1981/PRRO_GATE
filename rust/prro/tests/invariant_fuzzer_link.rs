@@ -53,7 +53,14 @@ fn link_cases(fuzz_cases: u32) -> u32 {
     }
 }
 
-/// The two values that matter and the floor.
+/// Is a reach counter at zero a failure of the run — decided here only. From 256 NEW cases on it
+/// is (a generator defect); on a smaller sample (a PR's 64) a rare counter may miss by chance, so
+/// a zero is only marked in the printed summary. (By [`link_cases`] that is `FUZZ_CASES` ≥ 1024.)
+fn reach_is_demanded(new_cases: u32) -> bool {
+    new_cases >= 256
+}
+
+/// The two values that matter and the floor; which of them demand every reach counter.
 #[test]
 fn link_cases_a_quarter_on_a_pr_and_all_of_them_nightly() {
     assert_eq!(link_cases(256), 64);
@@ -61,6 +68,10 @@ fn link_cases_a_quarter_on_a_pr_and_all_of_them_nightly() {
     assert_eq!(link_cases(1023), 255);
     assert_eq!(link_cases(1024), 1024);
     assert_eq!(link_cases(4096), 4096);
+    assert!(!reach_is_demanded(link_cases(256)));
+    assert!(!reach_is_demanded(255));
+    assert!(reach_is_demanded(256));
+    assert!(reach_is_demanded(link_cases(4096)));
 }
 
 /// Run the lane over `strategy`'s cases (`(registers, ops)`), its regressions in `file`; print
@@ -82,10 +93,15 @@ fn harness(
         lane::run_case(regs, &ops);
         Ok(())
     });
-    lane::print_stats(title, cases, fuzz_cases());
+    let not_reached = lane::print_stats(title, cases, fuzz_cases());
     if let Err(e) = result {
         panic!("{title}: {e}");
     }
+    assert!(
+        not_reached.is_empty() || !reach_is_demanded(cases),
+        "\nTRACE {title}: REACH — not reached once in {cases} new cases (a generator defect): \
+         {not_reached:?}"
+    );
 }
 
 /// The link lane, one register.
