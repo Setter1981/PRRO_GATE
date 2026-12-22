@@ -99,16 +99,18 @@ pub const SAYS_NOTHING: [LastChkReply; 5] = [
 
 /// The service's answer to `lastChk` with status `status`, through production's decoder.
 fn last_chk_answer(status: i32, id: &str, data_sign: Vec<u8>) -> Result<CheckAck, DpsError> {
-    prro::transports::dps::dto::scripted_raw_observation(prro::transports::dps::gen::CheckResponse {
-        id: id.to_string(),
-        status,
-        id_sign: Vec::new(),
-        data_sign,
-        error_message: match status {
-            1 => String::new(),
-            _ => "stub: no usable answer".to_string(),
+    prro::transports::dps::dto::scripted_raw_observation(
+        prro::transports::dps::gen::CheckResponse {
+            id: id.to_string(),
+            status,
+            id_sign: Vec::new(),
+            data_sign,
+            error_message: match status {
+                1 => String::new(),
+                _ => "stub: no usable answer".to_string(),
+            },
         },
-    })
+    )
     .0
 }
 
