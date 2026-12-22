@@ -301,7 +301,10 @@ impl Rig {
             correlation_id: None,
             signed_by_cashier_id: Some(CASHIER.into()),
             driver_id: Some("drv-test".into()),
-            business_ts: Some(self.now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            business_ts: Some(
+                self.now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
             total_sum_kop: (op == "SELL").then_some(15_000),
         };
         let InboxInsertOutcome::Created(row) = inbox::insert(self.db(), &entry).await.unwrap()
@@ -588,7 +591,10 @@ async fn the_hold_ends_where_the_session_limit_stops_the_sales() {
     lifted.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
     lifted.sql(past).await;
     lifted.sell_offline().await;
-    assert!(!lifted.asks().await, "the sales go on, and so does the hold");
+    assert!(
+        !lifted.asks().await,
+        "the sales go on, and so does the hold"
+    );
     lifted.ledger_is_clean().await;
 }
 
@@ -766,8 +772,8 @@ impl Reporting {
         consent::set_level(rig.db(), 1, true, &rig.telemetry.queue_dir, "test")
             .await
             .unwrap();
-        let runner = Runner::new(rig.db().clone(), rig.telemetry.clone())
-            .with_actions(rig.actions.clone());
+        let runner =
+            Runner::new(rig.db().clone(), rig.telemetry.clone()).with_actions(rig.actions.clone());
         let mut me = Self {
             rig,
             collector,
