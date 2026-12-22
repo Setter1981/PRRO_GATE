@@ -35,6 +35,16 @@
 //! database — the supervisor's start (`App::boot`, the registry, the boot reconciliation
 //! `App::reconcile_pending_with`, the boot inbox-reaper sweep), as `runtime/supervisor.rs` runs it
 //! (step 5c and the sweep). A kill may fire inside that start too: then it starts again.
+//!
+//! **The held loop's first pass is part of every start** (a clean one and one after a kill):
+//! production's held loop makes its first pass at once, not after its interval
+//! (`supervisor::spawn_held_probe_loop`: `next = Duration::ZERO` before the first sleep), so a
+//! register the start put back to its stop over an interrupted drain's hold is asked about right
+//! away and sells offline again when the tax service cannot be asked. The lane calls the same pass
+//! (`HeldProbeLoopForTesting::tick`, the new process's own loop state) before the start is over;
+//! the clock does not move. With no hold resting the pass makes no wire call. What the lane does
+//! NOT show: in production the ingress is served from the same moment, so a request that arrives
+//! before that first pass has ended is still refused by the stop.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -275,8 +285,8 @@ impl Lane {
     }
 
     /// The supervisor's start over a booted App: the registry, the write path, the boot
-    /// reconciliation and the boot inbox-reaper sweep. A kill inside it: the process is dropped
-    /// and started again.
+    /// reconciliation, the boot inbox-reaper sweep and the held-probe loop's first pass (see the
+    /// module docs). A kill inside it: the process is dropped and started again.
     async fn start(&mut self, mut app: App) {
         loop {
             self.boots += 1;
@@ -294,9 +304,22 @@ impl Lane {
                     .with_reachability(Arc::new(LinkReach(self.link.clone()))),
             );
             self.link.set_phase("boot");
-            let started = guarded(boot_reconciliation(&app, &registry)).await;
+            let fns = self.fns();
+            let link = self.link.clone();
+            let started = guarded(async {
+                let outcome = boot_reconciliation(&app, &registry).await;
+                let mut held = HeldProbeLoopForTesting::default();
+                // A start whose reconciliation failed spawns no loop (`prro serve` exits).
+                if outcome.is_ok() {
+                    link.set_phase("held");
+                    held.tick(&app, &registry, &fns).await;
+                }
+                link.set_phase("idle");
+                (outcome, held)
+            })
+            .await;
             match started {
-                Ok(outcome) => {
+                Ok((outcome, held)) => {
                     if let Err(e) = outcome {
                         self.start_errors.push(e);
                     }
@@ -304,7 +327,7 @@ impl Lane {
                         app,
                         wp,
                         registry,
-                        held: tokio::sync::Mutex::new(HeldProbeLoopForTesting::default()),
+                        held: tokio::sync::Mutex::new(held),
                     });
                     return;
                 }
