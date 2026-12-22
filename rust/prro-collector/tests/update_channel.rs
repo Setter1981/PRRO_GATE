@@ -114,11 +114,7 @@ async fn the_page_says_what_waits_and_what_came_of_it() {
     let h = harness("").await;
     h.report(&report(ID, 1, "0.2.2")).await;
     let (cookie, csrf) = h.login().await;
-    assert_eq!(
-        line(&h, &cookie).await,
-        "Канал: —",
-        "a gateway from before"
-    );
+    assert_eq!(line(&h, &cookie).await, "Канал: —", "a gateway from before");
     let path = format!("/install/{ID}/channel");
     let form = format!("csrf={csrf}&channel=pilot&act=set");
     // By the form: one signed in, with the page's token, a channel's name.
@@ -144,10 +140,7 @@ async fn the_page_says_what_waits_and_what_came_of_it() {
     h.report(&on(3, "demo")).await;
     assert_eq!(line(&h, &cookie).await, "Канал: demo → pilot (очікує)");
     assert_eq!(wish(&h.report(&on(4, "demo")).await), some("pilot"));
-    assert_eq!(
-        line(&h, &cookie).await,
-        "Канал: demo → pilot (не виконано)"
-    );
+    assert_eq!(line(&h, &cookie).await, "Канал: demo → pilot (не виконано)");
 
     // The gateway's own refusal is said at once, escaped; another's, or of another channel, is
     // not this wish's.
