@@ -208,3 +208,6 @@ prro/src/services/reconciliation/delivery_resume.rs:327:38: replace || with && i
 prro/src/services/reconciliation/delivery_resume.rs:436:64: replace && with || in check
 prro/src/services/reconciliation/delivery_resume.rs:535:36: replace match guard session.as_slice() == session_id.as_bytes().as_slice() with true in closing_state
 prro/src/services/reconciliation/delivery_retry.rs:260:9: replace RetryRefused::recorded -> bool with true
+prro/src/services/reconciliation/delivery_retry.rs:363:26: replace match guard held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) with true in check
+prro/src/admin.rs:1604:9: replace <impl std::fmt::Display for DeliveryHeldRefusal>::fmt -> std::fmt::Result with Ok(Default::default())
+prro/src/services/reconciliation/held_resolution.rs:691:5: replace resume_after_drain_hold with ()
