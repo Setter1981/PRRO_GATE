@@ -228,11 +228,7 @@ async fn the_collectors_pace_is_taken_up_and_the_reports_say_it() {
     let s = Stub::new(PLAIN).await;
     let mut r = Rig::new(&s.url, "").await;
     assert!(r.at(0).await.queued);
-    assert_eq!(
-        r.said(),
-        pace(900, None),
-        "the gateway's own interval"
-    );
+    assert_eq!(r.said(), pace(900, None), "the gateway's own interval");
     assert_eq!(
         r.reports(0, 895).await,
         [0u64; 0],

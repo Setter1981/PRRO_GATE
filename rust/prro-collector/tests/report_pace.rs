@@ -135,11 +135,7 @@ async fn the_page_says_what_was_asked_until_when_and_what_the_pc_does() {
     }
     for bad in ["every=29&for=2h", "every=30&for=25h", "every=30&for="] {
         let r = h
-            .post_form(
-                &path,
-                &format!("csrf={csrf}&{bad}&act=set"),
-                Some(&cookie),
-            )
+            .post_form(&path, &format!("csrf={csrf}&{bad}&act=set"), Some(&cookie))
             .await;
         assert_eq!(r.status, 400, "{bad}");
     }
