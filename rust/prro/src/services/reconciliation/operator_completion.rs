@@ -26,7 +26,8 @@
 //!      SFN, origin-split seed, `APPLIED`, pointer clear, verified mode target);
 //!   3. a not-accepted ruling on an OFFLINE document gives back the Z numbers of the Z reports it
 //!      took out of the chain (no gap in the register's Z numbering — migration 057);
-//!   4. it appends a Critical audit row with the resolution + result.
+//!   4. it appends an audit row with the resolution + result: Critical for a person's ruling,
+//!      Warning for the held resolver's automatic one.
 //!
 //! All of that is ONE transaction — a shift-projection or core failure rolls the whole thing back.
 //!
@@ -38,7 +39,8 @@
 //! here unchanged. (The names `ShiftFamilyNotSupported` / `OfflineCohortCleanupRequired` this
 //! paragraph used to cite are gone from `CompletionError` — corrected under bd PRRO_GATE-k3y.)
 
-use crate::db::models::enums::{DocType, Severity, ShiftState};
+use super::held_resolution::{is_held_session_end, resolution_severity};
+use crate::db::models::enums::{DocType, ShiftState};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
@@ -103,6 +105,17 @@ pub enum OperatorCompletionError {
          not built across a shift boundary; contact support"
     )]
     NotAcceptedOfflineAcrossShifts { detached: usize },
+    /// A `NotAccepted` ruling on the held END of the offline session being delivered
+    /// (`held_resolution::is_held_session_end`). A session has ONE END (its request id is unique) and
+    /// only its delivery closes the session: a rejected one would leave the register `DRAINING` for
+    /// good. Its bytes do not go stale — «Передати ще раз» delivers it. Refused before anything is
+    /// written; `Accepted` is not restricted.
+    #[error(
+        "SESSION_END_ONLY_DELIVERED: the held document is the END of the offline session being \
+         delivered; a session has one END and only its delivery closes the session, so it is never \
+         ruled not accepted — send it again (retry-delivery, «Передати ще раз»)"
+    )]
+    NotAcceptedOverSessionEnd,
     /// The repository core refused (stale authority / hold / offline gap-4b boundary / …).
     #[error(transparent)]
     Completion(#[from] delivery_reservation::CompletionError),
@@ -126,7 +139,8 @@ pub async fn complete_operator_resolution(
 /// [`complete_operator_resolution`] with the `actor` recorded on its `OPERATOR_COMPLETION` audit row.
 /// `None` is the operator at the CLI (unchanged); bd `PRRO_GATE-6bj` step 2's automatic resolution
 /// passes `system:held-resolver` (`held_resolution::HELD_RESOLVER_ACTOR`). One implementation, two
-/// entries — the only difference is the attribution.
+/// entries — the only difference is the attribution, and the row's severity with it
+/// (`held_resolution::resolution_severity`: a person's CRITICAL, the resolver's WARNING).
 pub async fn complete_operator_resolution_as(
     tx: &mut WriteTxConn<'_>,
     reservation_id: ReservationId,
@@ -163,6 +177,16 @@ pub async fn complete_operator_resolution_as(
                 detached: detached.len(),
             });
         }
+    }
+
+    // 1a'. No `NotAccepted` of the held END of the session being delivered: only its delivery
+    //      closes the session, and there is no second END. `Accepted` is not restricted.
+    if matches!(resolution, OperatorResolution::NotAccepted)
+        && is_held_session_end(tx, reservation_id)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+    {
+        return Err(OperatorCompletionError::NotAcceptedOverSessionEnd);
     }
 
     // 1b. No "not accepted" while a RESEND may still be in flight, whatever the hold's class and
@@ -254,7 +278,8 @@ pub async fn complete_operator_resolution_as(
         Vec::new()
     };
 
-    // 5. Critical audit (durable operator evidence, design §3.4). P4 — itemise the cancelled OLA
+    // 5. Audit (durable evidence, design §3.4): CRITICAL for a person's ruling, WARNING for the
+    //    held resolver's own (`held_resolution::resolution_severity`). P4 — itemise the cancelled OLA
     //    cohort (document_id + lnd) and the rewound predecessor seed, so the record proves exactly
     //    which locally-issued documents were cancelled and where the chain was rewound.
     let entity = hex_lower(&reservation_id);
@@ -312,7 +337,7 @@ pub async fn complete_operator_resolution_as(
         "delivery_reservation",
         &entity,
         "OPERATOR_COMPLETION",
-        Severity::Critical,
+        resolution_severity(actor),
         actor,
         Some(&payload),
     )

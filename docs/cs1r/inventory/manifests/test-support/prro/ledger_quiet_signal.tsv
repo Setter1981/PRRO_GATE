@@ -1,0 +1,4 @@
+test-support	prro	prro::ledger_quiet_signal	a_close_rolled_back_pulses_nothing	false
+test-support	prro	prro::ledger_quiet_signal	a_close_that_did_not_apply_pulses_nothing	false
+test-support	prro	prro::ledger_quiet_signal	a_shift_closed_pulses_after_its_commit_and_other_moves_do_not	false
+test-support	prro	prro::ledger_quiet_signal	the_plain_transition_and_the_senior_close_pulse_too	false

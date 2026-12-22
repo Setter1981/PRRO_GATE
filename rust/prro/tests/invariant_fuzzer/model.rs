@@ -296,7 +296,9 @@ pub struct RefModel {
     /// reservation and is NOT operator-completable.  The release OUTCOME (`released_witness` axes)
     /// stays INDEPENDENTLY predicted + checked — only this precondition is state-synced (the pattern
     /// of `adopt_fault_deferred`, which syncs `docs`/`mode`/`session` from reality).
-    pub held_reservation: Option<(i64, bool, DocType)>,
+    /// The last member: the held document is the END of the session being delivered, held after a
+    /// lost answer (`interp::held_session_end`) — a "not accepted" ruling on it is refused.
+    pub held_reservation: Option<(i64, bool, DocType, bool)>,
 
     /// Peer-tip axis PHASE C (spec §4, §8) — the model's OWN mirror of the DPS peer's chain tip.
     ///
@@ -1425,9 +1427,16 @@ impl RefModel {
         // under STOP_MODE": a drain / crash transport failure can commit a doc SENDING + halt the node
         // WITHOUT a CS-3 reservation (verified — real `operator_complete` returns "no held reservation
         // rests" there), and such a doc is NOT operator-completable. Absent ⇒ inert no-op → Refused.
-        let Some((held_lnd, online_origin, held_doc_type)) = self.held_reservation else {
+        let Some((held_lnd, online_origin, held_doc_type, held_session_end)) =
+            self.held_reservation
+        else {
             return ExpectedOutcome::Release(None);
         };
+        // The held END of the session being delivered is settled only by its delivery: prod refuses
+        // "not accepted" before any mutation (`NotAcceptedOverSessionEnd`) — hold intact.
+        if held_session_end && matches!(kind, OperatorResolutionKind::NotAccepted) {
+            return ExpectedOutcome::Release(None);
+        }
         // Active offline session — the FULL prod predicate (`complete_operator_pending` selects
         // GOING_ONLINE iff a session rests OPENING / OPEN / DRAINING). `is_some()` is NOT it:
         // `adopt_fault_deferred` re-reads the LATEST session row whatever its state, so after a
@@ -3657,6 +3666,7 @@ impl RefModel {
     /// calls this after EVERY op so `held_reservation` reflects reality entering the next op (a drain
     /// can create a hold the pure model does not predict); the release OUTCOME stays independent.
     pub async fn sync_held_reservation(&mut self, pool: &SqlitePool) {
+        let held_session_end = crate::interp::held_session_end(pool, &self.fn_id).await;
         self.held_reservation =
             sqlx::query_as::<_, (i64, Option<i64>, prro::db::types::DbDocType)>(
                 "SELECT fd.lnd, fd.offline_fiscal_no, fd.doc_type FROM delivery_reservation dr \
@@ -3669,7 +3679,12 @@ impl RefModel {
             .await
             .unwrap()
             .map(|(lnd, offline_fiscal_no, doc_type)| {
-                (lnd, offline_fiscal_no.is_none(), doc_type.0)
+                (
+                    lnd,
+                    offline_fiscal_no.is_none(),
+                    doc_type.0,
+                    held_session_end,
+                )
             });
     }
 

@@ -90,6 +90,35 @@ pub enum ProbeOutcome {
     Unexpected { dps_error: String },
 }
 
+impl ProbeOutcome {
+    /// "THE TAX SERVICE HOLDS NO DOCUMENT OF THIS REGISTER" — the one definition the held paths
+    /// read (`held_evidence_probe`, `held_resolution::decide`). It arrives in two shapes:
+    ///
+    ///   * [`ProbeOutcome::NotFound`] — `DpsError::NotFound`. The gRPC channel's `lastChk` never
+    ///     answers it (`transports::dps::dto::try_decode_check_response`); the test doubles do;
+    ///   * an OK answer with an EMPTY id and an EMPTY content — what the real service answers for
+    ///     a register with no documents (the test server, `prro doctor --live`). [`probe`]
+    ///     classifies it by the id alone: `Match` for an expected id `""`, else `Mismatch`.
+    ///
+    /// Strict on purpose: an id without a content, or a content without an id, says the service
+    /// holds SOMETHING — a document must not be sent again on it. (Adoption reads "no document"
+    /// off the empty content alone, `adopt::observe`: it sends nothing on it.)
+    pub fn holds_no_document(&self) -> bool {
+        let (id, data_sign) = match self {
+            Self::NotFound => return true,
+            Self::Match { ack } => (ack.id.as_str(), ack.data_sign.as_slice()),
+            Self::Mismatch {
+                actual_id,
+                data_sign,
+            } => (actual_id.as_str(), data_sign.as_slice()),
+            Self::TransportRetry { .. } | Self::DecodeEscalate { .. } | Self::Unexpected { .. } => {
+                return false
+            }
+        };
+        id.trim().is_empty() && data_sign.is_empty()
+    }
+}
+
 /// Issue a single `DpsChannel::last_chk` call and classify the
 /// response per [`ProbeOutcome`].  Caller captures wire times
 /// around this fn (for downstream `complete_via_recovery_tx`); the
@@ -271,6 +300,40 @@ mod tests {
         };
         let out = probe(&stub, &fn_sign(), "abc-123").await;
         assert!(matches!(out, ProbeOutcome::NotFound));
+    }
+
+    /// Both shapes of "no document of this register", whatever id was expected — and nothing else.
+    #[tokio::test]
+    async fn holds_no_document_is_not_found_or_an_answer_with_neither_id_nor_content() {
+        let answer = |id: &str, data_sign: Vec<u8>| {
+            Ok(CheckAck {
+                id: id.into(),
+                id_sign: vec![],
+                data_sign,
+            })
+        };
+        let rows: Vec<(Result<CheckAck, DpsError>, bool)> = vec![
+            (Err(DpsError::NotFound), true),
+            (answer("", vec![]), true),
+            (answer(" ", vec![]), true),
+            (answer("ID-1", vec![]), false),
+            (answer("", vec![1]), false),
+            (answer("ID-1", vec![1]), false),
+            (Err(DpsError::Transport("reset".into())), false),
+            (Err(DpsError::Decode("bad".into())), false),
+            (Err(DpsError::Internal("fault".into())), false),
+        ];
+        for (last_chk_response, expected) in rows {
+            let stub = StubChannel { last_chk_response };
+            for expected_id in ["", "abc-123"] {
+                let out = probe(&stub, &fn_sign(), expected_id).await;
+                assert_eq!(
+                    out.holds_no_document(),
+                    expected,
+                    "{out:?} (expected id {expected_id:?})"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -1327,6 +1327,8 @@ async fn the_status_of_a_register_without_a_detached_shift_is_unchanged() {
         "offline_month_seconds_used",
         "offline_month_seconds_limit",
         "attention",
+        // Always present (`null` when no restart waits): the update answers' own additive key.
+        "pending_restart",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);

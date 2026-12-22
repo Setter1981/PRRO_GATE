@@ -1,7 +1,9 @@
 //! «Передати ще раз» — the operator's action that sends an offline document the drain holds once
 //! more (bd `PRRO_GATE-frt` part 3): the same stored bytes through the existing resend door, after
 //! the tax service's `lastChk` showed the document's predecessor; accepted with the tax service's
-//! own id, then delivery resumes. Through the real entrance (the service's action runner, as the
+//! own id, then delivery resumes; and an ONLINE sale, return, service cash, cash advance, shift
+//! open or Z report held after a lost answer, past the service's own attempts (section 10; the
+//! shift documents also in `held_shift_documents.rs`). Through the real entrance (the service's action runner, as the
 //! control channel and the page run it), the real write path, drain and rulings over a stub tax
 //! service; made-up names. The oracle is clean at the end of every scenario that returns to work.
 
@@ -600,21 +602,47 @@ async fn t1_a_register_working_offline_is_refused_naming_its_session() {
     );
 }
 
-/// T1 — an ONLINE held document (a lost answer of an online sale): no offline session is being
-/// delivered.
-#[tokio::test]
+/// T1 — an ONLINE held document that is not one of the kinds sent again: a `SHIFT_CLOSE` (a held
+/// online sale, shift open or Z is taken — section 10). The refusal says so and what the document
+/// has instead; the page offers no button.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_an_online_held_document_is_refused() {
+    use admin_ui_common::{get, send};
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     g.tax.drop_send_in(0);
-    drive(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    drive(&g, CASHIER_A, "SHIFT_CLOSE", "online-close", NO_GOODS).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
-    assert_eq!(doc_state(pool, "online-sell").await, "SENDING", "fixture");
+    assert_eq!(doc_state(pool, "online-close").await, "SENDING", "fixture");
+    let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
+    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
+    let message = row["message"].as_str().unwrap();
+    assert!(
+        message.contains("SHIFT_CLOSE) was issued online")
+            && message.contains("a document of this type issued online is not sent again")
+            && message.contains("resolve-operator-pending"),
+        "{message}"
+    );
+    let router = admin_router(&g, runner(&g));
+    let (cookie, _) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let page = send(&router, get(&path, Some(&cookie))).await;
+    assert!(
+        !offered(&page.body).contains(&"retry-delivery".to_string()),
+        "{}",
+        page.body
+    );
 }
 
-/// T1 — the session's END held (its answer lost): an online issuance, refused.
+/// The name is historical (a rename is a removal for the test inventory): since the held session END
+/// became a hold like any other (2026-12-22) a held END is taken by «Передати ще раз», not refused.
+///
+/// T1 — the session's END held (its answer lost): an online issuance, and still taken — by the
+/// resolver's own definition of it (the whole of it: `held_session_end.rs`). Refused, changing
+/// nothing, only when its stop put the shift in manual reconciliation: such an END waits for its
+/// ruling.
 #[tokio::test]
 async fn t1_a_held_session_end_is_refused() {
     let g = gateway(Seam::Closed).await;
@@ -635,6 +663,26 @@ async fn t1_a_held_session_end_is_refused() {
     .unwrap();
     assert_eq!(end, "SENDING", "fixture: the END held");
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    let_the_window_pass(pool).await;
+    let sends = g.tax.sends();
+    let report = press(&g).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(g.tax.sends(), sends + 1, "sent again");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+
+    // The same hold (class of a lost answer) after a stop that escalated the shift: an answer
+    // with another document's id.
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.answer_another_id_in(2);
+    let _ = drain_tick(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    assert_eq!(projection(pool).await.0, RMR, "fixture: the stop escalated");
+    let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
 }
 
@@ -1137,6 +1185,265 @@ async fn the_page_offers_the_button_exactly_when_step_one_passes() {
         "{}",
         after.body
     );
+}
+
+// ─── 10. an online document held after a lost answer ─────────────────────────────
+
+/// A shift opened online, then an online sale (`online-sell`) with no answer — `taken` by the tax
+/// service or not: held, the register stopped, no offline session. Returns the shift.
+async fn held_online_sale(g: &Gateway, taken: bool) -> ShiftId {
+    let pool = g.app.db();
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    let shift = current(pool).await;
+    if taken {
+        g.tax.lose_answer_in(0);
+    } else {
+        g.tax.drop_send_in(0);
+    }
+    drive(g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
+    assert_eq!(doc_state(pool, "online-sell").await, "SENDING", "fixture");
+    assert!(session_states(pool).await.is_empty(), "fixture: no session");
+    shift
+}
+
+/// The accepted online sale is confirmed to the end at once and the register sells again: the
+/// cashier's repeated request answers with the accepted sale and sends nothing, a new sale goes
+/// through, nothing registered twice, the oracle clean.
+async fn the_register_sells_again(g: &Gateway, shift: ShiftId, id: &str) {
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "online-sell").await, "ACK");
+    assert_eq!(
+        server_number(pool, "online-sell").await.as_deref(),
+        Some(id)
+    );
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    let sends = g.tax.sends();
+    issue_online(g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    assert_eq!(g.tax.sends(), sends, "the repeated request sends nothing");
+    issue_online(g, CASHIER_A, "SELL", "online-sell-next", CASH_SALE).await;
+    g.tax.assert_nothing_registered_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// Case 10a. The service's own three attempts of an online sale are lost on their way: it only asks
+/// from then on. The operator presses: `lastChk` shows the predecessor, the SAME bytes go a fourth
+/// time, accepted — by the resolver's own acceptance (the document to `ACK` at once), the operator's
+/// CRITICAL rows; no delivery to resume. The register sells again.
+#[tokio::test]
+async fn an_online_sale_past_the_services_attempts_is_sent_again() {
+    use prro::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = held_online_sale(&g, false).await;
+    for _ in 0..2 {
+        let_the_window_pass(pool).await;
+        g.tax.drop_send_in(0);
+        resolver_pass(&g).await;
+    }
+    let_the_window_pass(pool).await;
+    assert_eq!(
+        resolver_pass(&g).await,
+        HeldOutcome::Kept(KeepReason::ResendAttemptsSpent { used: 3 }),
+        "fixture: the service's attempts are spent"
+    );
+    let sends = g.tax.sends();
+
+    let report = press(&g).await;
+    assert_accepted(&report, Some(4));
+    assert!(
+        report.stdout[0].contains(" document_state=ACK"),
+        "{report:?}"
+    );
+    assert_eq!(report.stdout.len(), 1, "no delivery to resume: {report:?}");
+    assert!(report.stderr.is_empty(), "{report:?}");
+    assert_eq!(g.tax.sends(), sends + 1, "one send");
+    {
+        let all = g.tax.envelopes.lock().unwrap();
+        let (first, last) = (&all[1], &all[all.len() - 1]);
+        assert_eq!(first.wire_hash(), last.wire_hash(), "the same envelope");
+    }
+    let stored = stored_signed(pool, "online-sell").await;
+    assert_eq!(
+        g.tax.envelopes.lock().unwrap().last().unwrap().check_sign,
+        stored,
+        "the stored signed file"
+    );
+    let id = format!("DPS-SFN-{sends}");
+    let retried = rows(pool, OPERATOR_DELIVERY_RETRY_EVENT).await;
+    assert_eq!(retried.len(), 1, "{retried:?}");
+    assert_eq!(retried[0].0, "CRITICAL");
+    assert_eq!(retried[0].2["wire_attempt"], 4, "{:?}", retried[0]);
+    let accepted = rows(pool, RETRY_ACCEPTED_EVENT).await;
+    assert_eq!(accepted.len(), 1, "{accepted:?}");
+    assert_eq!(accepted[0].0, "CRITICAL");
+    assert_eq!(accepted[0].2["proof"], "resend_answer", "{:?}", accepted[0]);
+    let completed = rows(pool, "OPERATOR_COMPLETION").await;
+    assert_eq!(completed.len(), 1, "{completed:?}");
+    assert_eq!(completed[0].0, "CRITICAL", "a person's");
+    assert_eq!(completed[0].1, None, "the command line's actor");
+    for event in ["DELIVERY_RESUMED_AFTER_STOP", "DELIVERY_RESUME_REFUSED"] {
+        assert!(rows(pool, event).await.is_empty(), "{event}");
+    }
+    the_register_sells_again(&g, shift, &id).await;
+}
+
+/// Case 10b. The tax service got the online sale, only its answer was lost: the press sends nothing
+/// and accepts it with the id `lastChk` shows.
+#[tokio::test]
+async fn an_online_sale_the_tax_service_got_is_accepted_without_a_send() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = held_online_sale(&g, true).await;
+    let sends = g.tax.sends();
+    let report = press(&g).await;
+    assert_accepted(&report, None);
+    assert_eq!(g.tax.sends(), sends, "nothing is sent");
+    let accepted = rows(pool, RETRY_ACCEPTED_EVENT).await;
+    assert_eq!(accepted[0].2["proof"], "last_chk", "{:?}", accepted[0]);
+    assert!(rows(pool, OPERATOR_DELIVERY_RETRY_EVENT).await.is_empty());
+    the_register_sells_again(&g, shift, "DPS-SFN-1").await;
+}
+
+/// Case 10c. `lastChk` shows a document that is neither the held online sale nor the one before it:
+/// refused, nothing sent.
+#[tokio::test]
+async fn an_online_sale_over_a_foreign_tip_is_refused_and_nothing_is_sent() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "online-sell-0", CASH_SALE).await;
+    g.tax.drop_send_in(0);
+    drive(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
+    g.tax.show_as_latest("DPS-SFN-0");
+    let_the_window_pass(pool).await;
+    assert_refused_changing_nothing(&g, 65, "DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN", true).await;
+    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
+    assert!(
+        row["message"].as_str().unwrap().contains("DPS-SFN-0"),
+        "{row}"
+    );
+}
+
+/// Case 10d. An online SHIFT_OPEN held after a lost answer, the tax service showing its predecessor
+/// (the Z before it): since 2026-12-22 taken like a sale (the test's name is from before; the kind
+/// still refused, with its message, is in `t1_an_online_held_document_is_refused`) — the page
+/// offers the button, the press sends it once and accepts it, the shift opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_online_shift_open_is_still_refused_and_the_refusal_says_why() {
+    use admin_ui_common::{get, send};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
+    g.tax.drop_send_in(0);
+    drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open-2", NO_GOODS).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
+    assert_eq!(doc_state(pool, "online-open-2").await, "SENDING", "fixture");
+    let_the_window_pass(pool).await;
+    let router = admin_router(&g, runner(&g));
+    let (cookie, _) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let page = send(&router, get(&path, Some(&cookie))).await;
+    assert!(
+        offered(&page.body).contains(&"retry-delivery".to_string()),
+        "{}",
+        page.body
+    );
+    let sends = g.tax.sends();
+    let report = press(&g).await;
+    assert_accepted(&report, Some(2));
+    assert_eq!(g.tax.sends(), sends + 1, "one send");
+    assert_eq!(doc_state(pool, "online-open-2").await, "ACK");
+    assert_eq!(projection(pool).await.0, "OPENED");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    issue_online(&g, CASHIER_A, "SELL", "online-sell-2", CASH_SALE).await;
+    g.tax.assert_nothing_registered_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// Case 10e. Inside the resend window of the first send: "wait", exit 75, nothing sent.
+#[tokio::test]
+async fn an_online_sale_inside_the_window_says_wait() {
+    let g = gateway(Seam::Closed).await;
+    held_online_sale(&g, false).await;
+    assert_refused_changing_nothing(&g, 75, "DELIVERY_RETRY_TOO_SOON", false).await;
+}
+
+/// Case 10f. An online sale held for a definite answer (`-6`, the previous Z missing) — a class the
+/// action sends again for a document of the drain, not for an online one: refused, nothing sent.
+#[tokio::test]
+async fn an_online_sale_held_for_a_definite_answer_is_refused() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    g.tax.reject_send_with(0, -6);
+    drive(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
+    let class: Option<String> = sqlx::query_scalar(
+        "SELECT routing_class FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(class.as_deref(), Some("OperatorEscalation"), "fixture");
+    let_the_window_pass(pool).await;
+    assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_CLASS_NOT_RETRIED", true).await;
+}
+
+const ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий документ \
+     ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
+
+/// Case 10g. The maintenance page offers the button on a held online sale, with the words of an
+/// online document (no delivery of offline documents to go on); the confirmed press accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_offers_the_button_on_a_held_online_sale() {
+    use admin_ui_common::{get, post, send};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let router = admin_router(&g, runner(&g));
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let action = format!("{path}/retry-delivery");
+    let shift = held_online_sale(&g, false).await;
+
+    let stopped = send(&router, get(&path, Some(&cookie))).await;
+    assert!(
+        offered(&stopped.body).contains(&"retry-delivery".to_string()),
+        "{}",
+        stopped.body
+    );
+    assert!(stopped.body.contains(ONLINE_EXPLAINED), "{}", stopped.body);
+    let confirm = send(
+        &router,
+        post(&action, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    assert_eq!(confirm.status.as_u16(), 200, "{}", confirm.body);
+    assert!(confirm.body.contains(ONLINE_EXPLAINED), "{}", confirm.body);
+
+    let_the_window_pass(pool).await;
+    let done = send(
+        &router,
+        post(
+            &action,
+            Some(&cookie),
+            &[("csrf", csrf.as_str()), ("confirm", "1")],
+        ),
+    )
+    .await;
+    assert_eq!(done.status.as_u16(), 200, "{}", done.body);
+    assert!(
+        done.body.contains("Податкова прийняла документ № "),
+        "{}",
+        done.body
+    );
+    the_register_sells_again(&g, shift, "DPS-SFN-2").await;
 }
 
 /// The page says a refusal again in plain words, with the tax service's text (409).

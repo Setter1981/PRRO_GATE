@@ -68,9 +68,11 @@ threshold. **A release with one signature is never installed by this build.**
 
 One decision (`update::second_signature::may_install`) is asked by every path: the loop's
 check before anything is downloaded, the loop's install, the operator's `prro admin update
-check [--retry-failed]` and `install`, and the admin page's «Встановити зараз» and «Спробувати
-ще раз». There is no other way to a downloaded, staged or installed package (no install from a
-local file); a test pins it at the source.
+check [--retry-failed]` and `install`, the admin page's «Встановити зараз» and «Спробувати
+ще раз», and the start's install of a release staged before it (its signed files kept by the
+check, judged again — "The moments a staged release is looked at", below). There is no other
+way to a downloaded, staged or installed package (no install from a file the gateway did not
+fetch and verify itself); a test pins it at the source.
 
 **Publishing order.** Put the files in place so that no gateway ever sees a manifest without
 its second file: the package first, then `manifest.json.sig` and `manifest.json.sig2`, and
@@ -173,6 +175,7 @@ staging_dir = "var/updates"    # default: `updates` beside the main database
 restart = "respawn"            # or "exit" (code 75) — see "Restart"
 preflight_timeout_secs = 180
 quiet_wait_secs = 60
+escalate_after_days = 3        # a normal release waiting this long installs as an urgent one; 0 — never
 ```
 
 A config without the section loads as before (updates off).
@@ -209,11 +212,106 @@ the database is backed up, a rollback over new fiscal facts is refused, and the 
 drains them when the link returns (pinned by
 `an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole`).
 
+### The moments a staged release is looked at
+
+The rules above are asked at these moments — nothing else changes in them (all registers
+quiet for a normal release; nothing in flight for any):
+
+* **every check** (`check_interval_secs`), as before;
+* **a shift closed — at once.** "The ledger became quiet" (`db::ledger_signal`) is a general
+  signal of the core, pulsed when a shift reaches `CLOSED` by any path (the write path's Z or
+  shift close, the auto-Z, the drain's finalize of an offline close, the operator's completion
+  or ruling, a senior cashier's close): the shifts repository's transition marks its
+  transaction, and the one place every write transaction commits (`db::tx::with_immediate`)
+  pulses AFTER the commit, outside the transaction — never blocking, never failing the
+  document; a rolled-back transaction pulses nothing. The update loop listens: a pulse makes it
+  look at the staged release NOW (no network — the source is asked at the checks only). With a
+  shift of another register still open, a normal release still waits. (A shift forced to
+  `ERROR` is not pulsed; the next check sees it.)
+* **at the start — before the core serves.** A release downloaded before the start is kept on
+  disk: the package and, in `<staging>/staged/`, its three signed files exactly as fetched
+  (`manifest.json`, `.sig`, `.sig2`, written when a check stages it). After the boot
+  reconciliation (which may itself close what was closing) and before the listeners' fronts are
+  filled, the start verifies the release AGAIN with the check's own functions — the release key
+  and the content (target, a version above the running one, `min_from_version`), the replay
+  rule, the two keys of the trust root, a package remembered as failed or rolled back, the
+  package's size and SHA-256 — and, when the rules allow (for a normal release: no shift open
+  on any register), asks for its install as the loop would: the core stops before it served
+  anything, the cash-register program gets `GATEWAY_UPDATING`, the install runs as always.
+  Nothing happens at start when: `[updates] enabled = false`; "only by the button" is on; the
+  files or the package are absent or incomplete (the loop downloads it later — the start never
+  waits for the network); any check refuses it (a package that failed its pre-flight or was
+  rolled back is NOT tried again at the next start — the state file's `failed_package`); the
+  rules say wait (the loop takes it from there). One attempt per start: an install at start
+  that changed nothing (the backup failed, …) is not tried again by the same process — it
+  serves.
+* **a normal release that found no moment for `escalate_after_days` (3) days** installs from
+  then on as an urgent one does — at the first moment nothing is in flight, shift open or not;
+  the install itself is then recorded with `urgency: urgent` in the state file. The days count
+  from when THIS gateway first had a release staged and waiting (`gateway_meta`,
+  `update.pending_since`), kept while ANY release is pending — a newer release that replaces
+  a waiting one inherits the wait — and cleared when the gateway installs one (the new program's
+  confirmation) or a check finds nothing newer. The gateway's own clock: a "first seen" in the
+  future (the clock was set back) is replaced by now — the count starts again; it neither waits
+  forever nor installs at once (a clock set FORWARD by more than the threshold does escalate).
+  The fact is reported ONCE per release through the problem journal: a WARNING audit row
+  `UPDATE_WAITED_FOR_CLOSED_SHIFT` (`code` = the version as `V0_2_5`, the days waited, since
+  when), class "operator action" — telemetry carries it like any problem. `0` — never.
+
+## What the cash-register program gets meanwhile
+
+The listeners (`[[listeners]]`, `rest_http`) are bound ONCE by the serving process — right
+after the start-up side of the update (step (f) below), before the core starts — and kept for
+the life of the process, across an install that changed nothing (`runtime::ingress::fronts`,
+`update::serve`). So the port answers from that moment on, never a refused connection:
+
+| when | every route (`POST /v1/ingress/:source`, `GET /v1/status/:fn`, `GET /v1/print/:fn`, any other) |
+|---|---|
+| from the bind until the core serves (migrations, boot reconciliation, the registers' fronts filled) | `503`, `error_code = GATEWAY_STARTING`, `Retry-After: 5`, «Програма запускається. Повторіть операцію за кілька секунд.» |
+| the core serves | the real answers; a register that is not provisioned: `503 FN_NOT_PROVISIONED`, as before |
+| an install was asked for: from BEFORE the core's stop, through the backup, the pre-flight and the swap, to this process's end | `503`, `error_code = GATEWAY_UPDATING`, `Retry-After: 30`, «Програма оновлюється. Повторіть операцію за хвилину.» |
+| the install ended before the swap (pre-flight failed, backup failed, the rules said no) | `GATEWAY_STARTING` while the core starts again, then the real answers |
+| between the old process's end and the new one's bind (1–2 s) | nothing answers (accepted) |
+
+The refusal is answered by the front alone: no pool, no write path, no inbox row — nothing was
+taken, so **the program repeats the same request with the same `idempotency_key`** after
+`Retry-After` and gets what the first request would have got (never a second document). The
+two codes and this rule are in the ingress contract (`rust/prro-ingress-contract`).
+
+So "the port answers" no longer means "the gateway is up": whatever waits for the gateway after
+a start waits for an answer other than `503 GATEWAY_STARTING` (the serving tests' helpers do),
+and whatever asks "is the gateway running?" counts `GATEWAY_STARTING` / `GATEWAY_UPDATING` as
+running (the rehearsal kit's start, service install, add-register and status do).
+
+The order of an install's stop: the front switches to `GATEWAY_UPDATING` FIRST, then the core
+stops through its ordinary graceful stop; a request the core was already answering (a document
+on its way to the tax service) finishes with its real answer — the core's stop waits until no
+request can reach it any more and none it was handed is still being answered, under the same
+shutdown grace as before (`ListenerFronts::quiesced`), and then for its write paths as always.
+No request sees a half-closed core: either its real answer or `GATEWAY_UPDATING`. A stop of the
+service (not an install) stops the listeners with the core, as before.
+
+`Retry-After: 30` for an install: on a pilot-sized ledger an install takes some ten to forty
+seconds (the stop, a `VACUUM INTO` of both databases, the new program's pre-flight on copies,
+the swap, the new start). `5` for a start: seconds.
+
+A listener the serving process could not bind before the start (a busy port, a config error)
+is left to the supervisor, which binds it as it always did and fails the start the same way —
+never a reason to roll a new program back before it even started. The M1-idle start
+(`[supervisor] enabled = false`) binds nothing, as before.
+
+**While a release waits for its moment** `GET /v1/status/:fn` says so (additive; `null` when
+none waits): `"pending_restart": {"reason": "update", "version": "0.2.5", "since":
+"2026-12-20T10:00:00Z", "waits_for": "shift_open" | "document_in_progress" | "operator"}` —
+"since" is the first look of this run that found that version waiting. The admin page's block
+«Оновлення програми» has the row «Чекає на момент встановлення» with the same.
+
 ## The install
 
-1. **(a) quiesce** — the service stops through its ordinary graceful stop (invariant #9: the
-   ingress stops taking requests, write paths and loops are joined under the shutdown grace);
-   the install takes the process lock and decides again over the ledger.
+1. **(a) quiesce** — the listeners' fronts answer `GATEWAY_UPDATING` from here on (above), then
+   the service stops through its ordinary graceful stop (invariant #9: a request it was
+   answering finishes, write paths and loops are joined under the shutdown grace); the install
+   takes the process lock and decides again over the ledger.
 2. **(b) backup** — both databases (`VACUUM INTO`, verified) into
    `<staging>/pre-update/pre-update-<version>-{main,secure}-….db`, after a free-space check.
    **Pruned:** where an update has just become terminal (`not_installed`, `confirmed`,
@@ -463,8 +561,10 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   then finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a
   program put back by hand is confirmed as if it were).
-* The staged release is held in memory: after a restart the next check downloads it again
-  (the verified package already in the staging directory is reused, not re-downloaded).
+* The staged release is held in memory for the loop: after a restart the next check asks the
+  source again (the verified package already in the staging directory is reused, not
+  re-downloaded). The start itself installs from the signed files kept on disk ("The moments a
+  staged release is looked at", above) — verified again, never trusted as they lie.
 * Pre-update backups are pruned to the newest three of each database (step (b)).
   `<program>.previous` / `.failed` do not grow (each is one file, replaced at the next swap /
   rollback). Downloaded packages (`<staging>/prro-<version>.pkg`, one per version) are not

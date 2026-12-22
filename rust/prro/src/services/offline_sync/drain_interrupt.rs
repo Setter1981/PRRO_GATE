@@ -28,7 +28,10 @@
 //!   and not issued is still the session's END (the drain's END step adopts it, the crash-recovery
 //!   finalize runs that step first — bd `PRRO_GATE-y84`, #608 — and never mints a second), and a
 //!   terminal one can never be replaced (the request id is unique): after any END row nothing may
-//!   follow it in the session;
+//!   follow it in the session. A KNOWN LIMIT: a register over a HELD END (its answer lost,
+//!   `held_resolution::is_held_session_end`) stays stopped while the link is down — it does not
+//!   sell offline meanwhile — and heals when the tax service answers: the held resolver settles the
+//!   END and the drain finishes;
 //! * I3 `MANUAL_RECONCILIATION` — no shift of the register is in manual reconciliation
 //!   (`delivery_resume::manual_reconciliation(..).none()`, the one definition);
 //! * I4 `RESERVATION_NOT_A_DRAIN_HOLD` / `RESTORED_HOLD` — an unresolved reservation of the

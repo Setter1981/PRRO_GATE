@@ -96,10 +96,17 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   intent marker written BEFORE the wire send (boot recovers `Sending → ErrorRetryable` with ZERO
   re-sends — boot never sends). The only resend is the held resolver's (slice E1a,
   `held_resolution.rs`; since slice E2 also for an offline document the drain holds after a lost
-  answer or a send that never left): the SAME stored bytes, only when `lastChk` shows the held
-  document's predecessor, at most three wire attempts per document in total by itself (an attempt
+  answer or a send that never left, and for the END of the offline session being delivered, held
+  the same way — `held_resolution::is_held_session_end`): the SAME stored bytes, only when `lastChk` shows the held
+  document's predecessor (for the register's first document: no check at all — "no document of this
+  register"), at most three wire attempts per document in total by itself (an attempt
   that provably never left is not counted); the
-  operator's «Передати ще раз» (`delivery_retry.rs`) sends through the same door with no cap. The
+  operator's «Передати ще раз» (`delivery_retry.rs`: a document the drain holds, the held END of
+  the session being delivered, or an online one the resolver may resend) sends through the same
+  door with no cap. Online the resolver takes a hold after a lost answer / `-3` of the types of ONE
+  list (`AUTO_RESOLVABLE_DOC_TYPES`: sale, return, service cash, cash advance, `SHIFT_OPEN`,
+  `Z_REPORT`; not `SHIFT_CLOSE`), and its acceptance moves the shift as a person's `Accepted`
+  does. A "not accepted" ruling is refused while a resend (anybody's) is inside its window. The
   test server refuses an exact copy of a document it holds with `-12` naming its own hash, and
   acceptance still needs the id from `lastChk` or the answer. M3b Pattern C adds
   `OFFLINE_LOCAL_ACK` (durable offline commit, precedes drain). Non-happy terminals: `REJECTED`,
@@ -120,12 +127,18 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   answered for a person: `HOLD_NEEDS_A_PERSON`) — and once the tax service answers, the classic stop
   is restored and today's rules apply unchanged. Every interrupt runs under the register's write
   lease (after the App reconcile mutex for the drain's); the drain's back-off is kept, and the
-  return-online probe tick leaves a register alone while its drain is not due.
+  return-online probe tick leaves a register alone while its drain is not due. A session's backlog
+  is done when every offline document of it is `ACK`, ruled out (`REQUIRES_MANUAL_RECONCILIATION` +
+  `chain_superseded_at`), or never owed (`CANCELLED` / `ABORTED`) —
+  `fiscal_documents::session_drain_completable`. The drain then sends the END (none without a live
+  BEGIN) and closes the session `CLOSED`, so a "not accepted" ruling no longer leaves the register
+  in `GOING_ONLINE` for ever. If the shift's own Z or offline opening is among the dead ones, the
+  shift goes to manual reconciliation instead.
 - Node: `ONLINE / GOING_OFFLINE / OFFLINE / GOING_ONLINE / BLOCKED / STOP_MODE / CRYPTO_DEGRADED`
 
-**Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`; (2) ambiguous wire timeout for online SHIFT_OPEN / Z_REPORT (edges 4 + 12, cannot determine if DPS accepted); (3) operator-driven force seam.
+**Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). A held END of the offline session (a lost answer, `-3`, a send that never left) is NOT a drain reject: no shift is escalated, the held resolver settles it, the drain's next tick finalizes over the issued END, and a "not accepted" ruling on it is refused (`SESSION_END_ONLY_DELIVERED`); a definite refusal of the END, or an answer that cannot be used, still escalates. **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`; (2) **not a trigger in the code (corrected 2026-12-22):** a lost answer (or `-3`, or a send that never left) of an online SHIFT_OPEN / Z_REPORT (edges 4 + 12) is a HOLD — the document `SENDING`, the node `STOP_MODE`, the shift still `OPENING` / `CLOSING` — which the held resolver settles by `lastChk` like a sale's. A person's are a foreign tip, an unreadable answer, a refused resend (after `-2` / `-15` it asks `lastChk` once more first), and `-2` / `-15` on a first-sent Z; (3) operator-driven force seam.
 
-**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **seven** recorded
+**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **eight** recorded
 points (corrected 2026-12-21: the list used to say four and left out the offline issuance and the
 operator's reseed), and every consumer reads it through ONE projection,
 `fiscal_documents::active_chain_tip_unsigned_xml_sha256` (NC-03 boot reconstruction, MacReseed
@@ -158,7 +171,27 @@ Every mover that leaves no issued document behind writes its witness in the SAME
    button, `services::reconciliation::adopt`) — for a register whose ledger never issued a
    document: advances to `sha256(eContent(lastChk.data_sign))`, a **non-document** seed, with a
    `chain_seed_transitions` witness of source `ADOPTED` in the same tx (written only when the
-   projected tip moves); `next_lnd` is not touched, the Z counter is only raised.
+   projected tip moves); `next_lnd` is not touched, the Z counter is only raised;
+8. **re-chain of the undelivered offline tail** (`offline_sync::rechain::rechain_tail`, called
+   by the drain's look at `lastChk` before its first send of a session) — a document whose bytes
+   have never left may be re-chained, one whose bytes have ever left (a delivery reservation with
+   `call_started_at`) may not. When the tax service's latest check is explained and is not what
+   the tail was signed on (today one cause: our own code request whose answer was lost), every
+   `OFFLINE_LOCAL_ACK` document of the live session is rebuilt on the new previous hash and
+   signed again OUTSIDE any transaction — only the hash inside `<MAC>` changes, proven per
+   document by rebuilding its stored XML byte for byte first — and ONE transaction replaces the
+   rows and the stored files and moves the seed, by a compare-and-set on the old tip, to the last
+   document's new hash (issued documents, so no witness of the seed's own; the cause's
+   `T112_CONFIRMED_LATE` witness is written with it); one Warning row `OFFLINE_TAIL_RECHAINED`
+   keeps the hashes printed on the customers' paper. Refused by name with nothing changed
+   (`RechainRefusal`) when anything of the tail is in flight or has left. The boot tip guard does
+   not block on that state: the tax service's latest check being our own outstanding code request
+   is `TipConsistency::OwnOutstandingRequest` (`TIP_GUARD_DEFERRED_OWN_REQUEST`) — explained, and
+   left to the drain.
+
+The supervisor's return-online probe drains the register it moved to `GOING_ONLINE` in the same
+pass (`supervisor::drain_register`, shared with the drain tick), so an ordinary return has no
+minute of refused sales; a drain tick skipped by the mode gate leaves the back-off as it is.
 
 Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
 the projection already holds.
