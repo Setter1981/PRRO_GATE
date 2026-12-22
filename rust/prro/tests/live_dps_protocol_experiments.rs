@@ -10435,7 +10435,10 @@ async fn e51_body(run: &mut Run, source: CodesSource, rec: &mut E51Rec) -> Resul
     run.note(&[
         ("event", "E51_CODES".into()),
         ("begin", rec.codes[0].clone()),
-        ("reserved_for_the_way_out", rec.codes[1..E51_CODES].join(",")),
+        (
+            "reserved_for_the_way_out",
+            rec.codes[1..E51_CODES].join(","),
+        ),
     ]);
     // BEGIN and END signed together before anything is sent.
     let now = chrono::Utc::now();
@@ -10537,10 +10540,7 @@ async fn e51_finish(run: &mut Run, rec: &E51Rec, event: &str, body_outcome: &str
     run.note(&[
         ("event", event.into()),
         ("empty_session_end", e51_outcome(E51Doc::End, &rec.sent)),
-        (
-            "status_after",
-            rec.status_after.clone().unwrap_or_default(),
-        ),
+        ("status_after", rec.status_after.clone().unwrap_or_default()),
         ("shift_open_after", e51_outcome(E51Doc::Open, &rec.sent)),
         ("begin", e51_outcome(E51Doc::Begin, &rec.sent)),
         ("way_out_open", e51_outcome(E51Doc::WayOpen, &rec.sent)),
@@ -13056,7 +13056,13 @@ fn e51_outcomes_unused_codes_and_the_line_by_hand() {
         answer: answer.into(),
     };
     let mut sent = vec![
-        rec(E51Doc::Begin, Some("c1"), Sent::Accepted, Some(true), "OK(id=1)"),
+        rec(
+            E51Doc::Begin,
+            Some("c1"),
+            Sent::Accepted,
+            Some(true),
+            "OK(id=1)",
+        ),
         rec(
             E51Doc::End,
             None,
