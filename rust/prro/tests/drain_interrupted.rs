@@ -557,10 +557,12 @@ async fn a4_the_tax_service_says_not_online_while_it_holds_the_session_and_the_p
         .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(60))
         .await;
     supervisor_probe(&g).await;
+    // The probe drains the register it moved in the same pass (`supervisor::drain_register`):
+    // the register is past `GOING_ONLINE` already when the probe's tick returns.
     assert_eq!(
         node_mode(pool).await,
-        "GOING_ONLINE",
-        "the session held there is the register's own"
+        "ONLINE",
+        "the session held there is the register's own, and the probe's pass delivered it"
     );
     let last = audit_rows(pool, "RETURN_ONLINE_PROBE_SUCCESS")
         .await
