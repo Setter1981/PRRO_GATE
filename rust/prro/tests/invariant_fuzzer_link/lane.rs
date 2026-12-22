@@ -1611,6 +1611,9 @@ impl Case {
         if g1 || g2 || g4 || g4_own || self.reads_explains(reg).is_some() {
             return;
         }
+        if self.reads_admits_refusal(reg, ans).await {
+            return;
+        }
         let r = &self.w.regs[reg];
         let demanded = self.w.rounds_since_change >= K || !r.in_delivery_at_change;
         if demanded {

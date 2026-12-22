@@ -233,14 +233,15 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 ops
             }
         ),
-        // The drain's first confirm lost, the drain interrupted by the next round's, a start over
-        // the OFFLINE register (its SENT probe brings the document to KVT1): the next drain's
-        // re-entry.
+        // The drain's first confirm lost, the drain interrupted, a start over the OFFLINE register
+        // (its SENT probe brings the document to KVT1): the next drain's re-entry. Rarely reached
+        // while the link lane's FINDING-1 stands: the tax service holds the session open, so no
+        // next drain comes by itself.
         3 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![
             Op::LinkDown(Down::Refused),
             Op::Doc { reg, kind: Kind::Sale },
             Op::DropAt { n: 3, took: true },
-            Op::Ticks(2),
+            Op::Ticks(1),
             Op::LinkUp,
             Op::Reboot,
             f.on(reg),
@@ -497,8 +498,9 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         place: "services/write_path/inline.rs, quiesce_shift_before_z -> Pending",
         condition: |e, what| is_inline_confirm(e) && matches!(what, What::RefusedOverUnconfirmed),
     },
-    // The two below follow from a finding above without a further broken answer: their conditions
-    // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`]), not over an event.
+    // The three below follow from a finding above without a further broken answer: their conditions
+    // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],
+    // [`Case::dead_session`]), not over an event.
     ReadFinding {
         id: RESTS_AT_KVT2,
         ordinary: false,
@@ -521,10 +523,22 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                 Mismatch",
         condition: |_, _| false,
     },
+    ReadFinding {
+        id: DEAD_SESSION,
+        ordinary: false,
+        what: "after READ-3 / READ-12 over a drained document of the live offline session: its \
+               BEGIN in manual reconciliation — every offline sale refused (503 \
+               OFFLINE_SESSION_BEGIN_PENDING); its last document so — the drain skips the empty \
+               backlog and never ends the session: GOING_ONLINE for good (503 NODE_GOING_ONLINE)",
+        place: "services/write_path/inline.rs, ensure_offline_session_begin; \
+                services/offline_sync/backlog_drain.rs, OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
+        condition: |_, _| false,
+    },
 ];
 
 const RESTS_AT_KVT2: &str = "READ-11";
 const MANUAL_TIP: &str = "READ-12";
+const DEAD_SESSION: &str = "READ-13";
 
 fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
@@ -888,14 +902,59 @@ impl Case {
         }
     }
 
-    /// READ-11 / READ-12 at the settle: the register works and every document of it still resting is
-    /// one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
-    /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift).
+    /// READ-13: the live offline session of the register holds a document a finding sent to manual
+    /// reconciliation. Gives the refusal this explains: `OFFLINE` over its BEGIN, or
+    /// `GOING_ONLINE` with nothing of the session left to deliver.
+    async fn dead_session(&self, reg: usize) -> Option<&'static str> {
+        let reads = self.reads.as_ref()?;
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        let docs: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT lower(hex(fd.document_id)), fd.doc_type, fd.state FROM fiscal_documents fd \
+               JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
+             WHERE s.fiscal_number = ? AND s.state IN ('OPENING', 'OPEN', 'DRAINING')",
+        )
+        .bind(fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        let manual: Vec<&str> = (docs.iter())
+            .filter(|(id, _, state)| {
+                state == "REQUIRES_MANUAL_RECONCILIATION" && reads.document_taint(id)
+            })
+            .map(|(_, doc_type, _)| doc_type.as_str())
+            .collect();
+        let delivered = (docs.iter()).all(|(_, _, s)| !lane::RESTING.contains(&s.as_str()));
+        match gateway::node_mode(self.lane.db(), fn_id).await.as_str() {
+            "OFFLINE" if manual.contains(&"OFFLINE_SESSION_BEGIN") => {
+                Some("OFFLINE_SESSION_BEGIN_PENDING")
+            }
+            "GOING_ONLINE" if !manual.is_empty() && delivered => Some("NODE_GOING_ONLINE"),
+            _ => None,
+        }
+    }
+
+    /// P4: is this refusal, with the link down, READ-13's?
+    pub async fn reads_admits_refusal(&mut self, reg: usize, ans: &Ans) -> bool {
+        let Ans::Refused(code) = ans else {
+            return false;
+        };
+        let admitted = self.dead_session(reg).await == Some(code.as_str());
+        if admitted {
+            self.r().stats.finding(DEAD_SESSION);
+        }
+        admitted
+    }
+
+    /// READ-11 / READ-12 / READ-13 at the settle: the register works and every document of it still
+    /// resting is one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
+    /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or it is
+    /// `GOING_ONLINE` over a [`Case::dead_session`].
     pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
         let reads = self.reads.as_ref()?;
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gateway::node_mode(self.lane.db(), &fn_id).await != "ONLINE" {
-            return None;
+            let dead = self.dead_session(reg).await == Some("NODE_GOING_ONLINE");
+            return dead.then_some(DEAD_SESSION);
         }
         let mut refused: HashSet<String> = HashSet::new();
         for q in self.w.reqs.iter().filter(|q| q.reg == reg) {
@@ -926,7 +985,7 @@ impl Case {
 
     /// The settle stopped for `finding`: the ones that rest until then are counted here.
     pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if finding == RESTS_AT_KVT2 || finding == MANUAL_TIP {
+        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION].contains(&finding) {
             self.r().stats.finding(finding);
         }
     }
