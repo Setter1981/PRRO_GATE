@@ -48,8 +48,9 @@
 //! writes CRITICAL rows), FINDING-4 (the replay of an issued return / service cash-out / cash
 //! advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5 part: a session END with no answer stops the register for a person),
 //! FINDING-6 (an online document's hold whose three resends were lost stays stopped: «Передати ще
-//! раз» is for drain holds only). The masked findings are counted and printed at the end of each
-//! test with the reach counters and the settle's distribution.
+//! раз» is for drain holds only), FINDING-7 (an older shift's unconfirmed Z sends the open shift to
+//! manual reconciliation). The masked findings are counted and printed at the end of each test with
+//! the reach counters and the settle's distribution.
 //!
 //! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
 //! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`;
@@ -437,6 +438,28 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P3 for that replay only (the witness keeps what it had)",
         still_demanded: "everything else; P2's end holds the document at the server once",
     },
+    // Hides the open shift sent to manual reconciliation over an older shift's Z; removed by the
+    // fix (the reproduction: `a_flapping_link_over_an_old_z_leaves_the_open_shift_alone`).
+    Gap {
+        id: "FINDING-7",
+        decision: "none — a defect: an older shift's Z in KVT1, its second lastChk dropped in \
+                   five rounds, and online_convergence::handle_superseded_shift_hold sends the \
+                   register's CURRENT shift to manual reconciliation",
+        condition: "the two Critical rows of that escalation (CONVERGE_SUPERSEDED_SHIFT_BOUND_CAS \
+                    / _ESCALATE_MANUAL) when the document they name is not of the register's \
+                    current shift; the register's current shift in manual reconciliation by such \
+                    a row",
+        admitted: "P6 for those rows; P4: a refusal while so; P5 for that register, P2's end only \
+                   for a document at the server of a request with no answer (the stopped register \
+                   answers it \"in flight\")",
+        still_demanded: "P1, P3, the rest of P2; everything for every other register",
+    },
+];
+
+/// The Critical rows of FINDING-7's one escalation.
+const SUPERSEDED_BOUND_ROWS: [&str; 2] = [
+    "CONVERGE_SUPERSEDED_SHIFT_BOUND_CAS",
+    "CONVERGE_SUPERSEDED_SHIFT_BOUND_ESCALATE_MANUAL",
 ];
 
 /// FINDING-4's exact condition: a replay of a request that was answered done, its command one the
@@ -1381,7 +1404,8 @@ impl Case {
         self.p1_ledger("after the step").await;
         self.p2_server_holds_what_was_issued().await;
         self.reads_state().await;
-        self.p6_no_critical_row(&rows, gaps_before, &gaps_after);
+        self.p6_no_critical_row(&rows, gaps_before, &gaps_after)
+            .await;
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
         }
@@ -1591,6 +1615,10 @@ impl Case {
         if self.reads_admits_refusal(reg, ans).await {
             return;
         }
+        if refused_code.is_some() && self.finding_7(reg).await {
+            self.findings.insert("FINDING-7");
+            return;
+        }
         let r = &self.w.regs[reg];
         let demanded = self.w.rounds_since_change >= K || !r.in_delivery_at_change;
         if demanded {
@@ -1655,6 +1683,8 @@ impl Case {
                         masked.push((*reg, "FINDING-5"));
                     } else if self.finding_6(*reg).await {
                         masked.push((*reg, "FINDING-6"));
+                    } else if self.finding_7(*reg).await {
+                        masked.push((*reg, "FINDING-7"));
                     } else if let Some(finding) = self.reads_explains(*reg) {
                         masked.push((*reg, finding));
                     } else if let Some(finding) = self.reads_explains_rest(*reg).await {
@@ -1743,6 +1773,44 @@ impl Case {
             && active_hold(pool, fn_id)
                 .await
                 .is_some_and(|h| h.doc_type == "OFFLINE_SESSION_END")
+    }
+
+    /// FINDING-7's exact condition for register `reg` now: its current shift is in manual
+    /// reconciliation by the superseded bound over a document of another shift.
+    async fn finding_7(&self, reg: usize) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM node_state ns \
+               JOIN audit_log a ON a.event_type = ?2 \
+                AND a.entity_id = lower(hex(ns.current_shift_id)) \
+               JOIN fiscal_documents fd ON lower(hex(fd.document_id)) = \
+                    json_extract(a.event_payload_json, '$.document_id') \
+             WHERE ns.fiscal_number = ?1 AND fd.shift_id <> ns.current_shift_id \
+               AND ns.shift_state = 'REQUIRES_MANUAL_RECONCILIATION')",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .bind(SUPERSEDED_BOUND_ROWS[0])
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
+    }
+
+    /// Is the Critical row one of FINDING-7's two, over a document that is not of its register's
+    /// current shift?
+    async fn finding_7_row(&self, row: &AuditRow) -> bool {
+        if !SUPERSEDED_BOUND_ROWS.contains(&row.1.as_str()) {
+            return false;
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_log a \
+               JOIN fiscal_documents fd ON lower(hex(fd.document_id)) = \
+                    json_extract(a.event_payload_json, '$.document_id') \
+               JOIN node_state ns ON ns.fiscal_number = fd.fiscal_number \
+             WHERE a.audit_id = ? AND fd.shift_id <> ns.current_shift_id)",
+        )
+        .bind(row.0)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
     }
 
     /// FINDING-6's exact condition for register `reg` now.
@@ -1970,10 +2038,14 @@ impl Case {
     }
 
     /// P6 — no Critical row outside an open gap (G2, G3, G4) or a FINDING row's condition.
-    fn p6_no_critical_row(&mut self, rows: &[AuditRow], before: &[Gaps], after: &[Gaps]) {
+    async fn p6_no_critical_row(&mut self, rows: &[AuditRow], before: &[Gaps], after: &[Gaps]) {
         let mut critical = Vec::new();
         for row in rows.iter().filter(|r| r.2 == "CRITICAL") {
             if self.reads_admits_row(row.0) {
+                continue;
+            }
+            if self.finding_7_row(row).await {
+                self.findings.insert("FINDING-7");
                 continue;
             }
             match critical_row_finding(&row.1, row.4.as_deref()) {

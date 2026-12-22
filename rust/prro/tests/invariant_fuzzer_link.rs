@@ -144,21 +144,44 @@ fn witness_a_late_replay_of_an_old_z() {
 /// the first answer says "a newer check of ours", the second is to prove the Z by it. The link
 /// drops at the second one, five rounds in all (not in a row): each counts as a tick the Z was
 /// superseded, and at the fifth `online_convergence::handle_superseded_shift_hold` sends the
-/// register's CURRENT shift — open, not the Z's — to manual reconciliation.
-#[test]
+/// register's CURRENT shift — open, not the Z's — to manual reconciliation. Asserted on the gateway
+/// itself: the lane masks it.
+#[tokio::test]
 #[ignore = "FINDING-7: a dropped second lastChk counts to the superseded-shift bound, and the bound \
             sends the register's current shift, not the old Z's, to manual reconciliation"]
-fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
-    use lane::Op;
-    let mut ops = vec![
-        Op::Kill { n: 2, took: false },
-        Op::ZReport { reg: 0 },
-        Op::ShiftOpen { reg: 0 },
-    ];
+async fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.kill_at(2, false);
+    let killed = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
+    assert!(killed.is_none(), "the process died: {killed:?}");
+    let a = lane.pos(0, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    assert!(a.as_ref().is_some_and(|a| a.done()), "{a:?}");
     for _ in 0..5 {
-        ops.extend([Op::DropAt { n: 2, took: true }, Op::Ticks(1)]);
+        lane.link.drop_at(2, true);
+        assert!(lane.ticks(1).await);
     }
-    lane::run_case(1, &ops);
+    let shifts: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM shifts WHERE fiscal_number = ? ORDER BY rowid")
+            .bind(&fn_id)
+            .fetch_all(lane.db())
+            .await
+            .unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT severity || ' ' || entity_type || ' ' || event_type FROM audit_log \
+         WHERE event_type LIKE 'CONVERGE_SUPERSEDED%' ORDER BY audit_id",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        shifts,
+        ["CLOSED", "OPENED"],
+        "\nTRACE {}\nTRACE {}",
+        describe(&lane, &fn_id).await,
+        rows.join("\nTRACE ")
+    );
 }
 
 /// The ledger oracle is clean.
