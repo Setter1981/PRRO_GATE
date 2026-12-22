@@ -77,12 +77,53 @@ pub trait Gateway {
     /// `GET /v1/status/<register>`.
     fn status(&mut self, register: &str) -> Result<Reply, String>;
     /// Wait `pause` after the gateway said "come back" ([`is_gateway_busy`]), before the same
-    /// request is sent again. The real gateway sleeps; a stand-in may only note it. (This
-    /// mirror has no stop of its own to cut the wait short: it runs in a console, and Ctrl+C
-    /// ends the process — the request waited for is not done, the next run sends it again.)
-    fn wait_busy(&mut self, pause: Duration) {
-        std::thread::sleep(pause);
+    /// request is sent again; `true` = a stop was asked for (`stop_requested`), and the wait
+    /// ended there. The real gateway sleeps; a stand-in may only note it.
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+        sleep_unless_stopped(pause, stop_requested)
     }
+}
+
+/// Sleep `pause`, looking every 100 ms whether a stop was asked for; `true` when it was.
+pub fn sleep_unless_stopped(pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut left = pause;
+    loop {
+        if stop_requested() {
+            return true;
+        }
+        if left.is_zero() {
+            return false;
+        }
+        let step = left.min(STEP);
+        std::thread::sleep(step);
+        left -= step;
+    }
+}
+
+/// What `run` and the service (`crate::service`) are started with, checked by `main`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// TEST register → its gateway's address.
+    pub gateways: BTreeMap<String, String>,
+    pub config: Config,
+    /// The tap's spool folder.
+    pub folder: PathBuf,
+    pub state: PathBuf,
+    pub journal: PathBuf,
+    pub heartbeat_dir: Option<PathBuf>,
+    /// `--from-now`.
+    pub from_now: bool,
+}
+
+/// The line `run` prints (and the service logs) after a pass.
+pub fn pass_line(counts: &Counts) -> Value {
+    json!({"pass": counts.to_json()})
+}
+
+/// The line `run` prints (and the service logs) when `--from-now` left something recorded out.
+pub fn from_now_line(operations_left_out: u64) -> Value {
+    json!({"from_now": {"operations_left_out": operations_left_out}})
 }
 
 /// The two codes with which the gateway says "come back": answered `503` with a `Retry-After`
@@ -194,12 +235,36 @@ pub enum Stop {
     NotTest {
         register: String,
         reason: String,
+        /// The gateway answered for certain: it named another mode, or said the address is not
+        /// this register's (`403`). `false`: it did not say (an old gateway, a register not set
+        /// up yet, an error of its own) — that can change without the mirror's settings.
+        certain: bool,
+    },
+    /// The state file is there and is not one this program can read as its own.
+    StateDamaged {
+        path: PathBuf,
+        reason: String,
     },
     Spool(SpoolError),
     Io {
         path: PathBuf,
         reason: String,
     },
+    /// A stop was asked for ([`Runner::stop_requested`]): what was in progress is not done, and
+    /// goes under the same key at the next start. [`Runner::pass`] never returns it.
+    Requested,
+}
+
+impl Stop {
+    /// Waiting and trying again cannot mend it: the settings or the state file must be changed.
+    /// Everything else may pass by itself (the gateway down, starting or being updated, a folder
+    /// not there yet, a file held by another program).
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotTest { certain: true, .. } | Self::StateDamaged { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for Stop {
@@ -209,12 +274,17 @@ impl std::fmt::Display for Stop {
                 f,
                 "the gateway did not answer for {what}: {reason} — stopped; nothing after it was sent"
             ),
-            Self::NotTest { register, reason } => write!(
+            Self::NotTest {
+                register, reason, ..
+            } => write!(
                 f,
                 "register {register} is not a test register as far as its gateway says: {reason} — nothing is sent to it"
             ),
             Self::Spool(error) => write!(f, "{error}"),
-            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+            Self::Io { path, reason } | Self::StateDamaged { path, reason } => {
+                write!(f, "{}: {reason}", path.display())
+            }
+            Self::Requested => write!(f, "a stop was asked for"),
         }
     }
 }
@@ -333,7 +403,7 @@ pub fn plan(
         OpKind::Unclosed => {
             return skip(
                 "RECEIPT_NOT_CLOSED",
-                "the connection ended with the receipt open",
+                "the connection ended, or the device took a shift command, with the receipt open",
             )
         }
         OpKind::Refused { opcode, code } => {
@@ -678,7 +748,9 @@ fn stop_kind(stop: &Stop) -> Option<&'static str> {
         Stop::Spool(SpoolError::NewerFormat { .. }) => Some(kind::SPOOL_NEWER_FORMAT),
         Stop::Spool(SpoolError::Io { .. }) => Some(kind::SPOOL_READ_FAILED),
         // The state file and the journal: recorded at the call, which knows which it was.
-        Stop::Io { .. } => None,
+        Stop::Io { .. } | Stop::StateDamaged { .. } => None,
+        // Asked for: not an error.
+        Stop::Requested => None,
     }
 }
 
@@ -816,9 +888,26 @@ pub struct Runner<'a, G: Gateway> {
     pub verified: &'a mut BTreeSet<String>,
     /// Where counters and errors are reported, if anywhere (`--heartbeat-dir`).
     pub heartbeat: Option<&'a Heartbeat>,
+    /// Whether a stop was asked for (the service; a console run never asks). Looked at before
+    /// each operation, before each request and during every wait.
+    pub stop_requested: &'a dyn Fn() -> bool,
+}
+
+/// [`Runner::stop_requested`] of a run nobody stops but by ending the process.
+pub fn never_stopped() -> bool {
+    false
 }
 
 impl<G: Gateway> Runner<'_, G> {
+    /// `Err(Stop::Requested)` once a stop was asked for.
+    fn go_on(&self) -> Result<(), Stop> {
+        if (self.stop_requested)() {
+            Err(Stop::Requested)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Report to the heartbeat, if there is one.
     fn beat(&self, report: impl FnOnce(&Heartbeat)) {
         if let Some(heartbeat) = self.heartbeat {
@@ -884,7 +973,8 @@ impl<G: Gateway> Runner<'_, G> {
         Ok(Some(left_out))
     }
 
-    /// Deal with every operation of `files` not yet done (files in the order given).
+    /// Deal with every operation of `files` not yet done (files in the order given). A stop asked
+    /// for ends the pass early, the state file written, with what it did until then.
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
         self.beat(|h| h.add(counter::PASSES, 1));
         self.pass_over(files).inspect_err(|stop| {
@@ -918,14 +1008,17 @@ impl<G: Gateway> Runner<'_, G> {
         // The device's shift per register, rebuilt from the whole recording at every pass.
         let mut shifts: BTreeMap<String, ShiftSums> = BTreeMap::new();
         for (index, connection) in spool.connections.iter().enumerate() {
-            self.connection(
+            match self.connection(
                 connection,
                 &assembled[index],
                 &mut state,
                 &mut shifts,
                 &mut counts,
                 backlog.as_mut().map(|backlog| (backlog, index)),
-            )?;
+            ) {
+                Err(Stop::Requested) => break,
+                other => other?,
+            }
         }
         self.save(&state)?;
         Ok(counts)
@@ -967,6 +1060,7 @@ impl<G: Gateway> Runner<'_, G> {
             if op.frame < start {
                 continue;
             }
+            self.go_on()?;
             let record = self.one(
                 connection,
                 op,
@@ -1311,7 +1405,8 @@ impl<G: Gateway> Runner<'_, G> {
 
     /// POST one command, asking again while the gateway is unreachable or still working, and
     /// after the wait it asked for while it says "come back" ([`is_gateway_busy`]) — always the
-    /// same command, the same key.
+    /// same command, the same key. A stop asked for is seen before each POST and in every wait,
+    /// never after an answer: an answer that came is always used.
     fn send(&mut self, register: &str, command: &Value) -> Result<Reply, Stop> {
         self.verify(register)?;
         let unreachable = |reason: String| Stop::GatewayUnreachable {
@@ -1328,8 +1423,9 @@ impl<G: Gateway> Runner<'_, G> {
         let mut repeat = false;
         loop {
             if repeat {
-                std::thread::sleep(self.retry.pause);
+                sleep_unless_stopped(self.retry.pause, self.stop_requested);
             }
+            self.go_on()?;
             self.beat(|h| {
                 h.add(counter::COMMANDS_POSTED, 1);
                 if repeat {
@@ -1342,8 +1438,7 @@ impl<G: Gateway> Runner<'_, G> {
                 // "Come back": nothing was recorded — not an answer, not a retry; the same
                 // request again once the gateway's wait is over.
                 Ok(reply) if is_gateway_busy(&reply) => {
-                    self.wait_as_asked(&reply, &mut waited)
-                        .map_err(unreachable)?;
+                    self.wait_as_asked(&reply, &mut waited, &unreachable)?;
                     repeat = false;
                     continue;
                 }
@@ -1355,6 +1450,7 @@ impl<G: Gateway> Runner<'_, G> {
                 }
                 Err(reason) => last = reason,
             }
+            self.go_on()?;
             unanswered += 1;
             if unanswered >= self.retry.attempts.max(1) {
                 return Err(unreachable(last));
@@ -1364,19 +1460,27 @@ impl<G: Gateway> Runner<'_, G> {
     }
 
     /// The gateway said "come back": wait as it asked ([`busy_wait`]), counted — unless this
-    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `Err` says why it is unanswered.
-    fn wait_as_asked(&mut self, reply: &Reply, waited: &mut Duration) -> Result<(), String> {
+    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `unreachable` of why it is
+    /// unanswered. A stop asked for ends the wait.
+    fn wait_as_asked(
+        &mut self,
+        reply: &Reply,
+        waited: &mut Duration,
+        unreachable: &dyn Fn(String) -> Stop,
+    ) -> Result<(), Stop> {
         let pause = busy_wait(reply.retry_after.as_deref());
         if *waited + pause > BUSY_WAIT_CAP {
-            return Err(format!(
+            return Err(unreachable(format!(
                 "it still answers HTTP 503 {} after {} s of waiting",
                 reply.body["error_code"].as_str().unwrap_or("?"),
                 waited.as_secs()
-            ));
+            )));
         }
         *waited += pause;
         self.beat(|h| h.add(counter::GATEWAY_BUSY_WAITS, 1));
-        self.gateway.wait_busy(pause);
+        if self.gateway.wait_busy(pause, self.stop_requested) {
+            return Err(Stop::Requested);
+        }
         Ok(())
     }
 
@@ -1393,26 +1497,37 @@ impl<G: Gateway> Runner<'_, G> {
         };
         let mut waited = Duration::ZERO;
         let reply = loop {
-            let reply = self.gateway.status(register).map_err(unreachable)?;
+            self.go_on()?;
+            let reply = match self.gateway.status(register) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    self.go_on()?;
+                    return Err(unreachable(reason));
+                }
+            };
             if !is_gateway_busy(&reply) {
                 break reply;
             }
-            self.wait_as_asked(&reply, &mut waited)
-                .map_err(unreachable)?;
+            self.wait_as_asked(&reply, &mut waited, &unreachable)?;
         };
-        let not_test = |reason: String| Stop::NotTest {
+        let not_test = |certain: bool, reason: String| Stop::NotTest {
             register: register.to_owned(),
             reason,
+            certain,
         };
         match (reply.status, reply.body.get("fiscal_mode").and_then(Value::as_str)) {
             (200, Some("test")) => {
                 self.verified.insert(register.to_owned());
                 Ok(())
             }
-            (status, Some(mode)) => Err(not_test(format!(
+            (status, Some(mode)) => Err(not_test(mode != "test", format!(
                 "its status answer (HTTP {status}) says fiscal_mode {mode:?}"
             ))),
-            (status, None) => Err(not_test(format!(
+            (403, None) => Err(not_test(true, format!(
+                "HTTP 403 {}: the address of --gateway-map is another register's",
+                reply.body["error_code"].as_str().unwrap_or("-")
+            ))),
+            (status, None) => Err(not_test(false, format!(
                 "its status answer (HTTP {status}) does not say the fiscal mode (a gateway too old to say it, or not that register's gateway)"
             ))),
         }
@@ -1506,12 +1621,15 @@ fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
 }
 
 pub fn load_state(path: &Path) -> Result<State, Stop> {
+    let damaged = |why: String| Stop::StateDamaged {
+        path: path.to_path_buf(),
+        reason: format!("the state file is damaged ({why}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
+    };
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| Stop::Io {
-            path: path.to_path_buf(),
-            reason: format!("the state file is damaged ({e}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
-        }),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        // Not UTF-8.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(damaged(e.to_string())),
         Err(e) => Err(Stop::Io {
             path: path.to_path_buf(),
             reason: e.to_string(),
@@ -1709,6 +1827,7 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
 // ── The real gateway ─────────────────────────────────────────────────────
 
 /// The gateway over HTTP: each register at its own address (`--gateway-map`).
+#[derive(Clone)]
 pub struct HttpGateway {
     by_register: BTreeMap<String, String>,
     agent: ureq::Agent,

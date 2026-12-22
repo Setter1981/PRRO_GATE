@@ -412,8 +412,9 @@ impl Gateway for Fake {
         })
     }
 
-    fn wait_busy(&mut self, pause: Duration) {
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
         self.waits.push(pause);
+        stop_requested()
     }
 }
 
@@ -489,6 +490,7 @@ impl Stand {
             journal_path: &self.journal_path(),
             verified: &mut verified,
             heartbeat,
+            stop_requested: &run::never_stopped,
         }
         .pass(files)
     }
