@@ -2140,7 +2140,11 @@ mod directed {
                 "row 19 is armed while the lost answer rests"
             );
             watched(&mut ctx, Op::Reboot).await;
-            assert_ne!(ctx.read_seed().await, before, "fixture: the start settled it");
+            assert_ne!(
+                ctx.read_seed().await,
+                before,
+                "fixture: the start settled it"
+            );
             assert!(
                 !record_of(ctx.fn_id()).armed_codes_fork,
                 "row 19 is disarmed once the lost answer is settled"
