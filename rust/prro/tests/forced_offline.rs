@@ -36,6 +36,7 @@ use prro::runtime::coding::Coding;
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::{FiscalError, WritePathEntry};
 use prro::services::offline_sync::auto_entry::DpsReachability;
+use prro::services::offline_sync::backlog_drain;
 use prro::services::offline_sync::offline_hold::{self, Deadlines, Hold};
 use prro::services::offline_sync::return_online_probe::{SkipReason, TickOutcome};
 use prro::services::reconciliation::runtime::RuntimeView;
@@ -49,7 +50,6 @@ use prro::transports::dps::dto::{
 };
 use prro::transports::dps::error::DpsError;
 use prro::transports::dps::RawSendObservation;
-use prro::ScheduledDrainOutcome;
 use prro_telemetry_contract as c;
 
 use common::{ack, det_signing_ctx, det_signing_ctx_for, StubDpsChannel};
@@ -368,15 +368,17 @@ impl Rig {
             signing_ctx: &signing_ctx,
             fn_sign: &fn_sign,
         };
-        let ran = self
-            .app
-            .drain_offline_backlog_scheduled(FN, &view)
-            .await
-            .expect("the drain runs for a GOING_ONLINE register");
-        assert!(
-            matches!(&ran, ScheduledDrainOutcome::Ran(summary) if summary.finalized()),
-            "{ran:?}"
-        );
+        // By the hand-moved clock: the session's end counts in the month's offline time.
+        let ran = backlog_drain::drain_with_clock(
+            &common::drain_test_guard(),
+            self.db(),
+            &view,
+            FN,
+            self.wall.as_ref(),
+        )
+        .await
+        .expect("the drain runs for a GOING_ONLINE register");
+        assert!(ran.finalized(), "{ran:?}");
         assert_eq!(self.mode().await, "ONLINE");
     }
 
@@ -594,11 +596,11 @@ async fn the_hold_ends_where_the_session_limit_stops_the_sales() {
 #[tokio::test]
 async fn the_hold_ends_where_the_month_limit_stops_the_sales() {
     let rig = rig().await;
-    // 167 h 50 min of the month are spent.
+    // 167 h 50 min of the month are spent, up to this moment: a gap with no receipt registered
+    // online would count as well.
     rig.sql(&format!(
         "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, \
-         closed_at) VALUES (randomblob(16), '{FN}', 'CLOSED', '2026-07-01T00:00:00Z', \
-         '2026-07-07T23:50:00Z')"
+         closed_at) VALUES (randomblob(16), '{FN}', 'CLOSED', '2026-07-03T12:10:00Z', '{START}')"
     ))
     .await;
     rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
@@ -611,6 +613,7 @@ async fn the_hold_ends_where_the_month_limit_stops_the_sales() {
     assert!(rig.asks().await);
     assert_eq!(rig.removed().await, because(code));
     rig.deliver(1).await;
+    rig.ledger_is_clean().await;
 }
 
 /// The codes: six, one for the session's BEGIN, one kept for the shift's Z.
@@ -863,9 +866,9 @@ async fn the_collector_sends_a_register_offline_once() {
     // Another wish is another matter.
     r.collector.wishes(vec![(FN, 60, "w2")], vec![]);
     r.answered().await;
+    assert_eq!(r.refusals().await, [""; 0]);
     assert_eq!(r.mode().await, "OFFLINE");
     assert_eq!(r.rows("OPERATOR_ACTION").await.len(), 3);
-    assert_eq!(r.refusals().await, [""; 0]);
     r.ledger_is_clean().await;
 }
 
