@@ -6690,6 +6690,12 @@ struct HoldFacts {
     /// The server's latest check is the document's predecessor (its content hashes to the held
     /// document's `previous_hash`) — the one answer that opens the resend door.
     predecessor_shown: bool,
+    /// The held document is the shift's own online SHIFT_OPEN / Z and the shift is NOT where that
+    /// document left it (`OPENING` / `CLOSING`). Production moves no shift whose own document is
+    /// held; only the fixture does (`SellWithClosedShift` writes `CLOSED` straight into the
+    /// ledger). There the acceptance's shift edge cannot apply and the whole acceptance is rolled
+    /// back, as the model has it for a person's ruling (`apply_operator_complete`).
+    shift_off_its_edge: bool,
 }
 
 /// The register's resolvable hold, if one rests (see [`HoldFacts`]).
@@ -6718,7 +6724,15 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
     let shown = peer
         .filter(|p| p.latest_check().is_some())
         .and_then(|p| p.tip());
+    let shift = ctx.read_shift_state().await;
+    let shift_off_its_edge = online
+        && match doc_type.as_str() {
+            "SHIFT_OPEN" => shift != ShiftState::Opening,
+            "Z_REPORT" => shift != ShiftState::Closing,
+            _ => false,
+        };
     Some(HoldFacts {
+        shift_off_its_edge,
         sends: sends
             .iter()
             .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
@@ -6748,7 +6762,10 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
 ///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold and the session's END
 ///      rest `SENT` (or on), the drain's to take on;
 ///   5. the server shows the predecessor and attempts remain → exactly one resend;
-///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays.
+///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays;
+///   7. the shift's own document on a shift the fixture moved from under it
+///      ([`HoldFacts::shift_off_its_edge`]): the acceptance of 4 and 6 cannot apply, and the hold
+///      stays whole — nothing half-accepted.
 async fn held_resolve_checks(
     ctx: &interp::FuzzCtx,
     script: &DpsScript,
@@ -6823,6 +6840,15 @@ async fn held_resolve_checks(
     } else {
         state == Some(DocState::Ack)
     };
+    if h.shift_off_its_edge {
+        assert_eq!(
+            state,
+            Some(DocState::Sending),
+            "7. the shift is not where its held document left it and the hold did not stay whole \
+             — {label}"
+        );
+    }
+    let resolved = resolved || h.shift_off_its_edge;
     if h.issued {
         assert_eq!(
             sent, h.sends,
@@ -9870,6 +9896,27 @@ fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift() {
             Op::SellWithClosedShift,
             Op::OnlineShiftOpen(DpsScript::ack_path()),
             Op::OnlineZReport(DpsScript::ack_path()),
+        ],
+        false,
+    );
+}
+
+/// Found by `harness_online_seeded` on GitHub, 2026-12-22 (`cc ab666ee9…c1d6`), once the held
+/// resolver took the shift's own documents: a Z held after a lost answer, the fixture's
+/// force-close of its shift (`SellWithClosedShift` — production closes no shift whose Z is held),
+/// then a resolver pass whose resend is answered with an id. The acceptance's shift edge
+/// `CLOSING → CLOSED` cannot apply on a shift already `CLOSED`, so the acceptance is rolled back
+/// whole and the hold stays (`held_resolve_checks`, rule 7) — the checks used to demand an
+/// accepted document there (rule 6).
+#[test]
+fn regression_held_z_of_a_force_closed_shift_stays_held_whole() {
+    drive(
+        &[
+            Op::AdvanceClock(131_749),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::AdvanceClock(129_624),
+            Op::SellWithClosedShift,
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
         ],
         false,
     );
