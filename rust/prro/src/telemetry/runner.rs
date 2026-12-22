@@ -67,6 +67,8 @@ pub fn refuses_the_report(status: u16) -> bool {
 struct Faster {
     every_s: u32,
     /// By the monotonic clock: a change of the PC's time neither ends the pace nor prolongs it.
+    /// It may not count sleep: a PC that slept may stay on the pace longer by the time it slept,
+    /// until the collector's next answer at most.
     until: Instant,
 }
 
