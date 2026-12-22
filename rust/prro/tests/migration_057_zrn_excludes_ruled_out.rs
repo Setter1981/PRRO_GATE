@@ -232,9 +232,9 @@ async fn only_a_dead_z_gives_its_number_up() {
 }
 
 /// A dead Z and the Z that carried its number after it: the way back passes, the dead one's column is
-/// cleared. (The name is from when a guard refused it; tests are not renamed.)
+/// cleared.
 #[tokio::test]
-async fn the_way_back_is_refused_while_a_number_is_shared() {
+async fn the_way_back_passes_while_a_number_is_shared() {
     for (state, ruled_out) in [("CANCELLED", false), (RMR, true)] {
         let dir = tempfile::tempdir().unwrap();
         let (path, pool) = upgraded(&dir).await;

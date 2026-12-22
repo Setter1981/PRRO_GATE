@@ -1055,22 +1055,9 @@ async fn d6_a_restart_between_the_ruling_and_the_return_is_repaired_by_the_drain
     }
 }
 
-/// D7. The ledger state is CONSTRUCTED: today every writer that sends a shift to manual
-/// reconciliation leaves a Critical row about the shift in the same transaction, so the second
-/// escalation below — with no such row — is written by hand. A stop is evidence once: after the
-/// resume that followed it, neither the drain's repair nor «Продовжити передачу» takes the shift
-/// out of manual reconciliation on the strength of that old stop (invariant 8). The repair says
-/// nothing; the person is told why, and nothing is written but the record of the call.
-#[tokio::test]
-async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
-    let g = gateway(Seam::Closed).await;
-    let pool = g.app.db();
-    backlog(&g, 4).await;
-    refused_send(&g, 2).await;
-    rule_not_accepted(&g).await;
-    assert_eq!(projection(pool).await.0, "OPENED", "fixture: resumed");
-    assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "fixture");
-    let shift = current(pool).await;
+/// CRAFTED: the register's shift in manual reconciliation with no Critical row about it — today
+/// every writer that sends a shift there leaves one in the same transaction.
+async fn escalated_without_a_row(pool: &SqlitePool, shift: prro::db::models::ids::ShiftId) {
     for sql in [
         "UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?",
         "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
@@ -1081,25 +1068,28 @@ async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
         assert_eq!(moved.rows_affected(), 1);
     }
     clean(pool).await;
+}
 
+/// The shift stays a person's: the drain's repair does nothing and says nothing, «Продовжити
+/// передачу» is refused by name as any other refusal is — exit 64, one Warning row — and the page
+/// says why. `resumes` — how many resumes there were before.
+async fn not_returned_again(g: &Gateway, resumes: usize) {
+    let pool = g.app.db();
+    let shift = current(pool).await;
     let before = ledger(pool).await;
-    ten_minutes(&g, false).await;
+    ten_minutes(g, false).await;
     assert_eq!(projection(pool).await.0, RMR, "still a person's");
     assert_eq!(row_state(pool, shift).await, RMR);
     assert_eq!(ledger(pool).await, before, "nothing changed");
-    assert_eq!(
-        audit_rows(pool, RESUMED).await.len(),
-        1,
-        "not resumed again"
-    );
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), resumes);
     assert!(audit_rows(pool, REFUSED).await.is_empty(), "and quietly");
 
     let mark = audit_mark(pool).await;
     let resume = ActionRequest::ResumeDelivery {
         fiscal_number: FN.into(),
     };
-    let report = press(&g, resume).await;
-    assert_eq!(report.exit_code, 65, "{report:?}");
+    let report = press(g, resume).await;
+    assert_eq!(report.exit_code, 64, "{report:?}");
     let said = report.stderr.join("\n");
     assert!(
         said.contains("DELIVERY_RESUME_STOP_ALREADY_RESUMED")
@@ -1109,14 +1099,60 @@ async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
     assert_eq!(
         audit_since(pool, mark).await,
-        vec![("OPERATOR_ACTION".to_string(), "INFO".to_string())],
-        "the record of the call alone"
+        vec![
+            (REFUSED.to_string(), "WARNING".to_string()),
+            ("OPERATOR_ACTION".to_string(), "INFO".to_string()),
+        ]
     );
-    let shown = page(&g).await;
+    let shown = page(g).await;
     assert!(
         shown.contains("теперішній стан зміни має іншу причину"),
         "{shown}"
     );
+}
+
+/// D7. The ledger state is CONSTRUCTED (`escalated_without_a_row`). A stop is spent once anything
+/// has returned the shift from it: after the resume that followed it, neither the drain's repair
+/// nor the person's resume takes the shift out of manual reconciliation on the strength of that
+/// old stop (invariant 8).
+#[tokio::test]
+async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, 4).await;
+    refused_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(projection(pool).await.0, "OPENED", "fixture: resumed");
+    escalated_without_a_row(pool, current(pool).await).await;
+    not_returned_again(&g, 1).await;
+}
+
+/// D8. The ledger state is CONSTRUCTED (`escalated_without_a_row`, the second session `DRAINING`
+/// by hand). The same after a RULING returned the shift itself — its own Z refused, no resume
+/// row — and the shift was closed offline again: the old stop recorded the very state the shift
+/// has once more.
+#[tokio::test]
+async fn d8_a_stop_the_ruling_returned_the_shift_from_does_not_return_it_again() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z(&g).await;
+    refused_send(&g, 2).await;
+    rule_not_accepted(&g).await;
+    assert_eq!(taken_back_from(pool).await, CLPD, "fixture: by the ruling");
+    ten_minutes(&g, false).await;
+    back_online(&g, "offline-z").await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "again-sell", CASH_SALE).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "again-z", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, CLPD, "fixture");
+    link_back(&g).await;
+    let draining = sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE state = 'OPEN'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(draining.rows_affected(), 1);
+    escalated_without_a_row(pool, current(pool).await).await;
+    not_returned_again(&g, 0).await;
 }
 
 // ─── what does not return by itself says so ─────────────────────────────────
