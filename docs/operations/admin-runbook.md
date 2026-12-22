@@ -309,6 +309,8 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain: the register back to `OFFLINE`, the session `DRAINING → OPEN` (§3.5) |
 | `OFFLINE_DRAIN_INTERRUPT_ENDED` | Info | The tax service answers (or an operator acts, or boot): the classic stop restored over the held document (§3.5) |
 | `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
+| `OFFLINE_TAIL_RECHAINED` | Warning | The undelivered offline documents were put onto the tax service's real chain tip and signed again before the first of them was sent (§6e). `documents` lists each with the hash PRINTED on the customer's paper (`printed_sha256`) and the one it was delivered with (`new_sha256`): this row is the only place the printed hash is kept — never delete it. No action |
+| `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register stays `GOING_ONLINE` and every next drain tick tries again (§6e) |
 
 ---
 
@@ -807,6 +809,20 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
 - what still refuses it: an undelivered offline backlog (drain first) and a document in flight —
   the same preconditions as a request. A document the tax service accepts after the lost request
   also settles it (the two chains met again);
+- offline documents issued while it waits were chained past the request. The service's own drain
+  asks before it sends the first of them:
+  - the latest check IS the request → all of them are put onto it and signed again, each with the
+    key of the cashier who signed it, in one step (`OFFLINE_TAIL_RECHAINED`, a WARNING; the request
+    is settled with it, `"trigger": "before_drain"`), and delivered in the same run. Content,
+    numbers, offline codes and times stay as printed; only the document's own hash differs from
+    the paper, and a reprint shows the new one — the printed one is in that journal row;
+  - anything else, or no answer → nothing is re-chained, the documents go as they are;
+  - the request is the latest check but the documents may not be signed again → nothing is sent
+    (`OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`), the register stays `GOING_ONLINE`. `code`
+    `SIGNER_UNAVAILABLE`: load the key of the cashier the row names the document of — the next tick
+    goes on by itself; `INPUTS_DIFFER`: the register's tax number was changed since the documents
+    were issued — put it back; `BYTES_HAVE_LEFT` / `UNEXPECTED_DOCUMENT` / `DELIVERY_UNRESOLVED`:
+    a document of the tail was already sent once or is held — support;
 - the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
   hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
   version carries neither and waits for nothing.

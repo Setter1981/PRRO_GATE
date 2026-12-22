@@ -228,18 +228,18 @@ async fn lose_a_code_request(g: &Gateway) -> Ambiguity {
         .expect("fixture: the request's fate is unknown")
 }
 
-/// A shift opened online with one sale, a code request with a lost answer, the link lost, and three
-/// offline documents: cashier A's sale, cashier B's sale, a service cash-in. The tail is four
-/// documents, the session's BEGIN first.
+/// Cashier B's shift opened online with one sale, a code request with a lost answer, the link lost,
+/// and three offline documents: two sales and a service cash-in. The tail is four documents, the
+/// session's BEGIN first — every one signed by B, who is NOT the register's primary.
 async fn tail_of_four(g: &Gateway) -> Ambiguity {
     g.tax.check_the_chain();
-    issue_online(g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
-    issue_online(g, CASHIER_A, "SELL", "online", CASH_SALE).await;
+    issue_online(g, CASHIER_B, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(g, CASHIER_B, "SELL", "online", CASH_SALE).await;
     let ambiguity = lose_a_code_request(g).await;
     go_offline(g, 20).await;
-    issue(g, CASHIER_A, "SELL", "off-a", CASH_SALE).await;
+    issue(g, CASHIER_B, "SELL", "off-a", CASH_SALE).await;
     issue(g, CASHIER_B, "SELL", "off-b", CASH_SALE).await;
-    issue(g, CASHIER_A, "SERVICE_IN", "off-in", SERVICE_IN).await;
+    issue(g, CASHIER_B, "SERVICE_IN", "off-in", SERVICE_IN).await;
     assert_clean(g.app.db()).await;
     ambiguity
 }
@@ -456,8 +456,8 @@ async fn assert_audit_row(pool: &SqlitePool, before: &[Doc], onto: &str) {
 // ─── rechain_tail ───────────────────────────────────────────────────────────────────────────────
 
 /// Every type of document that can sit in a backlog, in one tail: the session's BEGIN inside an open
-/// shift, a sale by each cashier, a return, service cash in and out, a cash advance, the Z closing
-/// the shift, the next shift's opening by the other cashier and a sale in it. Each is rebuilt from
+/// shift, sales, service cash in and out, a return, a cash advance, the Z closing the shift, the
+/// next shift's opening by the other cashier and a sale in it. Each is rebuilt from
 /// its pinned inputs with ONLY the hash inside `<MAC>` changed and signed by its own cashier; the
 /// seed, the witness, the settled ambiguity and the one audit row go with it.
 #[tokio::test]
@@ -465,13 +465,16 @@ async fn the_whole_tail_moves_onto_the_confirmed_request_and_only_the_mac_change
     let (g, keys) = recorded_gateway(Seam::Open).await;
     let pool = g.app.db();
     let ambiguity = tail_of_four(&g).await;
-    issue(&g, CASHIER_A, "RETURN", "off-ret", RETURN).await;
-    issue(&g, CASHIER_A, "SERVICE_OUT", "off-out", SERVICE_OUT).await;
-    issue(&g, CASHIER_A, "CASH_ADVANCE_EPZ", "off-epz", EPZ).await;
-    issue(&g, CASHIER_A, "Z_REPORT", "off-z", NO_GOODS).await;
-    issue(&g, CASHIER_B, "SHIFT_OPEN", "off-open", NO_GOODS).await;
-    issue(&g, CASHIER_B, "SELL", "off-second", CASH_SALE).await;
+    issue(&g, CASHIER_B, "RETURN", "off-ret", RETURN).await;
+    issue(&g, CASHIER_B, "SERVICE_OUT", "off-out", SERVICE_OUT).await;
+    issue(&g, CASHIER_B, "CASH_ADVANCE_EPZ", "off-epz", EPZ).await;
+    issue(&g, CASHIER_B, "Z_REPORT", "off-z", NO_GOODS).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "off-open", NO_GOODS).await;
+    issue(&g, CASHIER_A, "SELL", "off-second", CASH_SALE).await;
     let before = tail(pool).await;
+    let signers: Vec<String> = before.iter().map(|d| keys.signer_of(&d.xml)).collect();
+    assert_eq!(signers[..8], [CASHIER_B; 8], "fixture: B's shift, its BEGIN too");
+    assert_eq!(signers[8..], [CASHIER_A; 2], "fixture: A's shift");
     let kinds: Vec<&str> = before.iter().map(|d| d.doc_type.as_str()).collect();
     assert_eq!(
         kinds,
@@ -513,7 +516,7 @@ async fn a_shift_close_document_is_rebuilt_byte_for_byte_too() {
     let (g, keys) = recorded_gateway(Seam::Closed).await;
     let pool = g.app.db();
     let ambiguity = tail_of_four(&g).await;
-    issue(&g, CASHIER_A, "SHIFT_CLOSE", "off-close", NO_GOODS).await;
+    issue(&g, CASHIER_B, "SHIFT_CLOSE", "off-close", NO_GOODS).await;
     let before = tail(pool).await;
     assert_eq!(before.last().unwrap().doc_type, "SHIFT_CLOSE");
     rechain(&g, &ambiguity).await.expect("re-chained");
@@ -569,7 +572,7 @@ async fn an_aborted_document_inside_the_tail_is_passed_over() {
     .await;
     let aborted = docs(pool).await.pop().unwrap();
     assert_clean(pool).await;
-    issue(&g, CASHIER_A, "SELL", "off-after", CASH_SALE).await;
+    issue(&g, CASHIER_B, "SELL", "off-after", CASH_SALE).await;
     let before = tail(pool).await;
 
     rechain(&g, &ambiguity).await.expect("re-chained");
@@ -736,7 +739,7 @@ async fn refused_the_sessions_end_minted() {
 async fn refused_a_signer_that_is_not_available() {
     let (mut g, keys) = recorded_gateway(Seam::Closed).await;
     let ambiguity = tail_of_four(&g).await;
-    let of_b = tail(g.app.db()).await[2].lnd;
+    let of_b = tail(g.app.db()).await[0].lnd;
     *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
     load_keys(&mut g, &keys, Seam::Closed).await;
     let signatures = keys.signed.lock().unwrap().len();
@@ -1106,7 +1109,7 @@ async fn case_3_the_lost_request_heals_and_the_whole_tail_is_delivered_in_the_sa
     }
     assert_clean(pool).await;
 
-    issue_online(&g, CASHIER_A, "SELL", "next", CASH_SALE).await;
+    issue_online(&g, CASHIER_B, "SELL", "next", CASH_SALE).await;
     assert_clean(pool).await;
 }
 
