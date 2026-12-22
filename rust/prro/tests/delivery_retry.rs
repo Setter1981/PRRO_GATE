@@ -578,8 +578,9 @@ async fn t1_a_register_with_nothing_held_is_refused() {
 }
 
 /// T1 — the register at work OFFLINE (its session still `OPEN`, a sale issued in it): nothing is
-/// being delivered yet, and the operator is told exactly that — the state of the session, not that
-/// no document is held.
+/// being delivered yet. Since an `OPEN` session may be a drain hold's (after an interrupted drain,
+/// `held_resolution::DRAIN_HOLD_SESSION_STATES`), its state alone no longer refuses: the operator
+/// is told that no document is held. (The name is from before that; a test is not renamed.)
 #[tokio::test]
 async fn t1_a_register_working_offline_is_refused_naming_its_session() {
     let g = gateway(Seam::Closed).await;
@@ -594,7 +595,7 @@ async fn t1_a_register_working_offline_is_refused_naming_its_session() {
         row["message"]
             .as_str()
             .unwrap()
-            .contains("the register's offline session is OPEN"),
+            .contains("no document of the register is held for a ruling"),
         "{row}"
     );
 }
