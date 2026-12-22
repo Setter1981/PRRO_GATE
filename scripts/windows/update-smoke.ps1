@@ -33,11 +33,18 @@
     it comes up;
   * a pre-flight that HANGS (update_sleeper.exe signed as a release; the gateway installed
     before it read a short preflight_timeout_secs at its start) - killed, nothing changed;
-  * a package that fails the pre-flight - nothing changed.
+  * a package that fails the pre-flight - nothing changed;
+  * the ROLLBACK once more, while another process holds prro.exe.previous without sharing for
+    a few seconds (as an antivirus does): its rename is tried again and the rollback finishes
+    by itself. The old program is put back by hand first (the newest version serves by then),
+    and the starts are made by the script, so that the hold is in place before the start that
+    rolls back.
 
   NOT covered (known gap): the 300-second deadline of the start-again helper (`prro service
-  start-again` giving up when the service never reaches "stopped"), and a start that cannot
-  start the helper at all.
+  start-again` giving up when the service never reaches "stopped"), a start that cannot
+  start the helper at all, and a hold that outlasts the rename's retries (the rollback then
+  ends "start me again" and only the service manager's restart, after 60 s, finishes it).
+  That last one stays a possible nightly check: too slow for this smoke.
 
 .PARAMETER OldExe
   The gateway build that runs first (version N), built with --features test-support.
@@ -438,6 +445,123 @@ try {
     Check 'no half-installed file is left after the failure' (-not (Test-Path -LiteralPath (Join-Path $bin 'prro.new.exe')))
     if ($Service) {
         Check 'the service is still reported as running' ((Get-Service -Name $serviceName).Status -eq 'Running')
+    }
+
+    # --- the same rollback while another process holds prro.exe.previous for a moment ---------
+    # On a shop PC the antivirus looks at a program just written or started and holds it
+    # without delete sharing for a moment: the rollback's rename of prro.exe.previous back to
+    # prro.exe meets a sharing violation that passes by itself, and must wait it out (tried
+    # again for some 5 s) and finish by itself. The program serving now is the newest there
+    # is, so the old one is put back by hand first and the update to the new version is
+    # installed once more, its start failing. The starts are made by this script, so that the
+    # hold is in place BEFORE the start that rolls back: the hand-over after the swap only
+    # exits (restart = "exit"; the service: disabled meanwhile, so the start-again helper
+    # cannot start it), three failing starts run as console processes, and the fourth - the one
+    # past the cap - runs while the file is held, as a console process or by the service
+    # manager. The hold (4 s) is longer than that start needs to reach the rename (some 1-3 s
+    # here) and shorter than the rename waits from its first try (20 tries 250 ms apart, some
+    # 4.75 s), so the rename meets the file held and passes once it is let go.
+    $heldMs = 4000
+    $startCap = 3   # update::apply::MAX_START_ATTEMPTS: the start past it rolls back
+    if ($Service) {
+        Stop-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+    } else {
+        foreach ($p in (Get-GatewayProcesses)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    for ($i = 0; $i -lt 60 -and (@(Get-GatewayProcesses).Count -gt 0); $i++) { Start-Sleep -Milliseconds 500 }
+    Check 'the gateway is stopped for the held-file rollback' (@(Get-GatewayProcesses).Count -eq 0)
+    # A program that has just ended may still be held for a moment: the copy is tried again.
+    $copied = $false
+    for ($i = 0; $i -lt 20 -and -not $copied; $i++) {
+        try { Copy-Item -LiteralPath $OldExe -Destination $exe -Force; $copied = $true } catch { Start-Sleep -Milliseconds 500 }
+    }
+    Remove-Item -LiteralPath "$exe.failed" -Force -ErrorAction SilentlyContinue
+    Check 'the old program is put back by hand, the first rollback''s prro.exe.failed cleared' ($copied -and ((Get-Sha256 $exe) -eq (Get-Sha256 $OldExe)) -and (-not (Test-Path -LiteralPath "$exe.failed")))
+    [IO.File]::WriteAllText($config, $configText.Replace("restart = `"$restart`"", 'restart = "exit"'))
+    if ($Service) {
+        Start-Service -Name $serviceName
+    } else {
+        $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
+            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $work 'serve-old.out.txt') -RedirectStandardError (Join-Path $work 'serve-old.err.txt')
+    }
+    $status = Wait-Serving 60
+    Check "the old version $oldVersion serves again before the held-file rollback" (($null -ne $status) -and ((Get-RunningVersion) -eq $oldVersion)) (Get-Logs)
+    if ($Service) { Set-Service -Name $serviceName -StartupType Disabled }
+    Start-Sleep -Seconds 2   # a later issued_at than the release last tried
+    $r = Publish-Release $NewExe $NewVersion $keyFile $secondKeyFile
+    Check "the release tool signs version $NewVersion once more" ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    New-Item -ItemType File -Force -Path $startFailsFlag | Out-Null
+    $r = Invoke-Prro @('admin', 'update', 'check', '--config', 'prro.toml')
+    Check "update check takes version $NewVersion over the old program put back" ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
+    Check 'update install is accepted (its new program will not come up; held-file rollback)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    $swapped = $false
+    for ($i = 0; $i -lt 240 -and -not $swapped; $i++) {
+        Start-Sleep -Milliseconds 500
+        $s = Get-State
+        $swapped = ($null -ne $s) -and ($s.phase -eq 'awaiting_confirmation') -and ($s.to_version -eq $NewVersion) -and (@(Get-GatewayProcesses).Count -eq 0)
+    }
+    Check 'the new program is swapped in and its hand-over starts nothing' $swapped ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
+    $codes = @()
+    for ($k = 1; $k -le $startCap; $k++) { $codes += (Invoke-Prro @('serve', '--config', 'prro.toml')).Code }
+    $s = Get-State
+    Check "each of $startCap failing starts is one attempt and exits 75" ((@($codes | Where-Object { $_ -ne 75 }).Count -eq 0) -and ($null -ne $s) -and ($s.phase -eq 'awaiting_confirmation') -and ($s.attempts -eq $startCap)) "exits=$($codes -join ',')`n$(Get-StateText)"
+    [IO.File]::WriteAllText($config, $configText)
+    if ($Service) { Set-Service -Name $serviceName -StartupType Automatic }
+    $heldFlag = Join-Path $work 'previous-held.flag'
+    $holdJob = Start-Job -ArgumentList "$exe.previous", $heldFlag, $heldMs -ScriptBlock {
+        param($path, $flag, $ms)
+        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        try {
+            [System.IO.File]::WriteAllText($flag, 'held')
+            Start-Sleep -Milliseconds $ms
+        } finally { $fs.Close() }
+    }
+    for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath $heldFlag); $i++) { Start-Sleep -Milliseconds 100 }
+    Check 'another process holds prro.exe.previous without sharing before the start that rolls back' (Test-Path -LiteralPath $heldFlag) "hold job: $($holdJob.State)"
+    # The service's log files hold the earlier runs too: only what is written from here on counts.
+    $logDir = Join-Path $work 'logs'
+    $logBefore = @{}
+    if (Test-Path -LiteralPath $logDir) {
+        Get-ChildItem -Path $logDir -Filter '*.log' | ForEach-Object { $logBefore[$_.FullName] = (Read-Shared $_.FullName).Length }
+    }
+    if ($Service) {
+        Start-Service -Name $serviceName
+    } else {
+        $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
+            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $work 'serve-held.out.txt') -RedirectStandardError (Join-Path $work 'serve-held.err.txt')
+    }
+    $rolledBack = Wait-Settled 'rolled_back' $NewVersion
+    Wait-Job -Job $holdJob -Timeout 30 | Out-Null
+    Remove-Job -Job $holdJob -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $startFailsFlag -Force -ErrorAction SilentlyContinue
+    # The whole log of that start (the console run's output, or what the service wrote since).
+    $heldLog = ''
+    foreach ($f in @('serve-held.out.txt', 'serve-held.err.txt')) {
+        $p = Join-Path $work $f
+        if (Test-Path -LiteralPath $p) { $heldLog += (Read-Shared $p) }
+    }
+    if (Test-Path -LiteralPath $logDir) {
+        Get-ChildItem -Path $logDir -Filter '*.log' | ForEach-Object {
+            $logText = Read-Shared $_.FullName
+            $from = 0
+            if ($logBefore.ContainsKey($_.FullName)) { $from = [Math]::Min([int]$logBefore[$_.FullName], $logText.Length) }
+            $heldLog += $logText.Substring($from)
+        }
+    }
+    Check 'with prro.exe.previous held for a moment the rollback finishes by itself and the old version serves again' $rolledBack ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
+    Check 'prro.exe is the old program again, byte for byte (held-file rollback)' ((Get-Sha256 $exe) -eq (Get-Sha256 $OldExe)) "prro.exe=$(Get-Sha256 $exe) old=$(Get-Sha256 $OldExe)"
+    Check 'the program that failed is kept beside it as prro.exe.failed (held-file rollback)' ((Get-Sha256 "$exe.failed") -eq (Get-Sha256 $NewExe)) "failed=$(Get-Sha256 "$exe.failed") new=$(Get-Sha256 $NewExe)"
+    Check 'no prro.exe.previous is left (held-file rollback)' (-not (Test-Path -LiteralPath "$exe.previous"))
+    $s = Get-State
+    Check 'the rollback finished within that one start (no rollback_retries in the state file)' (($null -ne $s) -and ($null -eq $s.PSObject.Properties['rollback_retries'])) (Get-StateText)
+    # Its own line: the rename of prro.exe.previous (the other rename of the rollback, of the
+    # program that has just started, may be held by the antivirus as well).
+    $heldLines = @($heldLog -split "`r?`n" | Where-Object { $_.Contains('the file is held by another process; the rename is tried again') -and $_.Contains('prro.exe.previous') })
+    Check 'the log shows the held prro.exe.previous waited out: "the file is held by another process; the rename is tried again"' ($heldLines.Count -ge 1) (Get-Logs)
+    if ($Service) {
+        Check 'the service is reported as running after the held-file rollback' ((Get-Service -Name $serviceName).Status -eq 'Running')
     }
 }
 catch {

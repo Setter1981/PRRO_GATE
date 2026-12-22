@@ -50,9 +50,10 @@ fn translate(name: &str, error: windows_service::Error) -> ServiceError {
 /// minute after the first two, five minutes after any further one within a day). A service
 /// that STOPPED by itself with an error — a config it refuses, a database it cannot open —
 /// stays stopped: starting it again would not help, and somebody has to look. (An end that
-/// must come back — a start of an update that found the database busy, a hand-over whose
-/// helper could not be started — ends the process without reporting "stopped", so these
-/// restart actions apply: `update::restart::service_end`.)
+/// must come back — a start of an update that found the database busy, a rollback stopped on
+/// a file operation that may pass by itself, a hand-over whose helper could not be started —
+/// ends the process without reporting "stopped", so these restart actions apply:
+/// `update::restart::service_end`.)
 ///
 /// The service is registered, not started.
 pub fn install(name: &str, exe: &Path, layout: &Layout) -> Result<(), ServiceError> {
