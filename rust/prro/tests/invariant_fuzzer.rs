@@ -6455,14 +6455,18 @@ async fn held_resolve_checks(
     before: Option<HoldFacts>,
     real: &interp::RealOutcome,
 ) {
-    // The kinds slice E1a resolves online (its module documentation); an online shift document's
-    // hold is the operator's, and nothing here holds the pass to anything for it.
-    const RESOLVABLE: [&str; 5] = [
+    // The kinds the resolver resolves online (production's one list,
+    // `held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, written out here): since 2026-12-22 a shift
+    // open and a Z report too. Any other online document's hold is the operator's, and nothing
+    // here holds the pass to anything for it.
+    const RESOLVABLE: [&str; 7] = [
         "SELL",
         "RETURN",
         "SERVICE_IN",
         "SERVICE_OUT",
         "CASH_ADVANCE_EPZ",
+        "SHIFT_OPEN",
+        "Z_REPORT",
     ];
     let Some(h) = before else { return };
     if !h.drain_hold && !RESOLVABLE.contains(&h.doc_type.as_str()) {
@@ -12630,6 +12634,38 @@ fn lost_answer_resend_taken_then_accepted() {
         assert_eq!(sends.len(), 2);
         assert_eq!(ids, 1);
         assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// The day's two shift documents, their answers lost (2026-12-22): a Z the server never got goes
+/// again, the shift closes and the next one opens; a shift open the server took is accepted from
+/// `lastChk`, a sale goes through — every step under the full harness.
+#[test]
+fn lost_answer_of_a_z_and_of_a_shift_open_is_settled() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineZReport(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineShiftOpen(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (z_sends, z_ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!((z_sends.len(), z_ids), (2, 1), "the Z: one resend, one id");
+        assert_eq!(z_sends[0], z_sends[1], "the same signed bytes");
+        let (open_sends, open_ids) = lost_wire_of(&ctx, 3).await;
+        assert_eq!((open_sends.len(), open_ids), (1, 1), "the open: no resend");
+        let ledger = ctx.read_ledger().await;
+        for lnd in 1..=4 {
+            assert_eq!(ledger.get(&lnd), Some(&DocState::Ack), "lnd {lnd}");
+        }
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
     });
 }
 

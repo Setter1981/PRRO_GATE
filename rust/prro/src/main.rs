@@ -365,9 +365,10 @@ enum AdminCmd {
 
     /// «Передати ще раз» — send a held document once more: an offline document the drain holds (the
     /// tax service refused it for a cause that is removed now, or its answer was lost and the tax
-    /// service did not get it), or an ONLINE sale, return, service cash or cash advance held after
-    /// a lost answer (the service's own three attempts spent). Not an online shift document: it has
-    /// its ruling (`resolve-operator-pending`). The tax service is asked first where its chain
+    /// service did not get it), or an ONLINE sale, return, service cash, cash advance, shift open
+    /// or Z report held after a lost answer (the service's own three attempts spent). Not an online
+    /// `SHIFT_CLOSE` nor the offline session's END: those have their ruling
+    /// (`resolve-operator-pending`). The tax service is asked first where its chain
     /// ends: our document already there — accepted with its id, nothing sent; its predecessor (for
     /// the register's first document: no check at all) — the SAME stored bytes are sent again and,
     /// accepted, delivery resumes (an online document: the register sells again); anything else —

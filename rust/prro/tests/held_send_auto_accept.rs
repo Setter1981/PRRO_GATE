@@ -1314,9 +1314,10 @@ async fn t8_a_held_shift_document_stays_held() {
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
     let res = hold_first_sale(&app, &tax).await;
-    // The same hold, on a shift document (the online-convergence tests' precedent for retyping).
+    // The same hold, on a `SHIFT_CLOSE` (the online-convergence tests' precedent for retyping):
+    // the online shift document that is still the operator's.
     sqlx::query(
-        "UPDATE fiscal_documents SET doc_type = 'Z_REPORT' WHERE fiscal_number = ? AND lnd = 1",
+        "UPDATE fiscal_documents SET doc_type = 'SHIFT_CLOSE' WHERE fiscal_number = ? AND lnd = 1",
     )
     .bind(FN)
     .execute(app.db())
@@ -1326,7 +1327,7 @@ async fn t8_a_held_shift_document_stays_held() {
     let r = resolve(&app, &tax).await.expect("a hold rests");
     assert!(
         matches!(r.outcome, HeldOutcome::NotEligible { .. }),
-        "a shift document is the operator's: {:?}",
+        "a SHIFT_CLOSE is the operator's: {:?}",
         r.outcome
     );
     assert_hold_untouched(&app, 1, res).await;
@@ -2426,7 +2427,7 @@ async fn r7b_a_refused_resend_is_recorded_with_its_code_and_text() {
     );
 }
 
-/// R8 — the gates run before the arm: a shift document and a restored (NC-03) hold are not sent
+/// R8 — the gates run before the arm: a `SHIFT_CLOSE` and a restored (NC-03) hold are not sent
 /// again even when the latest check is their predecessor. (The other keep reasons: t3.)
 #[tokio::test]
 async fn r8a_a_held_shift_document_is_not_sent_again() {
@@ -2435,7 +2436,7 @@ async fn r8a_a_held_shift_document_is_not_sent_again() {
     let tax = TaxService::new();
     let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
     sqlx::query(
-        "UPDATE fiscal_documents SET doc_type = 'Z_REPORT' WHERE fiscal_number = ? AND lnd = 2",
+        "UPDATE fiscal_documents SET doc_type = 'SHIFT_CLOSE' WHERE fiscal_number = ? AND lnd = 2",
     )
     .bind(FN)
     .execute(app.db())
@@ -2642,7 +2643,7 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
         Err(ResendRefused::BytesDiffer)
     ));
     // Scope: a document type the resolver does not resolve.
-    for doc_type in ["Z_REPORT", "SELL"] {
+    for doc_type in ["SHIFT_CLOSE", "SELL"] {
         sqlx::query("UPDATE fiscal_documents SET doc_type = ? WHERE fiscal_number = ? AND lnd = 2")
             .bind(doc_type)
             .bind(FN)

@@ -43,6 +43,8 @@
 //!   * `-12` whose `store` is the document's own content hash (the tax service refuses an exact copy
 //!     of a document it holds, naming it as its tip) → `lastChk` once more, and [`decide`] again:
 //!     only a `lastChk` showing our document, with its id, resolves. Never on `-12` alone;
+//!   * for an online shift open / Z, a refusal over the shift's own state (`-2` "the shift is
+//!     open", `-15` "no open shift") → the same: `lastChk` once more (below);
 //!   * anything else → the hold stays.
 //!
 //! When the attempts are spent the resolver goes on asking `lastChk` only (our document there →
@@ -67,8 +69,23 @@
 //! service's OK with neither id nor content ([`ProbeOutcome::holds_no_document`]) — and for exactly
 //! that document the answer leads where "the predecessor" leads: the resend arm, with every rule
 //! above. For a document that has history before it, "no document" is a contradiction a person must
-//! see: the hold stays ([`KeepReason::NoChecks`]). An ONLINE shift document — the first one of a
-//! new register in life — is still not this resolver's, first or not (the scope below).
+//! see: the hold stays ([`KeepReason::NoChecks`]). In life the first document of a new register is
+//! an online shift open.
+//!
+//! ### An online shift open and an online Z
+//!
+//! They are this resolver's under the rules above and no others ([`AUTO_RESOLVABLE_DOC_TYPES`]).
+//! While one is held its shift stays `OPENING` / `CLOSING` (nothing sends it to manual
+//! reconciliation); the acceptance — the same completion a person's `Accepted` runs — moves it in
+//! the same transaction (`OPENING → OPENED`; `CLOSING → CLOSED` with the counted drawer), and the
+//! convergence takes the document to `ACK` before the register trades. One that never left stays a
+//! hold too (it is not aborted and re-issued offline as a sale is) and goes with the resend. Two
+//! refusals of a RESEND speak of the shift's state: `-2` and `-15` — on a race with a lagging
+//! `lastChk` they may mean that the tax service took the first send and the shift already stands
+//! where the document moves it. Such a refusal is not an acceptance and not a "not accepted":
+//! `lastChk` is asked once more; our document there, with its id → accepted; otherwise the refusal
+//! is recorded as any other and the hold stays. (`-2` / `-15` on a FIRST send never come here: a
+//! refused shift open is `REJECTED`, a Z's hold is `ProbeRequired` — a person's.)
 //!
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
@@ -164,8 +181,8 @@
 //!   re-drives an `ERROR_RETRYABLE` sibling. Boot never sends.
 //! * Wire calls run under the register's lease but outside every write transaction (invariant #1).
 //! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
-//!   service in/out and cash advance — and, slice E2, a drain hold of any type. ONLINE shift
-//!   documents (their Z closing-cash and shift edges), the session's END, an offline document
+//!   service in/out, cash advance, shift opens and Z reports — and, slice E2, a drain hold of any
+//!   type. An online `SHIFT_CLOSE`, the session's END, an offline document
 //!   outside the session being delivered or under a drain stop that escalated a shift, a register
 //!   whose `node_state` was rebuilt at boot (NC-03, operator-only) and a document without a content
 //!   hash are left to the operator.
@@ -259,16 +276,24 @@ pub const HELD_RESEND_RESULT_EVENT: &str = "HELD_RESEND_RESULT";
 /// envelope hash — nothing was sent.
 pub const HELD_RESEND_BYTES_DIFFER_EVENT: &str = "HELD_RESEND_BYTES_DIFFER";
 
-/// The document types this slice resolves. Explicit, so a new type is out until someone puts it in.
-/// One definition: the resend permit (`delivery_reservation::authorize_resend`) refuses the rest,
-/// and so does the operator's «Передати ще раз» of an online document (`delivery_retry::check`).
+/// The document types this resolver resolves online. Explicit, so a new type is out until someone
+/// puts it in (`SHIFT_CLOSE` and the session's END are out). One definition: the resend permit
+/// (`delivery_reservation::authorize_resend`) refuses the rest, and so does the operator's
+/// «Передати ще раз» of an online document (`delivery_retry::check`).
 pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
     "SELL",
     "RETURN",
     "SERVICE_IN",
     "SERVICE_OUT",
     "CASH_ADVANCE_EPZ",
+    "SHIFT_OPEN",
+    "Z_REPORT",
 ];
+
+/// The refusals that speak of the shift's own state: `-2` (the shift is already open) and `-15`
+/// (no open shift). Over a RESEND of a document that moves the shift they may mean that the tax
+/// service took the first send and only its `lastChk` lagged: [`resend_arm`] asks once more.
+const SHIFT_STATE_REFUSALS: [i32; 2] = [-2, -15];
 
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
 pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
@@ -599,7 +624,7 @@ async fn resolve_observed(
     };
     if !drain_hold && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
         return Ok(HeldOutcome::NotEligible {
-            why: "document type is operator-only in this slice (shift documents and others)",
+            why: "document type is operator-only (an online SHIFT_CLOSE, the session's END)",
         });
     }
     let nc03: bool = sqlx::query_scalar(
@@ -635,7 +660,19 @@ async fn resolve_observed(
         // first document, that it holds none: it does not hold the held document. Only this earns
         // a resend.
         Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {
-            match resend_arm(pool, view, reservation_id, &h, &predecessor).await? {
+            // An online shift open / Z (a drain hold's shift moves at the drain's finalize).
+            let moves_the_shift =
+                !drain_hold && matches!(doc_type.as_str(), "SHIFT_OPEN" | "Z_REPORT");
+            match resend_arm(
+                pool,
+                view,
+                reservation_id,
+                &h,
+                &predecessor,
+                moves_the_shift,
+            )
+            .await?
+            {
                 Ok(accepted) => accepted,
                 Err(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
             }
@@ -795,15 +832,21 @@ pub(crate) const PROOF_RESEND_ANSWER: &str = "resend_answer";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was refused as a duplicate of our document and the
 /// `lastChk` asked right after showed our document, with its id.
 pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
+/// `HELD_AUTO_RESOLVED.proof`: the resend of an online shift open / Z was refused over the shift's
+/// state ([`SHIFT_STATE_REFUSALS`]) and the `lastChk` asked right after showed our document, with
+/// its id.
+const PROOF_RESEND_SHIFT_STATE_REFUSAL: &str = "resend_shift_state_refusal";
 
 /// E1a — the resend arm, entered only on `Keep(Predecessor)` or `Keep(NoChecksBeforeFirst)`.
 /// `Ok(Ok((id, proof)))`: accept with that id; `Ok(Err(reason))`: the hold stays.
+/// `moves_the_shift`: the document is an online shift open / Z.
 async fn resend_arm(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     reservation_id: ReservationId,
     held_unsigned_xml_sha256: &[u8; 32],
     predecessor: &HeldPredecessor,
+    moves_the_shift: bool,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
     // The scope gates (document type and online origin — or a drain hold, slice E2 — and NC-03)
     // live in the permit itself (`delivery_reservation::authorize_resend` under the resolver's
@@ -831,6 +874,21 @@ async fn resend_arm(
             }
         }
         ResendVerdict::Unanswered { detail } => Err(KeepReason::ResendUnanswered { detail }),
+        ResendVerdict::Refused { code, detail }
+            if moves_the_shift && code.is_some_and(|c| SHIFT_STATE_REFUSALS.contains(&c)) =>
+        {
+            // The shift may already stand where this document moves it — because the tax service
+            // took the first send. The refusal itself proves neither that nor the contrary: only
+            // `lastChk` showing our document, with its id, resolves; otherwise it is a definite
+            // refusal like any other.
+            let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
+            match decide(held_unsigned_xml_sha256, predecessor, &again) {
+                Decision::Accept { server_fiscal_no } => {
+                    Ok((server_fiscal_no, PROOF_RESEND_SHIFT_STATE_REFUSAL))
+                }
+                Decision::Keep(_) => Err(KeepReason::ResendRefused { code, detail }),
+            }
+        }
         ResendVerdict::Refused { code, detail } => Err(KeepReason::ResendRefused { code, detail }),
         ResendVerdict::AttemptsSpent { used } => Err(KeepReason::ResendAttemptsSpent { used }),
         ResendVerdict::TooSoon { wait_secs } => Err(KeepReason::ResendTooSoon { wait_secs }),

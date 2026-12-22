@@ -14,9 +14,9 @@
 //!
 //! An ONLINE document held after a lost answer / `-3` is taken too: one the automatic resolver's
 //! own resend arm may take (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES` — a sale, a return,
-//! service cash in or out, a cash advance; class `TransientRetry`), which after its three attempts
-//! only asks. NOT an online shift document, nor the session's END: those have their ruling. The
-//! same steps and the same door; what differs is said at each step.
+//! service cash in or out, a cash advance, a shift open, a Z report; class `TransientRetry`), which
+//! after its three attempts only asks. NOT an online `SHIFT_CLOSE`, nor the session's END: those
+//! have their ruling. The same steps and the same door; what differs is said at each step.
 //!
 //! One implementation ([`retry_delivery`]) behind two entrances through the service's action runner
 //! (`operator_actions::ActionRunner`, which carries the register's tax-service client):
@@ -30,7 +30,7 @@
 //!   (`DRAINING`, or `OPEN` after an interrupted drain —
 //!   `held_resolution::DRAIN_HOLD_SESSION_STATES`, bd `PRRO_GATE-e69` step 3; the action runner
 //!   restores the classic stop first on an interrupted register), or an ONLINE one of the
-//!   resolver's types (the session's END and the online shift documents are refused here); T2
+//!   resolver's types (the session's END and an online `SHIFT_CLOSE` are refused here); T2
 //!   `NODE_MODE` — the node is `STOP_MODE` (a `BLOCKED` register has `recheck-tip`); T3
 //!   `CLASS_NOT_RETRIED` — the hold's routing class is one sent again ([`class_sent_again`]: one of
 //!   [`RETRIED_CLASSES`]; online — `TransientRetry` only); T4 `RESTORED_HOLD` — not a hold boot
@@ -219,8 +219,8 @@ impl RetryRefused {
         match self {
             Self::NotADrainHold { why } => format!(
                 "{why} — this action sends again only an offline document the drain holds for a \
-                 ruling, or an online sale, return, service cash or cash advance held after a \
-                 lost answer; nothing was sent"
+                 ruling, or an online sale, return, service cash, cash advance, shift open or Z \
+                 report held after a lost answer; nothing was sent"
             ),
             Self::NodeMode { mode } => format!(
                 "the register is {mode}, not STOP_MODE — a BLOCKED register has recheck-tip; nothing \
@@ -436,12 +436,11 @@ pub async fn check(
     let online = !offline;
     if online {
         // …an ONLINE document of the kinds the resolver's own resend arm takes (the one
-        // definition; the session's END and the shift documents are not)…
+        // definition; the session's END and a `SHIFT_CLOSE` are not)…
         if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
             return not_a_hold(format!(
-                "the held document (lnd {lnd}, {doc_type}) was issued online, and a shift document \
-                 or a session boundary issued online is not sent again: rule it \
-                 (resolve-operator-pending)"
+                "the held document (lnd {lnd}, {doc_type}) was issued online, and a document of \
+                 this type issued online is not sent again: rule it (resolve-operator-pending)"
             ));
         }
     } else {

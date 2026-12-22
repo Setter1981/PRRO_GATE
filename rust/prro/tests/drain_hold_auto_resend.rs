@@ -933,17 +933,19 @@ async fn an_online_hold_is_still_resent_only_on_its_own_seed() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
-/// Case 9b. An online shift document is still left to the operator: an online shift open taken
-/// by the tax service, its answer lost — `lastChk` shows it, yet the resolver neither accepts nor
-/// sends it (not eligible), the ledger unchanged.
+/// Case 9b. An online `SHIFT_CLOSE` is still left to the operator (a shift open and a Z are the
+/// resolver's since 2026-12-22 — `held_shift_documents.rs`): taken by the tax service, its answer
+/// lost — `lastChk` shows it, yet the resolver neither accepts nor sends it (not eligible), the
+/// ledger unchanged.
 #[tokio::test]
 async fn an_online_shift_document_is_still_left_to_the_operator() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     g.tax.lose_answer_in(0);
-    drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    drive(&g, CASHIER_A, "SHIFT_CLOSE", "online-close", NO_GOODS).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
-    assert_eq!(doc_state(pool, "online-open").await, "SENDING", "fixture");
+    assert_eq!(doc_state(pool, "online-close").await, "SENDING", "fixture");
     let_the_window_pass(pool).await;
     let before = ledger(pool).await;
     let sends = g.tax.sends();

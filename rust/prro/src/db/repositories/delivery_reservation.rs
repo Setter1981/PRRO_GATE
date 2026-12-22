@@ -822,8 +822,8 @@ pub enum ResendRefused {
         "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
     )]
     NotHeld,
-    /// Scope: the document type is not one the held resolver resolves (shift documents, session
-    /// boundaries, … stay the operator's ruling) — under the operator's authority too, for an
+    /// Scope: the document type is not one the held resolver resolves (a `SHIFT_CLOSE`, the
+    /// session's END, … stay the operator's ruling) — under the operator's authority too, for an
     /// online document.
     #[error("document type {doc_type} is not resent (operator-only)")]
     NotResendableType { doc_type: String },

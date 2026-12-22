@@ -1,8 +1,9 @@
 //! «Передати ще раз» — the operator's action that sends an offline document the drain holds once
 //! more (bd `PRRO_GATE-frt` part 3): the same stored bytes through the existing resend door, after
 //! the tax service's `lastChk` showed the document's predecessor; accepted with the tax service's
-//! own id, then delivery resumes; and an ONLINE sale, return, service cash or cash advance held
-//! after a lost answer, past the service's own attempts (section 10). Through the real entrance (the service's action runner, as the
+//! own id, then delivery resumes; and an ONLINE sale, return, service cash, cash advance, shift
+//! open or Z report held after a lost answer, past the service's own attempts (section 10; the
+//! shift documents also in `held_shift_documents.rs`). Through the real entrance (the service's action runner, as the
 //! control channel and the page run it), the real write path, drain and rulings over a stub tax
 //! service; made-up names. The oracle is clean at the end of every scenario that returns to work.
 
@@ -570,17 +571,38 @@ async fn t1_a_register_with_nothing_held_is_refused() {
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
 }
 
-/// T1 — an ONLINE held document that is not one of the kinds sent again: the register's very first
-/// document, an online shift open (a held online SALE is taken — section 10).
-#[tokio::test]
+/// T1 — an ONLINE held document that is not one of the kinds sent again: a `SHIFT_CLOSE` (a held
+/// online sale, shift open or Z is taken — section 10). The refusal says so and what the document
+/// has instead; the page offers no button.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_an_online_held_document_is_refused() {
+    use admin_ui_common::{get, send};
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     g.tax.drop_send_in(0);
-    drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    drive(&g, CASHIER_A, "SHIFT_CLOSE", "online-close", NO_GOODS).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
-    assert_eq!(doc_state(pool, "online-open").await, "SENDING", "fixture");
+    assert_eq!(doc_state(pool, "online-close").await, "SENDING", "fixture");
+    let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
+    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
+    let message = row["message"].as_str().unwrap();
+    assert!(
+        message.contains("SHIFT_CLOSE) was issued online")
+            && message.contains("a document of this type issued online is not sent again")
+            && message.contains("resolve-operator-pending"),
+        "{message}"
+    );
+    let router = admin_router(&g, runner(&g));
+    let (cookie, _) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let page = send(&router, get(&path, Some(&cookie))).await;
+    assert!(
+        !offered(&page.body).contains(&"retry-delivery".to_string()),
+        "{}",
+        page.body
+    );
 }
 
 /// T1 — the session's END held (its answer lost): an online issuance, refused.
@@ -1141,8 +1163,9 @@ async fn an_online_sale_over_a_foreign_tip_is_refused_and_nothing_is_sent() {
 }
 
 /// Case 10d. An online SHIFT_OPEN held after a lost answer, the tax service showing its predecessor
-/// (the Z before it): still refused, nothing sent — the refusal says which kinds are sent again and
-/// what a shift document has instead; the page offers no button.
+/// (the Z before it): since 2026-12-22 taken like a sale (the test's name is from before; the kind
+/// still refused, with its message, is in `t1_an_online_held_document_is_refused`) — the page
+/// offers the button, the press sends it once and accepts it, the shift opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_online_shift_open_is_still_refused_and_the_refusal_says_why() {
     use admin_ui_common::{get, send};
@@ -1156,24 +1179,25 @@ async fn an_online_shift_open_is_still_refused_and_the_refusal_says_why() {
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
     assert_eq!(doc_state(pool, "online-open-2").await, "SENDING", "fixture");
     let_the_window_pass(pool).await;
-    assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
-    let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
-    let message = row["message"].as_str().unwrap();
-    assert!(
-        message.contains("SHIFT_OPEN) was issued online")
-            && message.contains("a shift document or a session boundary issued online is not sent")
-            && message.contains("resolve-operator-pending"),
-        "{message}"
-    );
     let router = admin_router(&g, runner(&g));
     let (cookie, _) = operator_actions_common::sign_in(&router).await;
     let path = format!("/kasa/{FN}/obsluhovuvannia");
     let page = send(&router, get(&path, Some(&cookie))).await;
     assert!(
-        !offered(&page.body).contains(&"retry-delivery".to_string()),
+        offered(&page.body).contains(&"retry-delivery".to_string()),
         "{}",
         page.body
     );
+    let sends = g.tax.sends();
+    let report = press(&g).await;
+    assert_accepted(&report, Some(2));
+    assert_eq!(g.tax.sends(), sends + 1, "one send");
+    assert_eq!(doc_state(pool, "online-open-2").await, "ACK");
+    assert_eq!(projection(pool).await.0, "OPENED");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    issue_online(&g, CASHIER_A, "SELL", "online-sell-2", CASH_SALE).await;
+    g.tax.assert_nothing_registered_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
 }
 
 /// Case 10e. Inside the resend window of the first send: "wait", exit 75, nothing sent.
