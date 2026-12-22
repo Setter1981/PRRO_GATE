@@ -21,12 +21,17 @@
 //! operation of its own. One the device accepted while a receipt stands open here says the device
 //! has no receipt open: the receipt ends there, UNCLOSED, and the command follows it. One the
 //! device refused, or did not answer, leaves the receipt open and is reported beside it.
+//!
+//! On a serial link (`frames`, "A serial link") lines can be missing in the middle: a HOLE. The
+//! receipt open across it, and the command whose answer had not ended before it, end there as a
+//! [`OpKind::Gap`] — what was in the hole is not guessed at — and what follows stands on its
+//! own. The register's `READY` to a probe is not an answer to the command before the probe.
 
 use maria304_driver::bridge::RawFrame;
 use maria304_driver::protocol::Command;
 use maria304_driver::session::canonical::{self, opcode_class, Envelope, OpcodeClass, Translation};
 
-use crate::frames::WireFrame;
+use crate::frames::{Assembled, WireFrame};
 use crate::spool::Dir;
 
 /// What the device answered.
@@ -79,6 +84,9 @@ pub enum OpKind {
     Refused { opcode: String, code: String },
     /// A command the device never answered.
     Unanswered { opcode: String },
+    /// Lines of the recording are missing inside it: a receipt (its frame is the last one
+    /// before the hole), or the command `what`.
+    Gap { what: String },
 }
 
 /// A connection, cut into operations.
@@ -107,16 +115,20 @@ struct OpenReceipt {
 impl OpenReceipt {
     /// The receipt never closed, then the commands beside it — in the order of their frames.
     fn unclosed(self) -> impl Iterator<Item = Op> {
+        self.ended(OpKind::Unclosed)
+    }
+
+    /// The receipt, ended as `kind` at its last frame, and the commands beside it.
+    fn ended(self, kind: OpKind) -> impl Iterator<Item = Op> {
         let (frame, ts, cashier) = self.last;
-        let kind = OpKind::Unclosed;
-        let unclosed = Op {
+        let ended = Op {
             frame,
             ts,
             cashier,
             kind,
         };
         let mut ops = self.beside;
-        ops.push(unclosed);
+        ops.push(ended);
         ops.sort_by_key(|op| op.frame);
         ops.into_iter()
     }
@@ -168,8 +180,24 @@ fn ignored(text: &str) -> bool {
     )
 }
 
-/// Cut `frames` (one connection's, in order) into operations. `closed`: the connection ended.
-pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
+/// Leave out of `replies` — the device's frames between a command and the next one — its `READY`
+/// to each probe sent among them: the last ones, for it answers in order.
+fn without_probe_answers(replies: &mut Vec<&WireFrame>, probes: &[u64], from: u64, to: u64) {
+    let among = || probes.iter().filter(|n| (from..to).contains(*n));
+    let Some(first) = among().next() else {
+        return;
+    };
+    for _ in among() {
+        match replies.last() {
+            Some(reply) if reply.text == "READY" && reply.n > *first => replies.pop(),
+            _ => break,
+        };
+    }
+}
+
+/// Cut one connection's frames into operations. `closed`: the connection ended.
+pub fn group(assembled: &Assembled, closed: bool) -> Grouped {
+    let frames = &assembled.frames;
     let client: Vec<usize> = frames
         .iter()
         .enumerate()
@@ -184,20 +212,27 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
     for (number, &position) in client.iter().enumerate() {
         let k = number as u64;
         let next = client.get(number + 1).copied();
-        let replies: Vec<&WireFrame> = frames[position + 1..next.unwrap_or(frames.len())]
+        let frame = &frames[position];
+        let next_n = next.map_or(u64::MAX, |next| frames[next].n);
+        // A hole between this command and the next one.
+        let hole = assembled
+            .holes
+            .iter()
+            .find(|hole| (frame.n..next_n).contains(&hole.from));
+        let mut replies: Vec<&WireFrame> = frames[position + 1..next.unwrap_or(frames.len())]
             .iter()
             .filter(|frame| frame.dir == Dir::D2c)
+            // Past a hole: the answer to a command that may be in it.
+            .filter(|frame| hole.is_none_or(|hole| frame.n < hole.from))
             .collect();
-        let finished = closed
-            || next.is_some()
-            || replies
-                .iter()
-                .any(|r| r.text.starts_with("READY") || r.text.starts_with("SOFT"));
-        if !finished {
+        without_probe_answers(&mut replies, &assembled.probes, frame.n, next_n);
+        let answered = replies
+            .iter()
+            .any(|r| r.text.starts_with("READY") || r.text.starts_with("SOFT"));
+        if !(closed || next.is_some() || hole.is_some() || answered) {
             waiting = true;
             break;
         }
-        let frame = &frames[position];
         let answer = answer_of(&replies);
         let text = frame.text.as_str();
         let opcode: String = text.chars().take(4).collect();
@@ -217,7 +252,27 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
             },
         };
         let class = opcode_class(&opcode);
-        if is_shift_command(&opcode) {
+        if hole.is_some() && !answered {
+            // What the device answered is in the hole.
+            if class == OpcodeClass::Status || (class == OpcodeClass::Other && ignored(text)) {
+                if opcode == "UPAS" {
+                    cashier = None;
+                }
+                out.ignored.push((k, opcode));
+            } else {
+                match receipt.as_mut() {
+                    Some(open) if is_shift_command(&opcode) => {
+                        open.beside.push(op(OpKind::Gap { what: opcode }));
+                    }
+                    // Ended below, with this frame its last.
+                    Some(open) => open.last = (k, frame.ts.clone(), cashier.clone()),
+                    None => {
+                        pending_bchn = None;
+                        out.ops.push(op(OpKind::Gap { what: opcode }));
+                    }
+                }
+            }
+        } else if is_shift_command(&opcode) {
             if matches!(answer, Answer::Accepted(_)) {
                 if let Some(open) = receipt.take() {
                     out.ops.extend(open.unclosed());
@@ -323,6 +378,22 @@ pub fn group(frames: &[WireFrame], closed: bool) -> Grouped {
                     }));
                 }
                 (_, answer) => out.ops.push(op(not_done(answer))),
+            }
+        }
+        if hole.is_some() {
+            let gap = |what: &str| OpKind::Gap {
+                what: what.to_owned(),
+            };
+            if let Some(open) = receipt.take() {
+                out.ops.extend(open.ended(gap("receipt")));
+            }
+            if pending_bchn.take().is_some() {
+                out.ops.push(Op {
+                    frame: k,
+                    ts: frame.ts.clone(),
+                    cashier: cashier.clone(),
+                    kind: gap("BCHN"),
+                });
             }
         }
         out.settled = match (&receipt, &pending_bchn) {

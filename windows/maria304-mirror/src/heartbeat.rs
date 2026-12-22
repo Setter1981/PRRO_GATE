@@ -64,11 +64,13 @@ pub mod kind {
     pub const STATE_WRITE_FAILED: &str = "state_write_failed";
     /// The journal could not be appended to (the run stopped).
     pub const JOURNAL_WRITE_FAILED: &str = "journal_write_failed";
+    /// Lines are missing from a serial link's recording (the text names them). The run goes on.
+    pub const SPOOL_GAP: &str = "spool_gap";
     /// The mirror panicked; the text says where.
     pub const PANIC: &str = "panic";
 
     /// Every kind above.
-    pub const ALL: [&str; 9] = [
+    pub const ALL: [&str; 10] = [
         DIVERGED,
         GATEWAY_UNREACHABLE,
         NOT_TEST_REGISTER,
@@ -77,6 +79,7 @@ pub mod kind {
         STATE_READ_FAILED,
         STATE_WRITE_FAILED,
         JOURNAL_WRITE_FAILED,
+        SPOOL_GAP,
         PANIC,
     ];
 }
@@ -112,6 +115,8 @@ pub mod counter {
     pub const SHIFT_OPENED: &str = "shift_opened";
     /// Complete spool lines (reads) not dealt with yet: how far the mirror is behind the tap.
     pub const SPOOL_LINES_PENDING: &str = "spool_lines_pending";
+    /// Holes in a serial link's recording: lines the tap could not write, or a file cut.
+    pub const SPOOL_GAPS: &str = "spool_gaps";
     pub const STATE_WRITES_FAILED: &str = "state_writes_failed";
     pub const JOURNAL_WRITES_FAILED: &str = "journal_writes_failed";
     pub const HEARTBEAT_WRITES_FAILED: &str = "heartbeat_writes_failed";
@@ -119,7 +124,7 @@ pub mod counter {
     pub const STOPPED: &str = "stopped";
 
     /// Every fixed name above.
-    pub const ALL: [&str; 18] = [
+    pub const ALL: [&str; 19] = [
         PASSES,
         OPERATIONS_POSTED,
         COMMANDS_POSTED,
@@ -134,6 +139,7 @@ pub mod counter {
         UNREADABLE_LINES,
         SHIFT_OPENED,
         SPOOL_LINES_PENDING,
+        SPOOL_GAPS,
         STATE_WRITES_FAILED,
         JOURNAL_WRITES_FAILED,
         HEARTBEAT_WRITES_FAILED,

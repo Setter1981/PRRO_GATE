@@ -1752,6 +1752,7 @@ fn the_heartbeat_counts_what_the_run_did_and_says_why_each_divergence_diverged()
         ("unreadable_lines", 0),
         ("shift_opened", 0),
         ("spool_lines_pending", 0),
+        ("spool_gaps", 0),
         ("state_writes_failed", 0),
         ("journal_writes_failed", 0),
         ("heartbeat_writes_failed", 0),
