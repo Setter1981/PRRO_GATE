@@ -208,6 +208,7 @@ live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_admits_epz	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_carries_through_z	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_counts_its_cash_leg	false
+live-dps	prro	prro::invariant_fuzzer	regression_held_z_of_a_force_closed_shift_stays_held_whole	false
 live-dps	prro	prro::invariant_fuzzer	regression_multi_crash_held_send_accepted_counts_its_cash_leg	false
 live-dps	prro	prro::invariant_fuzzer	regression_offline_shiftopen_resets_cash_on_hand	false
 live-dps	prro	prro::invariant_fuzzer	regression_offline_z_drain_carries_the_closing_drawer	false
