@@ -19,9 +19,11 @@
 //! What each case does (the END's state → what follows):
 //! * `PREPARED` (its signing failed; the process died in it) → the next tick signs and sends it,
 //!   then the crash-recovery finalize closes the session;
-//! * `SENDING` (the process died during its call) → the next tick sends nothing and stops the
-//!   register (shift in manual reconciliation); a restart holds the crashed call (`STOP_MODE`);
-//! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`);
+//! * `SENDING` (the process died during its call) → the next tick sends nothing and changes
+//!   nothing (skipped: a hold rests); a restart holds the crashed call (`STOP_MODE`);
+//! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`), no
+//!   shift escalated; the held resolver settles it (`held_session_end.rs` — here the stub's
+//!   `lastChk` cannot be read, so the hold stays);
 //! * refused → the END's own tick puts the shift in manual reconciliation;
 //! * `SENT` (taken, its confirmation lost) → the next tick closes the session (issued; the
 //!   KNOWN GAP pinned in `offline_session_begin_and_restart_drain.rs`, confirmed later by the
@@ -822,11 +824,9 @@ async fn an_end_whose_signing_the_process_died_in_is_not_closed_over() {
 // ─── 2. the END SENDING: the process died during the call ───────────────────
 
 /// The process dies during the END's call (after the intent marker): the END rests `SENDING`.
-/// Then one more drain tick (the drain went on without a restart): the tick does not send it
-/// again — the END is neither `PREPARED` nor `SIGNED`, so the session END's step stops the
-/// register (the shift in manual reconciliation: edge 6 from `OPENED_LOCAL_PENDING_DRAIN`, 15 from
-/// `OPENED`); the restart's boot pass then holds the crashed call (`STOP_MODE`). Nothing is sent
-/// twice.
+/// Then one more drain tick (the drain went on without a restart): the unresolved call fences the
+/// register, so the tick is skipped as over any resting hold — nothing sent, no shift escalated;
+/// the restart's boot pass then holds the crashed call (`STOP_MODE`). Nothing is sent twice.
 async fn assert_died_sending_then_stopped(shift: Shift, case: &str) {
     let g = gateway().await;
     let end_send = offline_session_ready_to_drain_in(&g, shift).await;
@@ -846,19 +846,20 @@ async fn assert_died_sending_then_stopped(shift: Shift, case: &str) {
     let (after_tick, after_restart) = follow(&g, case).await;
     assert_eq!(
         shape(&after_tick),
-        ("DRAINING", "GOING_ONLINE", RMR, Some("SENDING"), 1),
-        "the next tick stops the register, sends nothing"
+        ("DRAINING", "GOING_ONLINE", shift_before, Some("SENDING"), 1),
+        "the next tick is skipped: sends nothing, moves nothing"
     );
     assert_eq!(
         (after_tick.recovered, after_tick.partial, after_tick.halted),
-        (0, 1, 1),
-        "no finalize: PARTIAL and the stop's row"
+        (0, 0, 0),
+        "no finalize, no stop's row"
     );
     assert_eq!(
         shape(&after_restart),
-        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+        ("DRAINING", "STOP_MODE", shift_before, Some("SENDING"), 1),
         "the restart holds the crashed call"
     );
+    assert_eq!(after_restart.halted, 0, "no shift escalated");
 }
 
 #[tokio::test]
@@ -875,7 +876,8 @@ async fn an_end_the_process_died_sending_over_a_shift_opened_online_is_not_close
 
 /// The same crash, then the restart straight away (the real order after a crash), then a tick:
 /// the boot pass holds the crashed call (`STOP_MODE`, the END `SENDING`), the held-document
-/// resolver leaves an END to the operator, the drain does not run while the register is stopped.
+/// resolver keeps the hold (the stub's `lastChk` cannot be read), the drain does not run while the
+/// register is stopped.
 #[tokio::test]
 async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() {
     let g = gateway().await;
@@ -904,7 +906,14 @@ async fn an_end_the_process_died_sending_is_not_closed_over_after_the_restart() 
 
 /// The END's tick and what follows, for a fault the END's own tick already answers with a stop
 /// or a hold: the shape after that tick, and the same after the next tick and the restart.
-async fn assert_held_as_it_was(g: &Gateway, case: &str, recorded: usize, expected: Shape<'_>) {
+/// `halted` — the stop's rows: one for a refusal, none for a hold.
+async fn assert_held_as_it_was(
+    g: &Gateway,
+    case: &str,
+    recorded: usize,
+    expected: Shape<'_>,
+    halted: i64,
+) {
     let first = drain_tick(g).await;
     eprintln!("TRACE {case}, the END's tick: {first:?}");
     assert_content_delivered(g).await;
@@ -913,8 +922,8 @@ async fn assert_held_as_it_was(g: &Gateway, case: &str, recorded: usize, expecte
     assert_eq!(shape(&s), expected, "after the END's tick");
     assert_eq!(
         (s.end_recorded, s.recovered, s.partial, s.halted),
-        (recorded, 0, 1, 1),
-        "what the tax service holds; no finalize: PARTIAL and the stop's row"
+        (recorded, 0, 1, halted),
+        "what the tax service holds; no finalize: PARTIAL; the stop's rows"
     );
     let (after_tick, after_restart) = follow(g, case).await;
     assert_eq!(after_tick, s, "the next tick changes nothing");
@@ -922,14 +931,14 @@ async fn assert_held_as_it_was(g: &Gateway, case: &str, recorded: usize, expecte
 }
 
 /// The link drops before the tax service takes the END: the call is held (`STOP_MODE`, the END
-/// `SENDING`), the shift in manual reconciliation.
+/// `SENDING`), the shift where it was.
 #[tokio::test]
 async fn an_end_whose_send_failed_on_the_link_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::TransportNotRecorded);
-    let held = ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1);
-    assert_held_as_it_was(&g, "3 link dropped", 0, held).await;
+    let held = ("DRAINING", "STOP_MODE", OLPD, Some("SENDING"), 1);
+    assert_held_as_it_was(&g, "3 link dropped", 0, held, 0).await;
 }
 
 // ─── 4. the END sent and taken, the answer lost ─────────────────────────────
@@ -941,8 +950,8 @@ async fn an_end_whose_send_answer_was_lost_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::AnswerLost);
-    let held = ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1);
-    assert_held_as_it_was(&g, "4a answer lost", 1, held).await;
+    let held = ("DRAINING", "STOP_MODE", OLPD, Some("SENDING"), 1);
+    assert_held_as_it_was(&g, "4a answer lost", 1, held, 0).await;
 }
 
 /// The tax service takes the END and answers with its number; the `lastChk` that confirms it is
@@ -998,7 +1007,7 @@ async fn a_refused_end_is_not_closed_over() {
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::Refuse);
     let stopped = ("DRAINING", "GOING_ONLINE", RMR, Some("REJECTED"), 1);
-    assert_held_as_it_was(&g, "5 refused", 0, stopped).await;
+    assert_held_as_it_was(&g, "5 refused", 0, stopped, 1).await;
 }
 
 // ─── 7. no END minted: the process died after the last content ACK ──────────
@@ -1065,8 +1074,8 @@ async fn a_session_whose_end_was_never_minted_gets_it_before_it_closes() {
 }
 
 /// The same, but the link drops at the END's send on that tick: the call is held (`STOP_MODE`,
-/// the END `SENDING`, the shift in manual reconciliation), the session stays `DRAINING`; the
-/// restart changes nothing. The END is sent once.
+/// the END `SENDING`, the shift where it was), the session stays `DRAINING`; the restart changes
+/// nothing. The END is sent once.
 #[tokio::test]
 async fn a_session_whose_end_was_never_minted_stays_draining_when_its_send_fails() {
     let g = gateway().await;
@@ -1075,13 +1084,13 @@ async fn a_session_whose_end_was_never_minted_stays_draining_when_its_send_fails
     let (after_tick, after_restart) = follow(&g, "7b no END, its send fails").await;
     assert_eq!(
         shape(&after_tick),
-        ("DRAINING", "STOP_MODE", RMR, Some("SENDING"), 1),
+        ("DRAINING", "STOP_MODE", OLPD, Some("SENDING"), 1),
         "the call held, the session open"
     );
     assert_eq!(
         (after_tick.recovered, after_tick.partial, after_tick.halted),
-        (0, 1, 1),
-        "no finalize: PARTIAL and the stop's row"
+        (0, 1, 0),
+        "no finalize: PARTIAL, no stop's row"
     );
     assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }

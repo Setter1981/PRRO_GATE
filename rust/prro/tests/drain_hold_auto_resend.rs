@@ -761,9 +761,10 @@ async fn a_restored_drain_hold_is_refused_as_before() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
 }
 
-/// Case 8b. The session's END held (its answer lost): untouched by slice E2 — an ONLINE issuance
-/// (no offline number, no session), not of the resolver's types: not eligible, as before; nothing
-/// sent, the ledger unchanged (the operator's tools are its way out).
+/// Case 8b. The session's END held (its answer lost): not a drain hold — an ONLINE issuance (no
+/// offline number, no session) — and no longer left to the operator: the resolver takes it by its
+/// own definition (`held_resolution::is_held_session_end`) and sends it again. The whole of it:
+/// `held_session_end.rs`.
 #[tokio::test]
 async fn a_held_session_end_is_left_to_the_operator_as_before() {
     let g = gateway(Seam::Closed).await;
@@ -778,17 +779,23 @@ async fn a_held_session_end_is_left_to_the_operator_as_before() {
         "fixture: the END held"
     );
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    assert_eq!(projection(pool).await.0, "OPENED", "no shift escalated");
     let_the_window_pass(pool).await;
-    let before = ledger(pool).await;
     let sends = g.tax.sends();
-    match resolver_pass(&g).await {
-        HeldOutcome::NotEligible { why } => {
-            assert!(why.contains("document type is operator-only"), "{why}")
+    assert_eq!(
+        resolver_pass(&g).await,
+        HeldOutcome::Accepted {
+            server_fiscal_no: format!("DPS-SFN-{sends}"),
+            document_state: "SENT".into(),
         }
-        other => panic!("expected not eligible: {other:?}"),
-    }
-    assert_eq!(g.tax.sends(), sends, "nothing sent");
-    assert_eq!(ledger(pool).await, before, "nothing changed");
+    );
+    assert_eq!(g.tax.sends(), sends + 1, "sent again, once");
+    assert_eq!(doc_state_of(pool, "OFFLINE_SESSION_END").await, "SENT");
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "the drain finishes it"
+    );
 }
 
 /// Case 8c. An offline document held outside a session being delivered (its session made

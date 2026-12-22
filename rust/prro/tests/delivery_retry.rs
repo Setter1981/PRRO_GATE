@@ -605,7 +605,10 @@ async fn t1_an_online_held_document_is_refused() {
     );
 }
 
-/// T1 — the session's END held (its answer lost): an online issuance, refused.
+/// T1 — the session's END held (its answer lost): an online issuance, and still taken — by the
+/// resolver's own definition of it (the whole of it: `held_session_end.rs`). Refused, changing
+/// nothing, only when its stop put the shift in manual reconciliation: such an END waits for its
+/// ruling.
 #[tokio::test]
 async fn t1_a_held_session_end_is_refused() {
     let g = gateway(Seam::Closed).await;
@@ -626,6 +629,26 @@ async fn t1_a_held_session_end_is_refused() {
     .unwrap();
     assert_eq!(end, "SENDING", "fixture: the END held");
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    let_the_window_pass(pool).await;
+    let sends = g.tax.sends();
+    let report = press(&g).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(g.tax.sends(), sends + 1, "sent again");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+
+    // The same hold (class of a lost answer) after a stop that escalated the shift: an answer
+    // with another document's id.
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.answer_another_id_in(2);
+    let _ = drain_tick(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    assert_eq!(projection(pool).await.0, RMR, "fixture: the stop escalated");
+    let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD", true).await;
 }
 
