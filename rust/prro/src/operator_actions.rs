@@ -90,8 +90,9 @@ pub enum ActionRequest {
     ResumeDelivery {
         fiscal_number: String,
     },
-    /// «Передати ще раз»: an offline document the drain holds, the tax service not holding it,
-    /// sent once more — the same stored bytes (`services::reconciliation::delivery_retry`).
+    /// «Передати ще раз»: an offline document the drain holds, or an online one held after a lost
+    /// answer, the tax service not holding it, sent once more — the same stored bytes
+    /// (`services::reconciliation::delivery_retry`).
     RetryDelivery {
         fiscal_number: String,
     },
@@ -408,8 +409,9 @@ pub enum ActionOutcome {
     PendingResolved(ResolveOutcome),
     /// `resume-delivery`: the register's shifts back to their states before the drain's stop.
     DeliveryResumed(crate::services::reconciliation::delivery_resume::Resumed),
-    /// `retry-delivery`: the held offline document accepted with the tax service's id (sent once
-    /// more, or found already there), then delivery resumed.
+    /// `retry-delivery`: the held document accepted with the tax service's id (sent once more, or
+    /// found already there), then delivery resumed (an offline one) or the document confirmed to
+    /// the end (an online one).
     DeliveryRetried(crate::services::reconciliation::delivery_retry::Retried),
     WentOffline(GoOfflineOutcome),
     WentOnline(GoOnlineOutcome),
@@ -568,6 +570,13 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
         ActionOutcome::DeliveryResumed(resumed) => ok(vec![resumed.report_line()]),
         ActionOutcome::DeliveryRetried(retried) => {
             let mut r = ok(vec![retried.report_line()]);
+            if retried.accepted_but_unconfirmed() {
+                r.stderr.push(
+                    "prro admin retry-delivery: the accepted document could not be confirmed \
+                     with the tax service now; the service confirms it once it runs"
+                        .to_string(),
+                );
+            }
             resume_lines(&mut r, "retry-delivery", retried.delivery_resume.as_ref());
             r
         }
@@ -1141,7 +1150,12 @@ impl ActionRunner {
                 // now the document stays `SENT`, `document_state_after` stays `None`, and the
                 // service's convergence tick picks it up.
                 if accepted {
-                    self.converge_accepted(fiscal_number, *reservation_id, &mut outcome)
+                    outcome.document_state_after = self
+                        .converge_accepted(
+                            "resolve-operator-pending",
+                            fiscal_number,
+                            *reservation_id,
+                        )
                         .await;
                 }
                 Ok(ActionOutcome::PendingResolved(outcome))
@@ -1162,7 +1176,7 @@ impl ActionRunner {
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
                 let _lease = self.lease(fiscal_number).await?;
                 restore_stop_for_operator(pool, fiscal_number).await?;
-                admin::retry_delivery_by(
+                let mut retried = admin::retry_delivery_by(
                     pool,
                     binding.dps.as_ref(),
                     &fn_sign,
@@ -1170,8 +1184,16 @@ impl ActionRunner {
                     actor,
                     self.clock.as_ref(),
                 )
-                .await
-                .map(ActionOutcome::DeliveryRetried)
+                .await?;
+                // An online document: what the automatic resolver does after its own acceptance —
+                // on to `ACK` under the lease, before the register trades again. The acceptance is
+                // committed either way (as for a ruling, above).
+                if retried.online {
+                    retried.document_state_after = self
+                        .converge_accepted("retry-delivery", fiscal_number, retried.reservation_id)
+                        .await;
+                }
+                Ok(ActionOutcome::DeliveryRetried(retried))
             }
             OperatorAction::RequestOfflineCodes {
                 fiscal_number,
@@ -1305,26 +1327,28 @@ impl ActionRunner {
         }
     }
 
+    /// After `command` accepted the held document of `reservation_id`: the convergence the automatic
+    /// resolver runs, with the register's own key and address, under the caller's lease. The
+    /// document's state afterwards; `None` — it could not be run (logged; the service's convergence
+    /// tick picks the document up).
     async fn converge_accepted(
         &self,
+        command: &'static str,
         fiscal_number: &str,
         reservation_id: ReservationId,
-        outcome: &mut ResolveOutcome,
-    ) {
+    ) -> Option<String> {
         let (registry, fn_sign) = match self.register(fiscal_number).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
                     fiscal_number,
                     error = %e,
-                    "resolve-operator-pending: register not reachable for convergence after Accepted"
+                    "{command}: register not reachable for convergence after Accepted"
                 );
-                return;
+                return None;
             }
         };
-        let Some(binding) = registry.get(fiscal_number) else {
-            return;
-        };
+        let binding = registry.get(fiscal_number)?;
         let view = crate::services::reconciliation::RuntimeView {
             dps: binding.dps.as_ref(),
             signing_ctx: &binding.sign_ctx,
@@ -1338,12 +1362,15 @@ impl ActionRunner {
         )
         .await
         {
-            Ok(state) => outcome.document_state_after = Some(state),
-            Err(e) => tracing::warn!(
-                fiscal_number,
-                error = %e,
-                "resolve-operator-pending: convergence after Accepted failed"
-            ),
+            Ok(state) => Some(state),
+            Err(e) => {
+                tracing::warn!(
+                    fiscal_number,
+                    error = %e,
+                    "{command}: convergence after Accepted failed"
+                );
+                None
+            }
         }
     }
 

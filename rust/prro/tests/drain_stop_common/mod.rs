@@ -98,9 +98,12 @@ pub struct TaxService {
     code_requests: Mutex<Vec<Vec<u8>>>,
     /// A document whose `<MAC>` is not the content hash of its latest check is refused `-12`.
     chain_checked: AtomicBool,
+    says_no_document: AtomicBool,
+    dies_in_send: Mutex<Option<(usize, bool)>>,
+    last_chk_down_from: Mutex<Option<usize>>,
     /// It took an offline session's BEGIN and not its END yet.
     holds_session: AtomicBool,
-    status_tells_the_session: AtomicBool,
+    tells_the_session: AtomicBool,
 }
 
 /// The hash inside the `<MAC>` of a document's XML, lower hex.
@@ -143,15 +146,43 @@ impl TaxService {
             refused: Mutex::new(Vec::new()),
             code_requests: Mutex::new(Vec::new()),
             chain_checked: AtomicBool::new(false),
+            says_no_document: AtomicBool::new(false),
+            dies_in_send: Mutex::new(None),
+            last_chk_down_from: Mutex::new(None),
             holds_session: AtomicBool::new(false),
-            status_tells_the_session: AtomicBool::new(false),
+            tells_the_session: AtomicBool::new(false),
         })
     }
-    /// `statusRro` answers as the real tax service does (live experiment E19): `online:false`
-    /// from an offline session's BEGIN until its END. Off unless a test asks for it — by
-    /// default `statusRro` answers `online:true` always.
+    /// `statusRro` answers as the real service does: the register is NOT online while the tax
+    /// service holds its offline session — from the session's BEGIN it took to the END it took
+    /// (without this — always online).
+    pub fn tell_the_session(&self) {
+        self.tells_the_session.store(true, Ordering::SeqCst);
+    }
+    /// It holds an offline session of the register: a BEGIN taken, its END not.
+    pub fn holds_an_offline_session(&self) -> bool {
+        self.holds_session.load(Ordering::SeqCst)
+    }
+    /// While it holds no document of the register, `lastChk` says so as the real service does: an
+    /// OK with neither an id nor a content (without this — "cannot be reached").
+    pub fn say_no_document(&self) {
+        self.says_no_document.store(true, Ordering::SeqCst);
+    }
+    /// The gateway goes down inside the send `ahead` sends from now — the request `taken` by the
+    /// tax service or not: the call never comes back (a panic that unwinds the task making it, so
+    /// nothing after the wire runs; the caller catches it and starts the service again).
+    pub fn die_in_send(&self, ahead: usize, taken: bool) {
+        *self.dies_in_send.lock().unwrap() = Some((self.sends() + ahead, taken));
+    }
+    /// `lastChk` answers `answers` more times, then cannot be reached (or always answers again,
+    /// with `None`).
+    pub fn last_chk_down_after(&self, answers: Option<usize>) {
+        *self.last_chk_down_from.lock().unwrap() = answers.map(|n| self.last_chks() + n);
+    }
+    /// The same switch as [`Self::tell_the_session`], under the name the return-online tests
+    /// use (live experiment E19: `online:false` from an offline session's BEGIN until its END).
     pub fn status_tells_the_session(&self) {
-        self.status_tells_the_session.store(true, Ordering::SeqCst);
+        self.tell_the_session();
     }
     /// From now a document whose `<MAC>` is not the content hash of the latest check is refused
     /// `-12`, as the tax service checks its chain.
@@ -237,12 +268,13 @@ impl TaxService {
         self.accepted.lock().unwrap().push(id.to_string());
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(sign.to_vec());
-        // An offline session's BEGIN is `<C T="109">`, its END `<C T="110">`.
-        let xml = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
-        let is = |tag: &[u8]| xml.windows(tag.len()).any(|w| w == tag);
-        if is(br#"<C T="109">"#) {
+        // What it reads in the document itself: a session's BEGIN (`<C T="109">`) opens it, its
+        // END (`<C T="110">`) closes it.
+        let content = prro_crypto::cms::signed_data::extract_econtent(sign).unwrap_or_default();
+        let xml = String::from_utf8_lossy(&content);
+        if xml.contains(r#"<C T="109">"#) {
             self.holds_session.store(true, Ordering::SeqCst);
-        } else if is(br#"<C T="110">"#) {
+        } else if xml.contains(r#"<C T="110">"#) {
             self.holds_session.store(false, Ordering::SeqCst);
         }
     }
@@ -344,6 +376,15 @@ impl DpsChannel for TaxService {
                 "stub: the request was lost on its way".into(),
             ));
         }
+        let dies = *self.dies_in_send.lock().unwrap();
+        if let Some((at, taken)) = dies {
+            if at == n {
+                if taken {
+                    self.take(&id, &envelope.check_sign);
+                }
+                panic!("stub: the gateway went down inside the call");
+            }
+        }
         if *self.other_id.lock().unwrap() == Some(n) {
             return Err(DpsError::ServerFiscalIdMismatch {
                 expected_id: id.clone(),
@@ -411,8 +452,10 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
-        self.last_chks.fetch_add(1, Ordering::SeqCst);
-        if self.last_chk_down.load(Ordering::SeqCst) {
+        let asked = self.last_chks.fetch_add(1, Ordering::SeqCst);
+        let down_from = *self.last_chk_down_from.lock().unwrap();
+        if self.last_chk_down.load(Ordering::SeqCst) || down_from.is_some_and(|from| asked >= from)
+        {
             return Err(DpsError::Transport("stub: no link".into()));
         }
         if self.last_chk_none.load(Ordering::SeqCst) {
@@ -442,6 +485,11 @@ impl DpsChannel for TaxService {
                 id_sign: vec![],
                 data_sign: sign.unwrap_or_else(|| vec![0xDE; 64]),
             }),
+            None if self.says_no_document.load(Ordering::SeqCst) => Ok(CheckAck {
+                id: String::new(),
+                id_sign: vec![],
+                data_sign: vec![],
+            }),
             None => Err(DpsError::Transport("stub: nothing accepted yet".into())),
         }
     }
@@ -451,11 +499,10 @@ impl DpsChannel for TaxService {
     }
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
-        let offline_there = self.status_tells_the_session.load(Ordering::SeqCst)
-            && self.holds_session.load(Ordering::SeqCst);
         Ok(StatusSnapshot {
             open_shift: true,
-            online: !offline_there,
+            online: !(self.tells_the_session.load(Ordering::SeqCst)
+                && self.holds_an_offline_session()),
             last_signer: "stub".into(),
         })
     }
@@ -649,12 +696,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
     .await
     .unwrap();
     let tax = TaxService::new();
-    let dps: Arc<dyn DpsChannel> = tax.clone();
-    let registry = Arc::new(
-        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
-            .await
-            .expect("build_from_db"),
-    );
+    let registry = bindings(&app, &tax).await;
     let binding = InlineWritePath::new(app.clone(), registry.clone());
     let wp: Arc<dyn WritePathEntry> = match seam {
         Seam::Closed => Arc::new(binding),
@@ -668,6 +710,66 @@ pub async fn gateway(seam: Seam) -> Gateway {
         cfg,
         config_path,
         _dir: dir,
+    }
+}
+
+async fn bindings(app: &App, tax: &Arc<TaxService>) -> Arc<BindingsRegistry> {
+    let dps: Arc<dyn DpsChannel> = tax.clone();
+    Arc::new(
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+            .await
+            .expect("build_from_db"),
+    )
+}
+
+impl Gateway {
+    /// The service goes down and starts again over the same database (the seam closed): every
+    /// handle of the old one is dropped, the new one boots and runs its boot reconciliation with
+    /// the register's key. The tax service is the same.
+    pub async fn restart(self) -> Gateway {
+        let Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        } = self;
+        drop(wp);
+        drop(registry);
+        app.db().close().await;
+        app.db_secure().close().await;
+        drop(app);
+        let app = App::boot(cfg.clone())
+            .await
+            .expect("the service starts again");
+        let registry = bindings(&app, &tax).await;
+        {
+            let ctx = signing_ctx_for(CASHIER_A);
+            let sign = fn_sign();
+            let view = RuntimeView {
+                dps: &*tax,
+                signing_ctx: &ctx,
+                fn_sign: &sign,
+            };
+            app.reconcile_pending_with(
+                prro::services::reconciliation::ReconciliationRuntime::single_fn(view),
+            )
+            .await
+            .expect("boot reconciliation");
+        }
+        let wp: Arc<dyn WritePathEntry> =
+            Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
+        Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        }
     }
 }
 
