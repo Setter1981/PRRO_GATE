@@ -494,6 +494,10 @@ struct PeerInner {
     /// [`PeerLedger::take_rule_refusals`]): what the harness compares with the refusals its model
     /// predicted.
     rule_refusals: Vec<String>,
+    /// How many accepting replies to come the service answers WITHOUT recording the document
+    /// (no tip move, no latest check, no fiscal id issued) — a planted fault, armed only by
+    /// [`PeerLedger::forget_next_acceptance`] (the stop-reason oracle's S2 pin). 0 by default.
+    forget_acceptances: usize,
 }
 
 /// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
@@ -624,6 +628,12 @@ impl PeerLedger {
             .rev()
             .filter(|(f, fn_id, _)| *f == file && fn_id == fiscal_number)
             .find_map(|(_, _, w)| w.upgrade())
+    }
+
+    /// A planted fault (the stop-reason oracle's S2 pin): the next accepting reply is answered
+    /// but the service records nothing of the document — "counted delivered, not held".
+    pub fn forget_next_acceptance(&self) {
+        self.inner.lock().unwrap().forget_acceptances += 1;
     }
 
     /// Fuzzer slice 3 — is an offline session open on the tax service's side?
@@ -1248,6 +1258,11 @@ impl PeerLedger {
         }
         let mut g = self.inner.lock().unwrap();
         match reply {
+            // A planted fault for the stop-reason oracle's S2 pin (off unless armed): the service
+            // answers this success and records nothing of it.
+            Ok(_) if g.forget_acceptances > 0 => {
+                g.forget_acceptances -= 1;
+            }
             Ok(ack) => {
                 // Fuzzer slice 3 — the accepted BEGIN opens the tax service's offline session,
                 // the accepted END closes it.
@@ -1297,6 +1312,15 @@ impl PeerLedger {
             // A parsed business reject: the peer looked at it and refused — its
             // tip does not move, and the chains still agree.
             Err(DpsError::Server { .. }) => {}
+            // A DEFINITE refusal by the peer's own verdict (an `Authorization` reject — the
+            // document-level `-1`; `is_named_peer_verdict`) of an ONLINE-shaped document: the
+            // peer refused it and holds nothing of it, and production does not count it issued
+            // (a pre-SENT reject: `Sending → Rejected`, the seed not advanced — D2), so the two
+            // sides still agree, exactly as for the `Server` reject above. Phase A's catch-all
+            // below was written for the held class (transport, decode, indeterminate) and caught
+            // this one by omission. An OFFLINE document refused in the drain stays a divergence:
+            // the register counted it issued at its offline acknowledgement and chained on it.
+            Err(e) if is_named_peer_verdict(e) && !g.in_flight_offline => {}
             // Anything else (transport, decode, indeterminate) is a HELD outcome:
             // whether the peer took it is exactly what we cannot know.  Phase A
             // does not guess — it stops asserting.

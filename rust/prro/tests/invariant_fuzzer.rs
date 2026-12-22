@@ -57,6 +57,10 @@ mod time_model;
 // the case, faults anywhere in a drain, kills at any wire call, six properties instead of a
 // predicted ledger) is its own test binary: `tests/invariant_fuzzer_link.rs` (`harness_link`,
 // `harness_link_multi_fn`).
+// The stop-reason oracle (bd PRRO_GATE-1v1): a stop needs a named cause (S1), nothing registered
+// twice or missing at the tax service (S2), the all-clear settle over the supervisor's real loops.
+#[path = "invariant_fuzzer/stop_oracle.rs"]
+mod stop_oracle;
 
 use slice3::S3Op;
 
@@ -6171,6 +6175,12 @@ async fn run_harness_s3(
         panic!("terminal ledger identities: {}", d.0);
     }
     terminal_print_check(&ctx).await;
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    stop_oracle::end_of_case(
+        &[(&ctx, stop_oracle::model_shift_open(model.shift_state))],
+        None,
+    )
+    .await;
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -6341,6 +6351,12 @@ async fn run_harness_multi_s3(
         }
         terminal_print_check(ctx).await;
     }
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    let regs: Vec<(&interp::FuzzCtx, bool)> = pairs
+        .iter()
+        .map(|(ctx, model)| (ctx, stop_oracle::model_shift_open(model.shift_state)))
+        .collect();
+    stop_oracle::end_of_case(&regs, None).await;
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
@@ -6382,10 +6398,12 @@ async fn s3_step(
         }
     }
     let before = TimeBefore::of(model, s3);
+    let watch = stop_oracle::watch_begin(ctx).await;
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
     }
+    stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
     class
 }
 
@@ -8616,6 +8634,8 @@ proptest! {
     /// corpus's ops decode as before).
     #[test]
     fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, false, false, lifted);
     }
 
@@ -8623,6 +8643,8 @@ proptest! {
     /// drain / manual-recon lane only exists offline (the teeth live here).
     #[test]
     fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_offline_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, true, false, lifted);
     }
 
@@ -8636,6 +8658,8 @@ proptest! {
         offline in any::<bool>(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_carry_seeded");
+        _case.input(format!("ops = {ops:?}, offline = {offline}, lifted = {lifted:?}"));
         drive_in_regime(&ops, offline, true, lifted);
     }
 }
@@ -8659,6 +8683,8 @@ proptest! {
         ops in strategy::multi_fn_op_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_multi_fn_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, false, lifted);
     }
 
@@ -8669,6 +8695,8 @@ proptest! {
         ops in strategy::multi_fn_op_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_multi_fn_mixed_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, true, lifted);
     }
 }
@@ -8795,6 +8823,8 @@ proptest! {
     /// `GoOffline` and `ZBy`.
     #[test]
     fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_slice3");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         drive_s3_in_regime(case.0, &case.1, lifted);
     }
 }
@@ -8816,6 +8846,8 @@ proptest! {
         ops in slice3::s3_multi_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_slice3_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
     }
 }
@@ -12075,6 +12107,17 @@ async fn run_reality_in_regime(
         }
         terminal_print_check(&reg.ctx).await;
     }
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    let ends: Vec<(&interp::FuzzCtx, bool)> = regs
+        .iter()
+        .map(|reg| {
+            (
+                &reg.ctx,
+                stop_oracle::model_shift_open(reg.model.shift_state),
+            )
+        })
+        .collect();
+    Box::pin(stop_oracle::end_of_case(&ends, Some(&book))).await;
     RealityRun {
         regs,
         refusals,
@@ -12115,6 +12158,11 @@ async fn reality_step(
         stale.is_empty(),
         "reality lane: refusals given outside any step: {stale:?}"
     );
+    // bd PRRO_GATE-1v1 — the reality lane's step is judged by its plan (S1a).
+    let watch = match &plan {
+        reality::Plan::Skip(_) => None,
+        _ => stop_oracle::watch_begin(&reg.ctx).await,
+    };
     let expected: Vec<String> = match &plan {
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
@@ -12188,6 +12236,30 @@ async fn reality_step(
         "reality lane on {label}: the simulated tax server refused (left), the model predicted \
          (right)"
     );
+    let judged = match &plan {
+        reality::Plan::Core { op, wire, .. } => stop_oracle::Step::Reality {
+            op: Some(op),
+            refused: matches!(wire, Some((_, _, Some(_)))),
+            drain: false,
+            drain_halt: false,
+            label: plan.label(),
+        },
+        reality::Plan::Drain { halt, .. } => stop_oracle::Step::Reality {
+            op: None,
+            refused: false,
+            drain: true,
+            drain_halt: halt.is_some(),
+            label: plan.label(),
+        },
+        _ => stop_oracle::Step::Reality {
+            op: None,
+            refused: false,
+            drain: false,
+            drain_halt: false,
+            label: plan.label(),
+        },
+    };
+    stop_oracle::watch_end(watch, &reg.ctx, judged).await;
     log.extend(got);
     plan.label()
 }
@@ -12342,6 +12414,8 @@ proptest! {
     /// offline sessions and their drains, from closed and open starts.
     #[test]
     fn harness_reality(case in reality::case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_reality");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
     }
 }
