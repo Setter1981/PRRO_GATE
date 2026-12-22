@@ -4525,9 +4525,15 @@ where
 ///     only when every drain doc returned Acked); W12 PR adds
 ///     explicit predicate verification post-lastChk.
 ///   - `Opened` (online finalize case) → no shift transition.
+///   - `Closed` → no shift transition, "nothing to confirm on the shift" is not
+///     an error: for [`FinalizeEntry::RuledOut`] the ruling closed the shift;
+///     for another entry the session holds its BEGIN and no document of a shift
+///     (issued between two shifts), and it completes only over an END the tax
+///     service took ([`SessionEndStatus::issued`]) — the completion row then
+///     carries `shift_to_confirm: "none"`. Without such an END →
+///     `BootError::Internal`, nothing written.
 ///   - Other states → BootError::Internal (structural drift; finalize
-///     should not run on shift states outside `{Opened,
-///     OpenedLocalPendingDrain, ClosingLocalPendingDrain}`).
+///     should not run on them).
 ///   - [`FinalizeEntry::EmptySession`]: no shift transition, whatever
 ///     the shift state (the caller gates it); the envelope additionally
 ///     re-checks that the session has no documents and takes its
@@ -4591,16 +4597,31 @@ async fn commit_finalize_envelope_at(
     //   - OpenedLocalPendingDrain → Opened (edge 5)
     //   - ClosingLocalPendingDrain → Closed (edge 13)
     //   - Opened → no-op (online finalize)
+    //   - Closed → no-op: ruled out, or no shift to confirm (its END taken)
     //   - Other → Internal (structural drift; finalize shouldn't
     //     run on other shift states pre-W12).
     //
     // The EMPTY-session close never touches the shift (no document of the
     // session can have moved it) and does not consult its state here.
     let empty_session = matches!(entry, FinalizeEntry::EmptySession);
+    let mut no_shift_to_confirm = false;
     let shift_finalize_target: Option<ShiftState> = match shift_state_from {
         _ if empty_session => None,
         // The ruling on the shift's own `SHIFT_OPEN` closed the shift itself.
         ShiftState::Closed if matches!(entry, FinalizeEntry::RuledOut) => None,
+        // The session's BEGIN was issued between two shifts and the document it was issued for
+        // never was (a `SHIFT_OPEN` refused after it, or the process died there): no shift of
+        // this session to confirm. Only over an END the tax service took — without one its
+        // offline session is still open there, and a register put ONLINE would be refused
+        // every document (E12).
+        ShiftState::Closed
+            if session_end_status(pool, fiscal_number, session_id)
+                .await?
+                .is_some_and(|end| end.issued) =>
+        {
+            no_shift_to_confirm = true;
+            None
+        }
         ShiftState::OpenedLocalPendingDrain => Some(ShiftState::Opened),
         ShiftState::ClosingLocalPendingDrain => Some(ShiftState::Closed),
         ShiftState::Opened => None,
@@ -4608,7 +4629,8 @@ async fn commit_finalize_envelope_at(
             return Err(BootError::Internal(format!(
                 "backlog_drain({fiscal_number}): finalize Eligible on unexpected \
                  shift_state {state} — drain orchestrator expected \
-                 {{Opened, OpenedLocalPendingDrain, ClosingLocalPendingDrain}}",
+                 {{Opened, OpenedLocalPendingDrain, ClosingLocalPendingDrain}}, or \
+                 Closed with the session's END taken by the tax service",
                 state = other.as_str(),
             )));
         }
@@ -4633,6 +4655,10 @@ async fn commit_finalize_envelope_at(
     // the post-crash recovery finalizes apart from per-tick finalizes
     // (both share the 5-write envelope; only audit shape differs).
     payload["entry_reason"] = serde_json::Value::String(entry.entry_reason_str().to_string());
+    // Present only when the session had no shift to confirm; otherwise the row is what it was.
+    if no_shift_to_confirm {
+        payload["shift_to_confirm"] = serde_json::Value::String("none".to_string());
+    }
     // Serialized inside the envelope: the detached shifts it closes are added to it there
     // (only when there are some — without them the row is exactly what it always was).
     let mut payload_owned = payload;
@@ -6306,6 +6332,71 @@ mod detached_shift_tests {
             vec!["OFFLINE_SESSION_CLOSED", "OFFLINE_DRAIN_COMPLETED"]
         );
         assert_eq!(shift_state(&pool, current).await, "OPENED");
+    }
+
+    /// The current shift `CLOSED`, nothing ruled out (a session of a BEGIN alone): completed over
+    /// an END the tax service took — its confirmation may be missing —, refused with nothing
+    /// written when the END was never made, or was made and not taken.
+    #[tokio::test]
+    async fn a_finalize_over_a_closed_shift_needs_an_end_the_tax_service_took() {
+        for (end, taken) in [
+            (None, false),
+            (Some(("PREPARED", None)), false),
+            (Some(("SENDING", None)), false),
+            (Some(("SENT", Some("DPS-1"))), true),
+            (Some(("ACK", Some("DPS-1"))), true),
+        ] {
+            for entry in [FinalizeEntry::NormalEligible, FinalizeEntry::CrashRecovery] {
+                let (_dir, pool) = fresh_pool().await;
+                let current = seed_shift(&pool, "CLOSED", 0).await;
+                let ns = seed_node(&pool, "GOING_ONLINE", "CLOSED", Some(current)).await;
+                let session = seed_session(&pool).await;
+                if let Some((state, number)) = end {
+                    sqlx::query(
+                        "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, \
+                            lnd, doc_type, state, backend_profile_id, transport_profile_id, \
+                            fs_mode, business_ts, payload_json, payload_sha256_canonical, \
+                            shift_id, server_fiscal_no) \
+                         VALUES (?, ?, ?, 20, 'OFFLINE_SESSION_END', ?, 'b1', 't1', 'ONLINE', \
+                            '2026-12-21T00:00:00Z', '{}', ?, ?, ?)",
+                    )
+                    .bind(DocumentId::new().as_bytes().to_vec())
+                    .bind(session_end_request_id(FN, session).as_bytes().to_vec())
+                    .bind(FN)
+                    .bind(state)
+                    .bind(vec![0u8; 32])
+                    .bind(DbShiftId(current))
+                    .bind(number)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                let mut summary = acked(if matches!(entry, FinalizeEntry::NormalEligible) {
+                    1
+                } else {
+                    0
+                });
+                let ran =
+                    commit_finalize_envelope(&pool, FN, session, &ns, &mut summary, entry).await;
+                assert_eq!(shift_state(&pool, current).await, "CLOSED");
+                if taken {
+                    ran.unwrap_or_else(|e| panic!("{end:?} {entry:?}: {e:?}"));
+                    assert_eq!(session_state(&pool, session).await, "CLOSED");
+                    assert_eq!(node(&pool).await.mode, NodeMode::Online);
+                    let row = payload_of(&pool, entry.audit_event_name()).await;
+                    assert_eq!(row["shift_to_confirm"], "none", "{row}");
+                } else {
+                    let err = ran.expect_err("the finalize must refuse");
+                    assert!(
+                        matches!(&err, BootError::Internal(m) if m.contains("shift_state CLOSED")),
+                        "{end:?} {entry:?}: {err:?}"
+                    );
+                    assert_eq!(session_state(&pool, session).await, "DRAINING");
+                    assert_eq!(node(&pool).await.mode, NodeMode::GoingOnline);
+                    assert!(audit(&pool).await.is_empty());
+                }
+            }
+        }
     }
 
     // ── the escalation ──
