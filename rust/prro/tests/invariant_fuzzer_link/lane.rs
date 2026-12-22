@@ -1637,7 +1637,7 @@ impl Case {
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
         loop {
-            let mut not_working = Vec::new();
+            let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
                 if let Err(why) = self.working(reg).await {
                     not_working.push((reg, why));
@@ -1712,6 +1712,27 @@ impl Case {
             rounds += 1;
         }
         self.settle_rounds = rounds;
+    }
+
+    /// The settle's part of the "read answers" lane's rule on a Z refused over a waiting document
+    /// ([`Case::reads_refused_z`]): once its register is WORKING, a Z with a NEW key. Gives the
+    /// registers whose Z is refused still, and why.
+    async fn ask_refused_z_again(&mut self) -> Vec<(usize, String)> {
+        let mut refused = Vec::new();
+        for reg in 0..self.lane.registers.len() {
+            if self.working(reg).await.is_err() || !self.reads_refused_z(reg).await {
+                continue;
+            }
+            let gaps_before = self.all_gaps().await;
+            let ans = self.request(reg, "Z_REPORT", gateway::NO_GOODS).await;
+            let idx = self.w.reqs.len() - 1;
+            self.p3_answer_is_the_truth(idx, None).await;
+            self.after_step(&gaps_before).await;
+            if let Some(why) = self.reads_z_asked_again(reg, &ans).await {
+                refused.push((reg, why));
+            }
+        }
+        refused
     }
 
     /// FINDING-5's exact condition for register `reg` now.
