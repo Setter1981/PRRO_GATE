@@ -416,46 +416,47 @@ pub fn plan(
         return skip("DEVICE_NOT_MAPPED", "the device is not in --device-map");
     };
     let mut notes = Vec::new();
-    let (frames, text) =
-        match &op.kind {
-            OpKind::Cancelled => return skip("CANCELLED", "the receipt was cancelled"),
-            OpKind::Unclosed => return skip(
+    let (frames, text) = match &op.kind {
+        OpKind::Cancelled => return skip("CANCELLED", "the receipt was cancelled"),
+        OpKind::Unclosed => {
+            return skip(
                 "RECEIPT_NOT_CLOSED",
-                "the connection ended, or the device took a shift command, with the receipt open",
-            ),
-            OpKind::Refused { opcode, code } => {
-                return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
+                "the connection ended, or a shift command was accepted, with it open",
+            )
+        }
+        OpKind::Refused { opcode, code } => {
+            return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
+        }
+        OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
+        OpKind::Gap { what } => {
+            return skip(
+                "SPOOL_GAP",
+                format!("{what}: lines of the recording are missing inside it"),
+            )
+        }
+        OpKind::Receipt { partial: true, .. } => {
+            return skip(
+                "PARTIAL_RECEIPT",
+                "the receipt began before the recording or the connection",
+            )
+        }
+        OpKind::Receipt {
+            frames, dropped, ..
+        } => {
+            if !dropped.is_empty() {
+                let refused: Vec<String> = dropped
+                    .iter()
+                    .map(|(opcode, code)| format!("{opcode} ({code})"))
+                    .collect();
+                notes.push(format!(
+                    "frames the device refused are not part of the receipt: {}",
+                    refused.join(", ")
+                ));
             }
-            OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
-            OpKind::Gap { what } => {
-                return skip(
-                    "SPOOL_GAP",
-                    format!("{what}: lines of the recording are missing inside it"),
-                )
-            }
-            OpKind::Receipt { partial: true, .. } => {
-                return skip(
-                    "PARTIAL_RECEIPT",
-                    "the receipt began before the recording or the connection",
-                )
-            }
-            OpKind::Receipt {
-                frames, dropped, ..
-            } => {
-                if !dropped.is_empty() {
-                    let refused: Vec<String> = dropped
-                        .iter()
-                        .map(|(opcode, code)| format!("{opcode} ({code})"))
-                        .collect();
-                    notes.push(format!(
-                        "frames the device refused are not part of the receipt: {}",
-                        refused.join(", ")
-                    ));
-                }
-                (Some(frames), None)
-            }
-            OpKind::Command { text, .. } => (None, Some(text.as_str())),
-        };
+            (Some(frames), None)
+        }
+        OpKind::Command { text, .. } => (None, Some(text.as_str())),
+    };
     let Some(name) = &op.cashier else {
         return skip(
             "NO_CASHIER",
@@ -1696,12 +1697,15 @@ fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
 }
 
 pub fn load_state(path: &Path) -> Result<State, Stop> {
-    let damaged = |why: String| Stop::StateDamaged {
-        path: path.to_path_buf(),
-        reason: format!(
+    let damaged = |why: String| {
+        let reason = format!(
             "the state file is damaged ({why}); delete it to start the spool over — sent \
              operations are replayed by the gateway, not issued twice"
-        ),
+        );
+        Stop::StateDamaged {
+            path: path.to_path_buf(),
+            reason,
+        }
     };
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
