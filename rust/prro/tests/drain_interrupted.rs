@@ -1546,12 +1546,13 @@ async fn u1c_a_coded_answer_about_the_register_still_restores_the_stop() {
 /// the sale, sent again when it has not.
 #[tokio::test]
 async fn u2_a_check_that_cannot_be_opened_is_never_a_persons_verdict() {
-    let fates: [(fn(&TaxService), usize); 2] =
-        [(sale_taken_answer_lost, 0), (sale_lost_on_its_way, 1)];
-    for (how, resent) in fates {
+    for resent in [0, 1] {
         let g = gateway(Seam::Closed).await;
         let pool = g.app.db();
-        held_second_sale(&g, 10, how).await;
+        match resent {
+            0 => held_second_sale(&g, 10, sale_taken_answer_lost).await,
+            _ => held_second_sale(&g, 10, sale_lost_on_its_way).await,
+        }
         let_the_window_pass(pool).await;
         let sends = g.tax.sends();
         for _ in 0..3 {
