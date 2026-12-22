@@ -183,6 +183,7 @@ prro/src/telemetry/build.rs:608:23: replace * with + in build_case
 prro/src/telemetry/build.rs:608:23: replace * with / in build_case
 prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
 prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
+prro/src/telemetry/offline_sessions.rs:200:51: replace < with <= in one
 prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
