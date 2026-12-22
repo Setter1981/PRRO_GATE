@@ -1257,7 +1257,9 @@ impl Case {
             (_, a) => a.clone(),
         };
         self.w.reqs[idx].ans = new.clone();
-        if before == Ans::NoAnswer {
+        // Not answered done before: nothing came back, or it was refused (a shift opened with the
+        // link down: 503) and the same request, asked again with the link up, is done now.
+        if !matches!(before, Ans::Done { .. }) {
             match &ans {
                 Ans::Done { .. } => {
                     // A late answer about an OLD shift document does not move the shift past a

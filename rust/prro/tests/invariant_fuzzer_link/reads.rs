@@ -178,6 +178,16 @@ fn fault_block(regs: usize, link_too: bool) -> BoxedStrategy<Vec<Op>> {
             ops.extend([f.on(reg), Op::Ticks(1)]);
             ops
         }),
+        // A document a start brought to KVT1 only, a newer one sold after it: the tick's question
+        // whether a newer check of the register's own chain proves it.
+        2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
+            Op::ReadFault { reg, kind: FaultKind::Silent, calls: 1 },
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::Reboot,
+            Op::Doc { reg, kind: Kind::Sale },
+            f.on(reg),
+            Op::Ticks(1),
+        ]),
     ]
     .boxed()
 }
@@ -203,6 +213,24 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 Op::LinkUp,
                 Op::Ticks(n),
             ]
+        ),
+        // The drain's own confirms under an ORDINARY fault: the return-online probe asks first and
+        // would take the fault, so the register is already on its way (its session's BEGIN held,
+        // then accepted by the resolver: GOING_ONLINE) when the fault comes.
+        4 => (0..regs, fault(), 0..=2usize, 2..=3usize, few_rounds()).prop_map(
+            |(reg, f, docs, drop, n)| {
+                let mut ops = vec![Op::LinkDown(Down::Refused)];
+                ops.extend((0..=docs).map(|_| Op::Doc { reg, kind: Kind::Sale }));
+                ops.extend([
+                    Op::DropAt { n: drop, took: true },
+                    Op::Ticks(1),
+                    Op::LinkUp,
+                    Op::Ticks(1),
+                    f.on(reg),
+                    Op::Ticks(n),
+                ]);
+                ops
+            }
         ),
         3 => (0..regs, fault(), any::<bool>(), few_rounds()).prop_map(|(reg, f, took, n)| vec![
             Op::DropAt { n: 1, took },
@@ -237,12 +265,9 @@ fn finish(regs: usize, bare: bool, blocks: Vec<Vec<Op>>, link_too: bool) -> Read
                 *kind = Kind::Sale;
             }
         }
+        // (A register's first shift is opened online only — no offline entry without an open shift —
+        // so the first document the tax service may not hold is an online shift open.)
         let mut first: Vec<Op> = (0..regs).map(|reg| Op::ShiftOpen { reg }).collect();
-        if link_too {
-            // Offline from the first document on: the tax service holds nothing of the register
-            // when the drain and the resolver ask it.
-            first.insert(0, Op::LinkDown(Down::Refused));
-        }
         first.extend(ops);
         ops = first;
     }
@@ -319,6 +344,9 @@ pub enum What<'a> {
     Decided(&'a Decision),
     /// The request that asked was refused though the tax service had taken its document (R2).
     RefusedThoughTaken,
+    /// A request asked in its turn was refused while an earlier document of the register, taken by
+    /// the tax service, is not confirmed because of this broken answer (`reads_only`).
+    RefusedOverUnconfirmed,
 }
 
 /// One entry: a known shape production does not (yet) meet.
@@ -332,8 +360,134 @@ pub struct ReadFinding {
     pub condition: fn(&ReadEvent, What) -> bool,
 }
 
-/// The lane's findings (see the module docs).
-pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[];
+fn to_manual(what: What) -> bool {
+    matches!(
+        what,
+        What::Decided(Decision::DocumentManual(_) | Decision::ShiftManual)
+    )
+}
+
+fn is_held_probe(e: &ReadEvent) -> bool {
+    e.caller.starts_with("held probe")
+}
+
+/// The lane's findings (see the module docs). The conditions name the caller, the decision and —
+/// by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
+pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
+    ReadFinding {
+        id: "READ-1",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the inline confirm: HTTP 500 REPLAY_LEDGER_DRIFT to the \
+               program and the request REJECTED (INLINE_CONFIRM_DRIFT), its document taken and \
+               resting SENT",
+        place: "services/write_path/inline.rs, the arm InlineConfirmOutcome::Drift",
+        condition: |e, what| is_inline_confirm(e) && matches!(what, What::RefusedThoughTaken),
+    },
+    ReadFinding {
+        id: "READ-2",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the convergence tick's SENT probe: the document to manual \
+               reconciliation (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
+        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
+                (not one of our newer documents)",
+        condition: |e, what| e.caller.starts_with("tick: SENT probe") && to_manual(what),
+    },
+    ReadFinding {
+        id: "READ-3",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the start's SENT probe: the document to manual reconciliation \
+               (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
+        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
+                (not one of our newer documents)",
+        condition: |e, what| e.caller.starts_with("start: SENT probe") && to_manual(what),
+    },
+    ReadFinding {
+        id: "READ-4",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the start's tip guard: the register BLOCKED \
+               (TIP_GUARD_STALE_LEDGER), lifted by the next start or a person only",
+        place: "services/reconciliation/boot_phase.rs, run_boot_tip_guard, the arm Diverged",
+        condition: |e, what| {
+            e.caller.starts_with("start: tip guard")
+                && matches!(what, What::Decided(Decision::Blocked))
+        },
+    },
+    ReadFinding {
+        id: "READ-5",
+        ordinary: false,
+        what: "EmptyAnswer at the drain's replay confirm: the document and the shift to manual \
+               reconciliation, the register STOP_MODE (SENT_NOT_FOUND_ESCALATED_MANUAL)",
+        place: "services/offline_sync/kvt2_confirm.rs, classify_check_result, SentReplay + \
+                NotFound -> SentNotFoundDowngrade",
+        condition: |e, what| {
+            e.caller.starts_with("drain: confirm replay")
+                && e.kind == FaultKind::EmptyAnswer
+                && (to_manual(what) || matches!(what, What::Decided(Decision::Stopped)))
+        },
+    },
+    ReadFinding {
+        id: "READ-6",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
+               person (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
+        place: "services/reconciliation/held_resolution.rs, needs_a_person / kept",
+        condition: |e, what| {
+            e.caller.starts_with("held ")
+                && matches!(what, What::Decided(Decision::MarkedForAPerson))
+        },
+    },
+    ReadFinding {
+        id: "READ-7",
+        ordinary: false,
+        what: "Lag / EmptyAnswer at the held resolver while the register sells offline over an \
+               interrupted drain's hold: OFFLINE -> STOP_MODE (OFFLINE_DRAIN_INTERRUPT_ENDED), \
+               and the pass ends without resolving the hold",
+        place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn -> restore_stop",
+        condition: |e, what| {
+            is_held_probe(e) && matches!(what, What::Decided(Decision::StopRestored))
+        },
+    },
+    ReadFinding {
+        id: "READ-8",
+        ordinary: true,
+        what: "ErrorStatus / Undecodable / Unopenable at the held resolver while the register \
+               sells offline over an interrupted drain's hold: OFFLINE -> STOP_MODE \
+               (OFFLINE_DRAIN_INTERRUPT_ENDED), and the pass ends without resolving the hold",
+        place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn: every answer but \
+                TransportRetry restores the stop",
+        condition: |e, what| {
+            is_held_probe(e)
+                && e.kind != FaultKind::Silent
+                && matches!(what, What::Decided(Decision::StopRestored))
+        },
+    },
+    ReadFinding {
+        id: "READ-9",
+        ordinary: true,
+        what: "Unopenable at the held resolver over a drain hold: the hold marked for a person \
+               (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
+        place: "services/reconciliation/held_resolution.rs, decide -> KeepReason::Unreadable -> \
+                needs_a_person",
+        condition: |e, what| {
+            e.caller.starts_with("held ")
+                && e.kind == FaultKind::Unopenable
+                && matches!(what, What::Decided(Decision::MarkedForAPerson))
+        },
+    },
+    ReadFinding {
+        id: "READ-10",
+        ordinary: true,
+        what: "a request asked in its turn is refused while an earlier taken document waits for \
+               its confirmation (answered 202): a Z over a pending document \
+               (Z_QUIESCENCE_PENDING), a document over a pending shift open, a shift open over a \
+               pending Z",
+        place: "services/write_path/inline.rs, the Z's quiescence gate (Pending); the shift \
+                guards over an unconfirmed shift document",
+        condition: |e, what| {
+            is_inline_confirm(e) && matches!(what, What::RefusedOverUnconfirmed)
+        },
+    },
+];
 
 fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
@@ -372,8 +526,11 @@ pub struct Reads {
     last: Vec<ReadEvent>,
     /// Critical rows written inside a finding's window.
     rows: HashSet<i64>,
-    /// The fault that left the register's shift document unconfirmed.
-    pending_shift: HashMap<usize, FaultKind>,
+    /// The register's last shift command answered "pending" (the witness then says `Unknown`; the
+    /// tax service took it, so the shift is what it says).
+    pending_shift: HashMap<usize, &'static str>,
+    /// Taken documents left unconfirmed by a broken answer to their inline confirm.
+    unconfirmed: HashMap<String, ReadEvent>,
     stats: Stats,
 }
 
@@ -386,6 +543,7 @@ impl Reads {
             last: Vec::new(),
             rows: HashSet::new(),
             pending_shift: HashMap::new(),
+            unconfirmed: HashMap::new(),
             stats: Stats::default(),
         }
     }
@@ -656,40 +814,20 @@ impl Case {
                             ),
                         );
                     };
-                    let (kind, rows): (_, Vec<i64>) =
-                        (e.kind, e.rows.iter().map(|(id, _, _)| *id).collect());
+                    let e = e.clone();
                     let reads = self.r();
                     reads.taint(reg, f.id, Mark::Request(idem));
-                    reads.rows.extend(rows);
+                    reads.rows.extend(e.rows.iter().map(|(id, _, _)| *id));
                     reads.stats.finding(f.id);
                     if is_shift {
-                        reads.pending_shift.insert(reg, kind);
+                        reads.pending_shift.insert(reg, command);
                     }
+                    reads.unconfirmed.insert(doc, e);
                     self.w.reqs[idx].ans = Ans::NoAnswer;
                     return Ans::NoAnswer;
                 }
                 if !link_too && self.reads_explains(reg).is_none() {
-                    let out_of_turn = match self.w.regs[reg].shift {
-                        Shift::Open => command == "SHIFT_OPEN",
-                        Shift::Closed => command != "SHIFT_OPEN",
-                        Shift::Unknown => {
-                            let reads = self.r();
-                            let kind = reads.pending_shift.get(&reg).copied();
-                            let kind = kind.map_or("?", FaultKind::label);
-                            let line = format!(
-                                "{command} refused ({code}) over a shift document answered \
-                                 \"pending\" after {kind}"
-                            );
-                            *reads.stats.pending_refusals.entry(line).or_insert(0) += 1;
-                            true
-                        }
-                    };
-                    if !out_of_turn {
-                        self.fail(
-                            R1,
-                            format!("under read faults alone {idem} {command} is refused: {code}"),
-                        );
-                    }
+                    self.refused_in_its_turn(reg, &idem, command, code).await;
                 }
             }
             Ans::NoAnswer => {
@@ -702,14 +840,73 @@ impl Case {
                         ),
                     );
                 }
-                if let (true, Some(e)) = (is_shift, &asked) {
-                    let kind = e.kind;
-                    self.r().pending_shift.insert(reg, kind);
+                let doc = self.taken(reg, &idem).await;
+                let reads = self.r();
+                if is_shift && doc.is_some() {
+                    reads.pending_shift.insert(reg, command);
+                }
+                if let (Some(doc), Some(e)) = (doc, asked) {
+                    reads.unconfirmed.insert(doc, e);
                 }
             }
             Ans::Done { .. } => {}
         }
         ans
+    }
+
+    /// `reads_only`: a request the tax service was not even sent was refused. Out of turn (the
+    /// program opens an open shift, sells with none) it is the program's own; in its turn it is
+    /// unjustified: READ-10 over a document an ordinary fault left unconfirmed, admitted over what
+    /// a finding left behind, else a red.
+    async fn refused_in_its_turn(&mut self, reg: usize, idem: &str, command: &str, code: &str) {
+        let reads = self.reads.as_ref().expect("a read-answers case");
+        let open = match self.w.regs[reg].shift {
+            Shift::Open => true,
+            Shift::Closed => false,
+            Shift::Unknown => reads.pending_shift.get(&reg) == Some(&"SHIFT_OPEN"),
+        };
+        if open == (command == "SHIFT_OPEN") {
+            return;
+        }
+        let docs = gateway::ledger(self.lane.db(), &self.lane.registers[reg].fn_id).await;
+        let mut waiting: Vec<(String, String, &ReadEvent)> = Vec::new();
+        for d in &docs {
+            if reads.document_taint(&d.document_id) {
+                let line = format!(
+                    "{command} refused ({code}) over a {} a finding left {}",
+                    d.doc_type, d.state
+                );
+                *self.r().stats.follow_ups.entry(line).or_insert(0) += 1;
+                return;
+            }
+            if let Some(e) = reads.unconfirmed.get(&d.document_id) {
+                if matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2") {
+                    waiting.push((d.doc_type.clone(), d.state.clone(), e));
+                }
+            }
+        }
+        // An ordinary fault first: the red is not hidden by a finding's leftovers beside it.
+        waiting.sort_by_key(|(_, _, e)| !e.kind.ordinary());
+        let Some((doc_type, state, e)) = waiting.first() else {
+            self.fail(
+                R1,
+                format!("under read faults alone {idem} {command} is refused: {code}"),
+            );
+        };
+        let line = format!(
+            "{command} refused ({code}) over a {doc_type} waiting in {state} after {}",
+            if e.kind.ordinary() {
+                "an ordinary fault"
+            } else {
+                "Lag / EmptyAnswer"
+            }
+        );
+        let red = known(e, What::RefusedOverUnconfirmed).map(|f| f.id);
+        let stats = &mut self.r().stats;
+        *stats.follow_ups.entry(line).or_insert(0) += 1;
+        if let Some(id) = red {
+            stats.finding(id);
+        }
     }
 
     /// R2 on a replay (`ans` — its answer): a request whose document the tax service took is never
@@ -818,7 +1015,8 @@ struct Stats {
     findings: BTreeMap<&'static str, usize>,
     finding_cases: BTreeMap<&'static str, usize>,
     replays_refused: usize,
-    pending_refusals: BTreeMap<String, usize>,
+    /// `reads_only`: requests refused in their turn, by what was in the way.
+    follow_ups: BTreeMap<String, usize>,
     settle: Vec<usize>,
 }
 
@@ -871,8 +1069,8 @@ impl Stats {
             *self.finding_cases.entry(id).or_insert(0) += 1;
         }
         self.replays_refused += one.replays_refused;
-        for (line, n) in &one.pending_refusals {
-            *self.pending_refusals.entry(line.clone()).or_insert(0) += n;
+        for (line, n) in &one.follow_ups {
+            *self.follow_ups.entry(line.clone()).or_insert(0) += n;
         }
         self.settle.extend(&one.settle);
     }
@@ -938,8 +1136,8 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
         "TRACE   replays of a taken document refused after a finding: {}",
         s.replays_refused
     );
-    for (line, n) in &s.pending_refusals {
-        eprintln!("TRACE   refused over a pending shift: {n} x {line}");
+    for (line, n) in &s.follow_ups {
+        eprintln!("TRACE   refused in its turn: {n} x {line}");
     }
     let max = s.settle.iter().copied().max().unwrap_or(0);
     let within = |hi: usize| s.settle.iter().filter(|r| **r <= hi).count();

@@ -198,20 +198,18 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
             gateway::node_mode(lane.db(), fn_id).await
         ));
     }
-    // The truth itself, no fault: the register's FIRST documents were made offline, its session's
-    // BEGIN was sent and lost before the service took it — the service holds no document of it.
+    // The truth itself, no fault: the register's FIRST document — a shift open, online: a first
+    // shift is never opened offline (auto_entry, ShiftNotOpened) — was lost before the service took
+    // it: the service holds no document of the register when the held probe asks.
     for production in [true, false] {
         let mut lane = Lane::new(1).await;
         if production {
             lane.link.speak_as_production();
         }
         let fn_id = gateway::FNS[0];
-        lane.link.set(link::LinkState::Refused);
+        lane.link.drop_at(1, false);
         let a = ask(&mut lane, "SHIFT_OPEN", "open-1", gateway::NO_GOODS).await;
-        assert!(a.done(), "{a:?}");
-        ask(&mut lane, "SELL", "sale-1", gateway::CASH_SALE).await;
-        lane.link.drop_at(2, false);
-        lane.ticks(1).await;
+        assert!(!a.done(), "{a:?}");
         assert!(lane.link.peer(fn_id).wire_issues().is_empty());
         let from: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(audit_id), 0) FROM audit_log")
             .fetch_one(lane.db())
