@@ -2,7 +2,8 @@
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
 //! рішення щодо утриманого документа, продовжити передачу (після рішення «прийнято» щодо
 //! документа, на якому зупинилась передача офлайн-документів), передати ще раз (офлайн-документ,
-//! на якому зупинилась передача, якого податкова не має), офлайн / онлайн, запросити
+//! на якому зупинилась передача, або онлайн-чек, відповідь на який загубилась, — якого податкова
+//! не має), офлайн / онлайн, запросити
 //! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
 //! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
@@ -41,9 +42,21 @@ const RESUME_EXPLAINED: &str = "Податкова прийняла докуме
 
 /// The button «Передати ще раз» and its confirmation's title (bd `PRRO_GATE-frt` part 3).
 const RETRY_ACTION: &str = "Передати ще раз";
-/// What «Передати ще раз» does — under the button and on its confirmation.
+/// What «Передати ще раз» does — under the button and on its confirmation: for an offline document
+/// the delivery stopped at…
 const RETRY_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий документ \
      ще раз; якщо податкова прийме — передача продовжиться.";
+/// …and for an online one held after a lost answer (no delivery to go on).
+const RETRY_ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий \
+     документ ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
+
+fn retry_explained(online: bool) -> &'static str {
+    if online {
+        RETRY_ONLINE_EXPLAINED
+    } else {
+        RETRY_EXPLAINED
+    }
+}
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -530,9 +543,10 @@ async fn render(
                 "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
                  action=\"{base}/retry-delivery\" class=\"row-form\">{csrf}\
                  <div><button type=\"submit\">{RETRY_ACTION}…</button></div></form>\
-                 <p class=\"small\">Документ № {} ({}). {RETRY_EXPLAINED}</p></div>",
+                 <p class=\"small\">Документ № {} ({}). {}</p></div>",
                 hold.lnd,
                 esc(&doc_word(&hold.doc_type)),
+                retry_explained(hold.online),
             ));
         }
         if !any && held.is_empty() {
@@ -877,8 +891,9 @@ async fn confirm_page(
             format!(
                 "Документ {first_held}. Служба спершу запитає в податковій її останній документ: \
                  якщо цей документ у неї вже є — його буде записано як прийнятий, нічого не \
-                 надсилаючи; якщо останній — попередній документ каси — {RETRY_EXPLAINED} Якщо \
-                 податкова відмовить знову, нічого не зміниться."
+                 надсилаючи; якщо останній — попередній документ каси — {} Якщо \
+                 податкова відмовить знову, нічого не зміниться.",
+                retry_explained(held.first().is_some_and(|p| !p.offline_origin))
             ),
             Vec::new(),
         ),
@@ -1111,6 +1126,11 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     r.lnd, r.server_fiscal_no
                 ),
             };
+            if r.accepted_but_unconfirmed() {
+                s.push_str(
+                    " Підтвердити документ у ДПС зараз не вдалося — служба зробить це сама.",
+                );
+            }
             match &r.delivery_resume {
                 None => {}
                 Some(DeliveryResumeOutcome::Resumed(resumed)) => {
@@ -1457,6 +1477,10 @@ fn refusal_text(e: &AdminError) -> String {
              ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
              недоступне, зверніться до підтримки. Нічого не змінено."
             .to_string(),
+        AdminError::ResolutionRefusedOverSessionEnd { .. } => "Завершення офлайн-сесії не можна \
+             записати як не прийняте: його можна лише доставити. Натисніть «Передати ще раз». \
+             Нічого не змінено."
+            .to_string(),
         AdminError::AcceptedNotConfirmed {
             tax_service_last, ..
         } => format!(
@@ -1563,8 +1587,10 @@ fn retry_refusal_text(
     use crate::services::reconciliation::delivery_retry::RetryRefused as R;
     match refusal {
         R::NotADrainHold { .. } => {
-            "Тут немає офлайн-документа, на якому зупинилась передача і який \
-             чекає рішення, — передавати ще раз нічого. Нічого не надіслано."
+            "Тут немає документа, який передають ще раз: офлайн-документа, на якому зупинилась \
+             передача, або онлайн-документа (чека, відкриття зміни, Z-звіту, завершення \
+             офлайн-сесії), відповідь на який загубилась. Щодо іншого утриманого документа \
+             ухвалюють рішення. Нічого не надіслано."
                 .to_string()
         }
         R::NodeMode { .. } => "Каса не в стопі через утриманий документ (заблоковану касу \
@@ -1868,6 +1894,23 @@ mod tests {
             .exit_code(),
             "carried as every refused ruling is"
         );
+    }
+
+    /// A "not accepted" ruling on the held END of the session being delivered: the page says it is
+    /// settled only by its delivery and which button does that; the exit code of every refused
+    /// ruling (65).
+    #[test]
+    fn a_not_accepted_ruling_on_a_held_session_end_says_so_in_plain_words() {
+        let refused = AdminError::ResolutionRefusedOverSessionEnd {
+            fiscal_number: "4000000001".into(),
+            reason: "SESSION_END_ONLY_DELIVERED".into(),
+        };
+        assert_eq!(
+            refusal_text(&refused),
+            "Завершення офлайн-сесії не можна записати як не прийняте: його можна лише доставити. \
+             Натисніть «Передати ще раз». Нічого не змінено."
+        );
+        assert_eq!(refused.exit_code(), 65);
     }
 
     fn readopted(block_lifted: bool, dropped: i64) -> ActionOutcome {

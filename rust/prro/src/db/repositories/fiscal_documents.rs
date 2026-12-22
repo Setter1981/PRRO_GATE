@@ -1693,6 +1693,32 @@ where
         .and_then(|r| r.unsigned_xml_sha256))
 }
 
+/// Does the register's ledger hold a document issued BEFORE local number `lnd` ([`is_issued`],
+/// fetch-then-filter as [`last_issued_unsigned_xml_sha256`])? `false` ⟺ the document `lnd` is the
+/// register's first issued one. Only earlier numbers: offline documents issued after a held one
+/// say nothing about what stood before it. Read by the held resolver for a held document that
+/// records no `previous_hash` (`held_resolution::held_predecessor`). Reads only.
+pub async fn exists_issued_before<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+    lnd: i64,
+) -> sqlx::Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let earlier: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT state, offline_fiscal_no, server_fiscal_no \
+         FROM fiscal_documents WHERE fiscal_number = ? AND lnd < ?",
+    )
+    .bind(fiscal_number)
+    .bind(lnd)
+    .fetch_all(executor)
+    .await?;
+    Ok(earlier
+        .iter()
+        .any(|(state, ofn, sfn)| is_issued(state, *ofn, sfn.as_deref())))
+}
+
 /// **Active MAC-chain tip** — the seed the live chain currently rests at, which is NOT always the
 /// last issued document's hash (bd PRRO_GATE-2nk). This is the projection **recovery + the MacReseed
 /// guard-B** must use; [`last_issued_unsigned_xml_sha256`] keeps its honest "last issued doc"

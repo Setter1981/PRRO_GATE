@@ -3388,6 +3388,33 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
     }
 }
 
+/// Does the register's resting TRANSIENT hold hold the END of its offline session being delivered
+/// (`DRAINING`), no shift of the register in manual reconciliation? Such an END is the held
+/// resolver's, and a person's "not accepted" of it is refused. Production's one definition,
+/// `held_resolution::is_held_session_end`, written out here; the END is named by its own request id
+/// (`sha256("b10-end-<fn>-<session hex>")[..16]`, `slice3::end_request_id`, which the other
+/// binaries sharing this file do not carry).
+pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
+    let row: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT fd.request_id, (SELECT lower(hex(s.offline_session_id)) FROM offline_sessions s \
+                WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING') \
+         {} AND dr.fiscal_number = ? \
+           AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                            AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')",
+        prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+    .expect("read the held END");
+    let Some((request_id, Some(session))) = row else {
+        return false;
+    };
+    let digest = Sha256::digest(format!("b10-end-{fiscal_number}-{session}").as_bytes());
+    request_id == digest[..16]
+}
+
 /// Lost answer (audit row 10, F10) — ONE pass of the held resolver, through production's own
 /// entry (`App::resolve_held_for_fn`, under the register's write lease, slice E1a #502):
 /// `lastChk` answered by the simulated tax server from what it really holds; a resend only when
@@ -3412,6 +3439,7 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
+    let held_end = held_session_end(&ctx.pool, ctx.fn_id()).await;
     let dps = ctx.new_dps();
     dps.answer_last_chk_from_peer();
     if let Some(first) = script.0.first() {
@@ -3450,6 +3478,10 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
             if drain_hold {
                 let resent = if resent { " (resent)" } else { "" };
                 cover(format!("drain hold: {what}{resent}"));
+            }
+            if held_end {
+                let resent = if resent { " (resent)" } else { "" };
+                cover(format!("held END: {what}{resent}"));
             }
             RealOutcome::Recovered {
                 branch: format!(

@@ -131,7 +131,16 @@
 //!   interrupted drain, the register put to `GOING_ONLINE` by hand): the tick is skipped
 //!   (`OFFLINE_DRAIN_SKIPPED_HOLD_RESTS`) before the `OPEN → DRAINING` CAS — its send would meet
 //!   the S7-2 fence and escalate a shift. Only the hold's completion takes such a register to
-//!   `GOING_ONLINE`.
+//!   `GOING_ONLINE`. The same skip when only the session's END is left and its own hold rests.
+//! - **The session's END with no answer** is a hold like the first case: the END rests `SENDING`,
+//!   the register is stopped, NO shift is escalated and no CRITICAL row is written. The held
+//!   resolver accepts it from `lastChk` or sends the same bytes again
+//!   (`held_resolution::is_held_session_end`); once it is accepted the next tick finalizes over
+//!   the issued END (the crash-recovery finalize below in [`drain`]). Unlike a backlog document's
+//!   hold it is not interrupted while `lastChk` cannot be asked (`drain_interrupt`, I2): the
+//!   register stays stopped and heals when the tax service answers. A definite refusal of the END,
+//!   and any answer whose verdict cannot be read, still escalate the shifts
+//!   (`drain_session_end_doc`).
 //!
 //! ## The drain looks before it sends (design "the chain heals at delivery", part B)
 //!
@@ -771,6 +780,41 @@ async fn append_skip_row_as(
     Ok(())
 }
 
+/// Step 3b of the drain: does an unresolved delivery reservation of the register rest? Then `true`,
+/// its `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` row written — the tick must send nothing (its send would
+/// meet the S7-2 fence and escalate a shift). Asked before the backlog is sent, and before the
+/// session's END when only that is left.
+async fn skipped_over_a_resting_hold(
+    pool: &SqlitePool,
+    ns: &node_state::NodeStateRow,
+    session_id: OfflineSessionId,
+    session_state: OfflineSessionState,
+    skip_rows: SkipRows,
+) -> Result<bool, BootError> {
+    let fiscal_number = ns.fiscal_number.as_str();
+    if !delivery_reservation::fn_fence_active_pool(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+    {
+        return Ok(false);
+    }
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "current_mode": ns.mode.as_str(),
+        "session_id": hex_lower(session_id.as_bytes()),
+        "session_state": session_state.as_str(),
+    });
+    append_skip_row(
+        pool,
+        fiscal_number,
+        "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS",
+        &payload,
+        skip_rows,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Is the register's newest `node_state` audit row an `event_type` row?
 async fn newest_row_is(
     pool: &SqlitePool,
@@ -1318,6 +1362,13 @@ async fn drain_recording<'a>(
                 None => session_begin_is_live(pool, fiscal_number, session_id).await?,
             };
             if end_step_first {
+                // The END's own hold (or a call the process died in, before boot turned it into
+                // one) rests: the skip of step 3b, nothing sent and nothing escalated.
+                if skipped_over_a_resting_hold(pool, &ns, session_id, session_state, skip_rows)
+                    .await?
+                {
+                    return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+                }
                 ensure_and_drain_session_end(
                     pool,
                     deps,
@@ -1403,24 +1454,7 @@ async fn drain_recording<'a>(
     // completion does) must be resolved before the drain sends anything: its send would meet
     // the S7-2 fence inside `stage_send`, fail as a manual-recon class and ESCALATE a shift.
     // Skipped before the OPEN → DRAINING CAS, nothing written but the skip row.
-    if delivery_reservation::fn_fence_active_pool(pool, fiscal_number)
-        .await
-        .map_err(BootError::Database)?
-    {
-        let payload = serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "current_mode": ns.mode.as_str(),
-            "session_id": hex_lower(session_id.as_bytes()),
-            "session_state": session_state.as_str(),
-        });
-        append_skip_row(
-            pool,
-            fiscal_number,
-            "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS",
-            &payload,
-            skip_rows,
-        )
-        .await?;
+    if skipped_over_a_resting_hold(pool, &ns, session_id, session_state, skip_rows).await? {
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 
@@ -4117,14 +4151,42 @@ async fn drain_session_end_doc(
                 kvt2_confirm::ConfirmDrainOutcome::Advanced
             ))
         }
-        // B2 re-audit (internal CRITICAL): any non-Sent outcome means the session-END is STUCK. A
-        // session-END MUST reach Sent to close the offline session, and under the HELD contract a
-        // non-Sent outcome does NOT auto-progress (no blind re-drive — R6 retired the ER redrive),
-        // so the old `_ => Ok(false)` spun the drain forever (session Draining, node GoingOnline, no
-        // RMR, no STOP, no CRITICAL audit) — the END is minted `fs_mode='ONLINE'` so it never enters
-        // the offline cohort R6 rewired to RMR. Escalate the FN to RequiresManualReconciliation
-        // (shift RMR + node mirror + Critical audit) so an operator resolves the ambiguous
-        // session-END; next tick the AUD-K8-1 entry guard refuses to re-drain the RMR shift.
+        // The END's send ended as a HOLD (`TransientRetry`: a lost answer, `-3`, a send that never
+        // left): `record_outcome` left it `SENDING` under a `PENDING_APPLY` reservation of that
+        // class and stopped the register. The tick ends as for a held backlog document
+        // ([`process_via_stage_send`]): its WARNING row, no shift escalated, nobody called — the
+        // held resolver asks the tax service (`held_resolution::is_held_session_end`), and once the
+        // END is accepted the next tick finalizes over it. An answer routed otherwise is not this,
+        // even one the reservation stores under that class (`WrapperBug`): the stop below.
+        Ok(StageSendOutcome::Routed {
+            decision,
+            attempt_no,
+            wire_status_code,
+            wire_error_message,
+        }) if decision.retry_class == RetryClass::TransientRetry => {
+            let id_hex = hex_lower(doc.document_id.as_bytes());
+            let payload = serde_json::json!({
+                "document_id": id_hex,
+                "failure_class": failure_class_for(failure_class_for_retry(decision.retry_class)),
+                "retry_class": decision.retry_class.as_str(),
+                "target_state": decision.target_state.as_str(),
+                "attempt_no": attempt_no,
+                "wire_status_code": wire_status_code,
+                "wire_error_message": wire_error_message,
+                "manual_recon_class": false,
+            });
+            emit_doc_failed(pool, &id_hex, &payload).await?;
+            Ok(false)
+        }
+        // B2 re-audit (internal CRITICAL): any OTHER non-Sent outcome means the session-END is
+        // STUCK (a definite refusal, a verdict that cannot be read, a state it cannot be sent
+        // from). A session-END MUST reach Sent to close the offline session, and such an outcome
+        // does NOT auto-progress, so the old `_ => Ok(false)` spun the drain forever (session
+        // Draining, node GoingOnline, no RMR, no STOP, no CRITICAL audit) — the END is minted
+        // `fs_mode='ONLINE'` so it never enters the offline cohort R6 rewired to RMR. Escalate the
+        // FN to RequiresManualReconciliation (shift RMR + node mirror + Critical audit) so an
+        // operator resolves the ambiguous session-END; next tick the AUD-K8-1 entry guard refuses
+        // to re-drain the RMR shift.
         other => {
             let ns = node_state::get(pool, fiscal_number)
                 .await
