@@ -220,7 +220,7 @@ real recording. Everything else here is built and tested from the format alone.
 | `PSDt` | payment detail | The card slip of a payment form; without a body, a probe — ignored. |
 | `CSHG` | payment detail | Alone in a receipt: `CASH_ADVANCE_EPZ`. Beside anything else refused, `CASH_WITHDRAWAL_SHAPE`. |
 | `FOPL` | payment detail | Extended payment ids: a note, not money. |
-| `CVAL` | payment detail | Nothing is known of it: refused, `UNHANDLED_FRAME`. |
+| `CVAL` | payment detail | Foreign currency, by its name; the layout is not known: refused, `UNHANDLED_FRAME` (alone, `RECEIPT_FRAME_ALONE`). |
 | `COMP`, `comp` | close | The payments through `--pay-map`: forms 0..3 / any of 0..19. The RRN is a note. |
 | `CANC` | cancel | The receipt is not mirrored, `CANCELLED`; with none open, ignored. |
 | `nrep` | service operation | `SHIFT_OPEN`. |
