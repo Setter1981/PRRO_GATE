@@ -42,7 +42,7 @@ use maria304_driver::session::receipt::{parse_receipt, TaxLetter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::frames::{self, WireFrame};
+use crate::frames::{self, Assembled, WireFrame};
 use crate::heartbeat::{clean_gateway_message, counter, kind, Heartbeat};
 use crate::ops::{self, Op, OpKind};
 use crate::spool::{self, Connection, Dir, SpoolError};
@@ -218,6 +218,10 @@ pub struct State {
     /// (`--from-now`): never sent, and not part of the shift compared before a Z.
     #[serde(default)]
     pub from_now: BTreeMap<String, u64>,
+    /// `<spool file>:<connection>` → the last missing number of the holes already reported (a
+    /// serial link's only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gaps_seen: BTreeMap<String, u64>,
     /// Unreadable spool lines already counted.
     #[serde(default)]
     pub unreadable_seen: u64,
@@ -306,6 +310,9 @@ pub struct Counts {
     pub unreadable: u64,
     /// Shifts the mirror opened itself.
     pub shift_opened: u64,
+    /// Holes found in a serial link's recording: file, connection, the first and the last
+    /// missing number.
+    pub spool_gaps: Vec<Value>,
 }
 
 impl Counts {
@@ -314,7 +321,7 @@ impl Counts {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "match": self.matched,
             "diverged": self.diverged,
             "unverified": self.unverified,
@@ -322,7 +329,11 @@ impl Counts {
             "ignored": self.ignored,
             "unreadable_lines": self.unreadable,
             "shift_opened": self.shift_opened,
-        })
+        });
+        if !self.spool_gaps.is_empty() {
+            out["spool_gaps"] = json!(self.spool_gaps);
+        }
+        out
     }
 }
 
@@ -417,6 +428,12 @@ pub fn plan(
             return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
         }
         OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
+        OpKind::Gap { what } => {
+            return skip(
+                "SPOOL_GAP",
+                format!("{what}: lines of the recording are missing inside it"),
+            )
+        }
         OpKind::Receipt { partial: true, .. } => {
             return skip(
                 "PARTIAL_RECEIPT",
@@ -491,7 +508,9 @@ fn op_name(op: &Op) -> String {
         OpKind::Cancelled => "cancelled receipt".to_owned(),
         OpKind::Unclosed => "unclosed receipt".to_owned(),
         OpKind::Command { text, .. } => text.chars().take(4).collect(),
-        OpKind::Refused { opcode, .. } | OpKind::Unanswered { opcode } => opcode.clone(),
+        OpKind::Refused { opcode, .. }
+        | OpKind::Unanswered { opcode }
+        | OpKind::Gap { what: opcode } => opcode.clone(),
     }
 }
 
@@ -718,13 +737,13 @@ impl ConnectionBacklog {
 
 impl Backlog {
     /// The backlog as `state` leaves it.
-    fn new(connections: &[Connection], assembled: &[Vec<WireFrame>], state: &State) -> Self {
+    fn new(connections: &[Connection], assembled: &[Assembled], state: &State) -> Self {
         let mut backlog = Self {
             connections: Vec::new(),
             pending: Vec::new(),
         };
-        for (connection, frames) in connections.iter().zip(assembled) {
-            let part = ConnectionBacklog::new(connection, frames);
+        for (connection, assembled) in connections.iter().zip(assembled) {
+            let part = ConnectionBacklog::new(connection, &assembled.frames);
             let done = state.done.get(&done_key(connection)).copied().unwrap_or(0);
             backlog.pending.push(part.pending(done));
             backlog.connections.push(part);
@@ -972,9 +991,13 @@ impl<G: Gateway> Runner<'_, G> {
         };
         let mut left_out = 0;
         for connection in &spool.connections {
-            let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+            let assembled = frames::assemble(connection);
+            let grouped = ops::group(&assembled, connection.closed);
             left_out += grouped.ops.len() as u64;
             state.from_now.insert(done_key(connection), grouped.settled);
+            if let Some(hole) = assembled.holes.last() {
+                state.gaps_seen.insert(done_key(connection), hole.to);
+            }
         }
         state.done.clone_from(&state.from_now);
         self.save(&state)?;
@@ -1001,11 +1024,7 @@ impl<G: Gateway> Runner<'_, G> {
         };
         state.unreadable_seen = spool.unreadable;
         self.beat(|h| h.add(counter::UNREADABLE_LINES, counts.unreadable));
-        let assembled: Vec<Vec<WireFrame>> = spool
-            .connections
-            .iter()
-            .map(|connection| frames::assemble(connection).frames)
-            .collect();
+        let assembled: Vec<Assembled> = spool.connections.iter().map(frames::assemble).collect();
         // How far behind the tap: only worth working out when someone is told.
         let mut backlog = self
             .heartbeat
@@ -1040,10 +1059,48 @@ impl<G: Gateway> Runner<'_, G> {
         }
     }
 
+    /// The holes of `connection` not reported yet: counted, said in the heartbeat and in the
+    /// pass's line.
+    fn report_gaps(
+        &self,
+        connection: &Connection,
+        assembled: &Assembled,
+        state: &mut State,
+        counts: &mut Counts,
+    ) {
+        let done_key = done_key(connection);
+        for hole in &assembled.holes {
+            if state
+                .gaps_seen
+                .get(&done_key)
+                .is_some_and(|seen| hole.to <= *seen)
+            {
+                continue;
+            }
+            state.gaps_seen.insert(done_key.clone(), hole.to);
+            counts.spool_gaps.push(json!({
+                "file": connection.file,
+                "conn": connection.conn,
+                "from": hole.from,
+                "to": hole.to,
+            }));
+            self.beat(|h| {
+                h.add(counter::SPOOL_GAPS, 1);
+                h.error(
+                    kind::SPOOL_GAP,
+                    &format!(
+                        "{} connection {}: lines {}..={} are missing from the recording",
+                        connection.file, connection.conn, hole.from, hole.to
+                    ),
+                );
+            });
+        }
+    }
+
     fn connection(
         &mut self,
         connection: &Connection,
-        frames: &[WireFrame],
+        assembled: &Assembled,
         state: &mut State,
         shifts: &mut BTreeMap<String, ShiftSums>,
         counts: &mut Counts,
@@ -1051,14 +1108,15 @@ impl<G: Gateway> Runner<'_, G> {
     ) -> Result<(), Stop> {
         let done_key = done_key(connection);
         let start = state.done.get(&done_key).copied().unwrap_or(0);
-        let grouped = ops::group(frames, connection.closed);
+        let grouped = ops::group(assembled, connection.closed);
+        self.report_gaps(connection, assembled, state, counts);
         let register = connection
             .device
             .as_deref()
             .and_then(|device| self.config.devices.get(device))
             .cloned();
         let from_now = state.from_now.get(&done_key).copied().unwrap_or(0);
-        let rounding = ops::cash_rounding(frames);
+        let rounding = ops::cash_rounding(&assembled.frames);
         for op in grouped.ops.iter().filter(|op| op.frame >= from_now) {
             let before = register
                 .as_ref()
@@ -1777,15 +1835,15 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
     };
     let mut open_shifts: BTreeSet<&str> = BTreeSet::new();
     for connection in &spool.connections {
-        let frames = frames::assemble(connection).frames;
-        let grouped = ops::group(&frames, connection.closed);
+        let assembled = frames::assemble(connection);
+        let grouped = ops::group(&assembled, connection.closed);
         let register = connection
             .device
             .as_deref()
             .and_then(|device| config.devices.get(device))
             .map(String::as_str);
         *out.summary.entry("ignored".to_owned()).or_default() += grouped.ignored.len() as u64;
-        let rounding = ops::cash_rounding(&frames);
+        let rounding = ops::cash_rounding(&assembled.frames);
         for op in &grouped.ops {
             let key = key_of(connection, op);
             let mut line = json!({

@@ -43,8 +43,9 @@ usage: maria304-mirror translate [options] <spool folder | spool files...>
              the state file, the journal and the logs stay. From an administrator's prompt.
 
 options:
-  --device-map HOST:PORT=TEST  the device as the spool's `open` event names it -> the gateway's
-                               TEST register (repeatable; an unlisted device is never mirrored)
+  --device-map HOST:PORT=TEST  the device as the spool's `open` event names it (a serial one: its
+                               port, COM1=TEST) -> the gateway's TEST register (repeatable; an
+                               unlisted device is never mirrored)
   --gateway-map TEST=URL       the gateway address of a TEST register (run: one for every
                                register of --device-map)
   --cashier-map NAME=ID        the cashier as 1C logs in on the device (UPAS, the text after the
