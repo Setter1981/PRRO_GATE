@@ -173,6 +173,10 @@ pub struct State {
     /// open), and no Z since. A register not here: closed, or the mirror saw no opening yet.
     #[serde(default)]
     pub open_shifts: BTreeSet<String>,
+    /// `<spool file>:<connection>` → client frames of it before the mirror's start
+    /// (`--from-now`): never sent, and not part of the shift compared before a Z.
+    #[serde(default)]
+    pub from_now: BTreeMap<String, u64>,
     /// Unreadable spool lines already counted.
     #[serde(default)]
     pub unreadable_seen: u64,
@@ -551,7 +555,7 @@ fn shift_compare(device: &ShiftSums, x: &Reply) -> (Value, Option<bool>) {
     (
         json!({
             "compared": true,
-            "device_since": if device.since_z { "the device's previous Z" } else { "the start of the recording" },
+            "device_since": if device.since_z { "the device's previous Z" } else { "the start of the recording, or of the mirror (--from-now)" },
             "device": as_map(&ours),
             "gateway": as_map(&theirs),
             "gateway_cash_on_hand_kop": x.body["cash_on_hand_kop"],
@@ -837,6 +841,40 @@ impl<G: Gateway> Runner<'_, G> {
         })
     }
 
+    /// `--from-now`: with no state file yet, write one that has everything finished in `files`
+    /// dealt with, so the next pass sends only what comes after — a receipt still open now goes
+    /// when it closes. The number of operations left out, or `None`: a state file is there, and
+    /// the run goes on from it.
+    pub fn start_from_now(&mut self, files: &[PathBuf]) -> Result<Option<u64>, Stop> {
+        let there = self.state_path.try_exists().map_err(|e| Stop::Io {
+            path: self.state_path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        if there {
+            return Ok(None);
+        }
+        let spool = spool::read(files).map_err(|error| {
+            let stop = Stop::Spool(error);
+            if let Some(kind) = stop_kind(&stop) {
+                self.beat(|h| h.error(kind, &stop.to_string()));
+            }
+            stop
+        })?;
+        let mut state = State {
+            unreadable_seen: spool.unreadable,
+            ..State::default()
+        };
+        let mut left_out = 0;
+        for connection in &spool.connections {
+            let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+            left_out += grouped.ops.len() as u64;
+            state.from_now.insert(done_key(connection), grouped.settled);
+        }
+        state.done.clone_from(&state.from_now);
+        self.save(&state)?;
+        Ok(Some(left_out))
+    }
+
     /// Deal with every operation of `files` not yet done (files in the order given).
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
         self.beat(|h| h.add(counter::PASSES, 1));
@@ -909,7 +947,8 @@ impl<G: Gateway> Runner<'_, G> {
             .as_deref()
             .and_then(|device| self.config.devices.get(device))
             .cloned();
-        for op in &grouped.ops {
+        let from_now = state.from_now.get(&done_key).copied().unwrap_or(0);
+        for op in grouped.ops.iter().filter(|op| op.frame >= from_now) {
             let before = register
                 .as_ref()
                 .map(|register| shifts.entry(register.clone()).or_default().clone());

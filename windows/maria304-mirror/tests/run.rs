@@ -1185,6 +1185,87 @@ fn a_second_zero_receipt_is_ignored_and_a_z_before_any_opening_is_reported_once(
     );
 }
 
+/// The program itself, `run --from-now` on a spool that already holds a day: nothing of it is
+/// sent; what the device does next is, and the Z compares only that. A later start goes on from
+/// the state file, whatever the option says.
+#[test]
+fn from_now_leaves_out_what_is_recorded_and_sends_what_comes_next() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1); // 0, 1
+    tap.sale(1, 2500, 1, 2500); // 2..4: closed before the start
+    tap.close();
+    tap.connect(2); // 0, 1
+    tap.sale(2, 1000, 1, 1000); // 2..4: closed before the start
+    tap.call("PREP1", &ok()); // 5: open at the start
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 6
+    let files = stand.spool(&tap);
+    let start = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_maria304-mirror"))
+            .args(["run", "--from-now", "--state"])
+            .arg(stand.state())
+            .arg("--journal")
+            .arg(stand.journal_path())
+            .args([
+                "--device-map",
+                &format!("{DEVICE}={REGISTER}"),
+                // Nothing answers there: a POST would stop the run.
+                "--gateway-map",
+                &format!("{REGISTER}=http://127.0.0.1:1"),
+                "--cashier-map",
+                &format!("{CASHIER_ON_DEVICE}={CASHIER}"),
+                "--tax-map",
+                "А=1",
+            ])
+            .args(&files)
+            .output()
+            .expect("the binary runs")
+    };
+    let output = start();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        text.contains(r#"{"from_now":{"operations_left_out":2}}"#),
+        "{text}"
+    );
+    assert!(stand.journal().is_empty(), "nothing sent or journalled");
+
+    // The receipt open at the start closes; then the Z: the gateway holds that receipt only, and
+    // so does the device's side of the comparison.
+    tap.call(
+        &format!("COMP{}", comp(700, 0, 700)),
+        &close_answer(3, 700, 0),
+    ); // 7
+    tap.call("NREP", &ok()); // 8
+    stand.spool(&tap);
+    let output = start();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a second start has something to send, and nobody answers"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("from_now"));
+
+    let mut gateway = Fake::new();
+    gateway.shift_open = false;
+    stand.pass(&mut gateway, &files).expect("a pass");
+    let k = key(2, 7);
+    assert_eq!(
+        gateway.keys(),
+        [
+            k.clone(),
+            format!("{k}:open"),
+            format!("{k}:2"),
+            format!("{}:x", key(2, 8)),
+            key(2, 8),
+        ]
+    );
+    let journal = stand.journal();
+    assert_eq!(journal[1]["op"], json!("NREP"));
+    assert_eq!(journal[1]["result"], json!("match"), "{}", journal[1]);
+    assert_eq!(journal[1]["shift"]["device"]["sales"], json!(700));
+}
+
 /// `NO_SHIFT_SEEN` needs both: no opening seen by the mirror AND no shift open on the gateway.
 #[test]
 fn a_z_is_withheld_only_when_neither_the_mirror_nor_the_gateway_has_the_shift() {
