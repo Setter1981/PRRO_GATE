@@ -23,6 +23,7 @@ mod read_fault;
 mod reads;
 
 use gateway::Lane;
+use lane::{Down, Kind, Op};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, TestRunner};
 use read_fault::FaultKind;
@@ -88,6 +89,48 @@ fn harness_reads_and_link() {
 #[test]
 fn read_findings_are_well_formed() {
     reads::findings_are_well_formed();
+}
+
+/// Two fixed cases of the generated alphabet, judged as they are there (R1): the held resolver over
+/// a document the tax service never took — an online sale, a drained one — told of the latest check
+/// in an envelope it cannot open. The generated cases meet this about three times in a hundred, too
+/// rarely for one short run to be sure of it.
+#[test]
+fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
+    let unopenable = Op::ReadFault {
+        reg: 0,
+        kind: FaultKind::Unopenable,
+        calls: 1,
+    };
+    let sale = Op::Doc {
+        reg: 0,
+        kind: Kind::Sale,
+    };
+    let lost = |n| Op::DropAt { n, took: false };
+    let online = vec![
+        lost(1),
+        sale.clone(),
+        unopenable.clone(),
+        Op::LinkUp,
+        Op::Ticks(3),
+    ];
+    let drained = vec![
+        Op::LinkDown(Down::Refused),
+        sale,
+        lost(4),
+        Op::Ticks(1),
+        unopenable,
+        Op::LinkUp,
+        Op::Ticks(1),
+    ];
+    for ops in [online, drained] {
+        let case = ReadsCase {
+            regs: 1,
+            bare: false,
+            ops,
+        };
+        reads::run_case(&case, true);
+    }
 }
 
 // ─── directed ─────────────────────────────────────────────────────────────────────
