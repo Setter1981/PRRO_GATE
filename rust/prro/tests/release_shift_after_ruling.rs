@@ -942,7 +942,8 @@ async fn p6_an_undelivered_offline_document_is_not_released_over() {
     assert_refused(
         false,
         "UPDATE fiscal_documents SET state = 'OFFLINE_LOCAL_ACK' \
-         WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents WHERE state = 'CANCELLED')",
+         WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents \
+                      WHERE state = 'CANCELLED' AND doc_type = 'SELL')",
         tax_service("SFN-1"),
         "SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT",
     )
