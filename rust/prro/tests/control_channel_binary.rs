@@ -106,7 +106,8 @@ impl Serving {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Wait until the ingress answers (the service is up).
+    /// Wait until the ingress answers (the service is up). Its `503 GATEWAY_STARTING` is the
+    /// answer of a service still starting, not up yet.
     fn wait_up(&mut self, port: u16) {
         let url = format!("http://127.0.0.1:{port}/v1/status/{FN}");
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -115,7 +116,17 @@ impl Serving {
                 panic!("serve exited by itself ({exited}):\n{}", self.log());
             }
             match ureq::get(&url).timeout(Duration::from_secs(2)).call() {
-                Ok(_) | Err(ureq::Error::Status(..)) => return,
+                Ok(_) => return,
+                Err(ureq::Error::Status(code, r)) => {
+                    let body = r.into_string().unwrap_or_default();
+                    let starting = code == 503
+                        && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| {
+                            v["error_code"] == prro_ingress_contract::GATEWAY_STARTING
+                        });
+                    if !starting {
+                        return;
+                    }
+                }
                 Err(_) => {}
             }
             assert!(

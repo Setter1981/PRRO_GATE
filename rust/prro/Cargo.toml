@@ -82,6 +82,10 @@ prro-print = { path = "../prro-print" }
 # crate shared with every program that installs a release; re-exported at its old paths in
 # `update::manifest`. Depends on no program and adds no crate to the lockfile.
 prro-release-trust = { path = "../prro-release-trust" }
+# The ingress boundary's codes: the two refusals of the whole gateway (`GATEWAY_STARTING`,
+# `GATEWAY_UPDATING`) the listener fronts answer. String constants only; no dependency of its
+# own, nothing new in the lockfile.
+prro-ingress-contract = { path = "../prro-ingress-contract" }
 # Receipt printing (slice B1): the QR of the admin print page, drawn by the page itself as an
 # inline SVG from the module matrix (`admin_ui::print::qr_svg`). No default features: no
 # `image` crate, no built-in renderers — pure Rust, the encoder only.
