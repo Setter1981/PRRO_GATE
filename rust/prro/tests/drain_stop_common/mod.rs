@@ -92,6 +92,9 @@ pub struct TaxService {
     cut: Mutex<Option<(usize, Arc<prro::transports::dps::GrpcDpsChannel>)>>,
     pub envelopes: Mutex<Vec<CheckEnvelope>>,
     refused: Mutex<Vec<String>>,
+    says_no_document: AtomicBool,
+    dies_in_send: Mutex<Option<(usize, bool)>>,
+    last_chk_down_from: Mutex<Option<usize>>,
 }
 
 impl TaxService {
@@ -116,7 +119,26 @@ impl TaxService {
             cut: Mutex::new(None),
             envelopes: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            says_no_document: AtomicBool::new(false),
+            dies_in_send: Mutex::new(None),
+            last_chk_down_from: Mutex::new(None),
         })
+    }
+    /// While it holds no document of the register, `lastChk` says so as the real service does: an
+    /// OK with neither an id nor a content (without this — "cannot be reached").
+    pub fn say_no_document(&self) {
+        self.says_no_document.store(true, Ordering::SeqCst);
+    }
+    /// The gateway goes down inside the send `ahead` sends from now — the request `taken` by the
+    /// tax service or not: the call never comes back (a panic that unwinds the task making it, so
+    /// nothing after the wire runs; the caller catches it and starts the service again).
+    pub fn die_in_send(&self, ahead: usize, taken: bool) {
+        *self.dies_in_send.lock().unwrap() = Some((self.sends() + ahead, taken));
+    }
+    /// `lastChk` answers `answers` more times, then cannot be reached (or always answers again,
+    /// with `None`).
+    pub fn last_chk_down_after(&self, answers: Option<usize>) {
+        *self.last_chk_down_from.lock().unwrap() = answers.map(|n| self.last_chks() + n);
     }
     /// The send `ahead` sends from now is lost on the way: an error, and NOT taken.
     pub fn drop_send_in(&self, ahead: usize) {
@@ -274,6 +296,15 @@ impl DpsChannel for TaxService {
                 "stub: the request was lost on its way".into(),
             ));
         }
+        let dies = *self.dies_in_send.lock().unwrap();
+        if let Some((at, taken)) = dies {
+            if at == n {
+                if taken {
+                    self.take(&id, &envelope.check_sign);
+                }
+                panic!("stub: the gateway went down inside the call");
+            }
+        }
         if *self.other_id.lock().unwrap() == Some(n) {
             return Err(DpsError::ServerFiscalIdMismatch {
                 expected_id: id.clone(),
@@ -322,8 +353,10 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
-        self.last_chks.fetch_add(1, Ordering::SeqCst);
-        if self.last_chk_down.load(Ordering::SeqCst) {
+        let asked = self.last_chks.fetch_add(1, Ordering::SeqCst);
+        let down_from = *self.last_chk_down_from.lock().unwrap();
+        if self.last_chk_down.load(Ordering::SeqCst) || down_from.is_some_and(|from| asked >= from)
+        {
             return Err(DpsError::Transport("stub: no link".into()));
         }
         let (id, sign) = match self.lag_once.swap(false, Ordering::SeqCst) {
@@ -349,6 +382,11 @@ impl DpsChannel for TaxService {
                 id,
                 id_sign: vec![],
                 data_sign: sign.unwrap_or_else(|| vec![0xDE; 64]),
+            }),
+            None if self.says_no_document.load(Ordering::SeqCst) => Ok(CheckAck {
+                id: String::new(),
+                id_sign: vec![],
+                data_sign: vec![],
             }),
             None => Err(DpsError::Transport("stub: nothing accepted yet".into())),
         }
@@ -551,12 +589,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
     .await
     .unwrap();
     let tax = TaxService::new();
-    let dps: Arc<dyn DpsChannel> = tax.clone();
-    let registry = Arc::new(
-        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
-            .await
-            .expect("build_from_db"),
-    );
+    let registry = bindings(&app, &tax).await;
     let binding = InlineWritePath::new(app.clone(), registry.clone());
     let wp: Arc<dyn WritePathEntry> = match seam {
         Seam::Closed => Arc::new(binding),
@@ -570,6 +603,66 @@ pub async fn gateway(seam: Seam) -> Gateway {
         cfg,
         config_path,
         _dir: dir,
+    }
+}
+
+async fn bindings(app: &App, tax: &Arc<TaxService>) -> Arc<BindingsRegistry> {
+    let dps: Arc<dyn DpsChannel> = tax.clone();
+    Arc::new(
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+            .await
+            .expect("build_from_db"),
+    )
+}
+
+impl Gateway {
+    /// The service goes down and starts again over the same database (the seam closed): every
+    /// handle of the old one is dropped, the new one boots and runs its boot reconciliation with
+    /// the register's key. The tax service is the same.
+    pub async fn restart(self) -> Gateway {
+        let Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        } = self;
+        drop(wp);
+        drop(registry);
+        app.db().close().await;
+        app.db_secure().close().await;
+        drop(app);
+        let app = App::boot(cfg.clone())
+            .await
+            .expect("the service starts again");
+        let registry = bindings(&app, &tax).await;
+        {
+            let ctx = signing_ctx_for(CASHIER_A);
+            let sign = fn_sign();
+            let view = RuntimeView {
+                dps: &*tax,
+                signing_ctx: &ctx,
+                fn_sign: &sign,
+            };
+            app.reconcile_pending_with(
+                prro::services::reconciliation::ReconciliationRuntime::single_fn(view),
+            )
+            .await
+            .expect("boot reconciliation");
+        }
+        let wp: Arc<dyn WritePathEntry> =
+            Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
+        Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        }
     }
 }
 
