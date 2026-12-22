@@ -419,13 +419,17 @@ fn op_name(op: &Op) -> String {
 
 // ── The device's side ───────────────────────────────────────────────────
 
-/// What the device answered a close with: `COMP` + 90 digits, read as the emulator writes it
-/// (`protocol::comp_response`): segment 0 the check number, 1 the sale sum, 3 the return sum.
+/// What the device answered a close with: `COMP` + 90 digits (the layout:
+/// `protocol::comp_response`): segment 0 the check number, 1 the sale total, 5 the return total;
+/// 3 and 7 the taxes included in the one and in the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceClose {
     check: u64,
     sale: u64,
     returns: u64,
+    /// The taxes included in the receipt, all of them as one sum: segment 7 for a return,
+    /// segment 3 otherwise.
+    included_tax: u64,
     segments: Vec<u64>,
 }
 
@@ -439,6 +443,11 @@ fn device_close(answer: &[String]) -> Option<DeviceClose> {
         check: parsed.check_number,
         sale: parsed.sale_total_kopecks,
         returns: parsed.return_total_kopecks,
+        included_tax: if parsed.return_total_kopecks > 0 {
+            parsed.return_included_tax_kopecks
+        } else {
+            parsed.sale_included_tax_kopecks
+        },
         segments,
     })
 }
@@ -1156,8 +1165,11 @@ impl<G: Gateway> Runner<'_, G> {
                     gateway["return_total_kopecks"].as_u64(),
                 );
                 let equal = theirs == (Some(device.sale), Some(device.returns));
+                // The device's included tax is written down only: the gateway's answer does not
+                // carry the document's tax sum, so there is nothing to hold it against.
                 record["compare"] = json!({
-                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns},
+                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns,
+                               "included_tax_kopecks": device.included_tax},
                     "gateway": {"sale_kopecks": theirs.0, "return_kopecks": theirs.1},
                 });
                 Ok(if equal {
@@ -1765,11 +1777,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_device_close_is_read_as_the_emulator_writes_it() {
-        let body = CompBuilder::new(42, 11_000, 250).to_body();
-        let close = device_close(&[format!("COMP{body}")]).expect("reads");
-        assert_eq!((close.check, close.sale, close.returns), (42, 11_000, 250));
-        assert_eq!(close.segments, vec![42, 11_000, 0, 250, 0, 0, 0, 0, 0]);
+    fn the_device_close_is_read_by_the_devices_layout() {
+        let close = |body: CompBuilder| {
+            device_close(&[format!("COMP{}", body.to_body())]).expect("a close reads")
+        };
+        // A sale with tax in it: the tax is not a return.
+        let sale = close(CompBuilder::new(42, 11_000, 0).with_included_tax(1_833, 0));
+        assert_eq!((sale.check, sale.sale, sale.returns), (42, 11_000, 0));
+        assert_eq!(sale.included_tax, 1_833);
+        assert_eq!(sale.segments, vec![42, 11_000, 0, 1_833, 0, 0, 0, 0, 0]);
+        let ret = close(CompBuilder::new(43, 0, 600).with_included_tax(0, 100));
+        assert_eq!((ret.check, ret.sale, ret.returns), (43, 0, 600));
+        assert_eq!(ret.included_tax, 100);
+        assert_eq!(ret.segments, vec![43, 0, 0, 0, 0, 600, 0, 100, 0]);
         assert_eq!(device_close(&["COMP123".to_owned()]), None);
         assert_eq!(device_close(&["DONE".to_owned()]), None);
     }

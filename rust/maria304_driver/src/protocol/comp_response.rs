@@ -2,35 +2,32 @@
 //!
 //! After a successful close-receipt, the driver streams a data frame
 //! whose payload is the 4-byte opcode `COMP` followed by **exactly
-//! 90 characters** of structured state.  1C reads the first 10 chars
-//! and treats them as the fiscal check number; the DLL uses the full
-//! layout for internal consistency checks.
+//! 90 characters** of structured state: nine segments of ten digits.  1C
+//! reads the first 10 chars and treats them as the fiscal check number;
+//! the vendor's client computes the result of the close from the rest.
 //!
-//! # Layout (derived from `Resonance.Internal.fiscal_receipt.Сумма_закрытого_чека`)
+//! # Layout (measured on a real device's answers)
 //!
 //! ```text
-//! segments index  │  0       │ 1       │ 2       │ 3       │ 4       │ 5       │ 6       │ 7       │ 8       │
-//! offset          │ 0..10    │ 10..20  │ 20..30  │ 30..40  │ 40..50  │ 50..60  │ 60..70  │ 70..80  │ 80..90  │
-//! meaning         │ check #  │ sale_a  │ sale_b  │ ret_c   │ sale_d  │ sale_e  │ ret_f   │ unused  │ unused  │
+//! segment │ offset  │ meaning
+//! 0       │  0..10  │ check number
+//! 1       │ 10..20  │ sale total
+//! 2       │ 20..30  │ taxes added on top of the sale
+//! 3       │ 30..40  │ taxes included in the sale (all of them as one sum)
+//! 4       │ 40..50  │ taxes that reduce the sale
+//! 5       │ 50..60  │ return total
+//! 6       │ 60..70  │ taxes added on top of the return
+//! 7       │ 70..80  │ taxes included in the return (all of them as one sum)
+//! 8       │ 80..90  │ taxes that reduce the return
 //! ```
 //!
-//! Decompiled reference:
-//! ```text
-//!   ulong s0 = Substring(10,10);  // sale group a
-//!   ulong s1 = Substring(20,10);  // sale group b
-//!   ulong s2 = Substring(40,10);  // returns group c
-//!   ulong s3 = Substring(50,10);  // sale group d
-//!   ulong s4 = Substring(60,10);  // sale group e
-//!   ulong s5 = Substring(80,10);  // returns group f
-//!   ΔClose = |s0+s1-s2 - (s3+s4-s5)|
-//! ```
+//! Sums are in kopecks.  The included taxes (3, 7) are part of the totals
+//! (1, 5), not additional money.
 //!
-//! For a newly-created document where Python returns just
-//! `fiscal_id` + `sale_total_kopecks` + `return_total_kopecks`, we
-//! populate the salient segments and zero the rest.  The validation
-//! formula `ΔClose = |sale_total + 0 - return_total - (0 + 0 - 0)|`
-//! reduces to `|sale_total - return_total|`, which the DLL consumes
-//! but does not surface to 1C.
+//! The vendor's client (`Resonance.Internal.fiscal_receipt.Сумма_закрытого_чека`)
+//! computes the close result as `|(s1 + s2 − s4) − (s5 + s6 − s8)|`: the
+//! included taxes take no part in it.  For a document of ours — nothing
+//! added on top, nothing taken off — it is `|sale_total − return_total|`.
 
 use std::fmt;
 
@@ -50,24 +47,42 @@ pub const COMP_SEGMENTS: usize = 9;
 /// this builder is responsible for the 90-char body only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompBuilder {
-    /// Fiscal check number assigned by the Python gateway (decimal,
+    /// Fiscal check number assigned by the gateway (decimal,
     /// zero-padded to 10 digits by the builder).
     pub check_number: u64,
-    /// Sum of all fiscal sale lines, in kopecks.
+    /// The sale total, in kopecks.
     pub sale_total_kopecks: u64,
-    /// Sum of all fiscal return lines, in kopecks.
+    /// The return total, in kopecks.
     pub return_total_kopecks: u64,
+    /// The taxes included in the sale total, as one sum.  A real device
+    /// always fills it; ours is zero unless the caller knows it.
+    pub sale_included_tax_kopecks: u64,
+    /// The taxes included in the return total, as one sum (as above).
+    pub return_included_tax_kopecks: u64,
 }
 
 impl CompBuilder {
-    /// Build a minimal COMP body — fills mandatory segments 0–2, zeros
-    /// the rest.  This is the common case for freshly-ACKed documents.
+    /// A body with the check number and the totals; the included taxes are
+    /// zero (a real device fills them — see [`Self::with_included_tax`]).
     #[must_use]
     pub fn new(check_number: u64, sale_total_kopecks: u64, return_total_kopecks: u64) -> Self {
         Self {
             check_number,
             sale_total_kopecks,
             return_total_kopecks,
+            sale_included_tax_kopecks: 0,
+            return_included_tax_kopecks: 0,
+        }
+    }
+
+    /// The same body with the taxes included in the sale and in the return,
+    /// for a caller that knows them.
+    #[must_use]
+    pub fn with_included_tax(self, sale_kopecks: u64, return_kopecks: u64) -> Self {
+        Self {
+            sale_included_tax_kopecks: sale_kopecks,
+            return_included_tax_kopecks: return_kopecks,
+            ..self
         }
     }
 
@@ -81,14 +96,14 @@ impl CompBuilder {
     pub fn to_body(&self) -> String {
         let segments: [u64; COMP_SEGMENTS] = [
             self.check_number,
-            self.sale_total_kopecks,   // seg 1 = primary sale group
-            0,                         // seg 2 = secondary sale group (zero)
-            self.return_total_kopecks, // seg 3 = primary return group
-            0,
-            0,
-            0,
-            0,
-            0,
+            self.sale_total_kopecks,
+            0, // taxes on top of the sale: the gateway has none
+            self.sale_included_tax_kopecks,
+            0, // taxes that reduce the sale: none
+            self.return_total_kopecks,
+            0, // on top of the return: none
+            self.return_included_tax_kopecks,
+            0, // that reduce the return: none
         ];
         let mut out = String::with_capacity(COMP_BODY_LEN);
         for s in segments {
@@ -114,17 +129,24 @@ impl CompBuilder {
     /// Inverse of [`Self::to_body`] — parse a 90-char body back.
     ///
     /// Returns `None` if the input length is not exactly `COMP_BODY_LEN`
-    /// or if any segment fails to parse as a base-10 `u64`.
+    /// or if one of the segments it reads fails to parse as a base-10 `u64`.
     #[must_use]
     pub fn parse_body(body: &str) -> Option<Self> {
         if body.len() != COMP_BODY_LEN {
             return None;
         }
-        let n = |ofs: usize| body[ofs..ofs + COMP_SEGMENT_LEN].parse::<u64>().ok();
+        let segment = |index: usize| {
+            let offset = index * COMP_SEGMENT_LEN;
+            body.get(offset..offset + COMP_SEGMENT_LEN)?
+                .parse::<u64>()
+                .ok()
+        };
         Some(Self {
-            check_number: n(0)?,
-            sale_total_kopecks: n(10)?,
-            return_total_kopecks: n(30)?,
+            check_number: segment(0)?,
+            sale_total_kopecks: segment(1)?,
+            sale_included_tax_kopecks: segment(3)?,
+            return_total_kopecks: segment(5)?,
+            return_included_tax_kopecks: segment(7)?,
         })
     }
 }
@@ -154,18 +176,62 @@ mod tests {
 
     #[test]
     fn sale_and_return_totals_land_in_documented_offsets() {
-        let b = CompBuilder::new(1, 1_234_567, 890).to_body();
+        let b = CompBuilder::new(1, 1_234_567, 890)
+            .with_included_tax(205_761, 148)
+            .to_body();
         assert_eq!(&b[0..10], "0000000001");
-        assert_eq!(&b[10..20], "0001234567"); // sale_total → seg 1
-        assert_eq!(&b[20..30], "0000000000"); // seg 2 zero
-        assert_eq!(&b[30..40], "0000000890"); // return_total → seg 3
-        for i in (40..COMP_BODY_LEN).step_by(COMP_SEGMENT_LEN) {
-            assert_eq!(
-                &b[i..i + COMP_SEGMENT_LEN],
-                "0000000000",
-                "segment at {i} should be zero",
-            );
-        }
+        assert_eq!(&b[10..20], "0001234567"); // sale total → seg 1
+        assert_eq!(&b[20..30], "0000000000");
+        assert_eq!(&b[30..40], "0000205761"); // tax included in the sale → seg 3
+        assert_eq!(&b[40..50], "0000000000");
+        assert_eq!(&b[50..60], "0000000890"); // return total → seg 5
+        assert_eq!(&b[60..70], "0000000000");
+        assert_eq!(&b[70..80], "0000000148"); // tax included in the return → seg 7
+        assert_eq!(&b[80..90], "0000000000");
+    }
+
+    /// Bodies shaped like a real device's (invented numbers): a sale with tax
+    /// in it has a non-zero segment 3 and returns nothing.
+    #[test]
+    fn a_devices_answer_is_read_by_its_own_layout() {
+        let sale = concat!(
+            "0000004242", // check number
+            "0000012000", // sale total
+            "0000000000",
+            "0000002000", // tax included in the sale
+            "0000000000",
+            "0000000000", // return total
+            "0000000000",
+            "0000000000",
+            "0000000000",
+        );
+        let parsed = CompBuilder::parse_body(sale).expect("a sale reads");
+        assert_eq!(parsed.check_number, 4242);
+        assert_eq!(parsed.sale_total_kopecks, 12_000);
+        assert_eq!(
+            parsed.return_total_kopecks, 0,
+            "the tax in a sale is not a return"
+        );
+        assert_eq!(parsed.sale_included_tax_kopecks, 2_000);
+        assert_eq!(parsed.return_included_tax_kopecks, 0);
+
+        let ret = concat!(
+            "0000004243",
+            "0000000000",
+            "0000000000",
+            "0000000000",
+            "0000000000",
+            "0000006000", // return total
+            "0000000000",
+            "0000001000", // tax included in the return
+            "0000000000",
+        );
+        let parsed = CompBuilder::parse_body(ret).expect("a return reads");
+        assert_eq!(parsed.check_number, 4243);
+        assert_eq!(parsed.sale_total_kopecks, 0);
+        assert_eq!(parsed.return_total_kopecks, 6_000);
+        assert_eq!(parsed.sale_included_tax_kopecks, 0);
+        assert_eq!(parsed.return_included_tax_kopecks, 1_000);
     }
 
     #[test]
@@ -194,12 +260,11 @@ mod tests {
 
     #[test]
     fn roundtrip_via_parse_recovers_populated_fields() {
-        let original = CompBuilder::new(4242, 55_500, 10_000);
-        let body = original.to_body();
-        let parsed = CompBuilder::parse_body(&body).unwrap();
-        assert_eq!(parsed.check_number, 4242);
-        assert_eq!(parsed.sale_total_kopecks, 55_500);
-        assert_eq!(parsed.return_total_kopecks, 10_000);
+        let original = CompBuilder::new(4242, 55_500, 10_000).with_included_tax(9_250, 1_667);
+        assert_eq!(
+            CompBuilder::parse_body(&original.to_body()),
+            Some(original)
+        );
     }
 
     #[test]
@@ -216,14 +281,15 @@ mod tests {
         assert_eq!(CompBuilder::parse_body(&b), None);
     }
 
+    /// The vendor's client: `|(s1 + s2 − s4) − (s5 + s6 − s8)|`, over the body
+    /// as built.  The included taxes do not change it.
     #[test]
     fn dps_consistency_formula_holds_for_builder_output() {
-        // |s0+s1-s2 - (s3+s4-s5)| where:
-        //   s0=seg1, s1=seg2, s2=seg4 (confusing indexing in ref code —
-        //   we use our own offsets). Our builder zeroes every segment
-        //   except the three populated ones, so the DLL formula reduces
-        //   to |sale_total - return_total| which we can verify directly.
-        let b = CompBuilder::new(100, 5000, 1200);
-        assert_eq!(b.sale_total_kopecks - b.return_total_kopecks, 3800);
+        let b = CompBuilder::new(100, 5000, 1200)
+            .with_included_tax(833, 200)
+            .to_body();
+        let s = |i: usize| b[i * 10..i * 10 + 10].parse::<i64>().expect("digits");
+        let close = ((s(1) + s(2) - s(4)) - (s(5) + s(6) - s(8))).abs();
+        assert_eq!(close, 3800);
     }
 }

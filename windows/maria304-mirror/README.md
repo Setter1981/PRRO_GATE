@@ -77,6 +77,7 @@ accepted, of every device of the spool, mapped or not.
 | Only complete lines | A last line without its line end is the tap mid-write; it waits. On a connection still open only reads with no missing one before them are used, and only operations whose device answer has ended (`READY`, `SOFT…`, or a later command). |
 | A test register only | Before its first POST to a register the mirror asks `GET /v1/status/<register>` and goes on only if the answer says `"fiscal_mode": "test"`. Any other mode, no such field (a gateway too old to say it), no answer: the run stops before anything is sent to it. |
 | What the device refused | A command the device answered `SOFT…` is not mirrored (`DEVICE_REFUSED`, the code in the journal). Inside a receipt, a frame the device refused is not part of the device's receipt: it is left out and named in the notes; a refused close leaves the receipt open. |
+| Where a receipt begins and ends | Only `PREP` begins one (a `BCHN` before it belongs to it). Receipt content on its own is `not_mirrored`, `RECEIPT_FRAME_ALONE` (an empty `PSDt`, the client's probe, is `ignored`), and nothing after it is taken for a part of a receipt. `NREP`, `nrep`, `ZREP`, `NULL` and `CAIO` are never part of a receipt: one the device accepted while a receipt stands open ends it (`not_mirrored`, `RECEIPT_NOT_CLOSED`) and is mirrored as usual; one it refused has its own `DEVICE_REFUSED` line once the receipt ends. |
 | No shift open | When the gateway answers a receipt or service operation with `NO_OPEN_SHIFT`, the mirror opens the shift itself (`SHIFT_OPEN` under `<key>:open`, the operation's cashier, journalled under `actions` — not as a mirrored call) and sends the operation again under `<key>:2` (the gateway answers `<key>` with its stored refusal from then on). A Z or an X never opens a shift. |
 | Zero receipts | 1C sends `NULL` twice after every Z. The first opens the shift; one on a shift the mirror already has open is not sent: journal result `ignored`, code `SHIFT_ALREADY_OPEN`, counted `ignored`. |
 | A Z with no opening seen | The recording may begin mid-shift. When the mirror saw no opening of the shift (and mirrored nothing in it) and the gateway answers the X before the Z with `NO_OPEN_SHIFT`, the Z is not sent: `not_mirrored`, `NO_SHIFT_SEEN`, once. A receipt in that place is not lost: the mirror opens the shift for it (above). |
@@ -97,9 +98,15 @@ One JSON line per operation (`--journal`):
  "idempotency_key":"m304mirror:frames-20261216.jsonl:5:12","result":"match",
  "steps":[{"command_type":"SELL","idempotency_key":"…","http":200,"ok":true,"document_state":"ACK",
            "fiscal_id":"…","sale_total_kopecks":11000,"return_total_kopecks":0}],
- "device":{"check":42,"sale_kopecks":11000,"return_kopecks":0,"segments":[42,11000,0,0,0,0,0,0,0]},
- "compare":{"device":{…},"gateway":{…}},"notes":[]}
+ "device":{"check":42,"sale_kopecks":11000,"return_kopecks":0,"segments":[42,11000,0,1833,0,0,0,0,0]},
+ "compare":{"device":{"sale_kopecks":11000,"return_kopecks":0,"included_tax_kopecks":1833},
+            "gateway":{"sale_kopecks":11000,"return_kopecks":0}},"notes":[]}
 ```
+
+`segments` is the device's close answer as it came (the layout:
+`rust/maria304_driver/src/protocol/comp_response.rs`). `included_tax_kopecks` is all the taxes in
+the receipt as one sum, written down and **not compared**: the gateway's answer does not carry the
+document's tax, so a `--tax-map` to a wrong group is still a `match`.
 
 `result`: `match` (the gateway accepted, and its sums are the device's), `diverged` (the gateway
 refused what the device accepted — `error_code` says why — or the sums differ; for a Z, the
@@ -165,8 +172,8 @@ the field-by-field table.
 
 **Not mirrored**, with a code: `PERIOD_REPORT` (`FIRN`, `IREN`, `FIRP`, `IREP`),
 `DEVICE_TAX_PROGRAMMING` (`NALG`, `NNAM`), `CASH_ROUNDING` (`SZKR`, `PZKR`), `UNKNOWN_OPCODE`,
-`RECEIPT_FRAME_ALONE`; `CANCELLED`, `RECEIPT_NOT_CLOSED`, `PARTIAL_RECEIPT` (its start is not in
-the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
+`RECEIPT_FRAME_ALONE`; `CANCELLED`, `RECEIPT_NOT_CLOSED`, `PARTIAL_RECEIPT` (a close without its
+`PREP`: the start is not in the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
 `CASHIER_NOT_MAPPED`, `NO_SHIFT_SEEN` (a Z, above); and every refusal of the translator
 (`LINE_SUM`, `TAX_LETTERS_NOT_MAPPED`, `PAYMENT_FORM_NOT_MAPPED`, `CALC_ORDER` (an `NLPR` that
 does not order exactly the line's two taxes), `TAX_NOT_INCLUDED`, `TOTAL_MISMATCH`,
