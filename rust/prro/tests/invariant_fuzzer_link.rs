@@ -138,17 +138,14 @@ fn witness_a_late_replay_of_an_old_z() {
     );
 }
 
-/// FINDING-7, red until it is fixed (`harness_link` at 2400 cases; made smaller by hand). A Z was
-/// taken and its confirmation lost with the process; the start brings it to `KVT1`; the next shift
-/// opens and is the tax service's latest check. A round then asks `lastChk` twice about the old Z:
-/// the first answer says "a newer check of ours", the second is to prove the Z by it. The link
-/// drops at the second one, five rounds in all (not in a row): each counts as a tick the Z was
-/// superseded, and at the fifth `online_convergence::handle_superseded_shift_hold` sends the
-/// register's CURRENT shift — open, not the Z's — to manual reconciliation. Asserted on the gateway
-/// itself: the lane masks it.
+/// FINDING-7, fixed (`harness_link` at 2400 cases; made smaller by hand). A Z was taken and its
+/// confirmation lost with the process; the start brings it to `KVT1`; the next shift opens and is
+/// the tax service's latest check. A round then asks `lastChk` twice about the old Z: the first
+/// answer says "a newer check of ours", the second is to prove the Z by it. The link drops at the
+/// second one, five rounds in all (not in a row). Each used to count as a tick the Z was superseded,
+/// and the fifth sent the register's CURRENT shift — open, not the Z's — to manual reconciliation
+/// (`online_convergence::handle_superseded_shift_hold`).
 #[tokio::test]
-#[ignore = "FINDING-7: a dropped second lastChk counts to the superseded-shift bound, and the bound \
-            sends the register's current shift, not the old Z's, to manual reconciliation"]
 async fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
     let mut lane = Lane::new(1).await;
     let fn_id = lane.fns()[0].clone();
