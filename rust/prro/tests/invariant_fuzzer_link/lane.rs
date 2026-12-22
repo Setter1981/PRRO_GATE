@@ -44,10 +44,9 @@
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
 //! the lane's findings, each masked under the narrowest condition that holds where it was seen
-//! (so the same defect elsewhere is still caught): FINDING-2 and FINDING-3 (the automatic offline
-//! entry and the resolver's automatic acceptance write CRITICAL rows), FINDING-4 (the replay of an
-//! issued return / service cash-out / cash advance is refused by the pre-inbox cash floor),
-//! FINDING-5 (G2's P5 part: a session END with no answer stops the register for a person),
+//! (so the same defect elsewhere is still caught): FINDING-3 (the resolver's automatic acceptance
+//! writes CRITICAL rows), FINDING-4 (the replay of an issued return / service cash-out / cash
+//! advance is refused by the pre-inbox cash floor), FINDING-5 (G2's P5 part: a session END with no answer stops the register for a person),
 //! FINDING-6 (an online document's hold whose three resends were lost stays stopped: «Передати ще
 //! раз» is for drain holds only). The masked findings are counted and printed at the end of each
 //! test with the reach counters and the settle's distribution.
@@ -384,14 +383,6 @@ pub const KNOWN_GAPS: &[Gap] = &[
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
     },
     Gap {
-        id: "FINDING-2",
-        decision: "none — the automatic offline entry writes its AUTO_GO_OFFLINE row CRITICAL \
-                   (admin.rs, go_offline_inner_at: the operator's go-offline severity)",
-        condition: "a Critical row of event AUTO_GO_OFFLINE",
-        admitted: "P6 for that row only",
-        still_demanded: "everything else",
-    },
-    Gap {
         id: "FINDING-3",
         decision: "none — the held resolver's automatic acceptance writes CRITICAL rows \
                    (held_resolution::accept_with_tax_service_id: HELD_AUTO_RESOLVED and the \
@@ -455,10 +446,9 @@ pub fn replay_refused_by_cash_floor(command: &str, answer: &Ans) -> bool {
         && matches!(answer, Ans::Refused(code) if code == "CASH_INSUFFICIENT" || code == "CASH_INSUFFICIENT_IN_LEASE")
 }
 
-/// FINDING-2 / FINDING-3's exact condition on one Critical row (`event`, `actor`).
+/// FINDING-3's exact condition on one Critical row (`event`, `actor`).
 fn critical_row_finding(event: &str, actor: Option<&str>) -> Option<&'static str> {
     match (event, actor) {
-        ("AUTO_GO_OFFLINE", _) => Some("FINDING-2"),
         ("HELD_AUTO_RESOLVED", _) => Some("FINDING-3"),
         ("OPERATOR_COMPLETION", Some("system:held-resolver")) => Some("FINDING-3"),
         _ => None,
