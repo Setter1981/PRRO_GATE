@@ -40,9 +40,12 @@ options:
                                cashier's operations are not mirrored)
   --pay-map FORM=TYPE          device payment form (0..19) -> CASH | CASHLESS_1 | CASHLESS_2 |
                                CASHLESS_3 | FORM:n (repeatable; form 0 is CASH unless given)
-  --tax-map LETTERS=GROUP      a line's tax letters, Cyrillic А..З as the line gives them (АГ for
-                               two, - for none) -> the gateway's tax group number (repeatable)
-  --summary                    translate only: print only the counts - no receipt content
+  --tax-map LETTERS=GROUP      a line's tax letters, Cyrillic А..З, in calculation order (БА: Б is
+                               calculated first, then А - the order NLPR gives, else the line's;
+                               - for none) -> the gateway's tax group number (repeatable)
+  --summary                    translate only: print only the counts, and what is to be mapped (the
+                               cashier names, tax letters and payment forms seen) - no receipt
+                               content
   --follow                     run only: keep watching the folder, once a second
   --heartbeat-dir DIR          run only: keep DIR\\maria304-mirror.heartbeat.json up to date (the
                                companions folder the gateway reads, e.g.
@@ -205,7 +208,11 @@ fn translate_command(options: &Options, out: &mut dyn Write) -> Result<(), Strin
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
         }
     }
-    let summary = json!({"summary": translated.summary, "unreadable_lines": translated.unreadable});
+    let summary = json!({
+        "summary": translated.summary,
+        "unreadable_lines": translated.unreadable,
+        "to_map": translated.vocabulary,
+    });
     writeln!(out, "{summary}").map_err(|e| e.to_string())
 }
 

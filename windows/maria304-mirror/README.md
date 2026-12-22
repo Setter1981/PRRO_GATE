@@ -21,11 +21,11 @@ Two commands: `translate` shows what would be sent and why some operations would
 
 ```
 maria304-mirror translate --summary --device-map 192.168.1.50:9100=4000000001 ^
-    --cashier-map "Касир 1=1234567890" --tax-map А=1 --tax-map АГ=4 "%ProgramData%\PrroMaria304Tap\spool"
+    --cashier-map "Касир 1=1234567890" --tax-map А=1 --tax-map БА=4 "%ProgramData%\PrroMaria304Tap\spool"
 
 maria304-mirror run --state mirror.state.json --journal mirror.journal.jsonl ^
     --device-map 192.168.1.50:9100=4000000001 --gateway-map 4000000001=http://127.0.0.1:18081 ^
-    --cashier-map "Касир 1=1234567890" --pay-map 1=CASHLESS_1 --tax-map А=1 --tax-map АГ=4 ^
+    --cashier-map "Касир 1=1234567890" --pay-map 1=CASHLESS_1 --tax-map А=1 --tax-map БА=4 ^
     --follow "%ProgramData%\PrroMaria304Tap\spool"
 ```
 
@@ -44,13 +44,27 @@ day); with it, it keeps watching the folder once a second (a live spool).
 | `--gateway-map TEST=URL` | The gateway address of a test register (the gateway serves each register on a port of its own). `run` refuses to start without one for every register of `--device-map`. |
 | `--cashier-map NAME=ID` | The cashier as 1C logs in on the device (`UPAS`: the text after the password, which the tap hides) → the cashier registered on the gateway. Repeatable. An operation of a cashier not listed is not mirrored (`CASHIER_NOT_MAPPED`). |
 | `--pay-map FORM=TYPE` | Device payment form (0..19) → `CASH`, `CASHLESS_1`..`CASHLESS_3` or `FORM:n` (the gateway's form n). Form 0 is cash on the device and `CASH` unless given; every other form must be listed (`PAYMENT_FORM_NOT_MAPPED`). |
-| `--tax-map LETTERS=GROUP` | A line's tax letters, Cyrillic `А`..`З`, as the line gives them — one (`А`), two (`АГ`: VAT and excise), or `-` for none — → the gateway's tax group number. The gateway's group stands for the whole combination; nothing is guessed: a line whose letters are not listed is not mirrored (`TAX_LETTERS_NOT_MAPPED`). |
-| `--summary` | `translate` only: the counts, no receipt content — this output can be shared. |
+| `--tax-map LETTERS=GROUP` | A line's tax letters, Cyrillic `А`..`З`, **in calculation order** — one (`А`), two, or `-` for none — → the gateway's tax group number. The order is the one the `NLPR` before the line gives (a real recording: letters `АБ`, `NLPR` `БА` — excise Б first, then VAT А), else the line's own: `БА=4` says "a line taxed Б first, then А, is the gateway's group 4". The gateway's group stands for the whole combination, its order included (the group's algorithm); nothing is guessed: `АБ=4` does not match a line ordered `БА`, and a line whose key is not listed is not mirrored (`TAX_LETTERS_NOT_MAPPED`; the detail names the key). |
+| `--summary` | `translate` only: the counts and what is to be mapped (below), no receipt content. It holds the cashiers' names — cut them out before sharing it. |
 | `--follow` | `run` only. |
 | `--heartbeat-dir DIR` | `run` only: keep `DIR\maria304-mirror.heartbeat.json` up to date (below). Point it at the companions folder the gateway reads, `%ProgramData%\PrroWebCheckTee\companions`; made if missing. |
 
 Without `--summary` the output of `translate` contains the receipts (goods, sums). Like the
 spool, it stays on the register PC.
+
+The last line of `translate` — with `--summary` the only one — also says what to put on the
+command line. On a new site run `translate --summary` first and map what is `"mapped": false`:
+
+```json
+{"summary":{…},"unreadable_lines":0,"to_map":{
+  "cashiers":{"Касир 1":{"operations":820,"mapped":false}},
+  "tax_keys":{"-":{"operations":3,"mapped":false},"БА":{"operations":566,"mapped":true}},
+  "payment_forms":{"0":{"operations":500,"mapped":true},"2":{"operations":320,"mapped":false}}}}
+```
+
+`cashiers` (`--cashier-map`), `tax_keys` (`--tax-map`, in calculation order) and `payment_forms`
+(`--pay-map`), each with the operations it stands in: receipts closed and commands the device
+accepted, of every device of the spool, mapped or not.
 
 ## The rules of `run`
 
@@ -58,11 +72,13 @@ spool, it stays on the register PC.
 |---|---|
 | Order | Operations go in the order they were recorded. An operation the gateway cannot be reached for **stops the run** (exit 2); nothing after it is sent; the next start resumes there. |
 | Nothing twice | Each operation goes under the key `m304mirror:<spool file>:<connection>:<frame>` — the spool file its connection began in, the tap's connection number, the number of the client frame that ended the operation (its close, for a receipt). From the recording, never from the content: two identical receipts are two receipts. Sent again, the gateway replays its own answer. |
-| Progress | `--state`: client frames dealt with per connection, the device's check numbers of the receipts the gateway issued (for returns), the operations sent a second time (below). Rewritten after every operation. If it is lost, everything is sent again under the same keys — replayed, not issued again (but see "Not verified"). |
+| Progress | `--state`: client frames dealt with per connection, the device's check numbers of the receipts the gateway issued (for returns), the operations sent a second time (below), the registers whose shift is open as far as the mirror's own operations say. Rewritten after every operation. If it is lost, everything is sent again under the same keys — replayed, not issued again (but see "Not verified"). |
 | Only complete lines | A last line without its line end is the tap mid-write; it waits. On a connection still open only reads with no missing one before them are used, and only operations whose device answer has ended (`READY`, `SOFT…`, or a later command). |
 | A test register only | Before its first POST to a register the mirror asks `GET /v1/status/<register>` and goes on only if the answer says `"fiscal_mode": "test"`. Any other mode, no such field (a gateway too old to say it), no answer: the run stops before anything is sent to it. |
 | What the device refused | A command the device answered `SOFT…` is not mirrored (`DEVICE_REFUSED`, the code in the journal). Inside a receipt, a frame the device refused is not part of the device's receipt: it is left out and named in the notes; a refused close leaves the receipt open. |
 | No shift open | When the gateway answers a receipt or service operation with `NO_OPEN_SHIFT`, the mirror opens the shift itself (`SHIFT_OPEN` under `<key>:open`, the operation's cashier, journalled under `actions` — not as a mirrored call) and sends the operation again under `<key>:2` (the gateway answers `<key>` with its stored refusal from then on). A Z or an X never opens a shift. |
+| Zero receipts | 1C sends `NULL` twice after every Z. The first opens the shift; one on a shift the mirror already has open is not sent: journal result `ignored`, code `SHIFT_ALREADY_OPEN`, counted `ignored`. |
+| A Z with no opening seen | The recording may begin mid-shift. When the mirror saw no opening of the shift (and mirrored nothing in it) and the gateway answers the X before the Z with `NO_OPEN_SHIFT`, the Z is not sent: `not_mirrored`, `NO_SHIFT_SEEN`, once. A receipt in that place is not lost: the mirror opens the shift for it (above). |
 | HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
 | HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING` | "Come back": the gateway is installing a new version of itself, or starting, and recorded nothing. **Not an answer**, to a POST or to the status query: the mirror waits as the `Retry-After` header says (taken within 1..60 s; 5 s without a readable one) and sends the same request again, under the same key — not a divergence, not `gateway_5xx`, the operation not done until the real answer comes; each wait is counted `gateway_busy_waits`. One request waits 10 minutes in all at most (an install takes 10–40 s, a failed one with its rollback a few minutes); past that it is treated as unreachable: the run stops there and the next start sends it again. The mirror has no stop of its own (Ctrl+C ends the process; what was being waited for is not done). Any other 503 (`NODE_BLOCKED`, `DPS_UNREACHABLE`, `FN_NOT_PROVISIONED`, …) and any other 5xx is the gateway's answer, as before: journalled, a `diverged` operation, counted `gateway_5xx`; to the status query, an answer that does not say the mode. |
 | Returns | The device's check number of each receipt both sides issued (the first segment of the device's `COMP` answer) is kept with the gateway's reference (`fiscal_id`). A return whose `BCHN` names a kept number goes with the gateway's reference as `return_check_number`; one that names any other goes without one, said in the notes. |
@@ -88,7 +104,8 @@ One JSON line per operation (`--journal`):
 refused what the device accepted — `error_code` says why — or the sums differ; for a Z, the
 shift's figures differ: `shift.differs`), `unverified` (accepted, but the device's answer could
 not be read to compare — and every cash withdrawal, whose device answer is not known yet),
-`not_mirrored` (`code`, `detail`). The journal carries kinds of commands, keys, sums and the
+`not_mirrored` (`code`, `detail`), `ignored` (`code`, `detail`: not sent, and nothing lost by it —
+a second zero receipt). The journal carries kinds of commands, keys, sums and the
 gateway's verdicts — no goods, no cashier names. The gateway's `error_message` is copied as it
 is.
 
@@ -109,7 +126,7 @@ is counted and never stops the run. `version` is the build identity (`--version`
 | `not_mirrored.<CODE>`, `diverged.<CODE>` | The same by code: the journal's `code`; the gateway's error code, or `SUMS_DIFFER` (a receipt both accepted, other sums), `SHIFT_DIFFERS` (the shift before a Z), `HTTP_<status>` (a refusal without a code). At most 20 codes per family by name, the rest — and anything that is not `[A-Z0-9_]`, at most 40 long — in `<family>.other`, so the file stays within the 64 counters the gateway keeps. |
 | `commands_posted`, `retries`, `gateway_5xx` | Every POST (repeats and the mirror's own X / shift open included); the repeats; answers 500..599. |
 | `gateway_busy_waits` | The gateway's "come back" (HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING`) waited for, the status query's included — not a `gateway_5xx`. |
-| `ignored`, `unreadable_lines`, `shift_opened` | Client frames of no fiscal meaning; spool lines that are not spool lines; shifts the mirror opened. |
+| `ignored`, `unreadable_lines`, `shift_opened` | Client frames of no fiscal meaning, and zero receipts on a shift already open; spool lines that are not spool lines; shifts the mirror opened. |
 | `spool_lines_pending` | **Gauge**: complete spool lines (reads) not dealt with yet — how far behind the tap. |
 | `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed` | Failed writes. |
 | `stopped` | **Gauge**: 1 in the last file of a run that ended by itself. |
@@ -126,7 +143,8 @@ into a text — every value the mirror itself sent for the operation (the cashie
 `--cashier-map` and the device's cashier name, goods names, codes and stamps, discount names, the
 card slip's fields) is written `***`, and every run of 8 or more digits `#`. Amounts in the
 gateway's message stay (owner's rule for the test period); the fiscal number of the test register
-can appear in the texts of `not_test_register` and `gateway_unreachable`.
+can appear in the texts of `not_test_register` and `gateway_unreachable`. The device's cashier
+names are shown by `translate` only (`to_map`), never written to the heartbeat or the journal.
 
 ## What is translated
 
@@ -140,7 +158,7 @@ the field-by-field table.
 | a receipt holding one `CSHG` and no line | `CASH_ADVANCE_EPZ` |
 | `CAIO` `I` / `O` | `SERVICE_IN` / `SERVICE_OUT` |
 | `nrep` | `SHIFT_OPEN` |
-| `NULL` (zero receipt) | `SHIFT_OPEN`; "already open" is a match |
+| `NULL` (zero receipt) | `SHIFT_OPEN`; "already open" is a match; ignored when the mirror has the shift open |
 | `NREP` | `X_REPORT` (the mirror's own), then `Z_REPORT` |
 | `ZREP` | `X_REPORT` |
 
@@ -148,8 +166,9 @@ the field-by-field table.
 `DEVICE_TAX_PROGRAMMING` (`NALG`, `NNAM`), `CASH_ROUNDING` (`SZKR`, `PZKR`), `UNKNOWN_OPCODE`,
 `RECEIPT_FRAME_ALONE`; `CANCELLED`, `RECEIPT_NOT_CLOSED`, `PARTIAL_RECEIPT` (its start is not in
 the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
-`CASHIER_NOT_MAPPED`; and every refusal of the translator (`LINE_SUM`, `TAX_LETTERS_NOT_MAPPED`,
-`PAYMENT_FORM_NOT_MAPPED`, `CALC_ORDER`, `TAX_NOT_INCLUDED`, `TOTAL_MISMATCH`,
+`CASHIER_NOT_MAPPED`, `NO_SHIFT_SEEN` (a Z, above); and every refusal of the translator
+(`LINE_SUM`, `TAX_LETTERS_NOT_MAPPED`, `PAYMENT_FORM_NOT_MAPPED`, `CALC_ORDER` (an `NLPR` that
+does not order exactly the line's two taxes), `TAX_NOT_INCLUDED`, `TOTAL_MISMATCH`,
 `PAYMENT_MISMATCH`, `NO_PAYMENT`, `RECEIPT_ADJUSTMENT_NOT_MIRRORED`,
 `RECEIPT_DISCOUNT_BY_TAX_GROUP`, `UNHANDLED_FRAME`, `PARSE`, …) with the frame, its opcode and
 the field in `detail`.

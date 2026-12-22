@@ -35,7 +35,10 @@ use std::time::Duration;
 
 use maria304_driver::bridge::dto::{CanonicalCommand, CommandType};
 use maria304_driver::protocol::{Command, CompBuilder};
-use maria304_driver::session::canonical::{self, Envelope, Maps, Mirrored, Refusal, Translation};
+use maria304_driver::session::canonical::{
+    self, tax_key, Envelope, Maps, Mirrored, Refusal, RefusalReason, Translation,
+};
+use maria304_driver::session::receipt::{parse_receipt, TaxLetter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -165,6 +168,11 @@ pub struct State {
     /// one (`<key>:open`) and the operation goes under `<key>:2`.
     #[serde(default)]
     pub second_attempt: BTreeSet<String>,
+    /// TEST registers whose shift is open as far as the mirror's own operations say: the gateway
+    /// accepted an opening, a receipt or a service operation (or said the shift was already
+    /// open), and no Z since. A register not here: closed, or the mirror saw no opening yet.
+    #[serde(default)]
+    pub open_shifts: BTreeSet<String>,
     /// Unreadable spool lines already counted.
     #[serde(default)]
     pub unreadable_seen: u64,
@@ -218,7 +226,7 @@ pub struct Counts {
     pub unverified: u64,
     /// Not sent, by code.
     pub not_mirrored: BTreeMap<String, u64>,
-    /// Client frames of no fiscal meaning.
+    /// Client frames of no fiscal meaning, and zero receipts on a shift already open.
     pub ignored: u64,
     /// Spool lines that are not spool lines.
     pub unreadable: u64,
@@ -246,9 +254,11 @@ impl Counts {
 
 // ── What is sent, decided without the gateway ───────────────────────────
 
-/// An operation: not to be sent (why), or the request to send.
+/// An operation: not to be sent (why), nothing lost by not sending it (why), or the request to
+/// send.
 pub enum Plan {
     Skip { code: String, detail: String },
+    Ignore { code: String, detail: String },
     Send(Box<Mirrored>),
 }
 
@@ -259,12 +269,37 @@ fn skip(code: &str, detail: impl Into<String>) -> Plan {
     }
 }
 
-/// Where a refusal points — no content of the receipt.
+/// A zero receipt (`NULL`) on a shift the mirror has open: the cash-register program sends two
+/// after every Z, and only the first opens a shift.
+const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
+/// A Z with no opening before it that the mirror saw (the recording began mid-shift). The name
+/// `windows/webcheck-mirror` uses.
+const NO_SHIFT_SEEN: &str = "NO_SHIFT_SEEN";
+const NO_SHIFT_SEEN_DETAIL: &str =
+    "no opening of this shift, and no operation mirrored in it, was seen before the Z";
+
+/// Where a refusal points — no content of the receipt. Tax letters are not content: the key
+/// `--tax-map` lacks is named as the command line writes it.
 fn refusal_detail(refusal: &Refusal) -> String {
-    format!(
+    let place = format!(
         "frame {} ({}), field {}",
         refusal.frame_index, refusal.opcode, refusal.field
-    )
+    );
+    match &refusal.reason {
+        RefusalReason::TaxLettersNotMapped(key) => {
+            format!("{place}: {} is not in --tax-map", tax_key_text(key))
+        }
+        _ => place,
+    }
+}
+
+/// A tax key as `--tax-map` writes it: `-` for a line without tax letters.
+fn tax_key_text(key: &str) -> &str {
+    if key.is_empty() {
+        "-"
+    } else {
+        key
+    }
 }
 
 /// The key of an operation.
@@ -276,12 +311,14 @@ pub fn key_of(connection: &Connection, op: &Op) -> String {
 }
 
 /// What `op` becomes. `reference`: the gateway's reference of the receipt a return names.
+/// `shift_open`: the mirror has the register's shift open already.
 pub fn plan(
     config: &Config,
     register: Option<&str>,
     op: &Op,
     key: &str,
     reference: Option<&str>,
+    shift_open: bool,
 ) -> Plan {
     let Some(register) = register else {
         return skip("DEVICE_NOT_MAPPED", "the device is not in --device-map");
@@ -352,6 +389,10 @@ pub fn plan(
         (None, None) => return skip("NOTHING", "nothing to send"),
     };
     match translated {
+        Ok(mirrored) if mirrored.zero_receipt && shift_open => Plan::Ignore {
+            code: SHIFT_ALREADY_OPEN.to_owned(),
+            detail: "a zero receipt on a shift already open: not a second opening".to_owned(),
+        },
         Ok(mut mirrored) => {
             notes.append(&mut mirrored.notes);
             mirrored.notes = notes;
@@ -528,6 +569,7 @@ enum Verdict {
     Diverged,
     Unverified,
     NotMirrored(String),
+    Ignored,
 }
 
 /// How far the mirror is behind the tap, in complete spool lines (reads) not dealt with — the
@@ -940,11 +982,25 @@ impl<G: Gateway> Runner<'_, G> {
             _ => None,
         };
         let mut known = Vec::new();
-        let verdict = match plan(self.config, register, op, &key, reference.as_deref()) {
+        let shift_open = register.is_some_and(|register| state.open_shifts.contains(register));
+        let planned = plan(
+            self.config,
+            register,
+            op,
+            &key,
+            reference.as_deref(),
+            shift_open,
+        );
+        let verdict = match planned {
             Plan::Skip { code, detail } => {
                 record["code"] = json!(code);
                 record["detail"] = json!(detail);
                 Verdict::NotMirrored(code)
+            }
+            Plan::Ignore { code, detail } => {
+                record["code"] = json!(code);
+                record["detail"] = json!(detail);
+                Verdict::Ignored
             }
             Plan::Send(mirrored) => {
                 let register = register.expect("a plan to send has a register");
@@ -952,7 +1008,7 @@ impl<G: Gateway> Runner<'_, G> {
                 if self.heartbeat.is_some() {
                     known = known_values(self.config, op, &mirrored.command);
                 }
-                self.send_planned(
+                let verdict = self.send_planned(
                     &key,
                     register,
                     op,
@@ -960,7 +1016,9 @@ impl<G: Gateway> Runner<'_, G> {
                     shift_before,
                     state,
                     &mut record,
-                )?
+                )?;
+                note_shift(state, register, mirrored.command.command_type, &record);
+                verdict
             }
         };
         if record.get("actions").is_some() {
@@ -985,11 +1043,15 @@ impl<G: Gateway> Runner<'_, G> {
                 *counts.not_mirrored.entry(code).or_default() += 1;
                 "not_mirrored"
             }
+            Verdict::Ignored => {
+                counts.ignored += 1;
+                "ignored"
+            }
         };
         record["result"] = json!(result);
         self.beat(|h| {
             h.add(result, 1);
-            if result != counter::NOT_MIRRORED {
+            if result != counter::NOT_MIRRORED && result != counter::IGNORED {
                 h.add(counter::OPERATIONS_POSTED, 1);
             }
             if result == counter::DIVERGED {
@@ -1066,7 +1128,16 @@ impl<G: Gateway> Runner<'_, G> {
                 })
             }
             CommandType::ZReport => {
-                self.z_report(register, key, &command, &cashier, &shift_before, record)
+                let shift_seen = state.open_shifts.contains(register);
+                self.z_report(
+                    register,
+                    key,
+                    &command,
+                    &cashier,
+                    &shift_before,
+                    shift_seen,
+                    record,
+                )
             }
             CommandType::XReport => {
                 let reply = self.send(register, &command)?;
@@ -1113,7 +1184,10 @@ impl<G: Gateway> Runner<'_, G> {
     }
 
     /// A Z report: the gateway's X report first (the shift compared with the device's from the
-    /// recording), then the Z. A Z never opens a shift.
+    /// recording), then the Z. A Z never opens a shift. When the mirror saw no opening
+    /// (`shift_seen` false) and the gateway says it has no shift open either, the Z is not sent:
+    /// `NO_SHIFT_SEEN`, not a divergence.
+    #[allow(clippy::too_many_arguments)]
     fn z_report(
         &mut self,
         register: &str,
@@ -1121,10 +1195,17 @@ impl<G: Gateway> Runner<'_, G> {
         command: &Value,
         cashier: &str,
         shift_before: &ShiftSums,
+        shift_seen: bool,
         record: &mut Value,
     ) -> Result<Verdict, Stop> {
         let x = companion(register, cashier, &format!("{key}:x"), "ZREP");
         let x_reply = self.send(register, &x)?;
+        if !shift_seen && x_reply.body["error_code"] == json!("NO_OPEN_SHIFT") {
+            record["steps"] = json!([step_record(&x, &x_reply)]);
+            record["code"] = json!(NO_SHIFT_SEEN);
+            record["detail"] = json!(NO_SHIFT_SEEN_DETAIL);
+            return Ok(Verdict::NotMirrored(NO_SHIFT_SEEN.to_owned()));
+        }
         let (shift, equal) = shift_compare(shift_before, &x_reply);
         let mut steps = vec![step_record(&x, &x_reply)];
         record["shift"] = shift;
@@ -1330,6 +1411,29 @@ fn step_record(command: &Value, reply: &Reply) -> Value {
     record
 }
 
+/// Whether the register's shift is open after an operation of `command_type`, from the gateway's
+/// last answer in `record`. An X report changes nothing.
+fn note_shift(state: &mut State, register: &str, command_type: CommandType, record: &Value) {
+    if command_type == CommandType::XReport {
+        return;
+    }
+    let Some(last) = record["steps"].as_array().and_then(|steps| steps.last()) else {
+        return;
+    };
+    let open = match last["error_code"].as_str() {
+        Some("NO_OPEN_SHIFT") => false,
+        Some("SHIFT_ALREADY_OPEN") => true,
+        _ if last["ok"] == json!(true) => command_type != CommandType::ZReport,
+        // Any other refusal says nothing of the shift.
+        _ => return,
+    };
+    if open {
+        state.open_shifts.insert(register.to_owned());
+    } else {
+        state.open_shifts.remove(register);
+    }
+}
+
 fn remember(state: &mut State, register: &str, check: u64, reference: &str) {
     let list = state.checks.entry(register.to_owned()).or_default();
     list.retain(|(number, _)| *number != check);
@@ -1399,16 +1503,92 @@ pub struct Translated {
     pub lines: Vec<Value>,
     pub summary: BTreeMap<String, u64>,
     pub unreadable: u64,
+    pub vocabulary: Vocabulary,
+}
+
+/// One word of the recording the operator maps on the command line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Word {
+    /// Operations it stands in (an operation with it twice counts once).
+    pub operations: u64,
+    /// The command line maps it.
+    pub mapped: bool,
+}
+
+/// What the recording needs mapped: the words of the receipts and the commands on their own the
+/// device accepted, each as the command line writes it. The cashier NAMES are here, so this goes
+/// to `translate`'s output only — never to the journal or the heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Vocabulary {
+    /// `--cashier-map`: the names logged in on the device.
+    pub cashiers: BTreeMap<String, Word>,
+    /// `--tax-map`: the lines' tax letters in calculation order, `-` for none.
+    pub tax_keys: BTreeMap<String, Word>,
+    /// `--pay-map`: the device's payment forms.
+    pub payment_forms: BTreeMap<u8, Word>,
+}
+
+impl Vocabulary {
+    fn add(&mut self, op: &Op, config: &Config) {
+        fn count<K: Ord>(words: &mut BTreeMap<K, Word>, word: K, mapped: bool) {
+            let entry = words.entry(word).or_default();
+            entry.operations += 1;
+            entry.mapped = mapped;
+        }
+        let frames = match &op.kind {
+            OpKind::Receipt {
+                frames,
+                partial: false,
+                ..
+            } => Some(frames),
+            OpKind::Command { .. } => None,
+            _ => return,
+        };
+        if let Some(name) = &op.cashier {
+            let mapped = config.cashiers.contains_key(name);
+            count(&mut self.cashiers, name.clone(), mapped);
+        }
+        let Some(receipt) = frames.and_then(|frames| parse_receipt(frames).ok()) else {
+            return;
+        };
+        // A character that is no tax letter cannot be mapped (`UNKNOWN_TAX_LETTER`).
+        let keys: BTreeSet<String> = receipt
+            .lines
+            .iter()
+            .filter(|line| {
+                line.taxes
+                    .iter()
+                    .all(|tax| matches!(tax, TaxLetter::Group(_)))
+            })
+            .filter_map(|line| tax_key(line).ok())
+            .collect();
+        for key in keys {
+            let mapped = config.maps.tax.contains_key(&key);
+            count(&mut self.tax_keys, tax_key_text(&key).to_owned(), mapped);
+        }
+        let forms: BTreeSet<u8> = receipt
+            .close
+            .iter()
+            .flat_map(|close| close.payments.iter().map(|payment| payment.form))
+            .collect();
+        for form in forms {
+            let mapped = config.maps.payment.contains_key(&form);
+            count(&mut self.payment_forms, form, mapped);
+        }
+    }
 }
 
 /// What every operation of `files` would send, without a gateway. A return goes without a
-/// reference here: the gateway's number of the receipt it names is known only when running.
+/// reference here: the gateway's number of the receipt it names is known only when running. Which
+/// shift is open is taken from the recording: open after an opening, a receipt or a service
+/// operation that would be sent (`run` opens the shift for those itself), closed after a Z.
 pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, SpoolError> {
     let spool = spool::read(files)?;
     let mut out = Translated {
         unreadable: spool.unreadable,
         ..Translated::default()
     };
+    let mut open_shifts: BTreeSet<&str> = BTreeSet::new();
     for connection in &spool.connections {
         let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
         let register = connection
@@ -1426,12 +1606,36 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
                 "frame": op.frame,
                 "op": op_name(op),
             });
-            let bucket = match plan(config, register, op, &key, None) {
+            out.vocabulary.add(op, config);
+            let shift_open = register.is_some_and(|register| open_shifts.contains(register));
+            let mut planned = plan(config, register, op, &key, None, shift_open);
+            let sent = match &planned {
+                Plan::Send(mirrored) => Some(mirrored.command.command_type),
+                _ => None,
+            };
+            match (sent, register) {
+                (None | Some(CommandType::XReport), _) | (_, None) => {}
+                (Some(CommandType::ZReport), Some(register)) => {
+                    if !open_shifts.remove(register) {
+                        planned = skip(NO_SHIFT_SEEN, NO_SHIFT_SEEN_DETAIL);
+                    }
+                }
+                (Some(_), Some(register)) => {
+                    open_shifts.insert(register);
+                }
+            }
+            let bucket = match planned {
                 Plan::Skip { code, detail } => {
                     line["outcome"] = json!("not_mirrored");
                     line["code"] = json!(code);
                     line["detail"] = json!(detail);
                     format!("not_mirrored:{code}")
+                }
+                Plan::Ignore { code, detail } => {
+                    line["outcome"] = json!("ignored");
+                    line["code"] = json!(code);
+                    line["detail"] = json!(detail);
+                    format!("ignored:{code}")
                 }
                 Plan::Send(mirrored) => {
                     line["outcome"] = json!("mirror");

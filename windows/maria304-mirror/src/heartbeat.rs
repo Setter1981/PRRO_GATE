@@ -104,7 +104,7 @@ pub mod counter {
     pub const DIVERGED: &str = "diverged";
     pub const UNVERIFIED: &str = "unverified";
     pub const NOT_MIRRORED: &str = "not_mirrored";
-    /// Client frames of no fiscal meaning.
+    /// Client frames of no fiscal meaning, and zero receipts on a shift already open.
     pub const IGNORED: &str = "ignored";
     /// Complete spool lines that are not valid spool lines.
     pub const UNREADABLE_LINES: &str = "unreadable_lines";
