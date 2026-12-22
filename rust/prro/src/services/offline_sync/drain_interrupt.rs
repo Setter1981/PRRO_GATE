@@ -65,6 +65,12 @@
 //!   drain's back-off is NOT cleared: the supervisor's return-online probe tick leaves a register
 //!   alone while its scheduled drain is not due (review round R3), so a half-open link cycles at
 //!   the drain back-off's pace and the register sells offline between the cycles;
+//! * the same tick, when the drain reports that it looked before its first send and may send nothing
+//!   (`DrainSummary::nothing_may_be_sent`: the tax service's tip could not be read while a lost code
+//!   request is outstanding, or the undelivered tail must be re-chained and could not be) — cause
+//!   [`Cause::NothingMayBeSent`], the same locks, the same back-off. No document's call was started,
+//!   so there is no hold: the node is `GOING_ONLINE` (I5) and the session usually still `OPEN` (I1),
+//!   which stays as it is; a sale made meanwhile joins the tail;
 //! * the supervisor's held-probe tick, when the resolver's pass reports that the `lastChk` of a
 //!   resting hold could not be asked (`HeldResolution::last_chk_not_asked`) — cause
 //!   [`Cause::HeldLastChkUnreachable`], under the register's write lease.
@@ -123,6 +129,9 @@ pub enum Cause {
     LastChkUnreachable,
     /// The resolver's `lastChk` over a resting drain hold could not be asked.
     HeldLastChkUnreachable,
+    /// The drain looked before its first send and may send nothing (the Warning
+    /// `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` / `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row says why).
+    NothingMayBeSent,
 }
 
 impl Cause {
@@ -131,6 +140,7 @@ impl Cause {
         match self {
             Self::LastChkUnreachable => "lastchk_unreachable",
             Self::HeldLastChkUnreachable => "held_lastchk_unreachable",
+            Self::NothingMayBeSent => "nothing_may_be_sent",
         }
     }
 }

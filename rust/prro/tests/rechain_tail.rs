@@ -27,7 +27,7 @@ use prro::crypto::session::SigningSession;
 use prro::db::invariant_scan::{assert_clean, scan, Violation};
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
-use prro::runtime::supervisor::drain_tick_for_testing;
+use prro::runtime::supervisor::{drain_tick_for_testing, probe_tick_for_testing};
 use prro::services::offline_sync::offline_code_replenish::{
     outstanding_ambiguity, Ambiguity, OfflineCodeReplenishService, RequestedBy,
 };
@@ -43,6 +43,7 @@ use sqlx::{Row, SqlitePool};
 const CLEARED: &str = "OFFLINE_CODES_REQUEST_CLEARED";
 const SKIPPED: &str = "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED";
 const TIP_NOT_READ: &str = "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ";
+const INTERRUPTED: &str = "OFFLINE_DRAIN_INTERRUPTED";
 const DEFERRED: &str = "TIP_GUARD_DEFERRED_OWN_REQUEST";
 const STALE: &str = "TIP_GUARD_STALE_LEDGER";
 const SERVICE_IN: &str = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":90000,"return_kopecks":0}}"#;
@@ -1169,11 +1170,59 @@ async fn case_4_an_unexplained_tip_is_never_rechained_onto() {
     drains_as_before(Tip::Unexplained).await;
 }
 
+/// The supervisor's return-online probe pass (its real `probe_tick`).
+async fn supervisor_probe(g: &Gateway) {
+    probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+}
+
+/// `minutes` go by for the register's drain back-off, then the return-online probe.
+async fn probe_after(g: &Gateway, minutes: u64) {
+    g.app
+        .advance_drain_backoff_for_testing(FN, Duration::from_secs(60 * minutes))
+        .await;
+    supervisor_probe(g).await;
+}
+
+/// The drain looked and might send nothing, `times` times by now: no document's call was even
+/// prepared, the undelivered documents are `expected`, the lost request still waits; the register is
+/// back to selling offline in its one session; each time one Warning `why` row and, after it, one
+/// interrupt row with no held document.
+async fn assert_sells_offline(g: &Gateway, why: &str, expected: &[Doc], times: usize) {
+    let pool = g.app.db();
+    let calls: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delivery_reservation dr \
+         JOIN fiscal_documents fd USING (document_id) WHERE fd.state = 'OFFLINE_LOCAL_ACK'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(calls, 0, "no document's call was even prepared");
+    assert_eq!(tail(pool).await, expected, "the tail as it was");
+    assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
+    assert_eq!(node_mode(pool).await, "OFFLINE", "sells offline");
+    assert_eq!(session_states(pool).await, ["OPEN"], "the same session");
+    assert_eq!(audit_rows(pool, why).await.len(), times, "one {why} each");
+    assert_eq!(severity_of(pool, why).await, "WARNING");
+    let interrupted = audit_rows(pool, INTERRUPTED).await;
+    assert_eq!(interrupted.len(), times, "{interrupted:?}");
+    for (entity, row) in &interrupted {
+        assert_eq!(entity, FN);
+        assert_eq!(row["cause"], "nothing_may_be_sent");
+        assert_eq!(row["mode_from"], "GOING_ONLINE");
+        assert_eq!(row["session_from"], "OPEN");
+        assert!(row["held_reservation_id"].is_null());
+        assert!(row["held_document_id"].is_null());
+    }
+    assert_clean(pool).await;
+}
+
 /// Case 5: the question gets no answer, or one whose content cannot be read — nothing is sent (the
-/// first document's bytes leaving would make the tail un-re-chainable for good): no document's call
-/// started, the session `OPEN`, the register `GOING_ONLINE`, one Warning row over two ticks. The
-/// next tick that is answered goes on: re-chained when the tip is the request, as it is when the tip
-/// is what the tail chains from.
+/// first document's bytes leaving would make the tail un-re-chainable for good), and the register
+/// that delivers nothing goes on SELLING OFFLINE: a sale made meanwhile joins the tail. Neither the
+/// drain nor the return-online probe asks again before the drain's back-off passes (a minute, then
+/// two); the Warning row is written again only by the next failed drain. Answered, the whole tail
+/// with that sale is delivered in one run: re-chained when the tip is the request, as it is when the
+/// tip is what the tail chains from.
 #[tokio::test]
 async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
     type Answers = fn(&Gateway, bool);
@@ -1190,31 +1239,38 @@ async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
         let onto = hex_of(&ambiguity.request_sha256);
         let sends = g.tax.sends();
         broken(&g, true);
-        for _ in 0..2 {
-            supervisor_drain(&g).await;
-        }
-        assert_eq!(g.tax.sends(), sends, "{tip:?}: nothing sent");
-        assert_eq!(tail(pool).await, before, "{tip:?}: nothing changed");
-        let calls: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM delivery_reservation dr \
-             JOIN fiscal_documents fd USING (document_id) WHERE fd.state = 'OFFLINE_LOCAL_ACK'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(calls, 0, "{tip:?}: no document's call was even prepared");
-        assert_eq!(session_states(pool).await, ["OPEN"], "{tip:?}");
-        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{tip:?}");
+        supervisor_drain(&g).await;
+        // A sale goes on, offline, in the same session: the tail's next link.
+        issue(&g, CASHIER_B, "SELL", "off-wait", CASH_SALE).await;
+        let printed = before.last().unwrap().own.clone();
+        let before = tail(pool).await;
+        assert_eq!(before.len(), 5, "{tip:?}: the sale joined the tail");
+        assert_eq!(before[4].previous, printed);
+        assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
         let rows = audit_rows(pool, TIP_NOT_READ).await;
-        assert_eq!(rows.len(), 1, "{tip:?}: not repeated: {rows:?}");
         assert_eq!(rows[0].0, FN);
         assert_eq!(rows[0].1["request_sha256"], onto);
         assert!(!rows[0].1["reason"].as_str().unwrap().is_empty());
-        assert_eq!(severity_of(pool, TIP_NOT_READ).await, "WARNING");
-        assert!(outstanding_ambiguity(pool, FN).await.unwrap().is_some());
-        assert_clean(pool).await;
 
+        // Before the back-off passes nobody asks and nothing moves.
+        let asked = g.tax.last_chks();
+        supervisor_probe(&g).await;
+        supervisor_drain(&g).await;
+        assert_eq!(g.tax.last_chks(), asked, "{tip:?}: not due");
+        assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
+
+        // A minute later the probe brings it back, the drain asks again and gets no answer again.
+        probe_after(&g, 1).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{tip:?}");
+        supervisor_drain(&g).await;
+        assert_sells_offline(&g, TIP_NOT_READ, &before, 2).await;
+
+        // The tax service answers. The next window is two minutes.
         broken(&g, false);
+        probe_after(&g, 1).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{tip:?}: not due yet");
+        assert_eq!(g.tax.sends(), sends, "{tip:?}: nothing sent all along");
+        probe_after(&g, 1).await;
         supervisor_drain(&g).await;
         match tip {
             Tip::TheLostRequest => assert_healed(&g, &before, &onto).await,
@@ -1229,6 +1285,52 @@ async fn case_5_no_answer_sends_nothing_until_the_tip_is_read() {
             }
         }
     }
+}
+
+/// The offline limits are judged while the register waits as for any offline work: past the 36 hours
+/// of its session, and with no offline codes left, a sale is refused by name and mints nothing.
+#[tokio::test]
+async fn the_offline_limits_hold_while_the_tip_cannot_be_read() {
+    let (g, _, _, before) = ready_to_drain(Tip::TheLostRequest).await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(true);
+    supervisor_drain(&g).await;
+    assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
+
+    let opened_at: String = sqlx::query_scalar("SELECT opened_at FROM offline_sessions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let opened = |at: String| format!("UPDATE offline_sessions SET opened_at = '{at}'");
+    let long_ago = (chrono::Utc::now() - chrono::Duration::hours(37)).to_rfc3339();
+    execute(pool, &opened(long_ago)).await;
+    let refused = drive(&g, CASHIER_B, "SELL", "off-37h", CASH_SALE).await;
+    assert_eq!(
+        refused.code, "OFFLINE_SESSION_LIMIT_EXCEEDED",
+        "{refused:?}"
+    );
+    execute(pool, &opened(opened_at)).await;
+
+    execute(pool, "DELETE FROM offline_codes WHERE consumed_at IS NULL").await;
+    let refused = drive(&g, CASHIER_B, "SELL", "off-no-codes", CASH_SALE).await;
+    assert_eq!(refused.code, "OFFLINE_CODE_RESERVE_HELD", "{refused:?}");
+    assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
+}
+
+/// An explicit drain (the operator's — handed no keys) does not look and never reports "nothing may
+/// be sent": it sends as it always did, and nothing interrupts it.
+#[tokio::test]
+async fn an_explicit_drain_does_not_look_and_is_not_interrupted() {
+    let (g, ..) = ready_to_drain(Tip::WhatTheTailChainsFrom).await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(true);
+    let sends = g.tax.sends();
+    let summary = drain_tick(&g).await.expect("the explicit drain");
+    assert!(!summary.nothing_may_be_sent());
+    assert_eq!(g.tax.sends(), sends + 1, "the first document went");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(audit_rows(pool, TIP_NOT_READ).await, []);
+    assert_eq!(audit_rows(pool, INTERRUPTED).await, []);
 }
 
 /// Case 6: the tax service says it holds no check of the register — the drain is as it was.
@@ -1442,32 +1544,41 @@ async fn without_a_lost_request_nothing_more_is_asked() {
 }
 
 /// The tail must be re-chained and a cashier's key is not there: nothing is sent (the bytes would
-/// leave and could never be re-chained), one Warning row over any number of ticks, the register
-/// stays `GOING_ONLINE`; the key back, the next tick re-chains and delivers.
+/// leave and could never be re-chained), one Warning row per failed drain, and the register goes on
+/// selling offline. The cashier whose key is gone (B) has closed the shift offline; the sales go on
+/// in A's shift, opened after it. The key back, the next due drain re-chains and delivers the whole
+/// tail — the documents of both shifts, the sale made meanwhile too.
 #[tokio::test]
 async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
-    let (mut g, keys, ambiguity, before) = ready_to_drain(Tip::TheLostRequest).await;
-    *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
-    load_keys(&mut g, &keys, Seam::Closed).await;
+    let (mut g, keys) = recorded_gateway(Seam::Open).await;
     let pool = g.app.db().clone();
+    let ambiguity = tail_of_four(&g).await;
+    issue(&g, CASHIER_B, "Z_REPORT", "off-z", NO_GOODS).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "off-open", NO_GOODS).await;
+    issue(&g, CASHIER_A, "SELL", "off-second", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.process_code_request();
+    *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
+    load_keys(&mut g, &keys, Seam::Open).await;
+    let before = tail(&pool).await;
     let sends = g.tax.sends();
-    for _ in 0..3 {
-        supervisor_drain(&g).await;
-    }
-    assert_eq!(g.tax.sends(), sends, "nothing sent");
-    assert_eq!(tail(&pool).await, before, "nothing changed");
-    assert_eq!(node_mode(&pool).await, "GOING_ONLINE");
+
+    supervisor_drain(&g).await;
+    issue(&g, CASHIER_A, "SELL", "off-wait", CASH_SALE).await;
+    let printed = before.last().unwrap().own.clone();
+    let before = tail(&pool).await;
+    assert_eq!(before.len(), 8, "the sale joined the tail");
+    assert_eq!(before[7].previous, printed);
+    supervisor_drain(&g).await;
+    assert_sells_offline(&g, SKIPPED, &before, 1).await;
     let rows = audit_rows(&pool, SKIPPED).await;
-    assert_eq!(rows.len(), 1, "not repeated: {rows:?}");
     assert_eq!(rows[0].1["code"], "SIGNER_UNAVAILABLE");
     assert_eq!(rows[0].1["cause"], "codes_request_confirmed_late");
-    assert!(outstanding_ambiguity(&pool, FN).await.unwrap().is_some());
-    assert_clean(&pool).await;
 
     *keys.missing.lock().unwrap() = None;
-    load_keys(&mut g, &keys, Seam::Closed).await;
+    load_keys(&mut g, &keys, Seam::Open).await;
+    probe_after(&g, 1).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent all along");
     supervisor_drain(&g).await;
-    assert_eq!(node_mode(&pool).await, "ONLINE");
-    assert_audit_row(&pool, &before, &hex_of(&ambiguity.request_sha256)).await;
-    assert_clean(&pool).await;
+    assert_healed(&g, &before, &hex_of(&ambiguity.request_sha256)).await;
 }

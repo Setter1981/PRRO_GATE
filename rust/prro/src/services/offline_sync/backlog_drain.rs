@@ -145,11 +145,14 @@
 //! ([`look_before_the_first_send`]). It re-chains only onto a tip it can explain: every other
 //! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
 //! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
-//! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason, the register stays
-//! `GOING_ONLINE`, the next tick tries again. With no answer to the question nothing is sent either
-//! (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): the first document's bytes leaving is the one thing that
-//! would make the tail un-re-chainable for good. An explicit [`drain`] is handed no keys and does
-//! not look.
+//! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason. With no answer to the
+//! question nothing is sent either (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): the first document's bytes
+//! leaving is the one thing that would make the tail un-re-chainable for good. Either way the drain
+//! REPORTS it ([`DrainSummary::nothing_may_be_sent`]) and decides nothing about the register's mode:
+//! the supervisor interrupts the drain (`drain_interrupt`), so the register sells offline — a sale
+//! made meanwhile joins the tail — until the drain is due again (its back-off, as after a hold) and
+//! the return-online probe brings it back. An explicit [`drain`] is handed no keys, does not look and
+//! never reports it.
 
 use crate::app::BootError;
 use crate::db::models::enums::{DocState, NodeMode, OfflineSessionState, Severity, ShiftState};
@@ -258,6 +261,9 @@ pub struct DrainSummary {
     /// head could not be asked (a transport-level no-answer). Reported only: the drain decides
     /// nothing about the register's mode; the supervisor's scheduled tick reads it.
     held_because_lastchk_not_asked: bool,
+    /// The look before the first send ended in "nothing may be sent" (module docs, "The drain looks
+    /// before it sends"). Reported only, like the field above.
+    nothing_may_be_sent: bool,
 }
 
 impl DrainSummary {
@@ -276,7 +282,25 @@ impl DrainSummary {
             per_doc_failures: Vec::new(),
             finalized: false,
             held_because_lastchk_not_asked: false,
+            nothing_may_be_sent: false,
         }
+    }
+
+    /// The tick in which the look before the first send ended in "nothing may be sent": no document
+    /// was touched.
+    fn of_nothing_may_be_sent(fiscal_number: String) -> Self {
+        Self {
+            nothing_may_be_sent: true,
+            ..Self::new(fiscal_number, 0)
+        }
+    }
+
+    /// The drain looked before its first send and may send nothing: the tax service's tip could not
+    /// be read, or the undelivered tail must be re-chained and could not be (the Warning row written
+    /// with it says which). Only a drain handed the register's keys looks — the supervisor's; its
+    /// tick interrupts the drain on this report (`drain_interrupt`), the drain itself does not.
+    pub fn nothing_may_be_sent(&self) -> bool {
+        self.nothing_may_be_sent
     }
 
     /// bd `PRRO_GATE-e69` step 3 — record that the tick was held because the head's `lastChk`
@@ -935,7 +959,7 @@ enum Look {
 ///   transaction (`rechain::rechain_tail`), and the drain goes on;
 /// - no answer, or a check whose content cannot be read → NOTHING is sent in this tick: whether the
 ///   tail must be re-chained is not known, and once the first document's bytes have left it never can
-///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next tick asks again;
+///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
 /// - anything else — a tip we cannot explain, no check at all → as it is.
 async fn look_before_the_first_send(
     pool: &SqlitePool,
@@ -1370,7 +1394,9 @@ async fn drain_recording<'a>(
                 .await
                 .map_err(BootError::Database)?,
                 Look::NothingMayBeSent => {
-                    return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+                    return Ok(DrainSummary::of_nothing_may_be_sent(
+                        fiscal_number.to_string(),
+                    ));
                 }
             }
         }

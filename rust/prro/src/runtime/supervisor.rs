@@ -1577,6 +1577,12 @@ async fn drain_tick(
                         interrupt_after_tick(app, fn_id, DrainInterruptCause::LastChkUnreachable)
                             .await;
                     }
+                    // The drain looked before its first send and may send nothing: a register that
+                    // delivers nothing must not refuse sales — back to selling offline too.
+                    if summary.nothing_may_be_sent() {
+                        interrupt_after_tick(app, fn_id, DrainInterruptCause::NothingMayBeSent)
+                            .await;
+                    }
                 }
             }
             Err(e) => {
@@ -1602,8 +1608,9 @@ async fn interrupt_after_tick(app: &App, fn_id: &str, cause: DrainInterruptCause
             tracing::warn!(
                 target: "prro::runtime::supervisor",
                 fiscal_number = fn_id,
+                cause = cause.as_str(),
                 ?interrupted,
-                "drain interrupted: the tax service cannot be asked; the register sells offline"
+                "drain interrupted; the register sells offline"
             );
         }
         Ok(Err(refused)) => {

@@ -210,10 +210,13 @@ until the link is back, the service's loops interrupt the drain: the register go
 its offline session to `OPEN` again (a WARNING `OFFLINE_DRAIN_INTERRUPTED` row: the cause, the mode
 it came from, the held document if any) and the cashier SELLS OFFLINE as before the link came back —
 in the same offline session, the receipts numbered and chained after the last one issued, the 36-hour
-limit counted from the session's own start and the offline codes as always. Two causes:
+limit counted from the session's own start and the offline codes as always. Three causes:
 `lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
 document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
-service's question about it gets no answer. What the cashier sees: sales accepted offline. What
+service's question about it gets no answer; `nothing_may_be_sent` — a code request's answer was lost
+and the drain, before its first send, may send nothing (the WARNING row before it says why:
+`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` or `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, §6e; no document
+held). What the cashier sees: sales accepted offline. What
 support sees: the status page's attention `DELIVERY_HELD_SELLING_OFFLINE` while a document is held
 (the register sells, one document waits for the tax service), `OFFLINE` mode, the interrupt's row.
 While a document is held the return-online probe leaves the register alone and `prro admin go-online`
@@ -306,12 +309,12 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_PARTIAL` | Info | Some docs held; finalize NotEligible per `DocsHeldAtSent`/`DocsHeldAtKvt1`/`DocsErRedriveQueued` reason |
 | `OFFLINE_DRAIN_KVT2_ADVANCED` | Info | Per-doc Envelope 1a/1b/1a-replay advance (Sent/Kvt1 → Kvt2) |
 | `STAGE_FINALIZE_ACK` | Info | Per-doc Envelope 2 (Kvt2 → Ack terminal) |
-| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain: the register back to `OFFLINE`, the session `DRAINING → OPEN` (§3.5) |
+| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain, or the drain may send nothing yet (`cause` `nothing_may_be_sent`): the register back to `OFFLINE`, where it sells; a `DRAINING` session back to `OPEN` (§3.5) |
 | `OFFLINE_DRAIN_INTERRUPT_ENDED` | Info | The tax service answers (or an operator acts, or boot): the classic stop restored over the held document (§3.5) |
 | `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
 | `OFFLINE_TAIL_RECHAINED` | Warning | The undelivered offline documents were put onto the tax service's real chain tip and signed again before the first of them was sent (§6e). `documents` lists each with the hash PRINTED on the customer's paper (`printed_sha256`) and the one it was delivered with (`new_sha256`): this row is the only place the printed hash is kept — never delete it. No action |
-| `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register stays `GOING_ONLINE` and every next drain tick tries again (§6e) |
-| `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register stays `GOING_ONLINE` — it refuses sales meanwhile — and every next drain tick asks again (§6e) |
+| `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register goes back to selling offline and the next due drain tries again (§6e) |
+| `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
 
 ---
@@ -820,13 +823,15 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
     the paper, and a reprint shows the new one — the printed one is in that journal row;
   - no answer, or an answer whose content cannot be read → nothing is sent in this tick
     (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): once a document's bytes have left it can never be put
-    onto another tip. The next tick asks again; until it is answered the register stays
-    `GOING_ONLINE` and refuses sales;
+    onto another tip. The register goes back to selling offline (`OFFLINE_DRAIN_INTERRUPTED`,
+    `cause` `nothing_may_be_sent`, §3.5): a sale made meanwhile joins the same documents. The
+    drain asks again when its back-off passes (§5) and the return-online probe has brought the
+    register back; answered, all of them are delivered in one run;
   - anything else → nothing is re-chained, the documents go as they are;
   - the request is the latest check but the documents may not be signed again → nothing is sent
-    (`OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`), the register stays `GOING_ONLINE`. `code`
-    `SIGNER_UNAVAILABLE`: load the key of the cashier the row names the document of — the next tick
-    goes on by itself; `INPUTS_DIFFER`: the register's tax number was changed since the documents
+    (`OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`), the register sells offline the same way. `code`
+    `SIGNER_UNAVAILABLE`: load the key of the cashier the row names the document of — the next due
+    drain goes on by itself; `INPUTS_DIFFER`: the register's tax number was changed since the documents
     were issued — put it back; `BYTES_HAVE_LEFT` / `UNEXPECTED_DOCUMENT` / `DELIVERY_UNRESOLVED`:
     a document of the tail was already sent once or is held — support;
 - a restart before that drain: the tip guard finds the tax service's latest check to be this very

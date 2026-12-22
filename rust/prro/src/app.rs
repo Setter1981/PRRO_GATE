@@ -1117,7 +1117,8 @@ impl App {
     ///    `ScheduledDrainOutcome::SkippedBackoff { next_eligible }`
     ///    без invoking drain (saves DPS wire-call + log noise).
     /// 2. Post-call: inspect [`DrainSummary`] для Hold-class outcomes
-    ///    (held_at_kvt1 + held_at_sent + er_redrive_queued > 0) — if
+    ///    (held_at_kvt1 + held_at_sent + er_redrive_queued > 0, or the
+    ///    drain looked and may send nothing) — if
     ///    yes, transition backoff state via `backoff::on_hold` (counter
     ///    increment + push next_eligible).  Else (Acked / drain
     ///    advance / no-op) → `backoff::on_advance` (reset counter +
@@ -1190,7 +1191,9 @@ impl App {
         // Post-call backoff state update based on summary shape.
         let any_hold = summary.held_at_kvt1() > 0
             || summary.held_at_sent() > 0
-            || summary.er_redrive_queued() > 0;
+            || summary.er_redrive_queued() > 0
+            // Looked before the first send and may send nothing: a failed tick too.
+            || summary.nothing_may_be_sent();
         {
             let now_post = Instant::now();
             let mut map = self.inner.backoff_state.lock().await;
@@ -1271,7 +1274,7 @@ impl App {
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
         match cause {
-            Cause::LastChkUnreachable => {
+            Cause::LastChkUnreachable | Cause::NothingMayBeSent => {
                 let _recon = self.inner.reconcile_mutex.lock().await;
                 let _gate = self.acquire_fn_gate(fiscal_number).await;
                 drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
