@@ -156,7 +156,8 @@ pub mod kind {
 
 /// `not_mirrored` codes that mean "the call does not look like what WebCheck accepts" — for a
 /// call WebCheck DID accept, the translator has a gap (README, "What is not translated").
-pub const TRANSLATION_GAP_CODES: [&str; 11] = [
+/// Through the server variant every one of them is reported as `SERVER_FORMAT_UNKNOWN`.
+pub const TRANSLATION_GAP_CODES: [&str; 12] = [
     "BAD_NUMBER",
     "BAD_LINE",
     "BAD_PAYMENT",
@@ -168,6 +169,7 @@ pub const TRANSLATION_GAP_CODES: [&str; 11] = [
     "MISSING_OPERATOR",
     "NO_ARGUMENT",
     "NO_AMOUNT",
+    "SERVER_FORMAT_UNKNOWN",
 ];
 
 /// The counters this component writes. Every counter counts since `started_at`, except
@@ -188,8 +190,8 @@ pub mod counter {
     pub const DIVERGED_BY_VERB: &str = "diverged_verb.";
     /// How many distinct names one family by code (`not_mirrored.`, `diverged.`) holds; a further
     /// code — or one that is not a safe name — is counted as `<family>other`. With the fixed
-    /// counters (at most 20), two code families (10 + `other` + `no_code` each) and the verbs
-    /// (8 + `other`), a heartbeat has at most 53 counters: the gateway forwards the first 64.
+    /// counters (at most 23), two code families (10 + `other` + `no_code` each) and the verbs
+    /// (8 + `other`), a heartbeat has at most 56 counters: the gateway forwards the first 64.
     pub const BY_CODE_KEPT: usize = 10;
     /// The same for `diverged_verb.` (WebCheck has six fiscal calls).
     pub const BY_VERB_KEPT: usize = 8;
@@ -199,6 +201,12 @@ pub mod counter {
     pub const NO_CODE: &str = "no_code";
     /// Recorded calls that make no fiscal document.
     pub const IGNORED: &str = "ignored";
+    /// Recorded calls 1C made through WebCheck's SERVER variant (its COM class or its add-in),
+    /// whatever became of them. Absent until the first: the register does not use that entrance.
+    pub const SERVER_CALLS: &str = "server_calls";
+    /// Of those, the `not_mirrored` ones. A counter of its own because `not_mirrored.<CODE>`
+    /// keeps the first [`BY_CODE_KEPT`] codes for good, and a new one may come too late.
+    pub const SERVER_NOT_MIRRORED: &str = "server_not_mirrored";
     /// Complete spool lines that are not valid spool lines.
     pub const UNREADABLE_LINES: &str = "unreadable_lines";
     /// Every POST to the gateway, repeats included.
