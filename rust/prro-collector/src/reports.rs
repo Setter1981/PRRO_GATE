@@ -814,6 +814,30 @@ pub fn duration_words(secs: i64) -> String {
     }
 }
 
+/// How long a stage of an outage took: `42 с`, `3 хв 12 с`; from an hour on as
+/// [`duration_words`].
+pub fn stage_words(secs: i64) -> String {
+    let secs = secs.max(0);
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s} с"),
+        (m, _) if m >= 60 => duration_words(secs),
+        (m, 0) => format!("{m} хв"),
+        (m, s) => format!("{m} хв {s} с"),
+    }
+}
+
+/// An offline session's state in words: how it ended, or what it is doing now.
+pub fn offline_session_words(state: &str) -> &str {
+    match state {
+        "CLOSED" => "усі документи передано",
+        "ABORTED" => "скасовано",
+        "OPENING" | "OPEN" => "ще офлайн",
+        "DRAINING" => "передаються документи",
+        "" => "—",
+        other => other,
+    }
+}
+
 /// `part` of `total` as a whole percentage (`<1%` for a small non-zero share).
 pub fn percent(part: u64, total: u64) -> String {
     if total == 0 {

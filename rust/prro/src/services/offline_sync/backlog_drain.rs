@@ -3271,7 +3271,7 @@ fn session_end_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId
 /// Deterministic synthetic `request_id` for the session-END inbox row
 /// (`sha256(session_end_idempotency_key)[..16]`, idempotent per offline
 /// session), so a re-drive re-fetches the same row.
-fn session_end_request_id(
+pub(crate) fn session_end_request_id(
     fiscal_number: &str,
     session_id: OfflineSessionId,
 ) -> crate::db::models::ids::RequestId {

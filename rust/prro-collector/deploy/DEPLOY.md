@@ -143,6 +143,13 @@ Going back to an older binary after a migration has run: it refuses the newer da
   repeat (the same number, a period that is not later) is still dropped. An installation
   whose last period end is not known (NULL) is treated as before until its next accepted
   report.
+- `0012_offline_sessions` — `offline_sessions`: one row per (installation, register, offline
+  session) with the moments of its stages — opened, link lost, link detected, backlog delivery
+  started and finished, back online, ended — the documents by type and state, how many times the
+  delivery was interrupted, whether a document was held. Each report completes the row; a moment
+  a report does not carry never erases a known one, and a late report only fills in what is not
+  known. NULL — not known. Shown on the PC's page («Офлайн-сесії»), exported whole, kept for
+  `[retention] events_days` after its last report. Additive; empty until a gateway sends them.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go

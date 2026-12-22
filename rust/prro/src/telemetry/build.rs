@@ -173,6 +173,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .collect();
     let mut registers = Vec::new();
     let mut offline_codes = Vec::new();
+    let mut offline_sessions = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
         let node: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT mode, shift_state, current_month_offline_seconds FROM node_state \
@@ -311,6 +312,17 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             address: address.as_deref().and_then(header_text),
             detached_shifts: (detached > 0).then(|| u64::try_from(detached).unwrap_or(u64::MAX)),
         });
+        // Its offline sessions with the moments of their stages (read only).
+        offline_sessions.extend(
+            super::offline_sessions::for_register(
+                pool,
+                fiscal_number,
+                u32::try_from(n + 1).unwrap_or(u32::MAX),
+                &period_from,
+                i.now,
+            )
+            .await?,
+        );
     }
 
     // Counters for the period: the documents that reached a final state in it (a final
@@ -620,6 +632,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         cases,
         cases_dropped,
         user_reports,
+        offline_sessions,
     };
     let json = serde_json::to_vec_pretty(&report)?;
     Ok(Built {

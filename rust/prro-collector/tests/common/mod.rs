@@ -426,6 +426,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
         cases: None,
         cases_dropped: 0,
         user_reports: vec![],
+        // A gateway from before the offline sessions.
+        offline_sessions: vec![],
     }
 }
 

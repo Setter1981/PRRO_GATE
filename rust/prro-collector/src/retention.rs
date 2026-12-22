@@ -63,6 +63,10 @@ pub async fn run(st: &AppState) -> anyhow::Result<u64> {
             "DELETE FROM midnight_snapshots WHERE night < ?",
             day(now - Duration::days(r.events_days)),
         ),
+        (
+            "DELETE FROM offline_sessions WHERE updated_at < ?",
+            before(r.events_days),
+        ),
     ] {
         removed += sqlx::query(sql)
             .bind(cutoff)

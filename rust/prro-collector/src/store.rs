@@ -4,7 +4,7 @@
 //! caller's transaction, under the write lock.
 
 use chrono::{DateTime, Timelike, Utc};
-use prro_telemetry_contract::{Pulse, PulseEvent, Report};
+use prro_telemetry_contract::{OfflineSessionTiming, Pulse, PulseEvent, Report};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::alerts;
@@ -555,6 +555,9 @@ pub async fn apply_arrived_report(
         .execute(&mut *conn)
         .await?;
     }
+    for o in r.offline_sessions.iter().take(1000) {
+        offline_session_seen(conn, r, o, latest, &now_s).await?;
+    }
     for (kind, list) in [
         ("refusal", &r.counters.refusals),
         ("tax_service", &r.counters.tax_service_errors),
@@ -779,6 +782,106 @@ pub async fn apply_arrived_report(
         .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+/// One offline session of a report onto its row (schema 12). A newer report's values replace the
+/// row's, and one it does not carry leaves what is known; a report older than the one the row was
+/// last taken from (it came late) only fills in what is not known. The counts and "held" of a
+/// session only grow.
+async fn offline_session_seen(
+    conn: &mut SqliteConnection,
+    r: &Report,
+    o: &OfflineSessionTiming,
+    latest: bool,
+    now_s: &str,
+) -> sqlx::Result<()> {
+    let id = r.install_id.as_str();
+    let key = report_register_key(r, o.register_ordinal);
+    let session = truncate(&o.session, 64);
+    let reported_at = truncate(&r.sent_at, 64);
+    let row_from: Option<String> = sqlx::query_scalar(
+        "SELECT reported_at FROM offline_sessions \
+         WHERE install_id = ? AND register_key = ? AND session = ?",
+    )
+    .bind(id)
+    .bind(&key)
+    .bind(session)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let newer = latest || row_from.is_none_or(|at| at.as_str() <= reported_at);
+    // What a report may not carry: the reported value first or the known one first.
+    let set = [
+        "opened_at",
+        "ended_at",
+        "ended_as",
+        "link_lost_at",
+        "went_offline_by",
+        "last_failed_probe_at",
+        "probes_failed",
+        "link_detected_at",
+        "returned_by",
+        "operator_go_online_at",
+        "drain_started_at",
+        "drain_finished_at",
+        "node_online_at",
+        "documents_json",
+    ]
+    .map(|col| {
+        if newer {
+            format!("{col} = COALESCE(excluded.{col}, offline_sessions.{col})")
+        } else {
+            format!("{col} = COALESCE(offline_sessions.{col}, excluded.{col})")
+        }
+    })
+    .join(", ");
+    let whole = if newer {
+        "state = excluded.state, reported_at = excluded.reported_at, "
+    } else {
+        ""
+    };
+    let text = |v: &Option<String>| v.as_deref().map(|t| truncate(t, 64).to_string());
+    let num = |v: u64| v.min(i64::MAX as u64) as i64;
+    sqlx::query(&format!(
+        "INSERT INTO offline_sessions (install_id, register_key, session, state, opened_at, \
+         ended_at, ended_as, link_lost_at, went_offline_by, last_failed_probe_at, \
+         probes_failed, link_detected_at, returned_by, operator_go_online_at, drain_started_at, \
+         drain_finished_at, node_online_at, documents_json, drain_interrupts, \
+         drain_passes_partial, held, reported_at, updated_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(install_id, register_key, session) DO UPDATE SET {whole}{set}, \
+         drain_interrupts = MAX(offline_sessions.drain_interrupts, excluded.drain_interrupts), \
+         drain_passes_partial = \
+           MAX(offline_sessions.drain_passes_partial, excluded.drain_passes_partial), \
+         held = MAX(offline_sessions.held, excluded.held), updated_at = excluded.updated_at"
+    ))
+    .bind(id)
+    .bind(&key)
+    .bind(session)
+    .bind(truncate(&o.state, 32))
+    .bind(text(&o.opened_at))
+    .bind(text(&o.ended_at))
+    .bind(text(&o.ended_as))
+    .bind(text(&o.link_lost_at))
+    .bind(text(&o.went_offline_by))
+    .bind(text(&o.last_failed_probe_at))
+    .bind(o.probes_failed.map(num))
+    .bind(text(&o.link_detected_at))
+    .bind(text(&o.returned_by))
+    .bind(text(&o.operator_go_online_at))
+    .bind(text(&o.drain_started_at))
+    .bind(text(&o.drain_finished_at))
+    .bind(text(&o.node_online_at))
+    .bind((!o.documents.is_empty()).then(|| {
+        serde_json::to_string(&o.documents.iter().take(256).collect::<Vec<_>>()).unwrap_or_default()
+    }))
+    .bind(num(o.drain_interrupts))
+    .bind(num(o.drain_passes_partial))
+    .bind(o.held)
+    .bind(reported_at)
+    .bind(now_s)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

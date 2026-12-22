@@ -21,8 +21,8 @@
 //! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
 //! what its receipt header prints — the business's name and tax number (ЄДРПОУ, or a sole
 //! proprietor's taxpayer number), the shop's name and address, the register's fiscal number;
-//! counts, codes, states (the current shift's opening time and duration included), the
-//! problem journal (with the local and fiscal number of a problem's document), process / host
+//! counts, codes, states (the current shift's opening time and duration included), the moments
+//! of every offline session's stages ([`Report::offline_sessions`]), the problem journal (with the local and fiscal number of a problem's document), process / host
 //! figures, crash locations, log call sites. Level 1 NEVER carries receipt content (goods,
 //! prices, sums, payments), XML, cashier names or tax ids, the hostname, or free text from the
 //! gateway's logs and journals. Level 2 —
@@ -89,6 +89,87 @@ pub struct Report {
     /// "Повідомити про проблему" from the admin page, made since the previous report.
     #[serde(default)]
     pub user_reports: Vec<UserReport>,
+    /// The offline sessions of the registers, each with the moments of its stages: every
+    /// session not finished yet, and every one that ended inside the report's period or in the
+    /// 24 hours before the report (a lost report loses nothing). Absent when there is none, and
+    /// from older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_sessions: Vec<OfflineSessionTiming>,
+}
+
+/// One offline session of a register: when each stage of the outage began and ended, as the
+/// gateway's ledger records it. Every moment is RFC 3339, UTC, whole seconds, or ABSENT — a stage
+/// not reached yet, or one the ledger has no row for; never invented. Counts and states only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineSessionTiming {
+    /// The register ([`Register::ordinal`]).
+    pub register_ordinal: u32,
+    /// The session's id (32 hex digits).
+    pub session: String,
+    /// `OPENING`, `OPEN`, `DRAINING`, `CLOSED` or `ABORTED` — now.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// `CLOSED` (the backlog delivered) or `ABORTED`; absent while the session goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_as: Option<String>,
+    /// When the gateway went offline for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_lost_at: Option<String>,
+    /// `auto` (the gateway found the tax service unreachable) or `operator` (a command).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_offline_by: Option<String>,
+    /// The last return probe of the session the tax service did not answer (or answered
+    /// "offline").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_probe_at: Option<String>,
+    /// How many such probes the session had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_failed: Option<u64>,
+    /// The session's first successful return probe. Absent when an operator's command returned
+    /// the register ([`Self::operator_go_online_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_detected_at: Option<String>,
+    /// What first returned the register: `probe` or `operator`. Absent while the session has not
+    /// started returning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_by: Option<String>,
+    /// The operator's first "go online" command of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_go_online_at: Option<String>,
+    /// The first send of a document of the session's backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_started_at: Option<String>,
+    /// The tax service had the whole backlog: the session's END document accepted (or, in a
+    /// closed session without one, its last document).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_finished_at: Option<String>,
+    /// The register back online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_online_at: Option<String>,
+    /// The session's documents now, by type and state (counts only; BEGIN and END included).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<SessionDocCount>,
+    /// How many times the delivery of the backlog was interrupted and the register went back to
+    /// selling offline.
+    #[serde(default)]
+    pub drain_interrupts: u64,
+    /// How many passes over the backlog ended with it not wholly delivered.
+    #[serde(default)]
+    pub drain_passes_partial: u64,
+    /// A document of the session is, or was, held (its outcome had to be found out).
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// How many documents of an offline session are of a type and in a state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDocCount {
+    pub doc_type: String,
+    pub state: String,
+    pub count: u64,
 }
 
 /// An operator's own report of a problem (admin page "Повідомити про проблему").
@@ -814,6 +895,84 @@ mod tests {
         }
         let read: OldCounters = serde_json::from_str(&text).unwrap();
         assert!(read.documents.is_empty());
+    }
+
+    /// The offline sessions are additive both ways: an older sender's report reads without them, a
+    /// report without any sends no key, one with them travels as sent, a session with only what
+    /// is always known reads (every later moment absent — and not sent as a key), and the reader
+    /// of before reads the newer report.
+    #[test]
+    fn the_offline_sessions_are_additive_both_ways() {
+        let head = r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null"#;
+        let old: Report = serde_json::from_str(&format!("{head}}}")).unwrap();
+        assert!(old.offline_sessions.is_empty());
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("offline_sessions"));
+
+        let open: OfflineSessionTiming = serde_json::from_str(
+            r#"{"register_ordinal":1,"session":"0a","state":"OPEN",
+                "opened_at":"2026-12-22T09:50:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                open.ended_at.as_deref(),
+                open.probes_failed,
+                open.link_detected_at.as_deref(),
+                open.returned_by.as_deref(),
+                open.documents.len(),
+                open.drain_interrupts,
+                open.drain_passes_partial,
+                open.held
+            ),
+            (None, None, None, None, 0, 0, 0, false)
+        );
+        let text = serde_json::to_string(&open).unwrap();
+        for absent in ["ended_", "link_", "probe", "drain_started", "drain_finished"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+
+        let closed = OfflineSessionTiming {
+            state: "CLOSED".into(),
+            ended_at: Some("2026-12-22T09:58:00Z".into()),
+            ended_as: Some("CLOSED".into()),
+            link_detected_at: Some("2026-12-22T09:57:00Z".into()),
+            returned_by: Some("probe".into()),
+            documents: vec![SessionDocCount {
+                doc_type: "SELL".into(),
+                state: "ACK".into(),
+                count: 2,
+            }],
+            drain_interrupts: 1,
+            drain_passes_partial: 2,
+            held: true,
+            ..open.clone()
+        };
+        let new = Report {
+            offline_sessions: vec![closed, open],
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&text).unwrap(), new);
+
+        /// `Report` before the offline sessions (its required fields).
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            seq: u64,
+            install_id: String,
+            #[serde(default)]
+            registers: Vec<Register>,
+        }
+        let read: ReportBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.seq, read.install_id.as_str(), read.registers.len()),
+            (3, "ab", 0)
+        );
     }
 
     /// The count of reports set aside is additive: 0 from an older sender, and the reader of

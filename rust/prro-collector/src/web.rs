@@ -746,6 +746,90 @@ async fn installation_body(
         &reg_day_rows,
     ));
 
+    // Each register's offline sessions, newest first: how long each stage of the outage took.
+    let mut offline_rows = Vec::new();
+    for r in &regs {
+        let title = esc(&crate::names::register_title(
+            s(r, 17).as_deref(),
+            s(r, 18).as_deref(),
+            s(r, 1).as_deref(),
+            n(r, 0),
+        ));
+        let sessions = sqlx::query(
+            "SELECT state, opened_at, ended_at, ended_as, link_lost_at, link_detected_at, \
+             drain_finished_at, documents_json, drain_interrupts, drain_passes_partial, held, \
+             returned_by, operator_go_online_at FROM offline_sessions \
+             WHERE install_id = ? AND register_key = ? \
+             ORDER BY opened_at IS NULL, opened_at DESC, session DESC LIMIT 20",
+        )
+        .bind(id)
+        .bind(s(r, 23))
+        .fetch_all(&st.pool)
+        .await?;
+        for o in &sessions {
+            // From one moment to another; either not known — not known.
+            let took = |from: usize, to: usize| -> String {
+                match (
+                    s(o, from).as_deref().and_then(parse_ts),
+                    s(o, to).as_deref().and_then(parse_ts),
+                ) {
+                    (Some(a), Some(b)) if b >= a => {
+                        esc(&crate::reports::stage_words((b - a).num_seconds()))
+                    }
+                    _ => "—".into(),
+                }
+            };
+            let detected = match s(o, 11).as_deref() {
+                Some("operator") => format!("повернув оператор {}", when(st, &s(o, 12))),
+                _ => when(st, &s(o, 5)),
+            };
+            let docs: Vec<(String, String, i64)> = s(o, 7)
+                .and_then(|j| {
+                    serde_json::from_str::<Vec<prro_telemetry_contract::SessionDocCount>>(&j).ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.doc_type, d.state, i64::try_from(d.count).unwrap_or(i64::MAX)))
+                .collect();
+            offline_rows.push(vec![
+                title.clone(),
+                when(st, &s(o, 1)),
+                if s(o, 3).is_some() {
+                    took(1, 2)
+                } else {
+                    "триває".into()
+                },
+                when(st, &s(o, 4)),
+                detected,
+                took(4, 5),
+                took(5, 6),
+                esc(&crate::reports::docs_words(&docs)),
+                format!("{} / {}", n(o, 8), n(o, 9)),
+                String::from(if n(o, 10) != 0 { "так" } else { "ні" }),
+                esc(crate::reports::offline_session_words(
+                    &s(o, 3).or_else(|| s(o, 0)).unwrap_or_default(),
+                )),
+            ]);
+        }
+    }
+    b.push_str("<h2>Офлайн-сесії</h2>");
+    b.push_str(&table(
+        &[
+            "Каса",
+            "Почалась",
+            "Тривала",
+            "Зв'язок втрачено",
+            "Зв'язок знайдено",
+            "Без зв'язку",
+            "Від знайденого зв'язку до передачі всіх документів",
+            "Документи",
+            "Передачу перервано / неповних проходів",
+            "Утримано документ",
+            "Чим закінчилась",
+        ],
+        &offline_rows,
+    ));
+
     let probs = sqlx::query(
         "SELECT o.fingerprint, p.class, p.source, p.kind, p.code, p.status, SUM(o.count), MAX(o.day) \
          FROM problem_occurrences o JOIN problems p ON p.fingerprint = o.fingerprint \

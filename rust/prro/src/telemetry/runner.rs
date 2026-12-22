@@ -3,7 +3,10 @@
 //!
 //! Nothing runs below consent level 1 or without `[telemetry] url`: at level 0 the tick only
 //! makes sure the queue is empty. A report is due every `interval_seconds`, and soon (after
-//! [`SOON_AFTER`]) once the journal signals a new "our defect" problem. The queue is sent
+//! [`SOON_AFTER`]) once the journal signals a new "our defect" problem; and at once when a
+//! register's node mode differs from the one last reported — at least [`MODE_CHANGE_GAP`] after
+//! the report before it, so what changed inside the gap goes, in its last state, when the gap
+//! passes. The queue is sent
 //! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
 //! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A report the collector answers with a 4xx other
 //! than 408 / 429 — it refuses THAT report — [`REFUSALS_TO_SET_ASIDE`] times is set aside
@@ -28,6 +31,9 @@ use crate::runtime::clock_check::ClockCheck;
 use crate::services::time_budget::Clock;
 
 pub const SOON_AFTER: Duration = Duration::from_secs(30);
+/// The least time between a report and one made because a register's node mode changed: a
+/// flapping link cannot flood the collector.
+pub const MODE_CHANGE_GAP: Duration = Duration::from_secs(60);
 pub const BACKOFF_START: Duration = Duration::from_secs(60);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(3600);
 /// The loop asks what is due this often.
@@ -65,6 +71,8 @@ pub struct Runner {
     clock_check: Option<ClockCheck>,
     refusals_before: BTreeMap<(String, String), u64>,
     last_report: Option<DateTime<Utc>>,
+    /// The registers' node modes (by fiscal number) as the last report of this run took them.
+    modes_sent: Option<BTreeMap<String, String>>,
     soon_from: Option<DateTime<Utc>>,
     last_pulse: Option<DateTime<Utc>>,
     pulse_seq: u64,
@@ -85,6 +93,7 @@ impl Runner {
             clock_check: None,
             refusals_before: BTreeMap::new(),
             last_report: None,
+            modes_sent: None,
             soon_from: None,
             last_pulse: None,
             pulse_seq: 0,
@@ -185,7 +194,19 @@ impl Runner {
         let soon = self
             .soon_from
             .is_some_and(|t| now - t >= chrono::Duration::from_std(SOON_AFTER).unwrap_or_default());
-        if self.last_report.is_none_or(|t| now - t >= every) || soon {
+        // The registers' node modes now (one small read; taken before the report is built, so a
+        // change made while it is built is seen as one by the next look).
+        let modes: BTreeMap<String, String> =
+            sqlx::query_as::<_, (String, String)>("SELECT fiscal_number, mode FROM node_state")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .collect();
+        let mode_changed = self.modes_sent.as_ref().is_some_and(|sent| *sent != modes)
+            && self.last_report.is_none_or(|t| {
+                now - t >= chrono::Duration::from_std(MODE_CHANGE_GAP).unwrap_or_default()
+            });
+        if self.last_report.is_none_or(|t| now - t >= every) || soon || mode_changed {
             let built = build::build(
                 &self.pool,
                 build::Inputs {
@@ -233,6 +254,7 @@ impl Runner {
             }
             self.refusals_before = built.refusals_now;
             self.last_report = Some(now);
+            self.modes_sent = Some(modes);
             self.soon_from = None;
             did.queued = true;
         }

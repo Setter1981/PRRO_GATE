@@ -6,8 +6,8 @@
 //! * level 1 — "Статистика та помилки": counts, codes, states, the problem journal, the
 //!   registers' fiscal numbers and a problem document's numbers, per register what its receipt
 //!   header prints (the business's name and tax number — ЄДРПОУ or a sole proprietor's taxpayer
-//!   number —, the shop's name and address), process / host figures, crash locations, log call
-//!   sites; NO receipt content, XML, cashier data, hostname or free text;
+//!   number —, the shop's name and address), the moments of every offline session's stages
+//!   ([`offline_sessions`]), process / host figures, crash locations, log call sites; NO receipt content, XML, cashier data, hostname or free text;
 //! * level 2 — "Розширена діагностика" (needs level 1): adds the PROBLEM documents in full
 //!   (`cases`), crash / log messages, companions' error texts, the hostname.
 //!
@@ -16,7 +16,8 @@
 //! typed fields ([`build`]), never by forwarding a row or a payload.
 //!
 //! Delivery ([`runner`]): a supervisor loop makes a report every `[telemetry]
-//! interval_seconds` and soon after a new "our defect" problem, keeps it in a bounded on-disk
+//! interval_seconds`, soon after a new "our defect" problem and when a register's node mode
+//! changes, keeps it in a bounded on-disk
 //! queue ([`queue`]) and sends the queue oldest first with backoff, hard timeouts, a cap on
 //! the answer, no redirects ([`send`]); a pulse every `pulse_seconds`, never queued. Nothing
 //! runs without consent AND `[telemetry] url` (there is no default address); turning consent
@@ -28,6 +29,7 @@ pub mod companions;
 pub mod consent;
 pub mod crash;
 pub mod logs;
+pub mod offline_sessions;
 pub mod queue;
 pub mod runner;
 pub mod send;
