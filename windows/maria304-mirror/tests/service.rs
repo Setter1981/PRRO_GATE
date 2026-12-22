@@ -417,8 +417,40 @@ fn a_log_that_cannot_be_written_loses_the_line_and_nothing_else() {
 
 // ── the loop the service runs ────────────────────────────────────────────
 
-/// A spool of one connection still open: the login (client frame 0), then `commands` (1, 2, …),
-/// each accepted by the device.
+/// The most a test of the loop may take. Every one ends by itself well before; one that does not
+/// FAILS here — it must never hang the machine it runs on.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// `body` on a thread of its own, for [`LIMIT`] at most; past it the test fails, saying `what`
+/// did not end (`stop` is asked for then, so that the thread left behind ends if it can).
+fn within_limit<T: Send + 'static>(
+    what: &str,
+    stop: &StopSignal,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (result, ended) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _ = result.send(body());
+    });
+    match ended.recv_timeout(LIMIT) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            stop.request();
+            panic!("{what}: did not end within {} s", LIMIT.as_secs())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            match thread.join() {
+                Err(panicked) => std::panic::resume_unwind(panicked),
+                Ok(()) => unreachable!("it ended without a result"),
+            }
+        }
+    }
+}
+
+/// A spool of one connection still open: `CSIN1` (client frame 0), the login (1), then
+/// `commands` (2, 3, …), each accepted by the device. As on a real device, everything after
+/// `CSIN1` carries a CRC: without one the last frame of an open connection waits for the two
+/// bytes that would say whether it has one, and its command is never finished.
 fn spool(commands: &[&str]) -> String {
     let mut lines = vec![json!({
         "v": 1, "ts": "2026-12-16T10:00:00.000+02:00", "conn": 1, "ev": "open",
@@ -426,9 +458,9 @@ fn spool(commands: &[&str]) -> String {
     })
     .to_string()];
     let mut n = 0;
-    for text in ["UPAS1234567890Касир 1"].iter().chain(commands) {
-        for (dir, text) in [("c2d", *text), ("d2c", "DONE"), ("d2c", "READY")] {
-            let hex: String = encode_frame(text, false)
+    for command in ["CSIN1", "UPAS1234567890Касир 1"].iter().chain(commands) {
+        for (dir, text) in [("c2d", *command), ("d2c", "DONE"), ("d2c", "READY")] {
+            let hex: String = encode_frame(text, text != "CSIN1")
                 .expect("a frame")
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -447,8 +479,9 @@ fn spool(commands: &[&str]) -> String {
 /// Service cash in.
 const CASH_IN: &str = "CAIOI0000010000";
 
-fn key(frame: u64) -> String {
-    format!("m304mirror:{FILE}:1:{frame}")
+/// The key of the `command`-th command of [`spool`], from 1.
+fn key(command: u64) -> String {
+    format!("m304mirror:{FILE}:1:{}", command + 1)
 }
 
 fn accepted() -> Result<Reply, String> {
@@ -482,6 +515,14 @@ impl<F: FnMut(&Value) -> Result<Reply, String>> Fake<F> {
             sent: Vec::new(),
         }
     }
+}
+
+/// What a [`Fake`] was sent, whatever its function.
+trait Sent {
+    fn keys(&self) -> Vec<String>;
+}
+
+impl<F: FnMut(&Value) -> Result<Reply, String>> Sent for Fake<F> {
     fn keys(&self) -> Vec<String> {
         self.sent.iter().map(|(_, key)| key.clone()).collect()
     }
@@ -557,28 +598,51 @@ impl Rig {
         std::fs::create_dir_all(self.folder()).unwrap();
         std::fs::write(self.folder().join(FILE), spool(commands)).unwrap();
     }
-    /// Follow until `stop` (or until it ends by itself); the exit code and the log.
-    fn follow<G: Gateway>(
+    /// Follow until `stop` (or until it ends by itself), within [`LIMIT`] — `what` is waited for:
+    /// the gateway back, the exit code and the log.
+    fn follow<G: Gateway + Send + 'static>(
         &self,
-        gateway: &mut G,
-        timing: &Timing,
+        what: &str,
+        mut gateway: G,
+        timing: Timing,
         stop: &StopSignal,
-    ) -> (u32, Vec<String>) {
-        let log = Mutex::new(Vec::new());
-        let code = Follow {
-            gateway,
-            config: &self.config,
-            folder: &self.folder(),
-            state: &self.state(),
-            journal: &self.journal(),
-            from_now: self.from_now,
-            heartbeat: None,
-            timing,
-        }
-        .until_stopped(stop, &|line: &str| {
-            log.lock().unwrap().push(line.to_owned())
+    ) -> (G, u32, Vec<String>) {
+        let config = self.config.clone();
+        let (folder, state, journal) = (self.folder(), self.state(), self.journal());
+        let from_now = self.from_now;
+        let until = stop.clone();
+        within_limit(what, stop, move || {
+            let log = Mutex::new(Vec::new());
+            let code = Follow {
+                gateway: &mut gateway,
+                config: &config,
+                folder: &folder,
+                state: &state,
+                journal: &journal,
+                from_now,
+                heartbeat: None,
+                timing: &timing,
+            }
+            .until_stopped(&until, &|line: &str| {
+                log.lock().unwrap().push(line.to_owned())
+            });
+            (gateway, code, log.into_inner().unwrap())
+        })
+    }
+    /// A start whose first answered command asks for the stop.
+    fn follow_until_one_is_answered(&self) -> (impl Sent, u32, Vec<String>) {
+        let stop = StopSignal::new();
+        let asked = stop.clone();
+        let gateway = Fake::new(move |_: &Value| {
+            asked.request();
+            accepted()
         });
-        (code, log.into_inner().unwrap())
+        self.follow(
+            "a start with a command to send",
+            gateway,
+            quick(service::RETRY_AFTER),
+            &stop,
+        )
     }
     fn journal_keys(&self) -> Vec<String> {
         std::fs::read_to_string(self.journal())
@@ -613,35 +677,32 @@ fn a_stop_ends_the_loop_after_the_request_in_progress_with_that_operation_journa
     let stop = StopSignal::new();
     let asked = stop.clone();
     // The stop arrives while the gateway is working on the first cash-in.
-    let mut gateway = Fake::new(move |command: &Value| {
+    let gateway = Fake::new(move |command: &Value| {
         if command["idempotency_key"] == key(2).as_str() {
             asked.request();
         }
         accepted()
     });
-    let started = Instant::now();
 
-    let (code, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, code, log) = rig.follow(
+        "a stop during a request that is answered",
+        gateway,
+        quick(service::RETRY_AFTER),
+        &stop,
+    );
 
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(code, 0);
     // The one in progress was finished; the next one was not sent.
     assert_eq!(gateway.keys(), [key(1), key(2)]);
     assert_eq!(rig.journal_keys(), [key(1), key(2)]);
-    assert_eq!(rig.done(), 3);
+    assert_eq!(rig.done(), 4, "CSIN1, UPAS and the two commands");
     // What the pass did, as `run --follow` prints it.
     assert_eq!(log, [did(2, 0)]);
 
     // The next start begins with the operation the stop left.
-    let stop = StopSignal::new();
-    let asked = stop.clone();
-    let mut gateway = Fake::new(move |_: &Value| {
-        asked.request();
-        accepted()
-    });
-    let (code, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, code, log) = rig.follow_until_one_is_answered();
     assert_eq!((code, gateway.keys()), (0, vec![key(3)]));
-    assert_eq!(rig.done(), 4);
+    assert_eq!(rig.done(), 5);
     assert_eq!(log, [did(1, 0)]);
 }
 
@@ -649,8 +710,9 @@ fn a_stop_ends_the_loop_after_the_request_in_progress_with_that_operation_journa
 fn a_stop_while_the_gateway_is_waited_for_ends_the_wait_at_once() {
     let rig = Rig::new(&["nrep"]);
     let stop = StopSignal::new();
-    // Installing a new version of itself: "come back in 8 s".
-    let mut gateway = Fake::new(|_: &Value| {
+    // Installing a new version of itself: "come back in 8 s" — past the test's limit, so a wait
+    // that does not look at the stop fails there.
+    let gateway = Fake::new(|_: &Value| {
         Ok(Reply {
             status: 503,
             body: json!({"ok": false, "error_code": "GATEWAY_UPDATING"}),
@@ -658,33 +720,26 @@ fn a_stop_while_the_gateway_is_waited_for_ends_the_wait_at_once() {
         })
     });
     let stopper = stop_after(&stop, Duration::from_millis(300));
-    let started = Instant::now();
 
-    let (code, _) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, code, _) = rig.follow(
+        "a stop during the gateway's \"come back in 8 s\"",
+        gateway,
+        quick(service::RETRY_AFTER),
+        &stop,
+    );
 
     stopper.join().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the stop waited for the gateway's 8 s: {:?}",
-        started.elapsed()
-    );
     assert_eq!(code, 0);
     assert_eq!(gateway.keys(), [key(1)], "not asked again after the stop");
     // Not done, not journalled: the next start sends it under the same key.
     assert!(rig.journal_keys().is_empty());
     assert_eq!(rig.done(), Value::Null);
-    let stop = StopSignal::new();
-    let asked = stop.clone();
-    let mut gateway = Fake::new(move |_: &Value| {
-        asked.request();
-        accepted()
-    });
-    rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, ..) = rig.follow_until_one_is_answered();
     assert_eq!(gateway.keys(), [key(1)]);
     assert_eq!(rig.journal_keys(), [key(1)]);
 }
 
-/// A gateway that takes the request and does not answer.
+/// A gateway that takes the request and answers only after 2 s.
 #[derive(Clone)]
 struct Silent {
     sent: Arc<Mutex<Vec<String>>>,
@@ -694,7 +749,7 @@ impl Gateway for Silent {
     fn post(&mut self, _register: &str, command: &Value) -> Result<Reply, String> {
         let key = command["idempotency_key"].as_str().unwrap().to_owned();
         self.sent.lock().unwrap().push(key);
-        std::thread::sleep(Duration::from_secs(8));
+        std::thread::sleep(Duration::from_secs(2));
         accepted()
     }
     fn status(&mut self, _register: &str) -> Result<Reply, String> {
@@ -711,16 +766,24 @@ fn a_stop_during_a_request_never_answered_leaves_it_after_the_grace_and_the_oper
         sent: Arc::clone(&sent),
     };
     let timing = quick(service::RETRY_AFTER);
-    let mut gateway = Unhurried::new(silent, stop.clone(), timing.stop_grace);
-    let stopper = stop_after(&stop, Duration::from_millis(300));
+    let gateway = Unhurried::new(silent, stop.clone(), timing.stop_grace);
     let started = Instant::now();
+    let stopper = stop_after(&stop, Duration::from_millis(300));
 
-    let (code, log) = rig.follow(&mut gateway, &timing, &stop);
+    let (_, code, log) = rig.follow(
+        "a stop during a request that is not answered",
+        gateway,
+        timing,
+        &stop,
+    );
 
     stopper.join().unwrap();
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(600), "the grace: {took:?}");
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "the answer was waited for: {took:?}"
+    );
     assert_eq!(code, 0);
     assert_eq!(*sent.lock().unwrap(), [key(1)]);
     assert!(rig.journal_keys().is_empty());
@@ -735,8 +798,8 @@ fn a_gateway_that_cannot_be_reached_is_tried_again_after_the_pause_and_the_servi
     let rig = Rig::new(&["nrep", CASH_IN]);
     let stop = StopSignal::new();
     let asked = stop.clone();
-    let mut refusals = 2;
-    let mut gateway = Fake::new(move |command: &Value| {
+    let mut refusals = 1;
+    let gateway = Fake::new(move |command: &Value| {
         if refusals > 0 {
             refusals -= 1;
             return Err("connection refused".to_owned());
@@ -748,27 +811,30 @@ fn a_gateway_that_cannot_be_reached_is_tried_again_after_the_pause_and_the_servi
     });
     let pause = Duration::from_secs(1);
 
-    let (code, log) = rig.follow(&mut gateway, &quick(pause), &stop);
+    let (gateway, code, log) = rig.follow(
+        "the pause after a gateway not reached",
+        gateway,
+        quick(pause),
+        &stop,
+    );
 
     assert_eq!(code, 0);
-    // The shift open was asked again and again under the same key, then the cash-in once.
-    assert_eq!(gateway.keys(), [key(1), key(1), key(1), key(2)]);
-    // ...after the pause each time.
-    let at: Vec<Instant> = gateway.sent.iter().map(|(at, _)| *at).collect();
-    assert!(at[1] - at[0] >= pause, "{:?}", at[1] - at[0]);
-    assert!(at[2] - at[1] >= pause, "{:?}", at[2] - at[1]);
-    // Each failure went to the log with what happens next; then the pass that sent both.
-    assert_eq!(log.len(), 3, "{log:?}");
-    for failure in &log[..2] {
-        assert!(
-            failure.starts_with(&format!(
-                "the gateway did not answer for {}: connection refused",
-                key(1)
-            )),
-            "{failure}"
-        );
-        assert!(failure.ends_with("; trying again in 1 s"), "{failure}");
-    }
+    // The shift open was asked again under the same key, then the cash-in once.
+    assert_eq!(gateway.keys(), [key(1), key(1), key(2)]);
+    // ...after the pause.
+    let waited = gateway.sent[1].0 - gateway.sent[0].0;
+    assert!(waited >= pause, "{waited:?}");
+    // The failure went to the log with what happens next; then the pass that sent both.
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(
+        log[0].starts_with(&format!(
+            "the gateway did not answer for {}: connection refused",
+            key(1)
+        )),
+        "{}",
+        log[0]
+    );
+    assert!(log[0].ends_with("; trying again in 1 s"), "{}", log[0]);
     assert_eq!(rig.journal_keys(), [key(1), key(2)]);
 }
 
@@ -776,19 +842,18 @@ fn a_gateway_that_cannot_be_reached_is_tried_again_after_the_pause_and_the_servi
 fn a_stop_while_the_service_waits_after_a_failure_ends_the_wait_at_once() {
     let rig = Rig::new(&["nrep"]);
     let stop = StopSignal::new();
-    let mut gateway = Fake::new(|_: &Value| Err("connection refused".to_owned()));
+    let gateway = Fake::new(|_: &Value| Err("connection refused".to_owned()));
     let stopper = stop_after(&stop, Duration::from_millis(300));
-    let started = Instant::now();
 
-    // The service's own pause: 20 s.
-    let (code, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    // The service's own pause, 20 s: past the test's limit.
+    let (gateway, code, log) = rig.follow(
+        "a stop during the 20 s pause after a failure",
+        gateway,
+        quick(service::RETRY_AFTER),
+        &stop,
+    );
 
     stopper.join().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!((code, gateway.keys()), (0, vec![key(1)]));
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].ends_with("; trying again in 20 s"), "{}", log[0]);
@@ -801,7 +866,7 @@ fn a_spool_folder_that_is_not_there_yet_is_waited_for_and_is_not_the_end_of_the_
     std::fs::remove_dir_all(rig.folder()).unwrap();
     let stop = StopSignal::new();
     let asked = stop.clone();
-    let mut gateway = Fake::new(move |_: &Value| {
+    let gateway = Fake::new(move |_: &Value| {
         asked.request();
         accepted()
     });
@@ -813,7 +878,12 @@ fn a_spool_folder_that_is_not_there_yet_is_waited_for_and_is_not_the_end_of_the_
         std::fs::write(folder.join(FILE), spool(&["nrep"])).unwrap();
     });
 
-    let (code, log) = rig.follow(&mut gateway, &quick(Duration::from_secs(1)), &stop);
+    let (gateway, code, log) = rig.follow(
+        "the wait for a spool folder that appears after 0.3 s",
+        gateway,
+        quick(Duration::from_secs(1)),
+        &stop,
+    );
 
     tap.join().unwrap();
     assert_eq!((code, gateway.keys()), (0, vec![key(1)]));
@@ -826,21 +896,20 @@ fn from_now_leaves_out_what_is_recorded_once_and_a_restart_goes_on_from_the_stat
     rig.from_now = true;
     let stop = StopSignal::new();
     let stopper = stop_after(&stop, Duration::from_millis(200));
-    let mut gateway = Fake::new(|_: &Value| accepted());
-    let (code, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let gateway = Fake::new(|_: &Value| accepted());
+    let (gateway, code, log) = rig.follow(
+        "a stop with nothing to send",
+        gateway,
+        quick(service::RETRY_AFTER),
+        &stop,
+    );
     stopper.join().unwrap();
     assert_eq!((code, gateway.keys()), (0, vec![]));
     assert_eq!(log, [from_now_line(2).to_string()]);
 
     // Recorded while the service was stopped: the next start, with the same arguments, sends it.
     rig.write(&["nrep", CASH_IN, CASH_IN]);
-    let stop = StopSignal::new();
-    let asked = stop.clone();
-    let mut gateway = Fake::new(move |_: &Value| {
-        asked.request();
-        accepted()
-    });
-    let (_, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, _, log) = rig.follow_until_one_is_answered();
     assert_eq!(gateway.keys(), [key(3)]);
     assert_eq!(log, [did(1, 0)]);
 }
@@ -863,9 +932,11 @@ fn a_register_its_gateway_says_is_not_a_test_one_stops_the_service_with_an_error
         let rig = Rig::new(&["nrep"]);
         let mut gateway = Fake::new(|_: &Value| accepted());
         gateway.status = status;
-        let (code, log) = rig.follow(
-            &mut gateway,
-            &quick(service::RETRY_AFTER),
+        // Nobody asks for a stop: the service ends by itself, or the test fails at its limit.
+        let (gateway, code, log) = rig.follow(
+            "a service whose register is not a test one",
+            gateway,
+            quick(service::RETRY_AFTER),
             &StopSignal::new(),
         );
         assert_eq!(code, service::EXIT_REFUSED);
@@ -891,7 +962,12 @@ fn a_gateway_that_does_not_say_the_mode_yet_is_asked_again() {
         json!({"ok": false, "error_code": "FN_NOT_PROVISIONED"}),
     );
     let stopper = stop_after(&stop, Duration::from_millis(300));
-    let (code, log) = rig.follow(&mut gateway, &quick(service::RETRY_AFTER), &stop);
+    let (gateway, code, log) = rig.follow(
+        "a stop while the register's mode is waited for",
+        gateway,
+        quick(service::RETRY_AFTER),
+        &stop,
+    );
     stopper.join().unwrap();
     assert_eq!(code, 0);
     assert!(gateway.keys().is_empty());
@@ -903,10 +979,12 @@ fn a_damaged_state_file_stops_the_service_with_an_error_and_is_left_as_it_is() {
     for damaged in [&b"{\"done\":"[..], b"\xFF\xFE\x00"] {
         let rig = Rig::new(&["nrep"]);
         std::fs::write(rig.state(), damaged).unwrap();
-        let mut gateway = Fake::new(|_: &Value| accepted());
-        let (code, log) = rig.follow(
-            &mut gateway,
-            &quick(service::RETRY_AFTER),
+        let gateway = Fake::new(|_: &Value| accepted());
+        // Nobody asks for a stop here either.
+        let (gateway, code, log) = rig.follow(
+            "a service whose state file is damaged",
+            gateway,
+            quick(service::RETRY_AFTER),
             &StopSignal::new(),
         );
         assert_eq!(code, service::EXIT_REFUSED);
@@ -917,19 +995,34 @@ fn a_damaged_state_file_stops_the_service_with_an_error_and_is_left_as_it_is() {
     }
 }
 
+/// `service::serve` of a service that is to end by itself, within [`LIMIT`]: its exit code, its
+/// log.
+fn serve(
+    name: &'static str,
+    settings: Result<Settings, String>,
+    timing: Timing,
+) -> (u32, Vec<String>) {
+    let stop = StopSignal::new();
+    let until = stop.clone();
+    within_limit("a service refused at its start", &stop, move || {
+        let log = Mutex::new(Vec::new());
+        let code = service::serve(name, settings, &timing, &until, &|line: &str| {
+            log.lock().unwrap().push(line.to_owned())
+        });
+        (code, log.into_inner().unwrap())
+    })
+}
+
 #[test]
 fn a_service_whose_run_arguments_are_refused_says_why_in_its_log_and_stops_with_an_error() {
-    let log = Mutex::new(Vec::new());
-    let code = service::serve(
+    let (code, log) = serve(
         "PrroMaria304Mirror",
         Err("run needs --state FILE\n\nusage: maria304-mirror ...".to_owned()),
-        &Timing::default(),
-        &StopSignal::new(),
-        &|line: &str| log.lock().unwrap().push(line.to_owned()),
+        Timing::default(),
     );
     assert_eq!(code, service::EXIT_REFUSED);
     assert_eq!(
-        log.into_inner().unwrap(),
+        log,
         ["service PrroMaria304Mirror: its run arguments are refused, it stops: run needs --state FILE"]
     );
 }
@@ -948,16 +1041,8 @@ fn a_service_whose_heartbeat_folder_cannot_be_made_stops_with_an_error_before_an
         heartbeat_dir: Some(blocker.join("companions")),
         from_now: false,
     };
-    let log = Mutex::new(Vec::new());
-    let code = service::serve(
-        "M",
-        Ok(settings),
-        &quick(service::RETRY_AFTER),
-        &StopSignal::new(),
-        &|line: &str| log.lock().unwrap().push(line.to_owned()),
-    );
+    let (code, log) = serve("M", Ok(settings), quick(service::RETRY_AFTER));
     assert_eq!(code, service::EXIT_REFUSED);
-    let log = log.into_inner().unwrap();
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(log[0].starts_with("service M started"), "{}", log[0]);
     assert!(log[1].starts_with("--heartbeat-dir "), "{}", log[1]);

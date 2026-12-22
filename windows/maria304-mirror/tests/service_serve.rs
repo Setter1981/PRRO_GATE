@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use maria304_driver::session::canonical::Maps;
@@ -21,6 +21,10 @@ const DEVICE: &str = "192.0.2.10:9100";
 const REGISTER: &str = "4000000001";
 const CASHIER: &str = "Касир Таємний";
 
+/// The most the service may run here; past it the test FAILS. (Two passes and one 2 s pause; a
+/// refused connection costs about 2 s on Windows.)
+const LIMIT: Duration = Duration::from_secs(10);
+
 /// A login and a shift open, both accepted.
 fn spool() -> String {
     let mut text = format!(
@@ -30,13 +34,17 @@ fn spool() -> String {
     );
     let login = format!("UPAS1234567890{CASHIER}");
     let frames = [
+        ("c2d", "CSIN1"),
+        ("d2c", "READY"),
         ("c2d", login.as_str()),
         ("d2c", "READY"),
         ("c2d", "nrep"),
         ("d2c", "READY"),
     ];
     for (n, (dir, frame)) in frames.into_iter().enumerate() {
-        let hex: String = encode_frame(frame, false)
+        // CRC after `CSIN1`, as on a real device: without one the last frame of an open
+        // connection is never complete, and there is nothing to send.
+        let hex: String = encode_frame(frame, frame != "CSIN1")
             .expect("a frame")
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -78,36 +86,44 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         http_timeout: Duration::from_secs(5),
         stop_grace: Duration::from_secs(1),
         between_passes: Duration::from_millis(10),
-        after_failure: Duration::from_secs(3),
+        after_failure: Duration::from_secs(2),
     };
     let logs = dir.path().join("logs");
-    let log = DailyLog::new(&logs, service::LOG_PREFIX, service::LOG_KEEP_DAYS);
     let stop = StopSignal::new();
-    // The stop is asked for when the second failed pass is logged — at the start of the
-    // second 3 s wait — whatever a refused connection costs on this system.
-    let failed_passes = AtomicUsize::new(0);
-    let asked_at: Mutex<Option<Instant>> = Mutex::new(None);
-
-    let code = service::serve(
-        "PrroMaria304Mirror",
-        Ok(settings),
-        &timing,
-        &stop,
-        &|text: &str| {
-            log.line(text);
-            if text.ends_with("; trying again in 3 s")
-                && failed_passes.fetch_add(1, Ordering::SeqCst) == 1
-            {
-                *asked_at.lock().unwrap() = Some(Instant::now());
-                stop.request();
-            }
-        },
-    );
-    let after_the_stop = asked_at
-        .lock()
-        .unwrap()
-        .expect("two failed passes were logged")
-        .elapsed();
+    let (ended, end) = mpsc::channel();
+    let (until, log_dir) = (stop.clone(), logs.clone());
+    std::thread::spawn(move || {
+        let log = DailyLog::new(log_dir, service::LOG_PREFIX, service::LOG_KEEP_DAYS);
+        // The stop is asked for when the second failed pass is logged — at the start of the
+        // second 2 s wait — whatever a refused connection costs on this system.
+        let failed_passes = AtomicUsize::new(0);
+        let asked_at: Mutex<Option<Instant>> = Mutex::new(None);
+        let code = service::serve(
+            "PrroMaria304Mirror",
+            Ok(settings),
+            &timing,
+            &until,
+            &|text: &str| {
+                log.line(text);
+                if text.ends_with("; trying again in 2 s")
+                    && failed_passes.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    *asked_at.lock().unwrap() = Some(Instant::now());
+                    until.request();
+                }
+            },
+        );
+        let asked_at = *asked_at.lock().unwrap();
+        let _ = ended.send((code, asked_at.map(|at| at.elapsed())));
+    });
+    let Ok((code, after_the_stop)) = end.recv_timeout(LIMIT) else {
+        stop.request();
+        panic!(
+            "the service did not end within {} s of trying a gateway that is not there",
+            LIMIT.as_secs()
+        );
+    };
+    let after_the_stop = after_the_stop.expect("two failed passes were logged");
 
     assert_eq!(code, 0);
     assert!(
@@ -141,13 +157,13 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         *lines.last().unwrap(),
         "service PrroMaria304Mirror stopped (exit code 0)"
     );
-    // A pass at once and another after the 3 s wait: tried again, not given up.
+    // A pass at once and another after the 2 s wait: tried again, not given up.
     let failures = &lines[1..lines.len() - 1];
     assert_eq!(failures.len(), 2, "{text}");
     for failure in failures {
         assert!(
             failure.starts_with("the gateway did not answer for GET /v1/status/4000000001: ")
-                && failure.ends_with("; trying again in 3 s"),
+                && failure.ends_with("; trying again in 2 s"),
             "{text}"
         );
     }
