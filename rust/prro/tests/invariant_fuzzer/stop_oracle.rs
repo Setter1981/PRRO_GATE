@@ -85,6 +85,10 @@ pub enum Cause {
     OperatorRuling,
     /// Row 23 — the held resolver's third unanswered attempt. TODAY.
     ResendAttemptsSpent,
+    /// Row 26 (the planner's ruling on ORACLE-1, 2026-12-22) — a person ruled `Accepted` a
+    /// document the tax service does not hold, and production stopped the register over THAT
+    /// document ([`false_ruling_stop`]). INTENDED.
+    FalseAcceptedRuling,
 }
 
 impl Cause {
@@ -406,6 +410,9 @@ pub struct RegRecord {
     /// `interp::offline_sell` and its siblings lay nothing). Forced by the interpreter: the stop
     /// is not judged and S1b is skipped for the register; counted apart.
     pub unscripted: bool,
+    /// Row 26 — the documents (lower hex ids) a person's `Accepted` ruling released in the case,
+    /// true or false: [`false_ruling_stop`] asks the simulated service which.
+    pub accepted_rulings: BTreeSet<String>,
 }
 
 struct CaseState {
@@ -674,6 +681,10 @@ pub struct Watch {
     sends: usize,
     lasts: usize,
     docs: i64,
+    /// The document of the hold resting before the step (what an operator's ruling is about).
+    held: Option<String>,
+    /// The register's documents in manual reconciliation before the step.
+    manual: BTreeSet<String>,
 }
 
 /// Before a step on `ctx`: `None` without a lane case, or inside an outer step.
@@ -694,6 +705,62 @@ pub async fn watch_begin(ctx: &FuzzCtx) -> Option<Watch> {
         sends: ctx.send_calls(),
         lasts: ctx.last_calls(),
         docs: ctx.observed_doc_count().await,
+        held: held_document(ctx).await,
+        manual: manual_documents(ctx).await,
+    })
+}
+
+/// The document (lower hex id) of the register's resting hold.
+async fn held_document(ctx: &FuzzCtx) -> Option<String> {
+    let (reservation, _) = ctx.active_held_reservation().await?;
+    let doc = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation[..])
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("the held document");
+    Some(doc)
+}
+
+/// The register's documents (lower hex ids) in manual reconciliation.
+async fn manual_documents(ctx: &FuzzCtx) -> BTreeSet<String> {
+    let docs: Vec<String> = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .expect("the register's documents in manual reconciliation");
+    docs.into_iter().collect()
+}
+
+/// Row 26 — is the stop the step made a person's false `Accepted` ruling? Only when the step sent
+/// exactly ONE document to manual reconciliation, a person ruled that very document `Accepted`
+/// earlier in the case, the simulated service does not hold it (by its own record of what it
+/// issued; one issue it cannot name, and the answer is no), and nothing else stops the register: the
+/// node is in `STOP_MODE`, no hold rests, no shift stops it. A ruling that was true, or a stop over
+/// any other document, stays with the step's own row.
+async fn false_ruling_stop(ctx: &FuzzCtx, before: &Watch, rec: &RegRecord, mode: &str) -> bool {
+    let after = manual_documents(ctx).await;
+    let mut sent_to_manual = after.difference(&before.manual);
+    let (Some(doc), None) = (sent_to_manual.next(), sent_to_manual.next()) else {
+        return false;
+    };
+    mode == "STOP_MODE"
+        && rec.accepted_rulings.contains(doc)
+        && service_does_not_hold(ctx, doc)
+        && ctx.active_held_reservation().await.is_none()
+        && shift_stop(ctx).await.is_none()
+}
+
+/// Does the register's simulated service KNOW it holds no document `doc`?
+fn service_does_not_hold(ctx: &FuzzCtx, doc: &str) -> bool {
+    crate::oracle::wire_log(&ctx.pool, ctx.fn_id()).is_some_and(|(_, issues)| {
+        issues
+            .iter()
+            .all(|i| i.document_id.as_deref().is_some_and(|d| d != doc))
     })
 }
 
@@ -865,8 +932,14 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         update_record(&w.fn_id, |r| r.unscripted = true);
         note = " → stopped: unscripted send (forced by the interpreter, not judged)".to_string();
     } else if now_stopped && !w.stopped_before {
-        let (class, row) = classify(kind, &leaves, &rec);
         let (mode, shift) = node_of(&ctx.pool, ctx.fn_id()).await;
+        let (class, row) = match classify(kind, &leaves, &rec) {
+            by_step @ (Class::Person(_), _) => by_step,
+            _ if false_ruling_stop(ctx, &w, &rec, &mode).await => {
+                (Class::Person(Cause::FalseAcceptedRuling), 26)
+            }
+            by_step => by_step,
+        };
         match class {
             Class::Person(cause) => {
                 update_record(&w.fn_id, |r| r.causes.push(cause));
@@ -929,6 +1002,16 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
         && sends > 0
         && matches!(leaves.first(), Some(Leaf::Lost(_)))
         && third_attempt_of_last_send(ctx).await;
+    // Row 26 — the ruling released the hold (a refused ruling leaves it resting).
+    let ruled_accepted = match &w.held {
+        Some(doc)
+            if matches!(kind, Kind::Operator(OperatorResolutionKind::Accepted))
+                && held_document(ctx).await.is_none() =>
+        {
+            Some(doc.clone())
+        }
+        _ => None,
+    };
     let lane = with_case(|c| c.lane);
     let (mode_after, shift_after) = node_of(&ctx.pool, ctx.fn_id()).await;
     let forced = match op {
@@ -943,6 +1026,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
             r.crashed_or_lost = true;
         }
         r.forced |= forced;
+        r.accepted_rulings.extend(ruled_accepted);
         if r.armed_unresolved_send && minted_on_wire {
             if let Some(lane) = lane {
                 with_totals(lane, |t| t.issued_past_unresolved += 1);
@@ -1919,26 +2003,129 @@ mod directed {
         });
     }
 
-    /// ORACLE-1, red until it is ruled on (`harness_multi_fn_mixed_seeded`, 2026-12-22, seed
-    /// `cc f3ca752b…e93f46c`; made smaller by hand). The register's first online sale is answered
-    /// with an id that does not match, the tax service did NOT take it, and a person rules it
-    /// `Accepted`. The document rests `SENT`; the next start asks `lastChk`, the service holds
-    /// nothing, and production sends the document to manual reconciliation and the register to
-    /// `STOP_MODE` (`sent_not_found::sent_not_found_to_manual`). Row 17 knows a crash, a lost answer
-    /// and a debt as the causes of a stop at a start, not a person's false ruling.
-    #[test]
-    #[ignore = "ORACLE-1: a start stops a register whose held document a person falsely ruled \
-                Accepted; row 17 of the table has no such cause"]
-    fn a_start_after_a_false_accepted_ruling_has_a_cause() {
-        let _case = case("directed");
+    /// The register `crate::drive` runs its steps on.
+    const DRIVEN: &str = "4000000001";
+
+    /// A sale held after an unusable answer, ruled `Accepted` by a person, and a start.
+    fn drive_an_accepted_ruling_and_a_start(truth: PeerTruth) {
         crate::drive(
             &[
-                Op::OnlineSell(DpsScript::held_with_peer(PeerTruth::NotTook)),
+                Op::OnlineSell(DpsScript::held_with_peer(truth)),
                 Op::OperatorComplete(OperatorResolutionKind::Accepted),
                 Op::Reboot,
             ],
             false,
         );
+    }
+
+    /// ORACLE-1 (`harness_multi_fn_mixed_seeded`, 2026-12-22, seed `cc f3ca752b…e93f46c`; made
+    /// smaller by hand), row 26. The register's first online sale is answered with an id that does
+    /// not match, the tax service did NOT take it, and a person rules it `Accepted`. The document
+    /// rests `SENT`; the next start asks `lastChk`, the service holds nothing, and production
+    /// sends the document to manual reconciliation and the register to `STOP_MODE`
+    /// (`sent_not_found::sent_not_found_to_manual`). The stop is the person's, by its own name.
+    #[test]
+    fn a_start_after_a_false_accepted_ruling_has_a_cause() {
+        let _case = case("directed");
+        drive_an_accepted_ruling_and_a_start(PeerTruth::NotTook);
+        assert_eq!(
+            record_of(DRIVEN).causes,
+            vec![Cause::UnusableReply, Cause::FalseAcceptedRuling]
+        );
+    }
+
+    /// The same three steps with a TRUE ruling: the start finds the document, nothing stops, and
+    /// the new cause is not named.
+    #[test]
+    fn a_start_after_a_true_accepted_ruling_stops_nothing() {
+        let _case = case("directed");
+        drive_an_accepted_ruling_and_a_start(PeerTruth::Took);
+        assert_eq!(record_of(DRIVEN).causes, vec![Cause::UnusableReply]);
+    }
+
+    async fn watched(ctx: &mut FuzzCtx, op: Op) {
+        let step = S3Op::Core(op.clone());
+        let watch = watch_begin(ctx).await;
+        let _ = interp::run_op(ctx, &op).await;
+        watch_end(watch, ctx, Step::S3(&step)).await;
+    }
+
+    /// A planted fault in the place of a start: production's own escalation run over document
+    /// `lnd`, judged as the start's stop.
+    async fn a_start_that_stops_over(ctx: &FuzzCtx, lnd: i64) {
+        use prro::db::models::ids::DocumentId;
+        use prro::services::reconciliation::sent_not_found::sent_not_found_to_manual;
+        assert_eq!(
+            ctx.read_ledger().await.get(&lnd),
+            Some(&DocState::Sent),
+            "fixture: the document rests SENT"
+        );
+        assert!(!stopped(ctx).await, "fixture: the register works");
+        let doc: Vec<u8> = sqlx::query_scalar(
+            "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+        )
+        .bind(ctx.fn_id())
+        .bind(lnd)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let doc = DocumentId::from_bytes(<[u8; 16]>::try_from(doc.as_slice()).unwrap());
+        let fiscal_number = ctx.fn_id().to_string();
+        let watch = watch_begin(ctx).await;
+        prro::db::tx::with_immediate(&ctx.pool, move |tx| {
+            Box::pin(async move {
+                sent_not_found_to_manual(tx, doc, &fiscal_number)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+        })
+        .await
+        .unwrap();
+        watch_end(watch, ctx, Step::S3(&S3Op::Core(Op::Reboot))).await;
+    }
+
+    /// Row 26's teeth: a start that stops over a document a person TRULY ruled `Accepted` (the
+    /// service holds it) has no cause but row 17's, and is red.
+    #[test]
+    #[should_panic(expected = "no cause allows it (Reboot, row 17)")]
+    fn a_stop_over_a_truly_accepted_document_stays_with_row_17() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            for op in [
+                Op::OnlineSell(DpsScript::held_with_peer(PeerTruth::Took)),
+                Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            ] {
+                watched(&mut ctx, op).await;
+            }
+            a_start_that_stops_over(&ctx, 1).await;
+        });
+    }
+
+    /// Row 26's teeth: a false ruling covers its own document only. A start that stops over a
+    /// LATER document of the register — one the service does not hold either — is red by row 17.
+    #[test]
+    #[should_panic(expected = "no cause allows it (Reboot, row 17)")]
+    fn a_stop_over_a_later_document_than_the_falsely_ruled_one_stays_with_row_17() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            for op in [
+                Op::OnlineSell(DpsScript::held_with_peer(PeerTruth::NotTook)),
+                Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            ] {
+                watched(&mut ctx, op).await;
+            }
+            PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+                .expect("the register's simulated tax service")
+                .forget_next_acceptance();
+            watched(
+                &mut ctx,
+                Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+            )
+            .await;
+            a_start_that_stops_over(&ctx, 2).await;
+        });
     }
 
     /// The table is exact on the rows the design names by example.
