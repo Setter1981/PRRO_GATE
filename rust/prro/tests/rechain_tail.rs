@@ -1230,7 +1230,7 @@ async fn an_hour_that_may_send_nothing(
 /// due pass delivers everything.
 #[tokio::test]
 async fn an_hour_with_the_tip_unread_never_stops_the_sales() {
-    for probe_first in [true, false] {
+    for probe_first in [false, true] {
         eprintln!("TRACE the probe's tick first: {probe_first}");
         let (g, _, ambiguity, before) = ready_to_drain(Tip::TheLostRequest).await;
         g.tax.last_chk_down(true);
@@ -1245,7 +1245,7 @@ async fn an_hour_with_the_tip_unread_never_stops_the_sales() {
 /// The same hour with the re-chain refused: a cashier's key is not there.
 #[tokio::test]
 async fn an_hour_with_the_rechain_refused_never_stops_the_sales() {
-    for probe_first in [true, false] {
+    for probe_first in [false, true] {
         eprintln!("TRACE the probe's tick first: {probe_first}");
         let (mut g, keys, ambiguity) = without_the_key_of_a_closed_shift().await;
         let before = tail(g.app.db()).await;
