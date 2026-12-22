@@ -46,7 +46,11 @@ impl Gateway for Refusing {
                 json!({"ok": false, "document_state": "REJECTED", "error_message": "the shift is not open"}),
             ),
         };
-        Ok(Reply { status, body })
+        Ok(Reply {
+            status,
+            body,
+            retry_after: None,
+        })
     }
 }
 

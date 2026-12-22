@@ -21,7 +21,9 @@
 //!   other answer, or none, stops the run before anything is sent.
 //!
 //! The gateway's refusal of an operation the device accepted is not an error of the run — it is
-//! what the run exists to find, and goes to the journal as a divergence.
+//! what the run exists to find, and goes to the journal as a divergence. The gateway's "come
+//! back" ([`is_gateway_busy`]) is not a refusal: it is waited for, and the same request is sent
+//! again.
 //!
 //! With a heartbeat (`--heartbeat-dir`) the run also counts what it does there and records why
 //! it stopped and every divergence (`crate::heartbeat`); without one nothing of that is done.
@@ -58,6 +60,9 @@ const CHECKS_KEPT: usize = 5000;
 pub struct Reply {
     pub status: u16,
     pub body: Value,
+    /// Its `Retry-After` header as sent, if it had one — read only when the gateway says "come
+    /// back" ([`is_gateway_busy`]).
+    pub retry_after: Option<String>,
 }
 
 /// The gateway, as the runner sees it. A register is the gateway's TEST fiscal number; each has
@@ -68,6 +73,53 @@ pub trait Gateway {
     fn post(&mut self, register: &str, command: &Value) -> Result<Reply, String>;
     /// `GET /v1/status/<register>`.
     fn status(&mut self, register: &str) -> Result<Reply, String>;
+    /// Wait `pause` after the gateway said "come back" ([`is_gateway_busy`]), before the same
+    /// request is sent again. The real gateway sleeps; a stand-in may only note it. (This
+    /// mirror has no stop of its own to cut the wait short: it runs in a console, and Ctrl+C
+    /// ends the process — the request waited for is not done, the next run sends it again.)
+    fn wait_busy(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
+/// The two codes with which the gateway says "come back": answered `503` with a `Retry-After`
+/// on every route while it installs a new version of itself (`GATEWAY_UPDATING`) and while a
+/// new process of it starts (`GATEWAY_STARTING`). Nothing was recorded for such a request; the
+/// client sends the SAME request with the SAME key again. They are the ingress contract's
+/// constants (`rust/prro-ingress-contract`: `GATEWAY_UPDATING`, `GATEWAY_STARTING`), written
+/// out here: this rig does not depend on that crate.
+pub const GATEWAY_BUSY_CODES: [&str; 2] = ["GATEWAY_UPDATING", "GATEWAY_STARTING"];
+/// The wait after a "come back" without a `Retry-After` that is a whole number of seconds.
+pub const BUSY_WAIT_DEFAULT: Duration = Duration::from_secs(5);
+/// The shortest wait a `Retry-After` gives, in seconds: never a busy loop.
+pub const BUSY_WAIT_MIN_SECS: u64 = 1;
+/// The longest wait a `Retry-After` gives, in seconds: the gateway is asked again at least
+/// once a minute.
+pub const BUSY_WAIT_MAX_SECS: u64 = 60;
+/// How long ONE request waits, in all, for a gateway that keeps saying "come back". An install
+/// takes 10–40 s; a failed one with its rollback a few minutes. Past this the request is treated
+/// as unanswered: the run stops there, the operation is not done, the next run sends it again.
+pub const BUSY_WAIT_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// Whether `reply` is the gateway's "come back" — HTTP `503` with one of
+/// [`GATEWAY_BUSY_CODES`] — and so NOT its answer. Any other 503 and any other 5xx is an
+/// answer, journalled as before.
+pub fn is_gateway_busy(reply: &Reply) -> bool {
+    reply.status == 503
+        && reply.body["error_code"]
+            .as_str()
+            .is_some_and(|code| GATEWAY_BUSY_CODES.contains(&code))
+}
+
+/// The wait the gateway asked for: its `Retry-After` in whole seconds, within
+/// [`BUSY_WAIT_MIN_SECS`]..=[`BUSY_WAIT_MAX_SECS`]; [`BUSY_WAIT_DEFAULT`] without one, or with
+/// one that is not a number of seconds.
+pub fn busy_wait(retry_after: Option<&str>) -> Duration {
+    retry_after
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or(BUSY_WAIT_DEFAULT, |seconds| {
+            Duration::from_secs(seconds.clamp(BUSY_WAIT_MIN_SECS, BUSY_WAIT_MAX_SECS))
+        })
 }
 
 /// How often an unanswered or still-in-progress command is asked again (always the same command,
@@ -1125,23 +1177,44 @@ impl<G: Gateway> Runner<'_, G> {
         Ok(steps)
     }
 
-    /// POST one command, asking again while the gateway is unreachable or still working.
+    /// POST one command, asking again while the gateway is unreachable or still working, and
+    /// after the wait it asked for while it says "come back" ([`is_gateway_busy`]) — always the
+    /// same command, the same key.
     fn send(&mut self, register: &str, command: &Value) -> Result<Reply, Stop> {
         self.verify(register)?;
+        let unreachable = |reason: String| Stop::GatewayUnreachable {
+            what: command["idempotency_key"]
+                .as_str()
+                .unwrap_or("a command")
+                .to_owned(),
+            reason,
+        };
         let mut last = String::new();
-        for attempt in 0..self.retry.attempts.max(1) {
-            if attempt > 0 {
+        let mut unanswered: u32 = 0;
+        let mut waited = Duration::ZERO;
+        // This POST repeats one that got no answer, or a 202.
+        let mut repeat = false;
+        loop {
+            if repeat {
                 std::thread::sleep(self.retry.pause);
             }
             self.beat(|h| {
                 h.add(counter::COMMANDS_POSTED, 1);
-                if attempt > 0 {
+                if repeat {
                     h.add(counter::RETRIES, 1);
                 }
             });
             match self.gateway.post(register, command) {
                 // 202 = accepted, not finished: the same request again returns the outcome.
                 Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
+                // "Come back": nothing was recorded — not an answer, not a retry; the same
+                // request again once the gateway's wait is over.
+                Ok(reply) if is_gateway_busy(&reply) => {
+                    self.wait_as_asked(&reply, &mut waited)
+                        .map_err(unreachable)?;
+                    repeat = false;
+                    continue;
+                }
                 Ok(reply) => {
                     if (500..=599).contains(&reply.status) {
                         self.beat(|h| h.add(counter::GATEWAY_5XX, 1));
@@ -1150,29 +1223,51 @@ impl<G: Gateway> Runner<'_, G> {
                 }
                 Err(reason) => last = reason,
             }
+            unanswered += 1;
+            if unanswered >= self.retry.attempts.max(1) {
+                return Err(unreachable(last));
+            }
+            repeat = true;
         }
-        Err(Stop::GatewayUnreachable {
-            what: command["idempotency_key"]
-                .as_str()
-                .unwrap_or("a command")
-                .to_owned(),
-            reason: last,
-        })
+    }
+
+    /// The gateway said "come back": wait as it asked ([`busy_wait`]), counted — unless this
+    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `Err` says why it is unanswered.
+    fn wait_as_asked(&mut self, reply: &Reply, waited: &mut Duration) -> Result<(), String> {
+        let pause = busy_wait(reply.retry_after.as_deref());
+        if *waited + pause > BUSY_WAIT_CAP {
+            return Err(format!(
+                "it still answers HTTP 503 {} after {} s of waiting",
+                reply.body["error_code"].as_str().unwrap_or("?"),
+                waited.as_secs()
+            ));
+        }
+        *waited += pause;
+        self.beat(|h| h.add(counter::GATEWAY_BUSY_WAITS, 1));
+        self.gateway.wait_busy(pause);
+        Ok(())
     }
 
     /// The register is a TEST one, as its gateway says — asked once per process, before the
-    /// first POST to it. Fails closed: any answer but `"fiscal_mode": "test"` stops the run.
+    /// first POST to it. Fails closed: any answer but `"fiscal_mode": "test"` stops the run. A
+    /// "come back" ([`is_gateway_busy`]) is no answer: waited for and asked again.
     fn verify(&mut self, register: &str) -> Result<(), Stop> {
         if self.verified.contains(register) {
             return Ok(());
         }
-        let reply = self
-            .gateway
-            .status(register)
-            .map_err(|reason| Stop::GatewayUnreachable {
-                what: format!("GET /v1/status/{register}"),
-                reason,
-            })?;
+        let unreachable = |reason: String| Stop::GatewayUnreachable {
+            what: format!("GET /v1/status/{register}"),
+            reason,
+        };
+        let mut waited = Duration::ZERO;
+        let reply = loop {
+            let reply = self.gateway.status(register).map_err(unreachable)?;
+            if !is_gateway_busy(&reply) {
+                break reply;
+            }
+            self.wait_as_asked(&reply, &mut waited)
+                .map_err(unreachable)?;
+        };
         let not_test = |reason: String| Stop::NotTest {
             register: register.to_owned(),
             reason,
@@ -1398,16 +1493,28 @@ impl Gateway for HttpGateway {
 }
 
 fn reply_of(result: Result<ureq::Response, ureq::Error>) -> Result<Reply, String> {
-    let (status, text) = match result {
-        Ok(response) => (response.status(), response.into_string()),
+    // An answer's `Retry-After` header, as sent.
+    let retry_after = |response: &ureq::Response| response.header("Retry-After").map(str::to_owned);
+    let (status, retry_after, text) = match result {
+        Ok(response) => (
+            response.status(),
+            retry_after(&response),
+            response.into_string(),
+        ),
         // A refusal (4xx / 5xx) is an answer too — its body says why.
-        Err(ureq::Error::Status(status, response)) => (status, response.into_string()),
+        Err(ureq::Error::Status(status, response)) => {
+            (status, retry_after(&response), response.into_string())
+        }
         Err(e) => return Err(e.to_string()),
     };
     let text = text.map_err(|e| format!("reading the gateway's answer failed: {e}"))?;
     let body = serde_json::from_str(&text)
         .map_err(|_| format!("the gateway answered HTTP {status} without JSON"))?;
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 #[cfg(test)]
