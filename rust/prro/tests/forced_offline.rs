@@ -1,0 +1,1001 @@
+//! A register sent offline by a command stays offline for the command's term, though the tax
+//! service answers (`offline_sync::offline_hold`), and the collector may be the one to send it
+//! (`offline_sync::collector_wish`).
+//!
+//! Driven through the doors: the operator's action runner, the REAL write path over a stub tax
+//! service, the return probe as the supervisor's loop calls it, the real drain, and the telemetry
+//! runner against a local stub collector. One hand-moved clock serves them all; the probe's
+//! monotonic clock is moved with it or apart from it. The ledger is scanned at the end of each.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use prro::admin::AdminError;
+use prro::app::App;
+use prro::config::AppConfig;
+use prro::crypto::session::SigningSession;
+use prro::db::models::enums::{DocState, FiscalMode, Protocol};
+use prro::db::models::ids::RequestId;
+use prro::db::repositories::ingress_inbox::{self as inbox, InboxInsertOutcome, NewInboxEntry};
+use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_repo};
+use prro::operator_actions::{ActionOutcome, ActionRunner, Entry, OperatorAction};
+use prro::runtime::bindings::{
+    BindingsRegistry, KeyLoadFailure, OperatorKeyLoader, RegistryHandle,
+};
+use prro::runtime::coding::Coding;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::ingress::seam::{FiscalError, WritePathEntry};
+use prro::services::offline_sync::auto_entry::DpsReachability;
+use prro::services::offline_sync::offline_hold::{self, Deadlines, Hold};
+use prro::services::offline_sync::return_online_probe::{SkipReason, TickOutcome};
+use prro::services::reconciliation::runtime::RuntimeView;
+use prro::services::time_budget::Clock;
+use prro::services::write_path::stage_sign::SigningContext;
+use prro::telemetry::runner::Runner;
+use prro::telemetry::{consent, queue, TelemetryHandle};
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+};
+use prro::transports::dps::error::DpsError;
+use prro::transports::dps::RawSendObservation;
+use prro::ScheduledDrainOutcome;
+use prro_telemetry_contract as c;
+
+use common::{ack, det_signing_ctx, det_signing_ctx_for, StubDpsChannel};
+
+const FN: &str = "4000000023";
+const CASHIER: &str = "test-cashier";
+const SELL_PAYLOAD: &str = r#"{"items":[{"code":"item-1","name":"Test item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer");
+const START: &str = "2026-07-10T12:00:00Z";
+const H: u32 = 3_600;
+/// Nobody listens there.
+const NOWHERE: &str = "http://127.0.0.1:9";
+
+fn t(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+// ── the register ─────────────────────────────────────────────────────────────────────────────
+
+struct FixtureLoader;
+#[async_trait]
+impl OperatorKeyLoader for FixtureLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        _key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        let mut ctx = det_signing_ctx_for(operator_id);
+        ctx.session = SigningSession::new_for_test(
+            operator_id.to_string(),
+            [7u8; 32],
+            FIXTURE_CERT_DER.to_vec(),
+        );
+        Ok(ctx)
+    }
+}
+
+/// The clock of the wall, moved by hand.
+struct Wall(Mutex<DateTime<Utc>>);
+impl Clock for Wall {
+    fn now_utc(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct Link(AtomicBool);
+#[async_trait]
+impl DpsReachability for Link {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A tax service that always says it is there; counts how often it was asked.
+struct Answers(AtomicUsize);
+#[async_trait]
+impl DpsChannel for Answers {
+    async fn send_chk(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        unreachable!("the return probe sends nothing")
+    }
+    async fn send_chk_observed(
+        &self,
+        _: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        unreachable!("the return probe sends nothing")
+    }
+    async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        unreachable!("the return probe asks statusRro only")
+    }
+    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        unreachable!("the return probe asks statusRro only")
+    }
+    async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "Петренко".into(),
+        })
+    }
+    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        unreachable!("the return probe asks statusRro only")
+    }
+    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        unreachable!("the return probe asks statusRro only")
+    }
+}
+
+fn kvt1(sfn: &str) -> CheckAck {
+    CheckAck {
+        id: sfn.into(),
+        id_sign: vec![],
+        data_sign: vec![0xDE; 64],
+    }
+}
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    app: App,
+    wp: InlineWritePath,
+    link: Arc<Link>,
+    wall: Arc<Wall>,
+    /// The probe's monotonic clock, seconds since the service's start.
+    mono: AtomicU64,
+    start: Instant,
+    actions: Arc<ActionRunner>,
+    holds: Deadlines,
+    tax: Answers,
+    telemetry: TelemetryHandle,
+}
+
+/// A register with a shift opened ONLINE, six offline codes, the link up. `extra` — more of the
+/// config.
+async fn rig_with(url: &str, extra: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("forced.db").display().to_string();
+    let cfg = AppConfig::from_toml(&format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{path}\"\n\
+         secure_db_path = \"{path}_secure\"\n\n[admin_ui]\nenabled = false\n\
+         listen = \"127.0.0.1:8445\"\n\n[telemetry]\nurl = \"{url}\"\npulse_seconds = 3600\n\n\
+         {extra}\n"
+    ))
+    .unwrap();
+    let telemetry = TelemetryHandle::new(&cfg, Arc::new(tokio::sync::Notify::new()), t(START));
+    let app = App::boot(cfg).await.unwrap();
+    fn_cfg::insert(
+        app.db(),
+        &fn_cfg::NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    ops_repo::insert(
+        app.db_secure(),
+        &ops_repo::NewOperator {
+            operator_id: CASHIER.into(),
+            fiscal_number: FN.into(),
+            name: "Cashier".into(),
+            key_path: "/tmp/k1.dat".into(),
+            key_pass_enc: Coding::encode(b"secret1").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let dps: Arc<dyn DpsChannel> = Arc::new(
+        StubDpsChannel::with_queue(vec![Ok(ack("DPS-SFN-OPEN"))])
+            .with_last_chk_queue(vec![Ok(kvt1("DPS-SFN-OPEN"))]),
+    );
+    let registry = Arc::new(
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+            .await
+            .unwrap(),
+    );
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, next_lnd, \
+         backend_profile_id, transport_profile_id) VALUES (?, 'ONLINE', 'CLOSED', NULL, 1, 'b', 't')",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let wall = Arc::new(Wall(Mutex::new(t(START))));
+    let link = Arc::new(Link(AtomicBool::new(true)));
+    let wp = InlineWritePath::new_with_clock(app.clone(), registry.clone(), wall.clone())
+        .with_reachability(link.clone());
+    let actions = Arc::new(
+        ActionRunner::in_service(app.clone(), RegistryHandle::fixed(registry))
+            .with_clock(wall.clone()),
+    );
+    let rig = Rig {
+        _dir: dir,
+        app,
+        wp,
+        link,
+        wall,
+        mono: AtomicU64::new(0),
+        start: Instant::now(),
+        actions,
+        holds: Deadlines::default(),
+        tax: Answers(AtomicUsize::new(0)),
+        telemetry,
+    };
+    rig.codes(6).await;
+    let opened = rig.request("SHIFT_OPEN", r#"{"opening_sum_kop":0}"#).await;
+    assert_eq!(opened.unwrap(), DocState::Ack, "the shift is opened online");
+    rig
+}
+
+async fn rig() -> Rig {
+    rig_with(NOWHERE, "").await
+}
+
+impl Rig {
+    fn db(&self) -> &SqlitePool {
+        self.app.db()
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        self.wall.now_utc()
+    }
+
+    /// The wall clock alone (set by hand, or gone on while the service stood).
+    fn wall_moves(&self, secs: i64) {
+        *self.wall.0.lock().unwrap() += chrono::Duration::seconds(secs);
+    }
+
+    /// Time passes: both clocks.
+    fn pass(&self, secs: u32) {
+        self.wall_moves(i64::from(secs));
+        self.mono.fetch_add(u64::from(secs), Ordering::SeqCst);
+    }
+
+    /// The service is started again: nothing in memory is left.
+    fn restart(&mut self) {
+        self.holds = Deadlines::default();
+        self.start = Instant::now() + Duration::from_secs(1_000_000);
+    }
+
+    async fn codes(&self, n: usize) {
+        let codes: Vec<String> = (0..n).map(|i| format!("TOS-CODE-{i}")).collect();
+        prro::admin::seed_dps_offline_codes(self.db(), FN, &codes)
+            .await
+            .unwrap();
+    }
+
+    async fn request(&self, op: &str, payload: &str) -> Result<DocState, FiscalError> {
+        let request_id: [u8; 16] = *RequestId::new().as_bytes();
+        let entry = NewInboxEntry {
+            request_id,
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: op.into(),
+            idempotency_key: format!("idem-{op}-{}", uuid::Uuid::from_bytes(request_id)),
+            payload_json: payload.into(),
+            payload_sha256_canonical: Sha256::digest(payload.as_bytes()).into(),
+            correlation_id: None,
+            signed_by_cashier_id: Some(CASHIER.into()),
+            driver_id: Some("drv-test".into()),
+            business_ts: Some(self.now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            total_sum_kop: (op == "SELL").then_some(15_000),
+        };
+        let InboxInsertOutcome::Created(row) = inbox::insert(self.db(), &entry).await.unwrap()
+        else {
+            panic!("a fresh inbox row");
+        };
+        self.wp.fiscalize(&row).await.map(|o| o.document_state)
+    }
+
+    /// One offline sale.
+    async fn sell_offline(&self) {
+        assert_eq!(
+            self.request("SELL", SELL_PAYLOAD).await.unwrap(),
+            DocState::OfflineLocalAck
+        );
+    }
+
+    /// The code the write path refuses the next sale with.
+    async fn sale_refused(&self) -> &'static str {
+        match self.request("SELL", SELL_PAYLOAD).await {
+            Err(FiscalError::OfflineRefused { code, .. }) => code,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    async fn go_offline(&self, entry: Entry, for_s: u32) -> Result<ActionOutcome, AdminError> {
+        self.actions
+            .run_in_service(
+                OperatorAction::GoOffline {
+                    fiscal_number: FN.into(),
+                    reason: "the tax service answers wrongly".into(),
+                    for_s,
+                },
+                entry,
+            )
+            .await
+    }
+
+    /// A person's go-online, the backlog of `sales` taken by the tax service: ONLINE again.
+    async fn go_online_and_deliver(&self, sales: usize) {
+        self.actions
+            .run_in_service(
+                OperatorAction::GoOnline {
+                    fiscal_number: FN.into(),
+                    reason: "it is well again".into(),
+                },
+                Entry::ControlChannel,
+            )
+            .await
+            .unwrap();
+        self.deliver(sales).await;
+    }
+
+    /// The drain of a GOING_ONLINE register: BEGIN, the sales, END.
+    async fn deliver(&self, sales: usize) {
+        let sfn = |i: usize| format!("DPS-DRAIN-{i}-{}", self.now().timestamp());
+        let n = if sales == 0 { 0 } else { sales + 2 };
+        let dps = StubDpsChannel::with_queue((0..n).map(|i| Ok(ack(&sfn(i)))).collect())
+            .with_last_chk_queue((0..n).map(|i| Ok(kvt1(&sfn(i)))).collect());
+        let signing_ctx = det_signing_ctx();
+        let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+        let view = RuntimeView {
+            dps: &dps,
+            signing_ctx: &signing_ctx,
+            fn_sign: &fn_sign,
+        };
+        let ran = self
+            .app
+            .drain_offline_backlog_scheduled(FN, &view)
+            .await
+            .expect("the drain runs for a GOING_ONLINE register");
+        assert!(
+            matches!(&ran, ScheduledDrainOutcome::Ran(summary) if summary.finalized()),
+            "{ran:?}"
+        );
+        assert_eq!(self.mode().await, "ONLINE");
+    }
+
+    /// The supervisor's probe of the register: was the tax service asked?
+    async fn asks(&self) -> bool {
+        let before = self.tax.0.load(Ordering::SeqCst);
+        let mode = self.mode().await;
+        let outcome = offline_hold::probe_unless_held(
+            self.db(),
+            &self.holds,
+            self.wall.as_ref(),
+            self.start + Duration::from_secs(self.mono.load(Ordering::SeqCst)),
+            self.app.config().offline.enforcement_toggles(),
+            &self.tax,
+            FN,
+            &CheckSignBlob(vec![0xAB, 0xCD]),
+        )
+        .await
+        .unwrap();
+        let asked = self.tax.0.load(Ordering::SeqCst) > before;
+        match outcome {
+            TickOutcome::Success { .. } => {
+                assert!(asked);
+                assert_eq!(self.mode().await, "GOING_ONLINE");
+            }
+            TickOutcome::Skipped { reason, .. } => {
+                assert!(!asked, "passed by BEFORE the question");
+                assert_eq!(reason, SkipReason::HeldOffline);
+                assert_eq!(self.mode().await, mode, "and nothing moved");
+            }
+            other => panic!("{other:?}"),
+        }
+        asked
+    }
+
+    async fn mode(&self) -> String {
+        self.text("SELECT mode FROM node_state").await
+    }
+
+    async fn text(&self, sql: &str) -> String {
+        sqlx::query_scalar(sql).fetch_one(self.db()).await.unwrap()
+    }
+
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sql).execute(self.db()).await.unwrap();
+    }
+
+    /// The hold in force.
+    async fn hold(&self) -> Option<Hold> {
+        offline_hold::shown(self.db(), FN, self.now())
+            .await
+            .unwrap()
+    }
+
+    /// The audit rows of `event`: `(actor, payload)`, oldest first.
+    async fn rows(&self, event: &str) -> Vec<(Option<String>, serde_json::Value)> {
+        sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT actor, event_payload_json FROM audit_log WHERE event_type = ? \
+             ORDER BY audit_id",
+        )
+        .bind(event)
+        .fetch_all(self.db())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(actor, payload)| (actor, serde_json::from_str(&payload).unwrap()))
+        .collect()
+    }
+
+    /// Why each hold removed so far was, and by whom.
+    async fn removed(&self) -> Vec<(String, Option<String>)> {
+        self.rows(offline_hold::REMOVED)
+            .await
+            .into_iter()
+            .map(|(actor, p)| (p["why"].as_str().unwrap().to_string(), actor))
+            .collect()
+    }
+
+    async fn ledger_is_clean(&self) {
+        assert_eq!(
+            prro::db::invariant_scan::scan(self.db()).await.unwrap(),
+            vec![]
+        );
+    }
+}
+
+fn because(why: &str) -> Vec<(String, Option<String>)> {
+    vec![(why.to_string(), None)]
+}
+
+// ── the hold and the probe ───────────────────────────────────────────────────────────────────
+
+/// The term, whole: sales go on offline, the tax service is not asked; at its end it is, and the
+/// register comes back by the ordinary way.
+#[tokio::test]
+async fn a_held_register_is_not_asked_about_until_the_term_ends() {
+    let rig = rig().await;
+    let done = rig.go_offline(Entry::ControlChannel, 2 * H).await.unwrap();
+    let ActionOutcome::WentOffline(done) = done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(
+        (done.hold_until, done.hold_for_s, done.hold_replaced),
+        (Some(t("2026-07-10T14:00:00Z")), 2 * H, false)
+    );
+    let went = rig.rows("ADMIN_GO_OFFLINE").await;
+    assert_eq!(went[0].1["hold_for_s"], 2 * H);
+    let hold = rig.hold().await.unwrap();
+    assert_eq!((hold.by.as_str(), hold.for_s), ("cli", 2 * H));
+
+    assert!(!rig.asks().await);
+    rig.sell_offline().await;
+    rig.pass(2 * H - 1);
+    assert!(!rig.asks().await, "one second left");
+    rig.sell_offline().await;
+    assert_eq!(rig.removed().await, []);
+    rig.pass(1);
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, because("TERM_ENDED"));
+    assert_eq!(rig.hold().await, None);
+    rig.deliver(2).await;
+    rig.ledger_is_clean().await;
+}
+
+/// An outage the gateway found itself has no term: the probe asks at its next look.
+#[tokio::test]
+async fn an_automatic_offline_is_not_held() {
+    let rig = rig().await;
+    rig.link.0.store(false, Ordering::SeqCst);
+    rig.sell_offline().await;
+    assert_eq!(rig.mode().await, "OFFLINE");
+    assert_eq!(rig.hold().await, None);
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, []);
+    rig.deliver(1).await;
+    rig.ledger_is_clean().await;
+}
+
+/// The end is kept by the wall clock and counted by the monotonic one: a restart takes what is
+/// left, never more than the term; a clock moved while the service runs changes nothing.
+#[tokio::test]
+async fn a_restart_counts_the_remainder_and_no_clock_prolongs_it() {
+    let mut rig = rig().await;
+    rig.go_offline(Entry::AdminPage, H).await.unwrap();
+    assert!(!rig.asks().await);
+    // Running: the wall clock is set a day back, then two hours ahead.
+    rig.wall_moves(-24 * 3_600);
+    rig.pass(600);
+    assert!(!rig.asks().await);
+    rig.wall_moves(26 * 3_600);
+    assert!(!rig.asks().await, "3 000 s of it are left");
+    rig.wall_moves(-2 * 3_600);
+
+    // Stood for ten minutes, and started: 2 400 s are left.
+    rig.wall_moves(600);
+    rig.restart();
+    assert!(!rig.asks().await);
+    rig.pass(2_399);
+    assert!(!rig.asks().await);
+
+    // Started again with the clock a day behind: the row's end is a day and a second away, but
+    // no more than the term is taken.
+    rig.wall_moves(-24 * 3_600);
+    rig.restart();
+    assert!(!rig.asks().await);
+    rig.pass(H - 1);
+    assert!(!rig.asks().await);
+    rig.pass(1);
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, because("TERM_ENDED"));
+    rig.deliver(0).await;
+    rig.ledger_is_clean().await;
+}
+
+/// The term ended while the service stood: the first look asks.
+#[tokio::test]
+async fn a_term_that_ended_while_the_service_stood_is_over_at_the_start() {
+    let mut rig = rig().await;
+    rig.go_offline(Entry::AdminPage, H).await.unwrap();
+    rig.wall_moves(i64::from(H));
+    rig.restart();
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, because("TERM_ENDED"));
+    rig.ledger_is_clean().await;
+}
+
+/// The session's 36 hours: where the write path refuses the sale, the hold ends — by the same
+/// code; with the limit lifted neither happens.
+#[tokio::test]
+async fn the_hold_ends_where_the_session_limit_stops_the_sales() {
+    let past = "UPDATE offline_sessions SET opened_at = '2026-07-08T23:59:59Z'";
+    let held = rig().await;
+    held.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    held.sell_offline().await;
+    held.sql("UPDATE offline_sessions SET opened_at = '2026-07-09T00:00:01Z'")
+        .await;
+    assert!(!held.asks().await, "a second before 36 h");
+    held.sql(past).await;
+    let code = held.sale_refused().await;
+    assert_eq!(code, "OFFLINE_SESSION_LIMIT_EXCEEDED");
+    assert!(held.asks().await);
+    assert_eq!(held.removed().await, because(code));
+    held.deliver(1).await;
+    held.ledger_is_clean().await;
+
+    let lifted = rig_with(NOWHERE, "[offline]\nemergency_regime = true").await;
+    lifted.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    lifted.sql(past).await;
+    lifted.sell_offline().await;
+    assert!(!lifted.asks().await, "the sales go on, and so does the hold");
+    lifted.ledger_is_clean().await;
+}
+
+/// The month's 168 hours.
+#[tokio::test]
+async fn the_hold_ends_where_the_month_limit_stops_the_sales() {
+    let rig = rig().await;
+    // 167 h 50 min of the month are spent.
+    rig.sql(&format!(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, \
+         closed_at) VALUES (randomblob(16), '{FN}', 'CLOSED', '2026-07-01T00:00:00Z', \
+         '2026-07-07T23:50:00Z')"
+    ))
+    .await;
+    rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    rig.sell_offline().await;
+    rig.pass(300);
+    assert!(!rig.asks().await);
+    rig.pass(301);
+    let code = rig.sale_refused().await;
+    assert_eq!(code, "OFFLINE_MONTH_LIMIT_EXCEEDED");
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, because(code));
+    rig.deliver(1).await;
+}
+
+/// The codes: six, one for the session's BEGIN, one kept for the shift's Z.
+#[tokio::test]
+async fn the_hold_ends_when_the_codes_run_out() {
+    let rig = rig().await;
+    rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    for _ in 0..3 {
+        rig.sell_offline().await;
+    }
+    assert!(!rig.asks().await, "one more sale can be issued");
+    rig.sell_offline().await;
+    let code = rig.sale_refused().await;
+    assert_eq!(code, "OFFLINE_CODE_RESERVE_HELD");
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await, because(code));
+    rig.deliver(4).await;
+    rig.ledger_is_clean().await;
+}
+
+/// A person's go-online ends it. A row of a session that is over — left behind by whatever —
+/// holds no later one.
+#[tokio::test]
+async fn a_hold_is_of_its_own_session_only() {
+    let rig = rig().await;
+    rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    rig.sell_offline().await;
+    let row = rig
+        .text("SELECT value FROM gateway_meta WHERE key LIKE 'offline.hold.%'")
+        .await;
+    rig.go_online_and_deliver(1).await;
+    assert_eq!(
+        rig.removed().await,
+        [("GO_ONLINE".to_string(), Some("cli".to_string()))]
+    );
+    assert_eq!(rig.hold().await, None);
+
+    rig.sql(&format!(
+        "INSERT INTO gateway_meta (key, value) VALUES ('{}', '{row}')",
+        offline_hold::key(FN)
+    ))
+    .await;
+    rig.pass(60);
+    rig.link.0.store(false, Ordering::SeqCst);
+    rig.sell_offline().await;
+    assert_eq!(rig.hold().await, None, "nor is it shown");
+    assert!(rig.asks().await);
+    assert_eq!(rig.removed().await[1..], because("SESSION_OVER"));
+    rig.deliver(1).await;
+    rig.ledger_is_clean().await;
+}
+
+// ── the collector's wishes ───────────────────────────────────────────────────────────────────
+
+/// A local collector that answers every request with what it wishes.
+#[derive(Clone)]
+struct Collector {
+    url: String,
+    answer: Arc<Mutex<String>>,
+}
+
+impl Collector {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let me = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            answer: Arc::default(),
+        };
+        me.wishes(vec![], vec![]);
+        let s = me.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut tmp) = (Vec::new(), [0u8; 8192]);
+                    // The whole request, before the answer: the head, then its declared body.
+                    let mut want = None;
+                    while want.is_none_or(|w| buf.len() < w) {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if want.is_none() {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                                let len: usize = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .map_or(0, |v| v.trim().parse().unwrap());
+                                want = Some(i + 4 + len);
+                            }
+                        }
+                    }
+                    let answer = s.answer.lock().unwrap().clone();
+                    let resp = format!(
+                        "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        me
+    }
+
+    /// From now on it wishes these: `(fiscal number, seconds, the wish's id)`, `(fiscal number,
+    /// the wish's id)`.
+    fn wishes(&self, offline: Vec<(&str, u32, &str)>, back: Vec<(&str, &str)>) {
+        let advice = c::Advice {
+            forced_offline: offline
+                .into_iter()
+                .map(|(fiscal_number, for_s, wish)| c::ForcedOffline {
+                    fiscal_number: fiscal_number.into(),
+                    for_s,
+                    wish: wish.into(),
+                })
+                .collect(),
+            return_online: back
+                .into_iter()
+                .map(|(fiscal_number, wish)| c::ReturnOnline {
+                    fiscal_number: fiscal_number.into(),
+                    wish: wish.into(),
+                })
+                .collect(),
+            ..c::Advice::default()
+        };
+        *self.answer.lock().unwrap() = serde_json::to_string(&advice).unwrap();
+    }
+}
+
+/// A register whose service reports to a collector.
+struct Reporting {
+    rig: Rig,
+    collector: Collector,
+    runner: Runner,
+}
+
+impl std::ops::Deref for Reporting {
+    type Target = Rig;
+    fn deref(&self) -> &Rig {
+        &self.rig
+    }
+}
+
+impl Reporting {
+    async fn new(extra: &str) -> Self {
+        let collector = Collector::new().await;
+        let rig = rig_with(&collector.url, extra).await;
+        consent::set_level(rig.db(), 1, true, &rig.telemetry.queue_dir, "test")
+            .await
+            .unwrap();
+        let runner = Runner::new(rig.db().clone(), rig.telemetry.clone())
+            .with_actions(rig.actions.clone());
+        let mut me = Self {
+            rig,
+            collector,
+            runner,
+        };
+        assert!(me.tick().await, "the first report");
+        me
+    }
+
+    /// One look of the telemetry loop: was a report made?
+    async fn tick(&mut self) -> bool {
+        let now = self.rig.now();
+        self.runner.tick_at(now).await.unwrap().queued
+    }
+
+    /// A quarter of an hour later: a report, and what its answer brings.
+    async fn answered(&mut self) {
+        self.rig.pass(900);
+        assert!(self.tick().await, "a report every quarter of an hour");
+    }
+
+    /// The report half a minute after something came of a wish.
+    async fn report_soon(&mut self) -> c::Report {
+        self.rig.pass(30);
+        assert!(self.tick().await, "what came of it is said at once");
+        self.said()
+    }
+
+    /// The newest report.
+    fn said(&self) -> c::Report {
+        let dir = &self.rig.telemetry.queue_dir;
+        assert!(queue::list(dir).is_empty(), "the collector takes them all");
+        serde_json::from_slice(&queue::last_sent(dir).unwrap()).unwrap()
+    }
+
+    /// What the newest report says of the last wish: its id, and what came of it.
+    fn outcome(&self) -> (String, String) {
+        let said = self.said().offline_wishes;
+        assert_eq!(said.len(), 1, "{said:?}");
+        (said[0].wish.clone(), said[0].code.clone())
+    }
+
+    /// The refusals recorded: their codes.
+    async fn refusals(&self) -> Vec<String> {
+        self.rig
+            .rows("COLLECTOR_OFFLINE_WISH_REFUSED")
+            .await
+            .into_iter()
+            .map(|(actor, p)| {
+                assert_eq!(actor.as_deref(), Some("collector"));
+                p["code"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+}
+
+fn said(wish: &str, code: &str) -> (String, String) {
+    (wish.to_string(), code.to_string())
+}
+
+/// Sent offline by the collector: held, by its name, in the audit and in the report; carried out
+/// once, however often the answer repeats it.
+#[tokio::test]
+async fn the_collector_sends_a_register_offline_once() {
+    let mut r = Reporting::new("").await;
+    r.collector.wishes(vec![(FN, 2 * H, "w1")], vec![]);
+    r.answered().await;
+    assert_eq!(r.mode().await, "OFFLINE");
+    let hold = r.hold().await.unwrap();
+    assert_eq!((hold.by.as_str(), hold.for_s), ("collector", 2 * H));
+    let went = r.rows("ADMIN_GO_OFFLINE").await;
+    assert_eq!(went[0].0.as_deref(), Some("collector"));
+    assert_eq!(went[0].1["hold_for_s"], 2 * H);
+    let calls = r.rows("OPERATOR_ACTION").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["via"], "collector");
+    assert_eq!(calls[0].1["command"], "go-offline");
+
+    let report = r.report_soon().await;
+    assert_eq!(r.outcome(), said("w1", "DONE"));
+    let session = &report.offline_sessions[0];
+    assert_eq!(session.went_offline_by.as_deref(), Some("collector"));
+    assert_eq!(session.held_by.as_deref(), Some("collector"));
+    assert_eq!(
+        session.held_until.as_deref().map(t),
+        Some(t("2026-07-10T14:15:00Z"))
+    );
+    assert!(!r.asks().await);
+    r.sell_offline().await;
+
+    // A person brings the register back; the same wish, still repeated, is not done again.
+    r.go_online_and_deliver(1).await;
+    r.answered().await;
+    assert_eq!(r.mode().await, "ONLINE");
+    assert_eq!(r.said().offline_sessions[0].held_until, None);
+    // Another wish is another matter.
+    r.collector.wishes(vec![(FN, 60, "w2")], vec![]);
+    r.answered().await;
+    assert_eq!(r.mode().await, "OFFLINE");
+    assert_eq!(r.rows("OPERATOR_ACTION").await.len(), 3);
+    assert_eq!(r.refusals().await, [""; 0]);
+    r.ledger_is_clean().await;
+}
+
+/// "Return" takes the hold away and does no more: the register comes back when the tax service
+/// answers the probe.
+#[tokio::test]
+async fn the_collectors_return_only_lets_the_probe_ask() {
+    let mut r = Reporting::new("").await;
+    r.collector.wishes(vec![(FN, 100 * H, "w1")], vec![]);
+    r.answered().await;
+    assert!(!r.asks().await);
+    r.collector.wishes(vec![], vec![(FN, "w2")]);
+    r.report_soon().await;
+    assert_eq!(r.hold().await, None);
+    assert_eq!(
+        r.removed().await,
+        [("RETURN_WISHED".to_string(), Some("collector".to_string()))]
+    );
+    assert_eq!(r.mode().await, "OFFLINE", "the wish itself moves nothing");
+    assert_eq!(r.rows("ADMIN_GO_ONLINE").await.len(), 0);
+    r.report_soon().await;
+    assert_eq!(r.outcome(), said("w2", "DONE"));
+    assert!(r.asks().await);
+    r.deliver(0).await;
+    r.ledger_is_clean().await;
+}
+
+/// Each refusal: nothing changed, recorded once though the wish is repeated, and said in the
+/// reports.
+#[tokio::test]
+async fn a_refused_wish_changes_nothing_and_is_recorded_once() {
+    const FORBIDDEN: &str = "[offline]\ncollector_may_force = false";
+    const OTHER: &str = "4000000099";
+    for (extra, sql, register, code) in [
+        (FORBIDDEN, "", FN, "NOT_ALLOWED"),
+        ("", "", OTHER, "UNKNOWN_REGISTER"),
+        (
+            "",
+            "UPDATE fiscal_number_config SET offline_enabled = 0",
+            FN,
+            "OFFLINE_DISABLED",
+        ),
+        ("", "DELETE FROM offline_codes", FN, "NO_OFFLINE_CODES"),
+    ] {
+        let mut r = Reporting::new(extra).await;
+        if !sql.is_empty() {
+            r.sql(sql).await;
+        }
+        r.collector.wishes(vec![(register, H, "w1")], vec![]);
+        r.answered().await;
+        r.report_soon().await;
+        assert_eq!(r.outcome(), said("w1", code), "{code}");
+        r.answered().await;
+        assert_eq!(r.refusals().await, [code]);
+        assert_eq!(r.mode().await, "ONLINE", "{code}");
+        assert_eq!(r.rows("OPERATOR_ACTION").await.len(), 0, "{code}");
+        assert_eq!(
+            r.text("SELECT CAST(COUNT(*) AS TEXT) FROM offline_sessions")
+                .await,
+            "0",
+            "{code}"
+        );
+        if code == "OFFLINE_DISABLED" {
+            // The register's switch is the collector's bound, not the person's.
+            r.go_offline(Entry::AdminPage, H).await.unwrap();
+        }
+        if code == "NO_OFFLINE_CODES" {
+            // What stood in the way is gone: the same wish, repeated, is carried out.
+            r.codes(8).await;
+            r.answered().await;
+            r.report_soon().await;
+            assert_eq!(r.outcome(), said("w1", "DONE"));
+            assert_eq!(r.mode().await, "OFFLINE");
+        }
+        r.ledger_is_clean().await;
+    }
+}
+
+/// The config's switch stops a return too, and a standing hold runs out by itself.
+#[tokio::test]
+async fn with_the_collector_forbidden_a_return_is_refused_too() {
+    let mut r = Reporting::new("[offline]\ncollector_may_force = false").await;
+    r.go_offline(Entry::AdminPage, H).await.unwrap();
+    r.collector.wishes(vec![], vec![(FN, "w1")]);
+    r.answered().await;
+    r.report_soon().await;
+    assert_eq!(r.outcome(), said("w1", "NOT_ALLOWED"));
+    assert!(!r.asks().await);
+    r.ledger_is_clean().await;
+}
+
+/// The person at the PC wins: their term replaces the collector's, and the collector neither
+/// replaces nor ends it.
+#[tokio::test]
+async fn a_persons_term_replaces_the_collectors_and_stands() {
+    let mut r = Reporting::new("").await;
+    r.collector.wishes(vec![(FN, 2 * H, "w1")], vec![]);
+    r.answered().await;
+    // The collector's own newer wish takes the older one's place …
+    r.collector.wishes(vec![(FN, 3 * H, "w2")], vec![]);
+    r.report_soon().await;
+    let hold = r.hold().await.unwrap();
+    assert_eq!((hold.by.as_str(), hold.for_s), ("collector", 3 * H));
+
+    // … and a person's takes the collector's.
+    let done = r.go_offline(Entry::AdminPage, 10 * H).await.unwrap();
+    assert!(
+        matches!(&done, ActionOutcome::WentOffline(o) if o.hold_replaced && o.hold_for_s == 10 * H),
+        "{done:?}"
+    );
+    let persons = r.hold().await.unwrap();
+    assert_eq!((persons.by.as_str(), persons.for_s), ("admin_ui", 10 * H));
+    assert_eq!(persons.session, hold.session, "the session goes on");
+    let replaced = r.rows(offline_hold::REPLACED).await;
+    assert_eq!(replaced.len(), 2);
+    assert_eq!(replaced[1].0.as_deref(), Some("admin_ui"));
+    assert_eq!(replaced[1].1["was_by"], "collector");
+
+    for (wish, back) in [("w3", false), ("w4", true)] {
+        if back {
+            r.collector.wishes(vec![], vec![(FN, wish)]);
+        } else {
+            r.collector.wishes(vec![(FN, 60, wish)], vec![]);
+        }
+        r.answered().await;
+        r.report_soon().await;
+        assert_eq!(r.outcome(), said(wish, "HELD_BY_A_PERSON"));
+        assert_eq!(r.hold().await.as_ref(), Some(&persons));
+    }
+    r.pass(5 * H);
+    assert!(!r.asks().await, "past the collector's three hours");
+    r.ledger_is_clean().await;
+}
