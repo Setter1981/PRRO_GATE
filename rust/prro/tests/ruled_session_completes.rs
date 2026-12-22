@@ -1146,10 +1146,11 @@ async fn d8_a_stop_the_ruling_returned_the_shift_from_does_not_return_it_again()
     issue(&g, CASHIER_A, "Z_REPORT", "again-z", NO_GOODS).await;
     assert_eq!(projection(pool).await.0, CLPD, "fixture");
     link_back(&g).await;
-    let draining = sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE state = 'OPEN'")
-        .execute(pool)
-        .await
-        .unwrap();
+    let draining =
+        sqlx::query("UPDATE offline_sessions SET state = 'DRAINING' WHERE state = 'OPEN'")
+            .execute(pool)
+            .await
+            .unwrap();
     assert_eq!(draining.rows_affected(), 1);
     escalated_without_a_row(pool, current(pool).await).await;
     not_returned_again(&g, 0).await;
