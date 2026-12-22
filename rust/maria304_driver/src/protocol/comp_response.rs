@@ -261,10 +261,7 @@ mod tests {
     #[test]
     fn roundtrip_via_parse_recovers_populated_fields() {
         let original = CompBuilder::new(4242, 55_500, 10_000).with_included_tax(9_250, 1_667);
-        assert_eq!(
-            CompBuilder::parse_body(&original.to_body()),
-            Some(original)
-        );
+        assert_eq!(CompBuilder::parse_body(&original.to_body()), Some(original));
     }
 
     #[test]

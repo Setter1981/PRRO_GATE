@@ -569,10 +569,7 @@ mod tests {
         assert_eq!(settings.heartbeat_dir, Some(here.join("companions")));
         assert_eq!(settings.folder, here.join("spool folder"));
         assert!(settings.from_now);
-        assert_eq!(
-            settings.gateways["4000000001"],
-            "http://127.0.0.1:18081"
-        );
+        assert_eq!(settings.gateways["4000000001"], "http://127.0.0.1:18081");
         assert_eq!(settings.config.devices["192.0.2.10:9100"], "4000000001");
         assert_eq!(settings.config.cashiers["Касир 1"], "1234567890");
         assert_eq!(settings.config.maps.tax["БА"], 4);

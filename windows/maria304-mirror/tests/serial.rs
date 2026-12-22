@@ -130,7 +130,10 @@ impl Tap {
             "ports_open",
             json!({"listen_port": "COM11", "device_port": PORT, "settings": "115200 8E2"}),
         );
-        tap.event("lines", json!({"side": "device", "port": PORT, "cts": true}));
+        tap.event(
+            "lines",
+            json!({"side": "device", "port": PORT, "cts": true}),
+        );
         tap
     }
 
@@ -212,13 +215,22 @@ impl Tap {
 
     /// The program opens its end of the port.
     fn program_opens(&mut self) {
-        self.event("lines", json!({"side": "client", "port": "COM11", "dsr": true}));
-        self.event("open", json!({"peer": "COM11", "device": PORT, "seen_as": "DSR/DCD on"}));
+        self.event(
+            "lines",
+            json!({"side": "client", "port": "COM11", "dsr": true}),
+        );
+        self.event(
+            "open",
+            json!({"peer": "COM11", "device": PORT, "seen_as": "DSR/DCD on"}),
+        );
     }
 
     /// The program closes its end; the link goes on.
     fn program_closes(&mut self) {
-        self.event("lines", json!({"side": "client", "port": "COM11", "dsr": false}));
+        self.event(
+            "lines",
+            json!({"side": "client", "port": "COM11", "dsr": false}),
+        );
         self.event("close", json!({"reason": "client_closed"}));
     }
 
@@ -262,7 +274,12 @@ impl Tap {
 
     fn answer_close(&mut self, check: u64) {
         let comp = format!("COMP{}", CompBuilder::new(check, 2500, 0).to_body());
-        self.answer(&["WAIT".to_owned(), comp, "DONE".to_owned(), "READY".to_owned()]);
+        self.answer(&[
+            "WAIT".to_owned(),
+            comp,
+            "DONE".to_owned(),
+            "READY".to_owned(),
+        ]);
     }
 
     /// A sale of 25.00: three client frames.
@@ -423,7 +440,10 @@ fn a_live_link_with_no_close_in_it_has_every_operation_sent() {
             "the link is open and every line of it is there"
         );
         // The next operation goes on the next pass, once.
-        tap.event("line_error", json!({"side": "device", "port": PORT, "framing": 1}));
+        tap.event(
+            "line_error",
+            json!({"side": "device", "port": PORT, "framing": 1}),
+        );
         tap.cash_in();
         stand.pass(&tap);
         assert_eq!(
@@ -502,11 +522,7 @@ fn c_the_answer_to_a_probe_is_not_the_answer_to_the_command_before_it() {
             sent(&[]),
             "no later command yet: not judged unanswered"
         );
-        assert_eq!(
-            stand.gateway.sent(),
-            sent(&[]),
-            "READY answered the probe"
-        );
+        assert_eq!(stand.gateway.sent(), sent(&[]), "READY answered the probe");
         tap.login();
         stand.pass(&tap);
         assert_eq!(stand.gateway.sent(), sent(&[]));
@@ -825,7 +841,13 @@ fn the_mirror_cuts_a_serial_stream_into_the_frames_the_taps_own_reader_does() {
                     Crc::None => "none",
                     Crc::Hidden => "redacted",
                 };
-                (dir.to_owned(), frame.text, crc.to_owned(), frame.n, frame.ts)
+                (
+                    dir.to_owned(),
+                    frame.text,
+                    crc.to_owned(),
+                    frame.n,
+                    frame.ts,
+                )
             })
             .collect();
         assert!(theirs.len() > 40, "{theirs:?}");
