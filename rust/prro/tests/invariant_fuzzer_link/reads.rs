@@ -232,6 +232,18 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 ops
             }
         ),
+        // A drained document a start brought to KVT1, its register still GOING_ONLINE: the drain's
+        // re-entry.
+        2 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::LinkUp,
+            Op::ReadFault { reg, kind: FaultKind::Lag(1), calls: 1 },
+            Op::Ticks(1),
+            Op::Reboot,
+            f.on(reg),
+            Op::Ticks(n),
+        ]),
         3 => (0..regs, fault(), any::<bool>(), few_rounds()).prop_map(|(reg, f, took, n)| vec![
             Op::DropAt { n: 1, took },
             Op::Doc { reg, kind: Kind::Sale },
@@ -505,8 +517,8 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         ordinary: false,
         what: "after READ-2 / READ-3 / READ-5: the document in manual reconciliation is the tax \
                service's latest check, and is not taken for ours any more: on TRUE answers the \
-               next start BLOCKS the register (TIP_GUARD_STALE_LEDGER) and older unconfirmed \
-               documents follow it to manual reconciliation",
+               next start BLOCKS the register (TIP_GUARD_STALE_LEDGER), older SENT documents \
+               follow it to manual reconciliation, older KVT1 ones rest for good",
         place: "services/reconciliation/boot_phase.rs, run_boot_tip_guard (the expected tip is \
                 the newest of SENT / KVT1 / KVT2 / ACK) and dispatch_sent_via_probe, the arm \
                 Mismatch",
@@ -833,14 +845,15 @@ impl Case {
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let mut admitted: Vec<&str> = Vec::new();
             if self.manual_tip(reg) {
-                if gateway::node_mode(self.lane.db(), &fn_id).await == "BLOCKED"
-                    && self.r().mode_taint(reg).is_none()
-                {
-                    let reads = self.r();
-                    reads.taint(reg, MANUAL_TIP, Mark::Mode("BLOCKED".into()));
-                    reads.stats.finding(MANUAL_TIP);
-                    self.note(format!("   {MANUAL_TIP} on r{reg}: BLOCKED on a true answer"));
+                if gateway::node_mode(self.lane.db(), &fn_id).await == "BLOCKED" {
+                    // (A block lifted and set again within the step has its mark already.)
                     admitted.push("TIP_GUARD_STALE_LEDGER");
+                    if self.r().mode_taint(reg).is_none() {
+                        let reads = self.r();
+                        reads.taint(reg, MANUAL_TIP, Mark::Mode("BLOCKED".into()));
+                        reads.stats.finding(MANUAL_TIP);
+                        self.note(format!("   {MANUAL_TIP} on r{reg}: BLOCKED on a true answer"));
+                    }
                 }
                 for d in gateway::ledger(self.lane.db(), &fn_id).await {
                     if d.state == "REQUIRES_MANUAL_RECONCILIATION"
@@ -876,8 +889,9 @@ impl Case {
         }
     }
 
-    /// READ-11 at the settle: the register works and every document of it still resting is one
-    /// READ-1 refused to the program, in `KVT2`.
+    /// READ-11 / READ-12 at the settle: the register works and every document of it still resting is
+    /// one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
+    /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift).
     pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
         let reads = self.reads.as_ref()?;
         let fn_id = self.lane.registers[reg].fn_id.clone();
@@ -896,16 +910,23 @@ impl Case {
             .into_iter()
             .filter(|d| lane::RESTING.contains(&d.state.as_str()))
             .collect();
-        let explained = !resting.is_empty()
-            && resting
-                .iter()
-                .all(|d| d.state == "KVT2" && refused.contains(&d.document_id));
-        explained.then_some(RESTS_AT_KVT2)
+        let at_kvt2 = |d: &gateway::LedgerDoc| d.state == "KVT2" && refused.contains(&d.document_id);
+        let under_the_tip = self.manual_tip(reg);
+        if resting.is_empty()
+            || !(resting.iter()).all(|d| at_kvt2(d) || (under_the_tip && d.state == "KVT1"))
+        {
+            return None;
+        }
+        Some(if resting.iter().all(at_kvt2) {
+            RESTS_AT_KVT2
+        } else {
+            MANUAL_TIP
+        })
     }
 
-    /// The settle stopped for `finding`: the ones seen nowhere else are counted here.
+    /// The settle stopped for `finding`: the ones that rest until then are counted here.
     pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if finding == RESTS_AT_KVT2 {
+        if finding == RESTS_AT_KVT2 || finding == MANUAL_TIP {
             self.r().stats.finding(finding);
         }
     }
