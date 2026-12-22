@@ -647,6 +647,7 @@ pub async fn build_in_loop(
         offline_sessions,
         pace,
         updates,
+        offline_wishes: crate::services::offline_sync::collector_wish::for_report(pool).await?,
     };
     let json = serde_json::to_vec_pretty(&report)?;
     Ok(Built {

@@ -189,6 +189,23 @@ pub enum SkipReason {
     /// `node_state` row missing — probe has no FN to act on.
     /// Bootstrap-time race; next tick will re-evaluate.
     NodeStateMissing,
+    /// Sent offline by a command whose term still runs
+    /// ([`super::offline_hold::probe_unless_held`]): nothing is asked.
+    HeldOffline,
+}
+
+/// Why a register in `mode` is passed by BEFORE the wire call (hard lines 4 and 5); `None` —
+/// it is `Offline`.
+pub(super) fn skip_unless_offline(mode: NodeMode) -> Option<SkipReason> {
+    match mode {
+        NodeMode::Offline => None,
+        NodeMode::Online => Some(SkipReason::NodeOnline),
+        NodeMode::GoingOnline => Some(SkipReason::NodeAlreadyGoingOnline),
+        NodeMode::Blocked
+        | NodeMode::StopMode
+        | NodeMode::CryptoDegraded
+        | NodeMode::GoingOffline => Some(SkipReason::NodeNotOfflineOrTransition),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +245,9 @@ pub enum FailureReason {
 ///      CAS (**hard line 3**).  CAS miss → typed failure
 ///      (concurrent mode change).
 ///   6. Emit `RETURN_ONLINE_PROBE_SUCCESS` audit.
+///
+/// It asks whatever ordered the offline: the hold of a command's term is judged by its caller,
+/// [`super::offline_hold::probe_unless_held`] — what the supervisor's loop runs.
 pub async fn run_tick_for_fn(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
@@ -245,36 +265,14 @@ pub async fn run_tick_for_fn(
         }
     };
 
-    match ns_pre.mode {
-        NodeMode::Online => {
-            // Hard line 5: skip BEFORE wire call.  No audit
-            // (would spam every tick).
-            return Ok(TickOutcome::Skipped {
-                fiscal_number: fiscal_number.to_string(),
-                reason: SkipReason::NodeOnline,
-            });
-        }
-        NodeMode::GoingOnline => {
-            // Hard line 4: GoingOnline + success → no write, no
-            // audit row.  We skip the wire call too — re-probing
-            // doesn't add value while W9 drain is in progress.
-            return Ok(TickOutcome::Skipped {
-                fiscal_number: fiscal_number.to_string(),
-                reason: SkipReason::NodeAlreadyGoingOnline,
-            });
-        }
-        NodeMode::Offline => {
-            // Proceed.
-        }
-        NodeMode::Blocked
-        | NodeMode::StopMode
-        | NodeMode::CryptoDegraded
-        | NodeMode::GoingOffline => {
-            return Ok(TickOutcome::Skipped {
-                fiscal_number: fiscal_number.to_string(),
-                reason: SkipReason::NodeNotOfflineOrTransition,
-            });
-        }
+    // Hard line 5 (`Online`) and hard line 4 (`GoingOnline`): skipped BEFORE the wire call, with
+    // no write and no audit row (one per tick would be spam; re-probing adds nothing while the
+    // W9 drain is in progress).
+    if let Some(reason) = skip_unless_offline(ns_pre.mode) {
+        return Ok(TickOutcome::Skipped {
+            fiscal_number: fiscal_number.to_string(),
+            reason,
+        });
     }
 
     // ─── Step 2: ATTEMPT audit ──────────────────────────────────

@@ -582,6 +582,15 @@ pub struct OfflineCfg {
     #[serde(default)]
     pub emergency_regime: bool,
 
+    /// May the developer's collector send a register of this gateway offline for a term, and end
+    /// that term early (`services::offline_sync::collector_wish`)? It binds the collector only,
+    /// not a person at this PC.
+    ///
+    /// Default `true` — until the mass pilots are finished, then reviewed (the operator,
+    /// 2026-12-22).
+    #[serde(default = "default_true")]
+    pub collector_may_force: bool,
+
     /// Move a register to OFFLINE by itself when the tax service cannot be reached
     /// (`services::offline_sync::auto_entry`): before a request is served, a connection
     /// to `[supervisor.dps].endpoint` is tried; if it cannot be opened
@@ -635,6 +644,7 @@ impl Default for OfflineCfg {
             enforce_offline_session_36h: None,
             enforce_offline_month_168h: None,
             emergency_regime: false,
+            collector_may_force: true,
             auto_enter_on_unreachable: false,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),

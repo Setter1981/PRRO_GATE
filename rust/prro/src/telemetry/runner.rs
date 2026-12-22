@@ -9,7 +9,9 @@
 //! passes. The collector may ask for reports more often for a while ([`Faster`]): that changes
 //! only the report's own interval — not the pulse, not the queue's retries, not
 //! [`MODE_CHANGE_GAP`]. It may name the update channel it wishes for this installation: handed to
-//! the update controller, which judges it (`update::channel`). The queue is sent
+//! the update controller, which judges it (`update::channel`). It may send a register offline for
+//! a term, or end that (`offline_sync::collector_wish`: the operator's own action, one wish
+//! once). The queue is sent
 //! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
 //! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A report the collector answers with a 4xx other
 //! than 408 / 429 — it refuses THAT report — [`REFUSALS_TO_SET_ASIDE`] times is set aside
@@ -116,6 +118,8 @@ pub struct Runner {
     monotonic: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// The gateway's own updates: a report says their channel, an answer may name another.
     updates: Option<Arc<crate::update::controller::UpdateController>>,
+    /// The operator actions: an answer may send a register offline, or end that.
+    actions: Option<Arc<crate::operator_actions::ActionRunner>>,
 }
 
 impl Runner {
@@ -137,7 +141,13 @@ impl Runner {
             faster: None,
             monotonic: Arc::new(Instant::now),
             updates: None,
+            actions: None,
         }
+    }
+
+    pub fn with_actions(mut self, actions: Arc<crate::operator_actions::ActionRunner>) -> Self {
+        self.actions = Some(actions);
+        self
     }
 
     pub fn with_updates(
@@ -450,7 +460,8 @@ impl Runner {
 
     /// The collector took a report or a pulse: what its answer (if any) changes. The report pace
     /// is always what the newest answer says — none ends a faster one. The update channel it
-    /// wishes is the update controller's to judge; what came of it goes with a report soon.
+    /// wishes is the update controller's to judge, a register sent offline the operator
+    /// actions'; what came of either goes with a report soon.
     async fn answered(&mut self, answer: Option<&c::Advice>, now: DateTime<Utc>) {
         let configured_s = self.handle.cfg.clamped_interval_seconds();
         let faster = Faster::from_answer(answer, configured_s, (self.monotonic)());
@@ -476,12 +487,16 @@ impl Runner {
                 self.report_soon(now);
             }
         }
+        if let (Some(actions), Some(answer)) = (&self.actions, answer) {
+            use crate::services::offline_sync::collector_wish;
+            if collector_wish::answer(actions, answer, now).await {
+                self.report_soon(now);
+            }
+        }
     }
 
     async fn keep_advice(&self, advice: &c::Advice) {
         let shown = c::Advice {
-            report_faster: None,
-            update_channel: None,
             latest_version: advice
                 .latest_version
                 .as_ref()
@@ -490,6 +505,7 @@ impl Runner {
                 .notice
                 .as_ref()
                 .map(|n| n.chars().take(500).collect()),
+            ..c::Advice::default()
         };
         if let Ok(text) = serde_json::to_string(&shown) {
             let _ = store::meta_set(&self.pool, META_ADVICE, &text).await;

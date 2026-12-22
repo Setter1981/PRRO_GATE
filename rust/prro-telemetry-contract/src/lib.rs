@@ -103,6 +103,22 @@ pub struct Report {
     /// a service that runs without its update controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
+    /// What came of the collector's last offline wish for each register that had one. Absent
+    /// when none had, and from older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_wishes: Vec<OfflineWishOutcome>,
+}
+
+/// What came of one wish of [`Advice::forced_offline`] / [`Advice::return_online`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineWishOutcome {
+    pub fiscal_number: String,
+    /// The wish's own id, as the collector gave it.
+    pub wish: String,
+    /// `DONE`, or why not: the wish may still be carried out while the collector repeats it.
+    pub code: String,
+    /// When (RFC 3339, UTC).
+    pub at: String,
 }
 
 /// Where a gateway takes its own updates from. No path of the PC, no address of the source.
@@ -181,9 +197,16 @@ pub struct OfflineSessionTiming {
     /// When the gateway went offline for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_lost_at: Option<String>,
-    /// `auto` (the gateway found the tax service unreachable) or `operator` (a command).
+    /// `auto` (the gateway found the tax service unreachable), `operator` (a command at the PC)
+    /// or `collector` (the collector's, [`Advice::forced_offline`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub went_offline_by: Option<String>,
+    /// The register is held offline until this moment, whatever the tax service answers: who
+    /// ordered it — `collector`, `cli`, `admin_ui`. Both absent when it is not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<String>,
     /// The last return probe of the session the tax service did not answer (or answered
     /// "offline").
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,9 +269,10 @@ pub struct UserReport {
 
 /// The collector's optional answer body to a report or a pulse (small; read up to a cap;
 /// unknown fields ignored). `latest_version` and `notice` are ADVISORY: the gateway shows them on
-/// the admin overview and does nothing else with them. It acts on two things only:
-/// `report_faster` — how often it makes its reports, for a while — and `update_channel` — which
-/// channel its own updates come from.
+/// the admin overview and does nothing else with them. It acts on these only:
+/// `report_faster` — how often it makes its reports, for a while; `update_channel` — which
+/// channel its own updates come from; `forced_offline` / `return_online` — a register sent
+/// offline for a term, and that term ended early.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advice {
@@ -266,6 +290,34 @@ pub struct Advice {
     /// when, stays by the gateway's own rules. An older gateway ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_channel: Option<String>,
+    /// Registers to send offline for a term, though the tax service answers (it answers
+    /// wrongly). Each wish is repeated until a report says it is done
+    /// ([`Report::offline_wishes`]) or its term is over, and carried out once. The gateway
+    /// judges it by its own rules — offline codes, the offline limits, its config
+    /// (`[offline] collector_may_force`). An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_offline: Vec<ForcedOffline>,
+    /// Registers the collector holds offline no longer: the gateway asks the tax service again
+    /// by itself, and goes online when it answers. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_online: Vec<ReturnOnline>,
+}
+
+/// One register to send offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForcedOffline {
+    pub fiscal_number: String,
+    /// How long, seconds, counted by the collector as it answers — never a time of day.
+    pub for_s: u32,
+    /// The wish's own id: a wish that was done is not done again.
+    pub wish: String,
+}
+
+/// One register whose forced offline ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnOnline {
+    pub fiscal_number: String,
+    pub wish: String,
 }
 
 /// The collector's wish for more frequent reports. The gateway keeps `every_s` between
@@ -1246,6 +1298,73 @@ mod tests {
         let partial: Updates = serde_json::from_str(r#"{"channel":"demo"}"#).unwrap();
         assert_eq!(partial.channel.as_deref(), Some("demo"));
         assert!(!partial.enabled && partial.channel_refused.is_none());
+    }
+
+    /// The collector's offline wishes, what came of them, and a session's hold are additive both
+    /// ways: absent, they send no key; an older gateway reads the answer.
+    #[test]
+    fn the_offline_wishes_are_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert!(none.forced_offline.is_empty() && none.return_online.is_empty());
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#
+        );
+        let wish = Advice {
+            forced_offline: vec![ForcedOffline {
+                fiscal_number: "4000000001".into(),
+                for_s: 7_200,
+                wish: "7".into(),
+            }],
+            return_online: vec![ReturnOnline {
+                fiscal_number: "4000000002".into(),
+                wish: "8".into(),
+            }],
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wishes, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            update_channel: Option<String>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.update_channel),
+            (Some("0.2.2"), None)
+        );
+
+        let old: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null,
+            "offline_sessions":[{"register_ordinal":1,"session":"cd","state":"OPEN"}]}"#,
+        )
+        .unwrap();
+        assert!(old.offline_wishes.is_empty());
+        assert_eq!(old.offline_sessions[0].held_until, None);
+        let sent = serde_json::to_string(&old).unwrap();
+        for absent in ["offline_wishes", "held_by", "held_until"] {
+            assert!(!sent.contains(absent), "{absent}: {sent}");
+        }
+        let new = Report {
+            offline_wishes: vec![OfflineWishOutcome {
+                fiscal_number: "4000000001".into(),
+                wish: "7".into(),
+                code: "DONE".into(),
+                at: "2026-12-22T09:59:00Z".into(),
+            }],
+            ..old
+        };
+        let sent = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
     }
 
     /// The count of reports set aside is additive: 0 from an older sender, and the reader of

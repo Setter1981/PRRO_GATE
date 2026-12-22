@@ -954,6 +954,7 @@ async fn the_operators_go_offline_past_an_enforced_168h_is_refused_like_the_auto
     let action = OperatorAction::GoOffline {
         fiscal_number: FN.into(),
         reason: "net drop".into(),
+        for_s: 0,
     };
 
     match runner.execute(&action, None).await {
@@ -976,6 +977,7 @@ async fn with_the_limits_lifted_the_operators_go_offline_past_168h_is_allowed() 
     let action = OperatorAction::GoOffline {
         fiscal_number: FN.into(),
         reason: "net drop".into(),
+        for_s: 0,
     };
 
     match runner.execute(&action, None).await {

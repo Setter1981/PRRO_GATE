@@ -121,6 +121,7 @@ async fn the_operators_go_offline_and_the_drain_stamp_the_session_from_their_clo
     let action = OperatorAction::GoOffline {
         fiscal_number: FN.into(),
         reason: "the link is lost".into(),
+        for_s: 0,
     };
     match runner.execute(&action, None).await {
         Ok(ActionOutcome::WentOffline(_)) => {}
@@ -224,6 +225,7 @@ async fn the_drain_closes_an_empty_session_at_its_clocks_now() {
     let action = OperatorAction::GoOffline {
         fiscal_number: FN.into(),
         reason: "the link is lost".into(),
+        for_s: 0,
     };
     runner.execute(&action, None).await.expect("GO_OFFLINE");
     let b = s.registry.get(FN).expect("binding");

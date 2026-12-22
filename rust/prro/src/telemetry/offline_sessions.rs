@@ -13,6 +13,7 @@
 //! | `drain_started_at` | the first real send (`transport_trace`) of a document of the session |
 //! | `drain_finished_at` | [`DOCUMENT_ACK`] of the session's END; a closed session without an END: of its last document |
 //! | `node_online_at` | the drain's finalize row ([`DRAIN_FINALIZED`]) naming the session |
+//! | `held_by`, `held_until` | the register's hold, of this session and not over ([`offline_hold::shown`]) |
 //!
 //! The session's SPAN is the stretch of `audit_log` between its own `OFFLINE_SESSION_OPENED` and
 //! `OFFLINE_SESSION_CLOSED` / `_ABORTED` rows (open-ended while it goes on): the probe's rows name
@@ -28,6 +29,7 @@ use super::rfc3339;
 use crate::db::models::ids::{DocumentId, OfflineSessionId};
 use crate::problems::{safe_code, store};
 use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::offline_sync::offline_hold;
 
 const WENT_OFFLINE_AUTO: &str = "AUTO_GO_OFFLINE";
 const WENT_OFFLINE_OPERATOR: &str = "ADMIN_GO_OFFLINE";
@@ -114,6 +116,7 @@ pub async fn for_register(
                 &state,
                 &opened_at,
                 ended_at.as_deref(),
+                now,
             )
             .await?,
         );
@@ -121,6 +124,7 @@ pub async fn for_register(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)] // one row of `for_register`'s query
 async fn one(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -129,6 +133,7 @@ async fn one(
     state: &str,
     opened_at: &str,
     ended_at: Option<&str>,
+    now: DateTime<Utc>,
 ) -> sqlx::Result<c::OfflineSessionTiming> {
     let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let end_request = session_end_request_id(fiscal_number, id);
@@ -155,8 +160,8 @@ async fn one(
 
     // ordering-justified: `audit_log.audit_id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — unique
     // and only growing, a total order on its own.
-    let went_offline: Option<(String, String)> = sqlx::query_as(
-        "SELECT event_type, created_at FROM audit_log \
+    let went_offline: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT event_type, actor, created_at FROM audit_log \
          WHERE entity_type = 'fn' AND entity_id = ?1 AND audit_id > ?2 \
            AND event_type IN (?3, ?4) \
            AND CASE WHEN json_valid(event_payload_json) \
@@ -285,6 +290,10 @@ async fn one(
     .fetch_one(pool)
     .await?;
 
+    let hold = offline_hold::shown(pool, fiscal_number, now)
+        .await?
+        .filter(|h| h.session == hex);
+
     Ok(c::OfflineSessionTiming {
         register_ordinal,
         session: hex,
@@ -292,14 +301,17 @@ async fn one(
         opened_at: moment(opened_at),
         ended_at: ended_at.and_then(moment),
         ended_as: ended.then(|| state.to_string()),
-        link_lost_at: went_offline.as_ref().and_then(|(_, at)| moment(at)),
-        went_offline_by: went_offline.map(|(event, _)| {
-            if event == WENT_OFFLINE_AUTO {
-                "auto".to_string()
-            } else {
-                "operator".to_string()
+        link_lost_at: went_offline.as_ref().and_then(|(_, _, at)| moment(at)),
+        went_offline_by: went_offline.map(|(event, actor, _)| {
+            match (event == WENT_OFFLINE_AUTO, actor.as_deref()) {
+                (true, _) => "auto",
+                (false, Some(offline_hold::BY_COLLECTOR)) => "collector",
+                (false, _) => "operator",
             }
+            .to_string()
         }),
+        held_by: hold.as_ref().map(|h| h.by.clone()),
+        held_until: hold.map(|h| rfc3339(h.until)),
         last_failed_probe_at: last_failed_probe_at.as_deref().and_then(moment),
         probes_failed,
         link_detected_at: probe_success.and_then(|(_, at)| moment(&at)),

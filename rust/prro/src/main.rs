@@ -373,11 +373,17 @@ enum AdminCmd {
         /// Operator-supplied non-empty description for the forensic audit trail.
         #[arg(long)]
         reason: String,
+        /// How long the register stays offline though the tax service answers: 90s, 30m, 2h.
+        /// Then the service asks the tax service again and goes online by itself; earlier — when
+        /// an offline limit or the offline codes run out, or by go-online. For a register held
+        /// offline already it replaces the term.
+        #[arg(long = "for", default_value = "2h", value_name = "TERM", value_parser = prro::services::offline_sync::offline_hold::parse_term)]
+        for_s: u32,
     },
 
     /// A′.3 PR-O1 — operator GO_ONLINE.  Flips node mode
     /// OFFLINE|GOING_OFFLINE→GOING_ONLINE; drain convergence to ONLINE follows
-    /// via the supervisor (O2).  Gated like GO_OFFLINE.
+    /// via the supervisor (O2).  Gated like GO_OFFLINE.  Ends the term of a go-offline.
     GoOnline {
         #[arg(long)]
         config: PathBuf,
@@ -1462,12 +1468,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
                 reason,
+                for_s,
             } => {
                 ledger_action(
                     &config,
                     ActionRequest::GoOffline {
                         fiscal_number,
                         reason,
+                        for_s,
                     },
                     None,
                 )

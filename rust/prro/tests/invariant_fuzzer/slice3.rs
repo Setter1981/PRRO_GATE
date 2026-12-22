@@ -767,6 +767,7 @@ pub async fn go_offline(ctx: &FuzzCtx) -> Result<String, String> {
         "fuzz: the tax service is unreachable",
         None,
         ctx.clock(),
+        0,
     )
     .await
     .map(|o| o.offline_session_id)

@@ -97,6 +97,7 @@ async fn go_offline_with(stand: &Stand, reason: &str) -> ActionReport {
         ActionRequest::GoOffline {
             fiscal_number: FN.into(),
             reason: reason.into(),
+            for_s: 7_200,
         },
         None,
     )

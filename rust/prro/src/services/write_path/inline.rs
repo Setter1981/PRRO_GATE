@@ -2568,6 +2568,83 @@ async fn enforce_offline_close_reserve(
         return Ok(());
     }
 
+    let probe = close_reserve(pool, fiscal_number)
+        .await
+        .map_err(|_| FiscalError::Internal {
+            request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        })?;
+    let Some(reserve) = probe else {
+        // No active OPEN session → nothing to protect → bypass.
+        return Ok(());
+    };
+    // Boundary hand-off: when the pool is EMPTY and the BEGIN is not yet minted,
+    // the session cannot even be OPENED — that is the more-specific domain of the
+    // lazy-BEGIN pre-mint guard (`ensure_offline_session_begin` → 503
+    // `OFFLINE_SESSION_BEGIN_PENDING`), which also refuses row-less/retryable.
+    // Defer to it so the empty-pool diagnosis stays "can't open" rather than
+    // "close-reserve held" (both are retryable 503; the specific code aids the
+    // operator).  The reserve gate owns every OTHER starve case, INCLUDING
+    // `free == 0` with a BEGIN already present (a subsequent sell on a drained
+    // pool — the shift still owes a Z, so refusing here is exactly the invariant).
+    if reserve.free_codes == 0 && !reserve.begin_present {
+        return Ok(());
+    }
+    if reserve.short() {
+        // The same reserve; a SHIFT_OPEN's refusal names the codes held and needed.
+        if doc_type == DocType::ShiftOpen {
+            return Err(FiscalError::OfflineCodesTooFewForShift {
+                request_id,
+                free_codes: reserve.free_codes,
+                codes_needed: reserve.need(),
+            });
+        }
+        return Err(FiscalError::OfflineRefused {
+            request_id,
+            code: codes::OFFLINE_CODE_RESERVE_HELD,
+        });
+    }
+    Ok(())
+}
+
+/// What the close reserve is judged by, for the register's active offline session.
+struct CloseReserve {
+    free_codes: i64,
+    /// The session's BEGIN is issued: its code is spent already.
+    begin_present: bool,
+}
+
+impl CloseReserve {
+    /// The codes one more document of a shift that owes an offline Z needs: its own, the Z's, and
+    /// the BEGIN's while it is missing.
+    fn need(&self) -> i64 {
+        let reserve = i64::from(!self.begin_present) + 1;
+        1 + reserve
+    }
+
+    fn short(&self) -> bool {
+        self.free_codes < self.need()
+    }
+}
+
+/// Would the next offline sale (or shift open) of `fiscal_number` be refused for want of codes
+/// ([`enforce_offline_close_reserve`], or the BEGIN's own check of an empty pool)? For the hold
+/// of an ordered offline, which ends there (`offline_sync::offline_hold`). `false` without an
+/// active offline session.
+pub(crate) async fn next_offline_sale_lacks_codes(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<bool> {
+    Ok(close_reserve(pool, fiscal_number)
+        .await?
+        .is_some_and(|reserve| reserve.short()))
+}
+
+/// The register's close reserve, read atomically; `None` — no active OPEN offline session.
+async fn close_reserve(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<Option<CloseReserve>> {
     let fn_owned = fiscal_number.to_string();
     // One atomic read snapshot: (has active OPEN session, free code count, BEGIN
     // state).  `None` for the whole tuple ⇒ no active OPEN session ⇒ bypass.
@@ -2594,15 +2671,9 @@ async fn enforce_offline_close_reserve(
             Ok(Some((free, begin_state)))
         })
     })
-    .await
-    .map_err(|_| FiscalError::Internal {
-        request_id,
-        code: codes::ACQUIRE_INTERNAL,
-    })?;
-
+    .await?;
     let Some((free_codes, begin_state)) = probe else {
-        // No active OPEN session → nothing to protect → bypass.
-        return Ok(());
+        return Ok(None);
     };
 
     // BEGIN "present" iff it rests in the ISSUED set (code already consumed).
@@ -2618,35 +2689,10 @@ async fn enforce_offline_close_reserve(
                 | DocState::Ack
         )
     );
-    // Boundary hand-off: when the pool is EMPTY and the BEGIN is not yet minted,
-    // the session cannot even be OPENED — that is the more-specific domain of the
-    // lazy-BEGIN pre-mint guard (`ensure_offline_session_begin` → 503
-    // `OFFLINE_SESSION_BEGIN_PENDING`), which also refuses row-less/retryable.
-    // Defer to it so the empty-pool diagnosis stays "can't open" rather than
-    // "close-reserve held" (both are retryable 503; the specific code aids the
-    // operator).  The reserve gate owns every OTHER starve case, INCLUDING
-    // `free == 0` with a BEGIN already present (a subsequent sell on a drained
-    // pool — the shift still owes a Z, so refusing here is exactly the invariant).
-    if free_codes == 0 && !begin_present {
-        return Ok(());
-    }
-    let reserve = i64::from(!begin_present) + 1; // (BEGIN missing?1:0) + Z(1, shift owes a Z here)
-    let need = 1 + reserve; // this op's own code + the close-reserve
-    if free_codes < need {
-        // The same reserve; a SHIFT_OPEN's refusal names the codes held and needed.
-        if doc_type == DocType::ShiftOpen {
-            return Err(FiscalError::OfflineCodesTooFewForShift {
-                request_id,
-                free_codes,
-                codes_needed: need,
-            });
-        }
-        return Err(FiscalError::OfflineRefused {
-            request_id,
-            code: codes::OFFLINE_CODE_RESERVE_HELD,
-        });
-    }
-    Ok(())
+    Ok(Some(CloseReserve {
+        free_codes,
+        begin_present,
+    }))
 }
 
 /// Is a document of `doc_type` refused once a time limit is passed — the shift's 24 h, the

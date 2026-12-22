@@ -279,6 +279,26 @@ pub enum AdminError {
     )]
     NoOfflineCodes { fiscal_number: String },
 
+    /// The collector's GO_OFFLINE refused: the register's own config has offline work disabled
+    /// (`offline_enabled`). The two local entrances do not ask it.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: go-offline refused (OFFLINE_DISABLED): offline \
+         work is disabled in this register's settings; nothing was changed"
+    )]
+    OfflineDisabled { fiscal_number: String },
+
+    /// The collector's GO_OFFLINE refused: a person at this PC holds the register offline for a
+    /// term of their own.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: refused (HELD_BY_A_PERSON): the register is \
+         held offline by {by} until {until}; nothing was changed"
+    )]
+    HeldByAPerson {
+        fiscal_number: String,
+        by: String,
+        until: chrono::DateTime<chrono::Utc>,
+    },
+
     /// A′.3 PR-O1 — `seed-codes` range is empty or non-positive.
     #[error("admin: invalid offline-code range [{first}..={last}] — require 1 <= first <= last")]
     InvalidCodeRange { first: i64, last: i64 },
@@ -467,6 +487,8 @@ impl AdminError {
             | AdminError::NotInExpectedMode { .. }
             | AdminError::DeliveryInFlight { .. }
             | AdminError::NoOfflineCodes { .. }
+            | AdminError::OfflineDisabled { .. }
+            | AdminError::HeldByAPerson { .. }
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
             | AdminError::ReservationFnMismatch { .. }
@@ -544,8 +566,16 @@ impl ResolveOutcome {
 #[derive(Debug)]
 pub struct GoOfflineOutcome {
     pub fiscal_number: String,
-    /// Hex-lower id of the OPEN offline session created in the same envelope.
+    /// Hex-lower id of the OPEN offline session created in the same envelope — or, with
+    /// `hold_replaced`, of the one the register already works in.
     pub offline_session_id: String,
+    /// Held offline until then (`offline_sync::offline_hold`); `None` — no term was given: the
+    /// return probe brings the register back as soon as the tax service answers.
+    pub hold_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// The term, seconds (0 — none).
+    pub hold_for_s: u32,
+    /// The register was offline and held already: only the hold's term was replaced.
+    pub hold_replaced: bool,
 }
 
 /// A′.3 PR-O1 — outcome of a successful `go_online` (mode → GOING_ONLINE).
@@ -1340,16 +1370,55 @@ pub(crate) async fn go_offline_as(
 
 /// [`go_offline`] with `actor` in the actor column of its `ADMIN_GO_OFFLINE` row (`None` — the
 /// command line), the session's `opened_at` stamped from `clock` (the operator actions' clock,
-/// the one their monthly-limit refusal reads).
+/// the one their monthly-limit refusal reads), and the register HELD offline for `hold_s`
+/// seconds (`offline_sync::offline_hold`; `0` — not held).
+///
+/// A register that is offline and held already gets the new term in place of the old one — a
+/// person's in place of anybody's, the collector's in place of its own only
+/// ([`AdminError::HeldByAPerson`]).
 pub async fn go_offline_by(
     pool: &SqlitePool,
     fiscal_number: &str,
     reason: &str,
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
+    hold_s: u32,
 ) -> Result<GoOfflineOutcome, AdminError> {
+    use crate::services::offline_sync::offline_hold;
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
+    let by = actor.unwrap_or(offline_hold::BY_CLI);
+    if hold_s > 0
+        && !reason.trim().is_empty()
+        && read_mode(pool, fiscal_number).await? == "OFFLINE"
+    {
+        let now = clock.now_utc();
+        let standing = offline_hold::shown(pool, fiscal_number, now)
+            .await
+            .map_err(|e| AdminError::Infrastructure(format!("read the offline hold: {e}")))?;
+        if let Some(was) = standing {
+            if by == offline_hold::BY_COLLECTOR && was.by_a_person() {
+                return Err(AdminError::HeldByAPerson {
+                    fiscal_number: fiscal_number.to_string(),
+                    by: was.by,
+                    until: was.until,
+                });
+            }
+            let hold = offline_hold::Hold::new(&was.session, by, hold_s, now);
+            offline_hold::replace(pool, fiscal_number, &was, hold.clone(), reason)
+                .await
+                .map_err(|e| {
+                    AdminError::Infrastructure(format!("replace the offline hold: {e}"))
+                })?;
+            return Ok(GoOfflineOutcome {
+                fiscal_number: fiscal_number.to_string(),
+                offline_session_id: hold.session,
+                hold_until: Some(hold.until),
+                hold_for_s: hold_s,
+                hold_replaced: true,
+            });
+        }
+    }
     go_offline_inner_at(
         pool,
         clock,
@@ -1357,6 +1426,7 @@ pub async fn go_offline_by(
         reason,
         "ADMIN_GO_OFFLINE",
         actor,
+        hold_s,
     )
     .await
 }
@@ -1468,12 +1538,14 @@ async fn go_offline_inner(
         reason,
         audit_event,
         actor,
+        0,
     )
     .await
 }
 
 /// [`go_offline_inner`] stamping the new session's `opened_at` from `clock` — the anchor of the
-/// 36 h session limit and of the 168 h month, judged against that same clock's now.
+/// 36 h session limit and of the 168 h month, judged against that same clock's now — and, with
+/// `hold_s` above 0, writing the session's hold in the same envelope.
 async fn go_offline_inner_at(
     pool: &SqlitePool,
     clock: &dyn crate::services::time_budget::Clock,
@@ -1481,6 +1553,7 @@ async fn go_offline_inner_at(
     reason: &str,
     audit_event: &'static str,
     actor: Option<&str>,
+    hold_s: u32,
 ) -> Result<GoOfflineOutcome, AdminError> {
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
@@ -1497,10 +1570,16 @@ async fn go_offline_inner_at(
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
     let session_id = crate::db::models::ids::OfflineSessionId::new();
-    let opened_at = clock.now_utc().to_rfc3339();
+    let now = clock.now_utc();
+    let opened_at = now.to_rfc3339();
     let id_hex = crate::services::write_path::types::hex_encode_lower(session_id.as_bytes());
     let id_hex_ret = id_hex.clone();
     let actor_owned = actor.map(str::to_string);
+    let hold = (hold_s > 0).then(|| {
+        use crate::services::offline_sync::offline_hold::{Hold, BY_CLI};
+        Hold::new(&id_hex, actor.unwrap_or(BY_CLI), hold_s, now)
+    });
+    let hold_until = hold.as_ref().map(|h| h.until);
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1557,13 +1636,18 @@ async fn go_offline_inner_at(
             )
             .await?;
             // (3b) ADMIN_GO_OFFLINE Critical audit with the mode transition.
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "reason": reason_owned,
                 "mode_before": "ONLINE",
                 "mode_after": "OFFLINE",
                 "offline_session_id": id_hex,
             });
+            // (3c) The session's hold: with it, or not at all.
+            if let Some(hold) = &hold {
+                crate::services::offline_sync::offline_hold::put_tx(tx, &fn_owned, hold).await?;
+                payload["hold_for_s"] = hold.for_s.into();
+            }
             crate::db::repositories::audit_log::append_tx(
                 tx,
                 "fn",
@@ -1592,6 +1676,9 @@ async fn go_offline_inner_at(
     Ok(GoOfflineOutcome {
         fiscal_number: fiscal_number.to_string(),
         offline_session_id: id_hex_ret,
+        hold_until,
+        hold_for_s: hold_s,
+        hold_replaced: false,
     })
 }
 
@@ -1621,7 +1708,8 @@ pub async fn go_online_by(
 /// The GO_ONLINE machinery, gate-free.  CAS `node_state.mode`
 /// `OFFLINE | GOING_OFFLINE → GOING_ONLINE` (MODE-ONLY) + `ADMIN_GO_ONLINE`
 /// Critical audit.  The subsequent `GOING_ONLINE → ONLINE` convergence is
-/// driven by the drain path — NOT here (inert until O2).
+/// driven by the drain path — NOT here (inert until O2).  A hold of the offline
+/// (`offline_sync::offline_hold`) is removed in the same envelope.
 async fn go_online_inner(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1672,6 +1760,12 @@ async fn go_online_inner(
                 Some(&payload.to_string()),
             )
             .await?;
+            {
+                use crate::services::offline_sync::offline_hold;
+                let by = actor_owned.as_deref().unwrap_or(offline_hold::BY_CLI);
+                offline_hold::remove_tx(tx, &fn_owned, offline_hold::why::GO_ONLINE, Some(by))
+                    .await?;
+            }
             Ok::<(), anyhow::Error>(())
         })
     })
