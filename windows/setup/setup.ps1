@@ -16,7 +16,8 @@
        постоянную папку (по умолчанию %ProgramFiles%\PrroWebCheckRig) — регистрация прослойки
        ссылается на DLL там, где она лежит — и снимает с файлов там пометку «из Интернета».
     4. Запускает install.ps1 прослойки: запоминает настоящие классы WebCheck и переключает
-       на прослойку оба входа — WebCheck.ClassFiscal и AddIn.vk_WebCheck.
+       на прослойку входы WebCheck.ClassFiscal, AddIn.vk_WebCheck и, если они есть на этом
+       ПК, WebCheckServer.ClassFiscal, AddIn.vk_WebCheckServer.
     5. Показывает состояние (status.ps1).
 
   WebCheck продолжает работать как раньше: прослойка передаёт ему каждый вызов без изменений
