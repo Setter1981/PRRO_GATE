@@ -621,10 +621,9 @@ mod broken_key {
 
     pub async fn write_path(g: &Gateway) -> Arc<dyn WritePathEntry> {
         let dps: Arc<dyn DpsChannel> = g.tax.clone();
-        let registry =
-            BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
-                .await
-                .expect("build_from_db");
+        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+            .await
+            .expect("build_from_db");
         Arc::new(InlineWritePath::new(g.app.clone(), Arc::new(registry)))
     }
 }

@@ -1356,9 +1356,8 @@ async fn drain_recording<'a>(
         // An offline session with NO documents at all (OPEN, or DRAINING
         // with none) — or none that was ever owed to the tax service, its
         // BEGIN `ABORTED` at sign —: nothing of it reached anyone, so it is
-        // closed locally
-        // and the register returns ONLINE (operator ruling 2026-12-12) —
-        // before this, it was skipped on every tick and the register stayed
+        // closed locally and the register returns ONLINE (operator ruling
+        // 2026-12-12) — before this, it was skipped on every tick and stayed
         // GOING_ONLINE for good, refusing every operation. The crash-recovery
         // finalize above never takes such a session (its predicate needs at
         // least one accepted or ruled-out document). The envelope re-checks
