@@ -622,6 +622,7 @@ impl<F: FnMut(&str)> Gateway for Ingress<F> {
         Ok(Reply {
             status: 200,
             body: json!({"ok": true, "document_state": "ACK", "fiscal_id": fiscal_id}),
+            retry_after: None,
         })
     }
 }

@@ -97,7 +97,8 @@ struct CountersFile {
 
 /// The error kinds this component writes — a fixed set; the README lists them with meanings.
 pub mod kind {
-    /// The gateway did not answer a command after every retry (the run stopped there).
+    /// The gateway did not answer a command after every retry, or kept saying "come back" for
+    /// `run::BUSY_WAIT_CAP` (the run stopped there).
     pub const GATEWAY_UNREACHABLE: &str = "gateway_unreachable";
     /// The gateway answered HTTP 5xx (journalled as a divergence; the run goes on).
     pub const GATEWAY_5XX: &str = "gateway_5xx";
@@ -187,8 +188,8 @@ pub mod counter {
     pub const DIVERGED_BY_VERB: &str = "diverged_verb.";
     /// How many distinct names one family by code (`not_mirrored.`, `diverged.`) holds; a further
     /// code — or one that is not a safe name — is counted as `<family>other`. With the fixed
-    /// counters (at most 19), two code families (10 + `other` + `no_code` each) and the verbs
-    /// (8 + `other`), a heartbeat has at most 52 counters: the gateway forwards the first 64.
+    /// counters (at most 20), two code families (10 + `other` + `no_code` each) and the verbs
+    /// (8 + `other`), a heartbeat has at most 53 counters: the gateway forwards the first 64.
     pub const BY_CODE_KEPT: usize = 10;
     /// The same for `diverged_verb.` (WebCheck has six fiscal calls).
     pub const BY_VERB_KEPT: usize = 8;
@@ -206,6 +207,10 @@ pub mod counter {
     pub const RETRIES: &str = "retries";
     /// Answers with HTTP status 500..=599.
     pub const GATEWAY_5XX: &str = "gateway_5xx";
+    /// Times the gateway said "come back" (HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING`: it
+    /// installs a new version of itself, or is starting) and the mirror waited to send the same
+    /// command again. Such an answer is not an answer: not a divergence, not a `gateway_5xx`.
+    pub const GATEWAY_BUSY_WAITS: &str = "gateway_busy_waits";
     /// Complete spool lines not dealt with yet: how far the mirror is behind the tee.
     pub const SPOOL_LINES_PENDING: &str = "spool_lines_pending";
     pub const STATE_WRITES_FAILED: &str = "state_writes_failed";
