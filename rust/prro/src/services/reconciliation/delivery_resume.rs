@@ -550,9 +550,7 @@ pub async fn check(
 
     // D7 — the drain's stop recorded exactly that state for each.
     for shift in &plan {
-        if let Err(refusal) =
-            stop_evidence(conn, fiscal_number, shift.shift_id, shift.to).await?
-        {
+        if let Err(refusal) = stop_evidence(conn, fiscal_number, shift.shift_id, shift.to).await? {
             return Ok(Err(refusal));
         }
     }

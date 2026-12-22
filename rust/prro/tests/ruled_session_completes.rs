@@ -1087,7 +1087,11 @@ async fn d7_a_stop_already_resumed_does_not_return_the_shift_again() {
     assert_eq!(projection(pool).await.0, RMR, "still a person's");
     assert_eq!(row_state(pool, shift).await, RMR);
     assert_eq!(ledger(pool).await, before, "nothing changed");
-    assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "not resumed again");
+    assert_eq!(
+        audit_rows(pool, RESUMED).await.len(),
+        1,
+        "not resumed again"
+    );
     assert!(audit_rows(pool, REFUSED).await.is_empty(), "and quietly");
 
     let mark = audit_mark(pool).await;
