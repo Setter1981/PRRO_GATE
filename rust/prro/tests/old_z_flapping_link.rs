@@ -140,7 +140,11 @@ fn count(rows: &[(String, String)], event: &str) -> usize {
 /// is what it was.
 async fn ticks_change_nothing(g: &Gateway, row: &str, before: impl Fn(&TaxService)) {
     let pool = g.app.db();
-    let (was, mark, asked) = (ledger(pool).await, audit_mark(pool).await, g.tax.last_chks());
+    let (was, mark, asked) = (
+        ledger(pool).await,
+        audit_mark(pool).await,
+        g.tax.last_chks(),
+    );
     for n in 1..=TICKS {
         before(&g.tax);
         let summary = tick_online(g).await;

@@ -328,8 +328,7 @@ async fn converge_one_doc(
                 // chain): then it completes with the KVT1 evidence it already has, instead of
                 // resting `KVT1` for good (its own `lastChk` answer can never come back) and
                 // blocking the shift's Z quiescence.
-                let proof =
-                    complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await?;
+                let proof = complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await?;
                 if proof == ChainProof::Completed {
                     summary.acked_held_by_newer_chain_check += 1;
                     return Ok(());
