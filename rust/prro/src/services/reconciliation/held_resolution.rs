@@ -224,6 +224,17 @@ pub const HELD_AUTO_RESOLVED_EVENT: &str = "HELD_AUTO_RESOLVED";
 /// orchestrator's `OPERATOR_COMPLETION` row, so a reader can tell the gateway decided, not a person.
 pub const HELD_RESOLVER_ACTOR: &str = "system:held-resolver";
 
+/// The severity of a resolution's audit rows (`OPERATOR_COMPLETION` and the acceptance's own row)
+/// by who decided: this resolver's is routine recovery — nobody has to act — a WARNING; a
+/// person's stays CRITICAL.
+pub(crate) fn resolution_severity(actor: Option<&str>) -> Severity {
+    if actor == Some(HELD_RESOLVER_ACTOR) {
+        Severity::Warning
+    } else {
+        Severity::Critical
+    }
+}
+
 /// Slice E1a — wire attempts per held document, IN TOTAL: the first send plus two resends. After
 /// that the resolver goes on with `lastChk` only.
 pub const HELD_RESEND_MAX_WIRE_ATTEMPTS: i64 = 3;
@@ -875,8 +886,9 @@ async fn accept_held_with_proof(
 
 /// THE acceptance of a held document with the tax service's OWN id (from `lastChk` or the answer
 /// to a resend): the operator-completion orchestrator with `Accepted { server_fiscal_no }`, its
-/// `OPERATOR_COMPLETION` row carrying `actor`, plus one CRITICAL `event` row saying where the id
-/// came from (`proof`), in ONE `BEGIN IMMEDIATE`; any refusal rolls the whole thing back. The held
+/// `OPERATOR_COMPLETION` row carrying `actor`, plus one `event` row saying where the id came from
+/// (`proof`), both of the severity `actor` earns ([`resolution_severity`]), in ONE
+/// `BEGIN IMMEDIATE`; any refusal rolls the whole thing back. The held
 /// resolver's (actor [`HELD_RESOLVER_ACTOR`], [`HELD_AUTO_RESOLVED_EVENT`]) and the operator's
 /// «Передати ще раз» (`delivery_retry`) — the same completion.
 #[allow(clippy::too_many_arguments)]
@@ -918,7 +930,7 @@ pub(crate) async fn accept_with_tax_service_id(
                 "delivery_reservation",
                 &entity,
                 event,
-                Severity::Critical,
+                resolution_severity(actor_owned.as_deref()),
                 actor_owned.as_deref(),
                 Some(&payload),
             )

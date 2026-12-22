@@ -285,7 +285,7 @@ async fn a_send_that_never_left_in_the_middle_of_the_drain_is_sent_again_by_the_
     assert_eq!(node_mode(pool).await, "GOING_ONLINE");
     let resolved = rows(pool, HELD_AUTO_RESOLVED_EVENT).await;
     assert_eq!(resolved.len(), 1, "{resolved:?}");
-    assert_eq!(resolved[0].0, "CRITICAL");
+    assert_eq!(resolved[0].0, "WARNING", "routine recovery");
     assert_eq!(resolved[0].1.as_deref(), Some(HELD_RESOLVER_ACTOR));
     assert_eq!(resolved[0].2["proof"], "resend_answer", "{:?}", resolved[0]);
     assert_eq!(resolved[0].2["tax_service_id"], id.as_str());

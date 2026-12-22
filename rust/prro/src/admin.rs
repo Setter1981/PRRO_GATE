@@ -1512,7 +1512,8 @@ pub async fn go_offline(
 
 /// [`go_offline`] for a caller that is not the operator: the same gate and the same
 /// machinery, recorded under `audit_event` instead of `ADMIN_GO_OFFLINE` (the automatic
-/// entry on an outage, `services::offline_sync::auto_entry`). The session's `opened_at` is the
+/// entry on an outage, `services::offline_sync::auto_entry` — its row is a WARNING: routine
+/// recovery, not a person's decision). The session's `opened_at` is the
 /// wall clock, like the App's drain that later closes it (`App::drain_offline_backlog_*`).
 pub(crate) async fn go_offline_as(
     pool: &SqlitePool,
@@ -1649,8 +1650,9 @@ pub(crate) async fn refuse_go_offline_past_month_limit(
 ///      OPEN session exists BEFORE any offline doc (closes the
 ///      Offline-but-no-session window that `stage_offline_ack` Step-4 would
 ///      otherwise reject with `NoActiveSession`).
-///   3. Emit `OFFLINE_SESSION_OPENED` (W5 parity) + `ADMIN_GO_OFFLINE`
-///      Critical audit rows.
+///   3. Emit `OFFLINE_SESSION_OPENED` (W5 parity) + the `audit_event` row:
+///      `ADMIN_GO_OFFLINE` Critical, `AUTO_GO_OFFLINE` (the automatic entry)
+///      Warning.
 ///
 /// The session's `opened_at` is the wall clock here; [`go_offline_inner_at`] takes it from the
 /// caller's clock.
@@ -1701,6 +1703,14 @@ async fn go_offline_inner_at(
     let id_hex = crate::services::write_path::types::hex_encode_lower(session_id.as_bytes());
     let id_hex_ret = id_hex.clone();
     let actor_owned = actor.map(str::to_string);
+    // The automatic entry on an outage is routine recovery — nobody has to act; the operator's
+    // command stays CRITICAL.
+    let severity =
+        if audit_event == crate::services::offline_sync::auto_entry::AUTO_GO_OFFLINE_EVENT {
+            crate::db::models::enums::Severity::Warning
+        } else {
+            crate::db::models::enums::Severity::Critical
+        };
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1756,7 +1766,8 @@ async fn go_offline_inner_at(
                 None,
             )
             .await?;
-            // (3b) ADMIN_GO_OFFLINE Critical audit with the mode transition.
+            // (3b) `audit_event` (ADMIN_GO_OFFLINE Critical / AUTO_GO_OFFLINE Warning) with the
+            // mode transition.
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "reason": reason_owned,
@@ -1769,7 +1780,7 @@ async fn go_offline_inner_at(
                 "fn",
                 &fn_owned,
                 audit_event,
-                crate::db::models::enums::Severity::Critical,
+                severity,
                 actor_owned.as_deref(),
                 Some(&payload.to_string()),
             )

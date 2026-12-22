@@ -785,6 +785,13 @@ async fn t1_lost_answer_with_our_document_as_latest_check_resolves_accepted_and_
         Some(HELD_RESOLVER_ACTOR),
         "the completion is attributed to the gateway, not to a person"
     );
+    for event in [HELD_AUTO_RESOLVED_EVENT, "OPERATOR_COMPLETION"] {
+        assert_eq!(
+            severities(app.db(), event).await,
+            vec!["WARNING".to_string()],
+            "{event}: routine recovery, nobody has to act"
+        );
+    }
 
     // The client's retry of the held sale now answers with the fiscal id — and sends nothing.
     let retry = sell(&app, &tax, 1).await.expect("the retry answers");
@@ -1007,6 +1014,11 @@ async fn t5_after_the_operator_resolved_the_automatic_attempt_changes_nothing() 
     assert_eq!(seed(app.db()).await, seed_after);
     assert!(audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await.is_empty());
     assert_eq!(audits(app.db(), "OPERATOR_COMPLETION").await.len(), 1);
+    assert_eq!(
+        severities(app.db(), "OPERATOR_COMPLETION").await,
+        vec!["CRITICAL".to_string()],
+        "a person's ruling keeps its severity"
+    );
     assert_eq!(node_mode(app.db()).await, "ONLINE");
 }
 

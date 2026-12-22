@@ -194,7 +194,7 @@ the drain — the answer is lost, or the send never left the computer — the se
 tax service (every 10 s for the first 10 minutes of the stop, then every minute; while the link is
 down a question gets no answer, nothing else is done and no attempt is spent). Once it answers: the
 document is already there → it
-is recorded as accepted with the tax service's number (a CRITICAL `HELD_AUTO_RESOLVED` row, actor
+is recorded as accepted with the tax service's number (a WARNING `HELD_AUTO_RESOLVED` row, actor
 `system:held-resolver`), nothing is sent; the one before it is there → the SAME stored document is
 sent again — at once if the previous attempt never left the computer, else after the resend window
 of that attempt — at most THREE attempts in all, the first send included (an attempt that never
