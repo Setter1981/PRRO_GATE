@@ -1919,6 +1919,28 @@ mod directed {
         });
     }
 
+    /// ORACLE-1, red until it is ruled on (`harness_multi_fn_mixed_seeded`, 2026-12-22, seed
+    /// `cc f3ca752b…e93f46c`; made smaller by hand). The register's first online sale is answered
+    /// with an id that does not match, the tax service did NOT take it, and a person rules it
+    /// `Accepted`. The document rests `SENT`; the next start asks `lastChk`, the service holds
+    /// nothing, and production sends the document to manual reconciliation and the register to
+    /// `STOP_MODE` (`sent_not_found::sent_not_found_to_manual`). Row 17 knows a crash, a lost answer
+    /// and a debt as the causes of a stop at a start, not a person's false ruling.
+    #[test]
+    #[ignore = "ORACLE-1: a start stops a register whose held document a person falsely ruled \
+                Accepted; row 17 of the table has no such cause"]
+    fn a_start_after_a_false_accepted_ruling_has_a_cause() {
+        let _case = case("directed");
+        crate::drive(
+            &[
+                Op::OnlineSell(DpsScript::held_with_peer(PeerTruth::NotTook)),
+                Op::OperatorComplete(OperatorResolutionKind::Accepted),
+                Op::Reboot,
+            ],
+            false,
+        );
+    }
+
     /// The table is exact on the rows the design names by example.
     #[test]
     fn the_table_classifies_by_the_step_and_its_leaves() {
