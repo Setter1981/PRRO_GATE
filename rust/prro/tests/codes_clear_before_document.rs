@@ -948,6 +948,52 @@ async fn after_a_restart_that_could_not_settle_it_the_next_sale_does() {
     assert_ledger_clean(pool).await;
 }
 
+/// The tax service did not process the request, and the service is restarted once the gap has
+/// passed: the start's tip guard finds the register's own last document as the tax service's
+/// latest check, and that very answer settles the ambiguity `not_processed`. Nothing is left for
+/// a later question — a code request made while the tax service answers no question goes out
+/// instead of being refused `CODES_REQUEST_PENDING_CLEAR`.
+#[tokio::test]
+async fn a_start_that_finds_our_own_last_document_settles_a_request_not_processed() {
+    let rig = trading_register().await;
+    rig.tax.lost_answers_are_processed(false);
+    let seed_before = seed(rig.pool()).await.expect("documents were issued");
+    rig.lose_a_code_answer_unasked().await;
+    let_the_gap_pass(rig.pool()).await;
+    let lasts_before = rig.tax.lasts();
+
+    let rig = rig.restart().await;
+    let pool = rig.pool();
+
+    let guard = rows(pool, "TIP_GUARD_OK").await;
+    assert_eq!(guard.len(), 1, "{guard:?}");
+    assert_eq!(
+        guard[0].1["matched_by"], "SERVER_FISCAL_NO",
+        "the latest check is our own last document"
+    );
+    assert_eq!(
+        rig.tax.lasts() - lasts_before,
+        1,
+        "the guard's one question"
+    );
+    let cleared = rows(pool, CLEARED).await;
+    assert_eq!(cleared.len(), 1, "the start settles it: {cleared:?}");
+    assert_eq!(cleared[0].1["outcome"], "not_processed");
+    assert_eq!(cleared[0].1["trigger"], "boot_tip_guard");
+    assert!(!outstanding(pool).await, "nothing outstanding");
+    assert!(!rig.marked(), "nothing to ask before the next document");
+    assert_eq!(seed(pool).await, Some(seed_before), "nothing moved");
+    assert!(witnesses(pool).await.is_empty(), "no seed witness");
+
+    rig.tax.push_no_answer(); // must not be reached
+    rig.tax.push_codes(granted(10));
+    rig.request_codes()
+        .await
+        .expect("nothing to settle first, so the request goes out and is granted");
+    assert_eq!(rig.tax.lasts() - lasts_before, 1, "and nothing more asked");
+    assert_ledger_clean(pool).await;
+}
+
 // ─── 8: the seed is already the request's hash ───
 
 /// The chain seed got to the request's hash another way (an operator's reseed to the tip the tax

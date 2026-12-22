@@ -41,7 +41,9 @@ use prro::db::repositories::node_state;
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::types::{DbDocumentId, DbShiftId};
 use prro::services::offline_sync::auto_entry::DpsReachability;
-use prro::services::offline_sync::auto_replenish::{tick_for_register, Memory, Outcome, Settings};
+use prro::services::offline_sync::auto_replenish::{
+    self, tick_for_register, Failure, Memory, Outcome, Settings,
+};
 use prro::services::offline_sync::offline_code_replenish::{
     OfflineCodeReplenishService, ReplenishError, RequestedBy,
 };
@@ -1068,6 +1070,115 @@ async fn an_automatic_tick_that_cannot_settle_rests_and_writes_nothing() {
         Outcome::Granted { inserted: 60 },
         "answered after the back-off: settled, and the automation goes on"
     );
+}
+
+/// The severity of every `AUTO_REPLENISH_AMBIGUOUS` row the automatic request wrote for the
+/// register, oldest first.
+async fn lost_answer_severities(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT severity FROM audit_log \
+         WHERE entity_type = ? AND entity_id = ? AND event_type = ? ORDER BY audit_id",
+    )
+    .bind(auto_replenish::AUDIT_ENTITY)
+    .bind(FN)
+    .bind(auto_replenish::EVENT_AMBIGUOUS)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// What the problem journal makes of the automatic request's lost answer after one collection
+/// tick: `(source, code, class, count)` of each of its problems of that kind for the register.
+async fn lost_answer_problems(pool: &SqlitePool) -> Vec<(String, String, String, i64)> {
+    use prro::problems::{journal, store};
+    journal::Journal::new(
+        pool.clone(),
+        journal::Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
+        Arc::new(prro::services::time_budget::SystemClock),
+    )
+    .tick()
+    .await
+    .expect("the journal reads the audit log");
+    store::list(pool, Some(FN))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.kind == auto_replenish::EVENT_AMBIGUOUS)
+        .map(|p| (p.source, p.code, p.class, p.count))
+        .collect()
+}
+
+/// The journal takes a WARNING row and a CRITICAL one alike (it keeps no severity) and does not
+/// know this kind, so it files both as a possible defect of ours.
+fn one_problem_of_ours() -> Vec<(String, String, String, i64)> {
+    vec![("AUDIT".into(), String::new(), "OUR_DEFECT".into(), 1)]
+}
+
+/// The automatic request loses its answer, and the tax service, asked at once, shows the request
+/// as its latest check: the chain is confirmed and only the codes are late. The automation's row
+/// for it is written once and is a WARNING, not a CRITICAL one.
+#[tokio::test]
+async fn an_automatic_request_confirmed_at_once_leaves_a_warning_not_a_critical_row() {
+    let (_dir, app) = boot_app().await;
+    let pool = app.db();
+    seed_online_register(pool).await;
+    let tax = TaxService::new(pool);
+    assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+
+    tax.push_codes(lost());
+    let outcome = tick(&app, &tax, &mut Memory::default(), Instant::now()).await;
+
+    assert_eq!(outcome, Outcome::Failed(Failure::Ambiguous));
+    assert_eq!(
+        seed(pool).await,
+        Some(hash_of_content(&tax.code_request(0))),
+        "confirmed: the seed is the request's hash"
+    );
+    assert!(!outstanding(pool).await, "nothing is left to settle");
+    assert_eq!(
+        lost_answer_severities(pool).await,
+        ["WARNING"],
+        "the chain is confirmed, only the codes are late"
+    );
+    assert_eq!(lost_answer_problems(pool).await, one_problem_of_ours());
+}
+
+/// The automatic request loses its answer and nothing is settled — the question right after it is
+/// not answered, or its answer is still the old tip inside the gap: the automation's row is
+/// written once and is CRITICAL.
+#[tokio::test]
+async fn an_automatic_request_left_unsettled_leaves_a_critical_row() {
+    for question_answered in [false, true] {
+        let (_dir, app) = boot_app().await;
+        let pool = app.db();
+        seed_online_register(pool).await;
+        let tax = TaxService::new(pool);
+        assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+        let before = seed(pool).await;
+
+        tax.push_codes(lost());
+        if question_answered {
+            tax.lost_answers_are_processed(false); // its latest check stays the receipt
+        } else {
+            tax.push_last(no_answer());
+        }
+        let outcome = tick(&app, &tax, &mut Memory::default(), Instant::now()).await;
+
+        let case = format!("question answered: {question_answered}");
+        assert_eq!(outcome, Outcome::Failed(Failure::Ambiguous), "{case}");
+        assert_eq!(seed(pool).await, before, "{case}: nothing moved");
+        assert!(outstanding(pool).await, "{case}: still to settle");
+        assert_eq!(
+            lost_answer_severities(pool).await,
+            ["CRITICAL"],
+            "{case}: whether the tax service's tip moved is unknown"
+        );
+        assert_eq!(
+            lost_answer_problems(pool).await,
+            one_problem_of_ours(),
+            "{case}"
+        );
+    }
 }
 
 // ─── 7: the backlog precondition holds for the clear too ───
