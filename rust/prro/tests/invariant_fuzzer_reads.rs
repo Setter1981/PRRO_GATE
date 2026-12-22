@@ -237,6 +237,47 @@ async fn how_long_a_finding_lasts() {
     }
 }
 
+/// The same (printed: `TRACE LASTS`) of a DRAINED document whose confirmation was lost — the
+/// session's BEGIN, the sale, the session's END — when a start asks about it: told the truth, told
+/// something late.
+#[tokio::test]
+async fn how_long_a_finding_over_a_drained_document_lasts() {
+    let fn_id = gateway::FNS[0];
+    for (what, call) in [("BEGIN", 3), ("sale", 5), ("END", 7)] {
+        for late in [false, true] {
+            let mut lane = a_register_that_sells().await;
+            lane.link.set(link::LinkState::Refused);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            lane.link.drop_at(call, true);
+            lane.ticks(1).await;
+            let about = format!("the {what}, late {late}:");
+            say(&lane, &format!("{about} its confirm lost"), None).await;
+            lane.link.set(link::LinkState::Up);
+            if late {
+                lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+            }
+            lane.reboot().await;
+            say(&lane, &format!("{about} after the start"), None).await;
+            did(&lane).await;
+            lane.link.set_read_fault(fn_id, FaultKind::Unopenable, 1);
+            lane.ticks(1).await;
+            let asked = did(&lane).await;
+            say(&lane, &format!("{about} a round, {asked:?}"), None).await;
+            lane.link.clear_read_faults();
+            lane.ticks(89).await;
+            say(&lane, &format!("{about} ninety rounds"), None).await;
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            say(&lane, &format!("{about} a sale"), Some(&a)).await;
+            lane.reboot().await;
+            lane.ticks(5).await;
+            say(&lane, &format!("{about} one more start"), None).await;
+            lane.link.set(link::LinkState::Refused);
+            let a = ask(&mut lane, "SELL", "sale-4", gateway::CASH_SALE).await;
+            say(&lane, &format!("{about} a sale, the link down"), Some(&a)).await;
+        }
+    }
+}
+
 /// "No document" in the shape production's client gives (OK, an empty id) and in the shape the test
 /// doubles give (`Err(NotFound)`): the same question by the same caller over the same ledger.
 #[tokio::test]
