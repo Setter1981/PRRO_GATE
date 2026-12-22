@@ -53,6 +53,10 @@ mod print_oracle;
 // The time axis (PRRO_GATE-91b): the model's own derivation of the 24 h / 36 h / 168 h limits.
 #[path = "invariant_fuzzer/time_model.rs"]
 mod time_model;
+// The LINK lane (PRRO_GATE-1v1, lane 1: a bad link and a PC that restarts — the link as a state of
+// the case, faults anywhere in a drain, kills at any wire call, six properties instead of a
+// predicted ledger) is its own test binary: `tests/invariant_fuzzer_link.rs` (`harness_link`,
+// `harness_link_multi_fn`).
 
 use slice3::S3Op;
 
