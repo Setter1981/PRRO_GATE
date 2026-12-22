@@ -675,8 +675,9 @@ async fn a_drain_tick_over_a_held_end_is_skipped_as_over_any_hold() {
 // ─── 6. a foreign tip ─────────────────────────────────────────────────────────
 
 /// Case 6. `lastChk` shows a document that is neither the END nor the one before it, or cannot be
-/// read: the hold is kept and marked for a person (once), nothing is sent — by the resolver or by
-/// «Передати ще раз» — and the hold itself escalates nothing.
+/// read: the hold is kept, nothing is sent — by the resolver or by «Передати ще раз» — and the hold
+/// itself escalates nothing. The foreign document marks it for a person (once); an answer that
+/// cannot be read is no verdict and marks nothing.
 #[tokio::test]
 async fn a_foreign_tip_or_an_unreadable_answer_keeps_a_held_end_for_a_person() {
     for shape in SHAPES {
@@ -699,13 +700,54 @@ async fn a_foreign_tip_or_an_unreadable_answer_keeps_a_held_end_for_a_person() {
                 );
             }
             let marked = audit_rows(pool, HELD_NEEDS_A_PERSON_EVENT).await;
-            assert_eq!(marked.len(), 1, "marked once: {marked:?}");
-            assert_eq!(marked[0].0, pending_reservation_hex(pool).await);
+            // The rule now: only what the tax service SAID marks a hold; once.
+            assert_eq!(marked.len(), usize::from(readable), "{marked:?}");
+            if let Some((entity, _)) = marked.first() {
+                assert_eq!(*entity, pending_reservation_hex(pool).await);
+            }
             assert_held(&h).await;
             let report = press(&h.g).await;
             assert_eq!(report.exit_code, 65, "{report:?}");
             assert_eq!(h.g.tax.sends(), sends, "nothing sent");
             assert_held(&h).await;
+        }
+    }
+}
+
+/// The supervisor's held-probe tick over a held END, `lastChk` answering with something that says
+/// nothing (each kind): the END rests as while the tax service cannot be asked — stopped (its
+/// session is not interrupted), nothing sent, no mark, nobody called; the next true answer settles
+/// it and the delivery finishes by itself.
+#[tokio::test]
+async fn a_held_end_rests_through_every_answer_that_says_nothing() {
+    use prro::runtime::supervisor::HeldProbeLoopForTesting;
+    for shape in SHAPES {
+        for (how, fate) in SAYS_NOTHING
+            .into_iter()
+            .zip([Fate::Taken, Fate::NotTaken].into_iter().cycle())
+        {
+            eprintln!("TRACE lastChk: {how:?}");
+            let h = lose_the_end(shape, fate, Restart::Never).await;
+            let pool = h.g.app.db();
+            let_the_window_pass(pool).await;
+            h.g.tax.answer_last_chk_in(0, how);
+            let (sends, asked) = (h.g.tax.sends(), h.g.tax.last_chks());
+            let mut held_loop = HeldProbeLoopForTesting::default();
+            held_loop
+                .tick(&h.g.app, &h.g.registry, &[FN.to_string()])
+                .await;
+            assert_eq!(
+                (h.g.tax.sends(), h.g.tax.last_chks()),
+                (sends, asked + 1),
+                "{how:?}: asked once, nothing sent"
+            );
+            assert_held(&h).await;
+            let marked = audit_rows(pool, HELD_NEEDS_A_PERSON_EVENT).await;
+            assert!(marked.is_empty(), "{how:?}: {marked:?}");
+
+            let h = settle(h, fate, Restart::Never).await;
+            let h = the_delivery_finishes(h, Restart::Never).await;
+            assert_nobody_called(&h).await;
         }
     }
 }

@@ -22,6 +22,7 @@ use sqlx::SqlitePool;
 
 const INTERRUPTED: &str = "OFFLINE_DRAIN_INTERRUPTED";
 const ENDED: &str = "OFFLINE_DRAIN_INTERRUPT_ENDED";
+const NEEDS_A_PERSON: &str = "HELD_NEEDS_A_PERSON";
 
 /// The ledger oracle: clean.
 async fn clean(pool: &SqlitePool) {
@@ -1312,9 +1313,10 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
 // ─── Review round — R1: a person's verdict ends the interrupts for that hold ─────────────────
 
 /// R1a. B5's shape, the link dropped AFTER its stop: the tax service answered with a verdict
-/// for a person (a foreign tip; an unreadable answer; a definite refusal of the resend) and the
-/// register is stopped; the link drops — the resolver's tick that cannot ask does NOT interrupt
+/// for a person (a foreign tip; a definite refusal of the resend) and the register is stopped;
+/// the link drops — the resolver's tick that cannot ask does NOT interrupt
 /// (`HOLD_NEEDS_A_PERSON`): the register stays `STOP_MODE`, no interrupt row, the sale refused.
+/// An answer that cannot be read is no verdict: the register goes on selling offline, unmarked.
 #[tokio::test]
 async fn r1a_no_interrupt_over_a_hold_the_tax_service_answered_for_a_person() {
     for case in ["foreign", "unreadable", "refused"] {
@@ -1329,8 +1331,15 @@ async fn r1a_no_interrupt_over_a_hold_the_tax_service_answered_for_a_person() {
             _ => g.tax.reject_send_in(0),
         }
         held_pass(&g).await;
+        if case == "unreadable" {
+            // The rule now: an answer that cannot be read is "not asked" — no stop, no mark.
+            assert_eq!(node_mode(pool).await, "OFFLINE", "{case}: not stopped");
+            assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty());
+            issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+            clean(pool).await;
+            continue;
+        }
         assert_eq!(node_mode(pool).await, "STOP_MODE", "{case}: stopped");
-        g.tax.last_chk_without_receipt(false);
         clean(pool).await;
 
         let interrupts = audit_rows(pool, INTERRUPTED).await.len();
@@ -1427,6 +1436,233 @@ async fn r1c_a_copy_refused_then_a_foreign_latest_check_is_a_persons_verdict() {
     let refused = refused_sale(&g, "offline-sell-4").await;
     assert_eq!(refused.code, "NODE_STOP_MODE", "{refused:?}");
     g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
+// ─── U: an answer to `lastChk` that says nothing is not a verdict ────────────────────────────
+
+/// The register goes on selling offline over its hold: `OFFLINE`, the session `OPEN`, the held
+/// sale `SENDING`, nobody called; the sale `idem` is issued.
+async fn sells_offline_over_the_hold(g: &Gateway, idem: &str, case: &str) {
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "OFFLINE", "{case}");
+    assert_eq!(session_states(pool).await, vec!["OPEN"], "{case}");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING", "{case}");
+    assert!(
+        audit_rows(pool, NEEDS_A_PERSON).await.is_empty(),
+        "{case}: not marked for a person"
+    );
+    issue(g, CASHIER_A, "SELL", idem, CASH_SALE).await;
+    clean(pool).await;
+}
+
+/// U1a. The drain is interrupted and the register sells offline; `lastChk` comes back with an
+/// answer that says nothing (each kind) — as if it was not asked: no classic stop, nothing sent,
+/// no mark, the next sale accepted. The next true answer settles the hold and the drain finishes.
+#[tokio::test]
+async fn u1a_an_answer_that_says_nothing_does_not_stop_a_register_selling_offline() {
+    for how in SAYS_NOTHING {
+        let case = format!("{how:?}");
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, sale_lost_on_its_way).await;
+        interrupted_over_the_hold(&g, "offline-sell-2").await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+
+        link_is_back(&g).await;
+        g.tax.answer_last_chk_in(0, how);
+        let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+        held_pass(&g).await;
+        assert_eq!(
+            (g.tax.sends(), g.tax.last_chks()),
+            (sends, asked + 1),
+            "{case}: asked once, nothing sent"
+        );
+        assert!(audit_rows(pool, ENDED).await.is_empty(), "{case}: no stop");
+        assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{case}");
+        sells_offline_over_the_hold(&g, "offline-sell-5", &case).await;
+
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{case}: healed");
+        the_drain_finishes(&g).await;
+        for idem in ["offline-sell-2", "offline-sell-4", "offline-sell-5"] {
+            assert_eq!(doc_state(pool, idem).await, "ACK", "{case}: {idem}");
+        }
+    }
+}
+
+/// U1b. The register is stopped over the hold (the classic stop) and `lastChk` answers with
+/// something that says nothing (each kind): the tick interrupts the drain exactly as when it
+/// cannot ask; the next true answer settles the hold.
+#[tokio::test]
+async fn u1b_an_answer_that_says_nothing_interrupts_a_stopped_drain() {
+    for how in SAYS_NOTHING {
+        let case = format!("{how:?}");
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, sale_lost_on_its_way).await;
+        let_the_window_pass(pool).await;
+        g.tax.answer_last_chk_in(0, how);
+        let sends = g.tax.sends();
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{case}: nothing sent");
+        let rows = audit_rows(pool, INTERRUPTED).await;
+        assert_eq!(rows.len(), 1, "{case}: {rows:?}");
+        assert_eq!(rows[0].1["cause"], "held_lastchk_unreachable", "{case}");
+        assert_eq!(rows[0].1["mode_from"], "STOP_MODE", "{case}");
+        sells_offline_over_the_hold(&g, "offline-sell-4", &case).await;
+
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{case}: healed");
+        the_drain_finishes(&g).await;
+        assert_eq!(doc_state(pool, "offline-sell-4").await, "ACK", "{case}");
+    }
+}
+
+/// U1c. An answer that speaks about the register or the request (its key, the request's type, the
+/// register not registered) IS an answer: the classic stop comes back, as before; no mark.
+#[tokio::test]
+async fn u1c_a_coded_answer_about_the_register_still_restores_the_stop() {
+    for code in [-1, -5, -13] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, sale_lost_on_its_way).await;
+        interrupted_over_the_hold(&g, "offline-sell-2").await;
+        link_is_back(&g).await;
+        g.tax.answer_last_chk_in(0, LastChkReply::Coded(code));
+        let sends = g.tax.sends();
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{code}: nothing sent");
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "{code}");
+        assert_eq!(audit_rows(pool, ENDED).await.len(), 1, "{code}");
+        assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{code}");
+        assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty(), "{code}");
+        clean(pool).await;
+    }
+}
+
+/// U2. A latest check whose signed data cannot be opened, three passes in a row, marks nothing;
+/// the next answer that opens settles the hold — accepted from `lastChk` when the tax service has
+/// the sale, sent again when it has not.
+#[tokio::test]
+async fn u2_a_check_that_cannot_be_opened_is_never_a_persons_verdict() {
+    let fates: [(fn(&TaxService), usize); 2] =
+        [(sale_taken_answer_lost, 0), (sale_lost_on_its_way, 1)];
+    for (how, resent) in fates {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, how).await;
+        let_the_window_pass(pool).await;
+        let sends = g.tax.sends();
+        for _ in 0..3 {
+            g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
+            held_pass(&g).await;
+        }
+        assert_eq!(g.tax.sends(), sends, "nothing sent");
+        sells_offline_over_the_hold(&g, "offline-sell-4", "unopenable").await;
+
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + resent);
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "healed");
+        the_drain_finishes(&g).await;
+        assert_eq!(doc_state(pool, "offline-sell-4").await, "ACK");
+    }
+}
+
+/// U2b. R1c's shape, but the `lastChk` asked after the refused copy cannot be opened: the hold is
+/// kept and NOT marked (the pass's first answer was readable, so the register is stopped until the
+/// next pass). The next readable answer shows a foreign check: marked, once.
+#[tokio::test]
+async fn u2b_a_copy_refused_then_an_unopenable_check_is_not_a_persons_verdict() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    held_second_sale(&g, 10, sale_taken_answer_lost).await;
+    interrupted_over_the_hold(&g, "offline-sell-2").await;
+
+    link_is_back(&g).await;
+    g.tax.refuse_copies();
+    g.tax.lag_once();
+    g.tax.answer_last_chk_in(1, LastChkReply::Unopenable);
+    let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+    held_pass(&g).await;
+    assert_eq!(
+        (g.tax.sends(), g.tax.last_chks()),
+        (sends + 1, asked + 2),
+        "fixture: asked, sent again, asked again"
+    );
+    let resent = audit_rows(pool, "HELD_RESEND_RESULT").await;
+    assert_eq!(resent.len(), 1, "{resent:?}");
+    assert_eq!(resent[0].1["verdict"], "AlreadyHeld", "fixture: a copy");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, "SENDING", "kept");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert!(
+        audit_rows(pool, NEEDS_A_PERSON).await.is_empty(),
+        "not marked"
+    );
+    clean(pool).await;
+
+    g.tax.show_as_latest(&begin(pool).await.1);
+    held_pass(&g).await;
+    assert_eq!(audit_rows(pool, NEEDS_A_PERSON).await.len(), 1, "marked");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    clean(pool).await;
+}
+
+/// U5 (1). A hold already a person's — marked over a foreign check, or its resend refused — stays
+/// so under every answer that says nothing: stopped, not interrupted, the mark not repeated.
+#[tokio::test]
+async fn u5_a_persons_hold_stays_a_persons_whatever_says_nothing() {
+    for (case, marks) in [("foreign", 1), ("refused", 0)] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, sale_lost_on_its_way).await;
+        interrupted_over_the_hold(&g, "offline-sell-2").await;
+        link_is_back(&g).await;
+        match case {
+            "foreign" => g.tax.show_as_latest(&begin(pool).await.1),
+            _ => g.tax.reject_send_in(0),
+        }
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: {case}");
+        for how in SAYS_NOTHING {
+            g.tax.answer_last_chk_in(0, how);
+            held_pass(&g).await;
+            assert_eq!(node_mode(pool).await, "STOP_MODE", "{case}, {how:?}");
+            assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{case}");
+            assert_eq!(
+                audit_rows(pool, NEEDS_A_PERSON).await.len(),
+                marks,
+                "{case}, {how:?}"
+            );
+        }
+        let refused = refused_sale(&g, "offline-sell-4").await;
+        assert_eq!(refused.code, "NODE_STOP_MODE", "{refused:?}");
+        clean(pool).await;
+    }
+}
+
+/// U5 (2). A readable foreign check stops the register that was selling offline and marks the hold
+/// in that very pass.
+#[tokio::test]
+async fn u5_a_readable_foreign_check_stops_and_marks_at_once() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    held_second_sale(&g, 10, sale_lost_on_its_way).await;
+    interrupted_over_the_hold(&g, "offline-sell-2").await;
+    link_is_back(&g).await;
+    g.tax.show_as_latest(&begin(pool).await.1);
+    let sends = g.tax.sends();
+    held_pass(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(
+        node_mode(pool).await,
+        "STOP_MODE",
+        "a foreign check stops at once"
+    );
+    assert_eq!(audit_rows(pool, ENDED).await.len(), 1);
+    let marked = audit_rows(pool, NEEDS_A_PERSON).await;
+    assert_eq!(marked.len(), 1, "marked at once: {marked:?}");
+    assert_eq!(marked[0].0, pending_reservation_hex(pool).await);
     clean(pool).await;
 }
 
