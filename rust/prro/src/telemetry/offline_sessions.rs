@@ -153,6 +153,8 @@ async fn one(
     // Where to look for the rows that name the session themselves.
     let from = opened_row.unwrap_or(0);
 
+    // ordering-justified: `audit_log.audit_id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — unique
+    // and only growing, a total order on its own.
     let went_offline: Option<(String, String)> = sqlx::query_as(
         "SELECT event_type, created_at FROM audit_log \
          WHERE entity_type = 'fn' AND entity_id = ?1 AND audit_id > ?2 \
@@ -214,7 +216,7 @@ async fn one(
         "SELECT tt.started_at FROM transport_trace tt \
          JOIN fiscal_documents fd ON fd.document_id = tt.document_id \
          WHERE fd.fiscal_number = ? AND fd.offline_session_id = ? AND tt.is_probe = 0 \
-         ORDER BY julianday(tt.started_at) LIMIT 1",
+         ORDER BY julianday(tt.started_at), tt.rowid LIMIT 1",
     )
     .bind(fiscal_number)
     .bind(&id.as_bytes()[..])
@@ -230,6 +232,7 @@ async fn one(
     .await?;
 
     // The drain's own rows, each naming the session.
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique.
     let node_online: Option<String> = sqlx::query_scalar(
         "SELECT created_at FROM audit_log \
          WHERE entity_type = 'node_state' AND entity_id = ?1 AND audit_id > ?2 \
@@ -328,6 +331,7 @@ async fn first_in_span(
     from: i64,
     to: i64,
 ) -> sqlx::Result<Option<(i64, String)>> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique.
     sqlx::query_as(
         "SELECT audit_id, created_at FROM audit_log \
          WHERE entity_type = ? AND entity_id = ? AND audit_id > ? AND audit_id < ? \
@@ -377,6 +381,7 @@ async fn drain_finished(
         let Ok(doc) = <[u8; 16]>::try_from(doc.as_slice()) else {
             continue;
         };
+        // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique.
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT audit_id, created_at FROM audit_log \
              WHERE entity_type = 'fiscal_document' AND entity_id = ? AND event_type = ? \
