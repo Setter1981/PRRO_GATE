@@ -4,7 +4,7 @@
 //!
 //! All data is invented.
 
-use prro_webcheck_mirror::server::{check_document, read, Read};
+use prro_webcheck_mirror::server::{check_document, read, AdvanceForms, Read};
 use prro_webcheck_mirror::spool::SpoolCall;
 use prro_webcheck_mirror::translate::{label, translate, Config, Outcome, Session, Step};
 use serde_json::{json, Value};
@@ -283,9 +283,14 @@ fn a_line_without_a_price_has_its_sum_and_discount_over_its_quantity() {
 }
 
 #[test]
-fn every_spelling_of_the_tax_is_a_letter_and_a_bare_rate_is_never_guessed() {
+fn every_spelling_of_the_tax_is_a_letter_and_a_rate_webcheck_does_not_have_is_not_guessed() {
     let of = |tax: &str| go(&process_check(&package("1", &bread(tax), "Cash=\"12.50\"")));
     for (tax, group) in [
+        // A VAT rate, by WebCheck's own table — not its group number (7 is not ДБ).
+        ("20", 1),
+        ("0", 2),
+        (" 7 ", 3),
+        ("14", 11),
         ("none", 9),
         ("NONE", 9),
         ("20/5", 4),
@@ -301,8 +306,8 @@ fn every_spelling_of_the_tax_is_a_letter_and_a_bare_rate_is_never_guessed() {
             "{tax}"
         );
     }
-    // `20` is no letter, and must not be taken for WebCheck's group number either.
-    for rate in ["20", "7", "0", "20.00", "7,5", "14"] {
+    // Compared as text; and `5` must not be taken for WebCheck's group number 5.
+    for rate in ["5", "20.00", "20,0", "7,5", "1"] {
         assert_eq!(not_mirrored(of(rate)).0, "SERVER_TAX_RATE_UNMAPPED", "{rate}");
     }
     // ДБ, which WebCheck itself refuses; nothing; nonsense.
@@ -320,35 +325,89 @@ fn numbered_payments_are_taken_alone_and_the_named_ones_only_without_them() {
     let cash = json!({"type": "CASH", "amount_kopecks": 1000});
     let card = json!({"type": "CASHLESS_1", "amount_kopecks": 250});
 
-    // `pay0` is form 1; the named ones — an advance included — are then not looked at.
+    // `payN` is form N; the named ones — an advance included — are then not looked at.
     assert_eq!(
-        rows("pay1=\"2.50\" pay0=\"10\" pay2=\"0\" smb=\"20\" cash=\"99\" AdvancePayment=\"5\""),
+        rows("pay2=\"2.50\" pay0=\"10\" pay3=\"0\" smb=\"20\" cash=\"99\" AdvancePayment=\"5\""),
         json!([cash, card])
     );
-    assert_eq!(rows("pay1=\"2.50\" Cash=\"10\""), json!([card]));
+    assert_eq!(rows("pay2=\"2.50\" Cash=\"10\""), json!([card]));
+    // `pay0` and `pay1` are both form 1: alone, or summed into one payment.
+    assert_eq!(rows("pay1=\"10\""), json!([cash]));
+    assert_eq!(rows("pay0=\"2.50\" pay1=\"7,5\""), json!([cash]));
+    assert_eq!(
+        not_mirrored(of("pay0=\"1\" pay1=\"0.005\"")).0,
+        "TOO_PRECISE"
+    );
     // All numbered ones are zero: the named ones.
     assert_eq!(
         rows("pay0=\"0\" pay1=\"0.00\" Cash=\"10\" ElectronicPayment=\"2.50\" Credit=\"1\""),
         json!([cash, card, {"type": "CASHLESS_2", "amount_kopecks": 100}])
     );
-    let (code, _) = not_mirrored(of("Cash=\"10\" AdvancePayment=\"2.50\""));
-    assert_eq!(code, "SERVER_ADVANCE_PAYMENT_UNMAPPED");
     assert_eq!(
-        not_mirrored(of("pay6=\"12.50\"")),
-        ("PAYMENT_FORM_NOT_MAPPED", "payment form 7".to_owned())
+        not_mirrored(of("pay19=\"12.50\"")),
+        ("PAYMENT_FORM_NOT_MAPPED", "payment form 19".to_owned())
     );
+}
+
+#[test]
+fn an_advance_payment_is_form_4_unless_the_register_has_another() {
+    let paid = |config: &Config| {
+        let payments = "Cash=\"10\" ElectronicPayment=\"0\" AdvancePayment=\"2.50\"";
+        let call = process_check(&package("1", &bread("none"), payments));
+        let command = single_post(translate(&call, config, &mut opened()));
+        command["payload"]["payments"].clone()
+    };
+    let cash = json!({"type": "CASH", "amount_kopecks": 1000});
+    let certificate = json!([cash, {"type": "CASHLESS_3", "amount_kopecks": 250}]);
+    assert_eq!(paid(&config()), certificate);
+
+    let mut other = config();
+    other.pay_map.insert(5, "FORM:5".to_owned());
+    other.advance_forms.insert("4000000009".to_owned(), 5);
+    assert_eq!(paid(&other), certificate, "another register's setting");
+    other.advance_forms.insert(PROD_FN.to_owned(), 5);
+    assert_eq!(
+        paid(&other),
+        json!([cash, {"type": "FORM", "form_index": 5, "amount_kopecks": 250}])
+    );
+
+    // A zero advance is no payment.
+    let none = package("1", &bread("none"), "Cash=\"12.50\" AdvancePayment=\"0.00\"");
+    let command = single_post(go(&process_check(&none)));
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([{"type": "CASH", "amount_kopecks": 1250}])
+    );
+}
+
+#[test]
+fn the_advance_form_is_a_register_and_a_number_from_2() {
+    for value in ["=5", "4000000001=", "4000000001=x", "4000000001=1"] {
+        let refused = std::process::Command::new(env!("CARGO_BIN_EXE_prro-webcheck-mirror"))
+            .args(["run", "--advance-form", value])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            format!("--advance-form {value}: expected PRODFN=ID, the id a number from 2\n")
+        );
+    }
 }
 
 #[test]
 fn the_built_document_carries_the_rest_of_the_package() {
     let source = "<CheckPackage><Parameters PaymentType='1' UUID='u-1'/><FiscalString Name='A' SumWithDiscount='1' Price='1' Tax='а' Avans='0' AvansM='z'/><Payments pay0='1' smb='5'/><L PA='M1' rrn='77'/><L PA='M2'/></CheckPackage>";
     assert_eq!(
-        check_document(source, Some(PROD_FN)).unwrap().unwrap(),
+        check_document(source, Some(PROD_FN), &AdvanceForms::new())
+            .unwrap()
+            .unwrap(),
         format!("<Check FN=\"{PROD_FN}\" OperationType=\"0\" uuid=\"u-1\"><Goods><Good Code=\"000\" Name=\"A\" Quantity=\"1\" Sum=\"1\" Price=\"1\" TaxRate=\"А\" Avans=\"0\" AvansM=\"z\"/></Goods><Payments><Payment ID=\"1\" Sum=\"1\" SMB=\"5\"/></Payments><l PA='M1' rrn='77'/></Check>")
     );
     // What is no check package is handed on as it is.
     for other in ["<check fn='1'/>", "4000000001", ""] {
-        assert_eq!(check_document(other, Some(PROD_FN)), Ok(None));
+        let read = check_document(other, Some(PROD_FN), &AdvanceForms::new());
+        assert_eq!(read, Ok(None));
     }
 }
 
@@ -393,7 +452,7 @@ fn a_check_package_through_the_com_class_is_converted_under_the_register_it_name
 
 #[test]
 fn refused_and_unmapped_come_before_what_could_not_be_read() {
-    let unreadable = package("1", &bread("20"), "Cash=\"12.50\"");
+    let unreadable = package("1", &bread("5"), "Cash=\"12.50\"");
     let mut refused = process_check(&unreadable);
     refused.ret = Some("false".to_owned());
     assert_eq!(not_mirrored(go(&refused)).0, "WEBCHECK_REFUSED");

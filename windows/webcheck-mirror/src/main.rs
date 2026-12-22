@@ -59,6 +59,9 @@ options:
   --pay-map ID=TYPE     WebCheck payment form id -> CASH | CASHLESS_1 | CASHLESS_2 | CASHLESS_3
                         | FORM:n (the gateway's payment form number n, for a fifth form)
                         (repeatable; form 1 is CASH unless overridden)
+  --advance-form PROD=ID  WebCheck's payment form id of an advance payment on ONE of its registers,
+                        when it is not 4 (its owner added payment forms before the advance form
+                        appeared); only for WebCheck's server variant (repeatable)
   --gateway-map TEST=URL  run, reconcile: the gateway address of ONE of its registers, when it
                         is not the --gateway one (a gateway serves each register on its own
                         port; repeatable)
@@ -173,7 +176,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
-            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" => {
+            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -204,6 +207,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options
                             .gateway_by_register
                             .insert(left.to_owned(), right.to_owned());
+                    }
+                    "--advance-form" => {
+                        // Form 1 is cash: an advance payment is never made with it.
+                        let id = right.parse::<u32>().ok().filter(|id| *id >= 2);
+                        let (false, Some(id)) = (left.is_empty(), id) else {
+                            return Err(format!(
+                                "--advance-form {value}: expected PRODFN=ID, the id a number from 2"
+                            ));
+                        };
+                        options.config.advance_forms.insert(left.to_owned(), id);
                     }
                     _ => {
                         let id = left
@@ -608,7 +621,7 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
             }
             // `parse`'s other options that take a value: the value as it is.
             "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" => {
+            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
@@ -709,6 +722,8 @@ mod tests {
             "4000000001=4000162280",
             "--pay-map",
             "5=FORM:5",
+            "--advance-form",
+            "4000000001=5",
             "--cashier-map",
             "3123456789=3685909053",
             "--gateway-map",
@@ -747,6 +762,7 @@ mod tests {
         assert_eq!(settings.config.fn_map["4000000001"], "4000162280");
         assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
         assert_eq!(settings.config.pay_map[&5], "FORM:5");
+        assert_eq!(settings.config.advance_forms["4000000001"], 5);
         assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
         assert_eq!(settings.config.server_entrance, ServerEntrance::Show);
     }

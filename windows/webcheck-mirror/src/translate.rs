@@ -55,6 +55,9 @@ pub struct Config {
     /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); the others are rows of the
     /// register's own `PayForms` table. [`Config::new`] maps the four default forms.
     pub pay_map: BTreeMap<u32, String>,
+    /// The production fiscal number → WebCheck's id of the form an advance payment of a check
+    /// package is made with, where it is not 4 (`--advance-form`).
+    pub advance_forms: server::AdvanceForms,
     /// Cashier (tax number) named in the spool → cashier registered on the gateway. Optional:
     /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
     /// another cashier's key than the one 1C works under.
@@ -97,6 +100,7 @@ impl Config {
         Self {
             fn_map: BTreeMap::new(),
             pay_map,
+            advance_forms: BTreeMap::new(),
             cashier_map: BTreeMap::new(),
             include_refused: false,
             drop_acquirer_slip: false,
@@ -406,7 +410,7 @@ pub fn webcheck_call(label: &str) -> &str {
 /// be restated as that entrance's call and reads completely as one; otherwise nothing is
 /// guessed: `SERVER_FORMAT_UNKNOWN`, with what the reading stumbled on, or a code of its own.
 fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
-    let restated = match server::read(call) {
+    let restated = match server::read_with(call, &config.advance_forms) {
         Read::NotServer | Read::Other => {
             if let Some(reply) = server::kept_reply(call) {
                 session.reply_read(call.pid, &reply);

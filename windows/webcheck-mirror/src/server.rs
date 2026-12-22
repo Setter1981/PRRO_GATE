@@ -16,6 +16,8 @@
 //! first entrance's document ([`read`]) and then translated by the one translation there is
 //! ([`crate::translate`]). What cannot be restated without a guess is a [`Problem`].
 
+use std::collections::BTreeMap;
+
 use crate::decimal::{self, DecimalError};
 use crate::spool::SpoolCall;
 use crate::translate::{attr, clean_xml, elements, FISCAL_VERBS};
@@ -166,18 +168,26 @@ pub fn is_server(call: &SpoolCall) -> bool {
     call.verb.starts_with(PREFIX) || call.verb.starts_with(ADD_IN_PREFIX)
 }
 
-/// Read a recorded call as one of the second entrance's.
+/// Read a recorded call as one of the second entrance's. An advance payment is form 4, whatever
+/// the register: for what is SENT use [`read_with`]. The comparison of shifts uses this one: it
+/// matches forms by NAME, and 4 is «Сертифікат» there, which the form is called on a register
+/// where its id is another too.
 pub fn read(call: &SpoolCall) -> Read {
+    read_with(call, &AdvanceForms::new())
+}
+
+/// As [`read`], with the registers whose advance form is another.
+pub fn read_with(call: &SpoolCall, advance_forms: &AdvanceForms) -> Read {
     if call.verb.starts_with(ADD_IN_PREFIX) {
-        read_add_in(call)
+        read_add_in(call, advance_forms)
     } else if let Some(method) = call.verb.strip_prefix(PREFIX) {
-        read_com(call, method)
+        read_com(call, method, advance_forms)
     } else {
         Read::NotServer
     }
 }
 
-fn read_com(call: &SpoolCall, method: &str) -> Read {
+fn read_com(call: &SpoolCall, method: &str, advance_forms: &AdvanceForms) -> Read {
     if OTHER_METHODS.contains(&method) {
         return Read::Other;
     }
@@ -198,7 +208,7 @@ fn read_com(call: &SpoolCall, method: &str) -> Read {
     };
     if method == "FiscalReceipt" {
         if let Some(argument) = call.args.first().and_then(|a| a.as_deref()) {
-            match check_document(argument, None) {
+            match check_document(argument, None, advance_forms) {
                 // Not a check package: the first entrance's document, as it is.
                 Ok(None) => {}
                 Ok(Some(document)) => restated.call.args = vec![Some(document)],
@@ -209,7 +219,7 @@ fn read_com(call: &SpoolCall, method: &str) -> Read {
     Read::Fiscal(Box::new(restated))
 }
 
-fn read_add_in(call: &SpoolCall) -> Read {
+fn read_add_in(call: &SpoolCall, advance_forms: &AdvanceForms) -> Read {
     if call.verb == ADD_IN_SET_PROPERTY {
         return Read::Other;
     }
@@ -267,11 +277,13 @@ fn read_add_in(call: &SpoolCall) -> Read {
                     "ProcessCheck names no register in its parameter 0".to_owned(),
                 )),
             ),
-            (Some(package), Some(register)) => match check_document(&package, Some(register)) {
-                Ok(Some(document)) => (Some(document), None),
-                Ok(None) => (Some(package), None),
-                Err(problem) => (Some(package), Some(problem)),
-            },
+            (Some(package), Some(register)) => {
+                match check_document(&package, Some(register), advance_forms) {
+                    Ok(Some(document)) => (Some(document), None),
+                    Ok(None) => (Some(package), None),
+                    Err(problem) => (Some(package), Some(problem)),
+                }
+            }
         },
         18 => (
             register.as_deref().map(|register| {
@@ -333,13 +345,25 @@ pub(crate) fn named_register(xml: &str) -> Option<String> {
 
 // ── 1C's check package ──────────────────────────────────────────────────────
 
+/// WebCheck's register → the id of its payment form «Сертифікат», which an advance payment of a
+/// check package is made with. Only for a register where it is not [`DEFAULT_ADVANCE_FORM`].
+pub type AdvanceForms = BTreeMap<String, u32>;
+
+/// A register is created with four forms: 1 Готівка, 2 Картка, 3 Кредит, 4 Сертифікат. One
+/// created by an older version got the last of them later, under the next free number.
+const DEFAULT_ADVANCE_FORM: u32 = 4;
+
 /// 1C's check package (`<CheckPackage>`, the equipment driver's receipt) as the first
 /// entrance's `<Check>` for `register` — the one it names itself when `None`.
 ///
 /// `Ok(None)`: `xml` is no check package (nor, perhaps, XML at all): it is handed on as it is.
 /// The attributes of the result carry the package's own text wherever there is one: a number
 /// that is none is then refused by the translation, as in any receipt.
-pub fn check_document(xml: &str, register: Option<&str>) -> Result<Option<String>, Problem> {
+pub fn check_document(
+    xml: &str,
+    register: Option<&str>,
+    advance_forms: &AdvanceForms,
+) -> Result<Option<String>, Problem> {
     let cleaned = clean_xml(xml);
     let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
         return Ok(None);
@@ -379,7 +403,10 @@ pub fn check_document(xml: &str, register: Option<&str>) -> Result<Option<String
         goods.push_str(&good(line)?);
     }
     let payments = match elements(root, "payments").next() {
-        Some(payments) => payment_rows(payments)?,
+        Some(payments) => {
+            let advance_form = advance_forms.get(&register).copied();
+            payment_rows(payments, advance_form.unwrap_or(DEFAULT_ADVANCE_FORM))?
+        }
         None => String::new(),
     };
     // Free text lines: 1C's own, as they are.
@@ -466,10 +493,16 @@ fn price_of(sum: &str, discount: &str, quantity: &str) -> Result<String, Problem
     Ok(format!("{}.{:02}", kopecks / 100, kopecks % 100))
 }
 
-/// A check package's `tax` as WebCheck's tax letter. A rate alone (`20`) is a letter only by the
-/// WebCheck register's own tax table, which the mirror does not have: not guessed.
+/// A check package's `tax` as WebCheck's tax letter. A rate alone is looked up in WebCheck's own
+/// tax table — the same on every register — by the TEXT of the VAT rate, the first row that has
+/// it: `20`, `0`, `7`, `14` and nothing else (`20.00` finds no row; WebCheck then has no letter
+/// for the line).
 fn tax_letter(tax: &str) -> Result<String, Problem> {
     let letter = match tax.to_lowercase().as_str() {
+        "20" => "А",
+        "0" => "Б",
+        "7" => "В",
+        "14" => "К",
         "none" => "Ж",
         "20/5" => "ГА",
         "0/5" => "ГБ",
@@ -482,7 +515,7 @@ fn tax_letter(tax: &str) -> Result<String, Problem> {
         {
             return Err((
                 "SERVER_TAX_RATE_UNMAPPED",
-                format!("a line's tax is the rate {rate}; its letter is in the register's own tax table"),
+                format!("a line's tax is the rate {rate}, which WebCheck's tax table does not have"),
             ))
         }
         _ => return Ok(tax.to_uppercase()),
@@ -490,20 +523,33 @@ fn tax_letter(tax: &str) -> Result<String, Problem> {
     Ok(letter.to_owned())
 }
 
-/// `<Payments>` → `<Payment>` rows: the numbered amounts (`pay0` = form 1, …) when any of them is
-/// more than zero, and only those; otherwise the four named ones.
-fn payment_rows(payments: roxmltree::Node<'_, '_>) -> Result<String, Problem> {
-    let mut numbered: Vec<(u32, &str)> = payments
-        .attributes()
-        .filter_map(|a| {
-            let name = a.name().to_ascii_lowercase();
-            let index = name.strip_prefix("pay")?.parse::<u32>().ok()?;
-            let amount = a.value().trim();
-            (!is_zero(amount) && !amount.starts_with('-'))
-                .then_some((index.checked_add(1)?, amount))
-        })
+/// The last numbered amount read (`pay0` … `pay19`): how many forms the register has is not in
+/// the recording.
+const LAST_NUMBERED_PAYMENT: u32 = 19;
+
+/// `<Payments>` → `<Payment>` rows: the numbered amounts (`payN` = form N; `pay0` is form 1 too)
+/// when any of them is more than zero, and only those; otherwise the four named ones, the
+/// advance payment as form `advance_form`.
+fn payment_rows(
+    payments: roxmltree::Node<'_, '_>,
+    advance_form: u32,
+) -> Result<String, Problem> {
+    let numbered = |index: u32| {
+        filled(payments, &format!("pay{index}"))
+            .filter(|amount| !is_zero(amount) && !amount.starts_with('-'))
+    };
+    let cash = match (numbered(0), numbered(1)) {
+        (Some(a), Some(b)) => Some(sum_of(a, b)?),
+        (one, other) => one.or(other).map(str::to_owned),
+    };
+    let numbered: Vec<(u32, String)> = cash
+        .map(|amount| (1, amount))
+        .into_iter()
+        .chain(
+            (2..=LAST_NUMBERED_PAYMENT)
+                .filter_map(|index| Some((index, numbered(index)?.to_owned()))),
+        )
         .collect();
-    numbered.sort_by_key(|(id, _)| *id);
     let row = |id: u32, amount: &str, tendered: Option<&str>| {
         let mut payment = Element::new("Payment");
         payment.put("ID", &id.to_string());
@@ -522,18 +568,33 @@ fn payment_rows(payments: roxmltree::Node<'_, '_>) -> Result<String, Problem> {
             })
             .collect());
     }
-    if filled(payments, "advancepayment").is_some_and(|amount| !is_zero(amount)) {
-        return Err((
-            "SERVER_ADVANCE_PAYMENT_UNMAPPED",
-            "an advance payment goes to the register's own form «Сертифікат», whose number is not in the recording".to_owned(),
-        ));
-    }
-    Ok([(1, "cash"), (2, "electronicpayment"), (3, "credit")]
-        .iter()
-        .filter_map(|(id, name)| Some((*id, filled(payments, name)?)))
-        .filter(|(_, amount)| !is_zero(amount))
-        .map(|(id, amount)| row(id, amount, None))
-        .collect())
+    // WebCheck writes the unused forms at zero; a payment of nothing is none here.
+    Ok([
+        (1, "cash"),
+        (2, "electronicpayment"),
+        (3, "credit"),
+        (advance_form, "advancepayment"),
+    ]
+    .iter()
+    .filter_map(|(id, name)| Some((*id, filled(payments, name)?)))
+    .filter(|(_, amount)| !is_zero(amount))
+    .map(|(id, amount)| row(id, amount, None))
+    .collect())
+}
+
+/// Two amounts of one payment form as one.
+fn sum_of(a: &str, b: &str) -> Result<String, Problem> {
+    let kopecks = |text: &str| {
+        decimal::kopecks(text).map_err(|e| {
+            let code = match e {
+                DecimalError::TooPrecise => "TOO_PRECISE",
+                _ => "BAD_NUMBER",
+            };
+            (code, format!("a payment's sum: {e:?}"))
+        })
+    };
+    let sum = u128::from(kopecks(a)?) + u128::from(kopecks(b)?);
+    Ok(format!("{}.{:02}", sum / 100, sum % 100))
 }
 
 /// An attribute's text, trimmed; `None` when absent or empty.

@@ -26,6 +26,7 @@ prro-webcheck-mirror translate --summary --fn-map 4000000001=4000162280 calls-*.
 | `--fn-map PROD=TEST` | The fiscal number in the spool → the test fiscal number of the gateway. Repeatable. **A call for a number that is not listed is never mirrored**, so an empty mapping mirrors nothing. |
 | `--gateway-map TEST=URL` | `run` only. The gateway serves each of its registers on a port of its own: this gives ONE register its address when it is not the `--gateway` one. Repeatable — one mirror can then feed several registers. |
 | `--pay-map ID=TYPE` | WebCheck payment-form id → `CASH`, `CASHLESS_1`, `CASHLESS_2`, `CASHLESS_3`, or `FORM:n` (the gateway's payment form number n, 1..99). The four forms both sides ship by default map without it: 1 cash, 2 card → `CASHLESS_1`, 3 credit → `CASHLESS_2`, 4 certificate → `CASHLESS_3`. Use it when a register's forms differ. A form beyond the fourth is mapped by number — `--pay-map 5=FORM:5` — once the gateway has that form (`prro admin add-payment --fn … --pay-index 5 --name …`). |
+| `--advance-form PROD=ID` | The id of the WebCheck payment form an advance payment of a check package is made with on this register, when it is not 4 — the owner added pay forms before the advance form appeared (see **The second entrance**). Repeatable. |
 | `--summary` | Print only the counts. No receipt content — this output can be shared. |
 
 Without `--summary` the output is one JSON line per fiscal call and **contains the receipts**
@@ -314,12 +315,19 @@ is sent. What follows is the interface of WebCheck's server entrance (`src/serve
 **The check package → a receipt.** `PaymentType` 1 is a sale, 2 a return; each `FiscalString` is
 a line (`Quantity` 1 when absent; a price that is absent or not above zero is (sum + discount) /
 quantity, and only when that is whole kopecks — `TOO_PRECISE` otherwise; the item code is 0, the
-package has none); the payments are `pay0`, `pay1`, … (forms 1, 2, …) when any of them is above
-zero, otherwise `Cash`, `ElectronicPayment`, `Credit` (forms 1, 2, 3); the first `<l>` is the
-terminal's slip. `Tax`: `none` → Ж, `20/5` → ГА, `0/5` → ГБ, `20/75` → ДА, `0/75` → ДБ, a letter
-as it is. **A bare rate (`20`) is not sent** (`SERVER_TAX_RATE_UNMAPPED`): which letter it is
-stands in the tax table of WebCheck's register, and the mirror has no such table — it only knows
-the group number of a letter.
+package has none); the first `<l>` is the terminal's slip.
+
+| In the package | In the receipt |
+|---|---|
+| `Tax` = `20`, `0`, `7`, `14` | А, Б, В, К — the VAT rate in WebCheck's tax table, which is the same on every register. Compared as text: any other number (`5`, `20.00`) has no letter in WebCheck either and is not sent, `SERVER_TAX_RATE_UNMAPPED`. |
+| `Tax` = `none`, `20/5`, `0/5`, `20/75`, `0/75` | Ж, ГА, ГБ, ДА, ДБ (ДБ is then refused as anywhere: WebCheck itself does). Other text is taken as the letter. |
+| `pay0` … `pay19`, when any of them is above zero | Those alone: `payN` is payment form N, and `pay0` is form 1 (cash) too — with `pay1` beside it, one payment of their sum. |
+| otherwise `Cash`, `ElectronicPayment`, `Credit`, `AdvancePayment` | Forms 1, 2, 3 and 4 «Сертифікат»; zeros are left out. |
+
+**`--advance-form PROD=ID`** (repeatable, a register each) names another form for
+`AdvancePayment`. It is needed when the owner added pay forms before the advance form appeared:
+a register of an older WebCheck got «Сертифікат» later, under the next free number. Such a form
+needs its `--pay-map` too (`--advance-form 4000000001=5 --pay-map 5=FORM:5`).
 
 **Receipt numbers** are paired per register: one 1C process works several there, and the reply
 that names the receipt is kept for the register and handed out once. The number awaited is in
@@ -361,8 +369,7 @@ Of the second entrance only:
 |---|---|---|
 | `SERVER_FORMAT_UNKNOWN` | The call does not read as the first entrance's: the detail begins with the code of the last row above it stumbled on. For a call WebCheck accepted, also a `translation_gap`. | mirror |
 | `SERVER_METHOD_UNKNOWN`, `SERVER_ADDIN_METHOD_UNKNOWN` | A method this program does not know (a newer WebCheck?). | mirror |
-| `SERVER_TAX_RATE_UNMAPPED` | A line of a check package names its tax by a bare rate. | mirror |
-| `SERVER_ADVANCE_PAYMENT_UNMAPPED` | A check package with an `AdvancePayment`: it goes to the register's own form «Сертифікат», whose number is not in the recording. | mirror |
+| `SERVER_TAX_RATE_UNMAPPED` | A line of a check package names its tax by a number that is no VAT rate of WebCheck's table. | — |
 | `SERVER_SHOW_ONLY` | `--server-entrance show`: read, and not sent. | configuration |
 
 Known simplifications of what IS sent:

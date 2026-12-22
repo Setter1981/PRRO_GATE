@@ -239,7 +239,7 @@ fn a_shift_through_the_server_add_in_is_compared_from_its_check_packages_or_its_
     assert_eq!(line[0]["webcheck_side"], "z_report");
 
     // A receipt WebCheck made and the mirror cannot read: no sum is made up.
-    let line = Rig::new(&add_in_shift("20")).compared("ReportZ (server add-in)");
+    let line = Rig::new(&add_in_shift("5")).compared("ReportZ (server add-in)");
     assert_eq!(line[0]["verdict"], "NOT COMPARED");
     let reason = line[0]["reason"].as_str().unwrap();
     assert!(reason.contains("SERVER_TAX_RATE_UNMAPPED"), "{reason}");
