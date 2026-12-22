@@ -240,14 +240,17 @@ fn at(text: &str, needle: &str, what: &str) -> usize {
 ///
 /// * the package is downloaded at exactly one place (`fetch::download(`, over the shared
 ///   crate's download, which nothing else calls), inside the check — and there, after the old
-///   rule (`verify_manifest`), then the second signature (`observe_second_signature`), then the
-///   decision; nothing about the package (staged, failed, downloaded) comes before it;
+///   rule (`verify_manifest`, in `verdict_on_manifest`), then the second signature
+///   (`observe_second_signature`), then the decision; nothing about the package (staged,
+///   failed, downloaded) comes before it;
 /// * the install is asked for at exactly one place (`self.install.send_replace(Some(`), inside
 ///   `install`, after the decision; the one install (`apply::install(`) is fed only by what
 ///   that request gave (`take_install_request`);
 /// * the operator's two entrances — the command line's `answer` and the admin page's button —
 ///   both call `install_by_operator(` (which is `install`), and nothing else in `src` calls the
-///   controller's `.install()` but the loop and `install_by_operator` itself.
+///   controller's `.install()` but the loop, `install_by_operator` itself and the start
+///   (`install_at_start`, slice G: a release staged before the start, its signed files read
+///   from disk — the old rule first, then the decision over the kept `.sig2`, then `install`).
 #[test]
 fn every_install_stage_and_download_goes_through_the_one_decision() {
     let root = src_root();
@@ -314,8 +317,10 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
     let controller = file("update/controller.rs");
     let check = body(&controller, "async fn check_inner(");
     let decision = at(check, "second_signature::may_install(", "check_inner");
+    // The old rule, shared with the start's install (slice G).
+    assert!(body(&controller, "async fn verdict_on_manifest(").contains("verify_manifest("));
     assert!(
-        at(check, "verify_manifest(", "check_inner")
+        at(check, ".verdict_on_manifest(", "check_inner")
             < at(check, ".observe_second_signature(", "check_inner"),
         "the old rule first"
     );
@@ -374,11 +379,26 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
     assert!(body(&controller, "pub async fn answer(").contains("install_by_operator("));
     assert_eq!(
         at_file(calls(&files, ".install().await")),
-        vec!["update/controller.rs", "update/controller.rs"],
-        "the loop and `install_by_operator` only"
+        vec![
+            "update/controller.rs",
+            "update/controller.rs",
+            "update/controller.rs"
+        ],
+        "the loop, `install_by_operator` and the start only"
     );
     assert!(body(&controller, "async fn install_when_quiet(").contains("self.install().await"));
     assert!(body(&controller, "pub async fn install_by_operator(").contains("self.install().await"));
+    // The start: the old rule, then the decision over the kept second signature file, then the
+    // one install.
+    let start = body(&controller, "pub async fn install_at_start(");
+    assert!(
+        at(start, ".verdict_on_manifest(", "install_at_start")
+            < at(start, "second_signature::may_install(", "install_at_start")
+    );
+    assert!(
+        at(start, "second_signature::may_install(", "install_at_start")
+            < at(start, "self.install().await", "install_at_start")
+    );
 }
 
 // ─── the problem journal: a release that keeps waiting ───

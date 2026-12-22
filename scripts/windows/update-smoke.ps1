@@ -22,6 +22,10 @@
   must answer that the release waits (nothing downloaded), and take it at the next check once
   the file is there - with no restart in between.
 
+  The release is staged by a check of the running service (its own automatic install switched
+  off meanwhile) and installed at the NEXT START of the service, before it serves: the service
+  is stopped, the switch put back on with the service stopped, and the service started.
+
   The bad cases, as a console process and under the service manager:
   * the ROLLBACK - a new program that passes the pre-flight but does not come up (the test
     builds' seam: while the file PRRO_TEST_START_FAILS_FLAG names exists, a start that awaits
@@ -32,7 +36,8 @@
     check does not take it; `check --retry-failed` takes it once more and, the flag file gone,
     it comes up;
   * a pre-flight that HANGS (update_sleeper.exe signed as a release; the gateway installed
-    before it read a short preflight_timeout_secs at its start) - killed, nothing changed;
+    before it read a short preflight_timeout_secs at its start) - killed, nothing changed; the
+    port answers 503 GATEWAY_UPDATING while it hangs and the real answer after;
   * a package that fails the pre-flight - nothing changed;
   * the ROLLBACK once more, while another process holds prro.exe.previous without sharing for
     a few seconds (as an antivirus does): its rename is tried again and the rollback finishes
@@ -140,6 +145,37 @@ function Invoke-Prro([string[]]$Arguments) { return Invoke-Tool $exe $Arguments 
 
 function Get-Status {
     try { return Invoke-RestMethod -Uri $url -TimeoutSec 5 } catch { return $null }
+}
+# The status route's answer in one line: '200', or '<code> <error_code> <Retry-After>' for a
+# refusal (e.g. '503 GATEWAY_UPDATING 30'), or '' when nothing answered. A raw HTTP/1.1 GET
+# over a socket: the same on Windows PowerShell 5.1 and PowerShell 7 (whose web cmdlets throw
+# different exceptions for a 503).
+function Get-StatusAnswer {
+    $client = $null
+    $text = ''
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.ReceiveTimeout = 5000
+        $client.SendTimeout = 5000
+        $client.Connect('127.0.0.1', $Port)
+        $stream = $client.GetStream()
+        $request = [System.Text.Encoding]::ASCII.GetBytes("GET /v1/status/$FiscalNumber HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n")
+        $stream.Write($request, 0, $request.Length)
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+    } catch {
+        return ''
+    } finally {
+        if ($null -ne $client) { $client.Close() }
+    }
+    if ($text -notmatch '^HTTP/1\.\d (\d{3})') { return '' }
+    $code = $Matches[1]
+    if ($code -eq '200') { return '200' }
+    $machine = ''
+    if ($text -match '"error_code"\s*:\s*"([A-Z_]+)"') { $machine = $Matches[1] }
+    $after = ''
+    if ($text -match '(?im)^Retry-After:\s*(\d+)') { $after = $Matches[1] }
+    return ("$code $machine $after").Trim()
 }
 function Wait-Serving([int]$Seconds) {
     for ($i = 0; $i -lt ($Seconds * 2); $i++) {
@@ -326,10 +362,15 @@ try {
     Check 'the service serves while the release waits' ($null -ne (Get-Status))
 
     # --- the second signature is published; the SAME running gateway takes the release --------
+    # Automatic install off first: the running service's own loop must not take the release
+    # before the restart below (the release is to be installed at the NEXT START).
+    $r = Invoke-Prro @('admin', 'update', 'auto', 'off', '--config', 'prro.toml')
+    Check 'update auto off exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Add-SecondSignature $secondKeyFile
     Check 'the release tool adds the second signature' (($r.Code -eq 0) -and (Test-Path (Join-Path $rel 'manifest.json.sig2'))) "exit=$($r.Code) $($r.Text)"
 
-    # --- check, then install - a new program that passes the pre-flight, does NOT come up ------
+    # --- check, then RESTART: the staged release is installed at the next start, before the --
+    # service serves - a new program that passes the pre-flight, does NOT come up.
     # The flag file switches the test builds' seam on: every start of the new program fails as
     # a start that cannot boot does, after its attempt is counted.
     New-Item -ItemType File -Force -Path $startFailsFlag | Out-Null
@@ -340,10 +381,34 @@ try {
     # Also what makes "nothing was downloaded" above a real check: this IS the folder.
     $taken = @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue)
     Check 'with two signatures the package is downloaded into the staging folder' ($taken.Count -ge 1) "folder=$staging"
+    Check 'the staged release keeps its signed files on disk' (Test-Path -LiteralPath (Join-Path $staging 'staged\manifest.json')) "folder=$staging"
     Check 'the service still serves after the check' ($null -ne (Get-Status))
+    Check 'nothing was installed while the service ran' ((Get-Phase) -eq '(no state file)') (Get-StateText)
 
-    $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
-    Check 'update install is accepted (its new program will not come up)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    # Stop the service, switch automatic install on again (in its database), start it.
+    if ($Service) {
+        Stop-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+    } else {
+        foreach ($p in (Get-GatewayProcesses)) { Stop-Process -Id $p.ProcessId -Force }
+        for ($i = 0; ($i -lt 60) -and (@(Get-GatewayProcesses).Count -gt 0); $i++) { Start-Sleep -Milliseconds 500 }
+    }
+    Check 'the service is stopped' (@(Get-GatewayProcesses).Count -eq 0)
+    $r = Invoke-Prro @('admin', 'update', 'auto', 'on', '--config', 'prro.toml')
+    Check 'update auto on with the service stopped exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    if ($Service) {
+        Start-Service -Name $serviceName
+    } else {
+        $server = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', 'prro.toml') -WorkingDirectory $work `
+            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $work 'serve.out.txt') -RedirectStandardError (Join-Path $work 'serve.err.txt')
+    }
+    # The start installs it before it serves: the state file names the release at once.
+    $began = $false
+    for ($i = 0; ($i -lt 120) -and (-not $began); $i++) {
+        $s = Get-State
+        if (($null -ne $s) -and ($s.to_version -eq $NewVersion)) { $began = $true } else { Start-Sleep -Milliseconds 500 }
+    }
+    Check "the start installs the staged release $NewVersion" $began ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
     # Three failed starts, each handing over to itself; the fourth rolls back and the old
     # version starts again.
     $rolledBack = Wait-Settled 'rolled_back' $NewVersion
@@ -413,6 +478,14 @@ try {
     Check 'update check takes the sleeping release (it is signed and newer)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
     $r = Invoke-Prro @('admin', 'update', 'install', '--config', 'prro.toml')
     Check 'update install is accepted for the sleeping release' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+    # While the install runs (its pre-flight hangs for $HangTimeoutSecs s) the port stays bound
+    # and refuses with GATEWAY_UPDATING; the real answer comes back after (Wait-Settled).
+    $seen = ''
+    for ($i = 0; ($i -lt 60) -and ($seen -notmatch '^503 GATEWAY_UPDATING'); $i++) {
+        $seen = Get-StatusAnswer
+        if ($seen -notmatch '^503 GATEWAY_UPDATING') { Start-Sleep -Milliseconds 250 }
+    }
+    Check 'while the pre-flight hangs the port answers 503 GATEWAY_UPDATING, Retry-After 30' ($seen -eq '503 GATEWAY_UPDATING 30') "seen=$seen"
     $settled = Wait-Settled 'not_installed' $hangVersion
     Check 'after a pre-flight that hangs the service serves again' $settled ("phase=$(Get-Phase)`n$(Get-StateText)`n$(Get-Logs)")
     $s = Get-State

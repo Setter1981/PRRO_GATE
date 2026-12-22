@@ -204,3 +204,5 @@ prro-updater/src/scheduler/sddl.rs:19:40: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:50: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:60: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:74: replace | with ^
+prro/src/runtime/ingress/fronts.rs:406:9: replace <impl Drop for ListenerFronts>::drop with ()
+prro/src/update/controller.rs:846:19: replace < with <= in UpdateController::as_installed

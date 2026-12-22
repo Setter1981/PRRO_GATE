@@ -48,7 +48,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -72,6 +72,7 @@ use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
     PrintResponse, StatusResponse, WithPrint, SCHEMA_VERSION,
 };
+use super::fronts::StatusNotes;
 use super::handler::{handle_command, IngressBody, IngressResponse};
 use super::seam::WritePathEntry;
 
@@ -178,7 +179,7 @@ pub fn unprovisioned_router(fiscal_number: String) -> Router {
 }
 
 /// The answer of a listener whose fiscal number is not provisioned (every route).
-fn not_provisioned(fiscal_number: &str) -> Response {
+pub(super) fn not_provisioned(fiscal_number: &str) -> Response {
     adapter_error(
         StatusCode::SERVICE_UNAVAILABLE,
         FN_NOT_PROVISIONED,
@@ -193,10 +194,15 @@ fn not_provisioned(fiscal_number: &str) -> Response {
 /// The side of a listener front ([`front`]) that brings it up: puts the real ingress
 /// router in the front's slot.
 pub struct FrontActivator {
-    slot: watch::Sender<Option<Router>>,
+    slot: Arc<watch::Sender<Option<Router>>>,
 }
 
 impl FrontActivator {
+    /// The activator of the front whose slot is `slot` (`fronts::FrontPort::activator`).
+    pub(super) fn of(slot: Arc<watch::Sender<Option<Router>>>) -> Self {
+        Self { slot }
+    }
+
     /// From the next request on, the front serves [`router`]`(state)`. A request already
     /// being answered finishes with what it started with.
     pub fn activate(&self, state: IngressState) {
@@ -232,11 +238,11 @@ pub fn front(fiscal_number: String) -> (FrontActivator, Router) {
             }
         }
     });
-    (FrontActivator { slot }, listener_router)
+    (FrontActivator::of(Arc::new(slot)), listener_router)
 }
 
 /// Hand `request` to `inner` through its `tower::Service` side and return its response.
-async fn forward(mut inner: Router, request: axum::extract::Request) -> Response {
+pub(super) async fn forward(mut inner: Router, request: axum::extract::Request) -> Response {
     use tower::Service;
     // axum's `Router` is always ready; polling it keeps the `Service` contract anyway.
     match std::future::poll_fn(|cx| Service::<axum::extract::Request>::poll_ready(&mut inner, cx))
@@ -537,6 +543,7 @@ async fn z_xml(state: &IngressState, document_id_hex: &str) -> Option<String> {
 async fn status_get(
     State(state): State<IngressState>,
     Path(requested_fn): Path<String>,
+    notes: Option<Extension<StatusNotes>>,
 ) -> Response {
     // CF1 — only the listener's own FN is readable here.
     //
@@ -558,7 +565,12 @@ async fn status_get(
         None => state.key_valid_to,
     };
     match build_status(&state.main_pool, &state.listener_fn, key_valid_to).await {
-        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(mut body) => {
+            // What the serving process publishes through the listener's front (a restart that
+            // waits for its moment); a listener served without a front has nothing to add.
+            body.pending_restart = notes.and_then(|Extension(n)| n.pending_restart());
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(StatusBuildError::NoNodeState) => adapter_error(
             StatusCode::NOT_FOUND,
             "NO_NODE_STATE",
@@ -915,6 +927,7 @@ pub async fn build_status_at(
         offline_month_seconds_used: counters.offline_month_seconds_used,
         offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,
         attention: attention.into_iter().map(str::to_string).collect(),
+        pending_restart: None,
         detached_shifts: detached.total,
     })
 }
@@ -950,7 +963,11 @@ fn into_axum_response(resp: IngressResponse) -> Response {
 }
 
 /// Build an adapter-level error envelope (mints a fresh `request_id`).
-fn adapter_error(status: StatusCode, error_code: &str, error_message: String) -> Response {
+pub(super) fn adapter_error(
+    status: StatusCode,
+    error_code: &str,
+    error_message: String,
+) -> Response {
     let request_id = request_id_to_string(RequestId::new().as_bytes());
     let body = CanonicalErrorResponse {
         ok: false,

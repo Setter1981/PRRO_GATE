@@ -1,0 +1,3 @@
+test-support	prro	prro::update_moments	a_staged_release_is_installed_at_the_start_before_the_first_request_is_served	false
+test-support	prro	prro::update_moments	a_z_closing_the_shift_makes_the_loop_install_at_once	false
+test-support	prro	prro::update_moments	the_start_serves_and_installs_nothing_when_the_rules_or_the_checks_say_no	false
