@@ -579,7 +579,7 @@ async fn b2_drain_session_end_send_fails_escalates_manual_not_spin() {
     .expect("offline SELL");
     assert_eq!(sell.document_state, DocState::OfflineLocalAck);
 
-    // GO_ONLINE + DRAIN, but the END (LAST) send FAILS with a transport error.
+    // GO_ONLINE + DRAIN, but the END (LAST) send FAILS with a definite refusal.
     prro::admin::go_online(app.db(), FN, "restored")
         .await
         .expect("go_online");

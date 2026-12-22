@@ -214,7 +214,11 @@ to selling offline over a held END — until the tax service answers. A person m
 with the tax service's number, or press «Передати ще раз»; `not-accepted` is refused
 (`SESSION_END_ONLY_DELIVERED`, exit 65): a session has one END, and only its delivery closes it. A
 REFUSED END (the tax service answered with a code) still stops the register with its shifts in manual
-reconciliation and needs a ruling.
+reconciliation and needs a ruling. If the tax service refuses a held END sent AGAIN, nothing changes:
+the register stays `STOP_MODE` with no shift in manual reconciliation, and the person sees only a
+`HELD_RESEND_RESULT` row (verdict `Refused`) or, after a press, "Податкова знову відмовила"
+(`DELIVERY_RETRY_REFUSED_AGAIN`). Press «Передати ще раз» again later; rule it `accepted` only if the
+tax service really holds the END (the typed number is not checked); otherwise call support.
 
 **While the tax service cannot be asked, the register sells offline** (bd `PRRO_GATE-e69` step 3):
 the link drops in the middle of the drain and stays down. Instead of a register refusing every sale
