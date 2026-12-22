@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::heartbeat::{counter, kind, Detail, Heartbeat, DEFAULT_DETAIL, TRANSLATION_GAP_CODES};
+use crate::server::is_server;
 use crate::spool::{self, SpoolCall, SpoolError};
 use crate::translate::{
-    label, through_server, translate, webcheck_call, Config, Outcome, ServerEntrance, Session, Step,
+    label, translate, webcheck_call, Config, Outcome, ServerEntrance, Session, Step,
 };
 
 /// What the gateway answered to one POST.
@@ -411,7 +412,7 @@ impl<G: Gateway> Runner<'_, G> {
         });
         let verb = label(call);
         let mut record = json!({"ts": call.ts, "pid": call.pid, "n": call.n, "verb": verb});
-        let server = through_server(call);
+        let server = is_server(call);
         if server {
             record["entrance"] = json!("server");
         }

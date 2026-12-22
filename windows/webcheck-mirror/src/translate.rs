@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::decimal::{self, DecimalError};
 use crate::heartbeat::TRANSLATION_GAP_CODES;
+use crate::server::{self, Read};
 use crate::spool::SpoolCall;
 
 /// The gateway's wire schema version (`dto.rs`, `SCHEMA_VERSION`).
@@ -141,7 +142,7 @@ impl Session {
             if let Some(webcheck) = add_in_fiscal_number(call) {
                 self.pair(webcheck, gateway_fiscal_id.to_owned());
             }
-        } else if through_server(call) {
+        } else if server::is_server(call) {
             // Not paired yet: a process of the server variant may serve several registers.
         } else {
             self.receipt_mirrored(call.pid, gateway_fiscal_id);
@@ -240,7 +241,7 @@ pub enum Outcome {
 }
 
 /// The WebCheck methods that create fiscal documents or switch the register's mode.
-const FISCAL_VERBS: [&str; 8] = [
+pub(crate) const FISCAL_VERBS: [&str; 8] = [
     "OpenShift",
     "FiscalReceipt",
     "ReportZ",
@@ -332,96 +333,19 @@ fn is_cash_advance(xml: &str) -> bool {
 
 // ── the server variant: WebCheck's second entrance ──────────────────────────
 
-/// What the tee puts before the method's name of a call made through the COM class of
-/// WebCheck's SERVER variant (`WebCheckServer.ClassFiscal`): `Server.FiscalReceipt`.
-pub const SERVER_PREFIX: &str = "Server.";
-
-/// The same for the server variant's equipment-driver add-in (`AddIn.vk_WebCheckServer`):
-/// `AddIn.Server.Call`, `AddIn.Server.SetProp`.
-pub const SERVER_ADD_IN_PREFIX: &str = "AddIn.Server.";
-
-/// The server class's methods that make no fiscal document and switch no mode. With the eight
-/// of [`FISCAL_VERBS`] — it has them all — these are its 31 methods
-/// (`windows/webcheck-tee/tools/classfiscalserver_methods.txt`).
-const SERVER_OTHER_METHODS: [&str; 23] = [
-    "Initialization",
-    "Finalization",
-    "AddPayForm",
-    "UpdatePayFrom",
-    "AddPRRO",
-    "AddOperator",
-    "SendMessage",
-    "GetCheckcloudurl",
-    "StatusBarXML",
-    "GetCurrentStatus",
-    "GetSetingsRRO",
-    "GetCheck",
-    "GetCheckEX",
-    "GetShiftStatusEX",
-    "GetDocumentsByShift",
-    "GetDocumentsByShiftEX",
-    "GetShifts",
-    "GetShiftsEX",
-    "GetCashEX",
-    "GetPeriodReport",
-    "GetCheckFNbyUID",
-    "GetOfflineNumbers",
-    "SetSignSettings",
-];
-
-/// The equipment driver's methods that make a fiscal document, by the name 1C looks them up
-/// under. The server add-in's method NUMBERS are not known, nor what it leaves in its
-/// parameters: its calls are told apart by name and none is translated.
-const ADD_IN_FISCAL_NAMES: [&str; 5] = [
-    "OpenShift",
-    "CloseShift",
-    "ProcessCheck",
-    "CashInOutcome",
-    "PrintXReport",
-];
-
-/// The equipment driver's other methods.
-const ADD_IN_OTHER_NAMES: [&str; 11] = [
-    "SetP",
-    "GetP",
-    "Init",
-    "Done",
-    "PrintByCheckFn",
-    "GetDataKKT",
-    "GetCurrentStatus",
-    "DeviceTest",
-    "GetDescription",
-    "GetAdditionalActions",
-    "GetVersion",
-];
-
-/// Was the call made through WebCheck's SERVER variant (its COM class or its add-in)?
-pub fn through_server(call: &SpoolCall) -> bool {
-    call.verb.starts_with(SERVER_PREFIX) || call.verb.starts_with(SERVER_ADD_IN_PREFIX)
-}
-
-/// A fiscal call made through the server variant's COM class, restated as the `ClassFiscal`
-/// call of the same name: the server class has all eight and hands its one string to the first
-/// entrance's method of that name (the interface of WebCheck's server entrance). [`translate`]
-/// sends it only if it reads completely as that method's XML.
-///
-/// `None` for every other call.
-pub fn server_equivalent(call: &SpoolCall) -> Option<SpoolCall> {
-    let method = call.verb.strip_prefix(SERVER_PREFIX)?;
-    FISCAL_VERBS.contains(&method).then(|| SpoolCall {
-        verb: method.to_owned(),
-        ..call.clone()
-    })
-}
-
 /// A recorded call as the journal and the summary name it: the WebCheck call it stands for,
-/// marked with the way in — `ReportZ`, `ReportZ (add-in)`, `ReportZ (server)`; the tee's own
-/// verb for a call that stands for none.
+/// marked with the way in — `ReportZ`, `ReportZ (add-in)`, `ReportZ (server)`,
+/// `ReportZ (server add-in)`; the tee's own verb for a call that stands for none.
 pub fn label(call: &SpoolCall) -> String {
     if let Some(equivalent) = add_in_equivalent(call) {
         format!("{} (add-in)", equivalent.verb)
-    } else if let Some(equivalent) = server_equivalent(call) {
-        format!("{} (server)", equivalent.verb)
+    } else if let Read::Fiscal(restated) = server::read(call) {
+        let way_in = if restated.add_in {
+            "server add-in"
+        } else {
+            "server"
+        };
+        format!("{} ({way_in})", restated.call.verb)
     } else {
         call.verb.clone()
     }
@@ -429,32 +353,38 @@ pub fn label(call: &SpoolCall) -> String {
 
 /// The WebCheck call a [`label`] names, without its way in.
 pub fn webcheck_call(label: &str) -> &str {
-    label
-        .strip_suffix(" (add-in)")
-        .or_else(|| label.strip_suffix(" (server)"))
-        .unwrap_or(label)
+    label.split_once(" (").map_or(label, |(call, _)| call)
 }
 
-/// A call through the server variant's COM class. A fiscal one goes the first entrance's way
-/// when its argument reads completely as the first entrance's XML; otherwise nothing is guessed:
-/// `SERVER_FORMAT_UNKNOWN`, with what the first entrance's reading stumbled on.
+/// A call through the second entrance. A fiscal one goes the first entrance's way when it can
+/// be restated as that entrance's call and reads completely as one; otherwise nothing is
+/// guessed: `SERVER_FORMAT_UNKNOWN`, with what the reading stumbled on, or a code of its own.
 fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
-    let Some(equivalent) = server_equivalent(call) else {
-        let method = call.verb.strip_prefix(SERVER_PREFIX).unwrap_or("");
-        return if SERVER_OTHER_METHODS.contains(&method) {
-            Outcome::Ignored
-        } else {
-            not_mirrored(
-                "SERVER_METHOD_UNKNOWN",
-                format!("{method} is not a method of the server variant this program knows"),
-            )
-        };
+    let restated = match server::read(call) {
+        Read::NotServer | Read::Other => return Outcome::Ignored,
+        Read::Unknown((code, detail)) => return not_mirrored(code, detail),
+        Read::Fiscal(restated) => *restated,
     };
-    if call.accepted() && MODE_SWITCHES.contains(&equivalent.verb.as_str()) {
+    if call.accepted() && MODE_SWITCHES.contains(&restated.call.verb.as_str()) {
         // Never sent, whatever its argument looks like.
         return mode_switch();
     }
-    match fiscal(&equivalent, config, session) {
+    let outcome = match restated.problem {
+        None => fiscal(&restated.call, config, session),
+        Some((code, detail)) => {
+            let unmapped = restated
+                .register
+                .filter(|register| !config.fn_map.contains_key(register));
+            if let Some(refused) = refusal(call, config) {
+                refused
+            } else if let Some(register) = unmapped {
+                not_mirrored("FN_NOT_MAPPED", register)
+            } else {
+                not_mirrored(code, detail)
+            }
+        }
+    };
+    match outcome {
         Outcome::NotMirrored { code, detail } if TRANSLATION_GAP_CODES.contains(&code) => {
             not_mirrored("SERVER_FORMAT_UNKNOWN", format!("{code}: {detail}"))
         }
@@ -462,49 +392,9 @@ fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outc
     }
 }
 
-/// A call through the server variant's add-in: never translated (its method numbers and what
-/// it leaves in its parameters are not known), and a fiscal or unknown one never passed over in
-/// silence. The tee records the name 1C looked the method up under, if it did.
-fn server_add_in_call(call: &SpoolCall) -> Outcome {
-    if call.verb.strip_prefix(SERVER_ADD_IN_PREFIX) == Some("SetProp") {
-        return Outcome::Ignored;
-    }
-    let argument = |index: usize| {
-        call.args
-            .get(index)
-            .and_then(|a| a.as_deref())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let number = argument(0).unwrap_or("?");
-    let Some(name) = argument(1) else {
-        return not_mirrored(
-            "SERVER_ADDIN_METHOD_UNKNOWN",
-            format!("method number {number}, no name recorded"),
-        );
-    };
-    let is_one_of = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
-    if is_one_of(&ADD_IN_FISCAL_NAMES) {
-        not_mirrored(
-            "SERVER_ADDIN_NOT_TRANSLATED",
-            format!("{name}, method number {number}"),
-        )
-    } else if is_one_of(&ADD_IN_OTHER_NAMES) {
-        Outcome::Ignored
-    } else {
-        not_mirrored(
-            "SERVER_ADDIN_METHOD_UNKNOWN",
-            format!("{name}, method number {number}"),
-        )
-    }
-}
-
 /// Translate one recorded call. `session` is updated by shift opens and Z reports.
 pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
-    if call.verb.starts_with(SERVER_ADD_IN_PREFIX) {
-        return server_add_in_call(call);
-    }
-    if call.verb.starts_with(SERVER_PREFIX) {
+    if server::is_server(call) {
         return server_call(call, config, session);
     }
     if call.verb == ADD_IN_CALL {
@@ -529,19 +419,27 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
     fiscal(call, config, session)
 }
 
+/// `WEBCHECK_REFUSED` for a call WebCheck did not answer `true` to: it refused (or threw), no
+/// document was made on the production side, so there is nothing to make on ours.
+///
+/// In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw never
+/// is — there is no telling what state it left.
+fn refusal(call: &SpoolCall, config: &Config) -> Option<Outcome> {
+    let rehearsed = config.include_refused && refused_plainly(call);
+    if call.accepted() || rehearsed {
+        return None;
+    }
+    let why = call
+        .error
+        .clone()
+        .unwrap_or_else(|| format!("returned {}", call.ret.as_deref().unwrap_or("nothing")));
+    Some(not_mirrored("WEBCHECK_REFUSED", why))
+}
+
 /// One of [`FISCAL_VERBS`], whichever way it came in.
 fn fiscal(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
-    // In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw
-    // never is — there is no telling what state it left.
-    let rehearsed = config.include_refused && refused_plainly(call);
-    if !call.accepted() && !rehearsed {
-        // WebCheck refused (or threw): no document was made on the production side, so
-        // there is nothing to make on ours.
-        let why = call
-            .error
-            .clone()
-            .unwrap_or_else(|| format!("returned {}", call.ret.as_deref().unwrap_or("nothing")));
-        return not_mirrored("WEBCHECK_REFUSED", why);
+    if let Some(refused) = refusal(call, config) {
+        return refused;
     }
     let Some(xml) = call.args.first().and_then(|a| a.as_deref()) else {
         return not_mirrored("NO_ARGUMENT", "the call has no XML argument");
