@@ -1236,8 +1236,7 @@ async fn an_hour_with_the_tip_unread_never_stops_the_sales() {
         eprintln!("TRACE the probe's tick first: {probe_first}");
         let (g, _, ambiguity, before) = ready_to_drain(Tip::TheLostRequest).await;
         g.tax.last_chk_down(true);
-        let after =
-            an_hour_that_may_send_nothing(&g, probe_first, CASHIER_B, TIP_NOT_READ).await;
+        let after = an_hour_that_may_send_nothing(&g, probe_first, CASHIER_B, TIP_NOT_READ).await;
         assert_eq!(after.len(), before.len() + 8, "every sale joined the tail");
         g.tax.last_chk_down(false);
         probe_after(&g, 1).await;
