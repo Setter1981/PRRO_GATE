@@ -44,8 +44,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::app::App;
-use crate::db::models::enums::{FiscalMode, Severity, ShiftState};
-use crate::db::repositories::{audit_log, fiscal_number_config, node_state, operators};
+use crate::db::models::enums::{FiscalMode, Severity};
+use crate::db::repositories::{audit_log, fiscal_number_config, operators};
 use crate::runtime::bindings::{
     BindingsRegistry, OperatorBindings, OperatorKeyLoader, RegistryHandle, RegistryPublisher,
 };
@@ -531,10 +531,12 @@ async fn reload_noting(
         if decided.contains(fiscal_number) {
             continue;
         }
-        // A register without a node state has no shift.
-        let shift_closed = node_state::get(app.db(), fiscal_number)
-            .await?
-            .is_none_or(|node| node.shift_state == ShiftState::Closed);
+        // The register's shift is closed: the same guard as the cashier's key switch
+        // (`cashier_keys::register_shift_open`) — the projection AND every row not closed, a
+        // DETACHED shift (closed offline, not yet delivered) included. A register without a node
+        // state and without shift rows has no shift.
+        let shift_closed =
+            !crate::cashier_keys::register_shift_open(app.db(), fiscal_number).await?;
         let verdict = judge(
             signers(&current, fiscal_number).as_ref(),
             signers(&built, fiscal_number).as_ref(),
@@ -631,11 +633,12 @@ async fn reload_noting(
     Ok(out)
 }
 
-/// Is the shift of any of `registers` closed now?
+/// Is the shift of any of `registers` closed now? The guard of [`reload_noting`]
+/// (`cashier_keys::register_shift_open`); a read that fails counts as not closed.
 async fn any_closed(app: &App, registers: &[String]) -> bool {
     for fiscal_number in registers {
-        if let Ok(node) = node_state::get(app.db(), fiscal_number).await {
-            if node.is_none_or(|node| node.shift_state == ShiftState::Closed) {
+        if let Ok(open) = crate::cashier_keys::register_shift_open(app.db(), fiscal_number).await {
+            if !open {
                 return true;
             }
         }

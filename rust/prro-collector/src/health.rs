@@ -346,6 +346,7 @@ mod tests {
             org_name: None,
             point_name: None,
             address: None,
+            detached_shifts: None,
         };
         let green = (Health::Green, Vec::<String>::new());
         let few = |n: u64| (Health::Yellow, vec![format!("мало офлайн-кодів: {n}")]);
@@ -405,6 +406,7 @@ mod tests {
             org_name: None,
             point_name: None,
             address: None,
+            detached_shifts: None,
         };
         let yellow = |why: &[&str]| {
             (

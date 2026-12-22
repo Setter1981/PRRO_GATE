@@ -365,6 +365,12 @@ async fn register_lines(
                 "Не передано в ДПС (офлайн-документи): {}",
                 s.offline_backlog
             ));
+            // Only when the register holds detached shifts (design "a new shift during a long
+            // outage"): the report of every other register is unchanged.
+            let detached = super::pages::detached_shifts_line(s.detached_shifts, "", "");
+            if !detached.is_empty() {
+                out.push(detached);
+            }
             out.push(format!("Вільних офлайн-кодів: {}", s.offline_codes_free));
             out.push(format!(
                 "Офлайн за місяць: {} з {} год{}",

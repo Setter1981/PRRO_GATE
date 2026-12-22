@@ -42,7 +42,7 @@ use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
 };
 use crate::db::repositories::shifts::TransitionOutcome;
-use crate::db::repositories::{audit_log, delivery_reservation};
+use crate::db::repositories::{audit_log, delivery_reservation, shifts};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbDocType, DbDocumentId, DbShiftId};
 use crate::services::shift::transition::apply_shift_transition;
@@ -81,6 +81,20 @@ pub enum OperatorCompletionError {
         open: bool,
         wait_secs: i64,
     },
+    /// Design "a new shift during a long outage", slice 3 (operator's decision 3): a
+    /// `NotAcceptedOffline` ruling while the register has a DETACHED shift — a shift closed
+    /// offline and not yet delivered, after which the next shift was opened (any state of it).
+    /// The rollback that ruling makes cancels the later documents of the whole offline SESSION
+    /// and rewinds the chain across the shift boundary, and the edges 17 / 18 it applies need
+    /// the document's shift to be the current one — none of that is built across a boundary,
+    /// whichever shift the held document is in. Refused before anything is written; nothing
+    /// changed.
+    #[error(
+        "a not-accepted-offline ruling is refused: the register has {detached} shift(s) closed \
+         offline and not yet delivered, after which the next shift was opened — the rollback is \
+         not built across a shift boundary; contact support"
+    )]
+    NotAcceptedOfflineAcrossShifts { detached: usize },
     /// The repository core refused (stale authority / hold / offline gap-4b boundary / …).
     #[error(transparent)]
     Completion(#[from] delivery_reservation::CompletionError),
@@ -128,6 +142,22 @@ pub async fn complete_operator_resolution_as(
         .try_into()
         .map_err(|_| OperatorCompletionError::Db("document_id != 16 bytes".into()))?;
     let doc_id = DocumentId::from_bytes(doc_id_arr);
+
+    // 1a. Design "a new shift during a long outage", slice 3 (operator's decision 3): no
+    //     `NotAcceptedOffline` while the register has a detached shift — its rollback (the whole
+    //     session's later documents cancelled, the chain rewound, edge 17 / 18 on the document's
+    //     shift as the current one) is not built across a shift boundary. `Accepted` is not
+    //     restricted.
+    if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+        let detached = shifts::detached_for_fn_tx(tx, &fiscal_number)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
+        if !detached.is_empty() {
+            return Err(OperatorCompletionError::NotAcceptedOfflineAcrossShifts {
+                detached: detached.len(),
+            });
+        }
+    }
 
     // 1b. Slice E1a — no "not accepted" while a RESEND may still be in flight. Only a transient
     //     hold can be resent; one with a single (first) attempt is ruled exactly as before.

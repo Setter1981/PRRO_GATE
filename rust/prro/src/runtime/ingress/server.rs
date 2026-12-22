@@ -894,12 +894,16 @@ pub async fn build_status_at(
         key_valid_to,
         crate::services::time_budget::Clock::now_utc(clock),
     );
-    let attention = crate::services::register_health::attention(
+    let detached = crate::services::register_health::detached_shifts(main_pool, fiscal_number)
+        .await
+        .map_err(read("detached_shifts"))?;
+    let attention = crate::services::register_health::attention_with_detached(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
         key_expiry_warning,
         &counters,
+        detached,
     );
 
     Ok(StatusResponse {
@@ -924,6 +928,7 @@ pub async fn build_status_at(
         offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,
         attention: attention.into_iter().map(str::to_string).collect(),
         pending_restart: None,
+        detached_shifts: detached.total,
     })
 }
 

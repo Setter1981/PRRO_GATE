@@ -217,6 +217,17 @@ pub async fn detached_for_fn_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
 ) -> sqlx::Result<Vec<ShiftRow>> {
+    detached_for_fn(&mut **tx, fiscal_number).await
+}
+
+/// [`detached_for_fn_tx`] on any connection — a pool or a plain connection, outside a write
+/// transaction (slice 3 of the design: the drain's "do nothing" guard, the escalation's read
+/// before its transaction — a caller that writes re-checks inside its envelope by the CAS of
+/// the move itself — and the shift release's preconditions). The same query. Read only.
+pub async fn detached_for_fn<'e, E>(exec: E, fiscal_number: &str) -> sqlx::Result<Vec<ShiftRow>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let rows: Vec<ShiftRowColumns> = sqlx::query_as(
         "SELECT shift_id, fiscal_number, serial, state, cash_balance_kop, opened_by_cashier_id \
          FROM shifts \
@@ -228,7 +239,7 @@ pub async fn detached_for_fn_tx(
     )
     .bind(fiscal_number)
     .bind(fiscal_number)
-    .fetch_all(&mut **tx)
+    .fetch_all(exec)
     .await?;
     Ok(rows
         .into_iter()
@@ -405,9 +416,8 @@ pub async fn get(pool: &SqlitePool, id: ShiftId) -> sqlx::Result<Option<ShiftRow
 /// SEAM-D-1 (functional seam-pass, 2026-06-12) — the FN's ACTIVE
 /// (non-terminal) shift, if any: a `shifts` row whose `state` is NOT in
 /// the terminal set {`CLOSED`, `REQUIRES_MANUAL_RECONCILIATION`, `ERROR`}.
-/// Returns `(shift_id_bytes, state_string)` for the most-recent such row
-/// (`serial DESC`); `None` when the FN has no active shift.  Pool-bound
-/// read, no write-tx.
+/// Returns `(shift_id_bytes, state_string)` for the NEWEST such row (`rowid`, the rows'
+/// creation order); `None` when the FN has no active shift.  Pool-bound read, no write-tx.
 ///
 /// Used by boot branch (a) NC-03 recovery (`reconciliation::boot_phase`):
 /// when `node_state` was lost but the `fiscal_documents` ledger survived,
@@ -418,44 +428,86 @@ pub async fn get(pool: &SqlitePool, id: ShiftId) -> sqlx::Result<Option<ShiftRow
 /// auto-resume the shift (a node whose node_state vanished is operator-led,
 /// not auto-recovered).  Returns raw id bytes + state string because the
 /// sole caller only needs them for the audit payload (hex id + label).
+/// Every not-closed row is listed beside it by [`not_closed_shifts_for_fn`].
 pub async fn active_shift_for_fn(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(Vec<u8>, String)>> {
     sqlx::query_as::<_, (Vec<u8>, String)>(
-        // bd PRRO_GATE-seb: no ordering needed — the remaining states are exactly the
-        // predicate of the partial UNIQUE index
-        // `ux_shifts_one_open_per_fn(fiscal_number)`, so AT MOST ONE row can match and
-        // `LIMIT 1` is deterministic.  The former `ORDER BY serial DESC` was phantom:
-        // production never writes `shifts.serial` (bd PRRO_GATE-seb).
+        // ordering-justified: since migration 053 the one-working-shift index
+        // (`ux_shifts_one_working_per_fn`) no longer counts `CLOSING_LOCAL_PENDING_DRAIN`, so a
+        // DETACHED shift (closed offline, not yet delivered — design "a new shift during a long
+        // outage") may match beside the working one, and several detached ones may match
+        // together. `rowid` is unique: the newest is always the same row — with a working shift
+        // present, the working one (it was opened after every detached shift). Without a detached
+        // shift at most one row matches, as before. (`shifts.serial` is never written by
+        // production — bd PRRO_GATE-seb.)
         "SELECT shift_id, state FROM shifts \
          WHERE fiscal_number = ? \
            AND state NOT IN ('CLOSED', 'REQUIRES_MANUAL_RECONCILIATION', 'ERROR') \
-         LIMIT 1",
+         ORDER BY rowid DESC LIMIT 1",
     )
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await
 }
 
+/// Every row of the register that is not closed — any state but `CLOSED` / `ERROR`, manual
+/// reconciliation included — oldest first (`rowid`): `(shift_id_bytes, state_string)`.
+/// The NC-03 recovery lists them in its CRITICAL audit when there is more than one (a detached
+/// shift beside the current one, design "a new shift during a long outage"). Pool-bound read,
+/// no write-tx.
+pub async fn not_closed_shifts_for_fn(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<(Vec<u8>, String)>> {
+    sqlx::query_as::<_, (Vec<u8>, String)>(
+        "SELECT shift_id, state FROM shifts \
+         WHERE fiscal_number = ? AND state NOT IN ('CLOSED', 'ERROR') \
+         ORDER BY rowid",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await
+}
+
 /// The state of the register's shift that is NOT closed yet, if any — an open one
 /// (`CREATED` … `CLOSING`) or one in `REQUIRES_MANUAL_RECONCILIATION`, which a senior
 /// cashier's Z still closes. A shift in `ERROR` is a dead end and does not count. Used by
-/// the tax-group settings guard (operator 2026-12-11: a tax rate does not change during
-/// an open shift). Pool-bound read, no write-tx.
-pub async fn unclosed_shift_state_for_fn(
-    pool: &SqlitePool,
+/// the tax-group and payment-form settings guards (operator 2026-12-11: a tax rate does not
+/// change during an open shift) and by the adoption's observation. Read only, on any
+/// connection, no write-tx.
+///
+/// Several rows may be not closed (design "a new shift during a long outage": a DETACHED shift
+/// — closed offline, not yet delivered — beside the current one). The state named is then the
+/// CURRENT shift's (`node_state.current_shift_id`) when it is not closed, else the newest
+/// not-closed row's (`rowid`) — never the one SQLite happens to return first. With one such row
+/// the answer is that row's, as before. [`UNCLOSED_SHIFT_ORDER`] is the order, shared with the
+/// update's ledger read (`update::decision::read_ledger`).
+pub async fn unclosed_shift_state_for_fn<'e, E>(
+    exec: E,
     fiscal_number: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT state FROM shifts \
-         WHERE fiscal_number = ? AND state NOT IN ('CLOSED', 'ERROR') \
-         LIMIT 1",
-    )
+) -> sqlx::Result<Option<String>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
+    // ordering-justified: UNCLOSED_SHIFT_ORDER ends with `s.rowid DESC`, and `rowid` is unique.
+    sqlx::query_scalar::<_, String>(&format!(
+        "SELECT s.state FROM shifts s \
+         WHERE s.fiscal_number = ?1 AND s.state NOT IN ('CLOSED', 'ERROR') \
+         ORDER BY {UNCLOSED_SHIFT_ORDER} LIMIT 1"
+    ))
     .bind(fiscal_number)
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await
 }
+
+/// The order in which a register's not-closed rows `s` are taken when ONE of them must name the
+/// register's shift ([`unclosed_shift_state_for_fn`]): the current shift first, then the newest.
+/// Total — `rowid` is unique.
+pub const UNCLOSED_SHIFT_ORDER: &str =
+    "(s.shift_id IS (SELECT n.current_shift_id FROM node_state n \
+     WHERE n.fiscal_number = s.fiscal_number)) DESC, s.rowid DESC";
 
 /// W5 — same as [`get`] but takes `&mut WriteTxConn<'_>` so stage 1
 /// reads the shift row inside its `with_immediate` envelope alongside
