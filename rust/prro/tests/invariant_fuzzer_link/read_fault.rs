@@ -409,6 +409,8 @@ pub struct ReadEvent {
     pub caller: &'static str,
     /// The gateway was handed something else than the truth.
     pub distorted: bool,
+    /// It was told "no document" (`EmptyAnswer`, or a `Lag` over fewer documents than that).
+    pub said_nothing: bool,
     pub before: RegSnap,
     /// `None`: the window is open, or (`died`) the process died before it closed.
     pub after: Option<RegSnap>,

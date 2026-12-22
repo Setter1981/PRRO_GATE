@@ -131,6 +131,104 @@ async fn a_register_that_sells() -> Lane {
     lane
 }
 
+/// Every document of register 0: `lnd:type:state`.
+async fn docs(lane: &Lane) -> Vec<String> {
+    gateway::ledger(lane.db(), gateway::FNS[0])
+        .await
+        .iter()
+        .map(|d| format!("{}:{}:{}", d.lnd, d.doc_type, d.state))
+        .collect()
+}
+
+async fn mode(lane: &Lane) -> String {
+    gateway::node_mode(lane.db(), gateway::FNS[0]).await
+}
+
+/// How long each finding lasts, on true answers from then on.
+#[tokio::test]
+async fn how_long_a_finding_lasts() {
+    let fn_id = gateway::FNS[0];
+    let say = |line: String| eprintln!("TRACE LASTS {line}");
+
+    // READ-4: blocked at a start; ninety rounds; the next start.
+    let mut lane = a_register_that_sells().await;
+    lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+    lane.reboot().await;
+    say(format!("READ-4 after the start: {}", mode(&lane).await));
+    lane.ticks(90).await;
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(format!("READ-4 ninety rounds later: {}, a sale: {} {}", mode(&lane).await, a.status, a.code));
+    lane.reboot().await;
+    say(format!("READ-4 after the next start: {}", mode(&lane).await));
+
+    // READ-1 / READ-11: the refused request's document; the shift's Z; a start; the Z again.
+    let mut lane = a_register_that_sells().await;
+    lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(format!("READ-1 the sale: {} {}, {:?}", a.status, a.code, docs(&lane).await));
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(format!("READ-1 its replay at once: {} {}", a.status, a.code));
+    lane.ticks(1).await;
+    say(format!("READ-11 one round later: {:?}", docs(&lane).await));
+    lane.ticks(89).await;
+    say(format!("READ-11 ninety rounds later: {:?}", docs(&lane).await));
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(format!("READ-11 its replay: {} {}", a.status, a.code));
+    let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
+    say(format!("READ-11 the shift's Z: {} {} {}", a.status, a.code, a.message));
+    lane.reboot().await;
+    say(format!("READ-11 after a start: {}, {:?}, start errors {:?}", mode(&lane).await, docs(&lane).await, lane.start_errors));
+    let a = ask(&mut lane, "Z_REPORT", "z-2", gateway::NO_GOODS).await;
+    say(format!("READ-11 the Z after the start: {} {} {}", a.status, a.code, a.message));
+    say(format!("READ-11 at the end: {}, {:?}", mode(&lane).await, docs(&lane).await));
+
+    // READ-2 / READ-12: the document in manual reconciliation; the Z; a start; one more.
+    for sale_after in [false, true] {
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+        lane.ticks(1).await;
+        let at = format!("READ-2 (a sale after it: {sale_after})");
+        say(format!("{at}: {}, {:?}", mode(&lane).await, docs(&lane).await));
+        let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        say(format!("{at} the replay of its request: {} {}", a.status, a.code));
+        if sale_after {
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            say(format!("{at} the next sale: {} {}", a.status, a.code));
+        }
+        let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
+        say(format!("{at} the shift's Z: {} {}", a.status, a.code));
+        lane.reboot().await;
+        say(format!("{at} after a start: {}", mode(&lane).await));
+        lane.reboot().await;
+        lane.ticks(90).await;
+        say(format!("{at} after one more and ninety rounds: {}, {:?}", mode(&lane).await, docs(&lane).await));
+    }
+
+    // The drain's confirm told something late, five times running.
+    for kind in [FaultKind::Lag(1), FaultKind::EmptyAnswer] {
+        for calls in [1, 2, 5] {
+            let mut lane = a_register_that_sells().await;
+            lane.link.set(link::LinkState::Refused);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            lane.link.set(link::LinkState::Up);
+            lane.link.set_read_fault(fn_id, kind, calls);
+            let mut rounds = 0;
+            while mode(&lane).await != "ONLINE" && rounds < 90 {
+                lane.ticks(1).await;
+                rounds += 1;
+            }
+            say(format!(
+                "the drain's confirm, {} x {calls}: {} after {rounds} rounds, {:?}",
+                kind.label(),
+                mode(&lane).await,
+                did(&lane).await
+            ));
+        }
+    }
+}
+
 /// "No document" in the shape production's client gives (OK, an empty id) and in the shape the test
 /// doubles give (`Err(NotFound)`): the same question by the same caller over the same ledger.
 #[tokio::test]

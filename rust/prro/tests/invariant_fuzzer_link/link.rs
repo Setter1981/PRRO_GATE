@@ -282,7 +282,7 @@ impl LinkChannel {
     }
 
     /// Log a question answered under `kind` and open its window.
-    async fn open_read(&self, fn_id: &str, kind: FaultKind, distorted: bool) {
+    async fn open_read(&self, fn_id: &str, kind: FaultKind, distorted: bool, said_nothing: bool) {
         let caller = match read_fault::caller_of() {
             Ok(name) => name,
             Err(stack) => panic!("LANE BUG: an asker the lane does not know: {stack}"),
@@ -293,6 +293,7 @@ impl LinkChannel {
             kind,
             caller,
             distorted,
+            said_nothing,
             before,
             after: None,
             died: false,
@@ -642,7 +643,8 @@ impl DpsChannel for LinkChannel {
         let given =
             read_fault::last_chk_under(kind, latest.as_ref(), |k| server.peer.check_accepted_ago(k));
         let distorted = !read_fault::same_check(&given, &truth);
-        self.open_read(&fn_id, kind, distorted).await;
+        let said_nothing = matches!(&given, Ok(a) if a.id.is_empty());
+        self.open_read(&fn_id, kind, distorted, said_nothing).await;
         given
     }
 
@@ -671,7 +673,7 @@ impl DpsChannel for LinkChannel {
         let said_online = truth.online;
         let given = read_fault::status_under(kind, truth);
         let distorted = !matches!(&given, Ok(s) if s.online == said_online);
-        self.open_read(&fn_id, kind, distorted).await;
+        self.open_read(&fn_id, kind, distorted, false).await;
         given
     }
 

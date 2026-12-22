@@ -1675,6 +1675,8 @@ impl Case {
                         masked.push((*reg, "FINDING-6"));
                     } else if let Some(finding) = self.reads_explains(*reg) {
                         masked.push((*reg, finding));
+                    } else if let Some(finding) = self.reads_explains_rest(*reg).await {
+                        masked.push((*reg, finding));
                     }
                 }
                 if masked.len() == not_working.len() {
@@ -1687,6 +1689,7 @@ impl Case {
                             self.stopped_regs.insert(*reg);
                         }
                         self.findings.insert(finding);
+                        self.reads_settled_over(finding);
                         self.note(format!("{finding} on r{reg}: {why}"));
                     }
                     break;
@@ -2022,6 +2025,19 @@ impl Case {
         }
     }
 }
+
+/// The states a document still on its way rests in (as in [`Case::working`]).
+pub const RESTING: [&str; 9] = [
+    "PREPARED",
+    "SIGNED",
+    "ENCRYPTED",
+    "SENDING",
+    "SENT",
+    "KVT1",
+    "KVT2",
+    "ERROR_RETRYABLE",
+    "OFFLINE_LOCAL_ACK",
+];
 
 /// The document's type, origin and position in its offline session (1 = the first).
 async fn position_in_session(
