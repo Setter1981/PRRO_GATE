@@ -575,6 +575,89 @@ async fn the_begin_before_an_offline_shift_open_is_resigned_by_the_opener() {
     assert_clean(pool).await;
 }
 
+/// Between two shifts of cashier A the link is lost and cashier B opens a shift offline: the session's
+/// BEGIN, bound to no shift, and B's SHIFT_OPEN, both signed by B. The tip it is re-chained onto.
+async fn a_shift_opened_offline_by_b(g: &Gateway) -> Ambiguity {
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    go_offline(g, 20).await;
+    issue(g, CASHIER_B, "SHIFT_OPEN", "off-open", NO_GOODS).await;
+    Ambiguity {
+        request_sha256: [0x5A; 32],
+        built_on: None,
+        accepted_lnd: None,
+        age_secs: 0,
+    }
+}
+
+/// The tail of [`a_shift_opened_offline_by_b`] is `kinds`, signed by `signers`; it is re-chained,
+/// every document signed by its own cashier.
+async fn rechained_by_their_own(
+    g: &Gateway,
+    keys: &Keys,
+    ambiguity: &Ambiguity,
+    kinds: &[&str],
+    signers: &[&str],
+) {
+    let pool = g.app.db();
+    let before = tail(pool).await;
+    let of: Vec<&str> = before.iter().map(|d| d.doc_type.as_str()).collect();
+    assert_eq!(of, kinds, "fixture");
+    let by: Vec<String> = before.iter().map(|d| keys.signer_of(&d.xml)).collect();
+    assert_eq!(by, signers, "fixture");
+    rechain(g, ambiguity).await.expect("re-chained");
+    assert_rechained(pool, keys, &before, &hex_of(&ambiguity.request_sha256)).await;
+    assert_clean(pool).await;
+}
+
+/// A shift opened offline and nothing sold in it yet: the BEGIN's signer is told by the SHIFT_OPEN
+/// alone, no other document of the shift is needed for it.
+#[tokio::test]
+async fn a_begin_and_the_shift_open_alone_are_rechained() {
+    let (g, keys) = recorded_gateway(Seam::Closed).await;
+    let ambiguity = a_shift_opened_offline_by_b(&g).await;
+    rechained_by_their_own(
+        &g,
+        &keys,
+        &ambiguity,
+        &["OFFLINE_SESSION_BEGIN", "SHIFT_OPEN"],
+        &[CASHIER_B; 2],
+    )
+    .await;
+}
+
+/// The same shift closed offline by another, senior cashier: her Z is the only document behind the
+/// SHIFT_OPEN, and the BEGIN is still the opener's — not re-signed with the closer's key.
+#[tokio::test]
+async fn the_begin_is_the_openers_though_another_cashier_closed_the_shift() {
+    use prro::db::repositories::cashier_roles::{replace_for_register, CashierRole};
+    let (g, keys) = recorded_gateway(Seam::Closed).await;
+    let ambiguity = a_shift_opened_offline_by_b(&g).await;
+    replace_for_register(
+        g.app.db(),
+        FN,
+        &[CashierRole {
+            fiscal_number: FN.into(),
+            cashier_id: CASHIER_A.into(),
+            senior: true,
+            dps_status: Some(1),
+            matched_by: "SKI".into(),
+            refreshed_at: "2026-12-09T20:00:00Z".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    issue(&g, CASHIER_A, "Z_REPORT", "off-z", NO_GOODS).await;
+    rechained_by_their_own(
+        &g,
+        &keys,
+        &ambiguity,
+        &["OFFLINE_SESSION_BEGIN", "SHIFT_OPEN", "Z_REPORT"],
+        &[CASHIER_B, CASHIER_B, CASHIER_A],
+    )
+    .await;
+}
+
 /// A document refused after signing (`ABORTED`) in the middle of the tail is dead: it is passed over,
 /// keeps its bytes and its back-pointer, and the oracle accepts the pointer through the recorded
 /// re-chain — and only through it.
