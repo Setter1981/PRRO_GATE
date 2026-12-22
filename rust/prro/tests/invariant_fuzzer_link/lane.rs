@@ -26,7 +26,8 @@
 //! answered), every request with its answer (`Done{the document as answered}` / `Refused{code}` /
 //! `NoAnswer` — no answer: the process died, or the gateway answered "in flight", 202), the link's
 //! state and the whole rounds since it last changed; and whether the register had something in
-//! delivery when it changed (an offline receipt or an unanswered request since its last fresh
+//! delivery when it changed (an offline receipt, an unanswered request, or a shift open refused
+//! `SHIFT_ALREADY_OPEN` with the link down — its session's BEGIN was issued — since its last fresh
 //! online receipt — an online `ACK` proves the register `ONLINE` with nothing waiting).
 //!
 //! **The properties** — each its own function with its own failure text:
@@ -902,8 +903,20 @@ impl Case {
     }
 
     fn witness_after_answer(&mut self, reg: usize, command: &str, ans: &Ans, fresh: bool) {
+        let link_down = self.lane.link.state() != LinkState::Up;
         let r = &mut self.w.regs[reg];
         match ans {
+            // Refused over the shift already open, but with the link down the register went offline
+            // for it and its session's BEGIN was issued before the refusal: P4 gives it [`K`]
+            // rounds, as any register with something to deliver.
+            Ans::Refused(code)
+                if fresh
+                    && link_down
+                    && command == "SHIFT_OPEN"
+                    && code == "SHIFT_ALREADY_OPEN" =>
+            {
+                r.in_delivery = true;
+            }
             Ans::Done { offline, .. } => {
                 match command {
                     "SHIFT_OPEN" => r.shift = Shift::Open,
