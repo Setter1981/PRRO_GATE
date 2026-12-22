@@ -1190,9 +1190,7 @@ async fn an_hour_that_may_send_nothing(
     let pool = g.app.db();
     let sends = g.tax.sends();
     supervisor_drain(g).await;
-    let mut interrupts = audit_rows(pool, INTERRUPTED).await.len();
-    assert_eq!(interrupts, 1);
-    let mut drained_in = Vec::new();
+    assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1);
     for minute in 1..=60 {
         g.app
             .advance_drain_backoff_for_testing(FN, Duration::from_secs(60))
@@ -1205,11 +1203,13 @@ async fn an_hour_that_may_send_nothing(
             supervisor_probe(g).await;
         }
         assert_eq!(node_mode(pool).await, "OFFLINE", "minute {minute}");
-        let now = audit_rows(pool, INTERRUPTED).await.len();
-        if now > interrupts {
-            drained_in.push(minute);
-        }
-        if now > interrupts || minute % 20 == 0 {
+        let drained_in = [1, 3, 7, 15, 31];
+        assert_eq!(
+            audit_rows(pool, INTERRUPTED).await.len(),
+            1 + drained_in.iter().filter(|m| **m <= minute).count(),
+            "minute {minute}: the interrupts follow the back-off"
+        );
+        if drained_in.contains(&minute) || minute % 20 == 0 {
             issue(
                 g,
                 cashier,
@@ -1219,9 +1219,7 @@ async fn an_hour_that_may_send_nothing(
             )
             .await;
         }
-        interrupts = now;
     }
-    assert_eq!(drained_in, [1, 3, 7, 15, 31], "the back-off's pace");
     assert_eq!(g.tax.sends(), sends, "nothing sent in the hour");
     let expected = tail(pool).await;
     assert_sells_offline(g, why, &expected, 6).await;
