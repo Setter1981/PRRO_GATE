@@ -1740,10 +1740,21 @@ pub struct LastTaken {
     pub passed: Vec<(DocumentId, i64)>,
 }
 
-/// The register's superseded documents that the tax service does not have. One whose own hash the
-/// tax service later NAMED as its tip (a `chain_seed_transitions` witness: a MacReseed, an adoption)
-/// is not among them: the ruling was wrong about it, and what chains from it chains from something
-/// the tax service took.
+/// SQL over a `fiscal_documents` row: the tax service does not hold this document. A "not accepted"
+/// ruling said so (whichever of the two), and the tax service has not contradicted it since — no
+/// `chain_seed_transitions` witness written after the document names the document's OWN hash as the
+/// chain tip. Such a witness is a `MAC_RESEED` onto the hash a `-12` named, or an `ADOPTED` latest
+/// document: what the tax service says beats what a person ruled. The code requests' witnesses carry
+/// a request's hash, never a document's, so they cannot match; the rewind of the ruling itself
+/// writes no witness. "After" is the ordinal (`lnd_at_write`), not the clock, as everywhere in that
+/// table.
+const NOT_HELD_BY_THE_TAX_SERVICE: &str = "(chain_superseded_at IS NOT NULL AND NOT EXISTS ( \
+     SELECT 1 FROM chain_seed_transitions w \
+      WHERE w.fiscal_number = fiscal_documents.fiscal_number \
+        AND w.new_seed = fiscal_documents.unsigned_xml_sha256 \
+        AND w.lnd_at_write > fiscal_documents.lnd))";
+
+/// The register's superseded documents ([`NOT_HELD_BY_THE_TAX_SERVICE`]).
 pub async fn superseded_documents<'e, E>(
     executor: E,
     fiscal_number: &str,
@@ -1751,14 +1762,11 @@ pub async fn superseded_documents<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let rows: Vec<(DbDocumentId, i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT d.document_id, d.lnd, d.unsigned_xml_sha256, d.previous_hash \
-           FROM fiscal_documents d \
-          WHERE d.fiscal_number = ?1 AND d.chain_superseded_at IS NOT NULL \
-            AND d.unsigned_xml_sha256 IS NOT NULL \
-            AND NOT EXISTS (SELECT 1 FROM chain_seed_transitions w \
-                             WHERE w.fiscal_number = ?1 AND w.new_seed = d.unsigned_xml_sha256)",
-    )
+    let rows: Vec<(DbDocumentId, i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT document_id, lnd, unsigned_xml_sha256, previous_hash FROM fiscal_documents \
+          WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL \
+            AND {NOT_HELD_BY_THE_TAX_SERVICE}"
+    ))
     .bind(fiscal_number)
     .fetch_all(executor)
     .await?;
@@ -1776,7 +1784,9 @@ where
 }
 
 /// **The hash the tax service last took before a document**: the document's `previous_hash`, passed
-/// back through superseded documents to the first one's `previous_hash`.
+/// back through superseded documents to the first one's `previous_hash` — the tax service does not hold
+/// a superseded document, so its own hash is not the answer; one whose hash the tax service later named
+/// as its tip it does hold, and the walk ends there ([`NOT_HELD_BY_THE_TAX_SERVICE`]).
 ///
 /// A `NotAcceptedOfflineDeliverRest` ruling keeps the offline documents behind the held one, and
 /// until the drain re-chains them the first of them carries the held document's OWN hash as its
@@ -1883,8 +1893,8 @@ where
         chain_superseded_at: Option<String>,
         new_seed: Option<Vec<u8>>,
         document_id: Option<DbDocumentId>,
-        /// A superseded document the tax service later named as its tip ([`superseded_documents`]).
-        named_by_tax_service: Option<bool>,
+        /// [`NOT_HELD_BY_THE_TAX_SERVICE`].
+        not_held: Option<bool>,
     }
     // ordering-justified: the newest witness is the highest ordinal and, within one ordinal,
     // the row WRITTEN LAST - `rowid`, which only grows in this append-only table (no UPDATE, no
@@ -1895,31 +1905,25 @@ where
     // Doc rows carry (src='DOC', ord=lnd, the raw columns the walk needs).  The witness row carries
     // (src='WIT', ord=lnd_at_write, new_seed).  A `sort` key ('DOC'/'WIT') is only cosmetic — the
     // Rust fold picks the doc-tip and the single witness independently.
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT 'DOC' AS src, lnd AS ord, state, previous_hash, unsigned_xml_sha256, \
                 offline_fiscal_no, server_fiscal_no, chain_superseded_at, NULL AS new_seed, \
-                document_id, \
-                chain_superseded_at IS NOT NULL AND EXISTS( \
-                    SELECT 1 FROM chain_seed_transitions w \
-                     WHERE w.fiscal_number = ?1 \
-                       AND w.new_seed = fiscal_documents.unsigned_xml_sha256) \
-                    AS named_by_tax_service \
+                document_id, {NOT_HELD_BY_THE_TAX_SERVICE} AS not_held \
            FROM fiscal_documents \
           WHERE fiscal_number = ?1 AND unsigned_xml_sha256 IS NOT NULL \
          UNION ALL \
          SELECT src, ord, state, previous_hash, unsigned_xml_sha256, offline_fiscal_no, \
-                server_fiscal_no, chain_superseded_at, new_seed, document_id, \
-                named_by_tax_service FROM ( \
+                server_fiscal_no, chain_superseded_at, new_seed, document_id, not_held FROM ( \
              SELECT 'WIT' AS src, lnd_at_write AS ord, NULL AS state, NULL AS previous_hash, \
                     NULL AS unsigned_xml_sha256, NULL AS offline_fiscal_no, \
                     NULL AS server_fiscal_no, NULL AS chain_superseded_at, new_seed, \
-                    NULL AS document_id, NULL AS named_by_tax_service \
+                    NULL AS document_id, NULL AS not_held \
                FROM chain_seed_transitions \
               WHERE fiscal_number = ?1 \
               ORDER BY lnd_at_write DESC, rowid DESC \
               LIMIT 1) \
-         ORDER BY ord DESC",
-    )
+         ORDER BY ord DESC"
+    ))
     .bind(fiscal_number)
     .fetch_all(executor)
     .await?;
@@ -1930,7 +1934,7 @@ where
     let mut witness: Option<(Vec<u8>, i64)> = None;
     let superseded: Vec<SupersededDocument> = rows
         .iter()
-        .filter(|r| r.chain_superseded_at.is_some() && r.named_by_tax_service != Some(true))
+        .filter(|r| r.not_held == Some(true))
         .filter_map(|r| {
             Some(SupersededDocument {
                 document_id: r.document_id?.0,
@@ -2035,7 +2039,7 @@ where
 /// document a second time.  The legitimate lost-answer case holds the document and puts the node
 /// in `STOP_MODE`, where the tip guard does not run.
 ///
-/// Pool-bound reads, no transaction (three reads when there is no tail).
+/// Pool-bound reads, no transaction (three reads, with a tail or without).
 pub async fn delivered_chain_tip_unsigned_xml_sha256(
     pool: &SqlitePool,
     fiscal_number: &str,

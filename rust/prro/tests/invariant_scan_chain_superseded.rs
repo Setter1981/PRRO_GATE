@@ -560,3 +560,150 @@ async fn scan_flags_active_doc_forked_off_stale_predecessor() {
         "a doc forked off the pre-rewind predecessor instead of the rewind target must ChainBreak, got: {v:#?}"
     );
 }
+
+// ── «not accepted — deliver the rest»: the tail is kept, the drain has not re-chained it yet ──
+
+const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
+
+/// The journal row of a ruling `resolution` that left `kept` to be delivered.
+async fn ruling_row(pool: &SqlitePool, resolution: &str, kept: &[DocumentId]) {
+    let kept: Vec<serde_json::Value> = kept
+        .iter()
+        .map(|id| {
+            let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::json!({ "doc": hex })
+        })
+        .collect();
+    let payload = serde_json::json!({ "resolution": resolution, "kept_tail": kept });
+    prro::db::repositories::audit_log::append(
+        pool,
+        "delivery_reservation",
+        "00",
+        "OPERATOR_COMPLETION",
+        prro::db::models::enums::Severity::Critical,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    .unwrap();
+}
+
+/// lnd 9 delivered, lnd 10 ruled out, lnd 11 (in `state`) and 12 behind it — linked as they were
+/// issued, the seed on the last. Returns the ids of 11 and 12.
+async fn kept_tail(pool: &SqlitePool, state: &str) -> [DocumentId; 2] {
+    let shift = seed_fn(pool).await;
+    seed_node_state(pool, shift, Some(h(12))).await;
+    seed_off(pool, shift, 9, "OFFLINE_LOCAL_ACK", None, h(9), false).await;
+    seed_off(pool, shift, 10, RMR, Some(h(9)), h(10), true).await;
+    let first = seed_off(pool, shift, 11, state, Some(h(10)), h(11), false).await;
+    let ola = "OFFLINE_LOCAL_ACK";
+    let second = seed_off(pool, shift, 12, ola, Some(h(11)), h(12), false).await;
+    [first, second]
+}
+
+async fn breaks(pool: &SqlitePool) -> Vec<i64> {
+    scan(pool)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|v| match v {
+            Violation::ChainBreak { lnd, .. } => Some(*lnd),
+            _ => None,
+        })
+        .collect()
+}
+
+const DELIVER_REST: &str = "NotAcceptedOfflineDeliverRest";
+
+/// The first kept document still chains from the ruled-out one's own hash: named in the ruling's row
+/// and never sent, it is no break.
+#[tokio::test]
+async fn a_kept_document_before_the_rechain_scans_clean() {
+    let pool = fresh_pool().await;
+    let kept = kept_tail(&pool, "OFFLINE_LOCAL_ACK").await;
+    ruling_row(&pool, DELIVER_REST, &kept).await;
+    assert_eq!(scan(&pool).await.unwrap(), vec![]);
+}
+
+/// The same link with no ruling that names the document is a fork: no row at all, a row that names
+/// only the other document, a row of another ruling.
+#[tokio::test]
+async fn a_document_on_a_superseded_hash_that_no_ruling_kept_is_flagged() {
+    let pool = fresh_pool().await;
+    let [first, second] = kept_tail(&pool, "OFFLINE_LOCAL_ACK").await;
+    assert_eq!(breaks(&pool).await, [11], "no row");
+    ruling_row(&pool, DELIVER_REST, &[second]).await;
+    assert_eq!(breaks(&pool).await, [11], "a row that does not name it");
+    ruling_row(&pool, "NotAcceptedOffline", &[first]).await;
+    assert_eq!(breaks(&pool).await, [11], "another ruling's row");
+}
+
+/// Once its bytes have left, a kept document's link must be the re-chained one.
+#[tokio::test]
+async fn a_kept_document_sent_without_the_rechain_is_flagged() {
+    let pool = fresh_pool().await;
+    let kept = kept_tail(&pool, "SENDING").await;
+    ruling_row(&pool, DELIVER_REST, &kept).await;
+    assert_eq!(breaks(&pool).await, [11]);
+}
+
+/// A named document linked to something that is NOT a superseded document's hash is a break too.
+#[tokio::test]
+async fn a_kept_document_linked_elsewhere_is_flagged() {
+    let pool = fresh_pool().await;
+    let kept = kept_tail(&pool, "OFFLINE_LOCAL_ACK").await;
+    ruling_row(&pool, DELIVER_REST, &kept).await;
+    sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE lnd = 11")
+        .bind(&h(0xEE)[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(breaks(&pool).await, [11]);
+}
+
+/// A kept document itself ruled out before any re-chain, the rest cancelled: the active tip and the
+/// walk go back past BOTH superseded documents, to what the tax service took.
+#[tokio::test]
+async fn two_chained_superseded_documents_rewind_to_what_stands_before_the_first() {
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    seed_node_state(&pool, shift, Some(h(9))).await;
+    seed_off(&pool, shift, 9, "OFFLINE_LOCAL_ACK", None, h(9), false).await;
+    seed_off(&pool, shift, 10, RMR, Some(h(9)), h(10), true).await;
+    seed_off(&pool, shift, 11, RMR, Some(h(10)), h(11), true).await;
+    seed_off(&pool, shift, 12, "CANCELLED", Some(h(11)), h(12), false).await;
+    assert_eq!(
+        active_tip(&pool, FN).await.unwrap().as_deref(),
+        Some(&h(9)[..])
+    );
+    assert_eq!(scan(&pool).await.unwrap(), vec![]);
+}
+
+/// `last_taken_before`: the hash and the documents passed over, the nearest first; nothing passed —
+/// the document's own link; superseded documents whose links go round — its own link too, no loop.
+#[tokio::test]
+async fn last_taken_before_walks_back_over_superseded_documents_and_ends() {
+    use prro::db::repositories::fiscal_documents::{last_taken_before, LastTaken};
+    let taken = |prev: Option<[u8; 32]>, passed: Vec<(DocumentId, i64)>| LastTaken {
+        hash: prev.map(|p| p.to_vec()),
+        passed,
+    };
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    let a = seed_off(&pool, shift, 10, RMR, Some(h(9)), h(10), true).await;
+    let b = seed_off(&pool, shift, 11, RMR, Some(h(10)), h(11), true).await;
+    let first = seed_off(&pool, shift, 1, RMR, None, h(1), true).await;
+    let ask = |prev: Option<[u8; 32]>| last_taken_before(&pool, FN, prev.map(|p| p.to_vec()));
+
+    assert_eq!(ask(Some(h(9))).await.unwrap(), taken(Some(h(9)), vec![]));
+    assert_eq!(ask(None).await.unwrap(), taken(None, vec![]));
+    assert_eq!(
+        ask(Some(h(11))).await.unwrap(),
+        taken(Some(h(9)), vec![(b, 11), (a, 10)])
+    );
+    assert_eq!(ask(Some(h(1))).await.unwrap(), taken(None, vec![(first, 1)]));
+
+    seed_off(&pool, shift, 20, RMR, Some(h(21)), h(20), true).await;
+    seed_off(&pool, shift, 21, RMR, Some(h(20)), h(21), true).await;
+    assert_eq!(ask(Some(h(21))).await.unwrap(), taken(Some(h(21)), vec![]));
+}
