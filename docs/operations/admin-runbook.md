@@ -249,6 +249,13 @@ document?
 | The refusal is the chain mismatch (`-12`) | `mac-reseed` (its own ruling) |
 | Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound — INCLUDING the receipts sold while the drain was interrupted (they chain after the document given up) |
 
+**After `not-accepted-offline` on a lost answer** (the shift not in manual reconciliation): when NO
+document stood behind the one given up, the next drain ticks send the session's END, close the
+session and the register is `ONLINE` by itself (an `OFFLINE_DRAIN_RECOVERED_FINALIZE` row,
+`entry_reason: ruled_out_document`); the document given up stays in manual reconciliation. When later
+documents were cancelled by the ruling (`cancelled_cohort` above 0), the register stays
+`GOING_ONLINE` and refuses sales — escalate (support).
+
 On a register selling offline over a held document (above), «Передати ще раз» and every ruling first
 put the classic stop back (`OFFLINE_DRAIN_INTERRUPT_ENDED`, `by: operator`) and then work exactly as on
 a stopped register; an action that is refused or gets no answer leaves the register stopped (the
