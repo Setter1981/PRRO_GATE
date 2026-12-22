@@ -1304,10 +1304,7 @@ fn a_z_is_withheld_only_when_neither_the_mirror_nor_the_gateway_has_the_shift() 
     );
     let journal = stand.journal();
     assert_eq!(journal[1]["result"], json!("diverged"));
-    assert_eq!(
-        journal[1]["steps"][1]["error_code"],
-        json!("NO_OPEN_SHIFT")
-    );
+    assert_eq!(journal[1]["steps"][1]["error_code"], json!("NO_OPEN_SHIFT"));
     assert_eq!(journal[2]["result"], json!("match"));
 }
 
