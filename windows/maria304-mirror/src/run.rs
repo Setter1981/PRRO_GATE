@@ -414,7 +414,7 @@ pub fn plan(
         OpKind::Unclosed => {
             return skip(
                 "RECEIPT_NOT_CLOSED",
-                "the connection ended, or the device took a shift command, with the receipt open",
+                "the connection ended, or a shift command was accepted, with it open",
             )
         }
         OpKind::Refused { opcode, code } => {
@@ -1679,9 +1679,15 @@ fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
 }
 
 pub fn load_state(path: &Path) -> Result<State, Stop> {
-    let damaged = |why: String| Stop::StateDamaged {
-        path: path.to_path_buf(),
-        reason: format!("the state file is damaged ({why}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
+    let damaged = |why: String| {
+        let reason = format!(
+            "the state file is damaged ({why}); delete it to start the spool over — sent \
+             operations are replayed by the gateway, not issued twice"
+        );
+        Stop::StateDamaged {
+            path: path.to_path_buf(),
+            reason,
+        }
     };
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),

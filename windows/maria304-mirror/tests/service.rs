@@ -438,12 +438,10 @@ fn within_limit<T: Send + 'static>(
             stop.request();
             panic!("{what}: did not end within {} s", LIMIT.as_secs())
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            match thread.join() {
-                Err(panicked) => std::panic::resume_unwind(panicked),
-                Ok(()) => unreachable!("it ended without a result"),
-            }
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panicked) => std::panic::resume_unwind(panicked),
+            Ok(()) => unreachable!("it ended without a result"),
+        },
     }
 }
 
