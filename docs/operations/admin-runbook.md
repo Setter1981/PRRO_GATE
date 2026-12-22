@@ -267,7 +267,9 @@ tax service never learned of the session), close the session, and the register i
 (an `OFFLINE_DRAIN_RECOVERED_FINALIZE` row, `entry_reason: ruled_out_document`). The document given up
 stays in manual reconciliation; the later ones the ruling cancelled (`cancelled_cohort`) stay
 `CANCELLED` — their receipts are rung again online. The number of a Z given up or cancelled goes back to
-the counter in the ruling itself (`z_numbers_given_back` in the `OPERATOR_COMPLETION` row): the shift's
+the counter in the ruling itself (`z_numbers_given_back` in the `OPERATOR_COMPLETION` row, each number
+with its document — the lasting record: a rollback to a release before migration 057 may clear the number
+of such a dead Z in the ledger, never in the signed document): the shift's
 next Z carries it, so the Z numbering has no gap. If the counter has moved since (e.g. raised by
 `adopt-register --next-z-number`), nothing is renumbered and a WARNING `RULED_OUT_Z_NUMBER_LEFT_AS_GAP`
 row names the number that stays a gap.

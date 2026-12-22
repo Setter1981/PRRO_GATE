@@ -288,10 +288,23 @@ pub async fn complete_operator_resolution_as(
             ",\"shift_before_stop\":\"{}\"",
             s.as_str()
         )),
+        // Each with its document: the way back of migration 057 may clear the document's column.
         if z_numbers_given_back.is_empty() {
             String::new()
         } else {
-            format!(",\"z_numbers_given_back\":{z_numbers_given_back:?}")
+            let named: Vec<serde_json::Value> = z_numbers_given_back
+                .iter()
+                .map(|(id, number)| {
+                    serde_json::json!({
+                        "document_id": hex_lower(id.as_bytes()),
+                        "z_report_number": number,
+                    })
+                })
+                .collect();
+            format!(
+                ",\"z_numbers_given_back\":{}",
+                serde_json::Value::Array(named)
+            )
         },
     );
     audit_log::append_tx(
@@ -315,13 +328,13 @@ pub async fn complete_operator_resolution_as(
 /// ([`node_state::give_back_z_report_number`]: the counter exactly N+1). A number the guard refuses
 /// — something was allocated since — stays with its document: nothing is renumbered, one Warning row
 /// names the gap. The documents keep their numbers as their record (migration 057: they no longer
-/// hold them). Returns the numbers given back.
+/// hold them). Returns the documents whose numbers went back, each with its number.
 async fn give_back_z_numbers(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
     ruled_out: &[DocumentId],
     actor: Option<&str>,
-) -> sqlx::Result<Vec<i64>> {
+) -> sqlx::Result<Vec<(DocumentId, i64)>> {
     let mut numbers: Vec<(i64, DocumentId)> = Vec::new();
     for id in ruled_out {
         let number: Option<i64> = sqlx::query_scalar(
@@ -336,7 +349,7 @@ async fn give_back_z_numbers(
     let mut given_back = Vec::new();
     for (number, id) in numbers {
         if node_state::give_back_z_report_number(tx, fiscal_number, number).await? {
-            given_back.push(number);
+            given_back.push((id, number));
             continue;
         }
         let payload = serde_json::json!({

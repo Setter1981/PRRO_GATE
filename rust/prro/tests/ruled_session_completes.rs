@@ -1158,6 +1158,20 @@ async fn z_number(pool: &SqlitePool, idem: &str) -> i64 {
     .unwrap()
 }
 
+/// The id of `idem`'s document, as the journal writes it.
+async fn id_hex(pool: &SqlitePool, idem: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ? AND fd.fiscal_number = ?",
+    )
+    .bind(idem)
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// The register's counter: the number the next Z takes.
 async fn next_z(pool: &SqlitePool) -> i64 {
     sqlx::query_scalar("SELECT next_z_report_number FROM node_state WHERE fiscal_number = ?")
@@ -1177,7 +1191,8 @@ async fn given_back(g: &Gateway, dead: &str) -> i64 {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
         rows[0].1["z_numbers_given_back"],
-        serde_json::json!([number])
+        serde_json::json!([{"document_id": id_hex(pool, dead).await, "z_report_number": number}]),
+        "the record that outlives the document's column"
     );
     assert!(audit_rows(pool, GAP).await.is_empty());
     number
@@ -1357,7 +1372,10 @@ async fn f3_several_numbers_are_given_back_highest_first() {
     assert_eq!(next_z(pool).await, number, "both given back");
     assert_eq!(
         audit_rows(pool, "OPERATOR_COMPLETION").await[0].1["z_numbers_given_back"],
-        serde_json::json!([number + 1, number])
+        serde_json::json!([
+            {"document_id": id_hex(pool, "offline-z").await, "z_report_number": number + 1},
+            {"document_id": id_hex(pool, "offline-sell-1").await, "z_report_number": number},
+        ])
     );
     assert!(audit_rows(pool, GAP).await.is_empty());
 }
