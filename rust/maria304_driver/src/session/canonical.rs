@@ -39,10 +39,10 @@
 //! | Maria | gateway |
 //! |---|---|
 //! | line name without its `digits#` prefix | `goods[].name` |
-//! | the ten-digit `digits#` prefix of the name | `goods[].uktzed` |
+//! | the `digits#` prefix of the name (4, 6, 8 or 10 digits) | `goods[].uktzed` |
 //! | quantity (pieces, or thousandths when divisible; `0` = one) | `goods[].quantity_milli` |
 //! | price | `goods[].price_kopecks` |
-//! | the line's tax letters, as the line gives them (`"А"`, `"АГ"`, `""` for none) | `goods[].tax_group_1` through [`Maps::tax`]; `tax_group_2` is always 0 and `dual_tax_mode` is never sent: the gateway's group stands for the whole combination |
+//! | the line's tax letters in calculation order ([`tax_key`]: `"БА"` for a line `АБ` after `NLPR` `БА`, `"А"`, `""` for none) | `goods[].tax_group_1` through [`Maps::tax`]; `tax_group_2` is always 0 and `dual_tax_mode` is never sent: the gateway's group stands for the whole combination, its order included |
 //! | article code | `goods[].article_code` |
 //! | the line's own discount / markup | `goods[].discount` |
 //! | `TGCD` | `goods[].barcode` |
@@ -56,8 +56,8 @@
 //! Refused (a [`RefusalReason`]): a cancelled or unclosed receipt; sale and
 //! return lines, or a return reference on a sale, in one receipt; a line sum
 //! that is not quantity × price; a tax added on top of the price; tax letters
-//! outside `А`…`З` or not in the map; an `NLPR` order other than the line's;
-//! a total, or payments, that do not add up; a payment form not in the map; a
+//! outside `А`…`З` or not in the map; an `NLPR` that does not order exactly the
+//! line's two taxes; a total, or payments, that do not add up; a payment form not in the map; a
 //! slip with no payment of its form; any receipt adjustment other than one
 //! `mDIS` without tax letters; a modifier that reaches no line; any frame of
 //! the receipt that has no place here (`ARFI`, `ARBF`, `PCOD`, `GCPR`, `CVAL`,
@@ -167,8 +167,9 @@ impl PaymentTarget {
 /// Nothing has a default: what is not in a map is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Maps {
-    /// The tax letters of a line as the line gives them — `"А"`, `"АГ"`, `""`
-    /// for none — → the gateway's tax group number (`tax_group_1`).
+    /// The tax letters of a line in calculation order ([`tax_key`]) — `"А"`,
+    /// `"БА"` (Б first, then А), `""` for none — → the gateway's tax group
+    /// number (`tax_group_1`).  `"АБ"` is another key than `"БА"`.
     pub tax: BTreeMap<String, u8>,
     /// The device's payment form (0 = cash, 1..=19) → the gateway's form.
     pub payment: BTreeMap<u8, PaymentTarget>,
@@ -337,10 +338,11 @@ pub enum RefusalReason {
     /// Mode 0: a tax added on top of the price or taken off it.
     #[error("a tax not included in the price")]
     TaxNotIncluded,
-    /// The line's tax letters are not in [`Maps::tax`].
-    #[error("tax letters {0:?} are not in the tax map")]
+    /// The line's tax letters, in calculation order, are not in [`Maps::tax`].
+    #[error("tax letters {0:?} (in calculation order) are not in the tax map")]
     TaxLettersNotMapped(String),
-    /// `NLPR` orders the taxes differently from the line.
+    /// `NLPR` does not order exactly the line's two taxes: it names a letter
+    /// the line does not carry, or the line has fewer than two.
     #[error("NLPR orders the taxes {order:?}, the line names {line:?}")]
     CalcOrder {
         /// `NLPR`'s order.
@@ -847,6 +849,30 @@ fn reference(
     }
 }
 
+/// The key of a line in [`Maps::tax`]: its tax letters in calculation order —
+/// as its `NLPR` gives them, or as the line gives them when it has none.
+///
+/// # Errors
+///
+/// [`RefusalReason::CalcOrder`] when the `NLPR` does not order exactly the
+/// line's two taxes.
+pub fn tax_key(line: &Line) -> Result<String, RefusalReason> {
+    let letters: String = line.taxes.iter().map(|tax| tax.as_char()).collect();
+    let Some(order) = &line.calc_order else {
+        return Ok(letters);
+    };
+    let (first, second) = (order.first.as_char(), order.second.as_char());
+    let ordered = String::from_iter([first, second]);
+    if ordered == letters || String::from_iter([second, first]) == letters {
+        Ok(ordered)
+    } else {
+        Err(RefusalReason::CalcOrder {
+            order: ordered,
+            line: letters,
+        })
+    }
+}
+
 fn goods_line(
     line: &Line,
     maps: &Maps,
@@ -860,27 +886,18 @@ fn goods_line(
     {
         return Err(at.refuse(line.frame_index, "tax_kind", RefusalReason::TaxNotIncluded));
     }
-    let letters: String = line.taxes.iter().map(|tax| tax.as_char()).collect();
-    if let Some(order) = &line.calc_order {
-        let ordered: String = [order.first.as_char(), order.second.as_char()]
-            .into_iter()
-            .collect();
-        if ordered != letters {
-            return Err(at.refuse(
-                order.frame_index,
-                "tax_order",
-                RefusalReason::CalcOrder {
-                    order: ordered,
-                    line: letters,
-                },
-            ));
-        }
-    }
-    let Some(&tax_group_1) = maps.tax.get(&letters) else {
+    let key = tax_key(line).map_err(|reason| {
+        let index = line
+            .calc_order
+            .as_ref()
+            .map_or(line.frame_index, |order| order.frame_index);
+        at.refuse(index, "tax_order", reason)
+    })?;
+    let Some(&tax_group_1) = maps.tax.get(&key) else {
         return Err(at.refuse(
             line.frame_index,
             "tax_group",
-            RefusalReason::TaxLettersNotMapped(letters),
+            RefusalReason::TaxLettersNotMapped(key),
         ));
     };
     if line.long_name.is_some() {
