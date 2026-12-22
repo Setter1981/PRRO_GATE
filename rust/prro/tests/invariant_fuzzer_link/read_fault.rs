@@ -26,6 +26,7 @@
 //! loop's pass, of the start). The difference is what that caller did with that answer.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use sqlx::SqlitePool;
 
@@ -294,19 +295,55 @@ pub fn callers() -> impl Iterator<Item = &'static str> {
 
 /// The asker now on the stack (`Err`: none of [`CALLERS`]; the production functions seen).
 pub fn caller_of() -> Result<&'static str, String> {
-    let stack = std::backtrace::Backtrace::force_capture().to_string();
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let stack: Vec<String> = trace.lines().filter_map(production_function).collect();
     CALLERS
         .iter()
-        .find(|(needles, _)| needles.iter().all(|n| stack.contains(n)))
-        .map(|(_, name)| *name)
-        .ok_or_else(|| {
-            stack
-                .lines()
-                .filter(|l| l.contains("prro::services") || l.contains("prro::app"))
-                .take(12)
-                .collect::<Vec<_>>()
-                .join(" <- ")
+        .find(|(needles, _)| {
+            (needles.iter()).all(|n| stack.iter().any(|f| f.contains(n)))
         })
+        .map(|(_, name)| *name)
+        .ok_or_else(|| stack.join(" <- "))
+}
+
+/// `module::function` of a backtrace's `at <file>:<line>:<column>` line, if the file is one of the
+/// gateway's sources. Read from the source text, not from the frame's name: with
+/// `debug = "line-tables-only"` (CI's and the build server's level) a frame has no path in its name.
+fn production_function(line: &str) -> Option<String> {
+    static FILES: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+    let at = line.trim().strip_prefix("at ")?.replace('\\', "/");
+    let (_, inside) = at.split_once("prro/src/")?;
+    let mut parts = inside.rsplitn(3, ':');
+    let (_column, number, file) = (parts.next()?, parts.next()?, parts.next()?);
+    let number: usize = number.parse().ok()?;
+    let mut files = FILES.lock().unwrap();
+    let source = files.entry(file.to_string()).or_insert_with(|| {
+        std::fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR")))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    });
+    let function = source
+        .iter()
+        .take(number)
+        .rev()
+        .find_map(|l| declared_function(l))?;
+    let path = file.trim_end_matches(".rs").trim_end_matches("/mod");
+    let module = path.rsplit('/').next().unwrap_or(path);
+    Some(format!("{module}::{function}"))
+}
+
+/// The name in a line that declares a function (`pub(crate) async fn name(…`).
+fn declared_function(line: &str) -> Option<String> {
+    let (before, after) = line.split_once("fn ")?;
+    let qualifiers = ["", "async", "unsafe", "const"];
+    if !(before.split_whitespace()).all(|w| w.starts_with("pub") || qualifiers.contains(&w)) {
+        return None;
+    }
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 // ─── what the asker did ───────────────────────────────────────────────────────────
