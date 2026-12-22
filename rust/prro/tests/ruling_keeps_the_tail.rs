@@ -586,9 +586,10 @@ async fn rule_and_die(g: Gateway) -> Gateway {
     g.restart().await
 }
 
-/// c6. The service stops after the ruling, before the re-chain: it starts clean — the start's check
-/// of the chain tip finds what the tax service last took before the ruled-out document — and the
-/// drain re-chains and delivers the rest.
+/// c6. The service stops after the ruling, before the re-chain: it starts clean and the drain
+/// re-chains and delivers the rest. The start knows the tax service's latest check by its number
+/// here; by its content — `a_ruled_out_head_with_the_rest_kept_does_not_block_the_register`
+/// (`tip_guard_code_request_then_offline`).
 #[tokio::test]
 async fn c6_a_restart_before_the_rechain_changes_nothing() {
     for whole_ruling in [true, false] {
