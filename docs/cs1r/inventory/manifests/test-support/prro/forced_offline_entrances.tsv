@@ -1,0 +1,3 @@
+test-support	prro	prro::forced_offline_entrances	the_command_line_holds_for_its_term	false
+test-support	prro	prro::forced_offline_entrances	the_commands_option	false
+test-support	prro	prro::forced_offline_entrances	the_page_asks_for_the_term_and_says_until_when	false

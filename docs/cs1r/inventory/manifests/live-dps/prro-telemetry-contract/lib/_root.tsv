@@ -9,5 +9,6 @@ live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_detached_shi
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_faster_pace_is_additive_both_ways	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_codes_per_register_are_additive_both_ways	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_sessions_are_additive_both_ways	false
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_wishes_are_additive_both_ways	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_reports_set_aside_count_is_additive_both_ways	false
 live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::the_update_channel_is_additive_both_ways	false
