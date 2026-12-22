@@ -46,12 +46,14 @@ use super::apply::{Layout, Staged};
 use super::auto_install::{self, AutoInstall};
 use super::decision::{decide, read_ledger, Decision, Snapshot};
 use super::fetch;
-use super::manifest::{verify_manifest, Refusal, Release, Trust, Version};
+use super::manifest::{verify_manifest, Refusal, Release, Trust, Urgency, Version};
+use super::pending;
 use super::second_signature::{self, SecondSignature};
 use super::state;
 use super::{audit, events};
 use crate::config::UpdatesCfg;
 use crate::db::models::enums::Severity;
+use crate::runtime::ingress::dto::PendingRestart;
 
 /// What is in flight, as the running service sees it.
 #[async_trait::async_trait]
@@ -94,6 +96,17 @@ impl QuietProbe for ServiceProbe {
     }
 }
 
+/// What is in flight at the start, before anything runs ([`UpdateController::install_at_start`]):
+/// no write path and no operator action has started yet — the ledger alone.
+struct AtStartProbe(sqlx::SqlitePool);
+
+#[async_trait::async_trait]
+impl QuietProbe for AtStartProbe {
+    async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+        Ok(Snapshot::of(0, 0, read_ledger(&self.0).await?))
+    }
+}
+
 /// What the operator sees.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Status {
@@ -121,6 +134,10 @@ pub struct Status {
     /// The automatic-install switch ([`super::auto_install`]); `None` — not read (no database
     /// to read it from).
     pub auto_install: Option<AutoInstall>,
+    /// The staged release waiting for its moment, as the loop last found it: `(version, since
+    /// — RFC 3339, what it waits for — `shift_open` / `document_in_progress` / `operator`)`.
+    /// `None` — nothing waits.
+    pub waiting: Option<(String, String, String)>,
 }
 
 impl Status {
@@ -183,6 +200,9 @@ struct ObservedSecondSignature {
     manifest_sha256: String,
     version: Version,
     result: SecondSignature,
+    /// The second signature file's bytes as fetched (kept with a staged release for the start:
+    /// `staged_release`). `None` — the source had none to give.
+    file: Option<Vec<u8>>,
 }
 
 impl ObservedSecondSignature {
@@ -244,6 +264,15 @@ impl Withheld {
     }
 }
 
+/// What the old rule's checks say of a manifest ([`UpdateController::verdict_on_manifest`]).
+enum Verdict {
+    Accepted(Release),
+    /// Not newer than the running version: the line to answer.
+    UpToDate(String),
+    /// Refused (and audited): the line to answer.
+    Refused(String),
+}
+
 /// The update controller (module docs).
 pub struct UpdateController {
     cfg: UpdatesCfg,
@@ -270,7 +299,31 @@ pub struct UpdateController {
     /// The second signature file's answer for the release the last check accepted
     /// ([`UpdateController::observe_second_signature`]).
     second_signature: Mutex<Option<ObservedSecondSignature>>,
+    /// The staged release waiting for its moment, as the loop last found it.
+    waiting: Mutex<Option<Waiting>>,
+    /// Where the waiting release is published for the status route (the serving process's
+    /// listener fronts, `update::serve`); `None` — nowhere.
+    pending_restart: Mutex<Option<Arc<watch::Sender<Option<PendingRestart>>>>>,
+    /// This start may install a staged release before it serves ([`Self::install_at_start`]);
+    /// taken once.
+    install_at_start: AtomicBool,
 }
+
+/// A staged release waiting for its moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Waiting {
+    version: Version,
+    since: chrono::DateTime<chrono::Utc>,
+    /// `shift_open` / `document_in_progress` / `operator`.
+    waits_for: &'static str,
+}
+
+/// What a waiting release waits for, in the status route's words: a shift open on a register.
+pub const WAITS_FOR_SHIFT: &str = "shift_open";
+/// … a document on its way.
+pub const WAITS_FOR_DOCUMENT: &str = "document_in_progress";
+/// … the operator's request (automatic install is off, or its switch cannot be read).
+pub const WAITS_FOR_OPERATOR_REQUEST: &str = "operator";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -296,7 +349,45 @@ impl UpdateController {
             blocking: Arc::new(tokio::sync::Mutex::new(())),
             not_retried_audited: Mutex::new(None),
             second_signature: Mutex::new(None),
+            waiting: Mutex::new(None),
+            pending_restart: Mutex::new(None),
+            install_at_start: AtomicBool::new(false),
         })
+    }
+
+    /// Publish the waiting release to `notes` from now on (the serving process's listener
+    /// fronts show it in `GET /v1/status/:fn` as `pending_restart`).
+    pub fn publish_pending_restart_to(&self, notes: Arc<watch::Sender<Option<PendingRestart>>>) {
+        *lock(&self.pending_restart) = Some(notes);
+    }
+
+    /// The staged release `version` waits for `waits_for` (`None` — it does not wait: nothing
+    /// staged, or its install was asked for). "Since" is the first look that found this version
+    /// waiting, kept while it keeps waiting, whatever for.
+    fn note_waiting(&self, version: Option<Version>, waits_for: Option<&'static str>) {
+        let now = {
+            let mut waiting = lock(&self.waiting);
+            *waiting = match (version, waits_for) {
+                (Some(version), Some(waits_for)) => Some(Waiting {
+                    version,
+                    since: waiting
+                        .as_ref()
+                        .filter(|w| w.version == version)
+                        .map_or_else(chrono::Utc::now, |w| w.since),
+                    waits_for,
+                }),
+                _ => None,
+            };
+            waiting.clone()
+        };
+        if let Some(notes) = lock(&self.pending_restart).as_ref() {
+            notes.send_replace(now.map(|w| PendingRestart {
+                reason: "update".into(),
+                version: Some(w.version.to_string()),
+                since: w.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                waits_for: w.waits_for.into(),
+            }));
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -354,6 +445,8 @@ impl UpdateController {
                     self.layout.state_file().display()
                 );
             }
+            // A release is installed: the wait of "an update pending" ends.
+            pending::clear(pool).await;
         }
         Ok(())
     }
@@ -406,6 +499,13 @@ impl UpdateController {
                 .and_then(ObservedSecondSignature::waits)
                 .map(|(version, why)| waiting_for_second_signature(version, &why)),
             auto_install: None,
+            waiting: lock(&self.waiting).as_ref().map(|w| {
+                (
+                    w.version.to_string(),
+                    w.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    w.waits_for.to_string(),
+                )
+            }),
         }
     }
 
@@ -464,29 +564,17 @@ impl UpdateController {
             .map_err(|e| e.to_string())?
         };
         let (bytes, sig) = fetched.map_err(|e| e.to_string())?;
-        let release = match verify_manifest(&self.trust, &bytes, &sig) {
-            Ok(r) => r,
-            Err(Refusal::NotNewer { running, .. }) => {
-                return Ok(format!("up to date ({running})"));
+        let release = match self.verdict_on_manifest(&bytes, &sig).await {
+            Verdict::Accepted(release) => release,
+            Verdict::UpToDate(line) => {
+                // Nothing newer is pending: the wait of a pending release ends here.
+                if let Some(pool) = self.audit_pool() {
+                    pending::clear(&pool).await;
+                }
+                return Ok(line);
             }
-            Err(refusal) => {
-                self.audit_refused(&refusal.to_string()).await;
-                return Err(format!("release refused: {refusal}"));
-            }
+            Verdict::Refused(line) => return Err(line),
         };
-        let last = state::load(&self.layout.state_file()).ok().flatten();
-        // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
-        // to install is refused — an old release cannot be served again as if it were news.
-        if let Some(last) = last.as_ref().and_then(|s| s.issued_at.clone()) {
-            if issued_before(&release.issued_at, &last) {
-                let why = format!(
-                    "issued at {}, before the last release taken ({last})",
-                    release.issued_at
-                );
-                self.audit_refused(&why).await;
-                return Err(format!("release refused: {why}"));
-            }
-        }
         // The second signature (design §12.2) — REQUIRED: only a manifest the rules above
         // accept is shown to the trust root, and nothing about the package (staged, failed,
         // downloaded) is looked at before the one decision says yes. A release that waits is
@@ -499,6 +587,7 @@ impl UpdateController {
         }
         if let Some(staged) = self.staged() {
             if staged.release == release && staged.package.exists() {
+                self.note_pending().await;
                 return Ok(format!(
                     "{} ({}) is staged",
                     release.version,
@@ -509,9 +598,7 @@ impl UpdateController {
         // A package that failed its pre-flight or was rolled back is not taken again by
         // itself — refused before anything is downloaded — unless the operator asked for one
         // more attempt (module docs). A release with another package is not this one.
-        let failed = last
-            .and_then(|s| s.failed_package)
-            .filter(|f| f.package_sha256 == super::manifest::to_hex(&release.package_sha256));
+        let failed = self.failed_package_of(&release);
         if let Some(failed) = &failed {
             if !retry_failed {
                 self.audit_not_retried(failed).await;
@@ -574,12 +661,201 @@ impl UpdateController {
             )
             .await;
         }
+        // Its signed files, exactly as fetched, beside the package: what a start verifies again
+        // and installs before it serves (`install_at_start`). Best effort: without them the
+        // start leaves the release to the loop, as before.
+        let second_file = lock(&self.second_signature)
+            .as_ref()
+            .and_then(|o| o.file.clone());
+        match second_file {
+            Some(second_file) => {
+                if let Err(e) = super::staged_release::store(
+                    &super::staged_release::dir_in(&self.layout.staging_dir),
+                    &bytes,
+                    &sig,
+                    &second_file,
+                ) {
+                    tracing::warn!(target: "prro::update", error = %e, "the staged release's signed files were not kept; a start leaves it to the loop");
+                }
+            }
+            None => {
+                tracing::warn!(target: "prro::update", "the second signature file is not at hand; a start leaves the staged release to the loop");
+            }
+        }
         self.set_staged(Some(Staged {
             release,
             package,
             second_signature: second,
         }));
+        self.note_pending().await;
         Ok(message)
+    }
+
+    /// The old rule's checks of a manifest, in their order — every path asks them: the release
+    /// key's signature and the content ([`verify_manifest`]: target, a version above the running
+    /// one, `min_from_version`, …), then a replay (an `issued_at` before the last release this
+    /// gateway went to install). A refusal is audited (`UPDATE_REFUSED`) where audits go.
+    async fn verdict_on_manifest(&self, bytes: &[u8], sig: &str) -> Verdict {
+        let release = match verify_manifest(&self.trust, bytes, sig) {
+            Ok(r) => r,
+            Err(Refusal::NotNewer { running, .. }) => {
+                return Verdict::UpToDate(format!("up to date ({running})"));
+            }
+            Err(refusal) => {
+                self.audit_refused(&refusal.to_string()).await;
+                return Verdict::Refused(format!("release refused: {refusal}"));
+            }
+        };
+        let last = state::load(&self.layout.state_file()).ok().flatten();
+        // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
+        // to install is refused — an old release cannot be served again as if it were news.
+        if let Some(last) = last.and_then(|s| s.issued_at) {
+            if issued_before(&release.issued_at, &last) {
+                let why = format!(
+                    "issued at {}, before the last release taken ({last})",
+                    release.issued_at
+                );
+                self.audit_refused(&why).await;
+                return Verdict::Refused(format!("release refused: {why}"));
+            }
+        }
+        Verdict::Accepted(release)
+    }
+
+    /// The package of `release`, when it is remembered as failed (its pre-flight failed or it
+    /// was rolled back here: the state file's `failed_package`, by its SHA-256).
+    fn failed_package_of(&self, release: &Release) -> Option<state::FailedPackage> {
+        state::load(&self.layout.state_file())
+            .ok()
+            .flatten()
+            .and_then(|s| s.failed_package)
+            .filter(|f| f.package_sha256 == super::manifest::to_hex(&release.package_sha256))
+    }
+
+    /// A release is staged and waits: the first time this gateway had one is kept
+    /// ([`pending`]) — while any release is pending, the wait counts from then.
+    async fn note_pending(&self) {
+        if let Some(pool) = self.audit_pool() {
+            pending::note(&pool, chrono::Utc::now()).await;
+        }
+    }
+
+    /// Allow (or not) [`Self::install_at_start`] for this start — the serving process allows it
+    /// for its FIRST serving round only: one attempt per start, never a loop.
+    pub fn allow_install_at_start(&self, allowed: bool) {
+        self.install_at_start.store(allowed, Ordering::SeqCst);
+    }
+
+    /// At the start, after the boot reconciliation and before anything is served: a release
+    /// staged before this start (its signed files and package on disk, `staged_release`) is
+    /// verified AGAIN with the check's own functions — [`Self::verdict_on_manifest`], the
+    /// second signature by the trust root ([`second_signature::judge`] and
+    /// [`second_signature::may_install`] over the kept `.sig2`), a package remembered as failed
+    /// ([`Self::failed_package_of`]), the package's size and SHA-256
+    /// ([`super::manifest::verify_package`]) — and, when the rules allow ([`decide`] over the
+    /// reconciled ledger, nothing running yet), its install is asked for, as the loop asks it.
+    /// `true` — asked: the serving process stops the core before it serves and installs.
+    ///
+    /// Nothing happens (`false`) when this start is not allowed it
+    /// ([`Self::allow_install_at_start`]), updates are off, "only by the button" is on (or its
+    /// switch cannot be read), the files or the package are absent or incomplete (the loop
+    /// downloads later; the start never waits for the network), any check refuses the release,
+    /// or the rules say wait (the loop takes it from there — it is staged for it).
+    pub async fn install_at_start(&self, pool: &sqlx::SqlitePool) -> bool {
+        if !self.install_at_start.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        if !self.cfg.enabled {
+            return false;
+        }
+        if !matches!(auto_install::mode(pool).await, Ok(AutoInstall::Automatic)) {
+            tracing::info!(target: "prro::update", "a staged release is not installed at the start: automatic install is off (or its switch cannot be read)");
+            return false;
+        }
+        let Some((bytes, sig, second_file)) =
+            super::staged_release::load(&super::staged_release::dir_in(&self.layout.staging_dir))
+        else {
+            return false;
+        };
+        let release = match self.verdict_on_manifest(&bytes, &sig).await {
+            Verdict::Accepted(release) => release,
+            Verdict::UpToDate(_) => return false,
+            Verdict::Refused(line) => {
+                tracing::warn!(target: "prro::update", "the staged release is not installed at the start: {line}");
+                return false;
+            }
+        };
+        let second = second_signature::judge(
+            self.trust.root(),
+            &bytes,
+            &sig,
+            fetch::SecondSignatureFile::Found(second_file),
+        );
+        if let Err(why) = second_signature::may_install(&second) {
+            tracing::warn!(target: "prro::update", "the staged release is not installed at the start: {}", waits_for_second_signature(release.version, &why));
+            return false;
+        }
+        if let Some(failed) = self.failed_package_of(&release) {
+            tracing::warn!(target: "prro::update", "the staged release is not installed at the start: {}", not_retried(&failed));
+            return false;
+        }
+        let package = fetch::staged_package_path(&self.layout.staging_dir, &release);
+        if let Err(refusal) = super::manifest::verify_package(&package, &release) {
+            tracing::info!(target: "prro::update", %refusal, "the staged package is absent or incomplete; the loop downloads it later");
+            return false;
+        }
+        self.set_staged(Some(Staged {
+            release,
+            package,
+            second_signature: second,
+        }));
+        pending::note(pool, chrono::Utc::now()).await;
+        // The SAME install as the loop's and the operator's ([`Self::install`]: the second
+        // signature, the rules — a normal release waiting too long taken as urgent — and the
+        // request), over the ledger as the start left it: nothing runs yet. The service attaches
+        // its own probe before it serves.
+        self.attach(Arc::new(AtStartProbe(pool.clone())), pool.clone());
+        match self.install().await {
+            Ok(line) => {
+                tracing::info!(target: "prro::update", "at the start, before anything is served: {line}");
+                true
+            }
+            Err(withheld) => {
+                self.record(&format!("not installed at the start: {}", withheld.line()));
+                false
+            }
+        }
+    }
+
+    /// `staged` as the rules take it now: a NORMAL release that has waited
+    /// `[updates] escalate_after_days` days since this gateway first had a release pending
+    /// ([`pending`]) is installed as an URGENT one from then on — reported once per release
+    /// through the problem journal. Anything else: as it is.
+    async fn as_installed(&self, mut staged: Staged, pool: &sqlx::SqlitePool) -> Staged {
+        if staged.release.urgency != Urgency::Normal || self.cfg.escalate_after_days == 0 {
+            return staged;
+        }
+        let now = chrono::Utc::now();
+        let Some(since) = pending::since(pool, now).await else {
+            return staged;
+        };
+        let waited = now - since;
+        // Bounded to a century: a larger setting means "never" in practice and must not
+        // overflow the time arithmetic.
+        let threshold = i64::from(self.cfg.escalate_after_days.min(36_500));
+        if waited < chrono::Duration::days(threshold) {
+            return staged;
+        }
+        pending::report_waited(
+            pool,
+            &staged.release,
+            since,
+            waited,
+            self.cfg.escalate_after_days,
+        )
+        .await;
+        staged.release.urgency = Urgency::Urgent;
+        staged
     }
 
     /// The second signature of an accepted release (design §12.2; module
@@ -617,12 +893,17 @@ impl UpdateController {
             .await
             .unwrap_or_else(|e| fetch::SecondSignatureFile::Unfetchable(e.to_string()))
         };
+        let kept = match &file {
+            fetch::SecondSignatureFile::Found(body) => Some(body.clone()),
+            _ => None,
+        };
         let result = second_signature::judge(self.trust.root(), bytes, sig, file);
         let audited_already = earlier.is_some_and(|o| o.result.kind() == result.kind());
         *lock(&self.second_signature) = Some(ObservedSecondSignature {
             manifest_sha256: manifest_sha256.clone(),
             version: release.version,
             result: result.clone(),
+            file: kept,
         });
         if audited_already {
             return result;
@@ -711,6 +992,11 @@ impl UpdateController {
             );
         };
         let snapshot = probe.snapshot().await.map_err(|e| format!("{e:#}"))?;
+        // A normal release that waited too long is taken as an urgent one (`as_installed`).
+        let staged = match self.audit_pool() {
+            Some(pool) => self.as_installed(staged, &pool).await,
+            None => staged,
+        };
         let decision = decide(staged.release.urgency, &snapshot);
         Ok(Some((staged, decision)))
     }
@@ -819,22 +1105,29 @@ impl UpdateController {
     async fn install_when_quiet(&self, shutdown: &mut watch::Receiver<bool>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.cfg.quiet_wait_secs);
         loop {
+            let staged_version = self.staged().map(|s| s.release.version);
             if let Err(withheld) = self.switch_allows().await {
+                self.note_waiting(staged_version, Some(WAITS_FOR_OPERATOR_REQUEST));
                 self.record(&withheld);
                 return;
             }
             match self.evaluate().await {
                 Ok(Some((_, Decision::InstallNow))) => {
+                    // Asked for (the fronts refuse from now on), or refused for its second
+                    // signature: either way it no longer waits for a moment.
+                    self.note_waiting(None, None);
                     if let Err(e) = self.install().await {
                         self.record(&e.line());
                     }
                     return;
                 }
-                Ok(Some((_, d @ Decision::WaitForShiftsToClose(_)))) => {
+                Ok(Some((staged, d @ Decision::WaitForShiftsToClose(_)))) => {
+                    self.note_waiting(Some(staged.release.version), Some(WAITS_FOR_SHIFT));
                     self.record(&d.reason().unwrap_or_default());
                     return;
                 }
-                Ok(Some((_, d @ Decision::WaitForQuiet(_)))) => {
+                Ok(Some((staged, d @ Decision::WaitForQuiet(_)))) => {
+                    self.note_waiting(Some(staged.release.version), Some(WAITS_FOR_DOCUMENT));
                     if tokio::time::Instant::now() >= deadline {
                         self.record(&format!(
                             "postponed to the next check: {}",
@@ -843,7 +1136,10 @@ impl UpdateController {
                         return;
                     }
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    self.note_waiting(None, None);
+                    return;
+                }
                 Err(e) => {
                     self.record(&e);
                     return;
@@ -876,36 +1172,48 @@ impl UpdateController {
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         tokio::spawn(async move {
             let every = Duration::from_secs(self.cfg.clamped_check_interval_secs());
+            // "The ledger became quiet" (a shift closed, `db::ledger_signal`): look at the
+            // staged release at once — without asking the source, and without moving the next
+            // check.
+            let mut quiet = crate::db::ledger_signal::subscribe();
             // The first look shortly after the start, not in the middle of it.
-            let mut wait = every.min(Duration::from_secs(30));
+            let mut next_check = tokio::time::Instant::now() + every.min(Duration::from_secs(30));
             loop {
-                tokio::select! {
+                let look_only = tokio::select! {
                     biased;
                     _ = stopped(&mut shutdown) => {
                         self.stop_blocking_parts().await;
                         return Ok(());
                     }
-                    () = tokio::time::sleep(wait) => {}
-                    () = self.check_now.notified() => {}
-                }
-                wait = every;
-                // The stop wins over a check in progress (a slow or stalled source must never
-                // hold the service's graceful stop — invariant #9): the download is cancelled
-                // and JOINED here, so nothing is left running for the runtime's drop.
-                let checked = tokio::select! {
-                    biased;
-                    _ = stopped(&mut shutdown) => {
-                        self.stop_blocking_parts().await;
-                        return Ok(());
-                    }
-                    checked = self.check() => checked,
+                    () = tokio::time::sleep_until(next_check) => false,
+                    () = self.check_now.notified() => false,
+                    () = quiet.changed() => true,
                 };
-                match checked {
-                    Ok(line) => tracing::info!(target: "prro::update", "{line}"),
-                    Err(line) => tracing::warn!(target: "prro::update", "update check: {line}"),
+                if !look_only {
+                    next_check = tokio::time::Instant::now() + every;
+                    // The stop wins over a check in progress (a slow or stalled source must
+                    // never hold the service's graceful stop — invariant #9): the download is
+                    // cancelled and JOINED here, so nothing is left running for the runtime's
+                    // drop.
+                    let checked = tokio::select! {
+                        biased;
+                        _ = stopped(&mut shutdown) => {
+                            self.stop_blocking_parts().await;
+                            return Ok(());
+                        }
+                        checked = self.check() => checked,
+                    };
+                    match checked {
+                        Ok(line) => tracing::info!(target: "prro::update", "{line}"),
+                        Err(line) => {
+                            tracing::warn!(target: "prro::update", "update check: {line}")
+                        }
+                    }
                 }
                 if self.staged().is_some() && self.install.borrow().is_none() {
                     self.install_when_quiet(&mut shutdown).await;
+                } else if self.staged().is_none() {
+                    self.note_waiting(None, None);
                 }
             }
         })
@@ -1220,6 +1528,7 @@ pub fn offline_status(
         second_signature: None,
         install_waits: None,
         auto_install,
+        waiting: None,
     }
 }
 
@@ -3984,5 +4293,814 @@ mod tests {
             .unwrap_err()
             .contains("no release key"));
         assert_eq!(refused_rows(&pool).await, Vec::<String>::new());
+    }
+
+    // ─── slice G part 1: what the status route says of a release waiting for its moment ───
+
+    /// A probe the test changes while the loop looks.
+    struct Switchable(Mutex<Snapshot>);
+
+    #[async_trait::async_trait]
+    impl QuietProbe for Switchable {
+        async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+            Ok(lock(&self.0).clone())
+        }
+    }
+
+    /// Wait until the published note satisfies `ok`; return it.
+    async fn note_until(
+        rx: &mut watch::Receiver<Option<PendingRestart>>,
+        ok: impl Fn(&Option<PendingRestart>) -> bool,
+    ) -> Option<PendingRestart> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = rx.borrow_and_update().clone();
+                if ok(&now) {
+                    return now;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the note was never published")
+    }
+
+    /// The staged release waiting for its moment is published — version, since when, what it
+    /// waits for — and shown in `status`: a normal release over an open shift waits for the
+    /// shift; with only a document on its way it waits for the document (the same "since");
+    /// once its install is asked for, nothing waits.
+    #[tokio::test]
+    async fn a_waiting_release_is_published_with_what_it_waits_for() {
+        let (_dir, c) = controller(false);
+        let probe = Arc::new(Switchable(Mutex::new(open_shift())));
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(probe.clone(), pool);
+        let (tx, mut rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        c.set_staged(Some(staged(Urgency::Normal)));
+        let (stop, srx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(srx);
+
+        let shift = note_until(&mut rx, Option::is_some).await.unwrap();
+        assert_eq!(shift.reason, "update");
+        assert_eq!(shift.version.as_deref(), Some("9.0.0"));
+        assert_eq!(shift.waits_for, WAITS_FOR_SHIFT);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&shift.since).is_ok(),
+            "{shift:?}"
+        );
+        assert_eq!(
+            c.status().waiting,
+            Some((
+                "9.0.0".to_string(),
+                shift.since.clone(),
+                WAITS_FOR_SHIFT.to_string()
+            ))
+        );
+
+        // The shift closed; a document is on its way: the loop waits for it, the same "since".
+        *lock(&probe.0) = Snapshot {
+            documents_in_flight: 1,
+            ..Snapshot::default()
+        };
+        c.check_soon();
+        let document = note_until(&mut rx, |n| {
+            n.as_ref()
+                .is_some_and(|n| n.waits_for == WAITS_FOR_DOCUMENT)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            document.since, shift.since,
+            "it waits since it was first found waiting"
+        );
+
+        // Quiet: the install is asked for, nothing waits any more.
+        *lock(&probe.0) = Snapshot::default();
+        note_until(&mut rx, Option::is_none).await;
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("installed once quiet");
+        assert_eq!(c.status().waiting, None);
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The ban on: the staged release waits for the operator — so the status route says.
+    #[tokio::test]
+    async fn with_the_ban_on_the_waiting_release_waits_for_the_operator() {
+        let (_dir, c) = controller(false);
+        let pool = crate::db::open_pool(&c.layout().db_path).await.unwrap();
+        c.attach(Arc::new(Fixed(Snapshot::default())), pool.clone());
+        ban(&pool).await;
+        let (tx, mut rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, srx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(srx);
+        let note = note_until(&mut rx, Option::is_some).await.unwrap();
+        assert_eq!(note.waits_for, WAITS_FOR_OPERATOR_REQUEST);
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// "Since" is the moment the loop first found THIS release waiting: the same release that
+    /// keeps waiting — whatever for — keeps it; another release found waiting starts its own.
+    /// It is shown to the second, so two looks within one second cannot tell the two apart:
+    /// the first moment is set an hour back in the controller's record, not waited for.
+    #[test]
+    fn the_same_release_keeps_its_since_and_another_one_starts_anew() {
+        let (_dir, c) = controller(false);
+        let (tx, rx) = watch::channel(None::<PendingRestart>);
+        c.publish_pending_restart_to(Arc::new(tx));
+        let nine: Version = "9.0.0".parse().unwrap();
+        let ten: Version = "10.0.0".parse().unwrap();
+        let an_hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        let first = an_hour_ago.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        *lock(&c.waiting) = Some(Waiting {
+            version: nine,
+            since: an_hour_ago,
+            waits_for: WAITS_FOR_SHIFT,
+        });
+
+        // The same release, still waiting — now for a document: the same "since".
+        c.note_waiting(Some(nine), Some(WAITS_FOR_DOCUMENT));
+        assert_eq!(
+            c.status().waiting,
+            Some((
+                "9.0.0".to_string(),
+                first.clone(),
+                WAITS_FOR_DOCUMENT.to_string()
+            )),
+            "the same release keeps the moment it was first found waiting"
+        );
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .map(|n| (n.since.clone(), n.waits_for.clone())),
+            Some((first.clone(), WAITS_FOR_DOCUMENT.to_string())),
+            "and the status route shows it"
+        );
+
+        // Another release found waiting: its own "since", from this look.
+        let before = chrono::Utc::now();
+        c.note_waiting(Some(ten), Some(WAITS_FOR_SHIFT));
+        let found = lock(&c.waiting).clone().expect("it waits");
+        assert_eq!(found.version, ten);
+        assert!(
+            found.since >= before,
+            "another release starts anew: {found:?}"
+        );
+        let (version, since, waits_for) = c.status().waiting.expect("it waits");
+        assert_eq!(
+            (version.as_str(), waits_for.as_str()),
+            ("10.0.0", WAITS_FOR_SHIFT)
+        );
+        assert_ne!(since, first, "not the moment of the release before it");
+        assert_eq!(rx.borrow().as_ref().map(|n| n.since.clone()), Some(since));
+    }
+
+    // ─── slice G part 2: WHEN a release installs ───
+
+    async fn manifest_requests(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/rel/manifest.json")
+            .count()
+    }
+
+    /// A NORMAL release `version` of `body`, served under `/rel/` with its two signatures.
+    async fn publish_normal(
+        server: &wiremock::MockServer,
+        pkcs8: &[u8],
+        version: &str,
+        body: &[u8],
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::Mock;
+        let (bytes, sig, sig2) = signed_release(pkcs8, version, Urgency::Normal, "t", body);
+        server.reset().await;
+        for (p, b) in [
+            ("/rel/manifest.json", bytes),
+            ("/rel/manifest.json.sig", sig.into_bytes()),
+            ("/rel/manifest.json.sig2", sig2.into_bytes()),
+            (&*format!("/rel/pkg-{version}"), body.to_vec()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// A release's signed files: the manifest's bytes, `.sig` by `pkcs8`, `.sig2` by
+    /// [`second_key`].
+    fn signed_release(
+        pkcs8: &[u8],
+        version: &str,
+        urgency: Urgency,
+        target: &str,
+        body: &[u8],
+    ) -> (Vec<u8>, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::write(&pkg, body).unwrap();
+        let manifest = crate::update::manifest::manifest_for_package(
+            &pkg,
+            &crate::update::manifest::ReleaseFacts {
+                version: version.parse().unwrap(),
+                urgency,
+                package_url: format!("pkg-{version}"),
+                target: target.into(),
+                min_from_version: None,
+                notes: String::new(),
+                issued_at: "2026-12-11T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = crate::update::manifest::sign_manifest(pkcs8, &bytes).unwrap();
+        let sig2 = crate::update::manifest::sign_manifest(&second_key().0, &bytes).unwrap();
+        (bytes, sig, sig2)
+    }
+
+    /// "The ledger became quiet": a shift closed — the loop looks at the staged normal release
+    /// AT ONCE (not after the interval), without asking the source, and installs it; with a
+    /// shift of another register still open, the same look installs nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shift_closed_makes_the_loop_look_at_once_without_the_source() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        let probe = Arc::new(Switchable(Mutex::new(open_shift())));
+        c.attach(probe.clone(), pool);
+        publish_normal(&server, &pkcs8, "0.2.0", b"package two").await;
+        let (stop, srx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(srx);
+        // The first check stages it; it waits for the shift.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while c.status().waiting.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never staged");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = manifest_requests(&server).await;
+        assert_eq!(asked, 1);
+
+        // Another register's shift is still open: a pulse makes the loop look, nothing more.
+        *lock(&probe.0) = Snapshot {
+            unclosed_shifts: vec![("4000000002".into(), "OPENED".into())],
+            ..Snapshot::default()
+        };
+        let before = c.status().last_check;
+        crate::db::ledger_signal::pulse();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while c.status().last_check == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pulse made no look"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let none = tokio::time::timeout(Duration::from_millis(500), c.install_requested()).await;
+        assert!(
+            none.is_err(),
+            "installed over another register's open shift"
+        );
+
+        // Every shift closed: the pulse installs it, the source not asked again.
+        *lock(&probe.0) = Snapshot::default();
+        crate::db::ledger_signal::pulse();
+        tokio::time::timeout(Duration::from_secs(5), c.install_requested())
+            .await
+            .expect("installed at once, not after the interval");
+        assert_eq!(
+            manifest_requests(&server).await,
+            asked,
+            "a look, not a check"
+        );
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// A controller of a start, its staged release on disk as a check leaves it — the package
+    /// at `<staging>/prro-<version>.pkg` and its signed files in `<staging>/staged/` — over a
+    /// migrated database (nothing attached: a start attaches nothing yet).
+    struct AtStart {
+        _dir: tempfile::TempDir,
+        c: Arc<UpdateController>,
+        pool: sqlx::SqlitePool,
+        body: Vec<u8>,
+    }
+
+    impl AtStart {
+        async fn new(cfg: UpdatesCfg) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (pkcs8, public) = release_key();
+            let c = UpdateController::new(
+                cfg,
+                Layout {
+                    exe: dir.path().join("prro"),
+                    staging_dir: dir.path().join("staging"),
+                    db_path: dir.path().join("m.db"),
+                    secure_db_path: dir.path().join("s.db"),
+                },
+                rooted(public),
+                dir.path().join("prro.toml"),
+            );
+            let pool = crate::db::open_pool(&dir.path().join("m.db"))
+                .await
+                .unwrap();
+            let at = Self {
+                _dir: dir,
+                c,
+                pool,
+                body: b"the new program".to_vec(),
+            };
+            at.stage(&pkcs8, "0.2.0", Urgency::Normal, "t");
+            at.c.allow_install_at_start(true);
+            at
+        }
+
+        /// Stage release `version` on disk (its files as a check keeps them).
+        fn stage(&self, pkcs8: &[u8], version: &str, urgency: Urgency, target: &str) {
+            let staging = &self.c.layout().staging_dir;
+            std::fs::create_dir_all(staging).unwrap();
+            std::fs::write(staging.join(format!("prro-{version}.pkg")), &self.body).unwrap();
+            let (bytes, sig, sig2) = signed_release(pkcs8, version, urgency, target, &self.body);
+            super::super::staged_release::store(
+                &super::super::staged_release::dir_in(staging),
+                &bytes,
+                &sig,
+                sig2.as_bytes(),
+            )
+            .unwrap();
+        }
+
+        fn staged_dir(&self) -> PathBuf {
+            super::super::staged_release::dir_in(&self.c.layout().staging_dir)
+        }
+
+        async fn open_shift(&self) {
+            crate::db::repositories::fiscal_number_config::insert(
+                &self.pool,
+                &crate::db::repositories::fiscal_number_config::NewFnConfig {
+                    fiscal_number: "4000000001".into(),
+                    tax_number: "12345678".into(),
+                    vat_payer_inn: None,
+                    fiscal_mode: crate::db::models::enums::FiscalMode::Test,
+                    org_name: None,
+                    point_name: None,
+                    org_address: None,
+                    tsp_enabled: false,
+                    offline_enabled: true,
+                    national_check_enabled: false,
+                    min_offline_codes: 0,
+                    max_offline_codes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, cash_balance_kop, \
+                 opened_by_cashier_id) VALUES (?, '4000000001', 'OPENED', 'ONLINE', 0, 'c')",
+            )
+            .bind([7u8; 16].as_slice())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn start(&self) -> bool {
+            self.c.install_at_start(&self.pool).await
+        }
+    }
+
+    /// The release key every [`AtStart`] signs with.
+    fn release_key() -> (Vec<u8>, [u8; 32]) {
+        static KEY: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| crate::update::manifest::generate_key_pair().unwrap())
+            .clone()
+    }
+
+    fn enabled() -> UpdatesCfg {
+        UpdatesCfg {
+            enabled: true,
+            ..UpdatesCfg::default()
+        }
+    }
+
+    /// A release staged before the start, no shift open: verified again and asked for before
+    /// anything is served — once: the same start does not try again.
+    #[tokio::test]
+    async fn a_release_staged_before_the_start_is_installed_before_serving() {
+        let at = AtStart::new(enabled()).await;
+        assert!(at.start().await, "{:?}", at.c.status().last_result);
+        let asked = at.c.take_install_request().expect("asked for");
+        assert_eq!(asked.release.version.to_string(), "0.2.0");
+        assert_eq!(asked.release.urgency, Urgency::Normal);
+        assert_eq!(std::fs::read(&asked.package).unwrap(), at.body);
+        // Asked for by the one install the loop and the operator use.
+        assert!(at
+            .c
+            .status()
+            .last_result
+            .unwrap_or_default()
+            .starts_with("installing 0.2.0"));
+        assert!(!at.start().await, "one attempt per start");
+        assert!(at.c.take_install_request().is_none());
+    }
+
+    /// Not allowed for this start (another round of the process, or a controller of no start):
+    /// nothing.
+    #[tokio::test]
+    async fn a_start_not_allowed_installs_nothing() {
+        let at = AtStart::new(enabled()).await;
+        at.c.allow_install_at_start(false);
+        assert!(!at.start().await);
+        assert!(at.c.take_install_request().is_none());
+    }
+
+    /// A shift open: a normal release waits (staged, for the loop); an urgent one installs.
+    #[tokio::test]
+    async fn with_a_shift_open_a_normal_release_waits_and_an_urgent_one_installs() {
+        let at = AtStart::new(enabled()).await;
+        at.open_shift().await;
+        assert!(!at.start().await);
+        assert!(at.c.take_install_request().is_none());
+        assert_eq!(
+            at.c.staged().map(|s| s.release.version.to_string()),
+            Some("0.2.0".into()),
+            "staged for the loop"
+        );
+        assert!(at
+            .c
+            .status()
+            .last_result
+            .unwrap_or_default()
+            .starts_with("not installed at the start: a normal update waits for every shift"));
+        let at = AtStart::new(enabled()).await;
+        at.open_shift().await;
+        at.stage(&release_key().0, "0.3.0", Urgency::Urgent, "t");
+        assert!(at.start().await);
+        assert_eq!(
+            at.c.take_install_request()
+                .unwrap()
+                .release
+                .version
+                .to_string(),
+            "0.3.0"
+        );
+    }
+
+    /// A package that failed its pre-flight or was rolled back is not tried again at the start.
+    #[tokio::test]
+    async fn a_failed_or_rolled_back_package_is_not_tried_at_the_start() {
+        for why in [
+            state::failure::ROLLED_BACK,
+            state::failure::PREFLIGHT_FAILED,
+        ] {
+            let at = AtStart::new(enabled()).await;
+            remember_failed(&at.c, &at.body, why);
+            assert!(!at.start().await, "{why}");
+            assert!(at.c.take_install_request().is_none(), "{why}");
+        }
+    }
+
+    /// "Only by the button" and `[updates] enabled = false` are honoured at the start.
+    #[tokio::test]
+    async fn the_button_and_updates_off_install_nothing_at_the_start() {
+        let at = AtStart::new(enabled()).await;
+        ban(&at.pool).await;
+        assert!(!at.start().await);
+        assert!(at.c.take_install_request().is_none());
+        let at = AtStart::new(UpdatesCfg::default()).await;
+        assert!(!at.start().await);
+        assert!(at.c.take_install_request().is_none());
+    }
+
+    /// The staged files absent, incomplete, or their package not the manifest's: nothing at the
+    /// start (the loop downloads later).
+    #[tokio::test]
+    async fn an_absent_or_incomplete_staged_release_installs_nothing() {
+        let at = AtStart::new(enabled()).await;
+        std::fs::remove_file(at.staged_dir().join("manifest.json.sig2")).unwrap();
+        assert!(!at.start().await, "no second signature file");
+        let at = AtStart::new(enabled()).await;
+        std::fs::remove_file(at.c.layout().staging_dir.join("prro-0.2.0.pkg")).unwrap();
+        assert!(!at.start().await, "no package");
+        let at = AtStart::new(enabled()).await;
+        std::fs::write(
+            at.c.layout().staging_dir.join("prro-0.2.0.pkg"),
+            b"the new progrAm",
+        )
+        .unwrap();
+        assert!(!at.start().await, "another package");
+        assert!(at.c.take_install_request().is_none());
+    }
+
+    /// A tampered staged release is refused at the start exactly as the check refuses it: one
+    /// signature only, another target, a version not above the running one, a manifest changed
+    /// after it was signed.
+    #[tokio::test]
+    async fn a_tampered_staged_release_is_refused_at_the_start() {
+        let at = AtStart::new(enabled()).await;
+        std::fs::write(at.staged_dir().join("manifest.json.sig2"), b"").unwrap();
+        assert!(!at.start().await, "one signature");
+        let at = AtStart::new(enabled()).await;
+        at.stage(&release_key().0, "0.2.0", Urgency::Normal, "another-target");
+        assert!(!at.start().await, "another target");
+        let at = AtStart::new(enabled()).await;
+        at.stage(&release_key().0, "0.0.1", Urgency::Normal, "t");
+        assert!(!at.start().await, "not newer");
+        let at = AtStart::new(enabled()).await;
+        let manifest = at.staged_dir().join("manifest.json");
+        let changed = String::from_utf8(std::fs::read(&manifest).unwrap())
+            .unwrap()
+            .replace("\"normal\"", "\"urgent\"");
+        std::fs::write(&manifest, changed).unwrap();
+        assert!(!at.start().await, "changed after signing");
+        // The untouched one is taken (the stand itself is good).
+        let at = AtStart::new(enabled()).await;
+        assert!(at.start().await);
+    }
+
+    async fn waited_rows(pool: &sqlx::SqlitePool) -> Vec<serde_json::Value> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT event_payload_json FROM audit_log WHERE event_type = ? AND severity = 'WARNING' \
+             ORDER BY audit_id",
+        )
+        .bind(events::WAITED_FOR_CLOSED_SHIFT)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    async fn pending_since_is(pool: &sqlx::SqlitePool, at: chrono::DateTime<chrono::Utc>) {
+        crate::problems::store::meta_set(pool, pending::SINCE_KEY, &at.to_rfc3339())
+            .await
+            .unwrap();
+    }
+
+    /// A normal release over an open shift, pending since `days` ago (negative: in the future).
+    async fn waiting_for(
+        days: i64,
+        cfg: UpdatesCfg,
+    ) -> (tempfile::TempDir, Arc<UpdateController>, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = UpdateController::new(
+            cfg,
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::production(),
+            dir.path().join("prro.toml"),
+        );
+        let pool = attach_migrated(&c, open_shift()).await;
+        c.set_staged(Some(staged(Urgency::Normal)));
+        pending_since_is(&pool, chrono::Utc::now() - chrono::Duration::days(days)).await;
+        (dir, c, pool)
+    }
+
+    /// 3 days: before the threshold the normal release waits for the shift; after it, it
+    /// installs between documents with the shift open — as an urgent one (it still waits for a
+    /// document in flight) — and the journal entry is written ONCE.
+    #[tokio::test]
+    async fn a_normal_release_waiting_three_days_installs_as_an_urgent_one_reported_once() {
+        let (_dir, c, pool) = waiting_for(2, enabled()).await;
+        let (staged, decision) = c.evaluate().await.unwrap().unwrap();
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
+        assert_eq!(staged.release.urgency, Urgency::Normal);
+        assert!(waited_rows(&pool).await.is_empty());
+
+        let (_dir, c, pool) = waiting_for(4, enabled()).await;
+        let (staged, decision) = c.evaluate().await.unwrap().unwrap();
+        assert_eq!(decision, Decision::InstallNow);
+        assert_eq!(
+            staged.release.urgency,
+            Urgency::Urgent,
+            "taken as an urgent one"
+        );
+        assert!(c.install().await.is_ok());
+        assert_eq!(
+            c.take_install_request().unwrap().release.urgency,
+            Urgency::Urgent,
+            "the install decides again as urgent"
+        );
+        // The staged release itself is unchanged (the next check finds it staged as it is).
+        assert_eq!(c.staged().unwrap().release.urgency, Urgency::Normal);
+        let rows = waited_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["version"], "9.0.0");
+        assert_eq!(rows[0]["code"], "V9_0_0");
+        assert_eq!(rows[0]["days"], 4);
+        // Looked at again: reported once.
+        c.evaluate().await.unwrap();
+        assert_eq!(waited_rows(&pool).await.len(), 1);
+
+        // Urgent semantics: still never over a document in flight.
+        c.attach(
+            Arc::new(Fixed(Snapshot {
+                documents_in_flight: 1,
+                ..open_shift()
+            })),
+            pool.clone(),
+        );
+        let (_, decision) = c.evaluate().await.unwrap().unwrap();
+        assert!(
+            matches!(decision, Decision::WaitForQuiet(_)),
+            "{decision:?}"
+        );
+    }
+
+    /// Reported once PER RELEASE: a newer release that takes over a long wait (the wait is of
+    /// an update pending, which a newer release inherits) is reported too — once — and the
+    /// release reported before it is not reported again.
+    #[tokio::test]
+    async fn a_newer_release_inheriting_a_long_wait_is_reported_once_too() {
+        let (_dir, c, pool) = waiting_for(4, enabled()).await;
+        c.evaluate().await.unwrap();
+        assert_eq!(waited_rows(&pool).await.len(), 1);
+
+        let mut newer = staged(Urgency::Normal);
+        newer.release.version = "9.1.0".parse().unwrap();
+        c.set_staged(Some(newer));
+        let (taken, decision) = c.evaluate().await.unwrap().unwrap();
+        assert_eq!(decision, Decision::InstallNow);
+        assert_eq!(
+            taken.release.urgency,
+            Urgency::Urgent,
+            "taken as an urgent one"
+        );
+        let rows = waited_rows(&pool).await;
+        assert_eq!(rows.len(), 2, "the newer release is reported too: {rows:?}");
+        assert_eq!(rows[0]["version"], "9.0.0");
+        assert_eq!(rows[1]["version"], "9.1.0");
+        assert_eq!(rows[1]["code"], "V9_1_0");
+        assert_eq!(rows[1]["days"], 4, "the inherited wait");
+
+        // Looked at again: neither is reported a second time.
+        c.evaluate().await.unwrap();
+        assert_eq!(waited_rows(&pool).await.len(), 2);
+    }
+
+    /// `escalate_after_days = 0`: never.
+    #[tokio::test]
+    async fn escalate_after_zero_days_never_escalates() {
+        let (_dir, c, pool) = waiting_for(
+            30,
+            UpdatesCfg {
+                escalate_after_days: 0,
+                ..enabled()
+            },
+        )
+        .await;
+        let (_, decision) = c.evaluate().await.unwrap().unwrap();
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
+        assert!(waited_rows(&pool).await.is_empty());
+    }
+
+    /// A clock set back: a "first seen" in the future neither makes the release wait forever nor
+    /// install at once — the count starts again now.
+    #[tokio::test]
+    async fn a_clock_set_back_starts_the_count_again() {
+        let (_dir, c, pool) = waiting_for(-5, enabled()).await;
+        let before = chrono::Utc::now();
+        let (_, decision) = c.evaluate().await.unwrap().unwrap();
+        assert!(
+            matches!(decision, Decision::WaitForShiftsToClose(_)),
+            "{decision:?}"
+        );
+        let stored = crate::problems::store::meta_get(&pool, pending::SINCE_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = chrono::DateTime::parse_from_rfc3339(&stored).unwrap();
+        assert!(stored >= before && stored <= chrono::Utc::now(), "{stored}");
+        // Three days on (the count restarted from the corrected clock): it escalates.
+        pending_since_is(&pool, chrono::Utc::now() - chrono::Duration::days(3)).await;
+        let (_, decision) = c.evaluate().await.unwrap().unwrap();
+        assert_eq!(decision, Decision::InstallNow);
+    }
+
+    /// The first time is kept while a release is pending — a newer one inherits the wait — and
+    /// cleared when nothing newer is offered, or a release is installed (confirmed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_is_of_an_update_pending_and_ends_when_one_is_installed() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (_dir, c, pool) = sourced(&server, public).await;
+        assert_eq!(since_in(&pool).await, None);
+        publish_normal(&server, &pkcs8, "0.2.0", b"package two").await;
+        c.check().await.unwrap();
+        let first = since_in(&pool).await.expect("noted when staged");
+        publish_normal(&server, &pkcs8, "0.3.0", b"package three").await;
+        c.check().await.unwrap();
+        assert_eq!(
+            since_in(&pool).await.as_ref(),
+            Some(&first),
+            "a newer release inherits the wait"
+        );
+        publish_normal(&server, &pkcs8, "0.0.1", b"the running one").await;
+        assert!(c.check().await.unwrap().starts_with("up to date"));
+        assert_eq!(since_in(&pool).await, None, "nothing newer: the wait ends");
+
+        // Installed: the new program's confirmation ends it.
+        pending_since_is(&pool, chrono::Utc::now()).await;
+        state::store(
+            &c.layout().state_file(),
+            &state::UpdateState {
+                schema_version: state::STATE_SCHEMA_VERSION,
+                phase: state::Phase::AwaitingConfirmation,
+                from_version: "0.0.1".into(),
+                to_version: "0.2.0".into(),
+                urgency: "normal".into(),
+                package: None,
+                package_sha256: None,
+                issued_at: None,
+                backup_main: None,
+                backup_secure: None,
+                db_path: "m.db".into(),
+                secure_db_path: "s.db".into(),
+                attempts: 1,
+                db_restored: false,
+                last_result: None,
+                updated_at: String::new(),
+                failed_package: None,
+                rollback_retries: None,
+            },
+        )
+        .unwrap();
+        c.set_confirm_pending(true);
+        c.confirm_if_pending(&pool).await.unwrap();
+        assert_eq!(since_in(&pool).await, None, "installed: the wait ends");
+    }
+
+    /// A check that stages a release keeps its signed files beside the package, as fetched —
+    /// the `.sig2` with them: the next start of the program (a new controller over the same
+    /// folders, nothing staged in its memory) verifies them again and asks for the install
+    /// before it serves. Without them every restart would leave the release to the loop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_staged_by_a_check_is_installed_by_the_next_start() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let (dir, c, pool) = sourced(&server, public).await;
+        publish_normal(&server, &pkcs8, "0.2.0", b"package two").await;
+        c.check().await.unwrap();
+        assert_eq!(
+            c.staged().map(|s| s.release.version.to_string()).as_deref(),
+            Some("0.2.0")
+        );
+        let (_, _, second) = super::super::staged_release::load(
+            &super::super::staged_release::dir_in(&c.layout().staging_dir),
+        )
+        .expect("the signed files are kept");
+        assert!(!second.is_empty(), "the second signature file is kept too");
+
+        let next = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                ..UpdatesCfg::default()
+            },
+            c.layout().clone(),
+            rooted(public),
+            dir.path().join("prro.toml"),
+        );
+        next.allow_install_at_start(true);
+        assert!(
+            next.install_at_start(&pool).await,
+            "{:?}",
+            next.status().last_result
+        );
+        assert_eq!(
+            next.take_install_request()
+                .map(|s| s.release.version.to_string())
+                .as_deref(),
+            Some("0.2.0")
+        );
+    }
+
+    async fn since_in(pool: &sqlx::SqlitePool) -> Option<String> {
+        crate::problems::store::meta_get(pool, pending::SINCE_KEY)
+            .await
+            .unwrap()
     }
 }

@@ -362,6 +362,11 @@ pub struct StatusResponse {
     /// (`services::register_health::attention`); EMPTY when it does not. Working offline
     /// is not a reason. A monitoring script needs only `attention != []`. Additive.
     pub attention: Vec<String>,
+    /// A restart of the gateway that is waiting for its moment (a new version of the program
+    /// downloaded and waiting to be installed), as the serving process publishes it through the
+    /// listener front ([`super::fronts::StatusNotes`]); `null` when none waits (and on a listener
+    /// served without a front). Additive, read-only.
+    pub pending_restart: Option<PendingRestart>,
     /// How many DETACHED shifts the register holds — shifts closed offline whose Z the tax
     /// service has not received yet, after which the next shift was opened (design "a new shift
     /// during a long outage"; `shifts::detached_for_fn`). Additive, and the ONE exception to the
@@ -374,6 +379,21 @@ pub struct StatusResponse {
 /// `skip_serializing_if` of [`StatusResponse::detached_shifts`].
 fn is_zero(n: &i64) -> bool {
     *n == 0
+}
+
+/// A restart that waits for its moment ([`StatusResponse::pending_restart`]). General: what
+/// the restart is for is the publisher's word (`reason`), the core gives only the place.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRestart {
+    /// What the restart is for: `update` — a new version of the program.
+    pub reason: String,
+    /// The version that waits, when the restart brings one.
+    pub version: Option<String>,
+    /// Since when it waits (RFC 3339, UTC).
+    pub since: String,
+    /// What it waits for: `shift_open` (a shift is open on a register), `document_in_progress`
+    /// (a document is on its way), `operator` (it is installed only on the operator's request).
+    pub waits_for: String,
 }
 
 /// The active offline session indicator on [`StatusResponse`].  Read-only

@@ -511,6 +511,86 @@ async fn a3_each_condition_of_the_interrupt_refuses_by_its_name() {
     );
 }
 
+/// Whether the tax service reports the register online (`statusRro`).
+async fn online_there(g: &Gateway) -> bool {
+    use prro::transports::dps::channel::DpsChannel;
+    g.tax
+        .status_rro(&fn_sign())
+        .await
+        .expect("statusRro")
+        .online
+}
+
+/// A4. The tax service answers `statusRro` as the real one does (live experiment E19): the
+/// register is not online there from the session's BEGIN until its END. The drain sends the
+/// BEGIN, the tax service takes it, the link drops before its `lastChk`: interrupted — `OFFLINE`,
+/// the session `OPEN`, the BEGIN `SENT` — and the register sells on. The link back, the
+/// supervisor's OWN ticks finish: the probe reads "not online" as its own session held there and
+/// moves the register, the drain delivers the rest and the END; `ONLINE`, the session `CLOSED`,
+/// nothing registered twice. (Before: `dps_reports_offline` on every tick, for ever.)
+#[tokio::test]
+async fn a4_the_tax_service_says_not_online_while_it_holds_the_session_and_the_probe_returns() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.status_tells_the_session();
+    backlog_of_three(&g, 10).await;
+    assert!(online_there(&g).await, "no session there yet");
+
+    // The drain: the BEGIN taken, its `lastChk` cannot be asked.
+    g.tax.last_chk_down(true);
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.accepted().len(), 2, "the online open and the BEGIN");
+    assert_eq!(begin(pool).await.0, "SENT");
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    assert_eq!(session_states(pool).await, vec!["OPEN"]);
+    let interrupted = audit_rows(pool, INTERRUPTED).await;
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    assert_eq!(interrupted[0].1["cause"], "lastchk_unreachable");
+    assert!(interrupted[0].1["held_document_id"].is_null());
+    issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+    clean(pool).await;
+
+    // The link is back; the drain's back-off passes; the supervisor's own ticks.
+    g.tax.last_chk_down(false);
+    assert!(!online_there(&g).await, "it holds the session: not online");
+    g.app
+        .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(60))
+        .await;
+    supervisor_probe(&g).await;
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "the session held there is the register's own"
+    );
+    let last = audit_rows(pool, "RETURN_ONLINE_PROBE_SUCCESS")
+        .await
+        .pop()
+        .expect("the success row")
+        .1;
+    assert_eq!(last["dps_online"], false, "{last}");
+    assert_eq!(
+        last["own_session_held_by_tax_service"], interrupted[0].1["offline_session_id"],
+        "{last}"
+    );
+    clean(pool).await;
+    supervisor_drain(&g).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    assert_eq!(begin(pool).await.0, "ACK");
+    let mut order = vec![begin(pool).await.1];
+    for i in 1..=4 {
+        let idem = format!("offline-sell-{i}");
+        assert_eq!(doc_state(pool, &idem).await, "ACK", "{idem}");
+        order.push(offline_number(pool, &idem).await);
+    }
+    let accepted = g.tax.accepted();
+    assert_eq!(accepted[1..=5].to_vec(), order, "delivered in order");
+    assert_eq!(accepted.len(), 7, "the online open, five offline, the END");
+    assert!(online_there(&g).await, "the END taken: online there");
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
 // ─── Part B — a resting hold ──────────────────────────────────────────────────────────────
 
 /// B1. The drain's send of the second sale is lost on its way (NOT taken) and the register stops

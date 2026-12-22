@@ -149,15 +149,24 @@ where
     // borrow ends at the scope close (before the COMMIT/ROLLBACK
     // statements below) — same lifetime hygiene as the W2 inner-block
     // shape it replaces.
-    let result = IN_WITH_IMMEDIATE
-        .scope((), async {
+    //
+    // `ledger_signal::marking` gives the body its own flag: a shift transition to `CLOSED`
+    // inside it raises the flag, and "the ledger became quiet" is pulsed below — only once the
+    // COMMIT succeeded, outside the transaction (a rolled-back body pulses nothing).
+    let (result, shift_closed) =
+        crate::db::ledger_signal::marking(IN_WITH_IMMEDIATE.scope((), async {
             let mut wt = WriteTxConn::new(&mut conn);
             f(&mut wt).await
-        })
+        }))
         .await;
     match result {
         Ok(r) => match sqlx::query("COMMIT").execute(&mut *conn).await {
-            Ok(_) => Ok(r),
+            Ok(_) => {
+                if shift_closed {
+                    crate::db::ledger_signal::pulse();
+                }
+                Ok(r)
+            }
             Err(commit_err) => {
                 // COMMIT can fail (e.g. deferred FK / disk error).  Without
                 // an explicit ROLLBACK the connection would return to the

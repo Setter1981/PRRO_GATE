@@ -285,10 +285,10 @@ pub async fn peek_fiscal_number_by_request_id(
 }
 
 /// Is a request already recorded under `(fiscal_number, idempotency_key)`, in any state?
-/// Read-only, no lease. The ingress's excise guard (`runtime::ingress::convert`, operator
-/// decision 2026-12-16) stands aside for such a request: it was judged when it was first
-/// converted, and [`insert`] answers its retry (replay / conflict) — a setting changed since must
-/// not turn the retry of an issued receipt into a refusal.
+/// Read-only, no lease. The ingress's guards that read state which changes (the drawer, the
+/// shift, the settings) stand aside for such a request — one rule,
+/// `runtime::ingress::convert::refuse_unless_recorded`: it was judged when it was first converted,
+/// and [`insert`] answers its retry (replay / conflict).
 pub async fn is_recorded(
     pool: &SqlitePool,
     fiscal_number: &str,

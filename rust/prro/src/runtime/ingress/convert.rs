@@ -202,7 +202,7 @@ pub enum ConvertError {
         stamps: usize,
     },
 
-    /// The register's excise-sale settings or its inbox could not be read for the excise check.
+    /// The register's excise-sale settings could not be read for the excise check.
     #[error("excise check read failed: {0}")]
     ExciseCheckRead(String),
 
@@ -1195,6 +1195,36 @@ fn spread_receipt_adjustment(
     Ok(())
 }
 
+/// THE rule of every guard here whose verdict depends on state that changes — the drawer, the
+/// shift, the register's settings: it judges a NEW request only. `refusal` is what the guard
+/// found; it stands (`Err`) unless a request is already recorded in the inbox under this key.
+/// Such a request was judged when it was first converted, so the guard stands aside (`Ok`) and
+/// the inbox answers: the recorded request's own answer, or a conflict when the payload differs.
+/// Otherwise a point of sale that lost the answer to an issued document would be told it was
+/// refused, because the drawer or a setting has changed since (frozen invariant 4).
+///
+/// Asked only when a guard refuses — an accepted request costs no extra read. A pool read
+/// outside any write transaction. A guard on the request's own content does not go through
+/// here: the same body gets the same verdict.
+///
+/// The lookup and [`ingress_inbox::insert`] are two steps: a row the write path releases between
+/// them (its request refused with nothing minted) leaves the retry recorded as a new request
+/// this guard did not judge.
+async fn refuse_unless_recorded(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    refusal: ConvertError,
+) -> Result<(), ConvertError> {
+    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
+        .await
+        .map_err(ConvertError::LedgerRead)?
+    {
+        return Ok(());
+    }
+    Err(refusal)
+}
+
 /// The letters of the tax groups no receipt may use.  `ДБ` — excise 7.5% with no VAT —
 /// by operator ruling 2026-12-07.  Compared as stored in the register's tax table.
 const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
@@ -1203,11 +1233,12 @@ const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
 /// ([`FORBIDDEN_TAX_LETTERS`]).  The group is looked up in the register's own tax table
 /// by the number the line carries, so a register that keeps `ДБ` under another number is
 /// covered and a number that means something else there is not.  A group the table does
-/// not know is not this guard's business (the signer reports it).  Pool reads only, before
-/// anything is minted.
+/// not know is not this guard's business (the signer reports it).  A request already recorded
+/// is not judged again ([`refuse_unless_recorded`]).  Pool reads only, before anything is minted.
 async fn refuse_forbidden_tax_groups(
     cmd: &CanonicalCommand,
     fiscal_number: &str,
+    main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
     let mut letters: BTreeMap<u8, Option<String>> = BTreeMap::new();
@@ -1224,11 +1255,12 @@ async fn refuse_forbidden_tax_groups(
             }
             if let Some(Some(letter)) = letters.get(&tax_group) {
                 if FORBIDDEN_TAX_LETTERS.contains(&letter.trim()) {
-                    return Err(ConvertError::TaxGroupNotAllowed {
+                    let refusal = ConvertError::TaxGroupNotAllowed {
                         item_name: line.name.clone(),
                         tax_group,
                         letter: letter.trim().to_string(),
-                    });
+                    };
+                    return refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await;
                 }
             }
         }
@@ -1265,27 +1297,20 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// 3. the excise stamps of every line that carries any, whatever its group
 ///    ([`excise_stamp_refusal`], under the register's "sale by whole bottles only" setting).
 ///
-/// A request already recorded in the inbox under its key is not judged again: it was judged when
-/// it was first converted, and the inbox answers its retry — the retry of an issued receipt must
-/// not become a refusal because a setting was switched since. Pool reads only, before anything is
-/// minted, outside any write transaction.
+/// A request already recorded in the inbox under its key is not judged again
+/// ([`refuse_unless_recorded`]): the retry of an issued receipt must not become a refusal because
+/// a setting was switched since. Pool reads only, before anything is minted, outside any write
+/// transaction.
 async fn refuse_excise(
     cmd: &CanonicalCommand,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
-    let Some(refused) = excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? else {
-        return Ok(());
-    };
-    // Already recorded: the inbox answers it (replay / conflict) — not judged again.
-    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
-        .await
-        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?
-    {
-        return Ok(());
+    match excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? {
+        Some(refusal) => refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await,
+        None => Ok(()),
     }
-    Err(refused)
 }
 
 /// The refusal [`refuse_excise`] gives a receipt, before the inbox is asked about it.
@@ -1700,7 +1725,9 @@ const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
 
 async fn convert_payment(
     p: &CanonicalPayment,
+    cmd: &CanonicalCommand,
     fiscal_number: &str,
+    main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) -> Result<CheckPaymentOut, ConvertError> {
     if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
@@ -1717,10 +1744,11 @@ async fn convert_payment(
             pay_index,
         })?;
     if !row.is_active {
-        return Err(ConvertError::InactivePaymentMethod {
+        let refusal = ConvertError::InactivePaymentMethod {
             fiscal_number: fiscal_number.to_string(),
             pay_index,
-        });
+        };
+        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
     }
     if let Some(kind_is_cash) = must_be_cash {
         if row.iscash != kind_is_cash {
@@ -1762,10 +1790,12 @@ async fn convert_payment(
     // with no place in a fiscal document — not carried, as on the EPZ path.
     if let Some(slip) = &p.acquirer_slip {
         if kind_is_cash {
-            return Err(ConvertError::AcquirerSlipOnCashPayment {
+            // The form's class is a setting (forms from 5 on can change theirs).
+            let refusal = ConvertError::AcquirerSlipOnCashPayment {
                 fiscal_number: fiscal_number.to_string(),
                 pay_index,
-            });
+            };
+            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
         }
         if i64::from(slip.payment_form_index) != pay_index {
             return Err(ConvertError::AcquirerSlipFormMismatch {
@@ -1859,7 +1889,7 @@ pub async fn convert_to_signer_payload(
             // Return is carried by `command_type` (→ `WireArtifactKind`),
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
-            refuse_forbidden_tax_groups(cmd, fiscal_number, secure_pool).await?;
+            refuse_forbidden_tax_groups(cmd, fiscal_number, main_pool, secure_pool).await?;
             refuse_excise(cmd, fiscal_number, main_pool, secure_pool).await?;
             let items = cmd
                 .payload
@@ -1869,7 +1899,8 @@ pub async fn convert_to_signer_payload(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut payments = Vec::with_capacity(cmd.payload.payments.len());
             for p in &cmd.payload.payments {
-                payments.push(convert_payment(p, fiscal_number, secure_pool).await?);
+                payments
+                    .push(convert_payment(p, cmd, fiscal_number, main_pool, secure_pool).await?);
             }
 
             // ── L5 G2 — ZeroPriceLine (a good with item_sum_kop == 0) ──────────
@@ -2015,10 +2046,12 @@ pub async fn convert_to_signer_payload(
                         })?;
                 }
                 if cash_kop > CASH_CAP_KOP {
-                    return Err(ConvertError::CashCapExceeded {
+                    // Which legs are cash is a setting (the forms' class).
+                    let refusal = ConvertError::CashCapExceeded {
                         cash_kop,
                         cap_kop: CASH_CAP_KOP,
-                    });
+                    };
+                    refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                 }
             }
 
@@ -2036,7 +2069,8 @@ pub async fn convert_to_signer_payload(
                 }
             }
             if let Some(refusal) = change_refusal {
-                return Err(refusal);
+                // Which legs are cash is a setting (the forms' class).
+                refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
             }
 
             // ── RETURN — pays back exactly what is returned ───────────────────
@@ -2074,10 +2108,11 @@ pub async fn convert_to_signer_payload(
                             .await
                             .map_err(ConvertError::LedgerRead)?;
                     if cash_on_hand_kop < return_cash_kop {
-                        return Err(ConvertError::CashInsufficient {
+                        let refusal = ConvertError::CashInsufficient {
                             cash_on_hand_kop,
                             return_cash_kop,
-                        });
+                        };
+                        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                     }
                 }
             }
@@ -2123,10 +2158,11 @@ pub async fn convert_to_signer_payload(
                         .await
                         .map_err(ConvertError::LedgerRead)?;
                 if cash_on_hand_kop < amount_kop {
-                    return Err(ConvertError::CashInsufficient {
+                    let refusal = ConvertError::CashInsufficient {
                         cash_on_hand_kop,
                         return_cash_kop: amount_kop,
-                    });
+                    };
+                    refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                 }
             }
 
@@ -2180,10 +2216,11 @@ pub async fn convert_to_signer_payload(
                         .await
                         .map_err(ConvertError::LedgerRead)?;
                 if cash_on_hand_kop < sum_kop {
-                    return Err(ConvertError::CashInsufficient {
+                    let refusal = ConvertError::CashInsufficient {
                         cash_on_hand_kop,
                         return_cash_kop: sum_kop,
-                    });
+                    };
+                    refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                 }
             }
 
