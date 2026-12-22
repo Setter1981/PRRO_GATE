@@ -650,6 +650,57 @@ pub async fn gateway(seam: Seam) -> Gateway {
     }
 }
 
+impl Gateway {
+    /// The service stops and starts over the same database (every handle on the first process'
+    /// `App` dropped, its process lock with them); the start reconciles the register against the
+    /// same tax service, with the register's keys.
+    pub async fn restart(self) -> Gateway {
+        let Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        } = self;
+        app.db().close().await;
+        app.db_secure().close().await;
+        drop(wp);
+        drop(registry);
+        drop(app);
+        let app = App::boot(cfg.clone()).await.expect("the second start");
+        let ctx = signing_ctx_for(CASHIER_A);
+        let sign = fn_sign();
+        app.reconcile_pending_with(
+            prro::services::reconciliation::ReconciliationRuntime::single_fn(RuntimeView {
+                dps: &*tax,
+                signing_ctx: &ctx,
+                fn_sign: &sign,
+            }),
+        )
+        .await
+        .expect("the start reconciles");
+        let dps: Arc<dyn DpsChannel> = tax.clone();
+        let registry = Arc::new(
+            BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+                .await
+                .expect("build_from_db"),
+        );
+        let wp: Arc<dyn WritePathEntry> =
+            Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
+        Gateway {
+            app,
+            wp,
+            tax,
+            registry,
+            cfg,
+            config_path,
+            _dir,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Answer {
     pub status: u16,
