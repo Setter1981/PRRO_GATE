@@ -28,8 +28,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::heartbeat::{counter, kind, Detail, Heartbeat, DEFAULT_DETAIL, TRANSLATION_GAP_CODES};
+use crate::server::is_server;
 use crate::spool::{self, SpoolCall, SpoolError};
-use crate::translate::{add_in_equivalent, translate, Config, Outcome, Session, Step};
+use crate::translate::{
+    label, translate, webcheck_call, AwaitedNumber, Config, Outcome, ServerEntrance, Session, Step,
+};
 
 /// What the gateway answered to one POST.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +155,10 @@ pub struct State {
     /// Process id → gateway fiscal number still waiting for WebCheck's.
     #[serde(default)]
     pub awaiting_check_id: BTreeMap<u32, String>,
+    /// The same for the server entrance, by WebCheck register (see `translate::Session`). Not in
+    /// a state file written before that entrance was mirrored.
+    #[serde(default)]
+    pub awaiting_by_register: BTreeMap<String, AwaitedNumber>,
 }
 
 /// Why a run stopped before the end of the spool.
@@ -299,6 +306,7 @@ impl<G: Gateway> Runner<'_, G> {
             cashier_by_fn: state.cashier_by_fn.clone(),
             fiscal_ids: state.fiscal_ids.clone(),
             awaiting_check_id: state.awaiting_check_id.clone(),
+            awaiting_by_register: state.awaiting_by_register.clone(),
         };
         let mut counts = Counts::default();
         // How far behind the tee: only worth the extra read when someone is told.
@@ -375,6 +383,9 @@ impl<G: Gateway> Runner<'_, G> {
                 state
                     .awaiting_check_id
                     .clone_from(&session.awaiting_check_id);
+                state
+                    .awaiting_by_register
+                    .clone_from(&session.awaiting_by_register);
                 save_state(self.state_path, &state).map_err(|e| {
                     self.beat(|h| h.add(counter::STATE_WRITES_FAILED, 1));
                     self.stop(kind::STATE_WRITE_FAILED, e)
@@ -407,13 +418,25 @@ impl<G: Gateway> Runner<'_, G> {
                 h.keep_out(call_words(call));
             }
         });
-        let verb = add_in_equivalent(call)
-            .map_or_else(|| call.verb.clone(), |e| format!("{} (add-in)", e.verb));
+        let verb = label(call);
         let mut record = json!({"ts": call.ts, "pid": call.pid, "n": call.n, "verb": verb});
-        match translate(call, self.config, session) {
+        let server = is_server(call);
+        if server {
+            record["entrance"] = json!("server");
+        }
+        let mut outcome = translate(call, self.config, session);
+        if server && self.config.server_entrance == ServerEntrance::Show {
+            outcome = shown(outcome, &mut record);
+        }
+        match outcome {
             Outcome::Ignored => {
                 counts.ignored += 1;
-                self.beat(|h| h.add(counter::IGNORED, 1));
+                self.beat(|h| {
+                    h.add(counter::IGNORED, 1);
+                    if server {
+                        h.add(counter::SERVER_CALLS, 1);
+                    }
+                });
                 return Ok(true);
             }
             Outcome::NotMirrored { code, detail } => {
@@ -425,6 +448,10 @@ impl<G: Gateway> Runner<'_, G> {
                         code_name(Some(code)),
                         counter::BY_CODE_KEPT,
                     );
+                    if server {
+                        h.add(counter::SERVER_CALLS, 1);
+                        h.add(counter::SERVER_NOT_MIRRORED, 1);
+                    }
                     if call.accepted() && TRANSLATION_GAP_CODES.contains(&code) {
                         h.error(
                             kind::TRANSLATION_GAP,
@@ -494,6 +521,9 @@ impl<G: Gateway> Runner<'_, G> {
                         },
                         1,
                     );
+                    if server {
+                        h.add(counter::SERVER_CALLS, 1);
+                    }
                     if result == "diverged" {
                         report_divergence(h, call, &verb, &sent, &steps);
                     }
@@ -659,6 +689,47 @@ impl<G: Gateway> Runner<'_, G> {
     }
 }
 
+/// `--server-entrance show`: a call that would be sent becomes one that is not, and `record` says
+/// which commands would have gone, under which keys, for which of the gateway's registers — not
+/// their payload (the receipt), as in [`step_record`]. Any other outcome is as it was.
+fn shown(outcome: Outcome, record: &mut Value) -> Outcome {
+    let Outcome::Mirror { steps, notes } = outcome else {
+        return outcome;
+    };
+    let command = |kind: &Value, key: &Value, register: &Value| json!({"command_type": kind, "idempotency_key": key, "fiscal_number": register});
+    let mut would_send = Vec::new();
+    for step in &steps {
+        match step {
+            Step::Post(post) => would_send.push(command(
+                &post["command_type"],
+                &post["idempotency_key"],
+                &post["fiscal_number"],
+            )),
+            // As `take_all_cash_out` sends them (the second only if the drawer holds cash).
+            Step::ServiceOutAllCash {
+                fiscal_number,
+                idempotency_key,
+                ..
+            } => {
+                let register = json!(fiscal_number);
+                let asked = json!(format!("{idempotency_key}:x"));
+                would_send.push(command(&json!("X_REPORT"), &asked, &register));
+                would_send.push(command(
+                    &json!("SERVICE_OUT"),
+                    &json!(idempotency_key),
+                    &register,
+                ));
+            }
+        }
+    }
+    record["would_send"] = json!(would_send);
+    record["notes"] = json!(notes);
+    Outcome::NotMirrored {
+        code: "SERVER_SHOW_ONLY",
+        detail: "--server-entrance show: nothing was sent".to_owned(),
+    }
+}
+
 /// What goes to the journal about one POST: which command, and what the gateway said. The
 /// command's payload (the receipt) is NOT copied.
 fn step_record(command: &Value, reply: &Reply) -> Value {
@@ -716,7 +787,7 @@ fn report_divergence(h: &Heartbeat, call: &SpoolCall, verb: &str, sent: &[Value]
         code_name(code),
         counter::BY_CODE_KEPT,
     );
-    let webcheck_verb = verb.strip_suffix(" (add-in)").unwrap_or(verb);
+    let webcheck_verb = webcheck_call(verb);
     let verb_name = if !webcheck_verb.is_empty()
         && webcheck_verb.len() <= 32
         && webcheck_verb.bytes().all(|b| b.is_ascii_alphabetic())

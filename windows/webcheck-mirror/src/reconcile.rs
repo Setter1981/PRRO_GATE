@@ -21,6 +21,12 @@
 //! cash handed out against a card. VAT and excise are in no recorded call: those lines say
 //! "немає в записі" and are not compared — the mirror never computes a tax WebCheck computed.
 //!
+//! **Through WebCheck's server variant** (`server`) the reply is kept per REGISTER, not per
+//! process, until the register's next operation: the Z is what the same process reads for that
+//! register next (`Server.StatusBarXML`, or the add-in's `GetDataKKT`). Several 1C processes may
+//! work one register there, so a shift's receipts are summed over all of them; how many there
+//! were is said beside the comparison.
+//!
 //! **The gateway's side comes over its read-only HTTP.** The mirror's journal names the
 //! gateway's Z of each recorded `ReportZ` (the `fiscal_id` of its `Z_REPORT` step); the reprint
 //! route `GET /v1/print/<fn>?number=<it>` answers with `z_report`: that Z's own XML (the same
@@ -37,6 +43,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::decimal;
+use crate::server::{self, Read};
 use crate::spool::{self, SpoolCall, SpoolError};
 use crate::translate::{add_in_equivalent, attr, clean_xml, elements, tax_group, ADD_IN_CALL};
 
@@ -279,6 +286,11 @@ const VIA_ADD_IN: &str =
 const NOT_A_REPORT: &str = "відповідь StatusBarXML після ReportZ — не Z-звіт цієї каси";
 const REPORT_BETWEEN: &str =
     "між ReportZ і StatusBarXML був ще один звіт, і WebCheck віддав 1С його замість Z";
+/// The server variant's add-in: its `GetDataKKT` is what hands the register's kept reply out.
+const NO_REPLY_READ: &str =
+    "після закриття зміни 1С не запитала GetDataKKT, а драйвер WebCheck (сервер) віддає Z-звіт лише в ньому";
+const REPLY_REPLACED: &str =
+    "після ReportZ каса виконала ще одну операцію до запиту стану, і WebCheck (сервер) зберіг відповідь на неї замість Z";
 
 /// WebCheck's Z of a closed shift, as the recording holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,14 +305,17 @@ impl WebcheckZ {
     /// Not in the recording only because 1C has not asked its status read after the Z (yet):
     /// the one case a later look at a growing recording may change.
     pub fn awaits_status_read(&self) -> bool {
-        *self == Self::NotRecorded(NO_STATUS_READ)
+        matches!(self, Self::NotRecorded(why) if [NO_STATUS_READ, NO_REPLY_READ].contains(why))
     }
 }
 
 /// A short code for why WebCheck's Z is not in the recording (a [`WebcheckZ::NotRecorded`]
-/// reason): `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`.
+/// reason): `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`; of the server
+/// variant also `NO_REPLY_READ`, `REPLY_REPLACED`.
 pub fn not_recorded_code(why: &str) -> &'static str {
     match why {
+        NO_REPLY_READ => "NO_REPLY_READ",
+        REPLY_REPLACED => "REPLY_REPLACED",
         NO_STATUS_READ => "NO_STATUS_READ",
         VIA_ADD_IN => "VIA_ADD_IN",
         NOT_A_REPORT => "NOT_A_REPORT",
@@ -351,8 +366,55 @@ pub struct WebcheckShift {
     pub opened_by: Option<u32>,
     /// The accepted `ReportZ`; `None` while the shift is open.
     pub closed: Option<ZCall>,
-    /// The register's accepted money calls between the open and the Z, with their process.
-    pub movements: Vec<(u32, Movement)>,
+    /// The register's accepted money calls between the open and the Z.
+    pub movements: Vec<Moved>,
+    /// A call of the shift came through WebCheck's server variant.
+    pub server: bool,
+    /// The processes the register's accepted calls of the shift came from.
+    pub processes: BTreeSet<u32>,
+}
+
+impl WebcheckShift {
+    fn new(opened_at: Option<String>, opened_by: Option<u32>) -> Self {
+        Self {
+            opened_at,
+            opened_by,
+            closed: None,
+            movements: Vec::new(),
+            server: false,
+            processes: BTreeSet::new(),
+        }
+    }
+
+    /// An accepted call of the shift.
+    fn seen(&mut self, pid: u32, way: WayIn) {
+        self.processes.insert(pid);
+        self.server |= way.is_server();
+    }
+}
+
+/// A money call of a shift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub pid: u32,
+    /// Through WebCheck's server variant.
+    pub server: bool,
+    pub movement: Movement,
+}
+
+/// How a call reached WebCheck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WayIn {
+    Com,
+    AddIn,
+    Server,
+    ServerAddIn,
+}
+
+impl WayIn {
+    fn is_server(self) -> bool {
+        matches!(self, Self::Server | Self::ServerAddIn)
+    }
 }
 
 /// What a 1C process's next `StatusBarXML` answer will be.
@@ -368,6 +430,10 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
     let mut shifts: Vec<WebcheckShift> = Vec::new();
     let mut open: Option<usize> = None;
     let mut pending: BTreeMap<u32, Pending> = BTreeMap::new();
+    // The server variant keeps its replies per register: the shift whose Z is the reply this
+    // register keeps now, and the process that made it (another one's read may be of a reply of
+    // its own).
+    let mut kept_z: Option<(usize, u32)> = None;
     for file in files {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         for (index, raw) in text.lines().enumerate() {
@@ -391,14 +457,44 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
                 }
                 continue;
             }
-            let via_add_in = call.verb == ADD_IN_CALL;
-            let call = if via_add_in {
-                match add_in_equivalent(&call) {
-                    Some(equivalent) => equivalent,
-                    None => continue,
+            if let Some(reply) = server::kept_reply(&call) {
+                if let Some((at, pid)) = kept_z {
+                    if reply.register == webcheck_fn && call.pid == pid {
+                        kept_z = None;
+                        if let Some(closed) = shifts[at].closed.as_mut() {
+                            closed.z = z_answer(Some(&reply.text), webcheck_fn);
+                        }
+                    }
                 }
-            } else {
-                call
+                continue;
+            }
+            // The call as the first entrance's, how it came, and — through the server variant —
+            // the register it names and why its document cannot be read, if it cannot.
+            let (call, way, register, problem) = match server::read(&call) {
+                Read::Other | Read::Unknown(_) => continue,
+                Read::Fiscal(restated) => {
+                    let register = restated.register();
+                    if register.as_deref() == Some(webcheck_fn) {
+                        // Refused or not, its reply is what the register keeps now.
+                        if let Some((at, _)) = kept_z.take() {
+                            if let Some(closed) = shifts[at].closed.as_mut() {
+                                closed.z = WebcheckZ::NotRecorded(REPLY_REPLACED);
+                            }
+                        }
+                    }
+                    let way = if restated.add_in {
+                        WayIn::ServerAddIn
+                    } else {
+                        WayIn::Server
+                    };
+                    let restated = *restated;
+                    (restated.call, way, register, restated.problem)
+                }
+                Read::NotServer if call.verb == ADD_IN_CALL => match add_in_equivalent(&call) {
+                    Some(equivalent) => (equivalent, WayIn::AddIn, None, None),
+                    None => continue,
+                },
+                Read::NotServer => (call, WayIn::Com, None, None),
             };
             let verb = call.verb.as_str();
             let money = matches!(verb, "FiscalReceipt" | "CashInOut" | "EPZtoCash");
@@ -406,8 +502,9 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
             if !(money || matches!(verb, "OpenShift" | "ReportZ" | "ReportX")) || !call.accepted() {
                 continue;
             }
-            if call_register(&call).as_deref() != Some(webcheck_fn) {
-                if matches!(verb, "ReportZ" | "ReportX") {
+            let register = register.or_else(|| call_register(&call));
+            if register.as_deref() != Some(webcheck_fn) {
+                if !way.is_server() && matches!(verb, "ReportZ" | "ReportX") {
                     // Another register's report in the same WebCheck replaces a pending one.
                     report_made(&mut pending, &mut shifts, call.pid);
                 }
@@ -420,37 +517,32 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
                         // the recording does not have — there is nothing to compare it by.
                         shifts.pop();
                     }
-                    shifts.push(WebcheckShift {
-                        opened_at: Some(call.ts.clone()),
-                        opened_by: Some(call.pid),
-                        closed: None,
-                        movements: Vec::new(),
-                    });
+                    let mut shift = WebcheckShift::new(Some(call.ts.clone()), Some(call.pid));
+                    shift.seen(call.pid, way);
+                    shifts.push(shift);
                     open = Some(shifts.len() - 1);
                 }
                 "ReportZ" => {
-                    report_made(&mut pending, &mut shifts, call.pid);
+                    if !way.is_server() {
+                        report_made(&mut pending, &mut shifts, call.pid);
+                    }
                     let at = open.take().unwrap_or_else(|| {
-                        shifts.push(WebcheckShift {
-                            opened_at: None,
-                            opened_by: None,
-                            closed: None,
-                            movements: Vec::new(),
-                        });
+                        shifts.push(WebcheckShift::new(None, None));
                         shifts.len() - 1
                     });
+                    shifts[at].seen(call.pid, way);
                     shifts[at].closed = Some(ZCall {
                         ts: call.ts.clone(),
                         pid: call.pid,
                         n: call.n,
-                        z: WebcheckZ::NotRecorded(if via_add_in {
-                            VIA_ADD_IN
-                        } else {
-                            NO_STATUS_READ
+                        z: WebcheckZ::NotRecorded(match way {
+                            WayIn::Com | WayIn::Server => NO_STATUS_READ,
+                            WayIn::AddIn => VIA_ADD_IN,
+                            WayIn::ServerAddIn => NO_REPLY_READ,
                         }),
                         cash_out_all: parameters_of(&call, "shiftcashinout").as_deref()
                             == Some("1"),
-                        z_number: if via_add_in {
+                        z_number: if way == WayIn::AddIn {
                             call.out
                                 .as_ref()
                                 .and_then(|out| out.get(3)?.as_deref()?.trim().parse().ok())
@@ -458,14 +550,35 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
                             None
                         },
                     });
-                    if !via_add_in {
-                        pending.insert(call.pid, Pending::Z(at));
+                    match way {
+                        WayIn::Com => {
+                            pending.insert(call.pid, Pending::Z(at));
+                        }
+                        WayIn::AddIn => {}
+                        WayIn::Server | WayIn::ServerAddIn => kept_z = Some((at, call.pid)),
                     }
                 }
-                "ReportX" => report_made(&mut pending, &mut shifts, call.pid),
+                "ReportX" => {
+                    if !way.is_server() {
+                        report_made(&mut pending, &mut shifts, call.pid);
+                    }
+                    if let Some(at) = open {
+                        shifts[at].seen(call.pid, way);
+                    }
+                }
                 _ => {
-                    if let (Some(at), Some(movement)) = (open, movement_of(&call)) {
-                        shifts[at].movements.push((call.pid, movement));
+                    let Some(at) = open else { continue };
+                    shifts[at].seen(call.pid, way);
+                    let movement = match problem {
+                        Some((code, _)) => Some(Movement::Unreadable(code)),
+                        None => movement_of(&call),
+                    };
+                    if let Some(movement) = movement {
+                        shifts[at].movements.push(Moved {
+                            pid: call.pid,
+                            server: way.is_server(),
+                            movement,
+                        });
                     }
                 }
             }
@@ -683,9 +796,10 @@ fn default_form_name(id: u32) -> Option<&'static str> {
 }
 
 /// WebCheck's side summed from the shift's recorded calls (see the module doc): the calls of
-/// the process that opened or closed the shift. Returns the figures and how many of the
-/// register's calls in the shift came from another process and were left out; `Err(code)` when
-/// a call that moved money cannot be read.
+/// the process that opened or closed the shift, and every call through the server variant,
+/// whatever its process. Returns the figures and how many of the register's calls in the shift
+/// came from another process and were left out; `Err(code)` when a call that moved money cannot
+/// be read.
 pub fn receipts_sum(shift: &WebcheckShift, z: &ZCall) -> Result<(ZFigures, usize), &'static str> {
     let mut figures = ZFigures {
         source: Source::Receipts,
@@ -693,12 +807,14 @@ pub fn receipts_sum(shift: &WebcheckShift, z: &ZCall) -> Result<(ZFigures, usize
         ..ZFigures::default()
     };
     let mut left_out = 0;
-    for (pid, movement) in &shift.movements {
-        if shift.opened_by != Some(*pid) && z.pid != *pid {
+    for moved in &shift.movements {
+        // Several 1C processes work one register through the server variant: there the register
+        // alone says whose shift a call is.
+        if !moved.server && shift.opened_by != Some(moved.pid) && z.pid != moved.pid {
             left_out += 1;
             continue;
         }
-        match movement {
+        match &moved.movement {
             Movement::Receipt {
                 returned,
                 lines,
@@ -1466,6 +1582,12 @@ pub fn reconcile(
                 push_line(&mut out, &format!("  Чому: {why}"));
             }
         }
+        if let Some(processes) = check.server_processes {
+            push_line(
+                &mut out,
+                &format!("  Через серверний варіант WebCheck; процесів 1С у зміні: {processes}"),
+            );
+        }
         if check.left_out > 0 {
             push_line(
                 &mut out,
@@ -1505,6 +1627,9 @@ pub struct ShiftCheck {
     pub summed_because: Option<&'static str>,
     /// Calls of the register from another 1C process, left out of the sum.
     pub left_out: usize,
+    /// For a shift with calls through WebCheck's server variant: how many processes the
+    /// register's calls of the shift came from.
+    pub server_processes: Option<usize>,
     pub outcome: Result<Comparison, NotCompared>,
 }
 
@@ -1526,6 +1651,7 @@ pub fn check_shift(
     ShiftCheck {
         summed_because,
         left_out,
+        server_processes: shift.server.then_some(shift.processes.len()),
         outcome,
     }
 }

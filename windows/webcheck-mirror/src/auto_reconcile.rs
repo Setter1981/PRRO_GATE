@@ -3,7 +3,7 @@
 //! runs.
 //!
 //! * **Which shifts.** After every pass the journal's new complete lines are read. A recorded
-//!   `ReportZ` (through the COM object or the add-in) that WebCheck accepted and whose
+//!   `ReportZ` (whichever way 1C reached WebCheck) that WebCheck accepted and whose
 //!   `Z_REPORT` step the gateway issued names a shift closed on both sides. Its register is the
 //!   one of the `--fn-map` pairs whose recorded shift that `ReportZ` closed.
 //! * **When.** At once, unless WebCheck's Z may still be coming: 1C asks its status read (which
@@ -39,6 +39,7 @@ use crate::reconcile::{
     HttpReader, Mark, Pair, ShiftCheck, WebcheckShift,
 };
 use crate::run::{spool_files, Settings};
+use crate::translate::webcheck_call;
 
 /// The file of verdicts, beside the journal.
 pub const RESULTS_FILE: &str = "reconcile.jsonl";
@@ -475,10 +476,7 @@ impl AutoReconcile {
 /// and the gateway issued its `Z_REPORT` step. The verbs as `run` journals them.
 fn closed_on_both_sides(raw: &str) -> Option<Key> {
     let record: Value = serde_json::from_str(raw).ok()?;
-    if !matches!(
-        record["verb"].as_str(),
-        Some("ReportZ" | "ReportZ (add-in)")
-    ) {
+    if webcheck_call(record["verb"].as_str()?) != "ReportZ" {
         return None;
     }
     if record["webcheck_accepted"] != json!(true) {
@@ -596,6 +594,10 @@ fn result_line(key: &Key, found: Option<(&Pair, &WebcheckShift, &ShiftCheck)>) -
     }
     if check.left_out > 0 {
         line["left_out"] = json!(check.left_out);
+    }
+    if let Some(processes) = check.server_processes {
+        line["entrance"] = json!("server");
+        line["processes"] = json!(processes);
     }
     match &check.outcome {
         Err(not) => {
