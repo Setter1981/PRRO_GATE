@@ -44,10 +44,8 @@
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition; and
 //! the lane's findings, each masked under the narrowest condition that holds where it was seen
-//! (so the same defect elsewhere is still caught): FINDING-5 (G2's P5 part: a session END with no
-//! answer stops the register for a person),
-//! FINDING-6 (an online document's hold whose three resends were lost stays stopped: «Передати ще
-//! раз» is for drain holds only), FINDING-7 (an older shift's unconfirmed Z sends the open shift to
+//! (so the same defect elsewhere is still caught): FINDING-6 (an online document's hold whose three
+//! resends were lost stays stopped: «Передати ще раз» is for drain holds only), FINDING-7 (an older shift's unconfirmed Z sends the open shift to
 //! manual reconciliation). The masked findings are counted and printed at the end of each test with
 //! the reach counters and the settle's distribution.
 //!
@@ -63,7 +61,7 @@
 //! | R4: the close's code reserve over a held BEGIN | needs 0–3 free codes; [`gateway::CODES`] = 300, a case has at most 30 steps | limits × link |
 //! | R5: the oracle's arm for a hold under an interrupted drain, exact | a property of `invariant_scan`, not of the gateway: only a deliberately wrong ledger shows it, the lane reads the ledgers production writes | none: a directed test (B13) |
 //! | R6: a crash in the middle of a sale issued during an interruption | an offline sale makes no wire call, and [`Op::Kill`] kills only at one | kill points (a death after any commit) |
-//! | #608: a session finalized over an END never minted, or minted and not sent | needs a death between the last receipt's `ACK` and the END's send — commits with no wire call between them; killed AT the END's send, the register is stopped over the END (FINDING-5) and the drain does not run | kill points |
+//! | #608: a session finalized over an END never minted, or minted and not sent | needs a death between the last receipt's `ACK` and the END's send — commits with no wire call between them; killed AT the END's send, the END is held and the resolver settles it before the drain runs | kill points |
 //! | an offline session closed in the ledger and open at the server, at the very end of a case | WORKING reads the ledger only; the server refuses the next online document, but only if the case still sends one | a rule for P5 / P2's end (the planner's) |
 //! | the first passes of the return-online probe, the drain and the convergence at a start | production fires them at once too (`tokio::time::interval`: the first tick is immediate); the lane's start runs only the held loop's, and the others come with the next round, a minute of the clock later. Unseen: a defect of the first minute after a start — a request asked right after it that meets what those passes have just done (the register already `GOING_ONLINE`, its session `DRAINING`), a death at a wire call of one of them, a wrong result of the four first passes meeting each other | a start as production runs it (all the loops' first passes), with concurrency |
 
@@ -381,21 +379,6 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P4: a refusal while it rests; P5: after 8 rounds of Up the lane gives the \
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
-    },
-    Gap {
-        id: "FINDING-5",
-        decision: "G2's P5 part (G2 still demands P5): a session END whose send got no answer \
-                   holds the register in STOP_MODE for a person — the held resolver leaves the \
-                   END to the operator (services/reconciliation/held_resolution.rs, scope: \
-                   \"not the session's END, an online issuance whose type stays the \
-                   operator's\"); PRRO_GATE-e69, the END-held case, has no design yet",
-        condition: "at the end of the settle the register is STOP_MODE over an unresolved \
-                    reservation of its OFFLINE_SESSION_END document",
-        admitted: "P5 for that register (the settle stops: nothing in production resolves it; \
-                   seen with its shift in manual reconciliation too); P2's end only for a \
-                   document at the server of a request with no answer, whose final replay the \
-                   stopped register answers \"in flight\"",
-        still_demanded: "P1, P3, P6, the rest of P2; P5 for every other register",
     },
     Gap {
         id: "FINDING-6",
@@ -747,7 +730,7 @@ pub struct Case {
     pub settle_rounds: usize,
     /// Registers a FINDING row masks P5 / P2's end for.
     masked_regs: HashSet<usize>,
-    /// Registers FINDING-5 left stopped over their END.
+    /// Registers FINDING-6 / FINDING-7 left stopped.
     stopped_regs: HashSet<usize>,
     /// The "read answers" lane's part of the case (`None`: this lane's own case).
     pub reads: Option<Reads>,
@@ -1596,14 +1579,12 @@ impl Case {
             if not_working.is_empty() {
                 break;
             }
-            // FINDING-5 / FINDING-6: states nothing in production leaves; the settle stops for
+            // FINDING-6 / FINDING-7: states nothing in production leaves; the settle stops for
             // them (after G4_WAIT rounds of Up, so a register that heals by itself has).
             if rounds >= G4_WAIT {
                 let mut masked: Vec<(usize, &'static str)> = Vec::new();
                 for (reg, _) in &not_working {
-                    if self.finding_5(*reg).await {
-                        masked.push((*reg, "FINDING-5"));
-                    } else if self.finding_6(*reg).await {
+                    if self.finding_6(*reg).await {
                         masked.push((*reg, "FINDING-6"));
                     } else if self.finding_7(*reg).await {
                         masked.push((*reg, "FINDING-7"));
@@ -1615,8 +1596,8 @@ impl Case {
                 }
                 if masked.len() == not_working.len() {
                     for ((reg, finding), (_, why)) in masked.iter().zip(&not_working) {
-                        // A READ finding admits P2's end for the register too; FINDING-5 does not
-                        // (the session's documents were delivered).
+                        // A READ finding admits P2's end for the register too; FINDING-7 only for
+                        // a request with no answer.
                         if finding.starts_with("READ-") {
                             self.masked_regs.insert(*reg);
                         } else {
@@ -1685,16 +1666,6 @@ impl Case {
             }
         }
         refused
-    }
-
-    /// FINDING-5's exact condition for register `reg` now.
-    async fn finding_5(&self, reg: usize) -> bool {
-        let pool = self.lane.db();
-        let fn_id = self.lane.registers[reg].fn_id.as_str();
-        gateway::node_mode(pool, fn_id).await == "STOP_MODE"
-            && active_hold(pool, fn_id)
-                .await
-                .is_some_and(|h| h.doc_type == "OFFLINE_SESSION_END")
     }
 
     /// FINDING-7's exact condition for register `reg` now: its current shift is in manual
@@ -1922,7 +1893,7 @@ impl Case {
                 if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
                     continue;
                 }
-                // FINDING-5: on a register left stopped over its END, the final replay of a
+                // FINDING-7: on a register left stopped, the final replay of a
                 // request with no answer cannot be answered (in flight): its document at the
                 // server is admitted.
                 if self.stopped_regs.contains(&reg) {
