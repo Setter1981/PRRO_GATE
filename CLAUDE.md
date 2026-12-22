@@ -97,9 +97,11 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   re-sends — boot never sends). The only resend is the held resolver's (slice E1a,
   `held_resolution.rs`; since slice E2 also for an offline document the drain holds after a lost
   answer or a send that never left): the SAME stored bytes, only when `lastChk` shows the held
-  document's predecessor, at most three wire attempts per document in total by itself (an attempt
+  document's predecessor (for the register's first document: no check at all — "no document of this
+  register"), at most three wire attempts per document in total by itself (an attempt
   that provably never left is not counted); the
-  operator's «Передати ще раз» (`delivery_retry.rs`) sends through the same door with no cap. The
+  operator's «Передати ще раз» (`delivery_retry.rs`: a document the drain holds, or an online one
+  the resolver may resend) sends through the same door with no cap. The
   test server refuses an exact copy of a document it holds with `-12` naming its own hash, and
   acceptance still needs the id from `lastChk` or the answer. M3b Pattern C adds
   `OFFLINE_LOCAL_ACK` (durable offline commit, precedes drain). Non-happy terminals: `REJECTED`,
