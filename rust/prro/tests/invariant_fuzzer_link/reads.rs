@@ -103,54 +103,63 @@ fn quiet_op(regs: usize) -> BoxedStrategy<Op> {
     .boxed()
 }
 
+/// A generated fault, not yet given its register.
+#[derive(Debug, Clone, Copy)]
+struct Fault(FaultKind, usize);
+
+impl Fault {
+    fn on(self, reg: usize) -> Op {
+        let Fault(kind, calls) = self;
+        Op::ReadFault { reg, kind, calls }
+    }
+}
+
+fn fault(link_too: bool) -> impl Strategy<Value = Fault> {
+    (fault_kind(link_too), calls()).prop_map(|(kind, calls)| Fault(kind, calls))
+}
+
 /// The deliberate pairs of the design's §3: a read fault right before a start, before the loops,
 /// before a document — and a document left unconfirmed first, so the start's and the loops' own
 /// questions about it are the ones the fault meets.
 fn fault_block(regs: usize, link_too: bool) -> BoxedStrategy<Vec<Op>> {
-    let fault = move || {
-        (fault_kind(link_too), calls()).prop_map(|(kind, calls)| move |reg| Op::ReadFault {
-            reg,
-            kind,
-            calls,
-        })
-    };
+    let fault = move || fault(link_too);
     prop_oneof![
         // The inline confirm.
         5 => (0..regs, fault(), lane::kind()).prop_map(|(reg, f, kind)| vec![
-            f(reg),
+            f.on(reg),
             Op::Doc { reg, kind },
         ]),
         2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
-            f(reg),
+            f.on(reg),
             Op::Doc { reg, kind: Kind::Sale },
             Op::ReplayLast { reg },
         ]),
         2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
             Op::ZReport { reg },
-            f(reg),
+            f.on(reg),
             Op::ShiftOpen { reg },
         ]),
         2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
-            f(reg),
+            f.on(reg),
             Op::ZReport { reg },
             Op::ShiftOpen { reg },
         ]),
         // The start.
-        5 => (0..regs, fault()).prop_map(|(reg, f)| vec![f(reg), Op::Reboot]),
+        5 => (0..regs, fault()).prop_map(|(reg, f)| vec![f.on(reg), Op::Reboot]),
         4 => (0..regs, fault(), unconfirming(), lane::kind()).prop_map(|(reg, f, first, kind)| vec![
             Op::ReadFault { reg, kind: first, calls: 1 },
             Op::Doc { reg, kind },
-            f(reg),
+            f.on(reg),
             Op::Reboot,
         ]),
-        1 => (0..regs, fault()).prop_map(|(reg, f)| vec![f(reg), Op::Reboot, Op::Reboot]),
+        1 => (0..regs, fault()).prop_map(|(reg, f)| vec![f.on(reg), Op::Reboot, Op::Reboot]),
         // The loops.
-        2 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![f(reg), Op::Ticks(n)]),
+        2 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![f.on(reg), Op::Ticks(n)]),
         5 => (0..regs, fault(), unconfirming(), lane::kind(), few_rounds()).prop_map(
             |(reg, f, first, kind, n)| vec![
                 Op::ReadFault { reg, kind: first, calls: 1 },
                 Op::Doc { reg, kind },
-                f(reg),
+                f.on(reg),
                 Op::Ticks(n),
             ]
         ),
@@ -166,7 +175,7 @@ fn fault_block(regs: usize, link_too: bool) -> BoxedStrategy<Vec<Op>> {
                     Op::ShiftOpen { reg },
                 ];
             }
-            ops.extend([f(reg), Op::Ticks(1)]);
+            ops.extend([f.on(reg), Op::Ticks(1)]);
             ops
         }),
     ]
@@ -176,18 +185,12 @@ fn fault_block(regs: usize, link_too: bool) -> BoxedStrategy<Vec<Op>> {
 /// The callers that work after a link fault only: a backlog drained under a read fault, a drain
 /// hold (its first document's answer lost, the request taken or not) asked about under one.
 fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
-    let fault = || {
-        (fault_kind(true), calls()).prop_map(|(kind, calls)| move |reg| Op::ReadFault {
-            reg,
-            kind,
-            calls,
-        })
-    };
+    let fault = || fault(true);
     prop_oneof![
         5 => (0..regs, fault(), 1..=3usize, few_rounds()).prop_map(|(reg, f, docs, n)| {
             let mut ops = vec![Op::LinkDown(Down::Refused)];
             ops.extend((0..docs).map(|_| Op::Doc { reg, kind: Kind::Sale }));
-            ops.extend([f(reg), Op::LinkUp, Op::Ticks(n)]);
+            ops.extend([f.on(reg), Op::LinkUp, Op::Ticks(n)]);
             ops
         }),
         5 => (0..regs, fault(), 2..=6usize, any::<bool>(), few_rounds()).prop_map(
@@ -196,7 +199,7 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 Op::Doc { reg, kind: Kind::Sale },
                 Op::DropAt { n: drop, took },
                 Op::Ticks(1),
-                f(reg),
+                f.on(reg),
                 Op::LinkUp,
                 Op::Ticks(n),
             ]
@@ -204,7 +207,7 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
         3 => (0..regs, fault(), any::<bool>(), few_rounds()).prop_map(|(reg, f, took, n)| vec![
             Op::DropAt { n: 1, took },
             Op::Doc { reg, kind: Kind::Sale },
-            f(reg),
+            f.on(reg),
             Op::LinkUp,
             Op::Ticks(n),
         ]),
@@ -213,7 +216,7 @@ fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             Op::Doc { reg, kind: Kind::Sale },
             Op::DropAt { n: drop, took },
             Op::Ticks(1),
-            f(reg),
+            f.on(reg),
             Op::Blink(Down::Silent),
             Op::Doc { reg, kind: Kind::Sale },
             Op::LinkUp,
