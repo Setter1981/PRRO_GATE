@@ -1391,9 +1391,9 @@ async fn drain_recording<'a>(
             // offline session open there. So the normal tick's END step runs first (it decides
             // whether the session gets an END — without a current shift only over a live BEGIN
             // on a `CLOSED` projection —, mints it if absent, adopts it by its request id if
-            // not: signs and sends it if PREPARED / SIGNED, any other state the stop), and the session is finalized only if there is
-            // then no END or it is ACK — else PARTIAL, as the normal tick's finalize, and the
-            // session stays DRAINING. It runs:
+            // not: signs and sends it if PREPARED / SIGNED, any other state the stop), and the
+            // session is finalized only if there is then no END or it is ACK — else PARTIAL, as
+            // the normal tick's finalize, and the session stays DRAINING. It runs:
             //   * for an END minted and not ISSUED (no server fiscal number: not signed, not
             //     sent, the process died during its call, …);
             //   * for a session with NO END row (case 7: the process died after the last
