@@ -1096,12 +1096,14 @@ async fn look_before_the_first_send(
                 "reason": reason,
             });
             if let Some(ambiguity) = &ambiguity {
-                payload["request_sha256"] =
-                    serde_json::json!(hex_lower(&ambiguity.request_sha256));
+                payload["request_sha256"] = serde_json::json!(hex_lower(&ambiguity.request_sha256));
             }
             if !ruled_out.is_empty() {
-                payload["ruled_out_lnds"] =
-                    ruled_out.iter().map(|(_, lnd)| *lnd).collect::<Vec<_>>().into();
+                payload["ruled_out_lnds"] = ruled_out
+                    .iter()
+                    .map(|(_, lnd)| *lnd)
+                    .collect::<Vec<_>>()
+                    .into();
             }
             tracing::warn!(
                 fiscal_number,

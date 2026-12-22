@@ -128,22 +128,14 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
 /// The "not accepted" rulings offered for a held document: `(resolution, button)` — two where the
 /// offline documents behind it can go either way, one everywhere else — and, where only "cancel the
 /// rest" is possible though there is a rest, the one sentence why.
-fn not_accepted_choices(
-    p: &Pending,
-) -> (
-    Vec<(&'static str, &'static str)>,
-    Option<&'static str>,
-) {
+fn not_accepted_choices(p: &Pending) -> (Vec<(&'static str, &'static str)>, Option<&'static str>) {
     if !p.offline_origin {
         return (vec![("not-accepted", "Не прийнято ДПС…")], None);
     }
     if p.undelivered_behind == 0 {
         return (vec![("not-accepted-offline", "Не прийнято ДПС…")], None);
     }
-    let cancel = (
-        "not-accepted-offline",
-        "Не прийнято ДПС — решту скасувати…",
-    );
+    let cancel = ("not-accepted-offline", "Не прийнято ДПС — решту скасувати…");
     let refused = DocType::from_sql_str(&p.doc_type)
         .and_then(|doc_type| DeliverRestRefused::of(doc_type, p.offline_origin));
     match refused {
@@ -1615,10 +1607,9 @@ fn refusal_text(e: &AdminError) -> String {
              записати як не прийняте: його можна лише доставити. Натисніть «Передати ще раз». \
              Нічого не змінено."
             .to_string(),
-        AdminError::DeliverRestRefused { refusal, .. } => format!(
-            "{} Нічого не змінено.",
-            deliver_rest_refusal_text(*refusal)
-        ),
+        AdminError::DeliverRestRefused { refusal, .. } => {
+            format!("{} Нічого не змінено.", deliver_rest_refusal_text(*refusal))
+        }
         AdminError::AcceptedNotConfirmed {
             tax_service_last, ..
         } => format!(

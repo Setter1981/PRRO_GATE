@@ -338,9 +338,7 @@ type ChainRow = (
 
 /// The documents (lower hex) a "not accepted — deliver the rest" ruling left to be delivered: named
 /// in the `kept_tail` of its `OPERATOR_COMPLETION` row.
-async fn kept_by_a_ruling(
-    pool: &SqlitePool,
-) -> sqlx::Result<std::collections::HashSet<String>> {
+async fn kept_by_a_ruling(pool: &SqlitePool) -> sqlx::Result<std::collections::HashSet<String>> {
     let rows: Vec<(Option<String>,)> = sqlx::query_as(
         "SELECT event_payload_json FROM audit_log WHERE event_type = 'OPERATOR_COMPLETION'",
     )

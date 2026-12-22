@@ -1262,8 +1262,8 @@ pub async fn resolve_operator_pending_by(
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
-    let resumes = matches!(resolution, OperatorResolution::Accepted { .. })
-        || resolution.rules_out_offline();
+    let resumes =
+        matches!(resolution, OperatorResolution::Accepted { .. }) || resolution.rules_out_offline();
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())

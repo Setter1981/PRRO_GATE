@@ -1823,10 +1823,7 @@ pub fn pass_back_over_superseded(
 ) -> LastTaken {
     let mut passed = Vec::new();
     let mut at = previous_hash.clone();
-    while let Some(d) = superseded
-        .iter()
-        .find(|d| at.as_ref() == Some(&d.own_hash))
-    {
+    while let Some(d) = superseded.iter().find(|d| at.as_ref() == Some(&d.own_hash)) {
         if passed.len() == superseded.len() {
             return LastTaken {
                 hash: previous_hash,

@@ -701,7 +701,10 @@ async fn last_taken_before_walks_back_over_superseded_documents_and_ends() {
         ask(Some(h(11))).await.unwrap(),
         taken(Some(h(9)), vec![(b, 11), (a, 10)])
     );
-    assert_eq!(ask(Some(h(1))).await.unwrap(), taken(None, vec![(first, 1)]));
+    assert_eq!(
+        ask(Some(h(1))).await.unwrap(),
+        taken(None, vec![(first, 1)])
+    );
 
     seed_off(&pool, shift, 20, RMR, Some(h(21)), h(20), true).await;
     seed_off(&pool, shift, 21, RMR, Some(h(20)), h(21), true).await;

@@ -539,11 +539,9 @@ fn shift_projection(
         (ShiftOpen, false, R::NotAcceptedOffline) => (OpenedLocalPendingDrain, Closed),
         // («Deliver the rest» of a held Z is the same edge: nothing of its shift is behind it. Of a
         // held SHIFT_OPEN it was refused before — `DeliverRestRefused`.)
-        (
-            ShiftClose | ZReport,
-            false,
-            R::NotAcceptedOffline | R::NotAcceptedOfflineDeliverRest,
-        ) => (ClosingLocalPendingDrain, OpenedLocalPendingDrain),
+        (ShiftClose | ZReport, false, R::NotAcceptedOffline | R::NotAcceptedOfflineDeliverRest) => {
+            (ClosingLocalPendingDrain, OpenedLocalPendingDrain)
+        }
         // offline shift-family Accepted: NO operator shift edge (drain finalize owns edge 5/13).
         (ShiftOpen | ShiftClose | ZReport, false, R::Accepted { .. }) => return Ok(None),
         // MacReseed on any shift-family document has no §3.4 cell.

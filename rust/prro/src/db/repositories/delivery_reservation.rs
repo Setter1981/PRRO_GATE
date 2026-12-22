@@ -2210,10 +2210,11 @@ pub async fn complete_operator_pending(
                     "offline not-accepted document has no offline_session_id".into(),
                 ))
             })?;
-            let successors =
-                undelivered_successors(tx, &fiscal_number, session, doc_lnd).await?;
-            let deliver_rest =
-                matches!(resolution, OperatorResolution::NotAcceptedOfflineDeliverRest);
+            let successors = undelivered_successors(tx, &fiscal_number, session, doc_lnd).await?;
+            let deliver_rest = matches!(
+                resolution,
+                OperatorResolution::NotAcceptedOfflineDeliverRest
+            );
             if deliver_rest && !successors.is_empty() {
                 // «Deliver the rest»: nothing is cancelled and the seed is NOT rewound — the
                 // register's next document chains after the last kept one. The first kept document
