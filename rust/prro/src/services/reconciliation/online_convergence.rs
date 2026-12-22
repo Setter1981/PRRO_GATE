@@ -39,9 +39,10 @@
 use sqlx::SqlitePool;
 
 use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
-use crate::db::models::ids::DocumentId;
+use crate::db::models::ids::{DocumentId, ShiftId};
 use crate::db::repositories::fiscal_documents::{self, DocumentRow};
 use crate::db::repositories::{audit_log, node_state};
+use crate::db::types::{DbDocumentId, DbShiftId};
 use crate::services::offline_sync::backlog_drain::EscalationOutcome;
 use crate::services::offline_sync::kvt2_confirm::{self, ConfirmDrainOutcome, Kvt2ConfirmSource};
 
@@ -604,7 +605,8 @@ async fn handle_superseded_shift_hold(
              during a superseded-shift hold"
         );
     };
-    if doc.shift_id.is_none() || doc.shift_id != ns.current_shift_id {
+    let own_shift = shift_of_document(pool, doc_id).await?;
+    if own_shift.is_none() || own_shift != ns.current_shift_id {
         return Ok(false);
     }
 
@@ -672,6 +674,20 @@ async fn handle_superseded_shift_hold(
         // an escalation.  Proceed (per-doc isolation).
         EscalationOutcome::NoEscalatableShift => Ok(false),
     }
+}
+
+/// The shift a document was minted in (`None`: a document with no shift, or no such row).
+/// Pool-bound read ([`DocumentRow`] does not carry it).
+async fn shift_of_document(
+    pool: &SqlitePool,
+    document_id: DocumentId,
+) -> sqlx::Result<Option<ShiftId>> {
+    let shift: Option<Option<DbShiftId>> =
+        sqlx::query_scalar("SELECT shift_id FROM fiscal_documents WHERE document_id = ?")
+            .bind(DbDocumentId(document_id))
+            .fetch_optional(pool)
+            .await?;
+    Ok(shift.flatten().map(|s| s.0))
 }
 
 /// Count prior `CONVERGE_SUPERSEDED_SHIFT_HELD` audit rows for a doc — the
