@@ -3653,6 +3653,8 @@ async fn ensure_and_drain_session_end(
         // shift opening that was then refused (or the process died between the two) — on a new
         // register, or after an online opening the tax service refused. The tax service knows
         // the session by that BEGIN, so it is owed the END: bound to no shift, as the BEGIN is.
+        // It takes both with no shift open and nothing between them (E51,
+        // `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`).
         None if ns.shift_state == ShiftState::Closed
             && session_begin_is_live(pool, fiscal_number, session_id).await? =>
         {
@@ -4617,9 +4619,10 @@ async fn commit_finalize_envelope_at(
         ShiftState::Closed if matches!(entry, FinalizeEntry::RuledOut) => None,
         // The session's BEGIN was issued between two shifts and the document it was issued for
         // never was (a `SHIFT_OPEN` refused after it, or the process died there): no shift of
-        // this session to confirm. Only over an END the tax service took — without one its
-        // offline session is still open there, and a register put ONLINE would be refused
-        // every document (E12).
+        // this session to confirm. Only over an END the tax service took: it takes one right
+        // after the BEGIN, with no shift open, and then an online shift opening (E51) — without
+        // one its offline session is still open there, and a register put ONLINE would be
+        // refused every document (E12; `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`).
         ShiftState::Closed
             if session_end_status(pool, fiscal_number, session_id)
                 .await?

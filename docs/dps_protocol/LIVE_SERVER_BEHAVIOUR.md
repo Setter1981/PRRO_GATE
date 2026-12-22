@@ -45,6 +45,7 @@ called "test register A / B / C".
 | E17 | Out of state: a sale with no shift; a second shift open; a Z with no shift | `-15`; `-2 shift is already open`; `-15` | not checked | `-2` is a generic code whose meaning is in the TEXT (compare E9); routing must read the text |
 | E18 | A code request while an offline session is open | `-16`, no codes | not checked | Codes can be requested only outside an offline session: the pool must be topped up in advance |
 | E26 | Exact copies of one online sale sent at the SAME time on separate connections (2 copies ×7 rounds, 4 copies ×1) | Exactly one copy gets the id in every round; the others: `-3` while the first is being saved, `-12` naming the document's own hash once it is | not checked | Concurrent exact copies cannot register a sale twice either; a `-3` on a copy does not mean "not taken" |
+| E51 | An offline session between shifts: BEGIN with no shift open, then END with nothing between them; then an online shift open | All accepted; after the END the register is online, the shift closed, the END is the tip | not checked | A session left with its BEGIN alone is ended by an END like any other, with no shift open; the next shift opens online |
 
 Planned (records are added as they complete): E20 (revoked key), E21 (cash rounding and change
 fields), E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a
@@ -224,6 +225,14 @@ without text, or `incorrect hash` when the first copy had already moved the tip)
 arrives after it is refused by the chain check exactly as in E0. In `-12`, `store` is the server's
 tip and `chk` is the previous hash the refused document presented. Limits of the observation: the
 test server, one register, online sales only, copies released from one process.
+
+### E51 — an offline session of a BEGIN and an END, between shifts (2026-12-22)
+Shift closed; offline codes requested: served. BEGIN sent with no shift open: accepted. END sent
+right after it, with nothing between them: accepted; the server then reports the register online
+and the shift closed, and the END is the last document. An online shift open after that END:
+accepted, and its Z without sales: accepted. Not verified: the same with a session opened long ago
+(the BEGIN here was 3 minutes back); an offline shift open, an offline Z and END with no sale,
+inside one session; the production server.
 
 ### Side observations
 - A code request for N codes may return many more than N (89 were returned for 6): apparently
