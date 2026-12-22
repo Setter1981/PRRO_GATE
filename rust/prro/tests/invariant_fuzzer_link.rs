@@ -27,31 +27,17 @@ mod gateway;
 mod lane;
 #[path = "invariant_fuzzer_link/link.rs"]
 mod link;
+// The "read answers" lane's parts (`tests/invariant_fuzzer_reads.rs`): the shared harness names them.
+#[path = "invariant_fuzzer_link/read_fault.rs"]
+mod read_fault;
+#[path = "invariant_fuzzer_link/reads.rs"]
+mod reads;
 
 use gateway::{ledger, node_mode, scan, Lane, CASH_SALE, NO_GOODS};
+use lane::{fuzz_cases, link_cases};
 use link::{CallKind, LinkState};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, TestRunner};
-
-/// The fuzzer's knob `FUZZ_CASES` (PR 256, nightly 4096), default 256.
-fn fuzz_cases() -> u32 {
-    std::env::var("FUZZ_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(256)
-}
-
-/// How many NEW cases each of the two link harnesses generates — decided here only. A case of this
-/// lane costs seconds, not milliseconds (a whole gateway, hundreds of rounds), so on a PR it is a
-/// quarter of `FUZZ_CASES`, never below 32 (the default 256 → 64); the nightly value
-/// (`FUZZ_CASES` ≥ 1024) runs in full. The committed regression seeds run besides.
-fn link_cases(fuzz_cases: u32) -> u32 {
-    if fuzz_cases >= 1024 {
-        fuzz_cases
-    } else {
-        (fuzz_cases / 4).max(32)
-    }
-}
 
 /// Is a reach counter at zero a failure of the run — decided here only. From 256 NEW cases on it
 /// is (a generator defect); on a smaller sample (a PR's 64) a rare counter may miss by chance, so

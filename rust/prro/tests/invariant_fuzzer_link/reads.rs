@@ -1,0 +1,960 @@
+//! The "read answers" lane: the tax service's answers to the gateway's QUESTIONS are late, silent
+//! or wrong for a while. Built on the link lane's gateway, link, witness and properties
+//! ([`super::lane`]); this module is what it adds — the step [`Op::ReadFault`]'s generators, the
+//! properties R1–R4, the findings, the counters. The channel's part is [`super::read_fault`].
+//!
+//! **The stand.** The tax service's ledger is the truth; a read answer is only a report of it, and
+//! a report may be late, missing or broken for a while. A broken report must never cause a decision
+//! that a person has to undo, and must never make the register tell the cash-register program
+//! something false.
+//!
+//! **Two alphabets.** [`reads_only`] — documents, shifts, replays, `Reboot`, `Ticks` and read
+//! faults; the link is up for the whole case and nobody dies, so every stop, block, manual
+//! reconciliation, refused or failed request is unjustified. [`reads_and_link`] — the link lane's
+//! whole alphabet and read faults: the only way to the callers that work after a link fault. A
+//! quarter of the cases is `bare`: no prefix, so the tax service holds no document of the
+//! register at first.
+//!
+//! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
+//! and:
+//! - R1 [`Case::reads_judge`] (every distorted question: what its caller did with the answer, up to
+//!   the register's next wire call) and [`Case::reads_state`] (the ledger after every step);
+//! - R2 [`Case::reads_after_fresh_answer`] and [`Case::reads_admits_replay`];
+//! - R3 — the link lane's settle ([`Case::run`]) with every read fault cleared: at most
+//!   [`super::lane::B`] rounds, no `Reboot`; the operator's actions of the link lane's G3 / G4 are
+//!   taken over a hold a LINK fault made only (`reads_only` has none). WORKING is the corrected
+//!   one: a shift in `ERROR` whose opening the tax service refused stops nothing;
+//! - R4 [`print_stats`] — the table: who asked × what was wrong with the answer → what it did.
+//!
+//! **The findings** ([`KNOWN_READ_FINDINGS`]) — each under the narrowest condition that holds where
+//! it was seen; whatever follows from one is admitted by a [`Taint`] naming the register's mode,
+//! the document, the shift or the request it left behind, and by nothing else. An entry marked
+//! `ordinary` is a RED: it is counted instead of ending the run at its first case, and the run
+//! fails at its end if one was seen.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+
+use proptest::prelude::*;
+
+use super::gateway::{self, Answer};
+use super::lane::{self, Ans, Case, Down, Kind, Op, Shift};
+use super::read_fault::{callers, Decision, FaultKind, ReadEvent, ReadFault, KINDS};
+
+// ─── the cases ────────────────────────────────────────────────────────────────────
+
+/// One generated case.
+#[derive(Debug, Clone)]
+pub struct ReadsCase {
+    pub regs: usize,
+    /// No prefix: the registers start with no document at all.
+    pub bare: bool,
+    pub ops: Vec<Op>,
+}
+
+fn regs() -> impl Strategy<Value = usize> {
+    prop_oneof![6 => Just(1usize), 3 => Just(2usize), 1 => Just(3usize)]
+}
+
+fn calls() -> impl Strategy<Value = usize> {
+    prop_oneof![4 => Just(1usize), 3 => Just(2usize), 2 => Just(3usize), 2 => Just(5usize)]
+}
+
+/// Every kind; `StatusSaysOffline` rarely where nobody asks the status (`reads_only`).
+fn fault_kind(link_too: bool) -> impl Strategy<Value = FaultKind> {
+    prop_oneof![
+        4 => Just(FaultKind::Silent),
+        3 => Just(FaultKind::Indeterminate),
+        3 => Just(FaultKind::ServerError),
+        3 => Just(FaultKind::Undecodable),
+        4 => Just(FaultKind::Unopenable),
+        if link_too { 4 } else { 1 } => Just(FaultKind::StatusSaysOffline),
+        4 => Just(FaultKind::Lag(1)),
+        3 => Just(FaultKind::Lag(2)),
+        4 => Just(FaultKind::EmptyAnswer),
+    ]
+}
+
+/// An ordinary fault that leaves the document it meets unconfirmed (its confirmation is asked for
+/// later: by the convergence's tick or by the next start).
+fn unconfirming() -> impl Strategy<Value = FaultKind> {
+    prop_oneof![
+        Just(FaultKind::Silent),
+        Just(FaultKind::Indeterminate),
+        Just(FaultKind::ServerError),
+        Just(FaultKind::Undecodable),
+    ]
+}
+
+fn few_rounds() -> impl Strategy<Value = usize> {
+    prop_oneof![5 => Just(1usize), 3 => Just(2usize), 2 => Just(3usize), 1 => Just(5usize), 1 => Just(10usize)]
+}
+
+fn quiet_op(regs: usize) -> BoxedStrategy<Op> {
+    prop_oneof![
+        40 => (0..regs, lane::kind()).prop_map(|(reg, kind)| Op::Doc { reg, kind }),
+        3 => (0..regs).prop_map(|reg| Op::ShiftOpen { reg }),
+        3 => (0..regs).prop_map(|reg| Op::ZReport { reg }),
+        5 => (0..regs, 0..64usize).prop_map(|(reg, i)| Op::Replay { reg, i }),
+        3 => (0..regs).prop_map(|reg| Op::ReplayLast { reg }),
+        3 => Just(Op::Reboot),
+        10 => few_rounds().prop_map(Op::Ticks),
+    ]
+    .boxed()
+}
+
+/// The deliberate pairs of the design's §3: a read fault right before a start, before the loops,
+/// before a document — and a document left unconfirmed first, so the start's and the loops' own
+/// questions about it are the ones the fault meets.
+fn fault_block(regs: usize, link_too: bool) -> BoxedStrategy<Vec<Op>> {
+    let fault = move || {
+        (fault_kind(link_too), calls()).prop_map(|(kind, calls)| move |reg| Op::ReadFault {
+            reg,
+            kind,
+            calls,
+        })
+    };
+    prop_oneof![
+        // The inline confirm.
+        5 => (0..regs, fault(), lane::kind()).prop_map(|(reg, f, kind)| vec![
+            f(reg),
+            Op::Doc { reg, kind },
+        ]),
+        2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
+            f(reg),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::ReplayLast { reg },
+        ]),
+        2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
+            Op::ZReport { reg },
+            f(reg),
+            Op::ShiftOpen { reg },
+        ]),
+        2 => (0..regs, fault()).prop_map(|(reg, f)| vec![
+            f(reg),
+            Op::ZReport { reg },
+            Op::ShiftOpen { reg },
+        ]),
+        // The start.
+        5 => (0..regs, fault()).prop_map(|(reg, f)| vec![f(reg), Op::Reboot]),
+        4 => (0..regs, fault(), unconfirming(), lane::kind()).prop_map(|(reg, f, first, kind)| vec![
+            Op::ReadFault { reg, kind: first, calls: 1 },
+            Op::Doc { reg, kind },
+            f(reg),
+            Op::Reboot,
+        ]),
+        1 => (0..regs, fault()).prop_map(|(reg, f)| vec![f(reg), Op::Reboot, Op::Reboot]),
+        // The loops.
+        2 => (0..regs, fault(), few_rounds()).prop_map(|(reg, f, n)| vec![f(reg), Op::Ticks(n)]),
+        5 => (0..regs, fault(), unconfirming(), lane::kind(), few_rounds()).prop_map(
+            |(reg, f, first, kind, n)| vec![
+                Op::ReadFault { reg, kind: first, calls: 1 },
+                Op::Doc { reg, kind },
+                f(reg),
+                Op::Ticks(n),
+            ]
+        ),
+        2 => (0..regs, fault(), unconfirming(), any::<bool>()).prop_map(|(reg, f, first, open)| {
+            let mut ops = vec![
+                Op::ReadFault { reg, kind: first, calls: 1 },
+                Op::ZReport { reg },
+            ];
+            if open {
+                ops = vec![
+                    Op::ZReport { reg },
+                    Op::ReadFault { reg, kind: first, calls: 1 },
+                    Op::ShiftOpen { reg },
+                ];
+            }
+            ops.extend([f(reg), Op::Ticks(1)]);
+            ops
+        }),
+    ]
+    .boxed()
+}
+
+/// The callers that work after a link fault only: a backlog drained under a read fault, a drain
+/// hold (its first document's answer lost, the request taken or not) asked about under one.
+fn fault_and_link_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+    let fault = || {
+        (fault_kind(true), calls()).prop_map(|(kind, calls)| move |reg| Op::ReadFault {
+            reg,
+            kind,
+            calls,
+        })
+    };
+    prop_oneof![
+        5 => (0..regs, fault(), 1..=3usize, few_rounds()).prop_map(|(reg, f, docs, n)| {
+            let mut ops = vec![Op::LinkDown(Down::Refused)];
+            ops.extend((0..docs).map(|_| Op::Doc { reg, kind: Kind::Sale }));
+            ops.extend([f(reg), Op::LinkUp, Op::Ticks(n)]);
+            ops
+        }),
+        5 => (0..regs, fault(), 2..=6usize, any::<bool>(), few_rounds()).prop_map(
+            |(reg, f, drop, took, n)| vec![
+                Op::LinkDown(Down::Refused),
+                Op::Doc { reg, kind: Kind::Sale },
+                Op::DropAt { n: drop, took },
+                Op::Ticks(1),
+                f(reg),
+                Op::LinkUp,
+                Op::Ticks(n),
+            ]
+        ),
+        3 => (0..regs, fault(), any::<bool>(), few_rounds()).prop_map(|(reg, f, took, n)| vec![
+            Op::DropAt { n: 1, took },
+            Op::Doc { reg, kind: Kind::Sale },
+            f(reg),
+            Op::LinkUp,
+            Op::Ticks(n),
+        ]),
+        2 => (0..regs, fault(), 2..=4usize, any::<bool>()).prop_map(|(reg, f, drop, took)| vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::DropAt { n: drop, took },
+            Op::Ticks(1),
+            f(reg),
+            Op::Blink(Down::Silent),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::LinkUp,
+            Op::Reboot,
+        ]),
+    ]
+    .boxed()
+}
+
+/// Make a case of its blocks: at most 30 steps and [`lane::MAX_CASE_ROUNDS`] rounds; in a bare case
+/// every document is a sale (no float in the drawer: a cash floor would refuse the others) and the
+/// first step opens a shift.
+fn finish(regs: usize, bare: bool, blocks: Vec<Vec<Op>>, link_too: bool) -> ReadsCase {
+    let mut ops: Vec<Op> = blocks.into_iter().flatten().collect();
+    if bare {
+        for op in ops.iter_mut() {
+            if let Op::Doc { kind, .. } = op {
+                *kind = Kind::Sale;
+            }
+        }
+        let mut first: Vec<Op> = (0..regs).map(|reg| Op::ShiftOpen { reg }).collect();
+        if link_too {
+            // Offline from the first document on: the tax service holds nothing of the register
+            // when the drain and the resolver ask it.
+            first.insert(0, Op::LinkDown(Down::Refused));
+        }
+        first.extend(ops);
+        ops = first;
+    }
+    ops.truncate(30);
+    if link_too && !ops.iter().any(Op::is_link_fault) {
+        let at = ops.len() / 3;
+        ops[at] = Op::LinkDown(Down::Silent);
+    }
+    if !ops.iter().any(|op| matches!(op, Op::ReadFault { .. })) {
+        let at = ops.len() / 2;
+        ops[at] = Op::ReadFault {
+            reg: 0,
+            kind: FaultKind::Silent,
+            calls: 1,
+        };
+    }
+    let mut total = 0usize;
+    for op in ops.iter_mut() {
+        if let Op::Ticks(n) = op {
+            if total + *n > lane::MAX_CASE_ROUNDS {
+                *n = 1;
+            }
+            total += *n;
+        }
+    }
+    ReadsCase { regs, bare, ops }
+}
+
+/// Read faults alone (see the module docs).
+pub fn reads_only() -> impl Strategy<Value = ReadsCase> {
+    (regs(), prop::bool::weighted(0.25)).prop_flat_map(|(regs, bare)| {
+        let block = prop_oneof![
+            5 => quiet_op(regs).prop_map(|op| vec![op]),
+            1 => (0..regs).prop_map(|reg| vec![Op::ZReport { reg }, Op::ShiftOpen { reg }]),
+            6 => fault_block(regs, false),
+        ];
+        proptest::collection::vec(block, 6..=16)
+            .prop_map(move |blocks| finish(regs, bare, blocks, false))
+    })
+}
+
+/// Read faults and the link lane's whole alphabet (see the module docs).
+pub fn reads_and_link() -> impl Strategy<Value = ReadsCase> {
+    (regs(), prop::bool::weighted(0.25)).prop_flat_map(|(regs, bare)| {
+        let block = prop_oneof![
+            5 => lane::block(regs),
+            3 => fault_block(regs, true),
+            4 => fault_and_link_block(regs),
+        ];
+        proptest::collection::vec(block, 5..=14)
+            .prop_map(move |blocks| finish(regs, bare, blocks, true))
+    })
+}
+
+/// Run one case on a fresh gateway.
+pub fn run_case(case: &ReadsCase, link_too: bool) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let reads = Reads::new(case.bare, link_too);
+        let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
+        run.run().await;
+    });
+}
+
+// ─── the findings ─────────────────────────────────────────────────────────────────
+
+/// What a finding is about.
+#[derive(Debug, Clone, Copy)]
+pub enum What<'a> {
+    /// A decision of the asker's window (R1).
+    Decided(&'a Decision),
+    /// The request that asked was refused though the tax service had taken its document (R2).
+    RefusedThoughTaken,
+}
+
+/// One entry: a known shape production does not (yet) meet.
+pub struct ReadFinding {
+    pub id: &'static str,
+    /// Seen under an ORDINARY fault: a red (the run fails at its end if it was seen).
+    pub ordinary: bool,
+    pub what: &'static str,
+    /// The deciding caller.
+    pub place: &'static str,
+    pub condition: fn(&ReadEvent, What) -> bool,
+}
+
+/// The lane's findings (see the module docs).
+pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[];
+
+fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
+    KNOWN_READ_FINDINGS
+        .iter()
+        .find(|f| f.ordinary == e.kind.ordinary() && (f.condition)(e, what))
+}
+
+/// What a finding left behind: the only things admitted after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mark {
+    /// The register's mode, until it changes.
+    Mode(String),
+    /// A document in manual reconciliation / dead.
+    Document(String),
+    /// The register's shift in manual reconciliation / `ERROR`.
+    Shift,
+    /// A request refused though its document is taken (its key).
+    Request(String),
+}
+
+#[derive(Debug, Clone)]
+struct Taint {
+    reg: usize,
+    finding: &'static str,
+    mark: Mark,
+}
+
+// ─── the lane's part of a case ────────────────────────────────────────────────────
+
+/// The "read answers" part of a [`Case`].
+pub struct Reads {
+    pub bare: bool,
+    pub link_too: bool,
+    taints: Vec<Taint>,
+    /// The distorted questions of the last request.
+    last: Vec<ReadEvent>,
+    /// Critical rows written inside a finding's window.
+    rows: HashSet<i64>,
+    /// The fault that left the register's shift document unconfirmed.
+    pending_shift: HashMap<usize, FaultKind>,
+    stats: Stats,
+}
+
+impl Reads {
+    pub fn new(bare: bool, link_too: bool) -> Reads {
+        Reads {
+            bare,
+            link_too,
+            taints: Vec::new(),
+            last: Vec::new(),
+            rows: HashSet::new(),
+            pending_shift: HashMap::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    fn taint(&mut self, reg: usize, finding: &'static str, mark: Mark) {
+        if !self.taints.iter().any(|t| t.reg == reg && t.mark == mark) {
+            self.taints.push(Taint { reg, finding, mark });
+        }
+    }
+
+    fn mode_taint(&self, reg: usize) -> Option<&Taint> {
+        self.taints
+            .iter()
+            .find(|t| t.reg == reg && matches!(t.mark, Mark::Mode(_)))
+    }
+
+    fn shift_taint(&self, reg: usize) -> Option<&Taint> {
+        self.taints
+            .iter()
+            .find(|t| t.reg == reg && t.mark == Mark::Shift)
+    }
+
+    fn document_taint(&self, id: &str) -> bool {
+        self.taints
+            .iter()
+            .any(|t| matches!(&t.mark, Mark::Document(d) if d == id))
+    }
+
+    fn request_taint(&self, idem: &str) -> bool {
+        self.taints
+            .iter()
+            .any(|t| matches!(&t.mark, Mark::Request(r) if r == idem))
+    }
+}
+
+/// The name of the program's answer for the table.
+fn answer_text(answer: Option<&Answer>) -> String {
+    match answer {
+        None => "the program not answered (the process died)".into(),
+        Some(a) if a.done() => "answered 200 done".into(),
+        Some(a) if (200..300).contains(&a.status) => format!("answered {} pending", a.status),
+        Some(a) => format!("refused to the program ({} {})", a.status, a.code),
+    }
+}
+
+fn is_inline_confirm(e: &ReadEvent) -> bool {
+    e.caller.starts_with("inline confirm")
+}
+
+const R1: &str = "R1 (no final decision from a broken report)";
+const R2: &str = "R2 (the truth to the cash-register program under a read fault)";
+
+impl Case {
+    fn r(&mut self) -> &mut Reads {
+        self.reads.as_mut().expect("a read-answers case")
+    }
+
+    /// The step `ReadFault`.
+    pub fn reads_fault(&mut self, reg: usize, kind: FaultKind, calls: usize) {
+        let fn_id = self.lane.registers[reg].fn_id.clone();
+        let replaced = self.lane.link.set_read_fault(&fn_id, kind, calls);
+        let stats = &mut self.r().stats;
+        *stats.steps.entry(kind).or_insert(0) += 1;
+        if let Some(old) = replaced {
+            stats.ended(&old);
+        }
+    }
+
+    /// Before a clean restart: is a fault live over it?
+    pub fn reads_before_reboot(&mut self) {
+        let live = (self.lane.fns().iter()).any(|f| self.lane.link.read_fault(f).is_some());
+        if let Some(reads) = self.reads.as_mut() {
+            reads.stats.reboot_under_fault |= live;
+        }
+    }
+
+    /// R3's all-clear: no read fault left.
+    pub fn reads_all_clear(&mut self) {
+        let left = self.lane.link.clear_read_faults();
+        if let Some(reads) = self.reads.as_mut() {
+            for fault in &left {
+                reads.stats.ended(fault);
+            }
+        }
+    }
+
+    /// R1, first half: every distorted question since the last look — what its caller did with the
+    /// answer. A decision a person (or a later start) has to undo is a finding of the table or the
+    /// end of the case. `asked`: the register whose request was just answered, and the answer.
+    pub async fn reads_judge(&mut self, asked: Option<(usize, Option<&Answer>)>) {
+        if self.reads.is_none() {
+            return;
+        }
+        self.lane.link.close_reads(None).await;
+        let mut events = self.lane.link.take_reads();
+        let fns = self.lane.fns();
+        for e in &mut events {
+            let reg = fns
+                .iter()
+                .position(|f| *f == e.fn_id)
+                .expect("a register of the case");
+            if let Some((of, answer)) = asked {
+                if of == reg && is_inline_confirm(e) {
+                    e.answered = Some(answer_text(answer));
+                }
+            }
+            self.note(format!(
+                "   r{reg} asked by {}: {} -> {}",
+                e.caller,
+                e.kind.label(),
+                e.did()
+            ));
+            self.r().stats.event(e);
+            for d in e.decisions() {
+                let Some(f) = known(e, What::Decided(&d)) else {
+                    self.fail(
+                        R1,
+                        format!(
+                            "register {reg}: {} got {} and {}\nTRACE   the rows it wrote: {:?}",
+                            e.caller,
+                            e.kind.label(),
+                            d.label(),
+                            e.rows
+                        ),
+                    );
+                };
+                let mark = match &d {
+                    Decision::Blocked => Some(Mark::Mode("BLOCKED".into())),
+                    Decision::CryptoDegraded => Some(Mark::Mode("CRYPTO_DEGRADED".into())),
+                    Decision::Stopped | Decision::StopRestored => {
+                        Some(Mark::Mode("STOP_MODE".into()))
+                    }
+                    Decision::DocumentManual(id) | Decision::DocumentDead(id) => {
+                        Some(Mark::Document(id.clone()))
+                    }
+                    Decision::ShiftManual => Some(Mark::Shift),
+                    Decision::MarkedForAPerson => None,
+                };
+                let reads = self.r();
+                if let Some(mark) = mark {
+                    reads.taint(reg, f.id, mark);
+                }
+                reads.rows.extend(e.rows.iter().map(|(id, _, _)| *id));
+                reads.stats.finding(f.id);
+            }
+        }
+        if asked.is_some() {
+            self.r().last = events;
+        }
+        // A mode that has changed since is no longer the finding's.
+        let mut modes = Vec::new();
+        for fn_id in &fns {
+            modes.push(gateway::node_mode(self.lane.db(), fn_id).await);
+        }
+        self.r()
+            .taints
+            .retain(|t| !matches!(&t.mark, Mark::Mode(m) if *m != modes[t.reg]));
+    }
+
+    /// R1, second half: the ledger after every step. Nothing is confirmed (`SENT` and on) that the
+    /// tax service does not hold; no register is `BLOCKED` / `CRYPTO_DEGRADED`; with read faults
+    /// alone every register is `ONLINE` and no document and no shift is in manual reconciliation or
+    /// refused.
+    pub async fn reads_state(&self) {
+        let Some(reads) = &self.reads else {
+            return;
+        };
+        for (reg, r) in self.lane.registers.iter().enumerate() {
+            let held: HashSet<String> = (self.lane.link.peer(&r.fn_id).wire_issues().into_iter())
+                .filter_map(|w| w.document_id)
+                .collect();
+            let docs = gateway::ledger(self.lane.db(), &r.fn_id).await;
+            for d in &docs {
+                if matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2" | "ACK")
+                    && !held.contains(&d.document_id)
+                {
+                    self.fail(
+                        R1,
+                        format!(
+                            "register {reg}: marked accepted, and the tax service does not hold \
+                             it: {d:?}"
+                        ),
+                    );
+                }
+                if !reads.link_too
+                    && matches!(
+                        d.state.as_str(),
+                        "REQUIRES_MANUAL_RECONCILIATION" | "REJECTED" | "ABORTED" | "CANCELLED"
+                    )
+                    && !reads.document_taint(&d.document_id)
+                {
+                    self.fail(
+                        R1,
+                        format!("register {reg}: under read faults alone, a document is {d:?}"),
+                    );
+                }
+            }
+            let mode = gateway::node_mode(self.lane.db(), &r.fn_id).await;
+            let wrong = if reads.link_too {
+                matches!(mode.as_str(), "BLOCKED" | "CRYPTO_DEGRADED")
+            } else {
+                mode != "ONLINE"
+            };
+            if wrong && reads.mode_taint(reg).is_none() {
+                self.fail(
+                    R1,
+                    format!("register {reg} is {mode}, and no broken answer it was given says why"),
+                );
+            }
+            let shifts: Vec<String> = sqlx::query_scalar(
+                "SELECT state FROM shifts WHERE fiscal_number = ? \
+                   AND state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR')",
+            )
+            .bind(&r.fn_id)
+            .fetch_all(self.lane.db())
+            .await
+            .unwrap();
+            if !reads.link_too && !shifts.is_empty() && reads.shift_taint(reg).is_none() {
+                self.fail(
+                    R1,
+                    format!("register {reg}: under read faults alone, a shift is {shifts:?}"),
+                );
+            }
+        }
+    }
+
+    /// The document of request `idem` the tax service took, if it did.
+    async fn taken(&self, reg: usize, idem: &str) -> Option<String> {
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        let held: Vec<String> = (self.lane.link.peer(fn_id).wire_issues().into_iter())
+            .filter_map(|w| w.document_id)
+            .collect();
+        lane::documents_of(self.lane.db(), fn_id, idem)
+            .await
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .find(|id| held.contains(id))
+    }
+
+    /// R2 on the answer of the request just asked; and in `reads_only` no request is refused
+    /// unless the program itself asked out of turn. Gives the answer as the witness keeps it: a
+    /// taken document's request that a finding refused has no true answer yet (`NoAnswer`).
+    pub async fn reads_after_fresh_answer(&mut self, ans: Ans) -> Ans {
+        let Some(reads) = &self.reads else {
+            return ans;
+        };
+        let idx = self.w.reqs.len() - 1;
+        let (reg, command, idem) = {
+            let q = &self.w.reqs[idx];
+            (q.reg, q.command, q.idem.clone())
+        };
+        let asked = reads.last.iter().find(|e| is_inline_confirm(e)).cloned();
+        let link_too = reads.link_too;
+        let is_shift = matches!(command, "SHIFT_OPEN" | "Z_REPORT");
+        match &ans {
+            Ans::Refused(code) => {
+                if let Some(doc) = self.taken(reg, &idem).await {
+                    let finding = asked
+                        .as_ref()
+                        .and_then(|e| known(e, What::RefusedThoughTaken).map(|f| (e, f)));
+                    let Some((e, f)) = finding else {
+                        self.fail(
+                            R2,
+                            format!(
+                                "{idem} {command} answered refused ({code}); the tax service took \
+                                 its document {doc}; the broken answer: {:?}",
+                                asked.as_ref().map(|e| (e.caller, e.kind.label()))
+                            ),
+                        );
+                    };
+                    let (kind, rows): (_, Vec<i64>) =
+                        (e.kind, e.rows.iter().map(|(id, _, _)| *id).collect());
+                    let reads = self.r();
+                    reads.taint(reg, f.id, Mark::Request(idem));
+                    reads.rows.extend(rows);
+                    reads.stats.finding(f.id);
+                    if is_shift {
+                        reads.pending_shift.insert(reg, kind);
+                    }
+                    self.w.reqs[idx].ans = Ans::NoAnswer;
+                    return Ans::NoAnswer;
+                }
+                if !link_too && self.reads_explains(reg).is_none() {
+                    let out_of_turn = match self.w.regs[reg].shift {
+                        Shift::Open => command == "SHIFT_OPEN",
+                        Shift::Closed => command != "SHIFT_OPEN",
+                        Shift::Unknown => {
+                            let reads = self.r();
+                            let kind = reads.pending_shift.get(&reg).copied();
+                            let kind = kind.map_or("?", FaultKind::label);
+                            let line = format!(
+                                "{command} refused ({code}) over a shift document answered \
+                                 \"pending\" after {kind}"
+                            );
+                            *reads.stats.pending_refusals.entry(line).or_insert(0) += 1;
+                            true
+                        }
+                    };
+                    if !out_of_turn {
+                        self.fail(
+                            R1,
+                            format!("under read faults alone {idem} {command} is refused: {code}"),
+                        );
+                    }
+                }
+            }
+            Ans::NoAnswer => {
+                if !link_too && asked.is_none() {
+                    self.fail(
+                        R2,
+                        format!(
+                            "under read faults alone {idem} {command} is not confirmed, and no \
+                             broken answer it was given says why"
+                        ),
+                    );
+                }
+                if let (true, Some(e)) = (is_shift, &asked) {
+                    let kind = e.kind;
+                    self.r().pending_shift.insert(reg, kind);
+                }
+            }
+            Ans::Done { .. } => {}
+        }
+        ans
+    }
+
+    /// R2 on a replay (`ans` — its answer): a request whose document the tax service took is never
+    /// refused, unless a finding left it so (`true`: admitted, the witness keeps what it had).
+    pub async fn reads_admits_replay(&mut self, idx: usize, ans: &Ans) -> bool {
+        let Some(reads) = &self.reads else {
+            return false;
+        };
+        let q = self.w.reqs[idx].clone();
+        let Ans::Refused(code) = ans else {
+            return false;
+        };
+        if matches!(q.ans, Ans::Done { .. }) || lane::replay_refused_by_cash_floor(q.command, ans) {
+            return false;
+        }
+        let Some(doc) = self.taken(q.reg, &q.idem).await else {
+            return false;
+        };
+        if reads.request_taint(&q.idem)
+            || reads.document_taint(&doc)
+            || reads.mode_taint(q.reg).is_some()
+        {
+            self.note(format!("the replay of {} refused ({code}): admitted", q.idem));
+            self.r().stats.replays_refused += 1;
+            return true;
+        }
+        self.fail(
+            R2,
+            format!(
+                "the replay of {} {} (answered \"pending\" before) is refused ({code}); the tax \
+                 service holds its document {doc}",
+                q.idem, q.command
+            ),
+        );
+    }
+
+    /// The finding that keeps register `reg` from working (its mode, or its shift), if one does.
+    pub fn reads_explains(&self, reg: usize) -> Option<&'static str> {
+        let reads = self.reads.as_ref()?;
+        (reads.mode_taint(reg).or(reads.shift_taint(reg))).map(|t| t.finding)
+    }
+
+    /// Is a document the tax service holds, and no request was answered done with, one a finding
+    /// left so?
+    pub async fn reads_admits_at_server(&self, reg: usize, id: &str) -> bool {
+        let Some(reads) = &self.reads else {
+            return false;
+        };
+        if reads.document_taint(id) {
+            return true;
+        }
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        for q in self.w.reqs.iter().filter(|q| q.reg == reg) {
+            if q.ans == Ans::NoAnswer
+                && reads.request_taint(&q.idem)
+                && lane::documents_of(self.lane.db(), fn_id, &q.idem)
+                    .await
+                    .iter()
+                    .any(|(d, _, _)| d == id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Was the row written inside a finding's window (P6)?
+    pub fn reads_admits_row(&self, audit_id: i64) -> bool {
+        (self.reads.as_ref()).is_some_and(|r| r.rows.contains(&audit_id))
+    }
+
+    /// The case ran to its end: its numbers into the run's.
+    pub async fn reads_record(&mut self) {
+        let Some(mut reads) = self.reads.take() else {
+            return;
+        };
+        reads.stats.cases = 1;
+        reads.stats.bare = usize::from(reads.bare);
+        reads.stats.settle.push(self.settle_rounds);
+        let mut run = RUN.lock().unwrap();
+        run.get_or_insert_with(Stats::default).add(&reads.stats);
+    }
+}
+
+// ─── the counters and R4's table ──────────────────────────────────────────────────
+
+#[derive(Debug, Default)]
+struct Stats {
+    cases: usize,
+    bare: usize,
+    /// Steps generated and run.
+    steps: BTreeMap<FaultKind, usize>,
+    /// Questions answered under the fault, and those where the gateway was handed something else
+    /// than the truth.
+    used: BTreeMap<FaultKind, usize>,
+    distorted: BTreeMap<FaultKind, usize>,
+    /// Faults that ended (replaced, or the all-clear) with no question met / with some of their
+    /// calls left.
+    unmet: BTreeMap<FaultKind, usize>,
+    partly: BTreeMap<FaultKind, usize>,
+    reboot_under_fault: bool,
+    cases_reboot_under_fault: usize,
+    /// R4: `(caller, kind)` → what it did → how often.
+    table: BTreeMap<(&'static str, FaultKind), BTreeMap<String, usize>>,
+    /// Findings: times seen, and cases they were seen in.
+    findings: BTreeMap<&'static str, usize>,
+    finding_cases: BTreeMap<&'static str, usize>,
+    replays_refused: usize,
+    pending_refusals: BTreeMap<String, usize>,
+    settle: Vec<usize>,
+}
+
+fn add_all<K: Ord + Copy>(to: &mut BTreeMap<K, usize>, from: &BTreeMap<K, usize>) {
+    for (k, n) in from {
+        *to.entry(*k).or_insert(0) += n;
+    }
+}
+
+impl Stats {
+    fn ended(&mut self, fault: &ReadFault) {
+        if fault.used == 0 {
+            *self.unmet.entry(fault.kind).or_insert(0) += 1;
+        } else if fault.calls_left > 0 {
+            *self.partly.entry(fault.kind).or_insert(0) += 1;
+        }
+    }
+
+    fn event(&mut self, e: &ReadEvent) {
+        *self.used.entry(e.kind).or_insert(0) += 1;
+        if e.distorted {
+            *self.distorted.entry(e.kind).or_insert(0) += 1;
+        }
+        let row = self.table.entry((e.caller, e.kind)).or_default();
+        *row.entry(e.did()).or_insert(0) += 1;
+    }
+
+    fn finding(&mut self, id: &'static str) {
+        *self.findings.entry(id).or_insert(0) += 1;
+    }
+
+    fn add(&mut self, one: &Stats) {
+        self.cases += one.cases;
+        self.bare += one.bare;
+        add_all(&mut self.steps, &one.steps);
+        add_all(&mut self.used, &one.used);
+        add_all(&mut self.distorted, &one.distorted);
+        add_all(&mut self.unmet, &one.unmet);
+        add_all(&mut self.partly, &one.partly);
+        self.cases_reboot_under_fault += usize::from(one.reboot_under_fault);
+        for (at, row) in &one.table {
+            for (did, n) in row {
+                *(self.table.entry(*at).or_default())
+                    .entry(did.clone())
+                    .or_insert(0) += n;
+            }
+        }
+        add_all(&mut self.findings, &one.findings);
+        for id in one.findings.keys() {
+            *self.finding_cases.entry(id).or_insert(0) += 1;
+        }
+        self.replays_refused += one.replays_refused;
+        for (line, n) in &one.pending_refusals {
+            *self.pending_refusals.entry(line.clone()).or_insert(0) += n;
+        }
+        self.settle.extend(&one.settle);
+    }
+}
+
+/// The run's numbers (each test function is its own process under nextest).
+static RUN: Mutex<Option<Stats>> = Mutex::new(None);
+
+/// Print the run's numbers and R4's table; give what makes the run red at its end: a fault that
+/// was used and changed nothing (the lane's own defect), a finding under an ordinary fault.
+pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
+    let guard = RUN.lock().unwrap();
+    let empty = Stats::default();
+    let s = guard.as_ref().unwrap_or(&empty);
+    let mut red = Vec::new();
+    eprintln!(
+        "TRACE READ LANE {title}: {} cases ran to their end ({} bare; {asked} new ones asked for, \
+         FUZZ_CASES = {fuzz_cases}); {} with a Reboot under a live read fault",
+        s.cases, s.bare, s.cases_reboot_under_fault
+    );
+    let of = |m: &BTreeMap<FaultKind, usize>, k: FaultKind| m.get(&k).copied().unwrap_or(0);
+    for k in KINDS {
+        let (steps, used, distorted) = (of(&s.steps, k), of(&s.used, k), of(&s.distorted, k));
+        let mut mark = "";
+        if used != distorted {
+            mark = "   <-- MISMATCH: a fault that changed nothing";
+            red.push(format!(
+                "MISMATCH {}: {used} questions answered under it, {distorted} read calls actually \
+                 distorted",
+                k.label()
+            ));
+        } else if distorted == 0 {
+            mark = "   <-- ZERO: no question distorted";
+        }
+        eprintln!(
+            "TRACE   fault {:<20} steps {steps:>4}, questions under it {used:>4}, actually \
+             distorted {distorted:>4}; ended unmet {}, ended partly used {}{mark}",
+            k.label(),
+            of(&s.unmet, k),
+            of(&s.partly, k),
+        );
+    }
+    for caller in callers() {
+        let rows: Vec<_> = s.table.iter().filter(|((c, _), _)| *c == caller).collect();
+        if rows.is_empty() {
+            eprintln!("TRACE   R4 {caller} | ZERO: never given a broken answer");
+        }
+        for ((_, kind), row) in rows {
+            let cells: Vec<String> = row.iter().map(|(did, n)| format!("{n} x {did}")).collect();
+            eprintln!("TRACE   R4 {caller} | {} | {}", kind.label(), cells.join("; "));
+        }
+    }
+    for f in KNOWN_READ_FINDINGS {
+        let n = s.findings.get(f.id).copied().unwrap_or(0);
+        let cases = s.finding_cases.get(f.id).copied().unwrap_or(0);
+        let class = if f.ordinary { "RED (ordinary)" } else { "finding" };
+        eprintln!("TRACE   {} {class}: {n} times in {cases} cases — {}", f.id, f.what);
+        if f.ordinary && n > 0 {
+            red.push(format!("{} ({n} times in {cases} cases): {} — {}", f.id, f.what, f.place));
+        }
+    }
+    eprintln!(
+        "TRACE   replays of a taken document refused after a finding: {}",
+        s.replays_refused
+    );
+    for (line, n) in &s.pending_refusals {
+        eprintln!("TRACE   refused over a pending shift: {n} x {line}");
+    }
+    let max = s.settle.iter().copied().max().unwrap_or(0);
+    let within = |hi: usize| s.settle.iter().filter(|r| **r <= hi).count();
+    eprintln!(
+        "TRACE   settle rounds: max {max}; <=2: {}, <=8: {}, <=30: {}, <=90: {}",
+        within(2),
+        within(8),
+        within(30),
+        within(90)
+    );
+    red
+}
+
+/// Every id once, every finding's fields filled in.
+pub fn findings_are_well_formed() {
+    let ids: BTreeSet<&str> = KNOWN_READ_FINDINGS.iter().map(|f| f.id).collect();
+    assert_eq!(ids.len(), KNOWN_READ_FINDINGS.len(), "an id twice");
+    for f in KNOWN_READ_FINDINGS {
+        assert!(f.id.starts_with("READ-") && !f.what.is_empty() && !f.place.is_empty());
+    }
+}
