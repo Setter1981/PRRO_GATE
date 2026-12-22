@@ -398,6 +398,7 @@ pub async fn apply_arrived_report(
         .bind(id)
         .execute(&mut *conn)
         .await?;
+        crate::channel::reported(conn, id, r.updates.as_ref(), now).await?;
     }
     // The PC's name for this report's alerts — after its host data (a host name) is stored.
     let name = install_name(conn, id).await;

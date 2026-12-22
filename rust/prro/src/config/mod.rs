@@ -165,7 +165,18 @@ pub struct UpdatesCfg {
     /// an urgent one does (at the first moment nothing is in flight, shift open or not).
     /// Default [`ESCALATE_AFTER_DAYS`]; `0` — never.
     pub escalate_after_days: u32,
+    /// The channels the developer's collector may move this gateway's updates to, by its answer
+    /// to a report (`update::channel`): names, or the one word `any`. An empty list — never. It
+    /// binds the collector only, not a person at this PC.
+    ///
+    /// Default `any` — until the mass pilots are finished, then reviewed (the operator,
+    /// 2026-12-22): tightening it is a change of [`COLLECTOR_CHANNELS`].
+    pub collector_channels: Vec<String>,
 }
+
+/// [`UpdatesCfg::collector_channels`]'s default: any channel — until the mass pilots are finished,
+/// then reviewed.
+pub const COLLECTOR_CHANNELS: &[&str] = &["any"];
 
 /// [`UpdatesCfg::escalate_after_days`]'s default: three days.
 pub const ESCALATE_AFTER_DAYS: u32 = 3;
@@ -189,6 +200,7 @@ impl Default for UpdatesCfg {
             preflight_timeout_secs: 180,
             quiet_wait_secs: 60,
             escalate_after_days: ESCALATE_AFTER_DAYS,
+            collector_channels: COLLECTOR_CHANNELS.iter().map(|c| c.to_string()).collect(),
         }
     }
 }
@@ -294,6 +306,13 @@ impl UpdatesCfg {
     /// `check_interval_secs` clamped to 60 s … 1 day.
     pub fn clamped_check_interval_secs(&self) -> u64 {
         self.check_interval_secs.clamp(60, 86_400)
+    }
+
+    /// May the collector move this gateway's updates to `channel`?
+    pub fn collector_may_choose(&self, channel: &str) -> bool {
+        self.collector_channels
+            .iter()
+            .any(|c| c == "any" || c == channel)
     }
 
     /// Refuse an update source whose address carries a user name or a password: the address

@@ -33,6 +33,7 @@ pub fn routes(base: &str) -> Router<Shared> {
             get(installation).post(installation_save),
         )
         .route(&p("/install/:id/pace"), post(pace_save))
+        .route(&p("/install/:id/channel"), post(channel_save))
         .route(&p("/problems"), get(problems))
         .route(&p("/problem/:fp"), get(problem).post(problem_save))
         .route(&p("/crashes"), get(crashes))
@@ -586,6 +587,7 @@ async fn installation_body(
         opt(&s(&i, 11)),
     ));
     b.push_str(&crate::pace::block(st, id, csrf).await?);
+    b.push_str(&crate::channel::block(st, id, csrf).await?);
 
     let regs = sqlx::query(
         "SELECT r.ordinal, r.fiscal_number, r.mode, r.node_mode, r.shift_state, \
@@ -1203,6 +1205,54 @@ async fn pace_save(
                     .into_response();
             };
             crate::pace::set(&st.pool, Some(&id), every_s, for_s, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Wish another update channel for the installation, or take that back (as `prro-collector
+/// set-channel` / `clear-channel`).
+async fn channel_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<ChannelForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "clear" => crate::channel::clear(&st.pool, Some(&id)).await,
+        "set" => {
+            let Ok(channel) = crate::channel::parse(&f.channel) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "назва каналу: від 1 до 32 символів a-z, 0-9 і «-», не з «-» на початку",
+                )
+                    .into_response();
+            };
+            crate::channel::set(&st.pool, Some(&id), &channel, st.now()).await
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };

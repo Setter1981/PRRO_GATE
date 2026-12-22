@@ -38,7 +38,19 @@ pub fn store(dir: &Path, manifest: &[u8], sig: &str, sig2: &[u8]) -> std::io::Re
     write_atomically(&dir.join(MANIFEST), manifest)
 }
 
-/// The staged release's signed files — `(manifest bytes, .sig text, .sig2 bytes)` — or `None`
+/// Forget the staged release: a start finds none. The manifest goes FIRST — without it the rest
+/// is nothing. (The package stays where it is: unnamed by a manifest, nothing installs it.)
+pub fn remove(dir: &Path) -> std::io::Result<()> {
+    for name in [MANIFEST, SIG, SIG2] {
+        match std::fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The staged release's signed files —`(manifest bytes, .sig text, .sig2 bytes)` — or `None`
 /// when any of them is missing or unreadable (absent or incomplete).
 pub fn load(dir: &Path) -> Option<(Vec<u8>, String, Vec<u8>)> {
     let manifest = std::fs::read(dir.join(MANIFEST)).ok()?;

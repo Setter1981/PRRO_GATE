@@ -6,9 +6,10 @@
 //! [`SOON_AFTER`]) once the journal signals a new "our defect" problem; and at once when a
 //! register's node mode differs from the one last reported — at least [`MODE_CHANGE_GAP`] after
 //! the report before it, so what changed inside the gap goes, in its last state, when the gap
-//! passes. The collector may ask for reports more often for a while ([`Faster`]): that is the
-//! only thing its answer changes here, and only the report's own interval — not the pulse, not
-//! the queue's retries, not [`MODE_CHANGE_GAP`]. The queue is sent
+//! passes. The collector may ask for reports more often for a while ([`Faster`]): that changes
+//! only the report's own interval — not the pulse, not the queue's retries, not
+//! [`MODE_CHANGE_GAP`]. It may name the update channel it wishes for this installation: handed to
+//! the update controller, which judges it (`update::channel`). The queue is sent
 //! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
 //! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A report the collector answers with a 4xx other
 //! than 408 / 429 — it refuses THAT report — [`REFUSALS_TO_SET_ASIDE`] times is set aside
@@ -113,6 +114,8 @@ pub struct Runner {
     head_refused: Option<(u64, u32)>,
     faster: Option<Faster>,
     monotonic: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// The gateway's own updates: a report says their channel, an answer may name another.
+    updates: Option<Arc<crate::update::controller::UpdateController>>,
 }
 
 impl Runner {
@@ -133,7 +136,16 @@ impl Runner {
             head_refused: None,
             faster: None,
             monotonic: Arc::new(Instant::now),
+            updates: None,
         }
+    }
+
+    pub fn with_updates(
+        mut self,
+        updates: Option<Arc<crate::update::controller::UpdateController>>,
+    ) -> Self {
+        self.updates = updates;
+        self
     }
 
     /// Judge how long a faster pace lasts by this clock (tests move it by hand).
@@ -222,7 +234,7 @@ impl Runner {
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
                 if let Sent::Delivered(advice) = &sent {
-                    self.answered(advice.as_ref()).await;
+                    self.answered(advice.as_ref(), now).await;
                 }
                 did.pulse = Some(sent);
             }
@@ -261,7 +273,11 @@ impl Runner {
                 now - t >= chrono::Duration::from_std(MODE_CHANGE_GAP).unwrap_or_default()
             });
         if self.last_report.is_none_or(|t| now - t >= every) || soon || mode_changed {
-            let built = build::build_at_pace(
+            let updates = match &self.updates {
+                Some(updates) => Some(updates.for_report(&self.pool).await),
+                None => None,
+            };
+            let built = build::build_in_loop(
                 &self.pool,
                 build::Inputs {
                     handle: &self.handle,
@@ -271,6 +287,7 @@ impl Runner {
                     clock: self.clock_check.as_ref().map(ClockCheck::status),
                 },
                 Some(pace),
+                updates,
             )
             .await?;
             let dropped = queue::push(
@@ -332,7 +349,7 @@ impl Runner {
                 match send::post(&target, body, true).await {
                     Sent::Delivered(advice) => {
                         queue::delivered(&self.handle.queue_dir, &item)?;
-                        self.answered(advice.as_ref()).await;
+                        self.answered(advice.as_ref(), now).await;
                         did.delivered += 1;
                         self.head_refused = None;
                         self.backoff = BACKOFF_START;
@@ -432,8 +449,9 @@ impl Runner {
     }
 
     /// The collector took a report or a pulse: what its answer (if any) changes. The report pace
-    /// is always what the newest answer says — none ends a faster one.
-    async fn answered(&mut self, answer: Option<&c::Advice>) {
+    /// is always what the newest answer says — none ends a faster one. The update channel it
+    /// wishes is the update controller's to judge; what came of it goes with a report soon.
+    async fn answered(&mut self, answer: Option<&c::Advice>, now: DateTime<Utc>) {
         let configured_s = self.handle.cfg.clamped_interval_seconds();
         let faster = Faster::from_answer(answer, configured_s, (self.monotonic)());
         match (self.faster, faster) {
@@ -452,11 +470,18 @@ impl Runner {
         if let Some(a) = answer.filter(|a| a.latest_version.is_some() || a.notice.is_some()) {
             self.keep_advice(a).await;
         }
+        if let Some(updates) = &self.updates {
+            let wish = answer.and_then(|a| a.update_channel.as_deref());
+            if updates.collector_wish(wish).await {
+                self.report_soon(now);
+            }
+        }
     }
 
     async fn keep_advice(&self, advice: &c::Advice) {
         let shown = c::Advice {
             report_faster: None,
+            update_channel: None,
             latest_version: advice
                 .latest_version
                 .as_ref()

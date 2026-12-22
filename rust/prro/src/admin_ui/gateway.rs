@@ -361,6 +361,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
     if let Some(updates) = st.updates() {
         let status = updates.status_with_switch(&st.inner.main).await;
         body.push_str(&update_block(&status, &sess.csrf, None));
+        body.push_str(&channel_block(&st, updates, &sess.csrf, None).await);
     }
 
     signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
@@ -486,6 +487,113 @@ fn update_block(
     ));
     b.push_str("</div>");
     b
+}
+
+/// Where the update channel's form posts.
+pub const CHANNEL_PATH: &str = "/shliuz/onovlennia/kanal";
+
+/// The update channel's block, beside the self-update's: which one is in force, who chose it, and
+/// the switch — the same as `prro admin update channel <name>` (`update::channel`).
+async fn channel_block(
+    st: &AdminUiState,
+    updates: &crate::update::controller::UpdateController,
+    csrf: &str,
+    answer: Option<(Tone, &str)>,
+) -> String {
+    let mut b = String::from("<h2 id=\"kanal\">Канал оновлень</h2><div class=\"card\">");
+    if let Some((tone, text)) = answer {
+        b.push_str(&format!("<p>{}</p>", badge(text, tone)));
+    }
+    let now = match updates.channel(&st.inner.main).await {
+        Ok(now) => now,
+        Err(e) => {
+            b.push_str(&format!("<p>Не прочитано: {}</p></div>", esc(&e.to_string())));
+            return b;
+        }
+    };
+    let Some(name) = now.name else {
+        b.push_str(
+            "<p>Адреса в <span class=\"mono\">[updates] manifest_url</span> каналу не називає: \
+             перемикати нічого.</p></div>",
+        );
+        return b;
+    };
+    let chosen = match &now.set {
+        Some((via, at)) => format!("{}, {}", channel_chosen_by(via), esc(at)),
+        None => "у файлі налаштувань".to_string(),
+    };
+    b.push_str("<dl>");
+    b.push_str(&row(
+        "Канал",
+        &format!("<span class=\"mono\">{}</span>", esc(&name)),
+    ));
+    b.push_str(&row("Вибрано", &chosen));
+    b.push_str("</dl>");
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"{CHANNEL_PATH}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <input name=\"channel\" maxlength=\"32\" required> \
+         <button type=\"submit\">Перейти на канал</button></form>\
+         <p class=\"small\">Спершу шлюз перевіряє, що на новому каналі є підписаний випуск, — \
+         інакше нічого не змінюється. Завантажене зі старого каналу забувається. На старішу \
+         версію перехід не повертає. Чи вмикати оновлення і хто їх встановлює, канал не змінює. \
+         Канал може змінити й розробник; заборонити — \
+         <span class=\"mono\">[updates] collector_channels = []</span>.</p></div>",
+        esc(csrf)
+    ));
+    b
+}
+
+/// Who chose the channel, in words.
+fn channel_chosen_by(via: &str) -> &'static str {
+    match via {
+        crate::update::channel::VIA_COLLECTOR => "розробник (збирач звітів)",
+        super::AUDIT_ACTOR => "на цій сторінці",
+        auto_install::VIA_CLI => "командою prro admin",
+        _ => "—",
+    }
+}
+
+/// `POST /shliuz/onovlennia/kanal` — take the updates from another channel: the same
+/// [`crate::update::controller::UpdateController::set_channel`] as the command line's.
+pub(super) async fn set_channel(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    use crate::update::channel::{Refused, Set};
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let Some(updates) = st.updates().cloned() else {
+        return super::pages::not_found().await;
+    };
+    let name = form.get("channel").map_or("", |c| c.trim());
+    let (tone, text) = match updates.set_channel(name, super::AUDIT_ACTOR).await {
+        Ok(Set::Changed { to, offers, .. }) => (Tone::Ok, format!("Збережено: канал {to}. {offers}")),
+        Ok(Set::Unchanged(_)) => (Tone::Info, "Без змін: цей канал уже вибрано.".to_string()),
+        Err(refused) => {
+            let why = match &refused {
+                Refused::BadName => {
+                    "назва каналу — від 1 до 32 символів a-z, 0-9 і «-», не з «-» на початку".into()
+                }
+                Refused::NotProven(why) => format!("на каналі немає перевіреного випуску ({why})"),
+                Refused::Busy => "саме триває перевірка або встановлення; спробуйте ще раз".into(),
+                other => other.line(),
+            };
+            (Tone::Bad, format!("Канал не змінено: {why}."))
+        }
+    };
+    let status = updates.status_with_switch(&st.inner.main).await;
+    let body = format!(
+        "<h1>Шлюз</h1>{}{}",
+        update_block(&status, &sess.csrf, None),
+        channel_block(&st, &updates, &sess.csrf, Some((tone, &text))).await
+    );
+    signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
 
 /// Where the switch "only by the button" posts.

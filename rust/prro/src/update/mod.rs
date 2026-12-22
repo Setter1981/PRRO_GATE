@@ -31,6 +31,8 @@
 //!   it ([`second_signature::may_install`], the one decision every path asks).
 //! * [`auto_install`] — "only by the button": the client's switch that forbids the loop's own
 //!   install (checked, downloaded and staged as before; installed only by the operator).
+//! * [`channel`] — which channel the releases come from: the config file's, or the one switched to
+//!   (the command line, the admin page, the developer's collector).
 //! * [`staged_release`] — the staged release's signed files kept on disk, so a start can verify
 //!   it again and install it before it serves.
 //! * [`pending`] — since when a release has been pending (a normal one waiting too long is
@@ -38,6 +40,7 @@
 
 pub mod apply;
 pub mod auto_install;
+pub mod channel;
 pub mod controller;
 pub mod decision;
 pub mod fetch;
@@ -86,6 +89,11 @@ pub mod events {
     /// The operator moved the automatic-install switch (`auto_install`): the old and the new
     /// position and the entrance. Not written when the position was already in force.
     pub const AUTO_INSTALL_SET: &str = "UPDATE_AUTO_INSTALL_SET";
+    /// The update channel was switched (`channel`): from, to, who.
+    pub const CHANNEL_SET: &str = "UPDATE_CHANNEL_SET";
+    /// A request to switch it was refused: the channel, who, the reason's code. The collector's:
+    /// once per wish and reason.
+    pub const CHANNEL_REFUSED: &str = "UPDATE_CHANNEL_REFUSED";
     /// A normal release waited `[updates] escalate_after_days` for a moment with every shift
     /// closed and is installed as an urgent one from then on (WARNING, once per release — the
     /// problem journal's entry, `pending::report_waited`).

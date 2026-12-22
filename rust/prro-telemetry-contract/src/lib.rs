@@ -99,6 +99,54 @@ pub struct Report {
     /// the collector asked for ([`Advice::report_faster`]). Absent from older senders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace: Option<ReportPace>,
+    /// The gateway's own updates: the channel they come from. Absent from older senders and from
+    /// a service that runs without its update controller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Updates>,
+}
+
+/// Where a gateway takes its own updates from. No path of the PC, no address of the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// `[updates] enabled`: off — nothing is checked or installed, whatever the channel.
+    pub enabled: bool,
+    /// The channel in force. Absent when the configured address names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// Who chose it: `collector`, `cli`, `admin_ui`. Absent — the config file's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_set_by: Option<String>,
+    /// When they did (RFC 3339, UTC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_set_at: Option<String>,
+    /// The last look at the channel in this run of the gateway: when, and what came of it —
+    /// `checking`, `up_to_date`, `staged`, `waits_second_signature`, `refused`, `not_retried`,
+    /// `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<String>,
+    /// The last request to change the channel that was refused; absent once one succeeds, or the
+    /// collector takes its refused wish back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_refused: Option<ChannelRefused>,
+}
+
+/// A refused request to change the update channel: nothing was changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelRefused {
+    /// The channel asked for (at most 32 characters).
+    pub channel: String,
+    /// Who asked: `collector`, `cli`, `admin_ui`.
+    pub by: String,
+    /// `NOT_ALLOWED`, `BAD_NAME`, `NO_SOURCE`, `NO_CHANNEL_IN_ADDRESS`, `NOT_PROVEN`, …
+    pub code: String,
+    /// `NOT_PROVEN`: what the channel's manifest showed, one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub at: String,
 }
 
 /// The pace a report was made under.
@@ -198,8 +246,9 @@ pub struct UserReport {
 
 /// The collector's optional answer body to a report or a pulse (small; read up to a cap;
 /// unknown fields ignored). `latest_version` and `notice` are ADVISORY: the gateway shows them on
-/// the admin overview and does nothing else with them. `report_faster` is the one thing it acts
-/// on, and all it can change is how often the gateway makes its reports, for a while.
+/// the admin overview and does nothing else with them. It acts on two things only:
+/// `report_faster` — how often it makes its reports, for a while — and `update_channel` — which
+/// channel its own updates come from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advice {
@@ -211,6 +260,12 @@ pub struct Advice {
     /// without it ends a faster pace at once. An older gateway ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_faster: Option<ReportFaster>,
+    /// The channel the collector wants this installation's updates to come from, repeated until
+    /// a report shows it ([`Updates::channel`]). The gateway takes it once, if its config allows
+    /// (`[updates] collector_channels`) and the channel's manifest verifies; what installs, and
+    /// when, stays by the gateway's own rules. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<String>,
 }
 
 /// The collector's wish for more frequent reports. The gateway keeps `every_s` between
@@ -229,6 +284,15 @@ pub struct ReportFaster {
 pub const FASTEST_REPORT_S: u32 = 30;
 /// The longest a gateway keeps a faster pace after one answer, seconds (24 h).
 pub const LONGEST_FASTER_S: u32 = 24 * 3600;
+
+/// An update channel's name: 1 to 32 of `a-z`, `0-9`, `-`, not beginning with `-`.
+pub fn channel_name_ok(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// The request header carrying `[telemetry] enrollment_key` (a key the collector issued; it
 /// accepts a NEW installation only with one). Never in a body.
@@ -1104,6 +1168,84 @@ mod tests {
             let read: ReportBefore = serde_json::from_str(&sent).unwrap();
             assert_eq!((read.seq, read.install_id.as_str()), (3, "ab"));
         }
+    }
+
+    /// The channel the collector wishes and what a report says of the updates are additive both
+    /// ways: absent, they send no key; an older gateway reads the answer, an older collector the
+    /// report; a newer reader takes an updates block with only some of its fields.
+    #[test]
+    fn the_update_channel_is_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert_eq!(none.update_channel, None);
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#
+        );
+        let wish = Advice {
+            update_channel: Some("pilot".into()),
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert!(text.contains(r#""update_channel":"pilot""#), "{text}");
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wish, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            report_faster: Option<ReportFaster>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.report_faster),
+            (Some("0.2.2"), None)
+        );
+
+        let old: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.updates, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"updates\""));
+        let new = Report {
+            updates: Some(Updates {
+                enabled: true,
+                channel: Some("demo".into()),
+                channel_refused: Some(ChannelRefused {
+                    channel: "pilot".into(),
+                    by: "collector".into(),
+                    code: "NOT_ALLOWED".into(),
+                    why: None,
+                    at: "2026-12-22T09:59:00Z".into(),
+                }),
+                ..Updates::default()
+            }),
+            ..old
+        };
+        let sent = serde_json::to_string(&new).unwrap();
+        for absent in ["channel_set_by", "last_check", "\"why\""] {
+            assert!(!sent.contains(absent), "{absent}: {sent}");
+        }
+        assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
+
+        /// `Report` before the updates (its required fields).
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            seq: u64,
+            install_id: String,
+        }
+        let read: ReportBefore = serde_json::from_str(&sent).unwrap();
+        assert_eq!((read.seq, read.install_id.as_str()), (3, "ab"));
+
+        let partial: Updates = serde_json::from_str(r#"{"channel":"demo"}"#).unwrap();
+        assert_eq!(partial.channel.as_deref(), Some("demo"));
+        assert!(!partial.enabled && partial.channel_refused.is_none());
     }
 
     /// The count of reports set aside is additive: 0 from an older sender, and the reader of

@@ -522,6 +522,8 @@ where
     // (`update::controller::UpdateController::install_at_start`: it asks for the install, which
     // is a stop of this round).
     if let Some(updates) = app.updates() {
+        // First: which channel it comes from — an address changed in the config drops the switch.
+        updates.take_up_channel(app.db()).await;
         updates.install_at_start(app.db()).await;
     }
     // A stop asked for while the service started (a signal, or that install) is honoured
@@ -722,7 +724,8 @@ where
     if app.config().telemetry.url().is_some() {
         let runner =
             crate::telemetry::runner::Runner::new(app.db().clone(), telemetry_handle.clone())
-                .with_clock_check(clock_check.clone());
+                .with_clock_check(clock_check.clone())
+                .with_updates(app.updates().cloned());
         tasks.push(SupervisedTask::runs_until_shutdown(
             "telemetry",
             crate::telemetry::runner::spawn_loop(

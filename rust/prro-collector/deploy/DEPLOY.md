@@ -3,7 +3,7 @@
 One binary, one config, one SQLite file. It listens on loopback; the site's web server forwards
 one sub-path (or one host name) to it over TLS. It observes: its answer to a gateway is the
 `[advice]` from the config, which the gateway only shows, and — where it was asked for (section 6)
-— a wish for more frequent reports for a while. Nothing else.
+— a wish for more frequent reports for a while, or for another update channel. Nothing else.
 
 ## 1. Install
 
@@ -154,6 +154,9 @@ Going back to an older binary after a migration has run: it refuses the newer da
 - `0013_report_pace` — `report_pace`: the more frequent reports asked of an installation (every
   N seconds, until when); on `installations`: `pace_every_s` / `pace_left_s`, the pace its newest
   report says it was made under (NULL from an older gateway). Additive.
+- `0014_update_channel` — `channel_wishes`: the update channel wished for an installation, how many
+  reports have come since, when one showed it; on `installations`: `updates_json`, what the newest
+  report says of the gateway's updates (NULL from an older gateway). Additive.
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
@@ -239,6 +242,24 @@ PC's page says which interval its newest report was made under. The cost: at 30 
 reports a day instead of 96 — by the figures of section 4 about 9 MB of traffic and 7.5 MB of
 database a day per PC, the raw reports kept `[retention] raw_reports_days` or until `db_max_bytes`
 evicts the oldest ones of ALL the PCs.
+
+Another update channel (or on the PC's page, «Оновлення шлюзу»):
+
+```sh
+prro-collector set-channel   --config … --install-id <id> --channel pilot
+prro-collector set-channel   --config … --all --channel pilot         # every installation known now
+prro-collector clear-channel --config … --install-id <id>             # or --all: while it waits
+```
+
+Publish the release to the channel FIRST, then wish it: the gateway fetches and verifies the
+channel's manifest before it switches, and refuses a channel that has none. The wish is named in
+every answer until a report shows the channel, and never again after: whoever changes the channel on
+the PC later is not overruled. The page: «Канал: demo → pilot (очікує)»; «не виконано» with the
+gateway's reason, or without one after three reports that show another channel (an older gateway
+ignores the wish). A refused wish goes on being named, and the gateway tries it again at its check
+interval, until `clear-channel`. The switch changes where releases come from and nothing else:
+updates off, and "only by the button", stand; the program is never downgraded — a PC moved to a
+channel with an older release waits there for a newer one. To move a PC back, wish its old channel.
 
 ## 7. The overview and the days
 

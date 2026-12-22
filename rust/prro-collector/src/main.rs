@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, Subcommand};
 use prro_collector::config::Config;
 use prro_collector::state::{self, DiskProbe, SystemClock};
-use prro_collector::{auth, export, logfile, pace, router, spawn_loops, store, web};
+use prro_collector::{auth, channel, export, logfile, pace, router, spawn_loops, store, web};
 
 #[derive(Parser)]
 #[command(
@@ -114,6 +114,32 @@ enum Cmd {
     /// Take the wish for more frequent reports back: the installation returns to its own interval
     /// with the next answer.
     ClearPace {
+        #[arg(long)]
+        config: PathBuf,
+        /// The full id.
+        #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+        install_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Wish another update channel for an installation (or for every one known now, --all): named
+    /// in every answer until a report shows it, never again after. Publish the release to the
+    /// channel FIRST: the gateway verifies the channel before it switches.
+    SetChannel {
+        #[arg(long)]
+        config: PathBuf,
+        /// The full id.
+        #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+        install_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// The channel: 1 to 32 of a-z, 0-9 and `-`.
+        #[arg(long, value_parser = channel::parse)]
+        channel: String,
+    },
+    /// Take a wish for another update channel back while it waits. A PC that has switched already
+    /// stays where it is: to move it back, wish the channel it was on.
+    ClearChannel {
         #[arg(long)]
         config: PathBuf,
         /// The full id.
@@ -315,6 +341,28 @@ async fn main() -> anyhow::Result<()> {
             let (_, pool) = open(&config).await?;
             let n = pace::clear(&pool, install_id.as_deref()).await?;
             anyhow::ensure!(n > 0, "no more frequent reports were asked for");
+            println!("ok, installations: {n}");
+        }
+        Cmd::SetChannel {
+            config,
+            install_id,
+            all: _,
+            channel,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let n =
+                channel::set(&pool, install_id.as_deref(), &channel, chrono::Utc::now()).await?;
+            anyhow::ensure!(n > 0, "no such installation");
+            println!("ok, installations: {n}");
+        }
+        Cmd::ClearChannel {
+            config,
+            install_id,
+            all: _,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let n = channel::clear(&pool, install_id.as_deref()).await?;
+            anyhow::ensure!(n > 0, "no wish for another channel is waiting");
             println!("ok, installations: {n}");
         }
         Cmd::DeleteInstallation {

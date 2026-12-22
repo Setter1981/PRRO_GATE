@@ -23,6 +23,10 @@
 //! effect without a restart. The operator's `install` does not read it: the same rules as
 //! always, no override.
 //!
+//! The update channel ([`super::channel`]): every check reads the one in force
+//! ([`UpdateController::source`]), so a switch ([`UpdateController::set_channel`]) takes effect
+//! without a restart.
+//!
 //! The second signature (design §12.2) is REQUIRED ([`super::second_signature`]): a check
 //! takes the manifest and its `.sig` by the old rule first, then `.sig2` and the trust root,
 //! and only on [`second_signature::may_install`]'s yes anything about the package — so a
@@ -44,6 +48,7 @@ use tokio::sync::watch;
 
 use super::apply::{Layout, Staged};
 use super::auto_install::{self, AutoInstall};
+use super::channel;
 use super::decision::{decide, read_ledger, Decision, Snapshot};
 use super::fetch;
 use super::manifest::{verify_manifest, Refusal, Release, Trust, Urgency, Version};
@@ -214,6 +219,9 @@ impl ObservedSecondSignature {
     }
 }
 
+/// [`UpdateController::last_look`] while a check goes on.
+const CHECKING: &str = "checking";
+
 /// The exit code of the operator's `install` refused because the release's second signature is
 /// not enough (EX_NOPERM) — not "not now" (`75`): the release as it stands is never installed.
 pub const EXIT_SECOND_SIGNATURE: i32 = 77;
@@ -307,6 +315,11 @@ pub struct UpdateController {
     /// This start may install a staged release before it serves ([`Self::install_at_start`]);
     /// taken once.
     install_at_start: AtomicBool,
+    /// The last look at the source in one word ([`Self::last_look`]).
+    looked: Mutex<Option<(chrono::DateTime<chrono::Utc>, &'static str)>>,
+    /// The collector's wish that was refused for a reason worth a wait, and when it was last
+    /// tried ([`Self::collector_wish`]).
+    wish_tried: Mutex<Option<(String, std::time::Instant)>>,
 }
 
 /// A staged release waiting for its moment.
@@ -352,6 +365,8 @@ impl UpdateController {
             waiting: Mutex::new(None),
             pending_restart: Mutex::new(None),
             install_at_start: AtomicBool::new(false),
+            looked: Mutex::new(None),
+            wish_tried: Mutex::new(None),
         })
     }
 
@@ -509,12 +524,259 @@ impl UpdateController {
         }
     }
 
-    /// `status`, with the automatic-install switch read from `pool` (the database it lives in);
-    /// a failed read leaves it `None`.
+    /// `status`, with what the database holds read from `pool`: the automatic-install switch (a
+    /// failed read leaves it `None`) and the address of the channel in force.
     pub async fn status_with_switch(&self, pool: &sqlx::SqlitePool) -> Status {
         let mut status = self.status();
         status.auto_install = auto_install::mode(pool).await.ok();
+        if let Ok(now) = self.channel(pool).await {
+            status.manifest_url = now.address.as_deref().map(crate::config::shown_address);
+        }
         status
+    }
+
+    /// The update channel in force ([`channel`]).
+    pub async fn channel(&self, pool: &sqlx::SqlitePool) -> sqlx::Result<channel::InForce> {
+        channel::in_force(pool, self.cfg.manifest_url.as_deref()).await
+    }
+
+    /// The last look at the source by this run of the service: when, and what came of it —
+    /// `checking`, `up_to_date`, `staged`, `waits_second_signature`, `refused`, `not_retried`,
+    /// `failed`.
+    pub fn last_look(&self) -> Option<(chrono::DateTime<chrono::Utc>, &'static str)> {
+        *lock(&self.looked)
+    }
+
+    fn looked(&self, what: &'static str) {
+        *lock(&self.looked) = Some((chrono::Utc::now(), what));
+    }
+
+    /// At the start, before a staged release may be installed: a switch of the channel set over
+    /// another configured address is dropped — and what is staged was then taken from the channel
+    /// it named, so that is forgotten too.
+    pub async fn take_up_channel(&self, pool: &sqlx::SqlitePool) {
+        match channel::drop_stale(pool, self.cfg.manifest_url.as_deref()).await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::info!(target: "prro::update", "[updates] manifest_url has changed: the channel switched to before is dropped");
+                if let Err(e) = self.forget_staged(pool).await {
+                    tracing::warn!(target: "prro::update", "{}", e.line());
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "prro::update", error = %e, "whether the switch of the update channel still stands could not be read");
+            }
+        }
+    }
+
+    /// Forget the staged release, in memory and on disk: nothing of it is installed any more —
+    /// by the loop, the operator or a start. Refused when its install has been asked for already.
+    async fn forget_staged(&self, pool: &sqlx::SqlitePool) -> Result<(), channel::Refused> {
+        let was = {
+            // `install` hands over what is staged under this lock.
+            let mut staged = lock(&self.staged);
+            if self.install.borrow().is_some() {
+                return Err(channel::Refused::Busy);
+            }
+            staged.take()
+        };
+        let dir = super::staged_release::dir_in(&self.layout.staging_dir);
+        if let Err(e) = super::staged_release::remove(&dir) {
+            self.set_staged(was);
+            return Err(channel::Refused::Staged(e.to_string()));
+        }
+        *lock(&self.second_signature) = None;
+        self.note_waiting(None, None);
+        pending::clear(pool).await;
+        Ok(())
+    }
+
+    /// Take the updates from the channel `name` from now on; `via` — who asks (module
+    /// [`channel`]: ONE implementation behind every entrance). The channel's manifest is fetched
+    /// and verified FIRST; refused — nothing is changed. Then what was staged from the channel in
+    /// force until now is forgotten, the switch is stored, and the loop looks at once. A refusal
+    /// is recorded for the next report; the collector's, by [`Self::collector_wish`].
+    pub async fn set_channel(&self, name: &str, via: &str) -> Result<channel::Set, channel::Refused> {
+        let done = self.switch_channel(name, via).await;
+        if let (Err(refused), Some(pool)) = (&done, self.audit_pool()) {
+            if via != channel::VIA_COLLECTOR && !refused.passing() {
+                self.keep_refusal(&pool, name, via, refused).await;
+            }
+        }
+        done
+    }
+
+    async fn keep_refusal(
+        &self,
+        pool: &sqlx::SqlitePool,
+        name: &str,
+        via: &str,
+        refused: &channel::Refused,
+    ) {
+        if let Err(e) = channel::note_refused(pool, name, via, refused, chrono::Utc::now()).await {
+            tracing::warn!(target: "prro::update", error = %e, "the refused switch of the update channel was not recorded");
+        }
+    }
+
+    async fn switch_channel(
+        &self,
+        name: &str,
+        via: &str,
+    ) -> Result<channel::Set, channel::Refused> {
+        use channel::Refused;
+        let database = |e: sqlx::Error| Refused::Database(e.to_string());
+        if !channel::valid_name(name) {
+            return Err(Refused::BadName);
+        }
+        let pool = self.audit_pool().ok_or(Refused::NotServing)?;
+        let configured = self.cfg.manifest_url.as_deref().ok_or(Refused::NoSource)?;
+        let address =
+            channel::with_channel(configured, name).ok_or(Refused::NoChannelInAddress)?;
+        // No check runs beside a switch: one begun on the old channel would stage from it after.
+        let _one = self.check_gate.try_lock().map_err(|_| Refused::Busy)?;
+        let from = self.channel(&pool).await.map_err(database)?.name;
+        if from.as_deref() == Some(name) {
+            return Ok(channel::Set::Unchanged(name.to_string()));
+        }
+        let seen_before = lock(&self.second_signature).clone();
+        let mut offers = match self.prove_source(&address).await {
+            Ok(offers) => offers,
+            Err(why) => {
+                // `status` goes on showing what the channel in force showed.
+                *lock(&self.second_signature) = seen_before;
+                return Err(Refused::NotProven(why));
+            }
+        };
+        self.forget_staged(&pool).await?;
+        channel::store(&pool, from.as_deref(), configured, name, via, chrono::Utc::now())
+            .await
+            .map_err(database)?;
+        tracing::info!(target: "prro::update", channel = name, via, "the updates come from another channel now: {offers}");
+        if !self.cfg.enabled {
+            offers.push_str("; updates are off ([updates] enabled = false): nothing is installed");
+        }
+        self.check_soon();
+        Ok(channel::Set::Changed {
+            from,
+            to: name.to_string(),
+            offers,
+        })
+    }
+
+    /// Does `url` serve a manifest an ordinary check takes? The check's own steps in the check's
+    /// own order ([`Self::check_inner`]) and no further: nothing of a package is asked for. `Ok` —
+    /// what it offers, in words.
+    async fn prove_source(&self, url: &str) -> Result<String, String> {
+        let (bytes, sig) = self.fetch_signed(url).await?;
+        let release = match self.verdict_on_manifest(&bytes, &sig).await {
+            Verdict::Accepted(release) => release,
+            Verdict::UpToDate(line) => return Ok(line),
+            Verdict::Refused(line) => return Err(line),
+        };
+        let second = self
+            .observe_second_signature(url, &bytes, &sig, &release)
+            .await;
+        second_signature::may_install(&second)
+            .map_err(|why| waiting_for_second_signature(release.version, &why))?;
+        Ok(format!(
+            "it offers {} ({})",
+            release.version,
+            release.urgency.as_str()
+        ))
+    }
+
+    /// The collector's answer to a report or a pulse: the channel it wishes for this
+    /// installation, or none. Asked of [`Self::set_channel`]'s own implementation, ONCE per wish:
+    /// the collector repeats a wish until a report shows the channel, and a wish done is not done
+    /// again (a person may have moved on since). One refused is recorded once per reason, and
+    /// tried again — at most once per check interval when that asks the update source — while
+    /// the collector repeats it. `true` — the next report has something new to say of it.
+    pub async fn collector_wish(&self, wish: Option<&str>) -> bool {
+        let Some(pool) = self.audit_pool() else {
+            return false;
+        };
+        match self.answer_wish(&pool, wish).await {
+            Ok(news) => news,
+            Err(e) => {
+                tracing::warn!(target: "prro::update", error = %e, "the collector's wish for an update channel could not be answered");
+                false
+            }
+        }
+    }
+
+    async fn answer_wish(&self, pool: &sqlx::SqlitePool, wish: Option<&str>) -> sqlx::Result<bool> {
+        let kept = channel::wish(pool).await?;
+        let Some(name) = wish else {
+            if kept.is_some() {
+                *lock(&self.wish_tried) = None;
+                channel::wish_withdrawn(pool).await?;
+            }
+            return Ok(false);
+        };
+        let done = channel::Wish::new(name, channel::DONE);
+        if kept.as_ref() == Some(&done) {
+            return Ok(false);
+        }
+        let again = Duration::from_secs(self.cfg.clamped_check_interval_secs());
+        if lock(&self.wish_tried)
+            .as_ref()
+            .is_some_and(|(tried, at)| tried == name && at.elapsed() < again)
+        {
+            return Ok(false);
+        }
+        // A wrong name is refused as such, whatever the list allows.
+        let answer = if channel::valid_name(name) && !self.cfg.collector_may_choose(name) {
+            Err(channel::Refused::NotAllowed)
+        } else {
+            self.set_channel(name, channel::VIA_COLLECTOR).await
+        };
+        let refused = match answer {
+            Ok(_) => {
+                *lock(&self.wish_tried) = None;
+                channel::keep_wish(pool, &done).await?;
+                return Ok(true);
+            }
+            Err(refused) if refused.passing() => return Ok(false),
+            Err(refused) => refused,
+        };
+        *lock(&self.wish_tried) = refused
+            .worth_a_wait()
+            .then(|| (name.to_string(), std::time::Instant::now()));
+        let answered = channel::Wish::new(name, refused.code());
+        if kept.as_ref() == Some(&answered) {
+            return Ok(false);
+        }
+        tracing::warn!(target: "prro::update", "the collector's wish for another update channel is refused: {}", refused.line());
+        channel::keep_wish(pool, &answered).await?;
+        self.keep_refusal(pool, name, channel::VIA_COLLECTOR, &refused)
+            .await;
+        Ok(true)
+    }
+
+    /// What a report says of the updates: words of ours and the channels' names only — no
+    /// address, no path.
+    pub async fn for_report(&self, pool: &sqlx::SqlitePool) -> prro_telemetry_contract::Updates {
+        let now = self.channel(pool).await.unwrap_or_default();
+        let (by, at) = now.set.unzip();
+        let look = self.last_look();
+        prro_telemetry_contract::Updates {
+            enabled: self.cfg.enabled,
+            channel: now.name.filter(|n| channel::valid_name(n)),
+            channel_set_by: by,
+            channel_set_at: at,
+            last_check_at: look
+                .map(|(at, _)| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            last_check: look.map(|(_, what)| what.to_string()),
+            channel_refused: channel::last_refused(pool).await.ok().flatten().map(|r| {
+                prro_telemetry_contract::ChannelRefused {
+                    channel: r.channel,
+                    by: r.via,
+                    code: r.code,
+                    why: r.why,
+                    at: r.at,
+                }
+            }),
+        }
     }
 
     /// `check`: ask the source, verify, download, stage. `Ok` — what happened, in words. A
@@ -534,6 +796,10 @@ impl UpdateController {
     async fn check_with(&self, retry_failed: bool) -> Result<String, String> {
         let _one = self.check_gate.lock().await;
         let result = self.check_inner(retry_failed).await;
+        // It ended without a word of its own: no answer, no room, no source.
+        if self.last_look().is_some_and(|(_, what)| what == CHECKING) {
+            self.looked("failed");
+        }
         let line = match &result {
             Ok(s) | Err(s) => s.clone(),
         };
@@ -541,39 +807,59 @@ impl UpdateController {
         result
     }
 
+    /// Where the manifest is asked for now: the configured address, with the channel switched to
+    /// ([`channel`]).
+    async fn source(&self) -> Result<Option<String>, String> {
+        let Some(pool) = self.audit_pool() else {
+            return Ok(self.cfg.manifest_url.clone());
+        };
+        self.channel(&pool)
+            .await
+            .map(|now| now.address)
+            .map_err(|e| format!("the update channel in force could not be read ({e})"))
+    }
+
+    /// The manifest at `url` and its signature file. Every blocking part runs holding `blocking`,
+    /// so a stop can wait for it to end (review R2-3: never left behind for the runtime's drop to
+    /// wait on).
+    async fn fetch_signed(&self, url: &str) -> Result<(Vec<u8>, String), String> {
+        let url = url.to_string();
+        let running = self.blocking.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _running = running;
+            fetch::fetch_manifest(&url)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    }
+
     async fn check_inner(&self, retry_failed: bool) -> Result<String, String> {
         if !self.cfg.enabled {
             return Err("updates are disabled ([updates] enabled = false)".into());
         }
-        let Some(url) = self.cfg.manifest_url.clone() else {
+        self.looked(CHECKING);
+        let Some(url) = self.source().await? else {
             return Err("no update source: [updates] manifest_url is not set".into());
         };
         if !self.trust.has_keys() {
             return Err(Refusal::NoTrustedKey.to_string());
         }
-        // Every blocking part runs holding `blocking`, so a stop can wait for it to end
-        // (review R2-3: never left behind for the runtime's drop to wait on).
-        let fetched = {
-            let url = url.clone();
-            let running = self.blocking.clone().lock_owned().await;
-            tokio::task::spawn_blocking(move || {
-                let _running = running;
-                fetch::fetch_manifest(&url)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        };
-        let (bytes, sig) = fetched.map_err(|e| e.to_string())?;
+        let (bytes, sig) = self.fetch_signed(&url).await?;
         let release = match self.verdict_on_manifest(&bytes, &sig).await {
             Verdict::Accepted(release) => release,
             Verdict::UpToDate(line) => {
+                self.looked("up_to_date");
                 // Nothing newer is pending: the wait of a pending release ends here.
                 if let Some(pool) = self.audit_pool() {
                     pending::clear(&pool).await;
                 }
                 return Ok(line);
             }
-            Verdict::Refused(line) => return Err(line),
+            Verdict::Refused(line) => {
+                self.looked("refused");
+                return Err(line);
+            }
         };
         // The second signature (design §12.2) — REQUIRED: only a manifest the rules above
         // accept is shown to the trust root, and nothing about the package (staged, failed,
@@ -583,10 +869,12 @@ impl UpdateController {
             .observe_second_signature(&url, &bytes, &sig, &release)
             .await;
         if let Err(why) = second_signature::may_install(&second) {
+            self.looked("waits_second_signature");
             return Err(waits_for_second_signature(release.version, &why));
         }
         if let Some(staged) = self.staged() {
             if staged.release == release && staged.package.exists() {
+                self.looked("staged");
                 self.note_pending().await;
                 return Ok(format!(
                     "{} ({}) is staged",
@@ -601,6 +889,7 @@ impl UpdateController {
         let failed = self.failed_package_of(&release);
         if let Some(failed) = &failed {
             if !retry_failed {
+                self.looked("not_retried");
                 self.audit_not_retried(failed).await;
                 return Err(not_retried(failed));
             }
@@ -632,6 +921,7 @@ impl UpdateController {
                 e
                 @ fetch::FetchError::Refused(Refusal::SizeMismatch { .. } | Refusal::HashMismatch),
             ) => {
+                self.looked("refused");
                 self.audit_refused(&e.to_string()).await;
                 return Err(format!("release refused: {e}"));
             }
@@ -687,6 +977,7 @@ impl UpdateController {
             package,
             second_signature: second,
         }));
+        self.looked("staged");
         self.note_pending().await;
         Ok(message)
     }
@@ -1024,7 +1315,20 @@ impl UpdateController {
         match decision {
             Decision::InstallNow => {
                 let version = staged.release.version;
-                self.install.send_replace(Some(staged));
+                {
+                    // Under the lock `forget_staged` takes: a release forgotten since the rules
+                    // were asked is not handed over.
+                    let now = lock(&self.staged);
+                    let still = now
+                        .as_ref()
+                        .is_some_and(|s| s.release.package_sha256 == staged.release.package_sha256);
+                    if !still {
+                        return Err(Withheld::NotNow(
+                            "what is staged has just changed (another channel or release)".into(),
+                        ));
+                    }
+                    self.install.send_replace(Some(staged));
+                }
                 let line = format!(
                     "installing {version}: the service stops taking requests, backs up, checks the new program, swaps and starts it"
                 );
@@ -1261,7 +1565,7 @@ async fn stopped(rx: &mut watch::Receiver<bool>) {
 
 /// An operator's update command as the command line sends it to the control channel
 /// (`POST /v1/update`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum UpdateRequest {
     Status,
@@ -1273,21 +1577,29 @@ pub enum UpdateRequest {
     AutoOn,
     /// `auto off` — only on the operator's request.
     AutoOff,
+    /// `channel <name>` — take the releases from another channel ([`super::channel`]).
+    Channel {
+        name: String,
+    },
 }
 
 impl UpdateRequest {
     /// Parse a request body: exactly `{"command": "status" | "check" | "check-retry-failed"
-    /// | "install" | "auto-on" | "auto-off"}` — any other field is refused (serde ignores
-    /// extra fields beside an internally tagged unit variant, so it is checked here).
+    /// | "install" | "auto-on" | "auto-off"}`, or `{"command": "channel", "name": …}` — any other
+    /// field is refused (serde ignores extra fields beside an internally tagged unit variant, so
+    /// it is checked here).
     pub fn from_body(body: &[u8]) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-        if value.as_object().map(serde_json::Map::len) != Some(1) {
-            return None;
-        }
-        serde_json::from_value(value).ok()
+        let fields = value.as_object()?.len();
+        let request: Self = serde_json::from_value(value).ok()?;
+        let own = match request {
+            UpdateRequest::Channel { .. } => 2,
+            _ => 1,
+        };
+        (fields == own).then_some(request)
     }
 
-    pub fn command(self) -> &'static str {
+    pub fn command(&self) -> &'static str {
         match self {
             UpdateRequest::Status => "update status",
             UpdateRequest::Check => "update check",
@@ -1295,6 +1607,7 @@ impl UpdateRequest {
             UpdateRequest::Install => "update install",
             UpdateRequest::AutoOn => "update auto on",
             UpdateRequest::AutoOff => "update auto off",
+            UpdateRequest::Channel { .. } => "update channel",
         }
     }
 }
@@ -1334,11 +1647,24 @@ pub async fn answer(
         stdout: Vec::new(),
         stderr: vec![format!("prro admin {}: {line}", request.command())],
     };
-    let report = match request {
+    let report = match &request {
         UpdateRequest::Status => match controller.audit_pool() {
-            Some(pool) => done(controller.status_with_switch(&pool).await.lines()),
+            Some(pool) => {
+                let mut lines = controller.status_with_switch(&pool).await.lines();
+                lines.push(match controller.channel(&pool).await {
+                    Ok(now) => now.line(),
+                    Err(e) => format!("channel=? (database: {e})"),
+                });
+                done(lines)
+            }
             None => done(controller.status().lines()),
         },
+        UpdateRequest::Channel { name } => {
+            match controller.set_channel(name, auto_install::VIA_CLI).await {
+                Ok(set) => done(vec![set.line()]),
+                Err(e) => refused(e.exit_code(), e.line()),
+            }
+        }
         UpdateRequest::AutoOn => match answer_switch(controller, AutoInstall::Automatic).await {
             Ok(set) => done(vec![set.line()]),
             Err((code, line)) => refused(code, line),
@@ -1419,9 +1745,16 @@ pub async fn run_command(
             UpdateRequest::Status => match Layout::for_running_program(&cfg) {
                 Ok(layout) => {
                     let switch = auto_install::mode_of_stopped(&cfg.database.db_path).await;
+                    let mut lines = offline_status(&cfg, &layout, switch).lines();
+                    lines.extend(
+                        channel::of_stopped(&cfg)
+                            .await
+                            .as_ref()
+                            .map(channel::InForce::line),
+                    );
                     ActionReport {
                         exit_code: 0,
-                        stdout: offline_status(&cfg, &layout, switch).lines(),
+                        stdout: lines,
                         stderr: Vec::new(),
                     }
                 }
@@ -1435,8 +1768,8 @@ pub async fn run_command(
             }
             _ => failed(
                 69,
-                "the service is not running: an update is checked and installed by the running \
-                 service. Nothing was done."
+                "the service is not running: an update is checked and installed, and its channel \
+                 changed, by the running service. Nothing was done."
                     .into(),
             ),
         },

@@ -430,6 +430,8 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
         offline_sessions: vec![],
         // A gateway from before the pace was said.
         pace: None,
+        // … and before the updates were.
+        updates: None,
     }
 }
 
