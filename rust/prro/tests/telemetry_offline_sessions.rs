@@ -635,7 +635,12 @@ async fn an_interrupted_drain_is_counted_apart_from_a_partial_pass_and_a_held_do
     let partial_before = rig.the_session().await.drain_passes_partial;
     let other = "ff".repeat(16);
     for (event, key, sid, times) in [
-        ("OFFLINE_DRAIN_INTERRUPTED", "offline_session_id", &session, 2),
+        (
+            "OFFLINE_DRAIN_INTERRUPTED",
+            "offline_session_id",
+            &session,
+            2,
+        ),
         ("OFFLINE_DRAIN_INTERRUPTED", "offline_session_id", &other, 1),
         ("OFFLINE_DRAIN_PARTIAL", "session_id", &session, 1),
         ("OFFLINE_DRAIN_PARTIAL", "session_id", &other, 1),

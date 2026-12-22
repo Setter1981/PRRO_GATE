@@ -933,7 +933,13 @@ mod tests {
             (None, None, None, None, 0, 0, 0, false)
         );
         let text = serde_json::to_string(&open).unwrap();
-        for absent in ["ended_", "link_", "probe", "drain_started", "drain_finished"] {
+        for absent in [
+            "ended_",
+            "link_",
+            "probe",
+            "drain_started",
+            "drain_finished",
+        ] {
             assert!(!text.contains(absent), "{absent}: {text}");
         }
 

@@ -283,13 +283,7 @@ async fn the_page_lists_each_registers_sessions_newest_first() {
                 "—",
                 "усі документи передано"
             ],
-            [
-                "ФН 4000162281",
-                "14.12.2026 09:50",
-                "—",
-                "—",
-                "скасовано"
-            ],
+            ["ФН 4000162281", "14.12.2026 09:50", "—", "—", "скасовано"],
         ]
     );
     send(
@@ -297,7 +291,11 @@ async fn the_page_lists_each_registers_sessions_newest_first() {
         &with(2, "2026-12-14T07:59:00Z", "2026-12-14T07:59:00Z", vec![]),
     )
     .await;
-    assert_eq!(block(&h).await, block_1, "no sessions sent: nothing changes");
+    assert_eq!(
+        block(&h).await,
+        block_1,
+        "no sessions sent: nothing changes"
+    );
 }
 
 /// A session's row is kept for `[retention] events_days` after the last report that named it.

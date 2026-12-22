@@ -789,7 +789,13 @@ async fn installation_body(
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .map(|d| (d.doc_type, d.state, i64::try_from(d.count).unwrap_or(i64::MAX)))
+                .map(|d| {
+                    (
+                        d.doc_type,
+                        d.state,
+                        i64::try_from(d.count).unwrap_or(i64::MAX),
+                    )
+                })
                 .collect();
             offline_rows.push(vec![
                 title.clone(),
