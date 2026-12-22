@@ -138,6 +138,29 @@ fn witness_a_late_replay_of_an_old_z() {
     );
 }
 
+/// FINDING-7, red until it is fixed (`harness_link` at 2400 cases; made smaller by hand). A Z was
+/// taken and its confirmation lost with the process; the start brings it to `KVT1`; the next shift
+/// opens and is the tax service's latest check. A round then asks `lastChk` twice about the old Z:
+/// the first answer says "a newer check of ours", the second is to prove the Z by it. The link
+/// drops at the second one, five rounds in all (not in a row): each counts as a tick the Z was
+/// superseded, and at the fifth `online_convergence::handle_superseded_shift_hold` sends the
+/// register's CURRENT shift — open, not the Z's — to manual reconciliation.
+#[test]
+#[ignore = "FINDING-7: a dropped second lastChk counts to the superseded-shift bound, and the bound \
+            sends the register's current shift, not the old Z's, to manual reconciliation"]
+fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
+    use lane::Op;
+    let mut ops = vec![
+        Op::Kill { n: 2, took: false },
+        Op::ZReport { reg: 0 },
+        Op::ShiftOpen { reg: 0 },
+    ];
+    for _ in 0..5 {
+        ops.extend([Op::DropAt { n: 2, took: true }, Op::Ticks(1)]);
+    }
+    lane::run_case(1, &ops);
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;
