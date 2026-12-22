@@ -248,9 +248,10 @@ the field-by-field table.
 **Receipt adjustments** (`AddDiscount` and the like) all go by one rule. The names that begin
 with `m`, and `BAAR`, take their sum off the receipt; the others add it. Without tax letters they
 are netted into the receipt's one discount or markup. With tax letters the sum is put on the lines
-whose tax key — formed as `--tax-map` forms it, in calculation order — is those letters, in
-proportion to what the lines come to, to the last kopeck. The journal's notes name the kinds, never
-the description.
+with the same letters, in proportion to what the lines come to, to the last kopeck. The order of
+the letters does not count here, unlike in `--tax-map`: an adjustment has no way to say a
+calculation order, so `АБ` is also the lines keyed `БА`. This rule has not been seen on a real
+device. The journal's notes name the kinds, never the description.
 
 **Cash rounding.** The gateway's request has no field for it. While the device was allowed to
 round (`SZKR1`, at most what `PZKR` last set or answered; 9.99 when it never did), a sale whose cash
@@ -293,7 +294,7 @@ real recording. Everything else here is built and tested from the format alone.
 | `ACLD` | line attribute | The line's excise stamps. |
 | `FINF` | line attribute | The line's extra name, after its name and a space; the whole at most 128 characters, a cut is noted. |
 | `TGCD` | line attribute | The line's barcode. |
-| `mDIS` | adjustment | Discount: off the receipt. |
+| `mDIS` | adjustment | Discount: off the receipt. For this row and the next five: on tax letters, it goes to the lines with those letters in any order — a rule not seen on a real device. |
 | `mSRT`, `SERT` | adjustment | Gift certificate: off / onto the receipt. |
 | `mBNS`, `BONS` | adjustment | Bonuses: off / on. |
 | `mCLC`, `CLCR` | adjustment | Club card: off / on. |

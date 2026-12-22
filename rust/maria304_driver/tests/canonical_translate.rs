@@ -1016,30 +1016,56 @@ fn a_lines_own_discount_is_netted_with_an_adjustment_on_its_letters() {
     );
 }
 
-/// The letters are compared with the line's key as `--tax-map` forms it: in calculation order.
+/// A line's letters have an order, from its `NLPR`; an adjustment has no way to say one. Which
+/// lines it is on goes by the letters alone — all of them, and as many.
 #[test]
-fn an_adjustment_finds_its_lines_by_their_letters_in_calculation_order() {
+fn an_adjustment_finds_its_lines_by_their_letters_in_either_order() {
     let maps = Maps {
-        tax: BTreeMap::from([("БА".to_string(), 4)]),
+        tax: BTreeMap::from([("БА".to_string(), 4), ("А".to_string(), 1)]),
         ..maps()
     };
     let key = key(3);
+    // Three lines of 10.00 on АБ, each taxed Б first, then А; one on А.
     let sale = |letters: &str| {
-        let frames = inserted(
-            with(
-                excise_frames(Some("БА")),
-                3,
-                raw("COMP", comp(2400, 0, [2400, 0, 0, 0], "")),
-            ),
-            3,
-            raw("mDIS", receipt_adjustment(100, letters, "")),
+        let mut frames = adjusted(
+            &[
+                (1000, "АБ", None),
+                (1000, "АБ", None),
+                (1000, "АБ", None),
+                (1000, "А0", None),
+            ],
+            &[("mDIS", 100, letters, "")],
+            3900,
         );
+        for line in [3, 2, 1] {
+            frames.insert(line, raw("NLPR", "БА"));
+        }
         receipt(&frames, None, &maps, envelope(&key))
     };
-    let mirrored = sale("БА").expect("translates");
-    assert_eq!(line_discounts(&mirrored), [off("Знижка", 100)]);
-    let refusal = sale("АБ").expect_err("refused");
-    assert_eq!(refusal.reason.code(), "ADJUSTMENT_GROUP_HAS_NO_LINES");
+    for letters in ["АБ", "БА"] {
+        let discounts = sale(letters).map(|mirrored| {
+            assert_adds_up(&mirrored);
+            line_discounts(&mirrored)
+        });
+        assert_eq!(
+            discounts,
+            Ok(vec![
+                off("Знижка", 34),
+                off("Знижка", 33),
+                off("Знижка", 33),
+                None
+            ]),
+            "{letters}"
+        );
+    }
+    for letters in ["Б0", "ББ", "АА", "АГ"] {
+        let refusal = sale(letters).expect_err("refused");
+        assert_eq!(
+            refusal.reason.code(),
+            "ADJUSTMENT_GROUP_HAS_NO_LINES",
+            "{letters}"
+        );
+    }
 }
 
 #[test]

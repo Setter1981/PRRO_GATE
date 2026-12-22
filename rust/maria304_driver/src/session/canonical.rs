@@ -52,7 +52,7 @@
 //! | `TGCD` | `goods[].barcode` |
 //! | `ACLD` stamps | `goods[].excise_stamps` |
 //! | receipt adjustments without tax letters, netted into one | `discount` (the gateway spreads it over the lines) |
-//! | a receipt adjustment with tax letters | `goods[].discount` of the lines with that tax key |
+//! | a receipt adjustment with tax letters | `goods[].discount` of the lines with those letters, in any order |
 //! | `COMP` / `comp` payments, form by form | `payments[]` through [`Maps::payment`] |
 //! | `PSDt` slip of a form | that payment's `acquirer_slip` |
 //! | declared sale / return total | `totals.sale_kopecks` / `totals.return_kopecks` |
@@ -74,9 +74,10 @@
 //!
 //! - no letters: every such adjustment of the receipt is netted into one
 //!   receipt `discount` (or markup); a net of nothing sends none;
-//! - letters: the sum is put on the lines whose [`tax_key`] is those letters,
-//!   in proportion to what each line comes to (its own discount taken into
-//!   account), by the largest remainder — the kopecks add up exactly, the
+//! - letters: the sum is put on the lines with the same letters, whatever
+//!   their calculation order (an adjustment cannot say one; not seen on a real
+//!   device), in proportion to what each line comes to (its own discount taken
+//!   into account), by the largest remainder — the kopecks add up exactly, the
 //!   earlier line wins a tie.  A line's own discount is netted with it.
 //!
 //! The name sent is the first one's: its description, or a fixed word for its
@@ -481,7 +482,7 @@ pub enum RefusalReason {
         /// Paid, cash and otherwise.
         paid: u64,
     },
-    /// A receipt adjustment on tax letters that no line has (in calculation
+    /// A receipt adjustment on tax letters that no line has (in whatever
     /// order), or only lines that come to nothing.
     #[error("no line of the receipt has the tax letters {0:?} of the adjustment")]
     AdjustmentGroupHasNoLines(String),
@@ -1215,7 +1216,17 @@ fn own_discount(line: &Line) -> Netted {
         })
 }
 
-/// An adjustment on tax letters, spread over the lines with that tax key in
+/// Whether two groups of tax letters are the same letters, in whatever order.
+fn same_letters(one: &str, other: &str) -> bool {
+    let sorted = |letters: &str| {
+        let mut letters: Vec<char> = letters.chars().collect();
+        letters.sort_unstable();
+        letters
+    };
+    sorted(one) == sorted(other)
+}
+
+/// An adjustment on tax letters, spread over the lines with those letters in
 /// proportion to what they come to (`sums`), by the largest remainder: (line,
 /// signed share), the shares adding up to the adjustment.
 fn line_shares(
@@ -1230,7 +1241,9 @@ fn line_shares(
         .iter()
         .zip(sums)
         .enumerate()
-        .filter(|(_, (line, sum))| **sum > 0 && tax_key(line).is_ok_and(|key| key == letters))
+        .filter(|(_, (line, sum))| {
+            **sum > 0 && tax_key(line).is_ok_and(|key| same_letters(&key, letters))
+        })
         .map(|(index, (_, sum))| (index, *sum))
         .collect();
     let total: i128 = lines.iter().map(|(_, sum)| sum).sum();

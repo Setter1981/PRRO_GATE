@@ -204,3 +204,8 @@ prro::offline_close_reserve_covers_every_code_document	today_an_offline_shift_op
 # closed by the drain") — a claim no longer true. Replaced in the new shift_detached_drain.rs by the
 # test of the same flow and the new answer; the old body's facts that still hold are asserted there.
 prro::shift_open_beside_closing	with_the_seam_open_a_drained_session_with_a_detached_shift_today	prro::shift_detached_drain	two_shifts_in_one_session_one_drain_delivers_everything_and_closes_the_detached_shift	design slice 3: the finalize closes the detached shift in its one transaction (edge 13, its closing drawer stored — under CARRY the next shift's opening); still asserted: one tick delivers the six documents and finalizes, the END issued, the session CLOSED, the register ONLINE, the current shift OPENED (edge 5), the oracle clean
+#
+# Pending (branch tools/maria-coverage): the Maria-304 emulator's answer to a refused command. The
+# old test pinned that a refusal does NOT end with READY; by the wire format READY ends every
+# answer, a refusal's too, and the client library reads on until it. Replaced in the same module.
+maria304_driver	session::dispatcher::tests::error_dispatch_never_ends_with_ready	maria304_driver	session::dispatcher::tests::a_refusal_ends_with_ready_and_has_no_done	the old name's claim contradicts the wire format (READY ends every answer; success and refusal differ by DONE): a refusal is now its error frame, then READY, with no DONE
