@@ -466,26 +466,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         },
     },
     ReadFinding {
-        id: "READ-8",
-        ordinary: true,
-        what: "ErrorStatus / Undecodable / Unopenable at the held resolver while the register \
-               sells offline over an interrupted drain's hold: OFFLINE -> STOP_MODE \
-               (OFFLINE_DRAIN_INTERRUPT_ENDED), and the pass ends without resolving the hold",
-        place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn: every answer but \
-                TransportRetry restores the stop",
-        condition: |e, what| {
-            is_held_probe(e)
-                && matches!(
-                    e.kind,
-                    FaultKind::Indeterminate
-                        | FaultKind::ServerError
-                        | FaultKind::Undecodable
-                        | FaultKind::Unopenable
-                )
-                && matches!(what, What::Decided(Decision::StopRestored))
-        },
-    },
-    ReadFinding {
         id: "READ-9",
         ordinary: true,
         what: "Unopenable at the held resolver over a drain hold: the hold marked for a person \
@@ -536,9 +516,8 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
     },
 ];
 
-/// The ordinary findings counted, not red, under their exact conditions above: fix in work on
-/// `fix/unreadable-answer-not-a-verdict`; the planner removes this mask when it lands.
-const MASKED: [&str; 2] = ["READ-8", "READ-9"];
+/// The ordinary findings counted, not red, under their exact conditions above.
+const MASKED: [&str; 1] = ["READ-9"];
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
 
