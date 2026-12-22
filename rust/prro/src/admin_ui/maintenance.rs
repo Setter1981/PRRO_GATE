@@ -36,7 +36,7 @@ use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, Re
 /// The button «Продовжити передачу» and its confirmation's title.
 const RESUME_ACTION: &str = "Продовжити передачу";
 /// What «Продовжити передачу» does — under the button and on its confirmation.
-const RESUME_EXPLAINED: &str = "Податкова прийняла документ, на якому зупинилась передача. Зміни \
+const RESUME_EXPLAINED: &str = "Щодо документа, на якому зупинилась передача, рішення є. Зміни \
      повернуться до стану перед зупинкою, і каса продовжить передавати офлайн-документи.";
 
 /// The button «Передати ще раз» and its confirmation's title (bd `PRRO_GATE-frt` part 3).
@@ -1457,6 +1457,10 @@ fn refusal_text(e: &AdminError) -> String {
              ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
              недоступне, зверніться до підтримки. Нічого не змінено."
             .to_string(),
+        AdminError::ResolutionRefusedByItsShift { .. } => "Це власний документ зміни (її \
+             відкриття або Z-звіт), і повернути зміну до стану перед ним не можна: рішення «не \
+             прийнято» тут недоступне, зверніться до підтримки. Нічого не змінено."
+            .to_string(),
         AdminError::AcceptedNotConfirmed {
             tax_service_last, ..
         } => format!(
@@ -1549,6 +1553,21 @@ fn resume_refusal_text(refusal: &ResumeRefused) -> String {
         ResumeRefused::ShiftNotRestorable { .. } => "Стан зміни перед зупинкою не вдається \
              визначити з її документів — зверніться до підтримки."
             .to_string(),
+        ResumeRefused::ShiftsDocumentCancelled {
+            lnd,
+            doc_type,
+            senior_z_closes,
+            ..
+        } => format!(
+            "Рішенням «не прийнято» скасовано і власний документ зміни — № {lnd} ({}): сама каса \
+             не повернеться. {}",
+            doc_word(doc_type),
+            if *senior_z_closes {
+                "Зміну закриє Z-звіт, проведений старшим касиром."
+            } else {
+                "Зверніться до підтримки: Z-звіт старшого касира тут теж не пройде."
+            }
+        ),
         ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
              зі станом зміни — зверніться до підтримки."
             .to_string(),
@@ -1868,6 +1887,35 @@ mod tests {
             .exit_code(),
             "carried as every refused ruling is"
         );
+    }
+
+    /// A register that does not return by itself after a "not accepted" ruling: the page names the
+    /// shift's document and the way out, or that there is none.
+    #[test]
+    fn a_shift_whose_own_document_was_cancelled_reads_in_plain_words() {
+        let text = |doc_type: &str, senior_z_closes| {
+            resume_refusal_text(&ResumeRefused::ShiftsDocumentCancelled {
+                shift_id: "ef".into(),
+                lnd: 9,
+                doc_type: doc_type.into(),
+                senior_z_closes,
+            })
+        };
+        let exit = text("Z_REPORT", true);
+        assert!(exit.contains("№ 9"), "{exit}");
+        assert!(
+            exit.ends_with("Зміну закриє Z-звіт, проведений старшим касиром."),
+            "{exit}"
+        );
+        for no_exit in [text("Z_REPORT", false), text("SHIFT_OPEN", false)] {
+            assert!(no_exit.contains("Зверніться до підтримки"), "{no_exit}");
+        }
+        let refused = AdminError::ResolutionRefusedByItsShift {
+            fiscal_number: "4000000001".into(),
+            reason: "x".into(),
+        };
+        assert!(refusal_text(&refused).contains("власний документ зміни"));
+        assert_eq!(refused.exit_code(), 65);
     }
 
     fn readopted(block_lifted: bool, dropped: i64) -> ActionOutcome {

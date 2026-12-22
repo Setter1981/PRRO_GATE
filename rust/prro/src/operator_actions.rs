@@ -84,7 +84,7 @@ pub enum ActionRequest {
         #[serde(default)]
         mac_seed: Option<String>,
     },
-    /// After the operator's `Accepted` ruling on the held document of an offline drain's stop:
+    /// After the operator's ruling on the held document of an offline drain's stop:
     /// the register's shifts back to their states before the stop
     /// (`services::reconciliation::delivery_resume`).
     ResumeDelivery {
@@ -687,8 +687,8 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
     }
 }
 
-/// The lines of the resume that follows an acceptance (bd `PRRO_GATE-frt`): its report line, or why
-/// delivery was not resumed — the acceptance stands either way (exit 0).
+/// The lines of the resume that follows a ruling or an acceptance (bd `PRRO_GATE-frt`): its report
+/// line, or why delivery was not resumed — the ruling stands either way (exit 0).
 fn resume_lines(
     r: &mut ActionReport,
     command: &str,

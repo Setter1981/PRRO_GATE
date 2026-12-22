@@ -87,9 +87,11 @@ pub enum Scenario {
     RestartOffline,
     /// Two offline documents, a drain that stops part-way (`[Ack, NotFound]`), then a restart.
     RestartMidDrain,
-    /// An online-opened shift whose offline session's BEGIN the tax service rejected at the drain
-    /// and the operator ruled `NotAcceptedOffline` on: the register `GOING_ONLINE`, the shift in
-    /// manual reconciliation — the state of the 2026-12-09 demo register.
+    /// An online-opened shift, closed offline, whose offline session's BEGIN the tax service
+    /// rejected at the drain and the operator ruled `NotAcceptedOffline` on: the shift's own Z is
+    /// cancelled with the documents behind the BEGIN, so the register does not return by itself —
+    /// `GOING_ONLINE`, the shift in manual reconciliation, the state of the 2026-12-09 demo
+    /// register. (Without the Z the ruling returns the shift; the core lanes draw that.)
     Ruled,
 }
 
@@ -128,6 +130,7 @@ impl Scenario {
                 Core(Op::OnlineSell(DpsScript::ack_path())),
                 GoOffline,
                 Core(Op::OfflineSell),
+                Core(Op::OfflineZReport),
                 Core(Op::GoOnline(DpsScript::send_then_reject())),
                 Core(Op::OperatorComplete(
                     OperatorResolutionKind::NotAcceptedOffline,
@@ -454,6 +457,7 @@ impl S3Model {
         model.session = Some(OfflineSessionState::Open);
         model.session_has_begin = false;
         model.session_has_end = false;
+        model.session_from_lnd = None;
         self.session_hex = Some(session_hex);
     }
 

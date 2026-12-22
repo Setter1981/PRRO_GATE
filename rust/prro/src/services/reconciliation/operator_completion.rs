@@ -45,6 +45,7 @@ use crate::db::repositories::shifts::TransitionOutcome;
 use crate::db::repositories::{audit_log, delivery_reservation, shifts};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbDocType, DbDocumentId, DbShiftId};
+use crate::services::reconciliation::delivery_resume;
 use crate::services::shift::transition::apply_shift_transition;
 
 /// Why [`complete_operator_resolution`] could not complete (nothing is mutated on any of these —
@@ -68,6 +69,11 @@ pub enum OperatorCompletionError {
     /// CAS produced a non-`Applied` outcome — a stale local projection).
     #[error("shift-state projection failed: {0:?}")]
     ShiftProjectionFailed(TransitionOutcome),
+    /// A `NotAcceptedOffline` ruling on the shift's own `SHIFT_OPEN` / Z whose shift cannot be
+    /// taken back: the state it had before the drain's stop cannot be told, or the ruling's edge
+    /// does not leave it.
+    #[error("a not-accepted-offline ruling is refused: {0}")]
+    HeldShift(#[from] delivery_resume::HeldShiftRefused),
     /// Slice E1a — a "not accepted" ruling on a hold (of any class) whose newest wire attempt is a
     /// RESEND, the resolver's or the operator's, still inside its window (started less than
     /// `held_resolution::HELD_RESEND_MIN_GAP_SECS` ago, answered or not): the tax service may still
@@ -209,8 +215,19 @@ pub async fn complete_operator_resolution_as(
     //    Opened; OFFLINE not-accepted rolls OLPD->Closed / CLPD->OLPD. OFFLINE **Accepted** gets
     //    NO operator shift edge — the drain finalize owns OLPD->Opened / CLPD->Closed
     //    (`backlog_drain.rs`); `shift_projection` returns None so the shift stays pending-drain.
+    //    A definite refusal of the held document also sent the shift to manual reconciliation: for
+    //    the offline rollback it is first returned to the state it had before that stop — the
+    //    state "resume delivery" would return it to, by its own derivation — and then takes the
+    //    same edge, in this one transaction.
+    let mut shift_before_stop = None;
     if let Some((from, to)) = shift_projection(doc_type, &resolution, online)? {
         let shift_id = shift_id.ok_or(OperatorCompletionError::ShiftMissing)?.0;
+        if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+            shift_before_stop =
+                delivery_resume::return_held_documents_shift(tx, &fiscal_number, shift_id, from)
+                    .await
+                    .map_err(|e| OperatorCompletionError::Db(e.to_string()))??;
+        }
         let outcome = apply_shift_transition(tx, &fiscal_number, shift_id, from, to)
             .await
             .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
@@ -244,13 +261,18 @@ pub async fn complete_operator_resolution_as(
     };
     let payload = format!(
         "{{\"resolution\":\"{}\",\"applied\":{},\"seed_advanced\":{},\"mode_target\":\"{:?}\",\
-         \"cancelled_cohort\":[{}],\"rewound_seed\":{}}}",
+         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}}}",
         resolution_tag(&resolution),
         result.applied,
         result.seed_advanced,
         result.mode_target,
         cancelled.join(","),
         rewound_seed,
+        // The held document's shift was taken out of manual reconciliation by this ruling.
+        shift_before_stop.map_or(String::new(), |s| format!(
+            ",\"shift_before_stop\":\"{}\"",
+            s.as_str()
+        )),
     );
     audit_log::append_tx(
         tx,

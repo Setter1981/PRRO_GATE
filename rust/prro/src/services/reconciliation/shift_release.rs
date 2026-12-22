@@ -6,8 +6,10 @@
 //! reconciliation (edge 15) and stops the node. The operator's ruling
 //! (`resolve-operator-pending --resolution not-accepted-offline`) rolls the offline tail back
 //! for real (bd `PRRO_GATE-2nk`: successors cancelled, seed rewound, `chain_superseded_at`)
-//! and returns the node to `GOING_ONLINE` — but the shift stays in manual reconciliation, a
-//! state no whitelist edge leaves, so the register could never trade again. The receipts the
+//! and returns the node to `GOING_ONLINE`; the shift then returns by itself
+//! (`delivery_resume`) unless its own Z was among the cancelled documents: then it stays in
+//! manual reconciliation, a state no whitelist edge leaves, and this release is its way out
+//! (P10 permitting). The receipts the
 //! tax service refused are re-issued online by the cashier; the shift itself is a normal open
 //! shift again once it is proven that nothing of it is in flight or undelivered and that the
 //! tax service and our ledger agree on the chain tip.
@@ -322,6 +324,23 @@ pub(crate) async fn delivery_pending(
     Ok(reservation.is_some())
 }
 
+/// P10's first half: the first document (lnd) of the offline session `session_id` that the tax
+/// service accepted, `None` when nothing of it reached the tax service. Shared with
+/// `delivery_resume` (what it says about a shift whose own document was cancelled). Reads only.
+pub(crate) async fn session_reached_tax_service(
+    conn: &mut SqliteConnection,
+    session_id: &[u8],
+) -> sqlx::Result<Option<i64>> {
+    // ordering-justified: `lnd` is unique per register — a total order.
+    sqlx::query_scalar(
+        "SELECT lnd FROM fiscal_documents WHERE offline_session_id = ? \
+           AND COALESCE(server_fiscal_no, '') != '' ORDER BY lnd LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 /// P1–P8 and P10, in that order, on one connection (a pool connection before the network
 /// check, the write transaction's connection inside it). Reads only.
 async fn check(
@@ -457,15 +476,7 @@ async fn check(
     .await?;
     let mut session = None;
     for (id, state) in sessions {
-        // ordering-justified: `lnd` is unique per register — a total order.
-        let reached: Option<i64> = sqlx::query_scalar(
-            "SELECT lnd FROM fiscal_documents WHERE offline_session_id = ? \
-               AND COALESCE(server_fiscal_no, '') != '' ORDER BY lnd LIMIT 1",
-        )
-        .bind(&id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(lnd) = reached {
+        if let Some(lnd) = session_reached_tax_service(&mut *conn, &id).await? {
             return Ok(Err(ReleaseRefused::SessionReachedTaxService { lnd }));
         }
         let undelivered: Option<(i64, String)> = sqlx::query_as(&format!(

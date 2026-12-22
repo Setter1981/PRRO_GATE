@@ -3,10 +3,12 @@
 //! back to `OPENED` and the normal Z closes it (operator decisions 2026-12-09).
 //!
 //! The stuck register is reproduced from the real flow (demo, 2026-12-09): an online shift
-//! with an accepted sale → offline → two offline sales → the drain's first document is
-//! rejected `-5` → the shift goes `OPENED → REQUIRES_MANUAL_RECONCILIATION` (edge 15), the
-//! node `STOP_MODE` → `resolve-operator-pending --resolution not-accepted-offline` → the node
-//! `GOING_ONLINE`, the shift still in manual reconciliation, the offline session `DRAINING`.
+//! with an accepted sale → offline → two offline sales and the shift's Z → the drain's first
+//! document is rejected `-5` → the shift goes `CLOSING_LOCAL_PENDING_DRAIN →
+//! REQUIRES_MANUAL_RECONCILIATION` (edge 14), the node `STOP_MODE` →
+//! `resolve-operator-pending --resolution not-accepted-offline` → the node `GOING_ONLINE`, the
+//! offline session `DRAINING`; the shift's own Z is cancelled with the sales, so the shift stays in
+//! manual reconciliation (without that Z the ruling returns it — `ruled_session_completes.rs`).
 //! Nothing — the drain, the online convergence, the start — takes it further; every sale is
 //! refused. Only a SENIOR cashier's Z releases it (`services::reconciliation::shift_release`,
 //! the pre-step in `services::write_path::inline`) — and only when every precondition holds.
@@ -524,7 +526,7 @@ async fn snapshot(pool: &SqlitePool) -> String {
 /// The flow seen live on the demo, 2026-12-09, up to the operator's ruling.
 ///
 /// Online SHIFT_OPEN (`SFN-OPEN`) + sale (`SFN-1`) → offline → two offline sales (the first
-/// also issues the session's opening document) → the probe returns the register to
+/// also issues the session's opening document) and the shift's Z → the probe returns the register to
 /// `GOING_ONLINE` → the drain: when `begin_accepted`, the opening document is accepted
 /// (`SFN-BEGIN`) and the first sale is rejected `-5`; otherwise the opening document itself is
 /// rejected `-5` → `STOP_MODE`, shift in manual reconciliation → the ruling
@@ -559,6 +561,12 @@ async fn ruled_register(begin_accepted: bool) -> (tempfile::TempDir, App) {
         .expect("GO_OFFLINE");
     offline_sale(&app, "idem-offline-1").await;
     offline_sale(&app, "idem-offline-2").await;
+    let offline_z = TaxServiceStub::new();
+    assert_eq!(
+        submit(&app, "Z_REPORT", "{}", None, "idem-offline-z", &offline_z).await,
+        Ok(DocState::OfflineLocalAck),
+        "fixture: the shift closed offline"
+    );
 
     let probe = TaxServiceStub::new();
     return_online_probe::run_tick_for_fn(app.db(), &probe, FN, &fn_sign())
@@ -580,7 +588,7 @@ async fn ruled_register(begin_accepted: bool) -> (tempfile::TempDir, App) {
     assert_eq!(
         node_shift_state(app.db()).await,
         "REQUIRES_MANUAL_RECONCILIATION",
-        "fixture: edge 15"
+        "fixture: edge 14"
     );
 
     let rid: Vec<u8> = sqlx::query_scalar(
@@ -762,8 +770,14 @@ async fn t1_a_ruled_register_is_closed_by_a_senior_cashiers_z() {
     assert_eq!(audit["next_z_preview"]["SELL"]["receipts"], 1);
     assert_eq!(audit["next_z_preview"]["SELL"]["sum_kop"], ONLINE_TOTAL);
 
-    // The release lists the receipts to re-issue, with their items.
-    let ruled_out = audit["ruled_out_receipts"].as_array().unwrap();
+    // The release lists the receipts to re-issue, with their items (the cancelled Z is no receipt
+    // to re-issue; the list carries it all the same).
+    let ruled_out: Vec<&serde_json::Value> = audit["ruled_out_receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["doc_type"] != "Z_REPORT")
+        .collect();
     assert_eq!(ruled_out.len(), 2, "both offline sales: {ruled_out:#?}");
     for r in ruled_out {
         assert_eq!(r["doc_type"], "SELL");
