@@ -260,8 +260,8 @@ AnyCPU — the framework WebCheck itself targets), and the same sources for an o
 
 **Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
 in the assembly's informational version — the DLL's *product version* in Explorer's file
-properties, and the heartbeat's `version`: `0.2.3+16706dfe` (the first 8 hex digits of the
-commit), `.dirty` after it when the sources had uncommitted changes, `0.2.3+unknown` when built
+properties, and the heartbeat's `version`: `0.2.4+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.2.4+unknown` when built
 without git or outside a checkout (the build does not fail then). The format every site tool
 shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
 
