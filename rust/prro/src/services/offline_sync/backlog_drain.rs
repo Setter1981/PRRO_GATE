@@ -1904,7 +1904,9 @@ enum DocVerdict {
     /// The tax service's answer about the document is behind
     /// (`ConfirmDrainOutcome::AnswerBehindHeld`): the drain stops at it for this tick — no tier, no
     /// escalation — and the summary says why.
-    AnswerBehindHeld { projection: HoldFnDrainProjection },
+    AnswerBehindHeld {
+        projection: HoldFnDrainProjection,
+    },
 }
 
 /// **M3b W12 Commit 2** — projection for [`DocVerdict::HoldFnDrain`]

@@ -161,12 +161,10 @@ async fn said_behind_once(pool: &SqlitePool, asked: &Doc, named: &Doc) -> serde_
 async fn nothing_wrong_was_said(pool: &SqlitePool, mark: i64) {
     let written = audit_since(pool, mark).await;
     assert!(
-        !written
-            .iter()
-            .any(|(event, severity)| event == DRIFT
-                || event == HOLD
-                || severity == "ERROR"
-                || severity == "CRITICAL"),
+        !written.iter().any(|(event, severity)| event == DRIFT
+            || event == HOLD
+            || severity == "ERROR"
+            || severity == "CRITICAL"),
         "{written:?}"
     );
 }
@@ -503,7 +501,9 @@ async fn while_the_answer_lags_the_register_sells_offline_and_then_delivers_ever
     said_behind_once(pool, &head, &doc(pool, "older").await).await;
 
     g.tax.show_as_latest(&head.number);
-    g.app.advance_drain_backoff_for_testing(FN, 4 * MINUTE).await;
+    g.app
+        .advance_drain_backoff_for_testing(FN, 4 * MINUTE)
+        .await;
     supervisor_probe(&g).await;
     delivered(&g, 6).await;
     let session: i64 = sqlx::query_scalar(
@@ -576,7 +576,9 @@ async fn past_fifteen_minutes_the_waiting_document_is_shown_as_the_tax_services(
 
     first_seen_behind_long_ago(pool).await;
     for n in 2..=3 {
-        g.app.advance_drain_backoff_for_testing(FN, 2 * MINUTE).await;
+        g.app
+            .advance_drain_backoff_for_testing(FN, 2 * MINUTE)
+            .await;
         supervisor_probe(&g).await;
         interrupted(&g, n).await;
     }
@@ -604,7 +606,9 @@ async fn past_fifteen_minutes_the_waiting_document_is_shown_as_the_tax_services(
     );
 
     g.tax.show_as_latest(&head.number);
-    g.app.advance_drain_backoff_for_testing(FN, 4 * MINUTE).await;
+    g.app
+        .advance_drain_backoff_for_testing(FN, 4 * MINUTE)
+        .await;
     supervisor_probe(&g).await;
     delivered(&g, 3).await;
     assert!(!attention(pool).await.contains(&CODE.to_string()));
