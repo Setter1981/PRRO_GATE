@@ -255,7 +255,7 @@ try {
         'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd', 'README.txt',
         'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd', 'webcheck-answer-on.cmd',
         'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd', 'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd',
-        'setup-files-only.cmd')
+        'setup-files-only.cmd', 'webcheck-replacement.txt')
     foreach ($name in $files) { [IO.File]::WriteAllText((Join-Path $kit $name), "exit 0`r`n") }
     foreach ($name in @('prro.exe', 'PrroWebCheckTee.dll')) { Set-Content -LiteralPath (Join-Path $kit $name) -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" }
     $env:PRRO_RIG_DATA = $rigData

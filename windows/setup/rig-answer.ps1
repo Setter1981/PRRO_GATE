@@ -177,7 +177,7 @@ function Get-AnswerServiceLines($service, [string]$serviceName) {
     $orphans = @(Get-Field $service.state 'orphans')
     $lines += "  Документов без известного результата: $($pending.Count); документов, о которых 1С не знает: $($orphans.Count)."
     if ($pending.Count + $orphans.Count -gt 0) {
-        $lines += '    ТРЕБУЕТ ВНИМАНИЯ: prro-webcheck-mirror.exe answer-pending list (что делать — docs/operations/webcheck-replacement.md).'
+        $lines += '    ТРЕБУЕТ ВНИМАНИЯ: prro-webcheck-mirror.exe answer-pending list (что делать — webcheck-replacement.txt в папке комплекта).'
     }
     $notPrinted = @(Get-Field $service.state 'not_printed' | Sort-Object { [string]$_.at })
     if ($notPrinted.Count -gt 0) {

@@ -81,7 +81,8 @@ $Files = @(
     'rig-trust.ps1', 'README.txt',
     'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
     'webcheck-answer-on.cmd', 'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd',
-    'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd', 'setup-files-only.cmd'
+    'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd', 'setup-files-only.cmd',
+    'webcheck-replacement.txt'
 )
 # Файл ответов разработчика (тестовые кассы шлюза репетиции) — копируется, если он есть в комплекте.
 $Files += @(@('gateway-answers.json') | Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })

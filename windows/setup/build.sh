@@ -100,6 +100,8 @@ with_bom_crlf "$here/webcheck-answer-trial.ps1" "$kit/webcheck-answer-trial.ps1"
 with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
 with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
+# For whoever puts the gateway in WebCheck's place: the kit's own messages name this file.
+with_bom_crlf "$root/docs/operations/webcheck-replacement.md" "$kit/webcheck-replacement.txt"
 with_bom_crlf "$here/print-service.toml" "$kit/print-service.toml"
 with_bom_crlf "$here/print-service-trial.ps1" "$kit/print-service-trial.ps1"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
