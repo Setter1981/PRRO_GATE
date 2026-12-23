@@ -271,19 +271,23 @@ fn explore_dead_ends() {
         reg: 0,
         press: Press::Rule { truthful: true },
     };
-    for n in 2..=6 {
+    for n in 2..=4 {
         let (said, trace) = after_every_remedy(&[
-            Op::LinkDown(lane::Down::Refused),
-            sale.clone(),
             Op::ZReport { reg: 0 },
+            Op::RefuseAt { n: 1 },
+            Op::ShiftOpen { reg: 0 },
+            sale.clone(),
             Op::DropAt { n, took: false },
             Op::Ticks(4),
             rule.clone(),
         ]);
-        eprintln!("TRACE Z n={n}: {said:?}\nTRACE   {trace}");
+        eprintln!("TRACE NEVER-LEFT n={n}: {said:?}\nTRACE   {trace}");
         let (said, trace) = after_every_remedy(&[
             Op::ZReport { reg: 0 },
-            Op::RefuseAt { n: 2 },
+            Op::Person {
+                reg: 0,
+                press: Press::GoOffline,
+            },
             Op::ShiftOpen { reg: 0 },
             sale.clone(),
             Op::DropAt { n, took: false },
