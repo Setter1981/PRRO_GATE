@@ -475,7 +475,7 @@ pub(super) async fn post(
             &format!("Ключ відкрито, касира додано до каси {fiscal_number}."),
             Tone::Ok
         ),
-        listener_note(s, &fiscal_number),
+        listener_note(&st, s, &fiscal_number).await,
     );
     signed_in_page(&st, &sess, "Касира додано", false, &body).await
 }

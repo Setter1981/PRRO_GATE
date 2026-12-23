@@ -24,6 +24,11 @@
 //! a request's entry: a request either saw the refusal, or was counted before the refusal could
 //! be put in force — so after [`ListenerFronts::refuse`] returns, nothing new is forwarded, and
 //! [`ListenerFronts::quiesced`] sees every request that was.
+//!
+//! The config file's listeners are bound once, by [`ListenerFronts::bind`]. The listeners made on
+//! the settings page (`runtime::page_listeners`) join and change while the set serves
+//! ([`ListenerFronts::put_page_listener`]): the same front, server, refusal, in-flight count and
+//! stop — plus a stop of its own, for the one whose port was changed.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -167,6 +172,7 @@ fn front_router(
 }
 
 /// One bound listener of the set: its fiscal number, address, and the slot its core fills.
+#[derive(Clone)]
 pub struct FrontPort {
     pub fiscal_number: String,
     pub addr: SocketAddr,
@@ -182,14 +188,67 @@ impl FrontPort {
     }
 }
 
+/// A bound listener with its front's router, not served yet.
+struct Bound {
+    listener: TcpListener,
+    router: Router,
+    name: String,
+    /// A page-made listener's own stop ([`PagePort`]); `None` — it stops with the set only.
+    own_stop: Option<watch::Receiver<bool>>,
+}
+
+/// A listener made on the settings page, and its own stop.
+struct PagePort {
+    port: FrontPort,
+    stop: watch::Sender<bool>,
+}
+
+/// The listeners made on the settings page.
+#[derive(Default)]
+struct PagePorts {
+    /// At most one per register.
+    serving: Vec<PagePort>,
+    /// Asked to stop because another took their place; kept while their server still holds the
+    /// slot, so that [`ListenerFronts::release`] empties it too.
+    replaced: Vec<PagePort>,
+}
+
 /// The set of listener fronts (module docs).
 pub struct ListenerFronts {
     shared: Arc<Shared>,
+    /// The config file's listeners.
     ports: Vec<FrontPort>,
+    pages: Mutex<PagePorts>,
     stop: watch::Sender<bool>,
-    /// Bound, not served yet ([`Self::open`]): `(listener, its front's router, its name)`.
-    bound: Mutex<Vec<(TcpListener, Router, String)>>,
+    /// Bound, not served yet; `None` once the set is open ([`Self::open`]).
+    bound: Mutex<Option<Vec<Bound>>>,
     servers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn listener_name(fiscal_number: &str, addr: SocketAddr) -> String {
+    format!(
+        "ingress:rest:{fiscal_number}:{}:{}",
+        addr.ip(),
+        addr.port()
+    )
+}
+
+/// Bind a listener for the settings page. The error is the system's own — a port taken by
+/// another program is a refusal the person must see. So `SO_REUSEADDR` is set only where it does
+/// not hide one: on Windows it would let this socket share a port another program listens on.
+pub fn bind_page_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(cfg!(not(windows)))?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 /// Bind one `RestHttp` listener as the supervisor always did: `SO_REUSEADDR` (a restart that
@@ -261,14 +320,13 @@ impl ListenerFronts {
         let mut waiting = Vec::with_capacity(bound.len());
         for (fiscal_number, addr, listener) in bound {
             let (slot, current) = watch::channel(None::<Router>);
-            let name = format!(
-                "ingress:rest:{}:{}:{}",
-                fiscal_number,
-                addr.ip(),
-                addr.port()
-            );
-            let router = front_router(Arc::clone(&shared), current, fiscal_number.clone());
-            waiting.push((listener, router, name.clone()));
+            let name = listener_name(&fiscal_number, addr);
+            waiting.push(Bound {
+                listener,
+                router: front_router(Arc::clone(&shared), current, fiscal_number.clone()),
+                name: name.clone(),
+                own_stop: None,
+            });
             tracing::info!(
                 target: "prro::runtime::ingress",
                 fiscal_number = %fiscal_number,
@@ -285,8 +343,9 @@ impl ListenerFronts {
         Ok(Self {
             shared,
             ports,
+            pages: Mutex::default(),
             stop,
-            bound: Mutex::new(waiting),
+            bound: Mutex::new(Some(waiting)),
             servers: Mutex::new(Vec::new()),
         })
     }
@@ -295,36 +354,98 @@ impl ListenerFronts {
     /// connection waits in the listener's backlog, as it did before a supervisor spawned its
     /// ingress servers.
     pub fn open(&self) {
-        let bound: Vec<_> = self
-            .bound
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain(..)
-            .collect();
-        if bound.is_empty() {
-            return;
-        }
-        self.shared.lock().servers_live += bound.len();
-        let mut servers = self.servers.lock().unwrap_or_else(|p| p.into_inner());
-        for (listener, router, name) in bound {
-            servers.push(spawn_server(
-                listener,
-                router,
-                Arc::clone(&self.shared),
-                self.stop.subscribe(),
-                name,
-            ));
+        let waiting = lock(&self.bound).take();
+        for bound in waiting.into_iter().flatten() {
+            self.start(bound);
         }
     }
 
-    /// The bound listeners, in config order.
+    /// Serve one bound listener from now on.
+    fn start(&self, bound: Bound) {
+        self.shared.lock().servers_live += 1;
+        let server = spawn_server(bound, Arc::clone(&self.shared), self.stop.subscribe());
+        let mut servers = lock(&self.servers);
+        servers.retain(|s| !s.is_finished());
+        servers.push(server);
+    }
+
+    /// The config file's listeners, in config order.
     pub fn ports(&self) -> &[FrontPort] {
         &self.ports
     }
 
-    /// The bound listener of `fiscal_number`, if any.
+    /// The config file's listener of `fiscal_number`, if any.
     pub fn port_for(&self, fiscal_number: &str) -> Option<&FrontPort> {
         self.ports.iter().find(|p| p.fiscal_number == fiscal_number)
+    }
+
+    /// The listener of `fiscal_number` made on the settings page, if one is bound.
+    pub fn page_port(&self, fiscal_number: &str) -> Option<FrontPort> {
+        lock(&self.pages)
+            .serving
+            .iter()
+            .find(|p| p.port.fiscal_number == fiscal_number)
+            .map(|p| p.port.clone())
+    }
+
+    /// Take `listener`, bound at `addr`, as the page-made listener of `fiscal_number`; it serves
+    /// at once when the set is open. One the register had before is replaced in this order: the
+    /// new one answers — through the router the old one answers with — and only then the old one
+    /// is asked to stop: no new connection there, an idle one closed, a request being answered
+    /// finishes (axum's graceful shutdown), and the set's stop still waits for it
+    /// ([`Self::quiesced`] — one in-flight count for all).
+    pub fn put_page_listener(
+        &self,
+        fiscal_number: &str,
+        addr: SocketAddr,
+        listener: TcpListener,
+    ) {
+        let mut pages = lock(&self.pages);
+        let old = pages
+            .serving
+            .iter()
+            .position(|p| p.port.fiscal_number == fiscal_number)
+            .map(|at| pages.serving.remove(at));
+        let served_by = old.as_ref().and_then(|p| p.port.slot.borrow().clone());
+        let (slot, current) = watch::channel(served_by);
+        let (stop, own_stop) = watch::channel(false);
+        let name = listener_name(fiscal_number, addr);
+        tracing::info!(
+            target: "prro::runtime::ingress",
+            %fiscal_number,
+            %addr,
+            "the register's page-made listener is bound"
+        );
+        let bound = Bound {
+            listener,
+            router: front_router(Arc::clone(&self.shared), current, fiscal_number.to_string()),
+            name: name.clone(),
+            own_stop: Some(own_stop),
+        };
+        let now = match lock(&self.bound).as_mut() {
+            Some(waiting) => {
+                waiting.push(bound);
+                None
+            }
+            None => Some(bound),
+        };
+        if let Some(bound) = now {
+            self.start(bound);
+        }
+        pages.serving.push(PagePort {
+            port: FrontPort {
+                fiscal_number: fiscal_number.to_string(),
+                addr,
+                name,
+                slot: Arc::new(slot),
+            },
+            stop,
+        });
+        if let Some(old) = old {
+            old.stop.send_replace(true);
+            pages.replaced.retain(|p| !p.port.slot.is_closed());
+            pages.replaced.push(old);
+        }
     }
 
     /// From now on every route of every listener answers `refusal` (module docs). A request
@@ -387,7 +508,9 @@ impl ListenerFronts {
     /// of that core). A request already forwarded keeps its own copy. An empty slot answers
     /// `503 FN_NOT_PROVISIONED` unless a refusal is in force.
     pub fn release(&self) {
-        for port in &self.ports {
+        let pages = lock(&self.pages);
+        let page_made = pages.serving.iter().chain(&pages.replaced).map(|p| &p.port);
+        for port in self.ports.iter().chain(page_made) {
             port.slot.send_replace(None);
         }
     }
@@ -411,21 +534,36 @@ impl Drop for ListenerFronts {
     }
 }
 
+/// Resolves once `stop` is true (or its sender is gone).
+async fn asked_to_stop(mut stop: watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 fn spawn_server(
-    listener: TcpListener,
-    router: Router,
+    bound: Bound,
     shared: Arc<Shared>,
-    mut stop: watch::Receiver<bool>,
-    name: String,
+    stop: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    let Bound {
+        listener,
+        router,
+        name,
+        own_stop,
+    } = bound;
     tokio::spawn(async move {
-        let asked = stop.clone();
+        let (asked, asked_itself) = (stop.clone(), own_stop.clone());
         let served = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
-                while !*stop.borrow_and_update() {
-                    if stop.changed().await.is_err() {
-                        break;
-                    }
+                match own_stop {
+                    Some(own_stop) => tokio::select! {
+                        () = asked_to_stop(stop) => {}
+                        () = asked_to_stop(own_stop) => {}
+                    },
+                    None => asked_to_stop(stop).await,
                 }
             })
             .await;
@@ -435,7 +573,7 @@ fn spawn_server(
         {
             let mut st = shared.lock();
             st.servers_live = st.servers_live.saturating_sub(1);
-            if !*asked.borrow() {
+            if !*asked.borrow() && !asked_itself.is_some_and(|own| *own.borrow()) {
                 st.died = true;
             }
         }

@@ -48,6 +48,7 @@ use crate::db::repositories::payment_methods::{
 use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
+use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
 
 /// Typed errors for the W4-Z0 admin command surface.  Distinct from
 /// `crate::admin::AdminError` (W2) so the CLI dispatch can map each
@@ -162,6 +163,14 @@ pub enum CfgAdminError {
     #[error("admin: set-excise-sale needs --allowed and/or --whole-bottles")]
     ExciseSaleNothingToChange,
 
+    /// No port for the register's page-made listener; nothing was written.
+    #[error("admin: the register's listener: {0}")]
+    Listener(#[from] NoPort),
+
+    /// The register's payment slots would not let a listener serve it (the start's own check).
+    #[error("admin: the register's listener: {0}")]
+    ListenerSlots(#[from] crate::runtime::ingress::preflight::D1PreflightError),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -244,7 +253,7 @@ enum SlotMutation {
 /// CF2 (RS-2 D1 admin-guard at the MUTATION surface, not startup-only).
 ///
 /// For an FN that has a live RS-2 `RestHttp` listener (`rs2_fns`, derived
-/// from `config.listeners` in [`open_pools_from_config`]), a protected D1
+/// by [`rs2_fns`]), a protected D1
 /// slot (1..=4) is FROZEN: it may not be removed/inactivated, and its
 /// `iscash` kind is fixed (slot 1 = cash, slots 2..=4 = cashless).  A
 /// non-RS-2 FN, or a free slot (≥5), is unconstrained — the admin is free.
@@ -1093,10 +1102,6 @@ async fn open_pools_from_config(
         .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
     let cfg = crate::config::AppConfig::from_toml(&cfg_text)
         .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
-    // CF2 — derive the RS-2-enabled FN set (FNs with a RestHttp listener) so
-    // the payment-method mutation guard is config-aware.  The full AppConfig
-    // (incl. `listeners`) was already parsed here and previously dropped.
-    let rs2_fns = rs2_fns_of(&cfg);
     let guard = crate::runtime::singleton::acquire(&cfg.database.db_path)
         .map_err(|e| CfgAdminError::Infrastructure(format!("singleton lock: {e}")))?;
     let pool_main = crate::db::open_pool(&cfg.database.db_path)
@@ -1105,6 +1110,9 @@ async fn open_pools_from_config(
     let pool_secure = crate::db::open_secure_pool(&cfg.database.secure_db_path)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("open secure pool: {e}")))?;
+    // CF2 — the RS-2-enabled FN set (FNs with a RestHttp listener), for the
+    // payment-method mutation guard.
+    let rs2_fns = rs2_fns(&cfg, &pool_main).await?;
     Ok((guard, pool_main, pool_secure, rs2_fns))
 }
 
@@ -1391,7 +1399,18 @@ impl AddFnArgs {
 /// `add-operator` does, through `admin::open_for_settings` (same lock, same schema-version
 /// rule, same refusals) — and the gateway brings the register up by itself once it has a
 /// cashier. With nobody on the database it opens it as every admin command does.
+///
+/// The register gets its listener here too, on the next free port ([`add_fn_with_listener_by`]).
 pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError> {
+    run_add_fn_on_port(cfg, args, None).await
+}
+
+/// [`run_add_fn`] with the port of the register's listener named (`--port`).
+pub async fn run_add_fn_on_port(
+    cfg: &Path,
+    args: AddFnArgs,
+    port: Option<u16>,
+) -> Result<(), CfgAdminError> {
     let new = args.into_new_fn_config()?;
     let cfg_text = std::fs::read_to_string(cfg)
         .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
@@ -1406,10 +1425,212 @@ pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError
              register up by itself within a few seconds once it has a cashier"
         );
     }
-    let result = add_fn_by(&pools.main, &pools.secure, &new, None, &cfg.supervisor).await;
+    let result =
+        add_fn_with_listener_by(&cfg, &pools.main, &pools.secure, &new, port, None, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     // The lock is given back last.
+    drop(pools);
+    match result? {
+        AddedListener::OfConfigFile => {}
+        AddedListener::Made(addr) => {
+            eprintln!("the register's listener: http://{addr} — the address for the cash-register program");
+        }
+        AddedListener::NotMade(why) => {
+            eprintln!(
+                "the register is added, but it has no listener: {why} — `prro admin \
+                 set-listener` makes one"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What became of the listener of a register just added ([`add_fn_with_listener_by`]).
+#[derive(Debug)]
+pub enum AddedListener {
+    /// The config file has one for the register: that one serves it.
+    OfConfigFile,
+    /// Made, at this address.
+    Made(std::net::SocketAddr),
+    /// The register is added; its listener is not, and why.
+    NotMade(CfgAdminError),
+}
+
+/// [`add_fn_by`], and the register's listener with it — ONE implementation for `prro admin
+/// add-fn` and "Нова каса". `port` — the one a person named: when it cannot be used, NOTHING is
+/// added. Without it the next free one is taken; when none can be bound the register is added
+/// all the same and the result says why it has no listener. `service` — the running service, when
+/// this runs inside it: it serves the listener with the very socket reserved here. Beside the
+/// service (the command line) the socket cannot be handed over: it is let go of, and the service
+/// binds the port at its next look, within seconds.
+pub async fn add_fn_with_listener_by(
+    cfg: &crate::config::AppConfig,
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
+    port: Option<u16>,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) -> Result<AddedListener, CfgAdminError> {
+    let fiscal_number = &new.fiscal_number;
+    let reserved = if port.is_none() && rs2_fns_of(cfg).contains(fiscal_number) {
+        None
+    } else {
+        let rows = listener_rows(pool_main).await?;
+        match page_listeners::reserve(cfg, &rows, fiscal_number, port) {
+            Err(e) if !matches!(e, NoPort::NoneFree { .. }) => return Err(e.into()),
+            tried => Some(tried),
+        }
+    };
+    add_fn_by(pool_main, pool_secure, new, actor, &cfg.supervisor).await?;
+    let reserved = match reserved {
+        None => return Ok(AddedListener::OfConfigFile),
+        Some(Err(e)) => return Ok(AddedListener::NotMade(e.into())),
+        Some(Ok(reserved)) => reserved,
+    };
+    let addr = reserved.addr;
+    Ok(
+        match put_listener(pool_main, fiscal_number, reserved, actor, service).await {
+            Ok(()) => AddedListener::Made(addr),
+            Err(e) => AddedListener::NotMade(e),
+        },
+    )
+}
+
+async fn listener_rows(
+    pool_main: &SqlitePool,
+) -> Result<Vec<crate::db::repositories::register_listeners::RegisterListener>, CfgAdminError> {
+    crate::db::repositories::register_listeners::list_all(pool_main)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("listeners read: {e}")))
+}
+
+/// Save a reserved listener and have it served ([`add_fn_with_listener_by`] says by whom).
+async fn put_listener(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    reserved: Reserved,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) -> Result<(), CfgAdminError> {
+    match service {
+        Some(service) => service.save_and_serve(fn_id, reserved, actor).await,
+        None => {
+            let addr = reserved.addr;
+            drop(reserved);
+            save_listener(pool_main, fn_id, addr, actor).await
+        }
+    }
+}
+
+/// The audit event of a register's page-made listener made or moved to another port.
+pub const LISTENER_AUDIT_EVENT: &str = "ADMIN_FN_LISTENER_SET";
+
+/// Make the listener of a register already added, or move its page-made one to another port:
+/// `port` — the one named, or the next free one. ONE implementation for the register's settings
+/// page and `prro admin set-listener`. Refused, nothing written: the config file serves the
+/// register, the port clashes or cannot be bound, the register's payment slots would not let a
+/// listener serve it. `service` as in [`add_fn_with_listener_by`]; the listener the register had
+/// serves until the new one does ([`PageListeners::save_and_serve`]). An open shift does not
+/// matter: the listener is where the cash-register program calls, not the channel to the tax
+/// service.
+pub async fn set_listener_by(
+    cfg: &crate::config::AppConfig,
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    port: Option<u16>,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) -> Result<std::net::SocketAddr, CfgAdminError> {
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    crate::runtime::ingress::preflight::preflight_d1_slots(pool_secure, fn_id).await?;
+    let rows = listener_rows(pool_main).await?;
+    // The port it has already: the running service holds it, or tries it at every look.
+    let set = page_listeners::effective(cfg, &rows);
+    if let Some(now) = set.rest_for(fn_id).filter(|l| l.page_made) {
+        if port == Some(now.cfg.port) {
+            return Ok(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                now.cfg.port,
+            )));
+        }
+    }
+    let reserved = page_listeners::reserve(cfg, &rows, fn_id, port)?;
+    let addr = reserved.addr;
+    put_listener(pool_main, fn_id, reserved, actor, service).await?;
+    Ok(addr)
+}
+
+/// Write a register's page-made listener and its audit row (`ADMIN_FN_LISTENER_SET`, with the
+/// previous address) in ONE short `BEGIN IMMEDIATE` transaction. The port was bound before.
+pub(crate) async fn save_listener(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    addr: std::net::SocketAddr,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::{audit_log, register_listeners};
+
+    let previous = listener_rows(pool_main)
+        .await?
+        .into_iter()
+        .find(|r| r.fiscal_number == fn_id)
+        .map(|r| format!("{}:{}", r.listen_addr, r.port));
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "kind": register_listeners::KIND_REST_HTTP,
+        "address": addr.to_string(),
+        "previous": previous,
+    })
+    .to_string();
+    let row = register_listeners::RegisterListener {
+        fiscal_number: fn_id.to_string(),
+        kind: register_listeners::KIND_REST_HTTP.to_string(),
+        listen_addr: addr.ip().to_string(),
+        port: addr.port(),
+    };
+    let actor = actor.map(str::to_string);
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            register_listeners::upsert(tx, &row, &updated_at).await?;
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &row.fiscal_number,
+                LISTENER_AUDIT_EVENT,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("listener write: {e}")))
+}
+
+/// `prro admin set-listener --fn … [--port …]`: runs beside a serving gateway
+/// (`admin::open_for_settings`), which serves the listener at its next look.
+pub async fn run_set_listener(
+    cfg: &Path,
+    fn_id: String,
+    port: Option<u16>,
+) -> Result<std::net::SocketAddr, CfgAdminError> {
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result =
+        set_listener_by(&cfg, &pools.main, &pools.secure, &fn_id, port, None, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
     drop(pools);
     result
 }
@@ -1940,7 +2161,23 @@ pub async fn run_set_excise_sale(
 }
 
 /// CF2 — the registers whose payment slots 1..=4 are frozen: those a `RestHttp` listener
-/// of the config serves. One derivation for the command line and the admin page.
+/// serves, of the config file ([`rs2_fns_of`]) or made on the settings page. One derivation for
+/// the command line and the admin page.
+pub async fn rs2_fns(
+    cfg: &crate::config::AppConfig,
+    pool_main: &SqlitePool,
+) -> Result<HashSet<String>, CfgAdminError> {
+    let set = page_listeners::load(cfg, pool_main)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("listeners read: {e}")))?;
+    let page_made = set.listeners.into_iter().filter(|l| l.page_made);
+    Ok(rs2_fns_of(cfg)
+        .into_iter()
+        .chain(page_made.map(|l| l.cfg.fiscal_number))
+        .collect())
+}
+
+/// The registers a `RestHttp` listener of the CONFIG FILE serves.
 pub fn rs2_fns_of(cfg: &crate::config::AppConfig) -> HashSet<String> {
     cfg.listeners
         .iter()

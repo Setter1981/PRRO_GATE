@@ -4,7 +4,7 @@
 //! (`admin_w4_z0::*_by`), with its checks, refusals and audit row — the row's actor is
 //! [`AUDIT_ACTOR`]. A change holds the settings lock ([`begin_change`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -17,12 +17,12 @@ use super::pages::{badge, internal_error, session, signed_in_page, signed_in_pag
 use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
-use crate::config::ListenerKind;
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
 use crate::db::repositories::{
     audit_log, excise_sale_settings, fiscal_number_config, print_settings,
 };
+use crate::runtime::page_listeners::{self, Clash, Effective, NoPort};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
 type FormMap = Form<HashMap<String, String>>;
@@ -104,12 +104,54 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
         }
         E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або фіскальна.".to_string(),
+        E::Listener(e) => no_port_text(e),
+        E::ListenerSlots(e) => format!(
+            "Слухач не обслуговуватиме касу, доки її форми оплати 1–4 не такі, як він очікує \
+             (1 — готівка, 2–4 — безготівкові): {e}"
+        ),
         E::Infrastructure(detail) => {
             tracing::error!(target: "prro::admin_ui", error = %detail, "settings change failed");
             "Не вдалося зберегти — подробиці в журналі служби.".to_string()
         }
         other => other.to_string(),
     }
+}
+
+/// Why a register's listener got no port, in plain Ukrainian; what the system said stays in its
+/// own words.
+fn no_port_text(e: &NoPort) -> String {
+    match e {
+        NoPort::OutOfRange(_) => PORT_OUT_OF_RANGE.to_string(),
+        NoPort::Clash(Clash::ServedByConfigFile(f)) => format!(
+            "Слухача каси {f} задано у файлі prro.toml ([[listeners]]) — він і діє; змінюють \
+             його там."
+        ),
+        NoPort::Clash(Clash::PortOfRegister {
+            port,
+            fiscal_number,
+        }) => format!("Порт {port} уже має слухач каси {fiscal_number}. Вкажіть інший."),
+        NoPort::Clash(Clash::PortOfGateway(port)) => {
+            format!("Порт {port} займає сам шлюз (адмінка або канал керування). Вкажіть інший.")
+        }
+        NoPort::Clash(other) => other.to_string(),
+        NoPort::Busy { port, why } => {
+            format!("Порт {port} зайнятий або недоступний: {why}. Вкажіть інший.")
+        }
+        NoPort::NoneFree { first, last, why } => {
+            format!("Вільного порту не знайшлося (перевірено з {first} по {last}): {why}.")
+        }
+    }
+}
+
+/// The refusal of a listener's port outside the range it may have.
+const PORT_OUT_OF_RANGE: &str = "Порт слухача — число від 1024 до 65535.";
+
+/// The port of the register's listener a person typed; empty — none (the gateway takes a free
+/// one).
+pub(super) fn listener_port(form: &HashMap<String, String>) -> Result<Option<u16>, String> {
+    forms::int(form.get("listener_port").map(String::as_str), "Порт слухача")?
+        .map(|port| u16::try_from(port).map_err(|_| PORT_OUT_OF_RANGE.to_string()))
+        .transpose()
 }
 
 /// A message above a page's content.
@@ -178,7 +220,7 @@ fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
 
 /// The list of a register's settings groups, each a link to its card on the page.
 const SETTINGS_SECTIONS: &str = "<nav class=\"toc\" aria-label=\"Розділи налаштувань\">\
-     <a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
+     <a href=\"#slukhach\">Слухач</a><a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
      <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#druk\">Друк</a>\
      <a href=\"#podatky\">Податкові групи</a><a href=\"#oplaty\">Форми оплати</a>\
      <a href=\"#prapory\">Прапорці</a></nav>";
@@ -229,7 +271,12 @@ async fn render(
         Ok(f) => f,
         Err(e) => return internal_error("fn_integration_flags", &e),
     };
-    let rest_listener = cfg::rs2_fns_of(&s.config).contains(fiscal_number);
+    let listeners = match page_listeners::load(&s.config, &st.inner.main).await {
+        Ok(set) => set,
+        Err(e) => return internal_error("register_listeners", &e),
+    };
+    let listener = listeners.rest_for(fiscal_number);
+    let rest_listener = listener.is_some();
     let f = esc(fiscal_number);
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/nalashtuvannia");
@@ -249,7 +296,9 @@ async fn render(
         }
         None => StatusCode::OK,
     };
+    body.push_str(&listener_trouble(st, fiscal_number));
     body.push_str(SETTINGS_SECTIONS);
+    body.push_str(&listener_section(&base, &csrf, listener));
     // Offline.
     body.push_str(&format!(
         "<section class=\"card\" id=\"oflain\"><details><summary><h2>Офлайн</h2></summary>\
@@ -588,6 +637,102 @@ pub(super) async fn scheduled_z_post(
             } else {
                 "Z-звіт за розкладом вимкнено. Z через 24 години діє, як і раніше.".to_string()
             })
+        },
+    )
+    .await
+}
+
+/// The banner of a register whose page-made listener does not serve (its port is taken by
+/// another program, for one), with the system's own words; empty — there is nothing to say.
+pub(super) fn listener_trouble(st: &AdminUiState, fiscal_number: &str) -> String {
+    let service = st.inner.page_listeners.as_ref();
+    let Some(why) = service.and_then(|p| p.why_not_serving(fiscal_number)) else {
+        return String::new();
+    };
+    format!(
+        "<p class=\"banner warn\" role=\"alert\">Слухач каси не приймає запитів: {}. Сама каса \
+         працює. Звільніть порт — шлюз пробує його кожні кілька секунд — або \
+         <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">оберіть інший порт</a>.</p>",
+        esc(&why),
+        f = esc(fiscal_number)
+    )
+}
+
+/// The section «Слухач» of the register's settings page: the address for the cash-register
+/// program, where it comes from, and — unless it is the config file's — its port.
+fn listener_section(base: &str, csrf: &str, listener: Option<&Effective>) -> String {
+    let now = listener.map_or("немає".to_string(), Effective::address);
+    let body = match listener {
+        Some(l) if !l.page_made => format!(
+            "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>\
+             <p class=\"small\">Слухача задано у файлі prro.toml (розділ [[listeners]]): його \
+             змінюють там, з перезапуском служби.</p>",
+            esc(&now)
+        ),
+        _ => {
+            let (about, port, button) = match listener {
+                Some(l) => (
+                    format!(
+                        "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>",
+                        esc(&now)
+                    ),
+                    l.cfg.port.to_string(),
+                    "Змінити порт",
+                ),
+                None => (
+                    "<p>У каси немає слухача: касова програма не має куди надсилати запити.</p>"
+                        .to_string(),
+                    String::new(),
+                    "Створити слухача",
+                ),
+            };
+            format!(
+                "{about}<form method=\"post\" action=\"{base}/slukhach\" class=\"row-form\">{csrf}\
+                 <div><label for=\"lport\">Порт (порожньо — шлюз візьме вільний)</label>\
+                 <input id=\"lport\" name=\"listener_port\" inputmode=\"numeric\" value=\"{port}\" \
+                 size=\"6\"></div><div><button type=\"submit\">{button}</button></div></form>\
+                 <p class=\"small\">Діє одразу, без перезапуску, і за відкритої зміни. Спершу \
+                 починає приймати запити новий порт, потім закривається старий; запит, який уже \
+                 виконується, завершиться. Нову адресу впишіть у касову програму. Те саме — \
+                 команда <span class=\"mono\">prro admin set-listener</span>.</p>"
+            )
+        }
+    };
+    format!(
+        "<section class=\"card\" id=\"slukhach\"><details><summary><h2>Слухач</h2>\
+         <span class=\"now\">{}</span></summary>{body}</details></section>",
+        esc(&now)
+    )
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/slukhach` — `prro admin set-listener`.
+pub(super) async fn listener_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, s, f, form| async move {
+            let port = listener_port(&form)?;
+            let addr = cfg::set_listener_by(
+                &s.config,
+                &st.inner.main,
+                &st.inner.secure,
+                &f,
+                port,
+                actor(),
+                st.inner.page_listeners.as_ref(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!(
+                "Слухач каси: http://{addr} — цю адресу впишіть у касову програму."
+            ))
         },
     )
     .await
@@ -1013,6 +1158,13 @@ pub(super) async fn tax_remove(
     .await
 }
 
+/// The registers whose payment forms 1–4 a listener depends on.
+async fn rs2_fns(st: &AdminUiState, s: &AdminSettings) -> Result<HashSet<String>, String> {
+    cfg::rs2_fns(&s.config, &st.inner.main)
+        .await
+        .map_err(|e| cfg_error_text(&e))
+}
+
 /// `POST /kasa/:fn/nalashtuvannia/oplaty` — `prro admin add-payment`.
 pub(super) async fn pay_add(
     State(st): State<AdminUiState>,
@@ -1032,7 +1184,7 @@ pub(super) async fn pay_add(
             cfg::add_payment_method_by(
                 &st.inner.main,
                 &st.inner.secure,
-                &cfg::rs2_fns_of(&s.config),
+                &rs2_fns(&st, &s).await?,
                 &f,
                 idx,
                 &name,
@@ -1064,7 +1216,7 @@ pub(super) async fn pay_change(
             cfg::update_payment_method_by(
                 &st.inner.main,
                 &st.inner.secure,
-                &cfg::rs2_fns_of(&s.config),
+                &rs2_fns(&st, &s).await?,
                 &f,
                 idx,
                 Some(&name),
@@ -1095,7 +1247,7 @@ pub(super) async fn pay_remove(
             cfg::remove_payment_method_by(
                 &st.inner.main,
                 &st.inner.secure,
-                &cfg::rs2_fns_of(&s.config),
+                &rs2_fns(&st, &s).await?,
                 &f,
                 idx,
                 actor(),
@@ -1156,6 +1308,10 @@ pub(super) struct Prefill {
     pub dps_testing: Option<bool>,
 }
 
+/// The label of the listener's port on both "Нова каса" forms, in their folded part.
+pub(super) const LISTENER_PORT_LABEL: &str =
+    "Порт для касової програми (порожньо — шлюз сам візьме вільний)";
+
 pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
     let mut from_dps = String::new();
     if p.from_dps {
@@ -1204,6 +1360,8 @@ pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
          <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
          <div><label for=\"omax\">Скільки кодів просити (0 — як у шлюзі)</label>\
          <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
+         <details><summary>Додатково</summary><div><label for=\"lport\">{LISTENER_PORT_LABEL}</label>\
+         <input id=\"lport\" name=\"listener_port\" inputmode=\"numeric\" value=\"\"></div></details>\
          <div><button type=\"submit\">Додати касу</button></div></form></div>",
         csrf_field(sess),
         esc(&p.fiscal_number),
@@ -1257,42 +1415,50 @@ pub(super) async fn new_register_form(
     super::new_register::start(&st, &sess).await
 }
 
-/// What the listeners of the config say about register `fiscal_number`, as page HTML.
-pub(super) fn listener_note(s: &AdminSettings, fiscal_number: &str) -> String {
-    let mine: Vec<_> = s
-        .config
-        .listeners
-        .iter()
-        .filter(|l| l.fiscal_number == fiscal_number)
-        .collect();
-    let serving: Vec<_> = mine
-        .iter()
-        .filter(|l| l.kind == ListenerKind::RestHttp)
-        .collect();
-    if serving.is_empty() {
+/// Where the cash-register program reaches register `fiscal_number`, as page HTML: its
+/// listener's address — the config file's or the one made here — or the way to make one.
+pub(super) async fn listener_note(
+    st: &AdminUiState,
+    s: &AdminSettings,
+    fiscal_number: &str,
+) -> String {
+    let f = esc(fiscal_number);
+    let set = match page_listeners::load(&s.config, &st.inner.main).await {
+        Ok(set) => set,
+        Err(e) => {
+            tracing::error!(target: "prro::admin_ui", error = %e, "register_listeners");
+            return notice(
+                "Слухачів каси не вдалося прочитати — подробиці в журналі служби.",
+                Tone::Warn,
+            );
+        }
+    };
+    let Some(l) = set.rest_for(fiscal_number) else {
         return format!(
-            "<p class=\"banner warn\">Для каси {f} немає слухача в конфігурації (prro.toml, \
-             розділ [[listeners]] з type = \"rest_http\" і fn = \"{f}\"): запити від касової \
-             програми до неї не надходитимуть. Слухач, доданий у prro.toml, набуде чинності \
-             після перезапуску служби.</p>",
-            f = esc(fiscal_number)
+            "<p class=\"banner warn\">Для каси {f} немає слухача: запити від касової програми \
+             до неї не надходитимуть. <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">Створити \
+             слухача →</a></p>"
         );
-    }
-    let list: Vec<String> = serving
-        .iter()
-        .map(|l| {
-            format!(
-                "{}:{} (driver_id {})",
-                esc(&l.listen_addr),
-                l.port,
-                esc(&l.driver_id)
-            )
-        })
-        .collect();
+    };
     format!(
-        "<p>Слухач каси: {}. Він почне приймати запити, щойно шлюз підніме касу.</p>",
-        list.join("; ")
+        "{}<p>Адреса для касової програми: <span class=\"mono\">http://{}</span> (слухач каси{}). \
+         Він почне приймати запити, щойно шлюз підніме касу. Порт можна змінити в \
+         <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">налаштуваннях каси</a>.</p>",
+        listener_trouble(st, fiscal_number),
+        esc(&l.address()),
+        if l.page_made { "" } else { " з prro.toml" },
     )
+}
+
+/// The banner of a register added without its listener; empty when it has one.
+pub(super) fn listener_not_made(added: &cfg::AddedListener) -> String {
+    match added {
+        cfg::AddedListener::NotMade(e) => notice(
+            &format!("Касу додано, але слухача для неї не створено. {}", cfg_error_text(e)),
+            Tone::Warn,
+        ),
+        _ => String::new(),
+    }
 }
 
 /// `POST /nova-kasa` — `prro admin add-fn`.
@@ -1309,7 +1475,7 @@ pub(super) async fn new_register_post(
         .get("fn")
         .map(|v| v.trim().to_string())
         .unwrap_or_default();
-    let outcome: Result<FiscalMode, String> = async {
+    let outcome: Result<(FiscalMode, cfg::AddedListener), String> = async {
         let get = |k: &str| form.get(k).map(String::as_str);
         let args = AddFnArgs {
             fiscal_number: fiscal_number.clone(),
@@ -1335,25 +1501,29 @@ pub(super) async fn new_register_post(
         };
         let new = args.into_new_fn_config().map_err(|e| cfg_error_text(&e))?;
         let mode = new.fiscal_mode;
+        let port = listener_port(&form)?;
         let _changing = begin_change(&st, s).await?;
-        cfg::add_fn_by(
+        let listener = cfg::add_fn_with_listener_by(
+            &s.config,
             &st.inner.main,
             &st.inner.secure,
             &new,
+            port,
             actor(),
-            &s.config.supervisor,
+            st.inner.page_listeners.as_ref(),
         )
         .await
         .map_err(|e| cfg_error_text(&e))?;
-        Ok(mode)
+        Ok((mode, listener))
     }
     .await;
     match outcome {
-        Ok(mode) => {
+        Ok((mode, listener)) => {
             let f = esc(&fiscal_number);
             // Filled from the production directory and added as "тестова": a warning only —
             // the operator's choice stands.
             let mut added = notice(&format!("Касу {fiscal_number} додано."), Tone::Ok);
+            added.push_str(&listener_not_made(&listener));
             for warning in super::dps_fill::add_warnings(&form, &fiscal_number, mode) {
                 added.push_str(&notice(&warning, Tone::Warn));
             }
@@ -1376,7 +1546,7 @@ pub(super) async fn new_register_post(
                         FiscalMode::Prod => Tone::Neutral,
                     }
                 ),
-                listener_note(s, &fiscal_number),
+                listener_note(&st, s, &fiscal_number).await,
             );
             signed_in_page_in(
                 &st,

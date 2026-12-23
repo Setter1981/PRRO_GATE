@@ -32,7 +32,8 @@
 //! listener the config file names for it, if there is one: the watch loop makes that
 //! listener serve it right AFTER the registry with its binding is published
 //! ([`spawn_watch_loop_with_listeners`]). The loop knows nothing of ingress: what makes a
-//! listener serve is handed to it by the supervisor ([`WaitingListeners`]).
+//! listener serve is handed to it by the supervisor ([`WaitingListeners`], and
+//! [`PageListeners`] for the listeners made on the settings page, looked at every tick).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -49,6 +50,7 @@ use crate::db::repositories::{audit_log, fiscal_number_config, operators};
 use crate::runtime::bindings::{
     BindingsRegistry, OperatorBindings, OperatorKeyLoader, RegistryHandle, RegistryPublisher,
 };
+use crate::runtime::page_listeners::PageListeners;
 use crate::services::reconciliation::RuntimeView;
 use crate::transports::dps::channel::DpsChannel;
 
@@ -285,7 +287,14 @@ pub type WaitingListeners = HashMap<String, ActivateListener>;
 #[derive(Default)]
 struct LastNotes(HashSet<(String, &'static str, String)>);
 
-async fn note(app: &App, fiscal_number: &str, event: &str, severity: Severity, detail: &str) {
+/// One audit row about a register's place in the running service. Best effort.
+pub(super) async fn note(
+    app: &App,
+    fiscal_number: &str,
+    event: &str,
+    severity: Severity,
+    detail: &str,
+) {
     let payload = serde_json::json!({ "fiscal_number": fiscal_number, "detail": detail });
     if let Err(error) = audit_log::append(
         app.db(),
@@ -679,6 +688,8 @@ struct Listeners {
     named: HashSet<String>,
     /// Registers `REGISTER_HAS_NO_LISTENER` was written for: once each.
     reported: HashSet<String>,
+    /// The listeners made on the settings page, when the supervisor serves them.
+    page: Option<PageListeners>,
 }
 
 impl Listeners {
@@ -706,10 +717,15 @@ impl Listeners {
             )
             .await;
         }
+        if let Some(page) = &self.page {
+            page.sync(known).await;
+        }
+        let page_made = |f: &str| self.page.as_ref().is_some_and(|page| page.has(f));
         let mut unheard: Vec<String> = known
             .iter()
             .filter(|fiscal_number| {
                 !known_at_start.contains(*fiscal_number)
+                    && !page_made(fiscal_number)
                     && !self.named.contains(*fiscal_number)
                     && !self.reported.contains(*fiscal_number)
                     && in_force.get(fiscal_number).is_some()
@@ -723,9 +739,9 @@ impl Listeners {
                 &fiscal_number,
                 "REGISTER_HAS_NO_LISTENER",
                 Severity::Warning,
-                "the register was brought up while the service runs, but the config file \
-                 names no listener for it: it is served once a [[listeners]] entry for it is \
-                 added and the service restarted",
+                "the register was brought up while the service runs, but it has no listener: \
+                 make one on the register's settings page (or `prro admin set-listener`) and \
+                 the running service serves it, without a restart",
             )
             .await;
             self.reported.insert(fiscal_number);
@@ -751,19 +767,23 @@ pub fn spawn_watch_loop(
 /// successful reload-and-publish, each one whose register is now known to the loop AND has
 /// a binding in the registry in force is activated, once, with a `LISTENER_ACTIVATED` audit
 /// row. A register brought up while the service runs that has no listener here, and had
-/// none at start, gets one `REGISTER_HAS_NO_LISTENER` row for the life of the loop.
+/// none at start, gets one `REGISTER_HAS_NO_LISTENER` row for the life of the loop. `page` — the
+/// listeners made on the settings page: compared with their table at every tick, whether or not
+/// anything else changed (a setting beside the service, a port that was busy).
 pub fn spawn_watch_loop_with_listeners(
     app: App,
     reloader: Reloader,
     live: RegistryHandle,
     publisher: RegistryPublisher,
     waiting: WaitingListeners,
+    page: Option<PageListeners>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
     let listeners = Listeners {
         named: waiting.keys().cloned().collect(),
         waiting,
         reported: HashSet::new(),
+        page,
     };
     watch_loop(app, reloader, live, publisher, Some(listeners), shutdown_rx)
 }
@@ -802,6 +822,9 @@ fn watch_loop(
                     }
                 }
                 _ = ticker.tick() => {
+                    if let Some(page) = listeners.as_ref().and_then(|l| l.page.as_ref()) {
+                        page.sync(&known).await;
+                    }
                     // A cashier's staged key whose switch is due (his own shift closed) is
                     // switched to in the database first, each under its register's lease
                     // (`cashier_keys`); the fingerprint below then sees the change and this

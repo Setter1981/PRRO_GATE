@@ -138,7 +138,11 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
 
     // Listeners.
     body.push_str("<h2>Слухачі</h2>");
-    if cfg.listeners.is_empty() {
+    let set = match crate::runtime::page_listeners::load(cfg, &st.inner.main).await {
+        Ok(set) => set,
+        Err(e) => return internal_error("register_listeners", &e),
+    };
+    if set.listeners.is_empty() {
         body.push_str(
             "<div class=\"card\"><p>Слухачів немає: касові програми не мають куди \
              надсилати запити.</p></div>",
@@ -146,9 +150,15 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>Адреса</th><th>Тип</th>\
-             <th>Програма (driver_id)</th><th>Каса</th></tr></thead><tbody>",
+             <th>Програма (driver_id)</th><th>Каса</th><th>Де задано</th></tr></thead><tbody>",
         );
-        for l in &cfg.listeners {
+        for one in &set.listeners {
+            let l = &one.cfg;
+            let made = if one.page_made {
+                "в адмінці, налаштування каси"
+            } else {
+                "prro.toml"
+            };
             let kind = match l.kind {
                 ListenerKind::RestHttp => badge("REST (HTTP)", Tone::Info),
                 ListenerKind::Maria304Tcp => {
@@ -160,7 +170,8 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
             };
             let known = registers.iter().any(|r| r.fiscal_number == l.fiscal_number);
             body.push_str(&format!(
-                "<tr><td class=\"mono\">{}:{}</td><td>{kind}</td><td>{}</td><td>{} {}</td></tr>",
+                "<tr><td class=\"mono\">{}:{}</td><td>{kind}</td><td>{}</td><td>{} {}</td>\
+                 <td>{made}</td></tr>",
                 esc(&l.listen_addr),
                 l.port,
                 esc(&l.driver_id),

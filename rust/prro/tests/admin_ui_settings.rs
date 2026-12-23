@@ -161,9 +161,113 @@ async fn a_production_register_is_production_and_a_missing_listener_is_said() {
     ok_page(&r);
     let text = visible_text(&r.body);
     assert!(text.contains("фіскальна"), "{text}");
-    assert!(text.contains("немає слухача"), "{text}");
     let row = fn_repo::get(&ui.main, FN_B).await.unwrap().unwrap();
     assert_eq!(row.fiscal_mode, FiscalMode::Prod);
+    // The config names no listener for it: one was made with it, and its address is shown.
+    let made = page_listener(&ui.main, FN_B).await.expect("made");
+    assert!(
+        text.contains(&format!("http://127.0.0.1:{made}")),
+        "{text}"
+    );
+
+    // A register without one (added before the page made listeners): said, with the way out.
+    sqlx::query("DELETE FROM register_listeners")
+        .execute(&ui.main)
+        .await
+        .unwrap();
+    let r = send(
+        &ui.router,
+        get(&format!("/kasa/{FN_B}/nalashtuvannia"), Some(&cookie)),
+    )
+    .await;
+    let text = visible_text(&r.body);
+    assert!(text.contains("немає слухача"), "{text}");
+    assert!(r.body.contains("Створити слухача"), "{}", r.body);
+}
+
+/// The port of the register's page-made listener as stored.
+async fn page_listener(main: &SqlitePool, fiscal_number: &str) -> Option<u16> {
+    prro::db::repositories::register_listeners::list_all(main)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.fiscal_number == fiscal_number)
+        .map(|r| r.port)
+}
+
+/// The settings page's «Слухач»: a listener made with a port of the person's choice, changed,
+/// and refused in words — the gateway's own port, another register's, one out of range, and the
+/// one of a register the config file serves — with nothing written by a refusal.
+#[tokio::test]
+async fn the_listener_section_sets_the_port_and_refuses_in_words() {
+    let ui = wui().await;
+    cli_add_register(&ui, FN_A).await;
+    cli_add_register(&ui, FN_B).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    let set = |fiscal_number: &'static str, port: String| {
+        let (router, cookie, csrf) = (ui.router.clone(), cookie.clone(), csrf.clone());
+        async move {
+            let form = [("csrf", csrf.as_str()), ("listener_port", port.as_str())];
+            let path = format!("/kasa/{fiscal_number}/nalashtuvannia/slukhach");
+            send(&router, post(&path, Some(&cookie), &form)).await
+        }
+    };
+    // A port nothing listens on: reserved for this process, never listening.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.set_reuseaddr(true).unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = reserved.local_addr().unwrap().port();
+
+    let before = audit_rows(&ui.main).await.len();
+    let r = set(FN_B, port.to_string()).await;
+    ok_page(&r);
+    assert!(
+        visible_text(&r.body).contains(&format!("http://127.0.0.1:{port}")),
+        "{}",
+        r.body
+    );
+    assert_eq!(page_listener(&ui.main, FN_B).await, Some(port));
+    let audit = audit_after(&ui.main, before).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].2, cfg::LISTENER_AUDIT_EVENT);
+    assert_eq!(audit[0].4.as_deref(), Some("admin_ui"));
+
+    let before = audit_rows(&ui.main).await.len();
+    for (fiscal_number, typed, why) in [
+        (FN_B, "18090".to_string(), "займає сам шлюз"),
+        (FN_B, LISTENER_PORT.to_string(), "уже має слухач каси"),
+        (FN_B, "80".to_string(), "від 1024 до 65535"),
+        (FN_B, "70000".to_string(), "від 1024 до 65535"),
+        (FN_B, "порт".to_string(), "має бути ціле число"),
+        (FN_A, port.to_string(), "prro.toml"),
+        (FN_A, String::new(), "prro.toml"),
+    ] {
+        let r = set(fiscal_number, typed.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{fiscal_number} {typed}");
+        let text = visible_text(&r.body);
+        assert!(text.contains(why), "{fiscal_number} {typed}: {text}");
+    }
+    assert_eq!(page_listener(&ui.main, FN_B).await, Some(port));
+    assert_eq!(page_listener(&ui.main, FN_A).await, None);
+    assert!(audit_after(&ui.main, before).await.is_empty());
+
+    // The payment forms 1-4 of a register with a page-made listener are frozen, as those of one
+    // the config file serves.
+    let r = send(
+        &ui.router,
+        post(
+            &format!("/kasa/{FN_B}/nalashtuvannia/oplaty/2/vydalyty"),
+            Some(&cookie),
+            &[("csrf", &csrf)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        visible_text(&r.body).contains("закріплені"),
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test]

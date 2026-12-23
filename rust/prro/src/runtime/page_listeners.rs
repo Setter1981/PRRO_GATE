@@ -1,0 +1,525 @@
+//! The listeners made on the settings page (`register_listeners`, migration 058), beside the ones
+//! of the config file.
+//!
+//! One port serves one register, so a register added while the service runs needs a listener of
+//! its own. The person who adds it is not asked about a port: the gateway takes the next free one
+//! ([`reserve`]), keeps it in the table, and serves it at once and after every start.
+//!
+//! * [`effective`] — the ONE place that puts the two together: the config file's listeners as
+//!   they are, then every row that does not clash with them ([`clash`]). A clash is refused when
+//!   a row is written; at the start a clashing row is skipped and said (an Error audit row).
+//! * [`reserve`] — the port of a new listener, tried by binding it: the socket that proves the
+//!   port free IS the listener.
+//! * [`PageListeners`] — the listeners of a running service: every look of the registry watch
+//!   loop compares the table with what is bound ([`PageListeners::sync`]), and the settings page
+//!   hands over the socket it has just reserved ([`PageListeners::save_and_serve`]).
+//!
+//! A saved port that cannot be bound (another program took it while the gateway was away) keeps
+//! nothing else from working: the register is up, its listener is not, the reason is audited and
+//! shown on the register's settings page, and the same port is tried again at every look. It is
+//! never swapped for another port: the cash-register program was told this one.
+//!
+//! Nothing here touches the request flow: a page-made listener is served by the same front, with
+//! the same state, as one of the config file.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use sqlx::SqlitePool;
+use thiserror::Error;
+use tokio::net::TcpListener;
+
+use crate::admin_w4_z0::CfgAdminError;
+use crate::app::App;
+use crate::config::{validate_rs2_loopback_binds, AppConfig, ListenerCfg, ListenerKind};
+use crate::db::models::enums::{Protocol, Severity};
+use crate::db::models::ids::DriverId;
+use crate::db::repositories::register_listeners::{self, RegisterListener, KIND_REST_HTTP};
+use crate::runtime::bindings::RegistryHandle;
+use crate::runtime::ingress::fronts::{bind_page_listener, ListenerFronts};
+use crate::runtime::ingress::preflight::preflight_d1_slots;
+use crate::runtime::ingress::seam::WritePathEntry;
+use crate::runtime::ingress::server::IngressState;
+use crate::runtime::registry_reload::note;
+
+/// The port of the first listener on a gateway that has none (the installation kit's first
+/// register port, `windows/setup/rehearsal.ps1`).
+pub const FIRST_PORT: u16 = 18080;
+/// The lowest port a page-made listener may have (the table's CHECK).
+pub const MIN_PORT: u16 = 1024;
+/// How many ports are tried for a listener nobody named a port for.
+pub const CANDIDATES: usize = 20;
+
+/// The registry audit rows about a page-made listener.
+pub const NOT_SERVING_EVENT: &str = "PAGE_LISTENER_NOT_SERVING";
+pub const RECOVERED_EVENT: &str = "PAGE_LISTENER_RECOVERED";
+
+/// Why a page-made listener cannot be what it says beside the others.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Clash {
+    #[error(
+        "register {0} already has a listener in the config file ([[listeners]]); the config \
+         file's one is used, and it is changed there"
+    )]
+    ServedByConfigFile(String),
+    #[error("port {port} is already the listener of register {fiscal_number}")]
+    PortOfRegister { port: u16, fiscal_number: String },
+    #[error("port {0} is already the gateway's own (its settings page or control channel)")]
+    PortOfGateway(u16),
+    #[error("{0}")]
+    NotLoopback(String),
+    #[error("this program does not know a listener of kind {0:?}")]
+    UnknownKind(String),
+}
+
+/// Why no port was reserved.
+#[derive(Debug, Error)]
+pub enum NoPort {
+    /// The port asked for is not one a listener may have.
+    #[error("port {0} is not between {MIN_PORT} and 65535")]
+    OutOfRange(u16),
+    #[error(transparent)]
+    Clash(#[from] Clash),
+    /// The port asked for cannot be bound; `why` is the system's own sentence.
+    #[error("port {port} cannot be used: {why}")]
+    Busy { port: u16, why: String },
+    /// Nobody asked for a port, and none of those tried can be bound.
+    #[error("no free port from {first} to {last}: {why}")]
+    NoneFree { first: u16, last: u16, why: String },
+}
+
+/// One listener of the effective set.
+#[derive(Debug, Clone)]
+pub struct Effective {
+    pub cfg: ListenerCfg,
+    /// Made on the settings page; otherwise it is one of the config file.
+    pub page_made: bool,
+}
+
+impl Effective {
+    /// `address:port`, as it is written into the cash-register program after `http://`.
+    pub fn address(&self) -> String {
+        match self.cfg.bind_ip() {
+            Ok(ip) => SocketAddr::new(ip, self.cfg.port).to_string(),
+            Err(_) => format!("{}:{}", self.cfg.listen_addr, self.cfg.port),
+        }
+    }
+}
+
+/// What the config file and the table come to together.
+#[derive(Debug, Default)]
+pub struct EffectiveSet {
+    pub listeners: Vec<Effective>,
+    /// The rows that are not served, and why.
+    pub skipped: Vec<(RegisterListener, Clash)>,
+}
+
+impl EffectiveSet {
+    /// The `RestHttp` listener that serves `fiscal_number`, if any.
+    pub fn rest_for(&self, fiscal_number: &str) -> Option<&Effective> {
+        self.listeners
+            .iter()
+            .find(|l| l.cfg.kind == ListenerKind::RestHttp && l.cfg.fiscal_number == fiscal_number)
+    }
+}
+
+/// The driver id a page-made listener stamps on its register's commands — the installation kit's
+/// own (`pos-<fiscal number>`): the same register has the same one after every start.
+fn driver_id_for(fiscal_number: &str) -> String {
+    format!("pos-{fiscal_number}")
+}
+
+/// The config file wins: a register it serves has no page-made listener.
+fn served_by_config_file(config: &AppConfig, fiscal_number: &str) -> Option<Clash> {
+    config
+        .listeners
+        .iter()
+        .any(|l| l.kind == ListenerKind::RestHttp && l.fiscal_number == fiscal_number)
+        .then(|| Clash::ServedByConfigFile(fiscal_number.to_string()))
+}
+
+/// Whether a page-made listener of `fiscal_number` on `port` clashes with the config file or
+/// with one of `rows` (a row of the register itself does not count: it is what is changed).
+/// One rule for writing a row and for reading them at the start.
+fn clash(
+    config: &AppConfig,
+    rows: &[RegisterListener],
+    fiscal_number: &str,
+    port: u16,
+) -> Option<Clash> {
+    if let Some(served) = served_by_config_file(config, fiscal_number) {
+        return Some(served);
+    }
+    let holder = config
+        .listeners
+        .iter()
+        .find(|l| l.port == port)
+        .map(|l| &l.fiscal_number)
+        .or_else(|| {
+            rows.iter()
+                .find(|r| r.port == port && r.fiscal_number != fiscal_number)
+                .map(|r| &r.fiscal_number)
+        });
+    if let Some(holder) = holder {
+        return Some(Clash::PortOfRegister {
+            port,
+            fiscal_number: holder.clone(),
+        });
+    }
+    // A listener on one of these would make the gateway's own bind — a start failure — fail.
+    let own = [
+        config.admin_ui.enabled.then_some(&config.admin_ui.listen),
+        config.control.enabled.then_some(&config.control.listen),
+    ];
+    own.into_iter()
+        .flatten()
+        .filter_map(|listen| listen.trim().parse::<SocketAddr>().ok())
+        .any(|addr| addr.port() == port)
+        .then_some(Clash::PortOfGateway(port))
+}
+
+/// The effective set: the config file's listeners as they are, then every row that may stand
+/// beside them (module docs). Used by the start and by everything that asks while the service
+/// runs.
+pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet {
+    let mut set = EffectiveSet {
+        listeners: config
+            .listeners
+            .iter()
+            .map(|cfg| Effective {
+                cfg: cfg.clone(),
+                page_made: false,
+            })
+            .collect(),
+        skipped: Vec::new(),
+    };
+    let mut accepted: Vec<RegisterListener> = Vec::new();
+    for row in rows {
+        let cfg = ListenerCfg {
+            kind: ListenerKind::RestHttp,
+            port: row.port,
+            driver_id: driver_id_for(&row.fiscal_number),
+            fiscal_number: row.fiscal_number.clone(),
+            listen_addr: row.listen_addr.clone(),
+        };
+        let refused = if row.kind != KIND_REST_HTTP {
+            Some(Clash::UnknownKind(row.kind.clone()))
+        } else if let Err(e) = validate_rs2_loopback_binds(std::slice::from_ref(&cfg)) {
+            Some(Clash::NotLoopback(e.to_string()))
+        } else {
+            clash(config, &accepted, &row.fiscal_number, row.port)
+        };
+        match refused {
+            Some(why) => set.skipped.push((row.clone(), why)),
+            None => {
+                accepted.push(row.clone());
+                set.listeners.push(Effective {
+                    cfg,
+                    page_made: true,
+                });
+            }
+        }
+    }
+    set
+}
+
+/// [`effective`] over the rows as they are now.
+pub async fn load(config: &AppConfig, main: &SqlitePool) -> sqlx::Result<EffectiveSet> {
+    Ok(effective(config, &register_listeners::list_all(main).await?))
+}
+
+/// A port held for a new listener: `listener` is bound to it and listening. Dropped — the port
+/// is free again.
+#[derive(Debug)]
+pub struct Reserved {
+    pub addr: SocketAddr,
+    listener: TcpListener,
+}
+
+/// Reserve the port of a page-made listener of `fiscal_number`, on this computer only. `asked` —
+/// the port a person named: that one or a refusal. Otherwise the port after the highest one in
+/// use by a `RestHttp` listener ([`FIRST_PORT`] when there is none), and if it cannot be bound the
+/// next, [`CANDIDATES`] in all. The socket that proved the port free is the one returned.
+pub fn reserve(
+    config: &AppConfig,
+    rows: &[RegisterListener],
+    fiscal_number: &str,
+    asked: Option<u16>,
+) -> Result<Reserved, NoPort> {
+    let bind = |port: u16| {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        bind_page_listener(addr)
+            .map(|listener| Reserved { addr, listener })
+            .map_err(|e| e.to_string())
+    };
+    if let Some(port) = asked {
+        if port < MIN_PORT {
+            return Err(NoPort::OutOfRange(port));
+        }
+        if let Some(clash) = clash(config, rows, fiscal_number, port) {
+            return Err(clash.into());
+        }
+        return bind(port).map_err(|why| NoPort::Busy { port, why });
+    }
+    if let Some(served) = served_by_config_file(config, fiscal_number) {
+        return Err(served.into());
+    }
+    let first = effective(config, rows)
+        .listeners
+        .iter()
+        .filter(|l| l.cfg.kind == ListenerKind::RestHttp)
+        .map(|l| l.cfg.port)
+        .max()
+        .and_then(|highest| highest.checked_add(1))
+        .unwrap_or(FIRST_PORT)
+        .max(MIN_PORT);
+    let (mut last, mut why) = (first, String::from("none of them may be used"));
+    for port in (first..=u16::MAX)
+        .filter(|port| clash(config, rows, fiscal_number, *port).is_none())
+        .take(CANDIDATES)
+    {
+        match bind(port) {
+            Ok(reserved) => return Ok(reserved),
+            Err(e) => (last, why) = (port, e),
+        }
+    }
+    Err(NoPort::NoneFree { first, last, why })
+}
+
+/// Make the page-made listeners bound to `fronts` those of the table: bind what is not bound,
+/// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]).
+/// Returns why a register's listener is not (or not where the table says), by register.
+async fn bind_rows(
+    app: &App,
+    fronts: &ListenerFronts,
+) -> sqlx::Result<HashMap<String, String>> {
+    let set = load(app.config(), app.db()).await?;
+    let mut not_bound: HashMap<String, String> = set
+        .skipped
+        .into_iter()
+        .map(|(row, why)| (row.fiscal_number, why.to_string()))
+        .collect();
+    for l in set.listeners.iter().filter(|l| l.page_made) {
+        let fiscal_number = &l.cfg.fiscal_number;
+        let addr = match l.cfg.bind_ip() {
+            Ok(ip) => SocketAddr::new(ip, l.cfg.port),
+            Err(e) => {
+                not_bound.insert(fiscal_number.clone(), e.to_string());
+                continue;
+            }
+        };
+        let now_at = fronts.page_port(fiscal_number).map(|p| p.addr);
+        if now_at == Some(addr) {
+            continue;
+        }
+        match bind_page_listener(addr) {
+            Ok(listener) => fronts.put_page_listener(fiscal_number, addr, listener),
+            Err(e) => {
+                let still = now_at
+                    .map(|at| format!(" (still served at {at})"))
+                    .unwrap_or_default();
+                not_bound.insert(fiscal_number.clone(), format!("{addr}: {e}{still}"));
+            }
+        }
+    }
+    Ok(not_bound)
+}
+
+/// Bind the table's listeners to the fronts of the serving process as soon as the database is
+/// open (`update::serve`): until the core serves they answer what the fronts' owner put in
+/// force, like the config file's. Nothing is said here about one that cannot be bound — the
+/// supervisor looks again before it serves, and says it.
+pub async fn bind_before_the_core(app: &App, fronts: &ListenerFronts) {
+    if let Err(e) = bind_rows(app, fronts).await {
+        tracing::warn!(target: "prro::runtime::page_listeners", error = %e, "the page-made listeners were not read");
+    }
+}
+
+/// The page-made listeners of a running service (module docs). Cheap to clone.
+#[derive(Clone)]
+pub struct PageListeners {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    app: App,
+    fronts: Arc<ListenerFronts>,
+    write_path: Arc<dyn WritePathEntry>,
+    live: RegistryHandle,
+    /// The registers the service serves since its start.
+    served_at_start: HashSet<String>,
+    /// One look or one change at a time: the watch loop never tries a port the settings page
+    /// has just reserved.
+    turn: tokio::sync::Mutex<Turn>,
+    /// Why a register's listener does not serve, for the settings page.
+    not_serving: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Default)]
+struct Turn {
+    /// The registers brought up since the start (the watch loop's word, [`PageListeners::sync`]).
+    brought_up: HashSet<String>,
+}
+
+impl PageListeners {
+    pub fn new(
+        app: App,
+        fronts: Arc<ListenerFronts>,
+        write_path: Arc<dyn WritePathEntry>,
+        live: RegistryHandle,
+        served_at_start: HashSet<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                app,
+                fronts,
+                write_path,
+                live,
+                served_at_start,
+                turn: tokio::sync::Mutex::default(),
+                not_serving: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Compare the table with what is bound and serve what is not served yet. `known` — the
+    /// registers the service serves now. Never an error: what fails is logged, and looked at
+    /// again at the next call.
+    pub async fn sync(&self, known: &HashSet<String>) {
+        let mut turn = self.inner.turn.lock().await;
+        turn.brought_up = known.clone();
+        self.look(&turn).await;
+    }
+
+    /// Whether `fiscal_number` has a page-made listener — also one that cannot be bound now
+    /// (that is said by itself).
+    pub fn has(&self, fiscal_number: &str) -> bool {
+        self.inner.fronts.page_port(fiscal_number).is_some()
+            || self.why_not_serving(fiscal_number).is_some()
+    }
+
+    /// Why the page-made listener of `fiscal_number` does not serve, in the system's own words;
+    /// `None` — it serves, or there is none.
+    pub fn why_not_serving(&self, fiscal_number: &str) -> Option<String> {
+        self.not_serving().get(fiscal_number).cloned()
+    }
+
+    fn not_serving(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.inner
+            .not_serving
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Save `reserved` as the listener of `fiscal_number` and serve it with the very socket that
+    /// was reserved. Not saved — nothing changed, the port is free again. Interrupted between
+    /// the two — the next look binds what is saved.
+    pub(crate) async fn save_and_serve(
+        &self,
+        fiscal_number: &str,
+        reserved: Reserved,
+        actor: Option<&str>,
+    ) -> Result<(), CfgAdminError> {
+        let turn = self.inner.turn.lock().await;
+        crate::admin_w4_z0::save_listener(
+            self.inner.app.db(),
+            fiscal_number,
+            reserved.addr,
+            actor,
+        )
+        .await?;
+        self.inner
+            .fronts
+            .put_page_listener(fiscal_number, reserved.addr, reserved.listener);
+        self.look(&turn).await;
+        Ok(())
+    }
+
+    /// One look, under `turn`.
+    async fn look(&self, turn: &Turn) {
+        let Inner { app, fronts, .. } = self.inner.as_ref();
+        let mut not_serving = match bind_rows(app, fronts).await {
+            Ok(not_bound) => not_bound,
+            Err(e) => {
+                tracing::warn!(target: "prro::runtime::page_listeners", error = %e, "the page-made listeners were not read; looked at again");
+                return;
+            }
+        };
+        self.serve_the_ready(turn, &mut not_serving).await;
+        self.say_changes(not_serving).await;
+    }
+
+    /// Fill the slot of every bound page-made listener whose register is served: known since
+    /// the start, or brought up and with its binding in the registry in force. Its payment slots
+    /// are checked first, as a config-file listener's are at the start — but here a register
+    /// whose slots are wrong only goes without its listener.
+    async fn serve_the_ready(&self, turn: &Turn, not_serving: &mut HashMap<String, String>) {
+        let inner = self.inner.as_ref();
+        let in_force = inner.live.current();
+        let served = inner.served_at_start.iter().chain(
+            turn.brought_up
+                .difference(&inner.served_at_start)
+                .filter(|f| in_force.get(f).is_some()),
+        );
+        for fiscal_number in served {
+            let Some(port) = inner.fronts.page_port(fiscal_number) else {
+                continue;
+            };
+            let activator = port.activator();
+            if activator.is_active() {
+                continue;
+            }
+            let ready = async {
+                preflight_d1_slots(inner.app.db_secure(), fiscal_number).await?;
+                DriverId::new(driver_id_for(fiscal_number)).map_err(anyhow::Error::from)
+            }
+            .await;
+            let driver_id = match ready {
+                Ok(driver_id) => driver_id,
+                Err(e) => {
+                    not_serving.insert(fiscal_number.clone(), e.to_string());
+                    continue;
+                }
+            };
+            activator.activate(IngressState {
+                main_pool: inner.app.db().clone(),
+                secure_pool: inner.app.db_secure().clone(),
+                listener_fn: fiscal_number.clone(),
+                driver_id,
+                protocol: Protocol::Rest,
+                write_path: Arc::clone(&inner.write_path),
+                // The status route reads the key's date from the registry in force.
+                key_valid_to: None,
+                registry: Some(inner.live.clone()),
+            });
+            tracing::info!(target: "prro::runtime::page_listeners", listener = %port.name, "the page-made listener serves its register");
+            if !inner.served_at_start.contains(fiscal_number) {
+                note(
+                    &inner.app,
+                    fiscal_number,
+                    "LISTENER_ACTIVATED",
+                    Severity::Info,
+                    "the register's page-made listener serves it from now on, without a restart",
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Keep what does not serve for the settings page, and audit what changed since the last
+    /// look — so a port that stays busy is written about once.
+    async fn say_changes(&self, now: HashMap<String, String>) {
+        let before = std::mem::replace(&mut *self.not_serving(), now.clone());
+        let app = &self.inner.app;
+        for (fiscal_number, why) in &now {
+            if before.get(fiscal_number) != Some(why) {
+                note(app, fiscal_number, NOT_SERVING_EVENT, Severity::Error, why).await;
+            }
+        }
+        for fiscal_number in before.keys().filter(|f| !now.contains_key(*f)) {
+            let detail = "what kept the register's page-made listener from serving is gone";
+            note(app, fiscal_number, RECOVERED_EVENT, Severity::Info, detail).await;
+        }
+    }
+}
