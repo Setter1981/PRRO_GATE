@@ -497,9 +497,10 @@ pub enum AdminError {
     NoOperatorKey(String),
 
     /// `recheck-tip`: the tax service could not be asked (transport / decode / unexpected
-    /// error) — the register stays BLOCKED; retry later.
+    /// error), or its answer is behind (`tip_block::REASON_ANSWER_BEHIND`) — the register stays
+    /// BLOCKED; retry later.
     #[error(
-        "admin: fiscal_number {fiscal_number:?}: the tax service's latest check could not be read \
+        "admin: fiscal_number {fiscal_number:?}: our tip could not be checked with the tax service \
          ({reason}) — the register stays BLOCKED; retry later"
     )]
     TipRecheckUnavailable {

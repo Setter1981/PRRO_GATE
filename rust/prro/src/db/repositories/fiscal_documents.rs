@@ -1287,6 +1287,27 @@ pub async fn submitted_below_lnd_with_number(
     .await
 }
 
+/// [`submitted_below_lnd_with_number`] without the bound: is `server_fiscal_no` the number of ANY
+/// SUBMITTED document of `fiscal_number` (the same cohort)?
+///
+/// Used by `boot_phase::tip_consistency`, which has no `lnd` at hand: its callers compare with the
+/// register's NEWEST submitted document, so any other one is below it. Pool-bound read, no write-tx.
+pub async fn is_submitted_number(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    server_fiscal_no: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
+               AND server_fiscal_no = ? AND length(server_fiscal_no) > 0)",
+    )
+    .bind(fiscal_number)
+    .bind(server_fiscal_no)
+    .fetch_one(pool)
+    .await
+}
+
 /// NC-04 (external-critic finding, adjudicated 2026-06-11) — the FN's NEWEST
 /// pending-submitted row by `lnd`, REGARDLESS of `server_fiscal_no` validity:
 /// the max-`lnd` doc in `{SENT, KVT1, KVT2}` (the in-flight submitted cohort —

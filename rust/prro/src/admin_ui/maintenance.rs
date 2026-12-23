@@ -1509,6 +1509,13 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::NoOperatorKey(_) => "Ключ касира для цієї каси не завантажено — служба не \
              може звернутися до ДПС від її імені."
             .to_string(),
+        AdminError::TipRecheckUnavailable { reason, .. }
+            if reason == crate::services::reconciliation::tip_block::REASON_ANSWER_BEHIND =>
+        {
+            "ДПС відповіла, але назвала старіший документ цієї каси, а не останній: її відповідь \
+             запізнюється. Нічого не змінено — перевірте ще раз пізніше."
+                .to_string()
+        }
         AdminError::TipRecheckUnavailable { .. } => {
             "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
         }
@@ -1915,6 +1922,27 @@ mod tests {
             }
             .exit_code(),
             "carried as every refused ruling is"
+        );
+    }
+
+    /// A recheck of a block the tax service answered with an older document of ours: the page does
+    /// not say the tax service is unavailable; any other reason reads as before.
+    #[test]
+    fn a_recheck_answered_with_an_older_document_does_not_say_unavailable() {
+        let text = |reason: &str| {
+            refusal_text(&AdminError::TipRecheckUnavailable {
+                fiscal_number: "4000000001".into(),
+                reason: reason.into(),
+            })
+        };
+        assert_eq!(
+            text(crate::services::reconciliation::tip_block::REASON_ANSWER_BEHIND),
+            "ДПС відповіла, але назвала старіший документ цієї каси, а не останній: її відповідь \
+             запізнюється. Нічого не змінено — перевірте ще раз пізніше."
+        );
+        assert_eq!(
+            text("connection refused"),
+            "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше."
         );
     }
 

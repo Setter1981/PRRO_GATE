@@ -3,7 +3,7 @@
 //! A `SENT` document carries the tax service's own answer: its send was answered with a fiscal
 //! number. When the probe of such a document is told one of our OLDER taken documents, the answer
 //! is behind: the document stays `SENT`, nothing is escalated, and it is asked about again on the
-//! next pass. Only a check that is not ours — or not one the tax service took from us — still
+//! next pass; the start's tip guard told the same does not block the register. Only a check that is not ours — or not one the tax service took from us — still
 //! sends the document to manual reconciliation. The offline session's BEGIN under the same answer
 //! is in `invariant_fuzzer_reads.rs`.
 //!
@@ -21,7 +21,8 @@ use sqlx::SqlitePool;
 
 const Z: &str = "Z_REPORT";
 const BEHIND: &str = "SENT_PROBE_LAST_CHK_BEHIND";
-const MISMATCH: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
+const GUARD_BEHIND: &str = "TIP_GUARD_DEFERRED_ANSWER_BEHIND";
+const MISMATCH: &str ="BOOT_SENT_LAST_CHK_MISMATCH_RM";
 const TICKS: usize = 7;
 
 /// Who asks about the document.
@@ -146,6 +147,44 @@ async fn a_start_told_our_older_document_leaves_the_sent_one_for_the_next_pass()
     assert_eq!(doc_state(pool, "probed").await, "ACK");
     assert_eq!(projection(pool).await, shift);
     assert_eq!(g.tax.sends(), sends, "nothing sent");
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// Every question of one start answered with the older document — the probe's, then the tip
+/// guard's: the register is not `BLOCKED` and the document stays `SENT`; the truth later confirms
+/// it and the register sells.
+#[tokio::test]
+async fn a_start_told_our_older_document_twice_does_not_block_the_register() {
+    let g = a_sent_document("SELL").await;
+    let (older, _) = number_and_lnd(g.app.db(), "older").await;
+    let (own, _) = number_and_lnd(g.app.db(), "probed").await;
+    g.tax.show_as_latest(&older);
+    let (asked, mark) = (g.tax.last_chks(), audit_mark(g.app.db()).await);
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(g.tax.last_chks(), asked + 2, "the probe, then the guard");
+    said_behind_once(pool).await;
+    let rows = audit_rows(pool, GUARD_BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (entity, payload) = &rows[0];
+    assert_eq!(entity, FN);
+    assert_eq!(payload["fiscal_number"], FN);
+    assert_eq!(payload["expected_server_fiscal_no"], own.as_str());
+    assert_eq!(payload["dps_last_chk_id"], older.as_str());
+    let written = audit_since(pool, mark).await;
+    assert!(
+        written.contains(&(GUARD_BEHIND.to_string(), "WARNING".to_string()))
+            && !written.iter().any(|(_, s)| s == "CRITICAL" || s == "ERROR"),
+        "{written:?}"
+    );
+
+    g.tax.show_as_latest(&own);
+    let summary = tick_online(&g).await;
+    assert_eq!(summary.advanced_sent_to_kvt1, 1, "{summary:?}");
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
     issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
     prro::db::invariant_scan::assert_clean(pool).await;
 }

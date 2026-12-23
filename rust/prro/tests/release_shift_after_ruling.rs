@@ -1005,6 +1005,15 @@ async fn p9_an_unreachable_tax_service_is_not_released() {
     assert_refused(false, "", stub, "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE").await;
 }
 
+/// The latest check is our OLDER document (the shift's opening one): the answer is behind — "could
+/// not be checked now", not a divergence.
+#[tokio::test]
+async fn p9_an_answer_that_is_behind_is_not_a_divergence() {
+    let stub = tax_service("SFN-1");
+    stub.push_last(Ok(ack("SFN-OPEN", b"not a CMS".to_vec())));
+    assert_refused(false, "", stub, "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE").await;
+}
+
 /// The drain had the session's opening document accepted before the sale was rejected: the
 /// tax service knows the session — not released in this slice.
 #[tokio::test]

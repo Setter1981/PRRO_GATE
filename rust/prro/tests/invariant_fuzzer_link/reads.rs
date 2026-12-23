@@ -409,7 +409,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         condition: |e, what| e.caller.starts_with("tick: SENT probe") && to_manual(what),
     },
     ReadFinding {
-        id: "READ-3",
+        id: START_SENT_PROBE,
         ordinary: false,
         what: "Lag / EmptyAnswer at the start's SENT probe: the document to manual reconciliation \
                (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
@@ -500,6 +500,20 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                 services/offline_sync/backlog_drain.rs, OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
         condition: |_, _| false,
     },
+    // Its condition is over the ledger too ([`Case::offline_over_a_lost_begin`]), and only after
+    // an EMPTY answer: one that named an older document of ours leaves the BEGIN `SENT`
+    // (bd `PRRO_GATE-l78f`).
+    ReadFinding {
+        id: LOST_BEGIN,
+        ordinary: false,
+        what: "an empty answer (EmptyAnswer, or a Lag past the register's first document) at the \
+               start's SENT probe sent the session's BEGIN to manual reconciliation: OFFLINE for \
+               good; no ruling applies to such a document; open item",
+        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
+                over an empty id; services/offline_sync/return_online_probe.rs, \
+                own_session_at_tax_service",
+        condition: |_, _| false,
+    },
 ];
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
@@ -507,6 +521,9 @@ const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
 const RESTS_AT_KVT2: &str = "READ-11";
 const MANUAL_TIP: &str = "READ-12";
 const DEAD_SESSION: &str = "READ-13";
+const LOST_BEGIN: &str = "READ-14";
+/// The one finding READ-14 follows from.
+const START_SENT_PROBE: &str = "READ-3";
 
 fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
@@ -541,6 +558,8 @@ pub struct Reads {
     pub bare: bool,
     pub link_too: bool,
     taints: Vec<Taint>,
+    /// Documents READ-3 sent to manual reconciliation on an EMPTY answer.
+    lost_to_nothing: HashSet<String>,
     /// The distorted questions of the last request.
     last: Vec<ReadEvent>,
     /// Critical rows written inside a finding's window.
@@ -563,6 +582,7 @@ impl Reads {
             bare,
             link_too,
             taints: Vec::new(),
+            lost_to_nothing: HashSet::new(),
             last: Vec::new(),
             rows: HashSet::new(),
             pending_shift: HashMap::new(),
@@ -718,6 +738,11 @@ impl Case {
                     Decision::MarkedForAPerson => None,
                 };
                 let reads = self.r();
+                if let (START_SENT_PROBE, true, Decision::DocumentManual(doc)) =
+                    (id, e.said_nothing, &d)
+                {
+                    reads.lost_to_nothing.insert(doc.clone());
+                }
                 if let Some(mark) = mark {
                     reads.taint(reg, id, mark);
                 }
@@ -904,6 +929,28 @@ impl Case {
         }
     }
 
+    /// READ-14: the node is `OFFLINE` over a live offline session whose BEGIN is in manual
+    /// reconciliation because READ-3 sent it there on an empty answer.
+    async fn offline_over_a_lost_begin(&self, reg: usize) -> bool {
+        let Some(reads) = &self.reads else {
+            return false;
+        };
+        let begins: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
+               JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
+               JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
+             WHERE s.fiscal_number = ? AND ns.mode = 'OFFLINE' \
+               AND s.state IN ('OPENING', 'OPEN', 'DRAINING') \
+               AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
+               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        begins.iter().any(|d| reads.lost_to_nothing.contains(d))
+    }
+
     /// P4: is this refusal, with the link down, READ-13's?
     pub async fn reads_admits_refusal(&mut self, reg: usize, ans: &Ans) -> bool {
         let Ans::Refused(code) = ans else {
@@ -919,12 +966,16 @@ impl Case {
     /// READ-11 / READ-12 / READ-13 at the settle: the register works and every document of it still
     /// resting is one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
     /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or it is
-    /// `GOING_ONLINE` over a [`Case::dead_session`].
+    /// `GOING_ONLINE` over a [`Case::dead_session`]; or READ-14
+    /// ([`Case::offline_over_a_lost_begin`]).
     pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
         let reads = self.reads.as_ref()?;
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gateway::node_mode(self.lane.db(), &fn_id).await != "ONLINE" {
             let dead = self.dead_session(reg).await == Some("NODE_GOING_ONLINE");
+            if !dead && self.offline_over_a_lost_begin(reg).await {
+                return Some(LOST_BEGIN);
+            }
             return dead.then_some(DEAD_SESSION);
         }
         let mut refused: HashSet<String> = HashSet::new();
@@ -956,7 +1007,7 @@ impl Case {
 
     /// The settle stopped for `finding`: the ones that rest until then are counted here.
     pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION].contains(&finding) {
+        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION, LOST_BEGIN].contains(&finding) {
             self.r().stats.finding(finding);
         }
     }

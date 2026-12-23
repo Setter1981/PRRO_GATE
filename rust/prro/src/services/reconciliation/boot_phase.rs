@@ -3033,6 +3033,10 @@ pub enum TipGuardOutcome {
     /// untouched, INFO `TIP_GUARD_DEFERRED_OWN_REQUEST`; the drain re-chains the undelivered
     /// documents onto it before it sends the first of them (`offline_sync::rechain`).
     DeferredOwnRequest { expected: String, observed: String },
+    /// `lastChk` is one of our own OLDER taken documents ([`TipConsistency::AnswerBehind`]): the
+    /// answer is behind and settles nothing.  No block, the node untouched, WARNING
+    /// `TIP_GUARD_DEFERRED_ANSWER_BEHIND`.
+    DeferredAnswerBehind { expected: String, observed: String },
 }
 
 /// PR-B (RS-4 audit pass-2, spec §B) — boot stale-tip guard.
@@ -3224,6 +3228,27 @@ pub async fn run_boot_tip_guard(
                         observed: dps_last_chk_id,
                     })
                 }
+                TipConsistency::AnswerBehind { dps_last_chk_id } => {
+                    let payload = serde_json::json!({
+                        "fiscal_number": fiscal_number,
+                        "expected_server_fiscal_no": expected,
+                        "dps_last_chk_id": dps_last_chk_id,
+                    });
+                    audit_log::append(
+                        pool,
+                        "node_state",
+                        fiscal_number,
+                        "TIP_GUARD_DEFERRED_ANSWER_BEHIND",
+                        Severity::Warning,
+                        None,
+                        Some(&payload.to_string()),
+                    )
+                    .await?;
+                    Ok(TipGuardOutcome::DeferredAnswerBehind {
+                        expected,
+                        observed: dps_last_chk_id,
+                    })
+                }
                 TipConsistency::Diverged { dps_last_chk_id } => {
                     // **AUD-L4-1 re-examined (2026-06-14):** Mismatch STAYS a BLOCK.
                     // `expected` is the FN's NEWEST submitted doc (max lnd), so there is
@@ -3394,6 +3419,9 @@ pub enum TipConsistency {
         dps_last_chk_id: String,
         request_sha256: [u8; 32],
     },
+    /// DPS returned one of our own taken documents that is not our tip: its answer is behind.
+    /// Neither a confirmation nor a divergence — ask again.
+    AnswerBehind { dps_last_chk_id: String },
     /// DPS's latest check is not our tip (or its content cannot be read).
     Diverged { dps_last_chk_id: String },
 }
@@ -3427,6 +3455,9 @@ pub fn last_chk_content_hash(data_sign: &[u8]) -> Option<[u8; 32]> {
 ///   ambiguity with this very answer do so first (`settle_with_latest_check`): what is still
 ///   outstanding here could not be settled that way, the offline documents issued since having
 ///   been chained past the request.
+/// - `Mismatch` that is neither, whose id is the `server_fiscal_no` of another SUBMITTED document
+///   of ours → [`TipConsistency::AnswerBehind`].  The guard exists for a stale restore and for
+///   someone else fiscalising on our register; in both the returned check is NOT one of ours.
 /// - Any other outcome is not a returned check: `Err` (callers handle those themselves).
 ///
 /// Why the content match is safe: a T=112 code request is a check DPS records as the
@@ -3485,6 +3516,14 @@ pub async fn tip_consistency(
                     Ok(TipConsistency::OwnOutstandingRequest {
                         dps_last_chk_id: actual_id.clone(),
                         request_sha256: ambiguity.request_sha256,
+                    })
+                }
+                // One of our own taken documents: neither a stale ledger nor a foreign check.
+                _ if fiscal_documents::is_submitted_number(pool, fiscal_number, actual_id)
+                    .await? =>
+                {
+                    Ok(TipConsistency::AnswerBehind {
+                        dps_last_chk_id: actual_id.clone(),
                     })
                 }
                 _ => Ok(TipConsistency::Diverged {
