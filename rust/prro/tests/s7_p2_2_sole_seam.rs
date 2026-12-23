@@ -444,6 +444,18 @@ fn the_move_out_of_manual_reconciliation_has_exactly_one_production_caller() {
     );
 }
 
+/// The one place where a request the inbox reaper closed is reopened: the same action, together with
+/// the move above.
+#[test]
+fn the_reopening_of_a_reaped_request_has_exactly_one_production_caller() {
+    let sites = production_callers_of("reopen_reaped_request_tx");
+    assert_eq!(sites.len(), 1, "{sites:#?}");
+    assert_eq!(
+        sites[0].file, "src/services/reconciliation/document_recheck.rs",
+        "{sites:#?}"
+    );
+}
+
 #[test]
 fn named_call_scanner_excludes_the_test_support_seam_gate_but_not_other_cfgs() {
     let snippet = r#"

@@ -8,7 +8,9 @@
 //! question again, through the SAME probe — it decides nothing itself, and sends nothing:
 //!
 //! 1. one `with_immediate`: the operator-only move back to `SENT`
-//!    ([`fiscal_documents::return_probe_escalated_to_sent_tx`]) and its audit row
+//!    ([`fiscal_documents::return_probe_escalated_to_sent_tx`]), the document's request reopened if
+//!    the inbox reaper has closed it ([`ingress_inbox::reopen_reaped_request_tx`]: `stage_finalize`
+//!    completes a document only with its request open), and the audit row
 //!    [`DOCUMENT_RECHECK_REQUESTED_EVENT`];
 //! 2. outside any transaction: `online_convergence::converge_document` — the convergence tick's own
 //!    arms. A document of an OFFLINE SESSION is not taken that way: the drain owns it (with the
@@ -27,6 +29,10 @@
 //! `GOING_OFFLINE`; in `STOP_MODE`, `BLOCKED` and `CRYPTO_DEGRADED` nothing asks until the register
 //! is returned to work. A document of an offline session is asked about by the drain.
 //!
+//! **A reopened request** was answered "rejected" to its client. It answers "accepted" only once the
+//! document is confirmed; not confirmed again, the reaper closes it as before. A sale rung again in
+//! the meantime is a second real receipt: [`SECOND_RECEIPT_WARNING`].
+//!
 //! The action never touches the node's mode. The probe does, on its not-found road
 //! (`sent_not_found`): a repeated "not found" stops the register again, as the first did.
 
@@ -36,12 +42,18 @@ use super::RuntimeView;
 use crate::db::models::enums::{DocState, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::fiscal_documents::{self, ProbeEscalatedDocument, ProbeEscalation};
+use crate::db::repositories::ingress_inbox::{self, RecheckRequest};
 use crate::db::repositories::{audit_log, transport_trace};
 use crate::db::tx::with_immediate;
 
 /// The audit `event_type` of step 1 (Info, entity `fiscal_document`): the document went back to
 /// `SENT` on the operator's request.
 pub const DOCUMENT_RECHECK_REQUESTED_EVENT: &str = "OPERATOR_DOCUMENT_RECHECK_REQUESTED";
+
+/// Said with "confirmed" when the document's request had been closed and was reopened: its client had
+/// been told "rejected". The page's banner and the command line print the same sentence.
+pub const SECOND_RECEIPT_WARNING: &str = "Якщо цей чек після відмови пробивали повторно, у ДПС два \
+     чеки: за потреби оформіть повернення.";
 
 /// Why a document may not be rechecked now. Nothing is changed by a refusal, and no row of its own
 /// is written.
@@ -51,6 +63,9 @@ pub enum RecheckRefused {
     /// ([`fiscal_documents::probe_escalated_documents`]): another state, a person's ruling, a
     /// refused re-drive, another register's document, or none.
     NotAProbeEscalation,
+    /// The service has no loaded cashier key for the register: nothing can be asked in its name.
+    /// The page's; the action itself refuses `AdminError::NoOperatorKey` before it gets here.
+    NoOperatorKey,
     /// The register is stopped: nothing asks the tax service there.
     RegisterStopped { mode: String },
     /// The register's CURRENT shift is in manual reconciliation: the register is halted, and the
@@ -58,6 +73,9 @@ pub enum RecheckRefused {
     ShiftInManualReconciliation,
     /// An online document of a register that is not `ONLINE`: the online road asks only there.
     RegisterNotOnline { mode: String },
+    /// The document's request row rests in a state the recheck may not reopen
+    /// ([`ingress_inbox::recheck_request`]); `status` is the row's.
+    RequestNotReopenable { status: String },
 }
 
 impl RecheckRefused {
@@ -65,9 +83,11 @@ impl RecheckRefused {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotAProbeEscalation => "RECHECK_NOT_A_PROBE_ESCALATION",
+            Self::NoOperatorKey => "RECHECK_NO_OPERATOR_KEY",
             Self::RegisterStopped { .. } => "RECHECK_REGISTER_STOPPED",
             Self::ShiftInManualReconciliation => "RECHECK_SHIFT_IN_MANUAL_RECONCILIATION",
             Self::RegisterNotOnline { .. } => "RECHECK_REGISTER_NOT_ONLINE",
+            Self::RequestNotReopenable { .. } => "RECHECK_REQUEST_NOT_REOPENABLE",
         }
     }
 
@@ -77,6 +97,9 @@ impl RecheckRefused {
             Self::NotAProbeEscalation => "this register has no such document in manual \
                  reconciliation after the tax service did not confirm it — there is nothing to ask \
                  again"
+                .to_string(),
+            Self::NoOperatorKey => "no cashier key is loaded for this register — the gateway \
+                 cannot ask the tax service in its name"
                 .to_string(),
             Self::RegisterStopped { mode } => format!(
                 "the register is {mode} — return it to work first (reset-stop-mode / recheck-tip), \
@@ -89,6 +112,10 @@ impl RecheckRefused {
                 "the register is {mode}, not ONLINE — the gateway cannot ask the tax service about \
                  this document now; repeat when the register is back online"
             ),
+            Self::RequestNotReopenable { status } => format!(
+                "the request this document was issued for rests {status}, and it was not the \
+                 gateway's own closing of an unconfirmed document — escalate (support)"
+            ),
         }
     }
 }
@@ -96,12 +123,15 @@ impl RecheckRefused {
 /// May `document_id` be rechecked now, and if not — why. Reads only.
 ///
 /// THE one check of the action and of the maintenance page's button (shown only when this says yes;
-/// the refusal's sentence stands in its place otherwise).
+/// the refusal's sentence stands in its place otherwise). `key_loaded` — whether the service has the
+/// register's key (the action, which holds it, passes `true`). With the document comes what its
+/// request row needs: reopened or left as it is.
 pub async fn check(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
     document_id: DocumentId,
-) -> sqlx::Result<Result<ProbeEscalatedDocument, RecheckRefused>> {
+    key_loaded: bool,
+) -> sqlx::Result<Result<(ProbeEscalatedDocument, RecheckRequest), RecheckRefused>> {
     let Some(document) = fiscal_documents::probe_escalated_documents(&mut *conn, fiscal_number)
         .await?
         .into_iter()
@@ -109,6 +139,9 @@ pub async fn check(
     else {
         return Ok(Err(RecheckRefused::NotAProbeEscalation));
     };
+    if !key_loaded {
+        return Ok(Err(RecheckRefused::NoOperatorKey));
+    }
     let (mode, shift_state) = sqlx::query_as::<_, (String, String)>(
         "SELECT mode, shift_state FROM node_state WHERE fiscal_number = ?",
     )
@@ -130,7 +163,14 @@ pub async fn check(
     if !online && document.offline_session_id.is_none() {
         return Ok(Err(RecheckRefused::RegisterNotOnline { mode }));
     }
-    Ok(Ok(document))
+    Ok(
+        match ingress_inbox::recheck_request(&mut *conn, document_id).await? {
+            RecheckRequest::NotReopenable { status } => {
+                Err(RecheckRefused::RequestNotReopenable { status })
+            }
+            request => Ok((document, request)),
+        },
+    )
 }
 
 /// Why a rechecked document is still not confirmed — and not refused either.
@@ -174,6 +214,8 @@ pub struct Rechecked {
     pub fiscal_number: String,
     pub lnd: i64,
     pub server_fiscal_no: Option<String>,
+    /// The document's request had been closed by the inbox reaper and was reopened.
+    pub request_reopened: bool,
     pub verdict: RecheckVerdict,
 }
 
@@ -204,11 +246,11 @@ pub async fn recheck(
 ) -> Result<Rechecked, RecheckError> {
     {
         let mut conn = pool.acquire().await?;
-        if let Err(refusal) = check(&mut conn, fiscal_number, document_id).await? {
+        if let Err(refusal) = check(&mut conn, fiscal_number, document_id, true).await? {
             return Err(RecheckError::Refused(refusal));
         }
     }
-    let document = request(pool, fiscal_number, document_id, actor)
+    let (document, request_reopened) = request(pool, fiscal_number, document_id, actor)
         .await?
         .map_err(RecheckError::Refused)?;
 
@@ -233,41 +275,55 @@ pub async fn recheck(
         fiscal_number: fiscal_number.to_string(),
         lnd: document.lnd,
         server_fiscal_no: document.server_fiscal_no,
+        request_reopened,
         verdict: verdict(pool, fiscal_number, document_id, offline_session).await?,
     })
 }
 
-/// Step 1: the preconditions once more, the move and its audit row — one transaction.
+/// Step 1: the preconditions once more, the move, the request reopened if it was closed, and the
+/// audit row — one transaction. Returns the document and whether its request was reopened.
 async fn request(
     pool: &SqlitePool,
     fiscal_number: &str,
     document_id: DocumentId,
     actor: Option<&str>,
-) -> anyhow::Result<Result<ProbeEscalatedDocument, RecheckRefused>> {
+) -> anyhow::Result<Result<(ProbeEscalatedDocument, bool), RecheckRefused>> {
     let fiscal_number = fiscal_number.to_string();
     let actor = actor.map(str::to_string);
     with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let document = match check(&mut *tx, &fiscal_number, document_id).await? {
-                Ok(document) => document,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+            let (document, request) =
+                match check(&mut *tx, &fiscal_number, document_id, true).await? {
+                    Ok(found) => found,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             if !fiscal_documents::return_probe_escalated_to_sent_tx(tx, document_id).await? {
                 // The check above read this row in this transaction.
                 anyhow::bail!("the document (lnd {}) did not move to SENT", document.lnd);
             }
-            let id = document_id
-                .as_bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let payload = serde_json::json!({
+            let reopened = match request {
+                RecheckRequest::Reaped { request_id } => {
+                    if !ingress_inbox::reopen_reaped_request_tx(tx, document_id).await? {
+                        // The check above read this row in this transaction.
+                        anyhow::bail!("the request of lnd {} was not reopened", document.lnd);
+                    }
+                    Some(hex_lower(&request_id))
+                }
+                RecheckRequest::LeftAsItIs | RecheckRequest::NotReopenable { .. } => None,
+            };
+            let id = hex_lower(document_id.as_bytes());
+            let mut payload = serde_json::json!({
                 "document_id": id,
                 "lnd": document.lnd,
                 "doc_type": document.doc_type.as_str(),
                 "escalated_by": document.escalated_by.event(),
                 "entrance": if actor.is_some() { "page" } else { "cli" },
+                "request_reopened": reopened.is_some(),
             });
+            let request_reopened = reopened.is_some();
+            if let Some(request_id) = reopened {
+                payload["request_id"] = request_id.into();
+            }
             audit_log::append_tx(
                 tx,
                 "fiscal_document",
@@ -278,10 +334,14 @@ async fn request(
                 Some(&payload.to_string()),
             )
             .await?;
-            Ok(Ok(document))
+            Ok(Ok((document, request_reopened)))
         })
     })
     .await
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Step 3: what the ledger says now — never what the probe was expected to do.

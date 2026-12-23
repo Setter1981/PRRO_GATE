@@ -281,6 +281,84 @@ async fn a_begin_rechecked_by_a_person_is_left_to_the_delivery_and_the_register_
     prro::db::invariant_scan::assert_clean(lane.db()).await;
 }
 
+/// The offline SALE of the outage under the same action. Its request was closed `DONE` when the
+/// receipt was issued offline (the inbox reaper, over an outage longer than fifteen minutes): the
+/// recheck leaves that row as it is, and the delivery confirms the document with it.
+#[tokio::test]
+async fn an_offline_sale_rechecked_by_a_person_is_delivered_with_its_request_untouched() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    prro::services::reconciliation::inbox_reaper::sweep(lane.db(), None)
+        .await
+        .expect("a sweep");
+    let request = |lane: &Lane| {
+        let pool = lane.db().clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, processed_at FROM ingress_inbox WHERE idempotency_key = 'sale-2'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let was = request(&lane).await;
+    assert_eq!(was.0, "DONE", "fixture");
+    lane.link.drop_at(5, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::EmptyAnswer, 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    let after = docs(&lane).await;
+    assert!(
+        after
+            .last()
+            .is_some_and(|d| d.ends_with(":SELL:REQUIRES_MANUAL_RECONCILIATION")),
+        "fixture: {after:?}"
+    );
+    assert_eq!(request(&lane).await, was, "fixture");
+
+    let document_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = 'sale-2'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    let pressed = lane
+        .press(prro::operator_actions::ActionRequest::RecheckDocument {
+            fiscal_number: gateway::FNS[0].into(),
+            document_id,
+        })
+        .await
+        .expect("no kill");
+    assert_eq!(pressed.exit_code, 0, "{pressed:?}");
+    assert!(
+        pressed.report.contains("reason=LEFT_TO_OFFLINE_DELIVERY "),
+        "{pressed:?}"
+    );
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log \
+         WHERE event_type = 'OPERATOR_DOCUMENT_RECHECK_REQUESTED'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    assert!(payload.contains(r#""request_reopened":false"#), "{payload}");
+
+    lane.ticks(10).await;
+    let end = docs(&lane).await;
+    assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
+    assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
+    assert_eq!(request(&lane).await, was, "the request row is untouched");
+    prro::db::invariant_scan::assert_clean(lane.db()).await;
+}
+
 // ─── directed ─────────────────────────────────────────────────────────────────────
 
 /// Register 0's answered request, which must have been answered at all.

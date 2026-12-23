@@ -423,6 +423,17 @@ question again. Nothing is sent, the document is not re-signed or renumbered. Th
 | «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
 | «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
 
+**The request behind the document.** A document waits in manual reconciliation while its request is
+closed "rejected" — at every start of the service, or once the request is fifteen minutes old — so
+the client (1C, the till) had been answered "rejected" for that request. The recheck reopens it: once
+the document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in
+the shift's totals. **A sale rung again in the meantime is a second real receipt**: the tax service
+holds both. The page then adds to «ДПС підтвердила документ.», and the command prints on a second line:
+«Якщо цей чек після відмови пробивали повторно, у ДПС два чеки: за потреби оформіть повернення.» Not
+confirmed again, the request is closed "rejected" as before. The sentence comes with "confirmed" only:
+after `NOT_YET` look yourself whether the sale was rung again (`request_reopened` in the audit row
+below).
+
 After `NOT_CONFIRMED` the document is in the state it was in before the press — the same number, bytes
 and place in the chain; the audit rows of the attempt stay. If the tax service's answer was "not found"
 again, the register is STOPPED again, as the first time. A second ruling — "the tax service does not
@@ -436,9 +447,12 @@ Refused, exit 64, nothing changed (the page shows the reason in the button's pla
 | `RECHECK_REGISTER_NOT_ONLINE` | a document issued online, and the register is not `ONLINE` | repeat when the register is back online |
 | `RECHECK_SHIFT_IN_MANUAL_RECONCILIATION` | the register's current shift is in manual reconciliation | the shift first (§3.4) |
 | `RECHECK_NOT_A_PROBE_ESCALATION` | not such a document: another state, or a person's ruling put it there | — |
+| `RECHECK_REQUEST_NOT_REOPENABLE` | the document's request rests in a state the recheck may not reopen (it was not the service that closed it over this document) | support |
+| no code: «Ключ касира для цієї каси не завантажено …» / `has no loaded operator key` | the service has no loaded cashier key of the register, it cannot ask in its name | see to the key («Касири каси»), then recheck |
 
-Every press leaves an Info row `OPERATOR_DOCUMENT_RECHECK_REQUESTED` against the document, before the
-question is put.
+Every press that is not refused leaves an Info row `OPERATOR_DOCUMENT_RECHECK_REQUESTED` against the
+document, before the question is put; `request_reopened` says whether its request had been closed, and
+`request_id` names it then.
 
 ---
 

@@ -23,9 +23,10 @@
 //! `with_immediate` primitive in M1.
 
 use crate::db::models::enums::Protocol;
+use crate::db::models::ids::DocumentId;
 use crate::db::tx::{with_immediate, WriteTxConn};
-use crate::db::types::DbProtocol;
-use sqlx::SqlitePool;
+use crate::db::types::{DbDocumentId, DbProtocol};
+use sqlx::{SqliteConnection, SqlitePool};
 
 #[derive(Debug, Clone)]
 pub struct InboxRow {
@@ -497,6 +498,91 @@ pub async fn mark_done_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> sq
          WHERE request_id = ? AND status = 'PROCESSING'",
     )
     .bind(req_slice)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// The request row of a document in manual reconciliation, as the recheck of that document needs it
+/// ([`recheck_request`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckRequest {
+    /// `REJECTED` by the inbox reaper, for the document in manual reconciliation: to be reopened
+    /// ([`reopen_reaped_request_tx`]), or `stage_finalize` could never complete the document.
+    Reaped { request_id: [u8; 16] },
+    /// Nothing to do: `stage_finalize` completes the document with the row as it is.
+    LeftAsItIs,
+    /// Any other row: the recheck is refused. `status` is the row's.
+    NotReopenable { status: String },
+}
+
+/// What the recheck of `document_id` must do with its request row. Reads only.
+///
+/// - `PROCESSING` (the reaper has not come yet) — nothing;
+/// - `REJECTED` — to be reopened, only when the REAPER closed it for a document in manual
+///   reconciliation. The row itself holds no reason (`error_text` is written by nobody); the
+///   reaper's audit row, written in the transaction that closes it
+///   (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's state), is what is asked;
+/// - `DONE` of a document issued OFFLINE — nothing: the reaper closed it when the receipt was issued
+///   (`OFFLINE_LOCAL_ACK`), and `stage_finalize` accepts exactly that row; of any other document —
+///   refused;
+/// - `NEW`, `ERROR` — refused;
+/// - no row at all — nothing. No product path makes such a document: the gateway's own ones (an
+///   offline session's BEGIN and END, an automatic Z) have a request row too.
+pub async fn recheck_request(
+    conn: &mut SqliteConnection,
+    document_id: DocumentId,
+) -> sqlx::Result<RecheckRequest> {
+    let row: Option<(Vec<u8>, String, bool, bool)> = sqlx::query_as(
+        "SELECT i.request_id, i.status, fd.offline_fiscal_no IS NOT NULL, \
+                EXISTS (SELECT 1 FROM audit_log a \
+                         WHERE a.entity_type = 'ingress_inbox' \
+                           AND a.entity_id = lower(hex(i.request_id)) \
+                           AND a.event_type = 'INBOX_REAPER_FAILED_DOC_TERMINALISED' \
+                           AND json_extract(a.event_payload_json, '$.doc_state') \
+                               = 'REQUIRES_MANUAL_RECONCILIATION') \
+         FROM fiscal_documents fd JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE fd.document_id = ?",
+    )
+    .bind(DbDocumentId(document_id))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((request_id, status, issued_offline, by_the_reaper)) = row else {
+        return Ok(RecheckRequest::LeftAsItIs);
+    };
+    Ok(match status.as_str() {
+        "PROCESSING" => RecheckRequest::LeftAsItIs,
+        "DONE" if issued_offline => RecheckRequest::LeftAsItIs,
+        "REJECTED" if by_the_reaper => RecheckRequest::Reaped {
+            request_id: request_id
+                .try_into()
+                .map_err(|_| sqlx::Error::Decode("request_id is not 16 bytes".into()))?,
+        },
+        _ => RecheckRequest::NotReopenable { status },
+    })
+}
+
+/// Reopen the request the inbox reaper closed for `document_id`: `REJECTED` → `PROCESSING`, as the
+/// row was when the `SENT` probe sent the document to manual reconciliation. The ONE place where a
+/// closed request is reopened; its one caller (pinned by `tests/s7_p2_2_sole_seam.rs`) is
+/// `services::reconciliation::document_recheck`, in the transaction that moves the document back to
+/// `SENT`.
+///
+/// Guarded on the state and the document's id; WHO closed the row is the caller's check
+/// ([`recheck_request`]). `processed_at` is now: the reaper's age gate starts again. Should the
+/// document return to manual reconciliation, the reaper closes the row as it closed it before.
+/// Returns `true` — exactly this row was reopened; `false` — nothing was written.
+pub async fn reopen_reaped_request_tx(
+    tx: &mut WriteTxConn<'_>,
+    document_id: DocumentId,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE ingress_inbox \
+         SET status = 'PROCESSING', processed_at = CURRENT_TIMESTAMP \
+         WHERE status = 'REJECTED' \
+           AND request_id = (SELECT request_id FROM fiscal_documents WHERE document_id = ?)",
+    )
+    .bind(DbDocumentId(document_id))
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() == 1)

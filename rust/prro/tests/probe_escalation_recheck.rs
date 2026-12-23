@@ -16,17 +16,26 @@ mod operator_actions_common;
 
 use admin_ui_common::{get, post, send, visible_text};
 use drain_stop_common::*;
-use prro::db::models::enums::DocState;
-use prro::db::models::ids::DocumentId;
+use prro::db::models::enums::{DocState, Protocol};
+use prro::db::models::ids::{DocumentId, DriverId};
 use prro::db::repositories::fiscal_documents::{
     allowed_transition, return_probe_escalated_to_sent_tx,
 };
+use prro::db::repositories::ingress_inbox::{
+    recheck_request, reopen_reaped_request_tx, RecheckRequest,
+};
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{report, run_command, ActionReport, ActionRequest};
+use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+use prro::runtime::ingress::dto::CanonicalCommand;
+use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::services::reconciliation::online_convergence::TickSummary;
-use prro::services::reconciliation::RuntimeView;
+use prro::services::reconciliation::{inbox_reaper, RuntimeView};
+use prro::services::write_path::stage_sign::SigningContext;
 use serde_json::Value;
 use sqlx::SqlitePool;
+use std::path::Path;
+use std::sync::Arc;
 
 const Z: &str = "Z_REPORT";
 const CODE: &str = "DOCUMENT_NOT_CONFIRMED";
@@ -40,6 +49,13 @@ const STOPPED_TEXT: &str =
     "Касу зупинено. Спершу поверніть касу до роботи, потім перевірте документ ще раз.";
 const NOT_ONLINE_TEXT: &str = "Каса не онлайн: шлюз не може запитати ДПС про цей документ. \
                                Повторіть, коли каса повернеться онлайн.";
+const SECOND_RECEIPT: &str = "Якщо цей чек після відмови пробивали повторно, у ДПС два чеки: за \
+                              потреби оформіть повернення.";
+const NOT_REOPENABLE_TEXT: &str =
+    "Запит цього документа закрито з іншої причини, тож перевірити його ще раз не можна. \
+     Зверніться до підтримки.";
+const NO_KEY_TEXT: &str = "Ключ касира для цієї каси не завантажено — служба не може звернутися \
+                           до ДПС від її імені.";
 
 /// What the tax service says of a document it had answered with a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +163,51 @@ async fn recheck(g: &Gateway) -> ActionReport {
     act(g, request(g.app.db(), "probed").await).await
 }
 
+/// The request row of `idem`: `(status, processed_at)`.
+async fn request_row(pool: &SqlitePool, idem: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, processed_at FROM ingress_inbox WHERE idempotency_key = ?")
+        .bind(idem)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn request_status(pool: &SqlitePool) -> String {
+    request_row(pool, "probed").await.0
+}
+
+/// The inbox reaper's sweep, as every start runs it: `probed`'s request is closed.
+async fn reap(pool: &SqlitePool) {
+    assert_eq!(request_status(pool).await, "PROCESSING", "fixture");
+    let swept = inbox_reaper::sweep(pool, None).await.expect("a sweep");
+    assert_eq!(swept.failed_terminalised, 1, "{swept:?}");
+    assert_eq!(request_status(pool).await, "REJECTED");
+}
+
+/// What the client gets, sending the request of the sale `probed` again: the HTTP status, the code
+/// or the document's state, the receipt's fiscal number.
+async fn replay(g: &Gateway) -> (u16, String, Option<String>) {
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SELL","idempotency_key":"probed","cashier_id":"{CASHIER_A}","department":null,"return_check_number":null,"payload":{CASH_SALE}}}"#
+    );
+    let command: CanonicalCommand = serde_json::from_str(&body).expect("a command");
+    let answer = handle_command(
+        &command,
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        &*g.wp,
+    )
+    .await;
+    match answer.body {
+        IngressBody::Success(r) => (answer.http_status, r.document_state, r.fiscal_id),
+        IngressBody::Error(e) => (answer.http_status, e.error_code, None),
+        IngressBody::XReport(_) => unreachable!("a sale"),
+    }
+}
+
 /// The exit code, and the one line of the answer: its word and a piece of its tail.
 fn assert_said(said: &ActionReport, exit_code: i32, word: &str, tail: &str) {
     assert_eq!(said.exit_code, exit_code, "{said:?}");
@@ -163,6 +224,7 @@ async fn assert_refused_with_nothing_changed(g: &Gateway, idem: &str, code: &str
     let was = (
         ledger(pool).await,
         row_of(pool, idem).await,
+        request_row(pool, idem).await,
         audit_mark(pool).await,
         g.tax.last_chks(),
     );
@@ -176,6 +238,7 @@ async fn assert_refused_with_nothing_changed(g: &Gateway, idem: &str, code: &str
     let now = (
         ledger(pool).await,
         row_of(pool, idem).await,
+        request_row(pool, idem).await,
         audit_mark(pool).await,
         g.tax.last_chks(),
     );
@@ -366,7 +429,86 @@ async fn a_newer_document_of_ours_confirms_it() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
+/// The sale `probed`, its request closed by the inbox reaper before the press, or not yet: confirmed
+/// all the same — the document `ACK`, its request `DONE`, a replay of its key answers this very
+/// receipt, the shift's Z goes through. Only what was closed is reopened, recorded and warned about.
+async fn confirmed_with_its_request(reaped: bool) {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    if reaped {
+        reap(pool).await;
+        let (status, code, _) = replay(&g).await;
+        assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
+    }
+    assert_eq!(
+        request_status(pool).await,
+        if reaped { "REJECTED" } else { "PROCESSING" }
+    );
+
+    g.tax.show_as_latest(&own);
+    let mut said = recheck(&g).await;
+    if reaped {
+        assert_eq!(said.stdout.len(), 2, "{said:?}");
+        assert_eq!(said.stdout.pop().unwrap(), SECOND_RECEIPT);
+    }
+    assert_said(&said, 0, "CONFIRMED", "document_state=");
+    let (_, payload) = &audit_rows(pool, REQUESTED).await[0];
+    assert_eq!(payload["request_reopened"], reaped);
+    let request_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(request_id)) FROM ingress_inbox WHERE idempotency_key = 'probed'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let recorded = reaped.then_some(request_id.as_str());
+    assert_eq!(payload["request_id"].as_str(), recorded);
+
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    assert_eq!(request_status(pool).await, "DONE");
+    assert_eq!(replay(&g).await, (200, "ACK".to_string(), Some(own)));
+    issue_online(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// The document waited for a person past a start, or past the reaper's fifteen minutes: its client
+/// has been told "rejected" by then.
+#[tokio::test]
+async fn a_document_whose_request_the_reaper_has_closed_is_confirmed_with_it() {
+    confirmed_with_its_request(true).await;
+}
+
+#[tokio::test]
+async fn a_document_whose_request_is_still_open_is_confirmed_with_it() {
+    confirmed_with_its_request(false).await;
+}
+
 // ─── 3. not confirmed ───────────────────────────────────────────────────────────
+
+/// "No" again, its request reopened: the reaper's next pass closes the request as it closed it
+/// before, and its client is answered what it was answered before the press. It may be asked again,
+/// and the tax service's "yes" is still taken.
+#[tokio::test]
+async fn not_confirmed_again_the_request_is_closed_again() {
+    let g = an_unconfirmed("SELL", Says::SomebodyElse).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    reap(pool).await;
+    let told = replay(&g).await;
+    assert_said(&recheck(&g).await, 65, "NOT_CONFIRMED", SOMEBODY_ELSE);
+    assert_eq!(doc_state(pool, "probed").await, RMR);
+    assert_eq!(request_status(pool).await, "PROCESSING", "the reaper's");
+    reap(pool).await;
+    assert_eq!(replay(&g).await, told);
+    prro::db::invariant_scan::assert_clean(pool).await;
+
+    g.tax.show_as_latest(&own);
+    let said = recheck(&g).await;
+    assert_eq!(said.exit_code, 0, "{said:?}");
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    assert_eq!(request_status(pool).await, "DONE");
+}
 
 /// The tax service still names a check that is not ours: manual reconciliation again, the whole
 /// ledger as it was before the press; what stays of the attempt is its audit rows and its probe.
@@ -693,6 +835,96 @@ async fn a_register_that_is_not_online_waits_with_an_online_document() {
     }
 }
 
+/// A request the reaper did not close for this document is not reopened: the whole action is refused.
+///
+/// CONSTRUCTED: the row's state is set by hand. No product path leaves an online document of the
+/// probe with such a request (`REJECTED` here has no row of the reaper behind it).
+#[tokio::test]
+async fn a_request_closed_for_another_reason_is_not_reopened() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    g.tax.show_as_latest(&own);
+    for status in ["NEW", "DONE", "ERROR", "REJECTED"] {
+        sqlx::query("UPDATE ingress_inbox SET status = ? WHERE idempotency_key = 'probed'")
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_refused_with_nothing_changed(&g, "probed", "RECHECK_REQUEST_NOT_REOPENABLE").await;
+        let now = page(&g).await;
+        assert!(!now.offers_the_recheck(), "{status}");
+        assert!(
+            now.says().contains(NOT_REOPENABLE_TEXT),
+            "{status}: {}",
+            now.says()
+        );
+        assert!(not_confirmed_in_status(pool).await, "{status}");
+    }
+}
+
+/// The register's key does not load.
+struct NoKey;
+
+#[async_trait::async_trait]
+impl OperatorKeyLoader for NoKey {
+    async fn load(
+        &self,
+        _operator_id: &str,
+        key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        Err(KeyLoadFailure::FileNotFound(key_path.to_path_buf()))
+    }
+}
+
+/// The service has no key of the register: nobody can ask in its name. The press is refused in the
+/// words of its neighbours, the page shows them in the button's place.
+#[tokio::test]
+async fn without_the_registers_key_nothing_is_asked() {
+    let mut g = an_unconfirmed("SELL", Says::Empty).await;
+    let own = server_number(g.app.db(), "probed").await.expect("a number");
+    g.tax.show_as_latest(&own);
+    let id = id_of(g.app.db(), "probed").await;
+    let before = page(&g).await;
+    assert!(before.offers_the_recheck(), "fixture");
+    let registry =
+        BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), g.tax.clone(), &NoKey)
+            .await
+            .expect("a registry");
+    g.registry = Arc::new(registry);
+    let pool = g.app.db();
+
+    let was = (
+        ledger(pool).await,
+        row_of(pool, "probed").await,
+        request_row(pool, "probed").await,
+        audit_mark(pool).await,
+        g.tax.last_chks(),
+    );
+    let said = recheck(&g).await;
+    assert_eq!(said.exit_code, 64, "{said:?}");
+    assert!(
+        said.stdout.is_empty() && !said.stderr.is_empty(),
+        "{said:?}"
+    );
+    let now = page(&g).await;
+    assert!(!now.offers_the_recheck());
+    assert!(now.says().contains(&own), "{}", now.says());
+    assert!(now.says().contains(NO_KEY_TEXT), "{}", now.says());
+    let (status, text) = now.press(id, true).await;
+    assert_ne!(status, 200, "{text}");
+    assert!(text.contains(NO_KEY_TEXT), "{text}");
+    let after = (
+        ledger(pool).await,
+        row_of(pool, "probed").await,
+        request_row(pool, "probed").await,
+        audit_mark(pool).await,
+        g.tax.last_chks(),
+    );
+    assert_eq!(after, was);
+}
+
 // ─── 8. the two entrances ───────────────────────────────────────────────────────
 
 /// The page's line for each of the three answers — the document's number, its type, what the tax
@@ -792,7 +1024,24 @@ async fn the_page_asks_first_and_then_says_the_answer() {
     let (status, text) = now.press(id, true).await;
     assert_eq!(status, 200);
     assert!(text.contains("ДПС підтвердила документ."), "{text}");
+    assert!(!text.contains(SECOND_RECEIPT), "{text}");
     assert_eq!(doc_state(pool, "probed").await, "ACK");
+}
+
+/// The client had been told "rejected": the page's "confirmed" says there may be two receipts.
+#[tokio::test]
+async fn the_page_warns_of_a_second_receipt_after_a_reopened_request() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    reap(pool).await;
+    g.tax.show_as_latest(&own);
+    let now = page(&g).await;
+    assert!(now.offers_the_recheck());
+    let (status, text) = now.press(id_of(pool, "probed").await, true).await;
+    assert_eq!(status, 200);
+    let banner = format!("ДПС підтвердила документ. {SECOND_RECEIPT}");
+    assert!(text.contains(&banner), "{text}");
 }
 
 /// `prro admin recheck-document` through the running service's control channel, with its exit codes:
@@ -876,6 +1125,54 @@ async fn the_move_takes_only_a_document_in_manual_reconciliation_still_in_the_ch
     assert_eq!(changed, ["state"], "nothing but the state is written");
     assert_eq!(doc_state(pool, "probed").await, "SENT");
     assert_eq!(probes(pool).await, 1, "the move asks nobody");
+}
+
+/// The reopening itself, without the action's check in front of it: a `REJECTED` request only, and
+/// that document's only. Then the state no product path makes — a document with no request row at
+/// all (deleted by hand): there is nothing to do about it.
+#[tokio::test]
+async fn the_reopening_takes_only_a_rejected_request() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let step = |id: DocumentId| async move {
+        with_immediate(pool, move |tx| {
+            Box::pin(async move { Ok(reopen_reaped_request_tx(tx, id).await?) })
+        })
+        .await
+        .expect("a transaction")
+    };
+    let probed = id_of(pool, "probed").await;
+    for status in ["NEW", "PROCESSING", "DONE", "ERROR"] {
+        sqlx::query("UPDATE ingress_inbox SET status = ? WHERE idempotency_key = 'probed'")
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!step(probed).await, "{status}");
+        assert_eq!(request_status(pool).await, status);
+    }
+    sqlx::query("UPDATE ingress_inbox SET status = 'REJECTED'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!step(DocumentId::from_bytes([0xAB; 16])).await, "none");
+    assert!(step(probed).await);
+    assert_eq!(request_status(pool).await, "PROCESSING");
+    assert_eq!(
+        request_row(pool, "older").await.0,
+        "REJECTED",
+        "another's request"
+    );
+
+    sqlx::query("DELETE FROM ingress_inbox WHERE idempotency_key = 'probed'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        recheck_request(&mut conn, probed).await.unwrap(),
+        RecheckRequest::LeftAsItIs
+    );
 }
 
 /// The move is not an edge of the whitelist: out of manual reconciliation it still allows nothing.

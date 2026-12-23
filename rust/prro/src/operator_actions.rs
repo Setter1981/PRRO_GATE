@@ -488,7 +488,9 @@ impl ActionReport {
 /// before the actions moved here.
 pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> ActionReport {
     use crate::db::repositories::fiscal_documents::ProbeEscalation;
-    use crate::services::reconciliation::document_recheck::{NotYet, RecheckVerdict};
+    use crate::services::reconciliation::document_recheck::{
+        NotYet, RecheckVerdict, SECOND_RECEIPT_WARNING,
+    };
     use crate::services::reconciliation::held_resolution::HeldOutcome;
     let ok = |lines: Vec<String>| ActionReport {
         exit_code: 0,
@@ -547,10 +549,16 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 )
             };
             match &o.verdict {
-                RecheckVerdict::Confirmed { state } => ok(vec![line(
-                    "CONFIRMED",
-                    format!("document_state={}", state.as_str()),
-                )]),
+                RecheckVerdict::Confirmed { state } => {
+                    let mut lines = vec![line(
+                        "CONFIRMED",
+                        format!("document_state={}", state.as_str()),
+                    )];
+                    if o.request_reopened {
+                        lines.push(SECOND_RECEIPT_WARNING.to_string());
+                    }
+                    ok(lines)
+                }
                 RecheckVerdict::NotYet(why) => ok(vec![line(
                     "NOT_YET",
                     format!(
@@ -1036,6 +1044,15 @@ impl ActionRunner {
     /// the app): `update::controller::ServiceProbe`.
     pub fn running_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.running)
+    }
+
+    /// Whether an action would find the register's cashier key loaded, without loading one: the
+    /// service's registry in force. The command line's own runner loads it when an action needs it.
+    pub fn key_loaded(&self, fiscal_number: &str) -> bool {
+        match &self.registers {
+            Registers::OnDemand => true,
+            Registers::Live(handle) => handle.current().get(fiscal_number).is_some(),
+        }
     }
 
     /// The register's bindings and a fresh `fn_sign`, as the service has them.

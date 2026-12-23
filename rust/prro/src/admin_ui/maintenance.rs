@@ -44,6 +44,10 @@ use crate::services::reconciliation::operator_completion::DeliverRestRefused;
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
 const RECHECK_ACTION: &str = "Перевірити в ДПС ще раз";
 
+/// The register's cashier key is not loaded: no action can ask the tax service for it.
+const NO_KEY_TEXT: &str = "Ключ касира для цієї каси не завантажено — служба не може звернутися до \
+     ДПС від її імені.";
+
 /// The button «Продовжити передачу» and its confirmation's title.
 const RESUME_ACTION: &str = "Продовжити передачу";
 /// What «Продовжити передачу» does — under the button and on its confirmation.
@@ -244,24 +248,26 @@ fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
 
 /// The documents the `SENT` probe sent to manual reconciliation, a line each — in every mode — and
 /// under it «Перевірити в ДПС ще раз», or, where the action would refuse, why it cannot be asked now
-/// (the action's own check, `document_recheck::check`).
+/// (the action's own check, `document_recheck::check`). `key_loaded` — `None`: the page offers no
+/// actions; else whether the service has the register's key.
 async fn not_confirmed_lines(
     pool: &SqlitePool,
     fiscal_number: &str,
     base: &str,
     csrf: &str,
-    actions_on: bool,
+    key_loaded: Option<bool>,
 ) -> sqlx::Result<String> {
     let mut conn = pool.acquire().await?;
     let mut out = String::new();
     for d in fiscal_documents::probe_escalated_documents(&mut *conn, fiscal_number).await? {
         out.push_str(&not_confirmed_line(&d));
-        match document_recheck::check(&mut conn, fiscal_number, d.document_id).await? {
+        let has_key = key_loaded.unwrap_or(true);
+        match document_recheck::check(&mut conn, fiscal_number, d.document_id, has_key).await? {
             Err(refusal) => out.push_str(&format!(
                 "<p class=\"small\">{}</p>",
                 esc(recheck_refusal_text(&refusal))
             )),
-            Ok(_) if actions_on => {
+            Ok(_) if key_loaded.is_some() => {
                 let id: String = d
                     .document_id
                     .as_bytes()
@@ -315,6 +321,11 @@ fn recheck_refusal_text(refusal: &RecheckRefused) -> &'static str {
     match refusal {
         RecheckRefused::NotAProbeEscalation => {
             "Документ не чекає на таку перевірку — оновіть сторінку."
+        }
+        RecheckRefused::NoOperatorKey => NO_KEY_TEXT,
+        RecheckRefused::RequestNotReopenable { .. } => {
+            "Запит цього документа закрито з іншої причини, тож перевірити його ще раз не можна. \
+             Зверніться до підтримки."
         }
         RecheckRefused::RegisterStopped { .. } => {
             "Касу зупинено. Спершу поверніть касу до роботи, потім перевірте документ ще раз."
@@ -599,7 +610,8 @@ async fn render(
         Ok(waiting) => body.push_str(&answer_behind_lines(&waiting)),
         Err(e) => return internal_error("waiting_answer_behind", &e),
     }
-    match not_confirmed_lines(pool, fiscal_number, &base, &csrf, actions_on).await {
+    let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
+    match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
         Ok(lines) => body.push_str(&lines),
         Err(e) => return internal_error("probe_escalated_documents", &e),
     }
@@ -1305,6 +1317,13 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         ),
         // Which "not yet" it was is in the command's own line, shown under the banner.
         ActionOutcome::DocumentRechecked(o) => match &o.verdict {
+            RecheckVerdict::Confirmed { .. } if o.request_reopened => (
+                Tone::Ok,
+                format!(
+                    "ДПС підтвердила документ. {}",
+                    document_recheck::SECOND_RECEIPT_WARNING
+                ),
+            ),
             RecheckVerdict::Confirmed { .. } => (Tone::Ok, "ДПС підтвердила документ.".to_string()),
             RecheckVerdict::NotYet(_) => (
                 Tone::Warn,
@@ -1792,9 +1811,7 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::NoSubmittedTip(_) => "У каси ще немає документа, прийнятого ДПС, — нема з \
              чим звіряти."
             .to_string(),
-        AdminError::NoOperatorKey(_) => "Ключ касира для цієї каси не завантажено — служба не \
-             може звернутися до ДПС від її імені."
-            .to_string(),
+        AdminError::NoOperatorKey(_) => NO_KEY_TEXT.to_string(),
         AdminError::TipRecheckUnavailable { reason, .. }
             if reason == crate::services::reconciliation::tip_block::REASON_ANSWER_BEHIND =>
         {
