@@ -709,12 +709,7 @@ async fn the_page_says_what_the_tax_service_answered() {
             "ДПС відповіла, що документів каси немає.",
         ),
         ("SELL", "продаж", Says::SomebodyElse, somebody.as_str()),
-        (
-            "SELL",
-            "продаж",
-            Says::NotFound,
-            "ДПС не знайшла документ.",
-        ),
+        ("SELL", "продаж", Says::NotFound, "ДПС не знайшла документ."),
         (
             Z,
             "Z-звіт",
@@ -767,13 +762,12 @@ async fn the_page_asks_first_and_then_says_the_answer() {
         "{text}"
     );
     assert_eq!(ledger(pool).await, was.0);
-    let (actor, payload): (Option<String>, String) = sqlx::query_as(
-        "SELECT actor, event_payload_json FROM audit_log WHERE event_type = ?",
-    )
-    .bind(REQUESTED)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let (actor, payload): (Option<String>, String) =
+        sqlx::query_as("SELECT actor, event_payload_json FROM audit_log WHERE event_type = ?")
+            .bind(REQUESTED)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     assert!(actor.is_some(), "the page's actor");
     let payload: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(payload["entrance"], "page");

@@ -216,13 +216,9 @@ pub async fn recheck(
     if !offline_session {
         // The request is committed: a failure here is a question without an answer, and the
         // convergence tick puts it again. What the ledger holds is read below either way.
-        if let Err(e) = super::online_convergence::converge_document(
-            pool,
-            view,
-            fiscal_number,
-            document_id,
-        )
-        .await
+        if let Err(e) =
+            super::online_convergence::converge_document(pool, view, fiscal_number, document_id)
+                .await
         {
             tracing::warn!(
                 fiscal_number,
