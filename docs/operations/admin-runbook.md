@@ -805,6 +805,45 @@ says now.
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
 | `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
+### 6d.5 A register's listener: the address for the cash-register program
+
+One port serves one register. A register added on «Нова каса» or with `prro admin add-fn` gets its
+listener by itself: the port after the highest one in use (18080 on a gateway that has none), tried
+by binding it on 127.0.0.1; a busy one is passed over, up to 20 tries. Nobody is asked: the result
+shows the address to write into the cash-register program (`http://127.0.0.1:<port>`), and so does
+the register's «Налаштування» page, section «Слухач», where the port can be changed. The running
+service serves it at once, without a restart, and it comes back at every start.
+
+```bash
+prro admin add-fn --config <cfg> --fn <FN> … [--port 18085]    # without --port: the next free one
+prro admin set-listener --config <cfg> --fn <FN> [--port 18086]   # make one, or move it
+```
+
+- **A `[[listeners]]` entry of `prro.toml` wins.** A register it serves gets no other listener;
+  the page shows that one and says it is changed in the file (with a restart).
+- **A port you name is refused, and nothing is saved**, when it is outside 1024–65535, another
+  register's, the gateway's own, or cannot be bound (the system's own words are shown). When no
+  free port is found for you, the register is added all the same, without a listener.
+- **Changing the port** works with an open shift. The new port answers first; then the old one
+  takes no new connections and closes once the request it is answering is done. Write the new
+  address into the cash-register program.
+- **A saved port taken by another program** while the gateway was away: the register works, its
+  listener does not. The register's page says so, the audit log has one
+  `PAGE_LISTENER_NOT_SERVING`. The gateway never moves to another port by itself (the cash-register
+  program was given this one); it tries the same port every few seconds. Free the port, or choose
+  another on the page.
+- Always 127.0.0.1: the page and the commands offer no other address, and a stored one that is not
+  a loopback address is not bound.
+
+Stored in the main DB (`register_listeners`, migration 058; no row = none made here). Going back to
+a program without 058 drops the table: such a register then needs a `[[listeners]]` entry.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_LISTENER_SET` | Info | A listener was made or moved (`address`, `previous`); actor `admin_ui` from the page. |
+| `PAGE_LISTENER_NOT_SERVING` | Error | The register's listener is not served (`detail` — why: a busy port, a clash with `prro.toml`, an address that is not loopback). Once per reason. |
+| `PAGE_LISTENER_RECOVERED` | Info | What the previous row said is gone. |
+
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
 The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,

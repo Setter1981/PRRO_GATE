@@ -67,7 +67,9 @@ prro serve --config prro.toml
   an `ADMIN_FN_REGISTERED` audit row. If that seeding fails after the FN row was written the
   error says so; `prro admin bootstrap-defaults --fn <FN>` finishes the job.
 
-Add a `[[listeners]]` entry for the FN in `prro.toml` if it is not there already.
+- it makes the FN's listener on the next free port and prints its address (`--port N` names the
+  port), unless `prro.toml` already has a `[[listeners]]` entry for the FN — see
+  `admin-runbook.md` §6d.5.
 
 ## 2a. Which registers a key may work with
 
