@@ -87,7 +87,7 @@ else
 fi
 
 echo "== scripts"
-for f in install.ps1 uninstall.ps1 status.ps1 smoke.ps1; do
+for f in install.ps1 uninstall.ps1 mode.ps1 status.ps1 smoke.ps1; do
   with_bom_crlf "$root/windows/webcheck-tee/$f" "$kit/$f"
 done
 with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
@@ -95,6 +95,8 @@ with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
 with_bom_crlf "$here/rig-mapping.ps1" "$kit/rig-mapping.ps1"
 with_bom_crlf "$here/rig-webcheck.ps1" "$kit/rig-webcheck.ps1"
 with_bom_crlf "$here/rig-trust.ps1" "$kit/rig-trust.ps1"
+with_bom_crlf "$here/rig-answer.ps1" "$kit/rig-answer.ps1"
+with_bom_crlf "$here/webcheck-answer-trial.ps1" "$kit/webcheck-answer-trial.ps1"
 with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
 with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
@@ -104,6 +106,8 @@ for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gatewa
          mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
          mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
          print-service-on.cmd print-service-off.cmd print-service-trial.cmd \
+         setup-files-only.cmd webcheck-answer-service-on.cmd webcheck-answer-service-off.cmd \
+         webcheck-answer-on.cmd webcheck-answer-off.cmd webcheck-answer-status.cmd webcheck-answer-trial.cmd \
          maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
   crlf "$here/$f" "$kit/$f"
 done
