@@ -1226,9 +1226,7 @@ impl Case {
             }
             Op::OnCodes { fault, down } => {
                 self.lane.link.on_codes(*fault);
-                if *down {
-                    self.lane.link.down_after_a_kill();
-                }
+                self.lane.link.down_after_a_codes_kill(*down);
             }
             Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
         }

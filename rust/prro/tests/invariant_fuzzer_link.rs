@@ -914,7 +914,7 @@ async fn after_a_kill_at_a_taken_codes_request(
         let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
         let fn_id = lane.fns()[0].clone();
         if down {
-            lane.link.down_after_a_kill();
+            lane.link.down_after_a_codes_kill(true);
         }
         a_codes_request_under(&mut lane, Some(link::CodesFault::Kill { took: true })).await;
         assert_eq!(lane.kills, 1);

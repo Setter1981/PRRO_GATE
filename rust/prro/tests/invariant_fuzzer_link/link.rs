@@ -118,7 +118,7 @@ struct LinkInner {
     kill_at: Option<(usize, bool)>,
     /// The mark on the next request for offline codes.
     on_codes: Option<CodesFault>,
-    /// The next kill takes the link down with it.
+    /// The kill of `on_codes` takes the link down with it (no other kill does).
     down_after_a_kill: bool,
     kills: usize,
     drops: usize,
@@ -482,9 +482,10 @@ impl LinkChannel {
         inner.drop_at = Some((at, took));
     }
 
-    /// The link goes down (`Refused`) with the next kill: the PC restarts without the link.
-    pub fn down_after_a_kill(&self) {
-        self.inner.lock().unwrap().down_after_a_kill = true;
+    /// Does the link go down (`Refused`) with the kill at the codes request ([`CodesFault::Kill`]) —
+    /// the PC restarts without the link?
+    pub fn down_after_a_codes_kill(&self, down: bool) {
+        self.inner.lock().unwrap().down_after_a_kill = down;
     }
 
     /// Whether a drop mark is still waiting for its call.
@@ -571,10 +572,14 @@ impl LinkChannel {
         let n = inner.calls;
         inner.calls += 1;
         let state = inner.state;
+        let mut codes_kill = false;
         if kind == CallKind::Codes {
             // The mark on this very call is the same mark, set now.
             match inner.on_codes.take() {
-                Some(CodesFault::Kill { took }) => inner.kill_at = Some((n, took)),
+                Some(CodesFault::Kill { took }) => {
+                    codes_kill = true;
+                    inner.kill_at = Some((n, took));
+                }
                 Some(CodesFault::Drop { took }) => inner.drop_at = Some((n, took)),
                 Some(CodesFault::Refuse) => inner.refuse_at = Some(n),
                 None => {}
@@ -584,7 +589,7 @@ impl LinkChannel {
             if at == n {
                 inner.kill_at = None;
                 inner.kills += 1;
-                if std::mem::take(&mut inner.down_after_a_kill) {
+                if codes_kill && std::mem::take(&mut inner.down_after_a_kill) {
                     inner.state = LinkState::Refused;
                 }
                 let reaches = took && passes(state, kind);
