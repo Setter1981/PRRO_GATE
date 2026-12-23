@@ -544,6 +544,15 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
         admitted: "P9: the remedy is pressed though the product does not name it",
         reproduction: "person_3_after_an_interrupted_drain_the_way_out_is_not_named",
     },
+    PersonFinding {
+        id: "PERSON-4",
+        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
+                    truthful not-accepted-offline, the tax service accepted nothing of that \
+                    session, and a document of the shift sent online rests in SENT / KVT1 / KVT2 \
+                    with the tax service's number",
+        admitted: "as PERSON-1",
+        reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
+    },
 ];
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
@@ -1126,13 +1135,31 @@ impl Case {
             .map(|(_, doc_type, accepted)| (doc_type, accepted))
     }
 
-    /// Does the register stand in PERSON-1 or PERSON-2 (see [`PERSON_FINDINGS`])?
+    /// Does the register stand in PERSON-1, PERSON-2 or PERSON-4 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
-            (_, false) => None,
+            (_, false) => self
+                .unconfirmed_online_document(reg)
+                .await
+                .then_some("PERSON-4"),
         }
+    }
+
+    /// A document of the current shift sent online, with the tax service's number, not confirmed.
+    async fn unconfirmed_online_document(&self, reg: usize) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM node_state ns \
+                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
+                            WHERE ns.fiscal_number = ? AND fd.offline_session_id IS NULL \
+                              AND fd.server_fiscal_no IS NOT NULL \
+                              AND fd.state IN ('SENT', 'KVT1', 'KVT2'))",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
     }
 
     /// P7 and P8 (see the module docs).

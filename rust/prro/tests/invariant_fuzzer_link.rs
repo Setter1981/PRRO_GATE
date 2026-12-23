@@ -390,10 +390,18 @@ fn person_3_after_an_interrupted_drain_the_way_out_is_not_named() {
     );
 }
 
-/// The day's shift opened online, the gateway's process dead between the answer and its
-/// confirmation (the tax service holds the opening, the ledger's row short of `ACK`); the link gone
-/// at once, a sale and the Z offline; the delivery interrupted at the session's BEGIN; the ruling.
-fn an_opening_unconfirmed_and_a_z_cancelled() -> Vec<lane::Op> {
+/// PERSON-4. The day's shift is opened online, the PC goes down between the tax service's answer
+/// and its confirmation — the opening has its fiscal number, the ledger's row rests in `KVT1` —
+/// and comes back without the link: a sale and the Z offline, the delivery interrupted at the
+/// session's BEGIN, the truthful "not accepted (offline)". The senior cashier's Z, the way out of
+/// this very state, is refused `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`: "the shift's SHIFT_OPEN was
+/// not accepted by the tax service" — it was. The confirmation the release waits for never comes:
+/// the convergence passes by a register that is not `ONLINE` or whose shift is in manual
+/// reconciliation, and a restart (the last step here) does not make it either. The shop neither
+/// sells nor closes the shift, and no button brings it back.
+#[test]
+#[ignore = "PERSON-4: a known finding, not fixed"]
+fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
     use lane::Op;
     let mut ops = vec![
         Op::ZReport { reg: 0 },
@@ -401,27 +409,7 @@ fn an_opening_unconfirmed_and_a_z_cancelled() -> Vec<lane::Op> {
         Op::ShiftOpen { reg: 0 },
     ];
     ops.extend(a_z_cancelled_by_a_ruling(2));
-    ops
-}
-
-/// PERSON-4. The way out named for a shift whose own Z a ruling cancelled — the senior cashier's
-/// Z — is refused `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`.
-#[test]
-#[ignore = "PERSON-4: a known finding, not fixed"]
-fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
-    let (working, trace) =
-        lane::person::after_every_remedy(&an_opening_unconfirmed_and_a_z_cancelled());
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
-}
-
-/// TEMPORARY: does a restart help?
-#[test]
-#[ignore = "PERSON-4: a known finding, not fixed"]
-fn person_4_temp_reboot() {
-    let mut ops = an_opening_unconfirmed_and_a_z_cancelled();
-    ops.push(lane::Op::LinkUp);
-    ops.push(lane::Op::Ticks(2));
-    ops.push(lane::Op::Reboot);
+    ops.extend([Op::LinkUp, Op::Reboot]);
     let (working, trace) = lane::person::after_every_remedy(&ops);
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }

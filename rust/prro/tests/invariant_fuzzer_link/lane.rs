@@ -1646,7 +1646,7 @@ impl Case {
             return;
         }
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
-        // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, PERSON-2).
+        // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, -2, -4).
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
             return;
         }
