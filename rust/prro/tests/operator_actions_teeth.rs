@@ -213,7 +213,8 @@ async fn a_stopped_register_shows_its_last_critical_entry_and_the_reset() {
 }
 
 /// Each mode offers its own buttons, every form with the token; a held document brings its
-/// ruling forms (and, for a lost answer, "check in the tax service").
+/// ruling forms (and, for a lost answer, "check in the tax service" and — an online sale — "send
+/// once more").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
     let stand = stand(false).await;
@@ -264,6 +265,7 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
             "check-held",
             "resolve-operator-pending",
             "resolve-operator-pending",
+            "retry-delivery",
             "check-before-deregistration"
         ],
         "{}",

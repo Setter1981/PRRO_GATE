@@ -10,6 +10,13 @@ live-dps	prro	prro::delivery_retry	a_refused_z_is_sent_again_and_the_shift_close
 live-dps	prro	prro::delivery_retry	a_send_that_never_left_is_sent_again_and_the_drain_finishes	false
 live-dps	prro	prro::delivery_retry	a_shift_closed_offline_is_delivered_after_the_retry_of_its_sale	false
 live-dps	prro	prro::delivery_retry	a_shift_opened_offline_is_delivered_after_the_retry	false
+live-dps	prro	prro::delivery_retry	an_accepted_online_sale_not_confirmed_at_once_is_said_so	false
+live-dps	prro	prro::delivery_retry	an_online_sale_held_for_a_definite_answer_is_refused	false
+live-dps	prro	prro::delivery_retry	an_online_sale_inside_the_window_says_wait	false
+live-dps	prro	prro::delivery_retry	an_online_sale_over_a_foreign_tip_is_refused_and_nothing_is_sent	false
+live-dps	prro	prro::delivery_retry	an_online_sale_past_the_services_attempts_is_sent_again	false
+live-dps	prro	prro::delivery_retry	an_online_sale_the_tax_service_got_is_accepted_without_a_send	false
+live-dps	prro	prro::delivery_retry	an_online_shift_open_is_still_refused_and_the_refusal_says_why	false
 live-dps	prro	prro::delivery_retry	inside_the_window_the_press_says_wait	false
 live-dps	prro	prro::delivery_retry	no_answer_then_the_next_press_accepts_what_the_tax_service_got	false
 live-dps	prro	prro::delivery_retry	no_answer_then_the_next_press_sends_again_what_it_did_not_get	false
@@ -24,6 +31,7 @@ live-dps	prro	prro::delivery_retry	t3_an_unreadable_answer_is_not_sent_again	fal
 live-dps	prro	prro::delivery_retry	t4_a_restored_hold_is_refused	false
 live-dps	prro	prro::delivery_retry	the_command_line_retries_through_the_running_service_with_its_exit_codes	false
 live-dps	prro	prro::delivery_retry	the_page_offers_the_button_exactly_when_step_one_passes	false
+live-dps	prro	prro::delivery_retry	the_page_offers_the_button_on_a_held_online_sale	false
 live-dps	prro	prro::delivery_retry	the_page_says_refused_again_in_plain_words	false
 live-dps	prro	prro::delivery_retry	the_resolver_still_refuses_an_offline_document_and_keeps_its_cap_online	false
 live-dps	prro	prro::delivery_retry	two_shifts_are_delivered_after_the_retry_of_the_current_shifts_sale	false

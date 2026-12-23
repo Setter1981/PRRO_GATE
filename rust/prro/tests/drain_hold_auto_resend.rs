@@ -285,7 +285,7 @@ async fn a_send_that_never_left_in_the_middle_of_the_drain_is_sent_again_by_the_
     assert_eq!(node_mode(pool).await, "GOING_ONLINE");
     let resolved = rows(pool, HELD_AUTO_RESOLVED_EVENT).await;
     assert_eq!(resolved.len(), 1, "{resolved:?}");
-    assert_eq!(resolved[0].0, "CRITICAL");
+    assert_eq!(resolved[0].0, "WARNING", "routine recovery");
     assert_eq!(resolved[0].1.as_deref(), Some(HELD_RESOLVER_ACTOR));
     assert_eq!(resolved[0].2["proof"], "resend_answer", "{:?}", resolved[0]);
     assert_eq!(resolved[0].2["tax_service_id"], id.as_str());
@@ -761,9 +761,13 @@ async fn a_restored_drain_hold_is_refused_as_before() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
 }
 
-/// Case 8b. The session's END held (its answer lost): untouched by slice E2 — an ONLINE issuance
-/// (no offline number, no session), not of the resolver's types: not eligible, as before; nothing
-/// sent, the ledger unchanged (the operator's tools are its way out).
+/// The name is historical (a rename is a removal for the test inventory): since the held session END
+/// became a hold like any other (2026-12-22) a held END is the resolver's, not the operator's.
+///
+/// Case 8b. The session's END held (its answer lost): not a drain hold — an ONLINE issuance (no
+/// offline number, no session) — and no longer left to the operator: the resolver takes it by its
+/// own definition (`held_resolution::is_held_session_end`) and sends it again. The whole of it:
+/// `held_session_end.rs`.
 #[tokio::test]
 async fn a_held_session_end_is_left_to_the_operator_as_before() {
     let g = gateway(Seam::Closed).await;
@@ -778,17 +782,23 @@ async fn a_held_session_end_is_left_to_the_operator_as_before() {
         "fixture: the END held"
     );
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    assert_eq!(projection(pool).await.0, "OPENED", "no shift escalated");
     let_the_window_pass(pool).await;
-    let before = ledger(pool).await;
     let sends = g.tax.sends();
-    match resolver_pass(&g).await {
-        HeldOutcome::NotEligible { why } => {
-            assert!(why.contains("document type is operator-only"), "{why}")
+    assert_eq!(
+        resolver_pass(&g).await,
+        HeldOutcome::Accepted {
+            server_fiscal_no: format!("DPS-SFN-{sends}"),
+            document_state: "SENT".into(),
         }
-        other => panic!("expected not eligible: {other:?}"),
-    }
-    assert_eq!(g.tax.sends(), sends, "nothing sent");
-    assert_eq!(ledger(pool).await, before, "nothing changed");
+    );
+    assert_eq!(g.tax.sends(), sends + 1, "sent again, once");
+    assert_eq!(doc_state_of(pool, "OFFLINE_SESSION_END").await, "SENT");
+    assert_eq!(
+        node_mode(pool).await,
+        "GOING_ONLINE",
+        "the drain finishes it"
+    );
 }
 
 /// Case 8c. An offline document held outside a session being delivered (its session made
@@ -933,17 +943,19 @@ async fn an_online_hold_is_still_resent_only_on_its_own_seed() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
-/// Case 9b. An online shift document is still left to the operator: an online shift open taken
-/// by the tax service, its answer lost — `lastChk` shows it, yet the resolver neither accepts nor
-/// sends it (not eligible), the ledger unchanged.
+/// Case 9b. An online `SHIFT_CLOSE` is still left to the operator (a shift open and a Z are the
+/// resolver's since 2026-12-22 — `held_shift_documents.rs`): taken by the tax service, its answer
+/// lost — `lastChk` shows it, yet the resolver neither accepts nor sends it (not eligible), the
+/// ledger unchanged.
 #[tokio::test]
 async fn an_online_shift_document_is_still_left_to_the_operator() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     g.tax.lose_answer_in(0);
-    drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    drive(&g, CASHIER_A, "SHIFT_CLOSE", "online-close", NO_GOODS).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
-    assert_eq!(doc_state(pool, "online-open").await, "SENDING", "fixture");
+    assert_eq!(doc_state(pool, "online-close").await, "SENDING", "fixture");
     let_the_window_pass(pool).await;
     let before = ledger(pool).await;
     let sends = g.tax.sends();

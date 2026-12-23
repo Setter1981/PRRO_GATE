@@ -336,7 +336,9 @@ enum AdminCmd {
         /// Reservation id — 32 hex characters (16 bytes), from the forensic audit / logs.
         #[arg(long)]
         reservation_id: String,
-        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` | `mac-reseed`.
+        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` (the offline documents
+        /// behind it are cancelled) | `not-accepted-offline-deliver-rest` (they are delivered) |
+        /// `mac-reseed`.
         #[arg(long)]
         resolution: String,
         /// The DPS-observed fiscal number — REQUIRED when `--resolution accepted`.
@@ -348,10 +350,10 @@ enum AdminCmd {
         mac_seed: Option<String>,
     },
 
-    /// Resume delivery after the operator's `Accepted` ruling on the held document of an offline
-    /// drain's stop: the register's shifts return to their states before the stop (derived from
+    /// Resume delivery after the operator's ruling on the held document of an offline drain's
+    /// stop (`accepted` or `not-accepted-offline`): the register's shifts return to their states before the stop (derived from
     /// the ledger, cross-checked with the stop's journal row), in one transaction, and the next
-    /// drain tick carries on. Nothing else changes; no call to the tax service. An `Accepted`
+    /// drain tick carries on. Nothing else changes; no call to the tax service. The
     /// ruling does it by itself — this command is for when that step was refused or failed. Runs
     /// while the service runs (the service does it) or with it stopped. Exit 0 — resumed; 64 —
     /// refused (`DELIVERY_RESUME_*`, nothing changed but the refusal's journal row).
@@ -363,12 +365,16 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
-    /// «Передати ще раз» — send an offline document the drain holds once more: the tax service
-    /// refused it for a cause that is removed now, or its answer was lost and the tax service did
-    /// not get it. The tax service is asked first where its chain ends: our document already there
-    /// — accepted with its id, nothing sent; its predecessor — the SAME stored bytes are sent again
-    /// and, accepted, delivery resumes; anything else — refused, nothing sent. A refusal changes
-    /// nothing. Runs while the service runs (the service does it) or with it stopped. Exit 0 —
+    /// «Передати ще раз» — send a held document once more: an offline document the drain holds (the
+    /// tax service refused it for a cause that is removed now, or its answer was lost and the tax
+    /// service did not get it), or an ONLINE sale, return, service cash, cash advance, shift open
+    /// or Z report held after a lost answer (the service's own three attempts spent). Not an online
+    /// `SHIFT_CLOSE` nor the offline session's END: those have their ruling
+    /// (`resolve-operator-pending`). The tax service is asked first where its chain
+    /// ends: our document already there — accepted with its id, nothing sent; its predecessor (for
+    /// the register's first document: no check at all) — the SAME stored bytes are sent again and,
+    /// accepted, delivery resumes (an online document: the register sells again); anything else —
+    /// refused, nothing sent. A refusal changes nothing. Runs while the service runs (the service does it) or with it stopped. Exit 0 —
     /// accepted; 64 — not a document this sends again (`DELIVERY_RETRY_*`); 65 — the tax service's
     /// answer does not allow it (refused again, or its chain ends elsewhere); 75 — try again later.
     RetryDelivery {
