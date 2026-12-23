@@ -136,8 +136,8 @@ options:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Not locked: `answer` prints from the threads that answer 1C, and one waiting for a lock
-    // held here would never answer.
+    // Not locked: `answer` prints from another thread, which would wait for ever for a lock held
+    // here.
     match dispatch(&args, &mut std::io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

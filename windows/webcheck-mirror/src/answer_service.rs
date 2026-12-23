@@ -27,7 +27,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -386,10 +387,21 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// A line for whoever watches the console. One that cannot be printed is lost: `println!` would
-/// end the thread, and with it the answer to 1C.
+/// A line for whoever watches the console, printed by a thread of its own: a console may stand
+/// still (somebody selects text in its window), and 1C is not to wait for it. Lines that cannot
+/// be printed, or that wait behind a thousand others, are lost.
 fn say(line: &str) {
-    let _ = writeln!(std::io::stdout(), "{line}");
+    static PRINTER: OnceLock<SyncSender<String>> = OnceLock::new();
+    let printer = PRINTER.get_or_init(|| {
+        let (printer, lines) = sync_channel::<String>(1000);
+        let _ = std::thread::Builder::new().spawn(move || {
+            for line in lines {
+                let _ = writeln!(std::io::stdout(), "{line}");
+            }
+        });
+        printer
+    });
+    let _ = printer.try_send(line.to_owned());
 }
 
 fn now() -> String {

@@ -1,5 +1,7 @@
 //! The program as the operator runs it: `prro-webcheck-mirror translate …`.
 
+mod program;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -356,84 +358,6 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
     );
     // Nothing was touched by a start that was refused.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-
-    // A document left by an earlier run: `answer-pending` finds it through the service.
-    std::fs::write(
-        &state,
-        r#"{"v":1,"pending":{"4000000001":{"key":"wcanswer:a:1","register":"4000000001","kind":"SELL","at":"2026-12-23T10:00:00Z","sent":1,"command":{"secret":"SecretBread"}}}}"#,
-    )
-    .unwrap();
-    /// Ended with the test, passed or failed.
-    struct Running(std::process::Child);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let child = Command::new(BIN)
-        .args(
-            [
-                &whole[..],
-                &["--answer-budget-seconds", "300"],
-                &["--repeat-window-seconds", "3600"],
-                &[
-                    "--listen",
-                    "127.0.0.1:0",
-                    "--print-url",
-                    "http://127.0.0.1:9120",
-                ],
-                &[
-                    "--print-url-by-session",
-                    "9200",
-                    "--print-timeout-ms",
-                    "10000",
-                ],
-                &["--printer-map", "4000000001=front"],
-            ]
-            .concat(),
-        )
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = Running(child);
-    let (mut first, mut second) = (String::new(), String::new());
-    let mut out = std::io::BufReader::new(child.0.stdout.take().unwrap());
-    std::io::BufRead::read_line(&mut out, &mut first).unwrap();
-    std::io::BufRead::read_line(&mut out, &mut second).unwrap();
-    assert_eq!(second.trim(), "PRINTING 4000000001=front");
-    let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
-    let listen = base.strip_prefix("http://").unwrap();
-    // The program itself answers 1C (and prints its line from the thread that does).
-    let answered = ureq::post(&format!("{base}/v1/addin/call"))
-        .timeout(std::time::Duration::from_secs(20))
-        .set("Content-Type", "application/json")
-        .send_string(r#"{"v":1,"session":"a","n":1,"method":9,"params":[""]}"#)
-        .unwrap();
-    assert_eq!(answered.status(), 200);
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
-    assert!(line.contains("\"method\":9"), "{line}");
-    let asked = |args: &[&str]| {
-        let output = run(&[&["answer-pending"], args, &["--listen", listen]].concat());
-        assert!(output.status.success(), "{args:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let listed = asked(&["list"]);
-    let forgotten = asked(&["forget", "wcanswer:a:1"]);
-    let nothing = asked(&["list"]);
-    assert!(
-        listed.starts_with("PENDING wcanswer:a:1 register 4000000001 SELL age "),
-        "{listed}"
-    );
-    assert!(
-        listed
-            .trim_end()
-            .ends_with("unknown, may never have arrived"),
-        "{listed}"
-    );
-    assert_eq!(forgotten, "FORGOTTEN wcanswer:a:1\n");
-    assert_eq!(nothing, "NOTHING PENDING, no orphans\n");
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────────────────────
@@ -733,7 +657,6 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
 
 #[test]
 fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new_lines() {
-    use std::io::BufRead;
     let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-follow", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("spool")).unwrap();
@@ -744,34 +667,19 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
     std::fs::write(&spool, format!("{}\n", line(1, "OpenShift", &params))).unwrap();
     let (gateway, received) = accepting_gateway();
 
-    let mut child = Command::new(BIN)
-        .args([
-            "run",
-            "--follow",
-            "--gateway",
-            gateway.as_str(),
-            "--state",
-            dir.join("state.json").to_str().unwrap(),
-            "--journal",
-            dir.join("journal.jsonl").to_str().unwrap(),
-            "--fn-map",
-            "4000000001=4000162280",
-            dir.join("spool").to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for l in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = tx.send(l);
-        }
-    });
+    let (mut running, rx) = program::start(&[
+        "run",
+        "--follow",
+        "--gateway",
+        gateway.as_str(),
+        "--state",
+        dir.join("state.json").to_str().unwrap(),
+        "--journal",
+        dir.join("journal.jsonl").to_str().unwrap(),
+        "--fn-map",
+        "4000000001=4000162280",
+        dir.join("spool").to_str().unwrap(),
+    ]);
     let next = |seconds: u64| {
         rx.recv_timeout(std::time::Duration::from_secs(seconds))
             .ok()
@@ -803,10 +711,9 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
     );
     assert_eq!(next(3), None);
     // Still running — it does not exit on its own.
-    assert!(child.try_wait().unwrap().is_none());
+    assert!(running.0.try_wait().unwrap().is_none());
 
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(running);
     assert_eq!(received.lock().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
