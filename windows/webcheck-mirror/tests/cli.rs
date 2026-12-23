@@ -289,6 +289,65 @@ fn calls_recorded_through_the_add_in_are_counted_under_the_webcheck_call_they_st
     );
 }
 
+// ── answer ───────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (state, journal) = (path("state.json"), path("journal"));
+    let whole = [
+        "answer",
+        "--gateway",
+        "http://127.0.0.1:1",
+        "--state",
+        &state,
+        "--journal-dir",
+        &journal,
+        "--fn-map",
+        "4000000001=4000000002",
+    ];
+    let refused = |args: &[&str], expected: &str| {
+        let output = run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stderr.starts_with(expected), "{args:?}: {stderr}");
+    };
+    for address in ["0.0.0.0:18090", "192.168.0.7:18090", "localhost:18090"] {
+        let args = [&whole[..], &["--listen", address]].concat();
+        refused(&args, &format!("--listen {address}:"));
+    }
+    refused(
+        &[&whole[..], &["--answer-wait", "181"]].concat(),
+        "--answer-wait 181:",
+    );
+    refused(&[&whole[..], &["folder"]].concat(), "answer needs no spool");
+    refused(&whole[..7], "answer needs at least one --fn-map");
+    refused(&whole[..5], "answer needs --journal-dir DIR");
+    refused(&whole[..3], "answer needs --state FILE");
+    refused(&whole[..1], "answer needs --gateway URL");
+    // Nothing was touched by a start that was refused.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let mut child = Command::new(BIN)
+        .args([&whole[..], &["--listen", "127.0.0.1:0"]].concat())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut out, &mut first).unwrap();
+    let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
+    let state = ureq::get(&format!("{base}/v1/addin/state"))
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(state.contains("\"pending\":[]"), "{state}");
+}
+
 // ── run ──────────────────────────────────────────────────────────────────────────────────────
 
 #[test]

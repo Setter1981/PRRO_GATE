@@ -2,6 +2,7 @@
 //! `prro-webcheck-mirror run …`       — send it, and journal what the gateway answered.
 //! `prro-webcheck-mirror reconcile …` — a day's Z reports, WebCheck's beside the gateway's.
 //! `prro-webcheck-mirror service …`   — `run --follow` as a Windows service (install / uninstall / run).
+//! `prro-webcheck-mirror answer …`    — answer 1C's add-in calls from the gateway, WebCheck not called.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use prro_webcheck_mirror::answer_service;
 use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
 use prro_webcheck_mirror::build_info;
 use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
@@ -31,6 +33,8 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
                             <webcheck register>=<gateway register> <spool folder>
        prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
        prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
+       prro-webcheck-mirror answer --gateway URL --state FILE --journal-dir DIR --fn-map FN=FN
+                            [--listen 127.0.0.1:PORT] [--answer-wait N] [options]
        prro-webcheck-mirror --version
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
@@ -52,6 +56,11 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
              (default DIR: `logs` beside the journal; 30 days kept). uninstall stops it
              gracefully (waiting up to N s, default 90) and removes it; the state file, the
              journal and the logs stay.
+  answer     WebCheck is NOT there: the add-in class (windows/webcheck-tee, AddInMode = answer)
+             asks this service, and 1C is answered from the gateway. Every accepted receipt is
+             a fiscal document of the gateway's register. Listens on this PC's loopback only
+             (default 127.0.0.1:18090). A document whose outcome is not known is kept in the
+             state file - never delete it while the service has one (GET /v1/addin/state).
 
 options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
@@ -91,6 +100,11 @@ options:
                         lines with both sides' sums, the gateway's message on a diverged call;
                         names: line names and codes only, no sums, no message; off: shifts as
                         counters only, a diverged call's codes. Never people, tax numbers, goods
+  --listen HOST:PORT    answer only: the loopback address to listen on
+  --journal-dir DIR     answer only: every answered call, a file a day (calls-YYYYMMDD.jsonl, the
+                        tee's format)
+  --answer-wait N       answer only: how many seconds a document still in progress is asked about
+                        before 1C is told its outcome is not known (default 120, at most 180)
 ";
 
 fn main() -> ExitCode {
@@ -125,6 +139,12 @@ struct Options {
     no_reconcile: bool,
     /// `--heartbeat-detail`.
     detail: Option<Detail>,
+    /// `answer --listen`.
+    listen: Option<String>,
+    /// `answer --journal-dir`.
+    journal_dir: Option<PathBuf>,
+    /// `answer --answer-wait`, in seconds.
+    answer_wait: Option<u64>,
     paths: Vec<String>,
 }
 
@@ -153,11 +173,25 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--last" => options.last = true,
             "--no-reconcile" => options.no_reconcile = true,
             "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
-            | "--heartbeat-detail" | "--server-entrance" => {
+            | "--heartbeat-detail" | "--server-entrance" | "--listen" | "--journal-dir"
+            | "--answer-wait" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
                 match arg.as_str() {
+                    "--listen" => options.listen = Some(value.clone()),
+                    "--journal-dir" => options.journal_dir = Some(PathBuf::from(value)),
+                    "--answer-wait" => {
+                        let seconds = value.parse::<u64>().ok();
+                        let within = 1..=answer_service::MAX_WAIT_SECS;
+                        options.answer_wait =
+                            Some(seconds.filter(|s| within.contains(s)).ok_or_else(|| {
+                                format!(
+                                    "--answer-wait {value}: expected 1..{} seconds",
+                                    answer_service::MAX_WAIT_SECS
+                                )
+                            })?);
+                    }
                     "--gateway" => options.gateway = Some(value.clone()),
                     "--state" => options.state = Some(PathBuf::from(value)),
                     "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
@@ -246,6 +280,7 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Some("run") => run_command(&parse(&args[1..])?, out),
         Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
         Some("service") => service_command(&args[1..], out),
+        Some("answer") => answer_command(&parse(&args[1..])?, out),
         Some("--version" | "-V") if args.len() == 1 => writeln!(
             out,
             "prro-webcheck-mirror {} {}",
@@ -255,6 +290,54 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .map_err(|e| e.to_string()),
         _ => Err(USAGE.to_owned()),
     }
+}
+
+fn answer_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let missing = |what: &str| format!("answer needs {what}\n\n{USAGE}");
+    let listen = options
+        .listen
+        .as_deref()
+        .unwrap_or(answer_service::DEFAULT_LISTEN);
+    let address = answer_service::loopback(listen)?;
+    let gateway = options
+        .gateway
+        .clone()
+        .ok_or_else(|| missing("--gateway URL"))?;
+    let state = options
+        .state
+        .clone()
+        .ok_or_else(|| missing("--state FILE"))?;
+    let journal_dir = options
+        .journal_dir
+        .clone()
+        .ok_or_else(|| missing("--journal-dir DIR"))?;
+    if options.config.fn_map.is_empty() {
+        return Err(missing(
+            "at least one --fn-map FN=FN (1C's register = the gateway's)",
+        ));
+    }
+    if !options.paths.is_empty() {
+        return Err(missing("no spool: it answers 1C itself"));
+    }
+    let mut timing = answer_service::Timing::default();
+    if let Some(seconds) = options.answer_wait {
+        timing.wait = Duration::from_secs(seconds);
+    }
+    // The address first: a second service on it must not touch the first one's state file.
+    let listener = std::net::TcpListener::bind(address).map_err(|e| format!("{address}: {e}"))?;
+    let engine = answer_service::Engine::new(&answer_service::Settings {
+        gateway,
+        gateway_by_register: options.gateway_by_register.clone(),
+        config: options.config.clone(),
+        state,
+        journal_dir,
+        timing,
+    })?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    writeln!(out, "ANSWERING on http://{address}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    answer_service::serve(&std::sync::Arc::new(engine), &listener);
+    Ok(())
 }
 
 fn reconcile_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
@@ -613,7 +696,7 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--state" | "--journal" | "--heartbeat-dir" => {
+            "--state" | "--journal" | "--heartbeat-dir" | "--journal-dir" => {
                 made.push(arg.clone());
                 if let Some(path) = rest.next() {
                     made.push(absolute(path)?);
@@ -621,7 +704,8 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
             }
             // `parse`'s other options that take a value: the value as it is.
             "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form" => {
+            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form"
+            | "--listen" | "--answer-wait" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
