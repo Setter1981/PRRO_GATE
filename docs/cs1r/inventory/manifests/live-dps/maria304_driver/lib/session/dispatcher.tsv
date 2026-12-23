@@ -1,3 +1,6 @@
+live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::a_known_command_the_driver_does_not_do_is_never_answered_done	false
+live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::a_line_is_answered_with_its_tax_on_top_and_nothing_else_is	false
+live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::a_refusal_ends_with_ready_and_has_no_done	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::abort_check_resets_psdt_sequence_and_pending_return_number	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::bchn_does_not_transition_state	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::canc_closes_receipt_without_emitting_comp	false
@@ -9,13 +12,13 @@ live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::conf_works_
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::csin_and_sync_work_before_login	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::csin_toggle_persists_across_later_commands	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::ctxt_does_not_close_receipt	false
-live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::error_dispatch_never_ends_with_ready	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::every_successful_dispatch_ends_with_ready	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::failed_upas_clears_prior_cashier_registration	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::fisc_accumulates_state_only_while_receipt_open	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::fiscal_command_before_login_emits_softupas	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::fiscal_line_without_receipt_emits_softnodoc	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::getd_works_before_login_and_carries_clock_values	false
+live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::glcn_has_the_length_the_library_takes_and_names_article_mode_2	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::invalid_params_emits_softcheck_not_done	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::invalid_params_marks_last_command_id_truncated_to_4_chars	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::pending_return_check_is_consumed_by_prep_exactly_once	false
@@ -29,6 +32,7 @@ live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::successful_
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::svsl_before_login_is_rejected_with_softupas	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::svsl_updates_sys_key_position	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::svsl_with_unknown_mode_emits_softkey	false
+live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::the_slip_probe_at_connect_is_answered_yes_and_a_slip_still_needs_a_receipt	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::two_receipts_in_sequence_both_close_cleanly	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::unknown_opcode_is_accepted_with_done	false
 live-dps	maria304_driver	maria304_driver	session::dispatcher::tests::unknown_opcode_still_marks_last_command_id	false

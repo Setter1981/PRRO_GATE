@@ -362,6 +362,11 @@ const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
 const NO_SHIFT_SEEN: &str = "NO_SHIFT_SEEN";
 const NO_SHIFT_SEEN_DETAIL: &str =
     "no opening of this shift, and no operation mirrored in it, was seen before the Z";
+/// The cash differs from the total by an amount the device may have rounded it by. The
+/// translator refuses a receipt under the same name when the gateway could not even take it.
+const CASH_ROUNDED: &str = "CASH_ROUNDED";
+const CASH_ROUNDED_DETAIL: &str =
+    "the cash is above the total by no more than the device may round it: the gateway has it as change";
 
 /// Where a refusal points — no content of the receipt. Tax letters are not content: the key
 /// `--tax-map` lacks is named as the command line writes it.
@@ -396,7 +401,8 @@ pub fn key_of(connection: &Connection, op: &Op) -> String {
 }
 
 /// What `op` becomes. `reference`: the gateway's reference of the receipt a return names.
-/// `shift_open`: the mirror has the register's shift open already.
+/// `shift_open`: the mirror has the register's shift open already. `rounding`: by how much the
+/// device was allowed to round the cash when the operation ended.
 pub fn plan(
     config: &Config,
     register: Option<&str>,
@@ -404,6 +410,7 @@ pub fn plan(
     key: &str,
     reference: Option<&str>,
     shift_open: bool,
+    rounding: Option<u64>,
 ) -> Plan {
     let Some(register) = register else {
         return skip("DEVICE_NOT_MAPPED", "the device is not in --device-map");
@@ -469,7 +476,8 @@ pub fn plan(
     };
     let translated = match (frames, text) {
         (Some(frames), _) => {
-            canonical::receipt(frames, reference, &config.maps, envelope).map(Box::new)
+            canonical::receipt_rounded(frames, reference, &config.maps, envelope, rounding)
+                .map(Box::new)
         }
         (None, Some(text)) => match canonical::command(text, envelope) {
             Ok(Translation::Mirror(mirrored)) => Ok(mirrored),
@@ -1108,6 +1116,7 @@ impl<G: Gateway> Runner<'_, G> {
             .and_then(|device| self.config.devices.get(device))
             .cloned();
         let from_now = state.from_now.get(&done_key).copied().unwrap_or(0);
+        let rounding = ops::cash_rounding(&assembled.frames);
         for op in grouped.ops.iter().filter(|op| op.frame >= from_now) {
             let before = register
                 .as_ref()
@@ -1124,6 +1133,7 @@ impl<G: Gateway> Runner<'_, G> {
                 op,
                 register.as_deref(),
                 before.unwrap_or_default(),
+                ops::cash_rounding_at(&rounding, op.frame),
                 state,
                 counts,
             )?;
@@ -1149,12 +1159,14 @@ impl<G: Gateway> Runner<'_, G> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn one(
         &mut self,
         connection: &Connection,
         op: &Op,
         register: Option<&str>,
         shift_before: ShiftSums,
+        rounding: Option<u64>,
         state: &mut State,
         counts: &mut Counts,
     ) -> Result<Value, Stop> {
@@ -1190,6 +1202,7 @@ impl<G: Gateway> Runner<'_, G> {
             &key,
             reference.as_deref(),
             shift_open,
+            rounding,
         );
         let verdict = match planned {
             Plan::Skip { code, detail } => {
@@ -1324,6 +1337,11 @@ impl<G: Gateway> Runner<'_, G> {
                                "included_tax_kopecks": device.included_tax},
                     "gateway": {"sale_kopecks": theirs.0, "return_kopecks": theirs.1},
                 });
+                if equal && mirrored.cash_rounded {
+                    record["code"] = json!(CASH_ROUNDED);
+                    record["detail"] = json!(CASH_ROUNDED_DETAIL);
+                    return Ok(Verdict::Unverified);
+                }
                 Ok(if equal {
                     Verdict::Match
                 } else {
@@ -1823,13 +1841,15 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
     };
     let mut open_shifts: BTreeSet<&str> = BTreeSet::new();
     for connection in &spool.connections {
-        let grouped = ops::group(&frames::assemble(connection), connection.closed);
+        let assembled = frames::assemble(connection);
+        let grouped = ops::group(&assembled, connection.closed);
         let register = connection
             .device
             .as_deref()
             .and_then(|device| config.devices.get(device))
             .map(String::as_str);
         *out.summary.entry("ignored".to_owned()).or_default() += grouped.ignored.len() as u64;
+        let rounding = ops::cash_rounding(&assembled.frames);
         for op in &grouped.ops {
             let key = key_of(connection, op);
             let mut line = json!({
@@ -1841,7 +1861,8 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
             });
             out.vocabulary.add(op, config);
             let shift_open = register.is_some_and(|register| open_shifts.contains(register));
-            let mut planned = plan(config, register, op, &key, None, shift_open);
+            let rounding = ops::cash_rounding_at(&rounding, op.frame);
+            let mut planned = plan(config, register, op, &key, None, shift_open, rounding);
             let sent = match &planned {
                 Plan::Send(mirrored) => Some(mirrored.command.command_type),
                 _ => None,

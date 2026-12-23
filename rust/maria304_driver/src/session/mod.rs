@@ -9,10 +9,12 @@
 //! [`receipt`] is the pure parser of one receipt's frames; [`canonical`]
 //! turns a parsed receipt, or a command on its own, into the request the
 //! gateway's ingress accepts (used by `windows/maria304-mirror`; the
-//! dispatcher does not call either yet).
+//! dispatcher does not call either yet); [`opcodes`] is the table of all
+//! command names both go by.
 
 pub mod canonical;
 pub mod dispatcher;
+pub mod opcodes;
 pub mod receipt;
 pub mod state;
 
