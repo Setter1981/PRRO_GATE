@@ -398,7 +398,9 @@ fn person_3_after_an_interrupted_drain_the_way_out_is_not_named() {
 /// not accepted by the tax service" — it was. The confirmation the release waits for never comes:
 /// the convergence passes by a register that is not `ONLINE` or whose shift is in manual
 /// reconciliation, and a restart (the last step here) does not make it either. The shop neither
-/// sells nor closes the shift, and no button brings it back.
+/// sells nor closes the shift, and no button brings it back. The same with any earlier document of
+/// the shift left so, the END of the session before included: `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT`,
+/// to which the runbook (§3.3) says "let the drain finish or rule first" — neither can be done.
 #[test]
 #[ignore = "PERSON-4: a known finding, not fixed"]
 fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {

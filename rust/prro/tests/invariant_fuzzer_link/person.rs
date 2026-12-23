@@ -548,8 +548,9 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
         id: "PERSON-4",
         condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
                     truthful not-accepted-offline, the tax service accepted nothing of that \
-                    session, and a document of the shift sent online rests in SENT / KVT1 / KVT2 \
-                    with the tax service's number",
+                    session, and an earlier document of the shift (its opening, a receipt, the \
+                    END of the session before) rests in SENT / KVT1 / KVT2 with the tax \
+                    service's number",
         admitted: "as PERSON-1; P2's end: that document, whose request is answered 202 for good \
                    (in PERSON-1 too)",
         reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
@@ -1142,19 +1143,18 @@ impl Case {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
             (_, false) => self
-                .unconfirmed_online_document(reg)
+                .unconfirmed_document(reg)
                 .await
                 .then_some("PERSON-4"),
         }
     }
 
-    /// A document of the current shift sent online, with the tax service's number, not confirmed.
-    async fn unconfirmed_online_document(&self, reg: usize) -> bool {
+    /// A document of the current shift with the tax service's number, not confirmed.
+    async fn unconfirmed_document(&self, reg: usize) -> bool {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM node_state ns \
                             JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-                            WHERE ns.fiscal_number = ? AND fd.offline_session_id IS NULL \
-                              AND fd.server_fiscal_no IS NOT NULL \
+                            WHERE ns.fiscal_number = ? AND fd.server_fiscal_no IS NOT NULL \
                               AND fd.state IN ('SENT', 'KVT1', 'KVT2'))",
         )
         .bind(&self.lane.registers[reg].fn_id)
