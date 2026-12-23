@@ -919,6 +919,21 @@ impl Case {
         self.trace.push(format!("[{}] {line}", self.step));
     }
 
+    /// Before a failure of the settle: the audit log's last rows, the repeated ones once.
+    async fn note_the_last_rows(&mut self) {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT row FROM (SELECT MAX(audit_id) AS last, event_type || ' ' || \
+                                     substr(COALESCE(event_payload_json, ''), 1, 230) AS row \
+                              FROM audit_log GROUP BY event_type) ORDER BY last DESC LIMIT 16",
+        )
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap_or_default();
+        for row in rows.into_iter().rev() {
+            self.note(format!("row {row}"));
+        }
+    }
+
     async fn audit_max(&self) -> i64 {
         sqlx::query_scalar("SELECT COALESCE(MAX(audit_id), 0) FROM audit_log")
             .fetch_one(self.lane.db())
@@ -1834,6 +1849,7 @@ impl Case {
                     continue;
                 }
                 let gaps = self.gaps(*reg).await;
+                self.note_the_last_rows().await;
                 self.fail(
                     if self.reads.is_some() {
                         "R3 (it ends by itself)"

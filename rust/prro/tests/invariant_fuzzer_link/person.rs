@@ -1641,6 +1641,8 @@ impl Case {
         }
         if let Some((row, at)) = self.person.remedied.get(&reg) {
             if rounds >= at + B {
+                let row = *row;
+                self.note_the_last_rows().await;
                 self.fail(
                     P9,
                     format!(
@@ -1664,13 +1666,16 @@ impl Case {
             "BLOCKED" => Cause::Blocked,
             "OFFLINE" | "GOING_OFFLINE" => Cause::SentOffline,
             _ if self.manual_reconciliation(reg).await => Cause::ShiftInManualReconciliation,
-            _ => self.fail(
-                P9,
-                format!(
-                    "register {reg} is not WORKING {rounds} rounds after the link came back and \
-                     no cause for a person is named: {why}; the node {mode}"
-                ),
-            ),
+            _ => {
+                self.note_the_last_rows().await;
+                self.fail(
+                    P9,
+                    format!(
+                        "register {reg} is not WORKING {rounds} rounds after the link came back \
+                         and no cause for a person is named: {why}; the node {mode}"
+                    ),
+                )
+            }
         };
         let Some(row) = remedy(cause) else {
             self.no_remedy(reg, cause);
