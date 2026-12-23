@@ -721,7 +721,7 @@ async fn an_aborted_document_on_a_rechained_document_that_is_not_the_tip_is_flag
     let second = seed_off(&pool, shift, 10, OLA, Some(h(9)), h(10), false).await;
     rechain_row(&pool, &[(first, h(0xA9), h(9)), (second, h(0xAA), h(10))]).await;
     let aborted = seed_off(&pool, shift, 11, "ABORTED", Some(h(0xAA)), h(11), false).await;
-    assert_eq!(breaks(&pool).await, [], "signed onto the tip as printed");
+    assert_eq!(scan(&pool).await.unwrap(), vec![], "signed onto the tip");
     sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE document_id = ?")
         .bind(&h(0xA9)[..])
         .bind(DbDocumentId(aborted))
