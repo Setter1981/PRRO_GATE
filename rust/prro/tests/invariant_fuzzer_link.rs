@@ -258,6 +258,42 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
+/// Exploration, not kept.
+#[test]
+fn explore_dead_ends() {
+    use lane::person::{after_every_remedy, Press};
+    use lane::{Kind, Op};
+    let sale = Op::Doc {
+        reg: 0,
+        kind: Kind::Sale,
+    };
+    let rule = Op::Person {
+        reg: 0,
+        press: Press::Rule { truthful: true },
+    };
+    for n in 2..=6 {
+        let (said, trace) = after_every_remedy(&[
+            Op::LinkDown(lane::Down::Refused),
+            sale.clone(),
+            Op::ZReport { reg: 0 },
+            Op::DropAt { n, took: false },
+            Op::Ticks(4),
+            rule.clone(),
+        ]);
+        eprintln!("TRACE Z n={n}: {said:?}\nTRACE   {trace}");
+        let (said, trace) = after_every_remedy(&[
+            Op::ZReport { reg: 0 },
+            Op::RefuseAt { n: 2 },
+            Op::ShiftOpen { reg: 0 },
+            sale.clone(),
+            Op::DropAt { n, took: false },
+            Op::Ticks(4),
+            rule.clone(),
+        ]);
+        eprintln!("TRACE OPEN n={n}: {said:?}\nTRACE   {trace}");
+    }
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;

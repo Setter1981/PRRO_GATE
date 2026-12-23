@@ -1038,6 +1038,16 @@ impl Case {
     // ── the run ──────────────────────────────────────────────────────────────────
 
     pub async fn run(&mut self) {
+        self.steps().await;
+        self.p5_comes_back().await;
+        self.final_replays().await;
+        self.p2_final().await;
+        self.record_stats();
+        self.reads_record().await;
+    }
+
+    /// The case's steps, each judged.
+    async fn steps(&mut self) {
         let ops = self.ops.clone();
         for (i, op) in ops.iter().enumerate() {
             self.step = i;
@@ -1055,11 +1065,6 @@ impl Case {
             self.after_step(&gaps_before).await;
         }
         self.step = ops.len();
-        self.p5_comes_back().await;
-        self.final_replays().await;
-        self.p2_final().await;
-        self.record_stats();
-        self.reads_record().await;
     }
 
     async fn exec(&mut self, op: &Op, gaps_before: &[Gaps]) {

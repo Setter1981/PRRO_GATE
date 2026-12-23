@@ -220,6 +220,18 @@ fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             on(reg, press),
             Op::ShiftOpen { reg },
         ]),
+        1 => (0..regs, 2..=4usize, 1..=3usize, any::<bool>(), prop_oneof![
+                Just(Press::RetryDelivery),
+                Just(Press::CheckHeld),
+              ]).prop_map(move |(reg, n, at, took, press)| vec![
+            Op::LinkDown(Down::Refused),
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::DropAt { n, took: false },
+            Op::Ticks(4),
+            Op::LinkUp,
+            Op::Kill { n: at, took },
+            on(reg, press),
+        ]),
         3 => (0..regs, any::<bool>(), any::<bool>(), any::<bool>())
             .prop_map(move |(reg, sale, down, back)| {
                 let mut ops = vec![Op::LinkUp, Op::Ticks(3), on(reg, Press::GoOffline)];
@@ -357,9 +369,21 @@ fn differences(before: &Fingerprint, after: &Fingerprint) -> Vec<String> {
 }
 
 /// The product's one documented change under a refusal (see the module docs): the classic stop
-/// put back over the held document.
-fn stop_put_back(change: &str) -> bool {
-    change.starts_with("node_state[") && change.ends_with(": mode='OFFLINE' -> mode='STOP_MODE'")
+/// put back over the held document — taken out of `changes` with the row's `updated_at`, which
+/// that change writes too.
+fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
+    let put_back = |c: &String| {
+        c.starts_with("node_state[") && c.ends_with(": mode='OFFLINE' -> mode='STOP_MODE'")
+    };
+    if !changes.iter().any(put_back) {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .filter(|c| {
+            !put_back(c) && !(c.starts_with("node_state[") && c.contains("]: updated_at="))
+        })
+        .collect()
 }
 
 // ─── the remedies ─────────────────────────────────────────────────────────────────
@@ -648,6 +672,31 @@ impl Person {
         }
         self.kills_in_a_start = now;
     }
+}
+
+/// The directed reproductions' question: after `ops`, the link up for [`B`] rounds, then every
+/// remedy of the table pressed, then [`B`] rounds more — is register 0 WORKING? With its ledger.
+pub fn after_every_remedy(ops: &[Op]) -> (Result<(), String>, String) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut case = Case::new(1, ops, None).await;
+        case.steps().await;
+        case.lane.link.set(LinkState::Up);
+        case.rounds(B).await;
+        for row in REMEDIES {
+            for press in row.press {
+                if case.working(0).await.is_err() {
+                    case.person_presses(0, *press).await;
+                }
+            }
+        }
+        case.rounds(B).await;
+        let said = case.working(0).await;
+        (said, case.trace.join("\nTRACE   "))
+    })
 }
 
 impl Case {
@@ -1069,10 +1118,10 @@ impl Case {
         let stop_first = held
             && (action.name.starts_with("ruling ")
                 || matches!(action.name, "retry-delivery" | "check-held"));
-        let changes: Vec<String> = differences(before, after)
-            .into_iter()
-            .filter(|c| !(stop_first && stop_put_back(c)))
-            .collect();
+        let mut changes = differences(before, after);
+        if stop_first {
+            changes = without_the_stop_put_back(changes);
+        }
         if !changes.is_empty() {
             self.fail(
                 if read_only {
