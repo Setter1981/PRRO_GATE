@@ -87,9 +87,11 @@ pub enum Scenario {
     RestartOffline,
     /// Two offline documents, a drain that stops part-way (`[Ack, NotFound]`), then a restart.
     RestartMidDrain,
-    /// An online-opened shift whose offline session's BEGIN the tax service rejected at the drain
-    /// and the operator ruled `NotAcceptedOffline` on: the register `GOING_ONLINE`, the shift in
-    /// manual reconciliation — the state of the 2026-12-09 demo register.
+    /// An online-opened shift, closed offline, whose offline session's BEGIN the tax service
+    /// rejected at the drain and the operator ruled `NotAcceptedOffline` on: the shift's own Z is
+    /// cancelled with the documents behind the BEGIN, so the register does not return by itself —
+    /// `GOING_ONLINE`, the shift in manual reconciliation, the state of the 2026-12-09 demo
+    /// register. (Without the Z the ruling returns the shift; the core lanes draw that.)
     Ruled,
 }
 
@@ -128,6 +130,7 @@ impl Scenario {
                 Core(Op::OnlineSell(DpsScript::ack_path())),
                 GoOffline,
                 Core(Op::OfflineSell),
+                Core(Op::OfflineZReport),
                 Core(Op::GoOnline(DpsScript::send_then_reject())),
                 Core(Op::OperatorComplete(
                     OperatorResolutionKind::NotAcceptedOffline,
@@ -454,6 +457,7 @@ impl S3Model {
         model.session = Some(OfflineSessionState::Open);
         model.session_has_begin = false;
         model.session_has_end = false;
+        model.session_from_lnd = None;
         self.session_hex = Some(session_hex);
     }
 
@@ -798,7 +802,8 @@ fn z_reply(wr: WireResponse) -> Result<CheckAck, DpsError> {
 ///
 /// The release asks the tax service ONE `lastChk` (P9) before the Z touches the wire; it is
 /// answered with the peer's latest check — what `answer_last_chk_from_peer` answers at a start —
-/// queued ahead of the Z's own scripted `lastChk`s.
+/// and so is the question that settles a lost code-request answer, should the register be marked;
+/// the Z's own `lastChk`s after its send are scripted.
 pub async fn z_by(
     ctx: &mut FuzzCtx,
     s3: &mut S3Model,
@@ -831,16 +836,9 @@ pub async fn z_by_with_gate(
     } else {
         PLAIN_CASHIER
     };
-    let (dps, peer) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id())
+    let (dps, _peer) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id())
         .expect("ZBy: the register's tax service (the interpreter built none yet)");
-    match peer.latest_check() {
-        Some(lc) => dps.push_last(Ok(CheckAck {
-            id: lc.id,
-            id_sign: Vec::new(),
-            data_sign: lc.data_sign,
-        })),
-        None => dps.push_last(Err(DpsError::NotFound)),
-    }
+    dps.answer_last_chk_before_send_from_peer();
     for (i, wr) in script.0.iter().copied().enumerate() {
         if i == 0 {
             dps.push_send(z_reply(wr));
@@ -902,7 +900,7 @@ pub async fn z_by_with_gate(
         &CheckSignBlob(vec![0xAB, 0xCD]),
         &guard,
         &row,
-        budget_gate,
+        budget_gate.with_unsettled_codes(ctx.unsettled_codes()),
     )
     .await;
     drop(guard);

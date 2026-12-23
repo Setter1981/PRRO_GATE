@@ -130,15 +130,17 @@ pub async fn submit_authorized(
 ///   2. the port's live protocol binding must equal the reservation's bound one, all four
 ///      components ([`SubmitRefused::BindingMismatch`]).
 ///
-/// Returns the tax service's answer as is. Nothing here touches the ledger: the attempt was recorded
-/// when the permit was minted (`delivery_reservation::authorize_resend`), the caller closes it
-/// (`stage_send::resend_held`) and the resolver judges the answer (`held_resolution`).
+/// Returns the tax service's answer as is, with the transport-minted observation of the call (slice
+/// E2: the caller reads from it whether the request never left, as the first send's evidence is
+/// read). Nothing here touches the ledger: the attempt was recorded when the permit was minted
+/// (`delivery_reservation::authorize_resend`), the caller closes it (`stage_send::resend_held`) and
+/// the resolver judges the answer (`held_resolution`).
 pub(crate) async fn resubmit_held(
     channel: &dyn DpsChannel,
     port_binding: &DpsProtocolBinding,
     permit: ResendPermit,
     envelope: CheckEnvelope,
-) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
+) -> Result<(Result<CheckAck, DpsError>, RawSendObservation), SubmitRefused> {
     // 1. Same bytes as the first send — the full prost `gen::Check` hash, every wire field.
     if &envelope.wire_hash() != permit.envelope_hash() {
         return Err(SubmitRefused::EnvelopeRebind);
@@ -160,12 +162,36 @@ pub(crate) async fn resubmit_held(
     }
 
     // 3. The wire. The permit was moved in and dies here: it cannot reach the wire twice.
-    let (answer, _observation) = wire(channel, envelope).await;
-    Ok(answer)
+    Ok(wire(channel, envelope).await)
 }
 
-/// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern). Production
-/// code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
+/// Slice E2 — did a resend's request provably never leave? The first send's rule
+/// (`delivery_reservation::is_never_left_evidence`) over the evidence the first send would record
+/// for the same observation: the transport-minted reply mapped as [`submit_authorized`] maps it
+/// (`map_send_reply`), as `Started` evidence over the same binding and envelope hash, its evidence
+/// leaf's columns (`EvidenceDiscriminant::to_columns`, as `stage_send::run` reads them). Pure: the
+/// caller (`stage_send::resend_held`) records the answer on the resend's own trace row.
+pub(crate) fn resend_never_left(
+    observation: &RawSendObservation,
+    doc_type: DocType,
+    port_binding: &DpsProtocolBinding,
+    envelope_hash: [u8; 32],
+) -> bool {
+    let evidence = SubmissionEvidence::Started {
+        response: map_send_reply(observation.evidence(), doc_type),
+        binding: port_binding.clone(),
+        envelope_hash: EnvelopeHash(envelope_hash),
+    };
+    let cols = prro_domain::delivery::evidence::EvidenceDiscriminant::from_evidence(&evidence)
+        .to_columns();
+    crate::db::repositories::delivery_reservation::is_never_left_evidence(
+        Some(cols.kind),
+        cols.text.as_deref(),
+    )
+}
+
+/// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern): its answer.
+/// Production code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
 /// `tests/s7_p2_2_sole_seam.rs`).
 #[cfg(any(test, feature = "test-support"))]
 pub async fn resubmit_held_for_testing(
@@ -174,5 +200,7 @@ pub async fn resubmit_held_for_testing(
     permit: ResendPermit,
     envelope: CheckEnvelope,
 ) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
-    resubmit_held(channel, port_binding, permit, envelope).await
+    resubmit_held(channel, port_binding, permit, envelope)
+        .await
+        .map(|(answer, _observation)| answer)
 }

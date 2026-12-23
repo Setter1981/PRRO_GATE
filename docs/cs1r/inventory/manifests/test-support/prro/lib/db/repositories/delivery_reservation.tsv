@@ -1,0 +1,2 @@
+test-support	prro	prro	db::repositories::delivery_reservation::tests::each_authority_carries_its_own_limits	false
+test-support	prro	prro	db::repositories::delivery_reservation::tests::the_resting_hold_is_the_transient_hold_without_its_class	false

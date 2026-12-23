@@ -1089,8 +1089,37 @@ async fn a_superseded_document_at_the_head_of_the_tail_is_not_its_start() {
          chain_superseded_at = '2026-12-09T00:00:00Z'",
     )
     .await;
-    assert_eq!(delivered(app.db()).await, Some(second));
-    assert_ne!(delivered(app.db()).await, Some(request_hash));
+    // The request, not the superseded document's own hash: the tax service holds no superseded one.
+    assert_eq!(delivered(app.db()).await, Some(request_hash));
+    assert_ne!(delivered(app.db()).await, Some(second));
+}
+
+/// The same ledger as a "not accepted — deliver the rest" ruling on the first document leaves it
+/// until the tail is re-chained: a start finds the tax service's latest check — the code request —
+/// to be the delivered tip and does not block the register.
+#[tokio::test]
+async fn a_ruled_out_head_with_the_rest_kept_does_not_block_the_register() {
+    let (_dir, app, request) = code_request_then_offline_sales(2).await;
+    let ruled_out = sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION', \
+                chain_superseded_at = '2026-12-09T00:00:00Z' \
+         WHERE lnd = (SELECT MIN(lnd) FROM fiscal_documents WHERE state = 'OFFLINE_LOCAL_ACK')",
+    )
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(ruled_out, 1);
+
+    let guard = run_guard(&app, code_request_check(&request)).await;
+
+    assert!(
+        !matches!(guard, boot_phase::TipGuardOutcome::Blocked { .. }),
+        "{guard:?}"
+    );
+    assert_eq!(node_mode(app.db()).await, "OFFLINE");
+    assert_guard_ok(&app, "CHAIN_TIP_CONTENT").await;
+    assert_eq!(docs_in_state(app.db(), "OFFLINE_LOCAL_ACK").await, 2);
 }
 
 /// A cancelled document is not in the chain.

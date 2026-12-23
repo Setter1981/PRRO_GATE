@@ -537,6 +537,11 @@ pub struct TimeBudgetGate<'a> {
     /// the session (E11 / E11b — `inline::begin_signer`). `None`: the BEGIN is signed with
     /// the request's own key, as before. Only the production binding sets it.
     pub register_keys: Option<&'a crate::runtime::bindings::OperatorBindings>,
+    /// The App's marks of the registers whose lost code-request answer is worth asking the tax
+    /// service about before the next ONLINE document
+    /// (`offline_code_replenish::settle_before_document`). `None`: the step is off. The two
+    /// production callers of `inline::run` (the ingress binding, the automatic Z) set it.
+    pub unsettled_codes: Option<&'a crate::runtime::fn_gate::UnsettledCodesMarks>,
     /// The offline time limits config lifts (the emergency regime), for the once-per-crossing
     /// audit row (`offline_regime::record_crossings`). None lifted by default — a gate without
     /// a policy (`system_gate`) records nothing even though it enforces nothing. Only the
@@ -555,6 +560,7 @@ impl<'a> TimeBudgetGate<'a> {
             toggles,
             auto_entry: None,
             register_keys: None,
+            unsettled_codes: None,
             lifted: Default::default(),
             beside_closing: Default::default(),
         }
@@ -585,6 +591,16 @@ impl<'a> TimeBudgetGate<'a> {
         keys: &'a crate::runtime::bindings::OperatorBindings,
     ) -> Self {
         self.register_keys = Some(keys);
+        self
+    }
+
+    /// The same gate settling a lost code-request answer before an online document (see
+    /// `unsettled_codes`).
+    pub fn with_unsettled_codes(
+        mut self,
+        marks: &'a crate::runtime::fn_gate::UnsettledCodesMarks,
+    ) -> Self {
+        self.unsettled_codes = Some(marks);
         self
     }
 

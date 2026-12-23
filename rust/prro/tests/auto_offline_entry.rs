@@ -470,7 +470,8 @@ async fn an_outage_moves_the_register_offline_and_the_sale_is_issued_offline() {
     // Recorded as automatic — not as the operator's command.
     let entered = audit(rig.app.db(), "AUTO_GO_OFFLINE").await;
     assert_eq!(entered.len(), 1, "{entered:?}");
-    assert_eq!(entered[0].0, "CRITICAL");
+    // Routine recovery: nobody has to act.
+    assert_eq!(entered[0].0, "WARNING");
     assert!(
         entered[0].1.contains("could not be reached"),
         "{}",
@@ -526,6 +527,10 @@ async fn a_register_the_operator_took_offline_is_not_probed_either() {
     assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
     assert_eq!(rig.probe.calls(), probes);
     assert!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+    // A person's command keeps its severity.
+    let commanded = audit(rig.app.db(), "ADMIN_GO_OFFLINE").await;
+    assert_eq!(commanded.len(), 1, "{commanded:?}");
+    assert_eq!(commanded[0].0, "CRITICAL");
 }
 
 // ── not an outage ──────────────────────────────────────────────────────────

@@ -78,6 +78,11 @@ pub fn attention(code: &str) -> Option<&'static str> {
         }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
         "NODE_CRYPTO_DEGRADED" => "Не вдається підписувати документи — перевірте ключ касира.",
+        "DELIVERY_HELD_SELLING_OFFLINE" => {
+            "Зв'язку з ДПС немає посеред передачі офлайн-документів: каса продає офлайн, а один \
+             документ чекає, доки ДПС відповість. Щойно зв'язок повернеться, передача продовжиться \
+             сама; якщо ні — зверніться до підтримки."
+        }
         "SHIFT_REQUIRES_MANUAL_RECONCILIATION" => {
             "Зміна потребує ручного розбору: ДПС не прийняла частину офлайн-документів."
         }
@@ -93,7 +98,13 @@ pub fn attention(code: &str) -> Option<&'static str> {
         "NO_OFFLINE_CODES" => "Закінчилися офлайн-коди: без зв'язку з ДПС каса не зможе працювати.",
         "OFFLINE_MONTH_LIMIT_REACHED" => "Вичерпано місячний ліміт роботи офлайн (168 год).",
         "AUTO_REPLENISH_STOPPED" => {
-            "Автоматичний запит офлайн-кодів зупинено: остання спроба не отримала відповіді."
+            "Автоматичний запит офлайн-кодів зупинено: остання спроба перервалася або ДПС \
+             відповіла, що ланцюжок підписів розходиться. Запит відновиться сам, щойно ДПС \
+             прийме наступний документ каси."
+        }
+        "CODES_REQUEST_PENDING_CHECK" => {
+            "Відповідь ДПС на запит офлайн-кодів не надійшла — запит очікує перевірки: перед \
+             наступним запитом кодів служба запитає в ДПС її останній чек."
         }
         _ => return None,
     })
@@ -223,6 +234,15 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_ACK_REFUSED" => "офлайн-документ відхилено",
         "OFFLINE_DRAIN_DOC_ADVANCED" => "офлайн-документ передано в ДПС",
         "OFFLINE_DRAIN_COMPLETED" => "усі офлайн-документи передано в ДПС",
+        "OFFLINE_TAIL_RECHAINED" => {
+            "не передані в ДПС офлайн-документи прив'язано до останнього запису ДПС і підписано знову"
+        }
+        "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
+            "офлайн-документи не передано: їх треба підписати знову, а це зараз неможливо"
+        }
+        "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ" => {
+            "офлайн-документи поки не передано: ДПС не відповіла, який документ у неї останній"
+        }
         // Written by `kvt2_confirm` for online and offline documents alike: the journal says
         // which ([`document_event`]); without the document, the word true for both.
         "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила документ",
@@ -257,6 +277,23 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",
+        "RULED_OUT_Z_NUMBER_LEFT_AS_GAP" => {
+            "номер скасованого Z-звіту не повернуто: у нумерації Z-звітів буде пропуск"
+        }
+        // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
+        // offline drain stopped at, the shifts return to their states before the stop.
+        "DELIVERY_RESUMED_AFTER_STOP" => {
+            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
+        }
+        "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
+        "ACCEPTED_RULING_NOT_CONFIRMED" => {
+            "рішення «прийнято» не записано: податкова не підтверджує номер документа"
+        }
+        "OPERATOR_DELIVERY_RETRY" => "документ передано ще раз (рішення оператора)",
+        "DELIVERY_RETRY_ACCEPTED" => {
+            "податкова прийняла документ, переданий ще раз (або вже мала його)"
+        }
+        "DELIVERY_RETRY_REFUSED" => "документ ще раз не передано (відмова)",
         "OFFLINE_SESSION_OPENED" => "почалася робота офлайн",
         "OFFLINE_SESSION_DRAIN_STARTED" => "почалася передача офлайн-документів",
         "OFFLINE_SESSION_CLOSED" => "робота офлайн завершена",
@@ -273,6 +310,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "RETURN_ONLINE_PROBE_SUCCESS" => "зв'язок з ДПС відновлено",
         "RETURN_ONLINE_PROBE_FAILED" => "зв'язку з ДПС немає",
         "TIP_GUARD_OK" => "ланцюжок документів звірено з ДПС",
+        "TIP_GUARD_DEFERRED_OWN_REQUEST" => {
+            "останній запис у ДПС — наш запит кодів: офлайн-документи буде прив'язано до нього під час передачі"
+        }
         "TIP_GUARD_STALE_LEDGER" => {
             "касу заблоковано під час запуску: документи в ДПС не збігаються з документами шлюза"
         }
@@ -389,6 +429,23 @@ fn resale_details(payload: &str) -> Option<String> {
     Some(lines.join("; "))
 }
 
+/// Why the undelivered offline documents could not be signed again, by the `code` of the
+/// `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row, and what a person can do about it.
+pub fn rechain_refusal(code: &str) -> String {
+    match code {
+        "SIGNER_UNAVAILABLE" => "ключ касира, який їх підписав, не завантажено. Завантажте ключ — \
+                                 служба спробує ще раз сама."
+            .to_string(),
+        "INPUTS_DIFFER" => "дані каси змінено після того, як їх видано. Поверніть податковий \
+                            номер, під яким каса їх видала, — служба спробує ще раз сама."
+            .to_string(),
+        "CONCURRENT_CHANGE" | "SIGNING_FAILED" => {
+            "підписати не вдалося; служба спробує ще раз сама.".to_string()
+        }
+        other => format!("{other}. Зверніться до підтримки: документи збережено, їх не скасовано."),
+    }
+}
+
 /// The action that takes a register back after the tip guard's block (rehearsal 2, F7).
 pub const READOPT_ACTION: &str = "Прийняти касу заново";
 
@@ -452,9 +509,24 @@ mod tests {
             "NO_OFFLINE_CODES",
             "OFFLINE_MONTH_LIMIT_REACHED",
             "AUTO_REPLENISH_STOPPED",
+            "CODES_REQUEST_PENDING_CHECK",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }
+    }
+
+    /// Why the kept receipts wait: the reason a person can remove names what to do, one that passes
+    /// by itself says so, any other carries its code and sends to support.
+    #[test]
+    fn a_refused_rechain_says_what_to_do() {
+        assert!(rechain_refusal("SIGNER_UNAVAILABLE").contains("Завантажте ключ"));
+        assert!(rechain_refusal("INPUTS_DIFFER").contains("податковий номер"));
+        for retried in ["CONCURRENT_CHANGE", "SIGNING_FAILED"] {
+            let said = rechain_refusal(retried);
+            assert!(said.contains("спробує ще раз сама") && !said.contains("підтримки"));
+        }
+        let said = rechain_refusal("BYTES_HAVE_LEFT");
+        assert!(said.starts_with("BYTES_HAVE_LEFT") && said.contains("підтримки"));
     }
 
     /// F7 — the confirmation `kvt2_confirm` writes reads «…офлайн-документ» only for a document

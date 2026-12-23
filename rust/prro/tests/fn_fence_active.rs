@@ -208,10 +208,22 @@ fn fence_wired_into_writers_static_pin() {
     ] {
         let src = std::fs::read_to_string(format!("{}/{path}", env!("CARGO_MANIFEST_DIR")))
             .unwrap_or_else(|e| panic!("read {path}: {e}"));
+        // bd `PRRO_GATE-e69` step 3: the offline-issuance writers call the fence through its one
+        // exemption (`drain_interrupt::offline_issuance_fenced_tx`, which asks
+        // `fn_fence_active_tx` first — pinned below).
         assert!(
-            src.contains("fn_fence_active_tx"),
+            src.contains("fn_fence_active_tx") || src.contains("offline_issuance_fenced_tx"),
             "S7-2: {label} must call fn_fence_active_tx before its mutation (fail-closed fence) — \
              wiring missing in {path}"
         );
     }
+    let exemption = std::fs::read_to_string(format!(
+        "{}/src/services/offline_sync/drain_interrupt.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("read drain_interrupt.rs");
+    assert!(
+        exemption.contains("delivery_reservation::fn_fence_active_tx(tx, fiscal_number)"),
+        "the fence's one exemption asks the fence itself first"
+    );
 }

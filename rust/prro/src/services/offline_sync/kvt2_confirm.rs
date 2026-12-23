@@ -601,6 +601,52 @@ pub enum ConfirmDrainOutcome {
     ChainSeedMismatch { document_id: DocumentId },
 }
 
+/// The question [`confirm_drain_doc`] asks the tax service about a document, and its comparison:
+/// the FN's submitted documents with `lnd > doc_lnd` (the only legitimate supersession
+/// candidates, read for `SentReplay` / `Kvt1Reentry`; empty for `SentFresh`), then
+/// [`evaluate_lastchk`] — `lastChk` compared with `expected_server_fiscal_no`
+/// (`by_server_fiscal_no`) and classified by [`classify_check_result`]. Returns the outcome and
+/// the newest such `lnd`. One pool read before the wire; the wire call outside any transaction
+/// (invariant #1); no write.
+///
+/// Shared, so that one question is asked and one comparison made: by the drain's confirmation
+/// (inside [`confirm_drain_doc`]) and by the operator's `Accepted` ruling on a document the
+/// drain holds, checked before it is stored
+/// (`services::reconciliation::accepted_check`, bd `PRRO_GATE-frt` part 2).
+#[allow(clippy::too_many_arguments)] // the question's inputs, as confirm_drain_doc passes them
+pub(crate) async fn ask_lastchk_about(
+    pool: &SqlitePool,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    fiscal_number: &str,
+    doc_lnd: i64,
+    expected_server_fiscal_no: &str,
+    source: Kvt2ConfirmSource,
+    sent_replay_trace_attempt_no: Option<i64>,
+) -> Result<(Kvt2ConfirmOutcome, Option<i64>), BootError> {
+    let newer_submitted: Vec<(i64, String)> = match source {
+        Kvt2ConfirmSource::SentReplay | Kvt2ConfirmSource::Kvt1Reentry => {
+            fiscal_documents::submitted_above_lnd(pool, fiscal_number, doc_lnd)
+                .await
+                .map_err(BootError::Database)?
+        }
+        _ => Vec::new(),
+    };
+    let superseded_max_lnd: Option<i64> = newer_submitted.iter().map(|(lnd, _)| *lnd).max();
+    let newer_submitted_sfns: Vec<String> =
+        newer_submitted.into_iter().map(|(_, sfn)| sfn).collect();
+    let outcome = evaluate_lastchk(
+        dps,
+        fn_sign,
+        expected_server_fiscal_no,
+        source,
+        sent_replay_trace_attempt_no,
+        &newer_submitted_sfns,
+    )
+    .await;
+    Ok((outcome, superseded_max_lnd))
+}
+
 /// W12 high-level helper — orchestrates the full Sent-source W12
 /// confirmation chain per plan §410 (Commit 4 wiring scope).
 ///
@@ -736,26 +782,17 @@ pub(crate) async fn confirm_drain_doc(
     // fetch lets it reach the benign SupersededHold path.  M2-N4 tip-id-match
     // is preserved unchanged: a foreign/garbage tip (actual_id ∉ our newer
     // set) still yields StructuralDrift.
-    let newer_submitted: Vec<(i64, String)> = match source {
-        Kvt2ConfirmSource::SentReplay | Kvt2ConfirmSource::Kvt1Reentry => {
-            fiscal_documents::submitted_above_lnd(pool, &fiscal_number, doc.lnd)
-                .await
-                .map_err(BootError::Database)?
-        }
-        _ => Vec::new(),
-    };
-    let superseded_max_lnd: Option<i64> = newer_submitted.iter().map(|(lnd, _)| *lnd).max();
-    let newer_submitted_sfns: Vec<String> =
-        newer_submitted.into_iter().map(|(_, sfn)| sfn).collect();
-    let outcome = evaluate_lastchk(
+    let (outcome, superseded_max_lnd) = ask_lastchk_about(
+        pool,
         dps,
         fn_sign,
+        &fiscal_number,
+        doc.lnd,
         expected_server_fiscal_no,
         source,
         sent_replay_trace_attempt_no.map(i64::from),
-        &newer_submitted_sfns,
     )
-    .await;
+    .await?;
     // Capture wire-finish timestamp AFTER DPS call returns (only
     // meaningful for SentReplay context with allocated trace).
     let sent_replay_wire_finished = sent_replay_wire_started.as_ref().map(|_| iso8601_now());

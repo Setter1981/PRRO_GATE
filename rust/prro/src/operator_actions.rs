@@ -1,7 +1,7 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
-//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
+//! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
 //! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
 //!
@@ -84,6 +84,18 @@ pub enum ActionRequest {
         #[serde(default)]
         mac_seed: Option<String>,
     },
+    /// After the operator's ruling on the held document of an offline drain's stop:
+    /// the register's shifts back to their states before the stop
+    /// (`services::reconciliation::delivery_resume`).
+    ResumeDelivery {
+        fiscal_number: String,
+    },
+    /// «Передати ще раз»: an offline document the drain holds, or an online one held after a lost
+    /// answer, the tax service not holding it, sent once more — the same stored bytes
+    /// (`services::reconciliation::delivery_retry`).
+    RetryDelivery {
+        fiscal_number: String,
+    },
     GoOffline {
         fiscal_number: String,
         reason: String,
@@ -126,6 +138,8 @@ impl ActionRequest {
             Self::RecheckTip { .. } => "recheck-tip",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::ResumeDelivery { .. } => "resume-delivery",
+            Self::RetryDelivery { .. } => "retry-delivery",
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
@@ -140,6 +154,8 @@ impl ActionRequest {
             | Self::RecheckTip { fiscal_number }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::ResumeDelivery { fiscal_number }
+            | Self::RetryDelivery { fiscal_number }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
@@ -176,6 +192,12 @@ impl ActionRequest {
                     mac_seed.as_deref(),
                 )?,
             },
+            Self::ResumeDelivery { fiscal_number } => {
+                OperatorAction::ResumeDelivery { fiscal_number }
+            }
+            Self::RetryDelivery { fiscal_number } => {
+                OperatorAction::RetryDelivery { fiscal_number }
+            }
             Self::GoOffline {
                 fiscal_number,
                 reason,
@@ -269,6 +291,9 @@ pub fn build_operator_resolution(
         }
         "not-accepted" => Ok(OperatorResolution::NotAccepted),
         "not-accepted-offline" => Ok(OperatorResolution::NotAcceptedOffline),
+        "not-accepted-offline-deliver-rest" => {
+            Ok(OperatorResolution::NotAcceptedOfflineDeliverRest)
+        }
         "mac-reseed" => {
             let hex = mac_seed
                 .ok_or("--resolution mac-reseed requires --mac-seed (64 hex characters)")?;
@@ -277,7 +302,7 @@ pub fn build_operator_resolution(
         }
         other => Err(format!(
             "unknown --resolution {other:?} (expected: accepted | not-accepted | \
-             not-accepted-offline | mac-reseed)"
+             not-accepted-offline | not-accepted-offline-deliver-rest | mac-reseed)"
         )),
     }
 }
@@ -299,6 +324,12 @@ pub enum OperatorAction {
         fiscal_number: String,
         reservation_id: ReservationId,
         resolution: OperatorResolution,
+    },
+    ResumeDelivery {
+        fiscal_number: String,
+    },
+    RetryDelivery {
+        fiscal_number: String,
     },
     GoOffline {
         fiscal_number: String,
@@ -343,6 +374,8 @@ impl OperatorAction {
             Self::RecheckTip { .. } => "recheck-tip",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::ResumeDelivery { .. } => "resume-delivery",
+            Self::RetryDelivery { .. } => "retry-delivery",
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
@@ -357,6 +390,8 @@ impl OperatorAction {
             | Self::RecheckTip { fiscal_number }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::ResumeDelivery { fiscal_number }
+            | Self::RetryDelivery { fiscal_number }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
@@ -375,6 +410,12 @@ pub enum ActionOutcome {
     TipRechecked(RecheckTipOutcome),
     HeldChecked(CheckHeldOutcome),
     PendingResolved(ResolveOutcome),
+    /// `resume-delivery`: the register's shifts back to their states before the drain's stop.
+    DeliveryResumed(crate::services::reconciliation::delivery_resume::Resumed),
+    /// `retry-delivery`: the held document accepted with the tax service's id (sent once more, or
+    /// found already there), then delivery resumed (an offline one) or the document confirmed to
+    /// the end (an online one).
+    DeliveryRetried(crate::services::reconciliation::delivery_retry::Retried),
     WentOffline(GoOfflineOutcome),
     WentOnline(GoOnlineOutcome),
     CodesRequested(ReplenishOutcome),
@@ -513,6 +554,14 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 o.orphaned_shift_escalated,
                 o.document_state_after.as_deref().unwrap_or("-"),
             )]);
+            if o.kept_tail_count > 0 {
+                r.stdout.push(format!(
+                    "ADMIN_RESOLVE_OPERATOR_PENDING KEPT fiscal_number={} documents={} — the \
+                     offline documents behind it stay to be delivered; the service re-chains them \
+                     before it sends the first one",
+                    o.fiscal_number, o.kept_tail_count
+                ));
+            }
             if o.accepted_but_unconfirmed() {
                 r.stderr.push(
                     "prro admin resolve-operator-pending: the accepted document could \
@@ -521,6 +570,25 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                         .to_string(),
                 );
             }
+            // bd `PRRO_GATE-frt` — the ruling's post-step; the ruling itself stands (exit 0).
+            resume_lines(
+                &mut r,
+                "resolve-operator-pending",
+                o.delivery_resume.as_ref(),
+            );
+            r
+        }
+        ActionOutcome::DeliveryResumed(resumed) => ok(vec![resumed.report_line()]),
+        ActionOutcome::DeliveryRetried(retried) => {
+            let mut r = ok(vec![retried.report_line()]);
+            if retried.accepted_but_unconfirmed() {
+                r.stderr.push(
+                    "prro admin retry-delivery: the accepted document could not be confirmed \
+                     with the tax service now; the service confirms it once it runs"
+                        .to_string(),
+                );
+            }
+            resume_lines(&mut r, "retry-delivery", retried.delivery_resume.as_ref());
             r
         }
         ActionOutcome::WentOffline(o) => ok(vec![format!(
@@ -636,6 +704,29 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             report,
         }) => dry_run_report(fiscal_number, endpoint.as_deref(), report),
         ActionOutcome::DeregistrationChecked(checked) => deregistration_report(checked),
+    }
+}
+
+/// The lines of the resume that follows a ruling or an acceptance (bd `PRRO_GATE-frt`): its report
+/// line, or why delivery was not resumed — the ruling stands either way (exit 0).
+fn resume_lines(
+    r: &mut ActionReport,
+    command: &str,
+    resume: Option<&crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
+) {
+    use crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome;
+    match resume {
+        None => {}
+        Some(DeliveryResumeOutcome::Resumed(resumed)) => r.stdout.push(resumed.report_line()),
+        Some(DeliveryResumeOutcome::Refused(refusal)) => r.stderr.push(format!(
+            "prro admin {command}: delivery not resumed ({}): {}",
+            refusal.code(),
+            refusal.message()
+        )),
+        Some(DeliveryResumeOutcome::Failed(why)) => r.stderr.push(format!(
+            "prro admin {command}: delivery not resumed ({why}) — the ruling stands; run prro \
+             admin resume-delivery"
+        )),
     }
 }
 
@@ -964,9 +1055,23 @@ impl ActionRunner {
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
                 let _lease = self.lease(fiscal_number).await?;
-                admin::recheck_tip_by(pool, fiscal_number, binding.dps.as_ref(), &fn_sign, actor)
-                    .await
-                    .map(ActionOutcome::TipRechecked)
+                let rechecked = admin::recheck_tip_by(
+                    pool,
+                    fiscal_number,
+                    binding.dps.as_ref(),
+                    &fn_sign,
+                    actor,
+                )
+                .await;
+                // The recheck settles a lost code-request answer with its own `lastChk` (it holds
+                // the pool, not the App): the register's mark follows the ledger here.
+                crate::services::offline_sync::offline_code_replenish::mark_from_the_ledger(
+                    pool,
+                    self.app.unsettled_codes(),
+                    fiscal_number,
+                )
+                .await;
+                rechecked.map(ActionOutcome::TipRechecked)
             }
             OperatorAction::AdoptRegister {
                 fiscal_number,
@@ -1029,7 +1134,19 @@ impl ActionRunner {
                 resolution,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
+                restore_stop_for_operator(pool, fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+                // bd `PRRO_GATE-frt` part 2 — an `Accepted` ruling on the held document of an
+                // offline drain's stop is checked with the tax service BEFORE it is stored, under
+                // the lease, outside any write transaction; a number it does not confirm is
+                // refused here and nothing is written but its Warning row.
+                if let OperatorResolution::Accepted {
+                    fiscal_number: typed,
+                } = resolution
+                {
+                    self.check_accepted(fiscal_number, *reservation_id, typed, actor)
+                        .await?;
+                }
                 let mut outcome = admin::resolve_operator_pending_by(
                     pool,
                     fiscal_number,
@@ -1044,10 +1161,50 @@ impl ActionRunner {
                 // now the document stays `SENT`, `document_state_after` stays `None`, and the
                 // service's convergence tick picks it up.
                 if accepted {
-                    self.converge_accepted(fiscal_number, *reservation_id, &mut outcome)
+                    outcome.document_state_after = self
+                        .converge_accepted(
+                            "resolve-operator-pending",
+                            fiscal_number,
+                            *reservation_id,
+                        )
                         .await;
                 }
                 Ok(ActionOutcome::PendingResolved(outcome))
+            }
+            OperatorAction::ResumeDelivery { fiscal_number } => {
+                let _lease = self.lease(fiscal_number).await?;
+                admin::resume_delivery_by(pool, fiscal_number, actor, self.clock.as_ref())
+                    .await
+                    .map(ActionOutcome::DeliveryResumed)
+            }
+            OperatorAction::RetryDelivery { fiscal_number } => {
+                // bd `PRRO_GATE-frt` part 3 — «Передати ще раз», with the register's own key and
+                // address; its `lastChk` and its re-send run under the lease, outside every write
+                // transaction (invariant #1).
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let _lease = self.lease(fiscal_number).await?;
+                restore_stop_for_operator(pool, fiscal_number).await?;
+                let mut retried = admin::retry_delivery_by(
+                    pool,
+                    binding.dps.as_ref(),
+                    &fn_sign,
+                    fiscal_number,
+                    actor,
+                    self.clock.as_ref(),
+                )
+                .await?;
+                // An online document: what the automatic resolver does after its own acceptance —
+                // on to `ACK` under the lease, before the register trades again. The acceptance is
+                // committed either way (as for a ruling, above).
+                if retried.online {
+                    retried.document_state_after = self
+                        .converge_accepted("retry-delivery", fiscal_number, retried.reservation_id)
+                        .await;
+                }
+                Ok(ActionOutcome::DeliveryRetried(retried))
             }
             OperatorAction::RequestOfflineCodes {
                 fiscal_number,
@@ -1117,26 +1274,92 @@ impl ActionRunner {
         }
     }
 
-    async fn converge_accepted(
+    /// The check of an `Accepted` ruling (`services::reconciliation::accepted_check`): for the
+    /// held document of an offline drain's stop, ask the tax service the drain replay's question
+    /// with the register's own key and address; `Ok(())` — confirmed, or not a drain-held
+    /// document (nothing asked). The caller holds the register's lease; no write transaction is
+    /// open.
+    async fn check_accepted(
         &self,
         fiscal_number: &str,
         reservation_id: ReservationId,
-        outcome: &mut ResolveOutcome,
-    ) {
+        typed: &str,
+        actor: Option<&str>,
+    ) -> Result<(), AdminError> {
+        use crate::services::reconciliation::accepted_check::{self, Verdict};
+        let pool = self.app.db();
+        let infra = |what: &str, e: &dyn std::fmt::Display| {
+            AdminError::Infrastructure(format!("accepted-ruling check: {what}: {e}"))
+        };
+        let Some(held) = accepted_check::drain_held(pool, fiscal_number, reservation_id)
+            .await
+            .map_err(|e| infra("read the held document", &e))?
+        else {
+            return Ok(());
+        };
+        let (registry, fn_sign) = self.register(fiscal_number).await?;
+        let binding = registry
+            .get(fiscal_number)
+            .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+        let verdict = accepted_check::ask(
+            pool,
+            binding.dps.as_ref(),
+            &fn_sign,
+            fiscal_number,
+            &held,
+            typed,
+        )
+        .await
+        .map_err(|e| infra("ask the tax service", &format!("{e:?}")))?;
+        match verdict {
+            Verdict::Confirmed => Ok(()),
+            Verdict::NotConfirmed { shown } => {
+                accepted_check::record_not_confirmed(
+                    pool,
+                    fiscal_number,
+                    reservation_id,
+                    &held,
+                    typed,
+                    shown.as_deref(),
+                    actor,
+                )
+                .await
+                .map_err(|e| infra("record the refusal", &e))?;
+                Err(AdminError::AcceptedNotConfirmed {
+                    fiscal_number: fiscal_number.to_string(),
+                    typed: typed.to_string(),
+                    tax_service_last: shown,
+                })
+            }
+            Verdict::Unavailable { reason } => Err(AdminError::AcceptedCheckUnavailable {
+                fiscal_number: fiscal_number.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    /// After `command` accepted the held document of `reservation_id`: the convergence the automatic
+    /// resolver runs, with the register's own key and address, under the caller's lease. The
+    /// document's state afterwards; `None` — it could not be run (logged; the service's convergence
+    /// tick picks the document up).
+    async fn converge_accepted(
+        &self,
+        command: &'static str,
+        fiscal_number: &str,
+        reservation_id: ReservationId,
+    ) -> Option<String> {
         let (registry, fn_sign) = match self.register(fiscal_number).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
                     fiscal_number,
                     error = %e,
-                    "resolve-operator-pending: register not reachable for convergence after Accepted"
+                    "{command}: register not reachable for convergence after Accepted"
                 );
-                return;
+                return None;
             }
         };
-        let Some(binding) = registry.get(fiscal_number) else {
-            return;
-        };
+        let binding = registry.get(fiscal_number)?;
         let view = crate::services::reconciliation::RuntimeView {
             dps: binding.dps.as_ref(),
             signing_ctx: &binding.sign_ctx,
@@ -1150,12 +1373,15 @@ impl ActionRunner {
         )
         .await
         {
-            Ok(state) => outcome.document_state_after = Some(state),
-            Err(e) => tracing::warn!(
-                fiscal_number,
-                error = %e,
-                "resolve-operator-pending: convergence after Accepted failed"
-            ),
+            Ok(state) => Some(state),
+            Err(e) => {
+                tracing::warn!(
+                    fiscal_number,
+                    error = %e,
+                    "{command}: convergence after Accepted failed"
+                );
+                None
+            }
         }
     }
 
@@ -1313,6 +1539,21 @@ async fn register_known(pool: &SqlitePool, fiscal_number: &str) -> Result<bool, 
     .fetch_one(pool)
     .await
     .map_err(|e| AdminError::Infrastructure(format!("look up the register: {e}")))
+}
+
+/// bd `PRRO_GATE-e69` step 3 — the operator's paths that need `STOP_MODE` («Передати ще раз»'s
+/// T2, the rulings' completion) begin with the classic stop when the register sells offline over
+/// a resting drain hold (`drain_interrupt::restore_stop`, under the caller's lease), then run
+/// unchanged. A refused or unanswered action leaves the classic stop; the resolver's next pass
+/// interrupts again if the tax service cannot be asked.
+async fn restore_stop_for_operator(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<(), AdminError> {
+    crate::services::offline_sync::drain_interrupt::restore_stop(pool, fiscal_number, "operator")
+        .await
+        .map(|_| ())
+        .map_err(|e| AdminError::Infrastructure(format!("restore the stop: {e:#}")))
 }
 
 // ───────────────────────────── the command line ─────────────────────────────

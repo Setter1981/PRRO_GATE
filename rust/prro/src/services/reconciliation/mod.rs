@@ -21,10 +21,22 @@
 //! wire ctx-needy dispatch arms (PREPARED / SIGNED / SENT /
 //! ERROR_RETRYABLE) without re-touching the dispatch tree shape.
 
+/// An `Accepted` ruling on a document the offline drain holds is checked with the tax service
+/// before it is stored — the drain replay's own question (bd `PRRO_GATE-frt` part 2).
+pub mod accepted_check;
 /// Adopt a register from the tax service: continue the chain of a register that never issued
 /// a document here from the tax service's latest document (`prro admin adopt-register`).
 pub mod adopt;
 pub mod boot_phase;
+/// "Resume delivery" after the operator's ruling on the held document of an offline drain's
+/// stop: the register's shifts back to their states before the stop, one transaction
+/// (`prro admin resume-delivery`, the maintenance page, and the ruling's own post-step).
+pub mod delivery_resume;
+/// «Передати ще раз» — the operator's action that sends an offline document the drain holds, or an
+/// online one held after a lost answer, once more, the same stored bytes through the resend door,
+/// after `lastChk` showed its predecessor
+/// (`prro admin retry-delivery`, the maintenance page; bd `PRRO_GATE-frt` part 3).
+pub mod delivery_retry;
 /// May this register be taken off the tax service's books? — READ-ONLY
 /// (`prro admin check-before-deregistration`): nothing written, nothing sent but two questions.
 pub mod deregistration_check;
