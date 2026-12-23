@@ -6,7 +6,7 @@
 //! * No register and no listener at the start; a register added on the page is served — a status
 //!   request and documents — without a restart, and after one, from the table.
 //! * Nobody is asked about a port: the next free one is taken, a busy one passed over, and the
-//!   socket that proved it free IS the listener (the watch loop never ticks in that test).
+//!   socket that proved it free IS the listener (that test runs without the watch loop).
 //! * None free: the register is added all the same, and the page says what the system said.
 //! * A typed port that is busy: refused, nothing saved.
 //! * A saved port busy at the start: the register is up, its listener is not; said on the page
@@ -62,9 +62,9 @@ const CASHIER: &str = "3000000001";
 const TEST_GATEWAY: &str = "http://127.0.0.1:1";
 const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer");
 /// The watch loop looks every few moments …
-const OFTEN: Duration = Duration::from_millis(40);
-/// … or not at all while the test runs: what works then works without it.
-const NEVER: Duration = Duration::from_secs(3600);
+const OFTEN: Option<Duration> = Some(Duration::from_millis(40));
+/// … or there is no watch loop: what works then works without it.
+const NEVER: Option<Duration> = None;
 
 // ─── the tax service: accepts everything; a send can be held ───────────────
 
@@ -287,7 +287,13 @@ impl Stand {
     fn new(listeners: &[(&str, u16)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let admin = free_port();
-        let path = |name: &str| dir.path().join(name).display().to_string().replace('\\', "/");
+        let path = |name: &str| {
+            dir.path()
+                .join(name)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        };
         let mut text = format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
              secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:{admin}\"\n",
@@ -317,7 +323,7 @@ impl Stand {
     /// the serving process, when the test keeps them across rounds.
     async fn serving<T, Fut: Future<Output = T>>(
         &self,
-        every: Duration,
+        watch: Option<Duration>,
         fronts: Option<&Arc<ListenerFronts>>,
         client: impl FnOnce(Running) -> Fut,
     ) -> T {
@@ -340,7 +346,7 @@ impl Stand {
                 .unwrap()
                 .with_main_endpoint(TEST_GATEWAY);
         let (publisher, live) = registry_channel(Arc::new(first));
-        let reloader = Reloader {
+        let reloader = watch.map(|every| Reloader {
             endpoint: TEST_GATEWAY.into(),
             dps,
             test_route: None,
@@ -348,17 +354,23 @@ impl Stand {
             known_at_start,
             every,
             built_from: Some(built_from),
-        };
+        });
         let running = Running {
             app: app.clone(),
             live: live.clone(),
             admin: self.admin,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let service =
-            prro::runtime::supervisor::run_with_reload(app, live, publisher, reloader, async {
+        let service = async move {
+            use prro::runtime::supervisor::{run_with_registry_handle, run_with_reload};
+            let stopped = async {
                 let _ = stopped.await;
-            });
+            };
+            match reloader {
+                Some(reloader) => run_with_reload(app, live, publisher, reloader, stopped).await,
+                None => run_with_registry_handle(app, live, stopped).await,
+            }
+        };
         let client = client(running);
         let run = async {
             tokio::pin!(service);
@@ -560,7 +572,7 @@ async fn a_register_added_on_the_page_is_served_at_once_and_after_a_restart() {
         .await;
     assert!(!accepts(port).await, "a stopped gateway serves nothing");
 
-    // The next start: the listener is the start's own work — the watch loop never looks.
+    // The next start: the listener is the start's own work — there is no watch loop.
     stand
         .serving(NEVER, None, |g| async move {
             g.served_at(port).await;
@@ -594,7 +606,7 @@ async fn without_a_port_the_next_free_one_is_taken_past_a_busy_one_and_its_socke
                 "{}",
                 added.body
             );
-            // The watch loop never looks here: only the reserved socket itself can answer.
+            // No watch loop here: only the reserved socket itself can answer.
             let answer = status(*port, FN).await.expect("the listener accepts");
             assert!(answer.body.contains(FN_NOT_PROVISIONED), "{}", answer.body);
         })
@@ -677,7 +689,8 @@ async fn a_saved_port_busy_at_the_start_leaves_the_register_up_and_another_port_
             assert!(g.live.current().get(FN).is_some(), "the register is up");
             for path in [format!("/kasa/{FN}"), format!("/kasa/{FN}/nalashtuvannia")] {
                 let shown = page.get(&path).await.body;
-                for part in ["Слухач каси не приймає запитів", "Address already in use"] {
+                for part in ["Слухач каси не приймає запитів", "Address already in use"]
+                {
                     assert!(shown.contains(part), "{path} {part}: {shown}");
                 }
             }
