@@ -44,7 +44,7 @@ A summary looks like this:
 ```
 prro-webcheck-mirror run --gateway http://127.0.0.1:8080 ^
     --state mirror.state.json --journal mirror.journal.jsonl ^
-    --fn-map 4001252340=4001601370 --cashier-map 3098304973=3685909053 ^
+    --fn-map 4000000011=4000000012 --cashier-map 3123456789=3987654321 ^
     --follow  "%ProgramData%\PrroWebCheckTee\spool"
 ```
 
@@ -90,7 +90,7 @@ answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the 
 
 ```
 prro-webcheck-mirror reconcile --gateway http://127.0.0.1:18080 --journal mirror.journal.jsonl ^
-    [--date 2026-12-17 | --last] 4001252340=4001601370 "%ProgramData%\PrroWebCheckTee\spool"
+    [--date 2026-12-17 | --last] 4000000011=4000000012 "%ProgramData%\PrroWebCheckTee\spool"
 ```
 
 `run` answers "did the gateway accept each call"; `reconcile` answers what the decision rests
@@ -256,7 +256,7 @@ administrator's command prompt:
 prro-webcheck-mirror service install --name PrroWebCheckMirror ^
     -- --gateway http://127.0.0.1:18080 ^
     --state "C:\PRRO Rig\mirror.state.json" --journal "C:\PRRO Rig\mirror.journal.jsonl" ^
-    --fn-map 4001252340=4001601370 --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions" ^
+    --fn-map 4000000011=4000000012 --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions" ^
     "%ProgramData%\PrroWebCheckTee\spool"
 sc start PrroWebCheckMirror
 ```
