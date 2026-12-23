@@ -19,15 +19,27 @@
 //! no back-off). The design's list of a round's loops does not name the convergence; it is in the
 //! round because production runs it, and without it an online document left `SENT` by a lost
 //! `lastChk` after its acceptance never reaches `ACK` (seen: P5 red on a resting `SELL:SENT`). The
-//! automatic codes request is off; the automatic Z is not in the round.
+//! automatic Z is not in the round.
+//!
+//! **The automatic request for offline codes** is off in a gateway whose registers start with
+//! [`CODES`] codes ([`Pool::Plenty`]) and on in the others ([`Pool::Few`], [`Pool::Empty`]), by the
+//! config file as in production. It rides on the probe loop there
+//! (`supervisor::spawn_probe_loop`: after the probe's pass, when its own schedule is due,
+//! `auto_replenish_all` over the registers), and so in the round: after the probe's pass, on the
+//! same `auto_replenish::Schedule` and `Memory` (the process's; a start begins them anew), with the
+//! config's settings, `auto_replenish::tick_for_register` — the function `auto_replenish_all` calls
+//! for each register — for each register. Not `auto_replenish_all` itself: it reads the wall clock
+//! inside, and the five minutes a register rests after a lost answer would never pass here.
 //!
 //! The 60 s reach every clock those schedules are judged on: the write path's injected clock (the
 //! time budgets), the drain's back-off (`App::advance_drain_backoff_for_testing`: its next eligible
 //! moment 60 s earlier — what `App::drain_due` and the scheduled drain read), the held loop's clock
 //! (`HeldProbeLoopForTesting::advance`, the lane's one `test-support` seam in `runtime/
 //! supervisor.rs`: `held_probe_tick` takes its clock as a parameter, production passes
-//! `tokio::time::Instant::now`) — and SQLite's, on which the resend gap is judged (every
-//! `transport_trace` row's start moves 60 s into the past). Nothing else moves the clock.
+//! `tokio::time::Instant::now`), the codes loop's (`tick_for_register` takes it as a parameter) — and
+//! SQLite's, on which the resend gap and the age of a lost codes answer are judged (every
+//! `transport_trace` row's start and every `OFFLINE_CODES_REQUEST_AMBIGUOUS` row's time move 60 s
+//! into the past). Nothing else moves the clock.
 //!
 //! **A kill** ([`Lane::run`]): the link's kill mark makes the n-th wire call panic with
 //! [`Killed`]; every step runs under `catch_unwind`; a step that died drops the whole gateway (the
@@ -71,6 +83,7 @@ use prro::runtime::key_loader::build_fn_sign;
 use prro::runtime::supervisor::{
     drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
 };
+use prro::services::offline_sync::auto_replenish;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::time_budget::{Clock, FixedClock};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -82,8 +95,39 @@ use super::link::{Killed, LinkChannel, LinkReach};
 /// One round of the supervisor's loops is this much of every clock (see the module docs).
 pub const ROUND_SECS: u64 = 60;
 
-/// Offline codes per register (the automatic codes request is off).
+/// Offline codes per register under [`Pool::Plenty`] (the automatic codes request is off).
 pub const CODES: usize = 300;
+
+/// Offline codes per register under [`Pool::Few`].
+pub const FEW_CODES: usize = 6;
+
+/// A register of a small pool asks for codes when this many are left, or fewer (a one-receipt
+/// outage leaves exactly so many of [`FEW_CODES`]).
+pub const ASK_AT: i64 = 4;
+
+/// ... and asks for so many.
+pub const ASK_FOR: i64 = 6;
+
+/// What the registers' offline codes begin with, and whether the service asks for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    /// [`CODES`]; the automatic request off.
+    Plenty,
+    /// [`FEW_CODES`]; the automatic request on.
+    Few,
+    /// None; the automatic request on.
+    Empty,
+}
+
+impl Pool {
+    fn codes(self) -> usize {
+        match self {
+            Pool::Plenty => CODES,
+            Pool::Few => FEW_CODES,
+            Pool::Empty => 0,
+        }
+    }
+}
 
 /// Invented register numbers (up to three).
 pub const FNS: [&str; 3] = ["4000006601", "4000006602", "4000006603"];
@@ -145,6 +189,26 @@ pub struct Gw {
     pub registry: Arc<BindingsRegistry>,
     /// The held-probe loop's state (its back-off, its stopped windows): the process's.
     held: tokio::sync::Mutex<HeldProbeLoopForTesting>,
+    /// The state the probe loop keeps for the automatic request for offline codes: the process's.
+    codes: tokio::sync::Mutex<CodesLoop>,
+}
+
+/// See [`Gw::codes`] and the module docs.
+struct CodesLoop {
+    due: auto_replenish::Schedule,
+    memory: auto_replenish::Memory,
+    /// How far this process's rounds have moved the loop's clock.
+    ahead: Duration,
+}
+
+impl CodesLoop {
+    fn starting() -> Self {
+        CodesLoop {
+            due: auto_replenish::Schedule::starting(std::time::Instant::now()),
+            memory: auto_replenish::Memory::default(),
+            ahead: Duration::ZERO,
+        }
+    }
 }
 
 /// What the POS was answered.
@@ -264,6 +328,11 @@ impl Lane {
     /// A gateway with `registers` registers (1..=3), each ONLINE with its shift closed, offline
     /// work enabled, [`CODES`] offline codes seeded; the link up.
     pub async fn new(registers: usize) -> Lane {
+        Lane::with_pool(registers, Pool::Plenty).await
+    }
+
+    /// [`Lane::new`] with the registers' offline codes as `pool` says.
+    pub async fn with_pool(registers: usize, pool: Pool) -> Lane {
         quiet_kills();
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir
@@ -278,7 +347,10 @@ impl Lane {
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
              secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
              listen = \"127.0.0.1:8447\"\n\n[offline]\nauto_enter_probe_attempts = 1\n\
-             auto_enter_probe_timeout_ms = 100\n"
+             auto_enter_probe_timeout_ms = 100\nauto_replenish_codes = {}\n\
+             auto_replenish_min_free = {ASK_AT}\nauto_replenish_batch = {ASK_FOR}\n\
+             auto_replenish_check_interval_seconds = {ROUND_SECS}\n",
+            pool != Pool::Plenty
         );
         std::fs::write(dir.path().join("prro.toml"), &toml_text).unwrap();
         let cfg = AppConfig::from_toml(&toml_text).unwrap();
@@ -291,14 +363,18 @@ impl Lane {
             })
             .collect();
         let app = App::boot(cfg.clone()).await.expect("the first start");
+        let mut given = Vec::new();
         for register in &registers {
-            seed_register(&app, register).await;
+            given.push(seed_register(&app, register, pool).await);
         }
         let pairs: Vec<(String, String)> = registers
             .iter()
             .map(|r| (r.fn_id.clone(), r.cashier.clone()))
             .collect();
         let link = LinkChannel::new(app.db(), &pairs);
+        for (register, codes) in registers.iter().zip(&given) {
+            link.begins_with_codes(&register.fn_id, codes);
+        }
         let mut lane = Lane {
             dir,
             cfg,
@@ -380,6 +456,7 @@ impl Lane {
                         wp,
                         registry,
                         held: tokio::sync::Mutex::new(held),
+                        codes: tokio::sync::Mutex::new(CodesLoop::starting()),
                     });
                     return;
                 }
@@ -541,9 +618,18 @@ impl Lane {
         .execute(gw.app.db())
         .await
         .expect("the trace's clock moves");
+        sqlx::query(
+            "UPDATE audit_log SET created_at = datetime(created_at, ?) \
+             WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS'",
+        )
+        .bind(format!("-{ROUND_SECS} seconds"))
+        .execute(gw.app.db())
+        .await
+        .expect("the lost codes answer's clock moves");
         self.link.set_phase("probe");
         probe_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.close_reads().await;
+        self.codes_pass(gw, fns, step).await;
         self.link.set_phase("drain");
         drain_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.close_reads().await;
@@ -570,6 +656,41 @@ impl Lane {
             self.link.close_reads().await;
         }
         self.link.set_phase("idle");
+    }
+
+    /// The automatic request for offline codes, as the probe loop makes it after its own pass (see
+    /// the module docs).
+    async fn codes_pass(&self, gw: &Gw, fns: &[String], step: Duration) {
+        let settings = gw.app.config().offline.auto_replenish();
+        if !settings.enabled {
+            return;
+        }
+        let mut codes = gw.codes.lock().await;
+        codes.ahead += step;
+        let now = std::time::Instant::now() + codes.ahead;
+        if !codes.due.is_due(now) {
+            return;
+        }
+        self.link.set_phase("codes");
+        let reach = LinkReach(self.link.clone());
+        for fn_id in fns {
+            let Some(b) = gw.registry.get(fn_id) else {
+                continue;
+            };
+            auto_replenish::tick_for_register(
+                &gw.app,
+                b.dps.as_ref(),
+                &b.sign_ctx,
+                Some(&reach),
+                &settings,
+                fn_id,
+                &mut codes.memory,
+                now,
+            )
+            .await;
+            self.link.close_reads().await;
+        }
+        codes.due.passed(now, settings.check_every);
     }
 }
 
@@ -646,8 +767,8 @@ async fn boot_reconciliation(app: &App, registry: &BindingsRegistry) -> Result<(
 }
 
 /// The fixture of one register: its config (offline enabled, test mode), its one cashier, the
-/// defaults, its node row (ONLINE, the shift closed) and [`CODES`] offline codes.
-async fn seed_register(app: &App, register: &Register) {
+/// defaults, its node row (ONLINE, the shift closed) and its offline codes (`pool`), which it gives.
+async fn seed_register(app: &App, register: &Register, pool: Pool) -> Vec<String> {
     let fn_id = register.fn_id.as_str();
     fn_cfg::insert(
         app.db(),
@@ -712,10 +833,15 @@ async fn seed_register(app: &App, register: &Register) {
     })
     .await
     .expect("the register's cash mode CARRY");
-    let codes: Vec<String> = (0..CODES).map(|i| format!("LINK-{fn_id}-{i}")).collect();
-    prro::admin::seed_dps_offline_codes(app.db(), fn_id, &codes)
-        .await
-        .expect("seed offline codes");
+    let codes: Vec<String> = (0..pool.codes())
+        .map(|i| format!("LINK-{fn_id}-{i}"))
+        .collect();
+    if !codes.is_empty() {
+        prro::admin::seed_dps_offline_codes(app.db(), fn_id, &codes)
+            .await
+            .expect("seed offline codes");
+    }
+    codes
 }
 
 // ─── reading the ledger ─────────────────────────────────────────────────────────

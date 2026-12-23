@@ -783,6 +783,155 @@ async fn plumbing_a_kill_inside_a_round_starts_the_gateway_again() {
     );
 }
 
+/// The audit rows that tell what became of a codes request, oldest first.
+async fn codes_story(lane: &Lane) -> String {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT severity || ' ' || event_type || ' ' || COALESCE(event_payload_json, '') \
+         FROM audit_log WHERE event_type LIKE '%REPLENISH%' OR event_type LIKE '%CODES%' \
+            OR event_type LIKE 'TIP_GUARD%' OR event_type LIKE '%RECHAIN%' \
+            OR severity = 'CRITICAL' ORDER BY audit_id",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    rows.join("\nTRACE   ")
+}
+
+/// A shift opened online and a one-sale outage delivered: the pool is short, the service asks for
+/// codes in the round that finishes the delivery or in one after it, and `fault` meets the request.
+/// Gives the rounds it took.
+async fn a_codes_request_under(lane: &mut Lane, fault: Option<link::CodesFault>) -> usize {
+    open_online(lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(lane, "outage-1").await;
+    lane.link.set(LinkState::Up);
+    if let Some(fault) = fault {
+        lane.link.on_codes(fault);
+    }
+    for round in 1..=8 {
+        // A kill mark is for one step only.
+        if let Some(fault @ link::CodesFault::Kill { .. }) = fault {
+            lane.link.on_codes(fault);
+        }
+        lane.ticks(1).await;
+        if lane.link.served(CallKind::Codes) > 0 {
+            return round;
+        }
+    }
+    panic!(
+        "no codes request in eight rounds\nTRACE   {}",
+        codes_story(lane).await
+    );
+}
+
+/// The register's codes: `(in its table, of them unused)`.
+async fn codes_of(lane: &Lane, fn_id: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE consumed_at IS NULL) FROM offline_codes \
+         WHERE fiscal_number = ?",
+    )
+    .bind(fn_id)
+    .fetch_one(lane.db())
+    .await
+    .unwrap()
+}
+
+/// The automatic request for offline codes in the round, answered by the server from its own
+/// state: fresh codes, as many as asked for, the server's tip moved, the next sale chained on it.
+#[tokio::test]
+async fn plumbing_the_loop_asks_for_codes_and_the_server_gives_fresh_ones() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    a_codes_request_under(&mut lane, None).await;
+    let calls = lane.link.take_codes_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].given, gateway::ASK_FOR as usize, "{calls:?}");
+    assert_eq!(calls[0].shift_state, "OPENED", "{calls:?}");
+    let given = lane.link.codes_arrived(&fn_id);
+    assert_eq!(given, lane.link.peer(&fn_id).issued_codes());
+    let distinct: std::collections::HashSet<&String> = given.iter().collect();
+    assert_eq!(distinct.len(), given.len(), "{given:?}");
+    let (rows, _) = codes_of(&lane, &fn_id).await;
+    assert_eq!(rows as usize, given.len(), "{}", codes_story(&lane).await);
+    let a = sale_done(&mut lane, "after").await;
+    assert_eq!(a.code, "ACK", "{a:?}");
+    clean(&lane, "after the codes").await;
+}
+
+/// The answer of a taken request lost, the link down, two sales on the OLD tip, the link up: the
+/// drain finds the request as the tax service's latest check, re-chains the tail and delivers it.
+#[tokio::test]
+async fn plumbing_a_lost_codes_answer_and_the_tail_re_chained() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    a_codes_request_under(&mut lane, Some(link::CodesFault::Drop { took: true })).await;
+    let a = sale_done(&mut lane, "offline-1").await;
+    assert_eq!(a.code, "OFFLINE_LOCAL_ACK", "{a:?}");
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(10).await);
+    let story = codes_story(&lane).await;
+    assert_eq!(
+        node_mode(lane.db(), &fn_id).await,
+        "ONLINE",
+        "{}\nTRACE   {story}",
+        describe(&lane, &fn_id).await
+    );
+    assert!(
+        story.contains("OFFLINE_TAIL_RECHAINED"),
+        "\nTRACE   {story}"
+    );
+    clean(&lane, "re-chained").await;
+    server_is_the_ledgers_chain(&lane, &fn_id, "re-chained").await;
+}
+
+/// What the register does when the process died at the request, the request taken. Three goings on:
+/// the link up at the start; the link down at the start, a sale offline, the link up; a sale online.
+#[tokio::test]
+async fn probe_a_kill_at_the_codes_request() {
+    let mut said = Vec::new();
+    for link_down in [false, true] {
+        let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+        let fn_id = lane.fns()[0].clone();
+        open_online(&mut lane).await;
+        lane.link.set(LinkState::Refused);
+        sale_done(&mut lane, "outage-1").await;
+        lane.link.set(LinkState::Up);
+        let mut round = 0;
+        while lane.link.served(CallKind::Codes) == 0 && round < 8 {
+            lane.link
+                .on_codes(link::CodesFault::Kill { took: true });
+            if link_down {
+                lane.link.down_after_a_kill();
+            }
+            lane.ticks(1).await;
+            round += 1;
+        }
+        said.push(format!(
+            "link down at the start: {link_down}; after the kill (round {round}, kills {}): {}",
+            lane.kills,
+            describe(&lane, &fn_id).await
+        ));
+        let a = lane.pos(0, "SELL", "after", CASH_SALE).await;
+        said.push(format!("  a sale: {a:?}"));
+        lane.link.set(LinkState::Up);
+        lane.ticks(12).await;
+        said.push(format!(
+            "  12 rounds later: {}",
+            describe(&lane, &fn_id).await
+        ));
+        let a = lane.pos(0, "SELL", "after-2", CASH_SALE).await;
+        said.push(format!("  a sale: {a:?}"));
+        lane.reboot().await;
+        lane.ticks(12).await;
+        said.push(format!(
+            "  a restart and 12 rounds later: {}",
+            describe(&lane, &fn_id).await
+        ));
+        said.push(codes_story(&lane).await);
+    }
+    panic!("\nTRACE   {}", said.join("\nTRACE   "));
+}
+
 /// Three registers in one gateway over one database and one link: each its own server.
 #[tokio::test]
 async fn plumbing_three_registers_one_link_their_own_servers() {

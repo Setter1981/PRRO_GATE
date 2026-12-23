@@ -39,6 +39,12 @@
 //! The panic unwinds the very future that made the call, the detached task's included (`fiscalize`
 //! resumes the task's panic in the caller): nothing of the dead process runs after that call.
 //!
+//! **The request for offline codes** is answered by the server from its own state
+//! (`PeerLedger::process_code_request`): fresh codes, as many as asked for, and the server's tip
+//! moves exactly when the request reached it, whether or not the answer comes back. The three marks
+//! above count it as any call; [`LinkChannel::on_codes`] sets them on the NEXT codes request,
+//! whichever call that is ([`CodesFault`]). Every request is logged ([`CodesCall`]).
+//!
 //! [`LinkChannel::set_read_fault`] — the "read answers" lane's: the service's answer to the next
 //! questions about one register is broken ([`super::read_fault`]). It is applied after the link:
 //! a question the link did not carry is not answered at all and does not use the fault up.
@@ -110,8 +116,46 @@ struct LinkInner {
     drop_at: Option<(usize, bool)>,
     refuse_at: Option<usize>,
     kill_at: Option<(usize, bool)>,
+    /// The mark on the next request for offline codes.
+    on_codes: Option<CodesFault>,
+    /// The next kill takes the link down with it.
+    down_after_a_kill: bool,
     kills: usize,
     drops: usize,
+}
+
+/// What happens to the next request for offline codes (see [`LinkChannel::on_codes`]): the drop,
+/// refuse and kill marks, set on that call instead of on the n-th one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodesFault {
+    /// Its answer is lost, the link `Silent` from it on (as [`LinkChannel::drop_at`]).
+    Drop { took: bool },
+    /// It cannot open its connection, the link `Refused` from it on (as [`LinkChannel::refuse_at`]).
+    Refuse,
+    /// The process dies at it (as [`LinkChannel::kill_at`]).
+    Kill { took: bool },
+}
+
+/// One request for offline codes, as the link and the server saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodesCall {
+    pub fn_id: String,
+    pub fate: Fate,
+    /// It reached the server.
+    pub reached: bool,
+    /// The server's refusal code (`None`: not reached, or codes given).
+    pub refused: Option<i32>,
+    /// How many codes the server gave.
+    pub given: usize,
+    /// `node_state.shift_state` of the register when it was asked.
+    pub shift_state: String,
+}
+
+impl CodesCall {
+    /// The server processed it and the register did not learn so.
+    pub fn taken_unanswered(&self) -> bool {
+        self.reached && self.refused.is_none() && self.fate != Fate::Served
+    }
 }
 
 /// One document's sends as the link saw them.
@@ -177,6 +221,10 @@ pub struct LinkChannel {
     read_faults: Mutex<HashMap<String, ReadFault>>,
     /// The distorted questions since the lane last took them; a window without its `after` is open.
     reads: Mutex<Vec<ReadEvent>>,
+    /// The requests for offline codes since the lane last took them.
+    codes_calls: Mutex<Vec<CodesCall>>,
+    /// The offline codes whose answer came back to the register (and the ones it began with).
+    codes_arrived: Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// `sha256` of a signed document's content (the document's `unsigned_xml_sha256`).
@@ -219,6 +267,8 @@ impl LinkChannel {
                 drop_at: None,
                 refuse_at: None,
                 kill_at: None,
+                on_codes: None,
+                down_after_a_kill: false,
                 kills: 0,
                 drops: 0,
             }),
@@ -231,7 +281,47 @@ impl LinkChannel {
             as_production: AtomicBool::new(false),
             read_faults: Mutex::new(HashMap::new()),
             reads: Mutex::new(Vec::new()),
+            codes_calls: Mutex::new(Vec::new()),
+            codes_arrived: Mutex::new(HashMap::new()),
         })
+    }
+
+    // ── the offline codes ──────────────────────────────────────────────────────────
+
+    /// The register's pool begins with `codes`: its server gave them, the register has them.
+    pub fn begins_with_codes(&self, fn_id: &str, codes: &[String]) {
+        self.peer(fn_id).gave_codes_before(codes);
+        self.arrived(fn_id, codes);
+    }
+
+    fn arrived(&self, fn_id: &str, codes: &[String]) {
+        let mut arrived = self.codes_arrived.lock().unwrap();
+        let of = arrived.entry(fn_id.to_string()).or_default();
+        of.extend(codes.iter().cloned());
+    }
+
+    /// The codes the register has been given, in order (one whose answer was lost is not here).
+    pub fn codes_arrived(&self, fn_id: &str) -> Vec<String> {
+        let arrived = self.codes_arrived.lock().unwrap();
+        arrived.get(fn_id).cloned().unwrap_or_default()
+    }
+
+    /// The requests for offline codes since the last call of this.
+    pub fn take_codes_calls(&self) -> Vec<CodesCall> {
+        std::mem::take(&mut *self.codes_calls.lock().unwrap())
+    }
+
+    /// `fault` happens to the next request for offline codes, whichever register's. A drop or a
+    /// refusal: the link is `Up` until then. A kill is armed for the next step only, as
+    /// [`Self::kill_at`]'s.
+    pub fn on_codes(&self, fault: CodesFault) {
+        let mut inner = self.inner.lock().unwrap();
+        if !matches!(fault, CodesFault::Kill { .. }) {
+            inner.state = LinkState::Up;
+            inner.drop_at = None;
+            inner.refuse_at = None;
+        }
+        inner.on_codes = Some(fault);
     }
 
     // ── the read fault (the "read answers" lane; see `read_fault`) ─────────────────
@@ -368,6 +458,7 @@ impl LinkChannel {
         inner.state = state;
         inner.drop_at = None;
         inner.refuse_at = None;
+        inner.on_codes = None;
     }
 
     /// `RefuseAt{n}` (the lane's extension of the design's table, see `lane::Op::RefuseAt`): the
@@ -391,6 +482,11 @@ impl LinkChannel {
         inner.drop_at = Some((at, took));
     }
 
+    /// The link goes down (`Refused`) with the next kill: the PC restarts without the link.
+    pub fn down_after_a_kill(&self) {
+        self.inner.lock().unwrap().down_after_a_kill = true;
+    }
+
     /// Whether a drop mark is still waiting for its call.
     pub fn drop_pending(&self) -> bool {
         self.inner.lock().unwrap().drop_at.is_some()
@@ -405,7 +501,12 @@ impl LinkChannel {
 
     /// Clear a kill mark that did not fire (the step made fewer calls).
     pub fn disarm_kill(&self) {
-        self.inner.lock().unwrap().kill_at = None;
+        let mut inner = self.inner.lock().unwrap();
+        inner.kill_at = None;
+        inner.down_after_a_kill = false;
+        if matches!(inner.on_codes, Some(CodesFault::Kill { .. })) {
+            inner.on_codes = None;
+        }
     }
 
     pub fn kill_armed(&self) -> bool {
@@ -475,10 +576,22 @@ impl LinkChannel {
         let n = inner.calls;
         inner.calls += 1;
         let state = inner.state;
+        if kind == CallKind::Codes {
+            // The mark on this very call is the same mark, set now.
+            match inner.on_codes.take() {
+                Some(CodesFault::Kill { took }) => inner.kill_at = Some((n, took)),
+                Some(CodesFault::Drop { took }) => inner.drop_at = Some((n, took)),
+                Some(CodesFault::Refuse) => inner.refuse_at = Some(n),
+                None => {}
+            }
+        }
         if let Some((at, took)) = inner.kill_at {
             if at == n {
                 inner.kill_at = None;
                 inner.kills += 1;
+                if std::mem::take(&mut inner.down_after_a_kill) {
+                    inner.state = LinkState::Refused;
+                }
                 let reaches = took && passes(state, kind);
                 return (Verdict::Kill { reaches }, Fate::Killed);
             }
@@ -688,9 +801,58 @@ impl DpsChannel for LinkChannel {
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
         self.close_reads().await;
-        self.question(CallKind::Codes, Some(envelope.rro_fn.clone()))?;
-        let server = self.server_of(&envelope.rro_fn)?;
-        server.dps.ask_offline_codes(envelope).await
+        let fn_id = envelope.rro_fn.clone();
+        let shift_state: String =
+            sqlx::query_scalar("SELECT shift_state FROM node_state WHERE fiscal_number = ?")
+                .bind(&fn_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| DpsError::Internal(format!("link: the register's row: {e}")))?;
+        let hash = content_hash(&envelope.check_sign);
+        let verdict = self.on_call(CallKind::Codes, Some(fn_id.clone()), hash);
+        let (reached, fate) = match verdict {
+            Verdict::Serve => (true, Fate::Served),
+            Verdict::NoAnswer { reaches } => (reaches, Fate::Unanswered),
+            Verdict::NeverLeft => (false, Fate::NeverLeft),
+            Verdict::Kill { reaches } => (reaches, Fate::Killed),
+        };
+        let answered = if reached {
+            self.count_served(CallKind::Codes);
+            let peer = self.server_of(&fn_id)?.peer.clone();
+            Some(peer.process_code_request(envelope.check_sign))
+        } else {
+            None
+        };
+        self.codes_calls.lock().unwrap().push(CodesCall {
+            fn_id: fn_id.clone(),
+            fate,
+            reached,
+            refused: match &answered {
+                Some(Err(DpsError::Server { code, .. })) => Some(*code),
+                Some(Err(e)) => panic!("LANE BUG: the server could not read a codes request: {e}"),
+                _ => None,
+            },
+            given: match &answered {
+                Some(Ok(answer)) => answer.codes.len(),
+                _ => 0,
+            },
+            shift_state,
+        });
+        match (verdict, answered) {
+            (Verdict::Kill { .. }, _) => self.die(),
+            (Verdict::Serve, Some(answer)) => {
+                if let Ok(given) = &answer {
+                    self.arrived(&fn_id, &given.codes);
+                }
+                answer
+            }
+            (Verdict::NeverLeft, _) => Err(DpsError::Transport(
+                "link: the connection could not be opened (nothing was sent)".into(),
+            )),
+            _ => Err(DpsError::Transport(
+                "link: no answer (the call started)".into(),
+            )),
+        }
     }
 }
 
