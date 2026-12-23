@@ -11,6 +11,14 @@
 //! past midnight into the next day's file, so files are read in the order given and a
 //! connection is kept under the file its first line is in.
 //!
+//! A register on a COM port (`windows/maria304-tap/README.md`, "What is recorded") is recorded
+//! as one connection — the LINK, both ports open — for days on end. Its events are numbered
+//! together with its reads, and `open` / `close` are the cash-register program opening and
+//! closing its end: the link goes on. It ends with `ports_closed`, with the tap's own `stop`, or
+//! with the tap's next `start` (a power cut leaves neither of the first two). Which kind a
+//! connection is the spool says itself: a numbered event, `ports_open`, or the tap's `start` in
+//! the serial mode / `port_open` before it.
+//!
 //! Only complete lines are read: a last line without its line end is the tap in the middle of a
 //! write and waits for the next pass. A complete line that is not a spool line is counted as
 //! unreadable and skipped; a line of a NEWER format stops the reader (nothing after it is
@@ -49,6 +57,13 @@ pub struct Read {
     pub bytes: Vec<u8>,
 }
 
+/// An event with a number of its own among the connection's reads (a serial link's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub n: u64,
+    pub ev: String,
+}
+
 /// What the spool holds of one connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connection {
@@ -56,12 +71,18 @@ pub struct Connection {
     pub conn: u64,
     /// The spool file the connection's first line is in.
     pub file: String,
-    /// The device, as the connection's `open` event names it.
+    /// The device, as the connection's `open` event names it; a serial link's port, as its
+    /// `ports_open` or `open` does.
     pub device: Option<String>,
     /// The reads, in file order.
     pub reads: Vec<Read>,
-    /// The `close` event was read: nothing more will come for this connection.
+    /// Nothing more will come for this connection: its `close` was read — for a serial link,
+    /// its `ports_closed`, or the tap's `stop` or next `start`.
     pub closed: bool,
+    /// A link of the tap's serial mode.
+    pub serial: bool,
+    /// Its numbered events, in file order (a serial link's only).
+    pub events: Vec<Event>,
 }
 
 /// The spool's connections in the order they were made.
@@ -130,13 +151,56 @@ pub fn file_name(path: &Path) -> String {
 
 enum Item {
     Read(Read),
-    Event { ev: String, detail: Value },
+    Event {
+        ev: String,
+        /// Its number among the connection's reads, if it has one.
+        n: Option<u64>,
+        detail: Value,
+    },
+}
+
+/// The tap's own events (connection 0) say which mode the connections after them are in, and
+/// that every link before a `start` or a `stop` has ended.
+fn tap_event(
+    ev: &str,
+    detail: &Value,
+    serial_mode: &mut bool,
+    connections: &mut BTreeMap<u64, Connection>,
+) {
+    match ev {
+        "start" => *serial_mode = detail["mode"] == "serial",
+        "port_open" => *serial_mode = true,
+        _ => {}
+    }
+    if matches!(ev, "start" | "stop") {
+        for connection in connections.values_mut().filter(|c| c.serial) {
+            connection.closed = true;
+        }
+    }
+}
+
+impl Connection {
+    fn event(&mut self, ev: String, n: Option<u64>, detail: &Value) {
+        self.serial |= n.is_some() || ev == "ports_open";
+        let named = |field: &str| detail.get(field).and_then(Value::as_str).map(str::to_owned);
+        match (ev.as_str(), self.serial) {
+            ("open", false) => self.device = named("device"),
+            ("close", false) | ("ports_closed", true) => self.closed = true,
+            ("open", true) => self.device = named("device").or(self.device.take()),
+            ("ports_open", true) => self.device = named("device_port").or(self.device.take()),
+            _ => {}
+        }
+        if let Some(n) = n {
+            self.events.push(Event { n, ev });
+        }
+    }
 }
 
 /// Read `files`, in the order given.
 pub fn read(files: &[PathBuf]) -> Result<Spool, SpoolError> {
     let mut connections: BTreeMap<u64, Connection> = BTreeMap::new();
     let mut unreadable = 0;
+    let mut serial_mode = false;
     for path in files {
         let name = file_name(path);
         let bytes = std::fs::read(path).map_err(|e| SpoolError::Io {
@@ -156,24 +220,20 @@ pub fn read(files: &[PathBuf]) -> Result<Spool, SpoolError> {
                 continue;
             }
             match parse_line(text) {
+                // The tap's own: there is nothing of connection 0 to mirror.
+                Parsed::Line(0, Item::Event { ev, detail, .. }) => {
+                    tap_event(&ev, &detail, &mut serial_mode, &mut connections);
+                }
                 Parsed::Line(conn, item) => {
                     let connection = connections.entry(conn).or_insert_with(|| Connection {
                         conn,
                         file: name.clone(),
+                        serial: serial_mode,
                         ..Connection::default()
                     });
                     match item {
                         Item::Read(read) => connection.reads.push(read),
-                        Item::Event { ev, detail } => match ev.as_str() {
-                            "open" => {
-                                connection.device = detail
-                                    .get("device")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                            }
-                            "close" => connection.closed = true,
-                            _ => {}
-                        },
+                        Item::Event { ev, n, detail } => connection.event(ev, n, &detail),
                     }
                 }
                 Parsed::Newer(version) => {
@@ -225,6 +285,7 @@ fn parse_line(text: &str) -> Parsed {
             conn,
             Item::Event {
                 ev: ev.to_owned(),
+                n: value.get("n").and_then(Value::as_u64),
                 detail,
             },
         );

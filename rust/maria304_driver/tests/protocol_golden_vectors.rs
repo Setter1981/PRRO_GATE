@@ -111,11 +111,11 @@ fn comp_body_matches_hand_crafted_reference() {
         concat!(
             "0000001234", // check number
             "0000500000", // sale total (5000.00 UAH = 500 000 kopecks)
-            "0000000000", // seg 2 — unused
+            "0000000000", // seg 2 — taxes on top of the sale
+            "0000000000", // seg 3 — taxes included in the sale (not given here)
+            "0000000000", // seg 4 — taxes that reduce the sale
             "0000150000", // return total (1500.00 UAH = 150 000 kopecks)
-            "0000000000",
-            "0000000000",
-            "0000000000",
+            "0000000000", // segs 6..8 — the same three for the return
             "0000000000",
             "0000000000",
         ),
