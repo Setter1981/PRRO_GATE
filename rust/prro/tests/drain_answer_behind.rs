@@ -695,7 +695,7 @@ async fn sells_online() -> Gateway {
 /// CHARACTERISATION, before the fix (bd `PRRO_GATE-dhll`): the sale's send is answered with a
 /// number, and the question right after it names another check — the register's own older document,
 /// or a foreign one. The sale is refused though it is taken; the document is confirmed as far as
-/// `KVT2` and rests there, its request closed as refused; the shift's Z waits for it.
+/// `KVT2` and rests there, its request closed as refused; the shift's Z is refused with a 500.
 #[tokio::test]
 async fn today_a_taken_sale_whose_confirmation_names_another_check_is_refused_for_good() {
     for foreign in [false, true] {
@@ -725,7 +725,11 @@ async fn today_a_taken_sale_whose_confirmation_names_another_check_is_refused_fo
         let replay = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
         assert_eq!(replay.code, "INBOX_REJECTED", "{replay:?}");
         let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
-        assert_eq!(z.code, "Z_QUIESCENCE_PENDING", "{z:?}");
+        assert_eq!(
+            (z.status, z.code.as_str()),
+            (500, "Z_DISPATCH_INTERNAL"),
+            "{z:?}"
+        );
 
         let g = g.restart().await;
         let pool = g.app.db();
