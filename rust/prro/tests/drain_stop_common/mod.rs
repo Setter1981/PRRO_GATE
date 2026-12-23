@@ -85,6 +85,8 @@ pub enum LastChkReply {
     Undecodable,
     /// The latest check's true number, and signed data that is not a signed envelope.
     Unopenable,
+    /// The check with this number (its signed data is not a signed envelope).
+    Named(&'static str),
 }
 
 /// The answers that tell nothing about what the tax service holds: `-3` and `-4` are the service
@@ -125,6 +127,7 @@ impl LastChkReply {
             Self::Coded(code) => last_chk_answer(code, "", Vec::new()),
             Self::Undecodable => last_chk_answer(0, "", Vec::new()),
             Self::Unopenable => last_chk_answer(1, latest_id, vec![0x5A; 96]),
+            Self::Named(id) => last_chk_answer(1, id, vec![0x5A; 96]),
         }
     }
 }

@@ -670,6 +670,74 @@ async fn the_sessions_end_and_the_answer_behind_the_next_tick_closes_the_session
     delivered(&g, 3).await;
 }
 
+// ─── the sale's own confirmation ─────────────────────────────────────────────────────────────
+
+/// The state of the request `idem`.
+async fn request_state(pool: &SqlitePool, idem: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT status FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    )
+    .bind(FN)
+    .bind(idem)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A register that trades online: its shift open, the sale `older` confirmed.
+async fn sells_online() -> Gateway {
+    let g = gateway(Seam::Closed).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "older", CASH_SALE).await;
+    g
+}
+
+/// CHARACTERISATION, before the fix (bd `PRRO_GATE-dhll`): the sale's send is answered with a
+/// number, and the question right after it names another check — the register's own older document,
+/// or a foreign one. The sale is refused though it is taken; the document is confirmed as far as
+/// `KVT2` and rests there, its request closed as refused; the shift's Z waits for it.
+#[tokio::test]
+async fn today_a_taken_sale_whose_confirmation_names_another_check_is_refused_for_good() {
+    for foreign in [false, true] {
+        let g = sells_online().await;
+        let pool = g.app.db();
+        if foreign {
+            g.tax
+                .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+        } else {
+            g.tax.lag_once();
+        }
+        let answer = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
+        assert_eq!(answer.status, 500, "{answer:?}");
+        assert_eq!(answer.code, "REPLAY_LEDGER_DRIFT");
+        assert_eq!(audit_rows(pool, "INLINE_CONFIRM_DRIFT").await.len(), 1);
+        assert_eq!(request_state(pool, "asked").await, "REJECTED");
+        let asked = doc(pool, "asked").await;
+        assert_eq!(asked.state, "SENT");
+        assert_eq!(g.tax.accepted().last(), Some(&asked.number), "it is taken");
+
+        for n in 1..=3 {
+            let summary = converge(&g).await;
+            eprintln!("TRACE foreign={foreign} tick {n}: {summary:?}");
+        }
+        assert_eq!(doc_state(pool, "asked").await, "KVT2", "foreign={foreign}");
+        assert_eq!(request_state(pool, "asked").await, "REJECTED");
+        let replay = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
+        assert_eq!(replay.code, "INBOX_REJECTED", "{replay:?}");
+        let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+        assert_eq!(z.code, "Z_QUIESCENCE_PENDING", "{z:?}");
+
+        let g = g.restart().await;
+        let pool = g.app.db();
+        let after = (
+            doc_state(pool, "asked").await,
+            request_state(pool, "asked").await,
+        );
+        let z = drive(&g, CASHIER_A, "Z_REPORT", "z-after-a-start", NO_GOODS).await;
+        eprintln!("TRACE foreign={foreign} after a start: {after:?}, the Z {z:?}");
+    }
+}
+
 // ─── the other readers of the same question ──────────────────────────────────────────────────
 
 /// The online convergence asks about a resting `KVT1` document (the state set by hand) the same
