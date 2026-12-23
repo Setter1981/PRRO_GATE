@@ -939,12 +939,22 @@ async fn without_the_registers_key_nothing_is_asked() {
     assert!(!now.offers_the_recheck());
     assert!(now.says().contains(&own), "{}", now.says());
     assert!(now.says().contains(NO_KEY_TEXT), "{}", now.says());
-    let was = everything(&g, "probed").await;
+    // The page's press leaves the record of the call every press leaves, and nothing else.
+    let (kept, asked) = (
+        (ledger(pool).await, row_of(pool, "probed").await),
+        g.tax.last_chks(),
+    );
     let (status, text) = now.press(id, true).await;
     assert_ne!(status, 200, "{text}");
     assert!(text.contains(NO_KEY_TEXT), "{text}");
-    assert_eq!(everything(&g, "probed").await, was);
-    assert_eq!(doc_state(pool, "probed").await, RMR);
+    assert!(audit_rows(pool, REQUESTED).await.is_empty());
+    assert_eq!(
+        (ledger(pool).await, row_of(pool, "probed").await),
+        kept,
+        "something changed"
+    );
+    assert_eq!(request_status(pool).await, "PROCESSING");
+    assert_eq!(g.tax.last_chks(), asked);
 }
 
 // ─── 8. the two entrances ───────────────────────────────────────────────────────
