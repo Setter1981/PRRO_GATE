@@ -1,4 +1,5 @@
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::a_heartbeat_reads_with_unknown_fields_and_defaults	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::a_registers_settings_and_cashiers_are_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::an_envelope_with_an_extra_field_and_no_optional_sections_reads	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::build_and_target_are_optional_and_travel_as_sent	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::cases_are_absent_unless_present	false
@@ -7,6 +8,7 @@ test-support	prro-telemetry-contract	prro-telemetry-contract	tests::documents_by
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::shift_ever_opened_is_optional_and_travels_as_sent	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_detached_shift_count_is_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_faster_pace_is_additive_both_ways	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_installation_of_updates_is_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_codes_per_register_are_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_sessions_are_additive_both_ways	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::the_offline_wishes_are_additive_both_ways	false

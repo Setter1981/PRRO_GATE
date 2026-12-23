@@ -1,0 +1,3 @@
+test-support	prro	prro::telemetry_install_state	a_registers_settings_are_sent_as_the_product_reads_them	false
+test-support	prro	prro::telemetry_install_state	a_setting_that_cannot_be_read_is_left_out_and_the_report_goes	false
+test-support	prro	prro::telemetry_install_state	the_number_of_cashiers_is_sent_and_nothing_else_of_them	false
