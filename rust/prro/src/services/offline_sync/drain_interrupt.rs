@@ -73,6 +73,10 @@
 //!   that brings a register back runs the same drain, with the same interrupt, in the same pass
 //!   (`supervisor::drain_register`), and a drain tick that finds it `OFFLINE` leaves the back-off
 //!   as it is: the pace does not depend on which of the two loops ticks first;
+//! * the same tick, when the drain reports that the tax service's answer about its head is behind
+//!   (`DrainSummary::held_because_answer_behind`: `lastChk` named one of the register's own OLDER
+//!   taken documents, bd `PRRO_GATE-acif`) — cause [`Cause::AnswerBehind`], the same locks, the same
+//!   back-off. The head was taken and waits `SENT` / `KVT1`: there is no hold;
 //! * the same tick, when the drain reports that it looked before its first send and may send nothing
 //!   (`DrainSummary::nothing_may_be_sent`: the tax service's tip could not be read while a lost code
 //!   request is outstanding, or the undelivered tail must be re-chained and could not be) — cause
@@ -140,6 +144,9 @@ pub enum Cause {
     /// The resolver's `lastChk` over a resting drain hold could not be asked, or its answer says
     /// nothing.
     HeldLastChkUnreachable,
+    /// The tax service's answer about the drain's head is behind: it named one of the register's
+    /// own OLDER taken documents (the `SENT_PROBE_LAST_CHK_BEHIND` row names both).
+    AnswerBehind,
     /// The drain looked before its first send and may send nothing (the Warning
     /// `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` / `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row says why).
     NothingMayBeSent,
@@ -151,6 +158,7 @@ impl Cause {
         match self {
             Self::LastChkUnreachable => "lastchk_unreachable",
             Self::HeldLastChkUnreachable => "held_lastchk_unreachable",
+            Self::AnswerBehind => "answer_behind",
             Self::NothingMayBeSent => "nothing_may_be_sent",
         }
     }

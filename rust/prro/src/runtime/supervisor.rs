@@ -1642,6 +1642,11 @@ async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
                 if summary.held_because_lastchk_not_asked() {
                     interrupt_after_tick(app, fn_id, DrainInterruptCause::LastChkUnreachable).await;
                 }
+                // It answers, and its answer about the head is behind: nothing but time is missing,
+                // and a register must not refuse sales for it.
+                if summary.held_because_answer_behind() {
+                    interrupt_after_tick(app, fn_id, DrainInterruptCause::AnswerBehind).await;
+                }
                 // The drain looked before its first send and may send nothing: a register that
                 // delivers nothing must not refuse sales — back to selling offline too.
                 if summary.nothing_may_be_sent() {

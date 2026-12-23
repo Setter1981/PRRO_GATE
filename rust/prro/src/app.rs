@@ -1309,7 +1309,7 @@ impl App {
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
         match cause {
-            Cause::LastChkUnreachable | Cause::NothingMayBeSent => {
+            Cause::LastChkUnreachable | Cause::AnswerBehind | Cause::NothingMayBeSent => {
                 let _recon = self.inner.reconcile_mutex.lock().await;
                 let _gate = self.acquire_fn_gate(fiscal_number).await;
                 drain_interrupt::interrupt(self.db(), fiscal_number, cause).await

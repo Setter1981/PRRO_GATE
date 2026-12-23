@@ -1,0 +1,739 @@
+//! The offline drain told an answer that is BEHIND (bd `PRRO_GATE-acif`).
+//!
+//! The drain asks `lastChk` about a document the tax service took, and is told one of this
+//! register's own OLDER taken documents. That is time missing, not a defect: the document waits
+//! where it is, recorded by the SENT probe's own rows (`tests/sent_probe_answer_behind.rs`), no hold
+//! is counted, the supervisor sends the register back to selling offline in the same session, and
+//! the next due drain asks again. A number that is not ours, another register's, or that of an older
+//! document of ours the tax service does not hold, is the drift it always was.
+//!
+//! The real ingress, write path, drain, supervisor ticks and rulings over a stub tax service;
+//! made-up names. Beside `tests/backlog_drain_per_doc_loop.rs` and
+//! `tests/backlog_drain_state_dispatch.rs`, whose files are frozen (`tests/cs1_test_provenance.rs`)
+//! and keep the drift tests with foreign numbers.
+
+mod admin_ui_common;
+mod common;
+mod drain_stop_common;
+mod operator_actions_common;
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use drain_stop_common::*;
+use prro::operator_actions::{run_command, ActionRequest};
+use prro::problems::journal::{Journal, Thresholds};
+use prro::problems::store::{self, ProblemRow};
+use prro::problems::{ProblemClass, KIND_DOC_STUCK};
+use prro::runtime::supervisor::{drain_tick_for_testing, probe_tick_for_testing};
+use prro::services::reconciliation::online_convergence::TickSummary;
+use prro::services::reconciliation::RuntimeView;
+use prro::services::time_budget::Clock;
+use sqlx::SqlitePool;
+
+const BEHIND: &str = "SENT_PROBE_LAST_CHK_BEHIND";
+const WAITS: &str = "SENT_DOCUMENT_WAITS_ANSWER_BEHIND";
+const CODE: &str = "TAX_ANSWER_BEHIND";
+const DRIFT: &str = "KVT2_CONFIRM_STRUCTURAL_DRIFT";
+const HOLD: &str = "KVT2_CONFIRM_HOLD";
+const INTERRUPTED: &str = "OFFLINE_DRAIN_INTERRUPTED";
+const NOT_CONFIRMED: &str = "ACCEPTED_RULING_NOT_CONFIRMED";
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn clean(pool: &SqlitePool) {
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// A shift opened online with a confirmed sale `older`, the link lost, three offline sales
+/// `offline-sell-1…3`, the link back (`GOING_ONLINE`): the BEGIN and the sales wait for the drain.
+async fn backlog_of_three() -> Gateway {
+    let g = gateway(Seam::Closed).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "older", CASH_SALE).await;
+    go_offline(&g, 16).await;
+    for i in 1..=3 {
+        issue(
+            &g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{i}"),
+            CASH_SALE,
+        )
+        .await;
+    }
+    link_back(&g).await;
+    clean(g.app.db()).await;
+    g
+}
+
+/// The same, the drain's first run stopped at the BEGIN: taken, its receipt not shown yet — an
+/// ordinary hold of a `SENT` head, counted once.
+async fn begin_rests_sent() -> Gateway {
+    let g = backlog_of_three().await;
+    g.tax.last_chk_without_receipt(true);
+    let summary = drain_tick(&g).await.expect("the first run");
+    g.tax.last_chk_without_receipt(false);
+    assert_eq!(summary.held_at_sent(), 1, "fixture");
+    assert!(!summary.held_because_answer_behind(), "an ordinary hold");
+    let begin = begin(g.app.db()).await;
+    assert_eq!((begin.state.as_str(), begin.holds), ("SENT", 1), "fixture");
+    g
+}
+
+struct Doc {
+    id: String,
+    state: String,
+    lnd: i64,
+    number: String,
+    holds: i64,
+}
+
+async fn doc_where(pool: &SqlitePool, which: &str, value: &str) -> Doc {
+    let (id, state, lnd, number, holds) = sqlx::query_as(&format!(
+        "SELECT lower(hex(document_id)), state, lnd, COALESCE(server_fiscal_no, ''), \
+                consecutive_holds \
+         FROM fiscal_documents WHERE fiscal_number = ? AND {which}"
+    ))
+    .bind(FN)
+    .bind(value)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    Doc {
+        id,
+        state,
+        lnd,
+        number,
+        holds,
+    }
+}
+
+async fn begin(pool: &SqlitePool) -> Doc {
+    doc_where(pool, "doc_type = ?", "OFFLINE_SESSION_BEGIN").await
+}
+
+async fn end(pool: &SqlitePool) -> Doc {
+    doc_where(pool, "doc_type = ?", "OFFLINE_SESSION_END").await
+}
+
+async fn doc(pool: &SqlitePool, idem: &str) -> Doc {
+    doc_where(
+        pool,
+        "request_id = (SELECT request_id FROM ingress_inbox WHERE idempotency_key = ?)",
+        idem,
+    )
+    .await
+}
+
+/// `(outcome, error kind, number)` of every completed question kept in `transport_trace` about the
+/// document `id`, oldest first; an unfinished one is named.
+async fn questions(pool: &SqlitePool, id: &str) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT COALESCE(outcome_kind, 'UNFINISHED'), COALESCE(error_kind, ''), \
+                COALESCE(server_fiscal_no, '') \
+         FROM transport_trace WHERE lower(hex(document_id)) = ? AND is_probe = 1 \
+         ORDER BY attempt_no",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The one Info row of an answer behind: the drain asked about `asked`, was told `named`.
+async fn said_behind_once(pool: &SqlitePool, asked: &Doc, named: &Doc) -> serde_json::Value {
+    let rows = audit_rows(pool, BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (entity, row) = rows.into_iter().next().unwrap();
+    assert_eq!(entity, asked.id);
+    assert_eq!(row["document_id"], asked.id.as_str());
+    assert_eq!(row["asked_by"], "drain", "{row}");
+    assert_eq!(row["doc_lnd"], asked.lnd);
+    assert_eq!(row["actual_id_from_dps"], named.number.as_str());
+    assert_eq!(row["returned_lnd"], named.lnd);
+    assert!(named.lnd < asked.lnd, "fixture: an older document");
+    row
+}
+
+/// Every row written since `mark` about the documents: neither drift, nor a counted hold, nor
+/// anything above a Warning.
+async fn nothing_wrong_was_said(pool: &SqlitePool, mark: i64) {
+    let written = audit_since(pool, mark).await;
+    assert!(
+        !written
+            .iter()
+            .any(|(event, severity)| event == DRIFT
+                || event == HOLD
+                || severity == "ERROR"
+                || severity == "CRITICAL"),
+        "{written:?}"
+    );
+}
+
+/// Every document of the delivery is `ACK`, the session closed, the register `ONLINE`, nothing
+/// registered twice.
+async fn delivered(g: &Gateway, sales: usize) {
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED".to_string()]);
+    let other: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT lnd, state FROM fiscal_documents WHERE fiscal_number = ? AND state <> 'ACK'",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(other.is_empty(), "not confirmed: {other:?}");
+    let accepted = g.tax.accepted();
+    // The opening, `older`, the BEGIN, the offline sales, the END.
+    assert_eq!(accepted.len(), 4 + sales, "{accepted:?}");
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
+// ─── the drain itself ────────────────────────────────────────────────────────────────────────
+
+/// Just sent (`SentFresh`): the third document of the run is taken, and `lastChk` still shows the
+/// one before it. The run ends well: the document `SENT`, no hold counted, nothing after it sent;
+/// the summary says why. The next run, told the truth, delivers the rest.
+#[tokio::test]
+async fn just_sent_and_the_answer_behind_the_document_waits_and_the_next_run_delivers() {
+    let g = backlog_of_three().await;
+    let pool = g.app.db();
+    let (mark, sends) = (audit_mark(pool).await, g.tax.sends());
+    g.tax.lag_in(2);
+
+    let summary = drain_tick(&g).await.expect("the run is no error");
+    assert!(summary.held_because_answer_behind(), "{summary:?}");
+    assert!(!summary.held_because_lastchk_not_asked(), "{summary:?}");
+    assert_eq!((summary.advanced_to_ack(), summary.held_at_sent()), (2, 1));
+    assert!(!summary.finalized());
+    assert_eq!(
+        g.tax.sends(),
+        sends + 3,
+        "the BEGIN and two sales, no further"
+    );
+    let waiting = doc(pool, "offline-sell-2").await;
+    assert_eq!((waiting.state.as_str(), waiting.holds), ("SENT", 0));
+    assert_eq!(
+        doc_state(pool, "offline-sell-3").await,
+        "OFFLINE_LOCAL_ACK",
+        "not sent past a waiting one"
+    );
+    let row = said_behind_once(pool, &waiting, &doc(pool, "offline-sell-1").await).await;
+    assert!(row["attempt_no"].is_null(), "no row of its own: {row}");
+    assert!(questions(pool, &waiting.id).await.is_empty());
+    let written = audit_since(pool, mark).await;
+    assert!(
+        written.contains(&(BEHIND.to_string(), "INFO".to_string())),
+        "{written:?}"
+    );
+    nothing_wrong_was_said(pool, mark).await;
+    // The drain reports; it does not decide about the mode (an operator's own drain).
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+    clean(pool).await;
+
+    let summary = drain_tick(&g).await.expect("the next run");
+    assert!(summary.finalized(), "{summary:?}");
+    assert!(!summary.held_because_answer_behind());
+    assert_eq!(doc(pool, "offline-sell-2").await.holds, 0);
+    nothing_wrong_was_said(pool, mark).await;
+    delivered(&g, 3).await;
+}
+
+/// The replay of a document that rests `SENT` (`SentReplay`): the same, and the question's own trace
+/// row is completed as the SENT probe completes its own. The holds counted before stay as they are.
+#[tokio::test]
+async fn a_sent_head_and_the_answer_behind_the_question_is_completed_and_no_hold_counted() {
+    let g = begin_rests_sent().await;
+    let pool = g.app.db();
+    let older = doc(pool, "older").await;
+    g.tax.show_as_latest(&older.number);
+    let (mark, sends) = (audit_mark(pool).await, g.tax.sends());
+
+    let summary = drain_tick(&g).await.expect("the run is no error");
+    assert!(summary.held_because_answer_behind(), "{summary:?}");
+    assert_eq!((summary.held_at_sent(), summary.held_at_kvt1()), (1, 0));
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let head = begin(pool).await;
+    assert_eq!((head.state.as_str(), head.holds), ("SENT", 1));
+    assert_eq!(
+        questions(pool, &head.id).await,
+        vec![(
+            "RETRYABLE_SERVER".to_string(),
+            "LAST_CHK_BEHIND".to_string(),
+            older.number.clone()
+        )]
+    );
+    let row = said_behind_once(pool, &head, &older).await;
+    assert!(row["attempt_no"].is_i64(), "the question's row: {row}");
+    nothing_wrong_was_said(pool, mark).await;
+    clean(pool).await;
+
+    g.tax.show_as_latest(&head.number);
+    let summary = drain_tick(&g).await.expect("the next run");
+    assert!(summary.finalized(), "{summary:?}");
+    nothing_wrong_was_said(pool, mark).await;
+    delivered(&g, 3).await;
+}
+
+/// A head that rests `KVT1` (`Kvt1Reentry`; the state set by hand): the same, held at `KVT1`. The
+/// fifteen-minute sign reads `SENT` documents only, so such a document is not shown however long it
+/// waits.
+#[tokio::test]
+async fn a_kvt1_head_and_the_answer_behind_waits_at_kvt1() {
+    let g = begin_rests_sent().await;
+    let pool = g.app.db();
+    set_state(pool, begin(pool).await.lnd, "KVT1").await;
+    let older = doc(pool, "older").await;
+    g.tax.show_as_latest(&older.number);
+    let (mark, sends) = (audit_mark(pool).await, g.tax.sends());
+
+    let summary = drain_tick(&g).await.expect("the run is no error");
+    assert!(summary.held_because_answer_behind(), "{summary:?}");
+    assert_eq!((summary.held_at_sent(), summary.held_at_kvt1()), (0, 1));
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let head = begin(pool).await;
+    assert_eq!((head.state.as_str(), head.holds), ("KVT1", 1));
+    let row = said_behind_once(pool, &head, &older).await;
+    assert!(row["attempt_no"].is_null(), "no row of its own: {row}");
+    first_seen_behind_long_ago(pool).await;
+    let summary = drain_tick(&g).await.expect("asked again");
+    assert!(summary.held_because_answer_behind(), "{summary:?}");
+    assert!(audit_rows(pool, WAITS).await.is_empty());
+    assert!(!attention(pool).await.contains(&CODE.to_string()));
+    nothing_wrong_was_said(pool, mark).await;
+
+    g.tax.show_as_latest(&head.number);
+    let summary = drain_tick(&g).await.expect("the next run");
+    assert!(summary.finalized(), "{summary:?}");
+    nothing_wrong_was_said(pool, mark).await;
+    delivered(&g, 3).await;
+}
+
+/// Constructed by hand: the state of the document `lnd`.
+async fn set_state(pool: &SqlitePool, lnd: i64, state: &str) {
+    let done =
+        sqlx::query("UPDATE fiscal_documents SET state = ? WHERE fiscal_number = ? AND lnd = ?")
+            .bind(state)
+            .bind(FN)
+            .bind(lnd)
+            .execute(pool)
+            .await
+            .unwrap();
+    assert_eq!(done.rows_affected(), 1, "fixture");
+}
+
+// ─── still drift ─────────────────────────────────────────────────────────────────────────────
+
+/// The run about the `SENT` head, told `shown`, ends as it always did: an error, one drift row
+/// naming that number, the document where it was — and nothing said of an answer behind.
+async fn is_still_drift(g: &Gateway, shown: &str, case: &str) {
+    let pool = g.app.db();
+    let ran = drain_tick(g).await;
+    assert!(ran.is_err(), "{case}: {ran:?}");
+    let rows = audit_rows(pool, DRIFT).await;
+    assert_eq!(rows.len(), 1, "{case}: {rows:?}");
+    assert_eq!(rows[0].1["drift_reason"], "LASTCHK_ID_MISMATCH", "{case}");
+    assert!(rows[0].1.to_string().contains(shown), "{case}: {rows:?}");
+    assert!(audit_rows(pool, BEHIND).await.is_empty(), "{case}");
+    assert_eq!(begin(pool).await.state, "SENT", "{case}");
+}
+
+#[tokio::test]
+async fn a_number_that_is_not_ours_is_still_drift() {
+    let g = begin_rests_sent().await;
+    g.tax
+        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    is_still_drift(&g, "DPS-SOMEBODY-ELSE", "a foreign number").await;
+}
+
+/// The other register's document is taken, older by its `lnd`, and in the same database.
+#[tokio::test]
+async fn the_number_of_another_registers_document_is_still_drift() {
+    let g = begin_rests_sent().await;
+    let pool = g.app.db();
+    let other = "4000005552";
+    sqlx::query(
+        "INSERT INTO fiscal_number_config (fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'test')",
+    )
+    .bind(other)
+    .execute(pool)
+    .await
+    .unwrap();
+    let copied = sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, lnd, doc_type, \
+            state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+            payload_sha256_canonical, signed_by_cashier_id, server_fiscal_no) \
+         SELECT randomblob(16), randomblob(16), ?, lnd, doc_type, state, backend_profile_id, \
+            transport_profile_id, fs_mode, business_ts, payload_json, payload_sha256_canonical, \
+            signed_by_cashier_id, 'DPS-OTHER-REGISTER' \
+         FROM fiscal_documents WHERE fiscal_number = ? AND server_fiscal_no = ? AND state = 'ACK'",
+    )
+    .bind(other)
+    .bind(FN)
+    .bind(doc(pool, "older").await.number)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(copied.rows_affected(), 1, "fixture");
+    g.tax
+        .show_content_as_latest("DPS-OTHER-REGISTER", &[0x5A; 96]);
+    is_still_drift(&g, "DPS-OTHER-REGISTER", "another register's").await;
+}
+
+/// Constructed by hand: the older document is ours, but not one the tax service holds as taken.
+#[tokio::test]
+async fn our_older_document_that_is_not_a_taken_one_is_still_drift() {
+    for state in ["REJECTED", RMR] {
+        let g = begin_rests_sent().await;
+        let pool = g.app.db();
+        let older = doc(pool, "older").await;
+        set_state(pool, older.lnd, state).await;
+        g.tax.show_as_latest(&older.number);
+        is_still_drift(&g, &older.number, state).await;
+    }
+}
+
+// ─── the whole gateway ───────────────────────────────────────────────────────────────────────
+
+/// Everything the gateway logs as an error, in this thread, while the guard lives.
+#[derive(Clone, Default)]
+struct Errors(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Errors {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Errors {
+    fn watch() -> (Self, tracing::subscriber::DefaultGuard) {
+        let errors = Errors::default();
+        let writer = errors.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .finish();
+        (errors, tracing::subscriber::set_default(subscriber))
+    }
+    fn said(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// One pass of the supervisor's real drain loop.
+async fn supervisor_drain(g: &Gateway) {
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+}
+
+/// One pass of the supervisor's real return-online loop.
+async fn supervisor_probe(g: &Gateway) {
+    probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+}
+
+/// The register sells offline in its one session, the drain interrupted `times` times, each time
+/// because the answer was behind.
+async fn interrupted(g: &Gateway, times: usize) {
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    assert_eq!(session_states(pool).await, vec!["OPEN".to_string()]);
+    let rows = audit_rows(pool, INTERRUPTED).await;
+    assert_eq!(rows.len(), times, "{rows:?}");
+    for (entity, row) in &rows {
+        assert_eq!(entity, FN);
+        assert_eq!(row["cause"], "answer_behind", "{row}");
+        assert_eq!(row["mode_from"], "GOING_ONLINE", "{row}");
+        assert!(row["held_document_id"].is_null(), "{row}");
+    }
+}
+
+/// An outage with offline sales, the link returns, and the tax service's answers lag behind three
+/// questions of the drain: every one of them sends the register back to selling offline in the same
+/// session, the sales in between are accepted, and the next question waits for the back-off. Told
+/// the truth, the register delivers everything and is `ONLINE`. In the whole run no drift row, no
+/// error in the log.
+#[tokio::test]
+async fn while_the_answer_lags_the_register_sells_offline_and_then_delivers_everything() {
+    let g = backlog_of_three().await;
+    let pool = g.app.db();
+    let (errors, _watching) = Errors::watch();
+    let mark = audit_mark(pool).await;
+
+    g.tax.lag_once();
+    supervisor_drain(&g).await;
+    interrupted(&g, 1).await;
+    let head = begin(pool).await;
+    assert_eq!((head.state.as_str(), head.holds), ("SENT", 0));
+    issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+    clean(pool).await;
+
+    g.tax.show_as_latest(&doc(pool, "older").await.number);
+    for (n, wait) in [(2usize, MINUTE), (3, 2 * MINUTE)] {
+        // Not due yet: nobody asks, the register goes on selling.
+        let asked = g.tax.last_chks();
+        supervisor_drain(&g).await;
+        supervisor_probe(&g).await;
+        assert_eq!(g.tax.last_chks(), asked, "question {n} waits its turn");
+        assert_eq!(node_mode(pool).await, "OFFLINE");
+        // Due: asked once, still behind.
+        g.app.advance_drain_backoff_for_testing(FN, wait).await;
+        supervisor_probe(&g).await;
+        assert_eq!(g.tax.last_chks(), asked + 1, "question {n}");
+        interrupted(&g, n).await;
+        issue(
+            &g,
+            CASHIER_A,
+            "SELL",
+            &format!("offline-sell-{}", n + 3),
+            CASH_SALE,
+        )
+        .await;
+        clean(pool).await;
+    }
+    assert_eq!(begin(pool).await.holds, 0, "no hold was ever counted");
+    said_behind_once(pool, &head, &doc(pool, "older").await).await;
+
+    g.tax.show_as_latest(&head.number);
+    g.app.advance_drain_backoff_for_testing(FN, 4 * MINUTE).await;
+    supervisor_probe(&g).await;
+    delivered(&g, 6).await;
+    let session: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT offline_session_id) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND offline_session_id IS NOT NULL",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(session, 1, "every offline document in the same session");
+    assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 3);
+    nothing_wrong_was_said(pool, mark).await;
+    assert_eq!(errors.said(), "", "no error in the log");
+}
+
+/// The first BEHIND row moved back by years.
+async fn first_seen_behind_long_ago(pool: &SqlitePool) {
+    let moved = sqlx::query(
+        "UPDATE audit_log SET created_at = '2020-01-15 10:00:00' \
+         WHERE audit_id = (SELECT MIN(audit_id) FROM audit_log WHERE event_type = ?)",
+    )
+    .bind(BEHIND)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(moved.rows_affected(), 1, "fixture: the first row");
+}
+
+async fn attention(pool: &SqlitePool) -> Vec<String> {
+    prro::runtime::ingress::server::build_status(pool, FN, None)
+        .await
+        .expect("the status")
+        .attention
+}
+
+struct At(DateTime<Utc>);
+impl Clock for At {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+/// The register's problems after one tick of the journal a day later (every document then older
+/// than the watchdog's limit).
+async fn problems(pool: &SqlitePool) -> Vec<ProblemRow> {
+    let thresholds = Thresholds::from_cfg(&prro::config::ProblemsCfg::default());
+    let clock = Arc::new(At(Utc::now() + chrono::Duration::hours(24)));
+    Journal::new(pool.clone(), thresholds, clock)
+        .tick()
+        .await
+        .expect("a journal tick");
+    store::list(pool, Some(FN)).await.unwrap()
+}
+
+/// The answer to the drain stays behind past the fifteen minutes: one Warning row for good, the
+/// status carries the code while the register sells offline, and the journal counts it as the tax
+/// service's — the waiting document is no defect of ours.
+#[tokio::test]
+async fn past_fifteen_minutes_the_waiting_document_is_shown_as_the_tax_services() {
+    let g = backlog_of_three().await;
+    let pool = g.app.db();
+    g.tax.lag_once();
+    supervisor_drain(&g).await;
+    interrupted(&g, 1).await;
+    let older = doc(pool, "older").await;
+    g.tax.show_as_latest(&older.number);
+    assert!(audit_rows(pool, WAITS).await.is_empty());
+    assert!(!attention(pool).await.contains(&CODE.to_string()));
+
+    first_seen_behind_long_ago(pool).await;
+    for n in 2..=3 {
+        g.app.advance_drain_backoff_for_testing(FN, 2 * MINUTE).await;
+        supervisor_probe(&g).await;
+        interrupted(&g, n).await;
+    }
+    let head = begin(pool).await;
+    let rows = audit_rows(pool, WAITS).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (entity, row) = &rows[0];
+    assert_eq!(entity, &head.id);
+    assert_eq!(row["asked_by"], "drain", "{row}");
+    assert_eq!(row["doc_lnd"], head.lnd);
+    assert_eq!(row["server_fiscal_no"], head.number.as_str());
+    assert_eq!(row["actual_id_from_dps"], older.number.as_str());
+    assert_eq!(row["first_behind_at"], "2020-01-15 10:00:00");
+    assert!(attention(pool).await.contains(&CODE.to_string()));
+
+    let found = problems(pool).await;
+    let of = |kind: &str| -> Vec<&ProblemRow> { found.iter().filter(|r| r.kind == kind).collect() };
+    let waits = of(WAITS);
+    assert_eq!(waits.len(), 1, "{found:#?}");
+    assert_eq!(waits[0].class(), ProblemClass::TaxService);
+    assert!(of(DRIFT).is_empty(), "{found:#?}");
+    assert!(
+        !of(KIND_DOC_STUCK).iter().any(|r| r.code == "SENT"),
+        "{found:#?}"
+    );
+
+    g.tax.show_as_latest(&head.number);
+    g.app.advance_drain_backoff_for_testing(FN, 4 * MINUTE).await;
+    supervisor_probe(&g).await;
+    delivered(&g, 3).await;
+    assert!(!attention(pool).await.contains(&CODE.to_string()));
+}
+
+// ─── the session's END ───────────────────────────────────────────────────────────────────────
+
+async fn converge(g: &Gateway) -> TickSummary {
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    g.app
+        .converge_online_for_fn(FN, &view)
+        .await
+        .expect("a convergence tick")
+}
+
+/// The END of the session taken, and the answer about it behind: any other hold of the END. The run
+/// ends well with nothing escalated and the drain not interrupted (nothing may follow an END in its
+/// session); the next tick, due at once, finalizes over the issued END without asking or sending
+/// again, and the online convergence confirms the END.
+#[tokio::test]
+async fn the_sessions_end_and_the_answer_behind_the_next_tick_closes_the_session() {
+    let g = backlog_of_three().await;
+    let pool = g.app.db();
+    let (errors, _watching) = Errors::watch();
+    let (mark, sends) = (audit_mark(pool).await, g.tax.sends());
+    g.tax.lag_in(4); // the BEGIN, three sales, the END
+
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends + 5, "the END sent");
+    let last = end(pool).await;
+    assert_eq!((last.state.as_str(), last.holds), ("SENT", 0));
+    said_behind_once(pool, &last, &doc(pool, "offline-sell-3").await).await;
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+    assert!(audit_rows(pool, INTERRUPTED).await.is_empty());
+    assert!(audit_rows(pool, HALTED).await.is_empty());
+    clean(pool).await;
+
+    let asked = g.tax.last_chks();
+    supervisor_drain(&g).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED".to_string()]);
+    assert_eq!((g.tax.sends(), g.tax.last_chks()), (sends + 5, asked));
+    assert_eq!(end(pool).await.state, "SENT", "issued, not confirmed yet");
+    converge(&g).await;
+    nothing_wrong_was_said(pool, mark).await;
+    assert_eq!(errors.said(), "", "no error in the log");
+    delivered(&g, 3).await;
+}
+
+// ─── the other readers of the same question ──────────────────────────────────────────────────
+
+/// The online convergence asks about a resting `KVT1` document (the state set by hand) the same
+/// question: an answer behind is a hold there too, told as the drain's; no error. Then the truth
+/// confirms it.
+#[tokio::test]
+async fn an_online_kvt1_document_and_the_answer_behind_is_held_by_the_convergence() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "older", CASH_SALE).await;
+    g.tax.last_chk_down(true);
+    let answer = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
+    g.tax.last_chk_down(false);
+    assert_eq!(doc_state(pool, "asked").await, "SENT", "{answer:?}");
+    set_state(pool, doc(pool, "asked").await.lnd, "KVT1").await;
+    let older = doc(pool, "older").await;
+    g.tax.show_as_latest(&older.number);
+    let mark = audit_mark(pool).await;
+
+    for _ in 0..2 {
+        let summary = converge(&g).await;
+        assert_eq!((summary.held_kvt1, summary.errors), (1, 0), "{summary:?}");
+    }
+    let asked = doc(pool, "asked").await;
+    assert_eq!((asked.state.as_str(), asked.holds), ("KVT1", 0));
+    said_behind_once(pool, &asked, &older).await;
+    nothing_wrong_was_said(pool, mark).await;
+
+    g.tax.show_as_latest(&asked.number);
+    let summary = converge(&g).await;
+    assert_eq!(summary.acked_from_kvt1, 1, "{summary:?}");
+    assert_eq!(doc_state(pool, "asked").await, "ACK");
+    clean(pool).await;
+}
+
+/// The operator's `Accepted` ruling on the held document of a drain stop, with its true number,
+/// while `lastChk` names an older document of ours: refused as today, the Warning row naming the
+/// number shown; nothing of the wait is recorded about the document (the question is a person's).
+/// Once the tax service shows it, the same ruling passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_ruling_is_not_confirmed_by_an_answer_that_is_behind() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    stopped_online_shift(&g, -5).await;
+    let own = g.tax.refused_id();
+    let older = doc(pool, "online-sell").await;
+    g.tax.show_as_latest(&older.number);
+    let channel = open_channel(&g, runner(&g)).await;
+    let ruling = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(pool).await,
+        resolution: "accepted".into(),
+        accepted_fiscal_number: Some(own.clone()),
+        mac_seed: None,
+    };
+    let before = ledger(pool).await;
+
+    let refused = run_command(&g.config_path, ruling.clone(), None).await;
+    assert_eq!(refused.exit_code, 65, "{refused:?}");
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    let rows = audit_rows(pool, NOT_CONFIRMED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["typed_fiscal_number"], own.as_str());
+    assert_eq!(rows[0].1["tax_service_last"], older.number.as_str());
+    assert!(audit_rows(pool, BEHIND).await.is_empty());
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+
+    g.tax.show_as_latest(&own);
+    let accepted = run_command(&g.config_path, ruling, None).await;
+    channel.close().await;
+    assert_eq!(accepted.exit_code, 0, "{accepted:?}");
+    let (_, _, finalized) = tick(&g).await;
+    assert!(finalized, "the drain finishes");
+    clean(pool).await;
+}

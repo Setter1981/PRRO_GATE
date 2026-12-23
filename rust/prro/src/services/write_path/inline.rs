@@ -126,6 +126,11 @@ pub async fn online_confirm(
                  SentFresh + superseded=false cannot produce it (routing breach)"
             )
         }
+        Kvt2ConfirmOutcome::AnswerBehind { .. } => {
+            // Structurally unreachable: only `kvt2_confirm::ask_lastchk_about` yields it (it reads
+            // the ledger); the pure classifier called here never does.
+            unreachable!("online_confirm: classify_check_result does not produce AnswerBehind")
+        }
     }
 }
 

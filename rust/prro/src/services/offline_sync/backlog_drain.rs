@@ -127,6 +127,14 @@
 //!   that document's replay.
 //!   An answer that does not show the document yet is not this: it stays the hold, as before.
 //!   An explicit drain (the operator's) does not interrupt.
+//! - **An answer that is behind** (bd `PRRO_GATE-acif`): `lastChk` about a just-sent, `SENT` or
+//!   `KVT1` document names one of this register's own OLDER taken documents. The document waits
+//!   where it is, recorded by the SENT probe's own rows
+//!   (`boot_phase::append_answer_behind_rows_tx`), with no `consecutive_holds` and no tier; the run
+//!   ends there and REPORTS it ([`DrainSummary::held_because_answer_behind`]), and the supervisor's
+//!   scheduled drain tick interrupts the drain on that report as on the one above: the register
+//!   sells offline and the next due drain asks again. About the session's END it is any other hold
+//!   (`drain_session_end_doc`).
 //! - **An unresolved delivery reservation rests** when the drain would start (a hold under an
 //!   interrupted drain, the register put to `GOING_ONLINE` by hand): the tick is skipped
 //!   (`OFFLINE_DRAIN_SKIPPED_HOLD_RESTS`) before the `OPEN → DRAINING` CAS — its send would meet
@@ -275,6 +283,9 @@ pub struct DrainSummary {
     /// head could not be asked (a transport-level no-answer). Reported only: the drain decides
     /// nothing about the register's mode; the supervisor's scheduled tick reads it.
     held_because_lastchk_not_asked: bool,
+    /// bd `PRRO_GATE-acif` — the tick was held because the tax service's answer about the head is
+    /// behind (module docs). Reported only, like the field above.
+    held_because_answer_behind: bool,
     /// The look before the first send ended in "nothing may be sent" (module docs, "The drain looks
     /// before it sends"). Reported only, like the field above.
     nothing_may_be_sent: bool,
@@ -298,6 +309,7 @@ impl DrainSummary {
             per_doc_failures: Vec::new(),
             finalized: false,
             held_because_lastchk_not_asked: false,
+            held_because_answer_behind: false,
             nothing_may_be_sent: false,
             not_going_online: false,
         }
@@ -347,6 +359,37 @@ impl DrainSummary {
     /// (`drain_interrupt`); the drain itself does not.
     pub fn held_because_lastchk_not_asked(&self) -> bool {
         self.held_because_lastchk_not_asked
+    }
+
+    /// bd `PRRO_GATE-acif` — record that the tick was held because the answer about the head is
+    /// behind.
+    fn record_held_because_answer_behind(&mut self) {
+        self.held_because_answer_behind = true;
+    }
+
+    /// bd `PRRO_GATE-acif` — the tick was held because the tax service, asked about the head, named
+    /// one of this register's own OLDER taken documents: its answer is behind. The supervisor's
+    /// scheduled drain tick interrupts the drain on it (`drain_interrupt`); the drain itself does
+    /// not.
+    pub fn held_because_answer_behind(&self) -> bool {
+        self.held_because_answer_behind
+    }
+
+    /// Count a held document by the state it waits in (a [`DocVerdict::HoldFnDrain`] or a
+    /// [`DocVerdict::AnswerBehindHeld`]).
+    fn record_doc_held(
+        &mut self,
+        doc_id: DocumentId,
+        projection: HoldFnDrainProjection,
+        class: String,
+    ) {
+        match projection {
+            HoldFnDrainProjection::HeldAtKvt1 => self.record_doc_held_at_kvt1(doc_id, class),
+            HoldFnDrainProjection::HeldAtSent => self.record_doc_held_at_sent(doc_id, class),
+            HoldFnDrainProjection::ErRedriveQueued => {
+                self.record_doc_er_redrive_queued(doc_id, class)
+            }
+        }
     }
 
     /// Record a successful per-doc advancement.  Routing is governed
@@ -1628,17 +1671,7 @@ async fn drain_recording<'a>(
                 // `finalize_drain` emits `OFFLINE_DRAIN_PARTIAL` with the
                 // correct reason.
                 let class_str = failure_class_for(class).to_string();
-                match projection {
-                    HoldFnDrainProjection::HeldAtKvt1 => {
-                        summary.record_doc_held_at_kvt1(doc.document_id, class_str);
-                    }
-                    HoldFnDrainProjection::HeldAtSent => {
-                        summary.record_doc_held_at_sent(doc.document_id, class_str);
-                    }
-                    HoldFnDrainProjection::ErRedriveQueued => {
-                        summary.record_doc_er_redrive_queued(doc.document_id, class_str);
-                    }
-                }
+                summary.record_doc_held(doc.document_id, projection, class_str);
                 // **REC-1 Phase 2a.1 (2026-05-24)** — Tier 1+2 degradation
                 // triggers for a persistently-held predecessor (the strict
                 // chain stays blocked behind it across ticks).  ErRedriveQueued
@@ -1678,6 +1711,15 @@ async fn drain_recording<'a>(
                 if lastchk_could_not_be_asked(class, projection) {
                     summary.record_held_because_lastchk_not_asked();
                 }
+                break;
+            }
+            DocVerdict::AnswerBehindHeld { projection } => {
+                // bd `PRRO_GATE-acif` — the tax service's answer about this document is behind: it
+                // waits where it is and the chain stops for THIS tick, counted like any hold (the
+                // scheduled back-off is a hold's). NO tier: the hold counter was not touched. What
+                // becomes of the register's mode is the supervisor's, as above.
+                summary.record_doc_held(doc.document_id, projection, "answer_behind".to_string());
+                summary.record_held_because_answer_behind();
                 break;
             }
             DocVerdict::Failed {
@@ -1859,6 +1901,10 @@ enum DocVerdict {
     /// successor must not be sent off an unconfirmed predecessor).  No tier
     /// (REC-1) accounting: superseded is NOT a transient retry-hold.
     SupersededHeld,
+    /// The tax service's answer about the document is behind
+    /// (`ConfirmDrainOutcome::AnswerBehindHeld`): the drain stops at it for this tick — no tier, no
+    /// escalation — and the summary says why.
+    AnswerBehindHeld { projection: HoldFnDrainProjection },
 }
 
 /// **M3b W12 Commit 2** — projection for [`DocVerdict::HoldFnDrain`]
@@ -2082,6 +2128,10 @@ async fn process_via_stage_send(
                          SentReplay-exclusive; SentFresh cannot produce it \
                          (kvt2_confirm routing regression)"
                     )))
+                }
+                // Just sent, and the tax service still shows the document before it.
+                kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
+                    Ok(DocVerdict::AnswerBehindHeld { projection })
                 }
                 kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
                     // **CS-3 S7-1 F2-kvt2 (2026-07-22)**: structurally unreachable.
@@ -2608,6 +2658,9 @@ async fn process_via_lastchk_replay(
             // successor off an unconfirmed predecessor / wedge.
             Ok(DocVerdict::SupersededHeld)
         }
+        kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
+            Ok(DocVerdict::AnswerBehindHeld { projection })
+        }
         kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
             // **CS-3 S7-1 re-audit F2-kvt2 (2026-07-22)**: the probed SENT doc's
             // last_chk returned NotFound (issuance-ambiguous).  `confirm_drain_doc`
@@ -2736,6 +2789,9 @@ async fn process_via_w12_only(
             // site).  Distinct from the online-convergence tick, which has no
             // chain-head and HOLDS the same outcome (AUD-L5-1 EDIT-D).
             Ok(DocVerdict::SupersededHeld)
+        }
+        kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
+            Ok(DocVerdict::AnswerBehindHeld { projection })
         }
         kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
             // **CS-3 S7-1 F2-kvt2 (2026-07-22)**: structurally unreachable.
@@ -4202,6 +4258,8 @@ async fn drain_session_end_doc(
                 Some(attempt_no.into()),
             )
             .await?;
+            // Every hold ends alike, an answer that is behind (`AnswerBehindHeld`) included: the
+            // END rests `SENT`, issued, and the next tick finalizes over it.
             Ok(matches!(
                 confirm,
                 kvt2_confirm::ConfirmDrainOutcome::Advanced
@@ -5947,7 +6005,10 @@ mod w12_control_surface_tests {
                 DocVerdict::HoldFnDrain { projection, .. } => {
                     let _ = projection; // exhaustive arm reachable
                 }
-                DocVerdict::Advanced | DocVerdict::Failed { .. } | DocVerdict::SupersededHeld => {
+                DocVerdict::Advanced
+                | DocVerdict::Failed { .. }
+                | DocVerdict::SupersededHeld
+                | DocVerdict::AnswerBehindHeld { .. } => {
                     panic!("unexpected non-HoldFnDrain variant")
                 }
             }

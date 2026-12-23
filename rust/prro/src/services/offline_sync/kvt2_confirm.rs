@@ -57,6 +57,9 @@ use crate::db::tx::with_immediate;
 use crate::services::offline_sync::backlog_drain::{
     FailureClass, HoldFnDrainProjection, AUDIT_ENTITY_DOC,
 };
+use crate::services::reconciliation::boot_phase::{
+    answer_behind_rows_committed, append_answer_behind_rows_tx, AnswerBehindRows,
+};
 use crate::services::write_path::types::hex_encode_lower;
 use crate::services::write_path::{kvt2_advance, stage_finalize};
 use crate::transports::dps::channel::DpsChannel;
@@ -167,6 +170,16 @@ pub enum Kvt2ConfirmOutcome {
     /// as a pure `bool` so `classify_check_result` stays pure.
     SupersededHold {
         dps_tip_id: String,
+        sent_replay_trace_attempt_no: Option<i64>,
+    },
+    /// The answer is behind (bd `PRRO_GATE-acif`): the number `lastChk` returned (`dps_tip_id`) is
+    /// one of this register's own taken documents BELOW the asked one (`behind_lnd`).  The document
+    /// was answered with its number, so this says nothing against it — for all three sources.
+    /// Never yielded by [`classify_check_result`]: [`ask_lastchk_about`] reads the ledger for it
+    /// where the classifier found a mismatch.  Document state UNCHANGED.
+    AnswerBehind {
+        dps_tip_id: String,
+        behind_lnd: i64,
         sent_replay_trace_attempt_no: Option<i64>,
     },
 }
@@ -570,6 +583,12 @@ pub enum ConfirmDrainOutcome {
     /// predecessor is unsafe in the strict M2-01 chain).  Resolution of the
     /// superseded doc is owned by B1-v2 doc-scoped confirmation (future).
     SupersededHeld,
+    /// The tax service's answer is behind ([`Kvt2ConfirmOutcome::AnswerBehind`]): the document
+    /// waits where it is (`HeldAtSent` / `HeldAtKvt1`), its rows are written
+    /// (`boot_phase::append_answer_behind_rows_tx`), `consecutive_holds` is NOT incremented — a
+    /// late answer never walks a document to the prolonged-hold row or the stop.  The caller stops
+    /// this tick's drain and asks again on the next one.
+    AnswerBehindHeld { projection: HoldFnDrainProjection },
     /// **CS-3 S7-1 re-audit F2-kvt2 (2026-07-22)** — SentReplay-exclusive: the
     /// probed SENT doc's `last_chk` returned NotFound (DPS has no record of the
     /// `server_fiscal_no`).  This is issuance-AMBIGUOUS (DPS may hold the receipt
@@ -609,6 +628,11 @@ pub enum ConfirmDrainOutcome {
 /// the newest such `lnd`. One pool read before the wire; the wire call outside any transaction
 /// (invariant #1); no write.
 ///
+/// An id that matches neither is asked of the ledger once more, after the wire: the number of one
+/// of the register's own taken documents BELOW `doc_lnd` is an answer that is behind
+/// ([`Kvt2ConfirmOutcome::AnswerBehind`], the SENT probe's rule and read); any other id stays the
+/// classifier's structural drift.
+///
 /// Shared, so that one question is asked and one comparison made: by the drain's confirmation
 /// (inside [`confirm_drain_doc`]) and by the operator's `Accepted` ruling on a document the
 /// drain holds, checked before it is stored
@@ -644,6 +668,31 @@ pub(crate) async fn ask_lastchk_about(
         &newer_submitted_sfns,
     )
     .await;
+    let outcome = match outcome {
+        Kvt2ConfirmOutcome::StructuralDrift {
+            reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected },
+            sent_replay_trace_attempt_no,
+        } => match fiscal_documents::submitted_below_lnd_with_number(
+            pool,
+            fiscal_number,
+            doc_lnd,
+            &observed,
+        )
+        .await
+        .map_err(BootError::Database)?
+        {
+            Some(behind_lnd) => Kvt2ConfirmOutcome::AnswerBehind {
+                dps_tip_id: observed,
+                behind_lnd,
+                sent_replay_trace_attempt_no,
+            },
+            None => Kvt2ConfirmOutcome::StructuralDrift {
+                reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected },
+                sent_replay_trace_attempt_no,
+            },
+        },
+        other => other,
+    };
     Ok((outcome, superseded_max_lnd))
 }
 
@@ -1172,6 +1221,36 @@ pub(crate) async fn confirm_drain_doc(
             )
             .await?;
             Ok(ConfirmDrainOutcome::SupersededHeld)
+        }
+        Kvt2ConfirmOutcome::AnswerBehind {
+            dps_tip_id,
+            behind_lnd,
+            ..
+        } => {
+            let (projection, held_in) = match source {
+                Kvt2ConfirmSource::SentFresh | Kvt2ConfirmSource::SentReplay => {
+                    (HoldFnDrainProjection::HeldAtSent, DocState::Sent)
+                }
+                Kvt2ConfirmSource::Kvt1Reentry => {
+                    (HoldFnDrainProjection::HeldAtKvt1, DocState::Kvt1)
+                }
+            };
+            commit_answer_behind_envelope(
+                pool,
+                AnswerBehindRows {
+                    fiscal_number,
+                    document_id: doc_id,
+                    held_in,
+                    attempt_no: sent_replay_trace_attempt_no,
+                    actual_id: dps_tip_id,
+                    doc_lnd: doc.lnd,
+                    returned_lnd: behind_lnd,
+                    asked_by: "drain",
+                },
+                sent_replay_wire_started.zip(sent_replay_wire_finished),
+            )
+            .await?;
+            Ok(ConfirmDrainOutcome::AnswerBehindHeld { projection })
         }
     }
 }
@@ -2072,6 +2151,49 @@ async fn commit_sent_replay_envelope_1c_superseded(
         fiscal_number: fiscal_number.to_string(),
         source: err,
     })?;
+    Ok(())
+}
+
+/// The envelope of an answer that is behind, one transaction for every source: the SENT probe's
+/// audit rows (`boot_phase::append_answer_behind_rows_tx`) and, where the question has its own
+/// `transport_trace` row (`rows.attempt_no`, allocated by 1c-pre — `SentReplay` only) with the
+/// question's start and end (`wire`), that row completed as the probe completes its own.  NO
+/// document-state CAS, NO `consecutive_holds` increment.
+async fn commit_answer_behind_envelope(
+    pool: &SqlitePool,
+    rows: AnswerBehindRows,
+    wire: Option<(String, String)>,
+) -> Result<(), BootError> {
+    let doc_id = rows.document_id;
+    let fiscal_number = rows.fiscal_number.clone();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            if let Some((attempt_no, (started, finished))) = rows.attempt_no.zip(wire) {
+                let trace_rows = transport_trace::complete_tx(
+                    tx,
+                    doc_id,
+                    attempt_no,
+                    rows.trace_completion(started, finished),
+                )
+                .await?;
+                if trace_rows != 1 {
+                    return Err(anyhow::anyhow!(
+                        "backlog_drain({}): answer-behind trace.complete produced \
+                         rows_affected={trace_rows} for doc {} attempt_no={attempt_no}",
+                        rows.fiscal_number,
+                        hex_encode_lower(doc_id.as_bytes()),
+                    ));
+                }
+            }
+            append_answer_behind_rows_tx(tx, &rows).await
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number,
+        source,
+    })?;
+    answer_behind_rows_committed(doc_id);
     Ok(())
 }
 

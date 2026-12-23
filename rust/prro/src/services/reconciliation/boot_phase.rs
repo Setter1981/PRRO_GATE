@@ -1209,8 +1209,9 @@ pub async fn complete_probe_trace_tip_superseded(
     .await
 }
 
-/// The audit `event_type` of a `SENT` probe answered with one of our own OLDER taken documents
-/// ([`complete_probe_trace_last_chk_behind`]).
+/// The audit `event_type` of a question about a taken document answered with one of our own OLDER
+/// taken documents: the `SENT` probe's ([`complete_probe_trace_last_chk_behind`]) and the offline
+/// drain's, told apart by `asked_by` ([`append_answer_behind_rows_tx`]).
 pub const SENT_PROBE_LAST_CHK_BEHIND_EVENT: &str = "SENT_PROBE_LAST_CHK_BEHIND";
 
 /// The audit `event_type` of a `SENT` document whose answer has been behind for
@@ -1251,32 +1252,23 @@ pub async fn complete_probe_trace_last_chk_behind(
 ) -> anyhow::Result<()> {
     let wire_started = wire_call_started_at.to_string();
     let wire_finished = wire_call_finished_at.to_string();
-    let actual_id_owned = actual_id.to_string();
-    let fiscal_number = fiscal_number.to_string();
-    let audited = BEHIND_AUDITED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(doc_id.as_bytes());
+    let rows = AnswerBehindRows {
+        fiscal_number: fiscal_number.to_string(),
+        document_id: doc_id,
+        held_in: DocState::Sent,
+        attempt_no: Some(attempt_no),
+        actual_id: actual_id.to_string(),
+        doc_lnd,
+        returned_lnd,
+        asked_by: "probe",
+    };
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let n = transport_trace::complete_tx(
                 tx,
                 doc_id,
                 attempt_no,
-                transport_trace::AttemptCompletion {
-                    wire_call_started_at: wire_started,
-                    wire_call_finished_at: wire_finished,
-                    outcome_kind: transport_trace::OutcomeKind::RetryableServer,
-                    server_fiscal_no: Some(actual_id_owned.clone()),
-                    server_status_code: None,
-                    error_kind: Some("LAST_CHK_BEHIND".to_string()),
-                    error_message: Some(format!(
-                        "last_chk returned id={actual_id_owned}, our own older document \
-                         (lnd={returned_lnd} < this doc lnd={doc_lnd}): the answer is behind; \
-                         held in SENT"
-                    )),
-                    retry_class: None,
-                },
+                rows.trace_completion(wire_started, wire_finished),
             )
             .await?;
             if n != 1 {
@@ -1284,78 +1276,150 @@ pub async fn complete_probe_trace_last_chk_behind(
                     "transport_trace last-chk-behind completion: rows_affected = {n} (expected 1; doc {doc_id:?}, attempt_no = {attempt_no})"
                 );
             }
-            let entity_id = hex_lower(doc_id.as_bytes());
-            if !audited {
-                let payload = serde_json::json!({
-                    "document_id": entity_id,
-                    "branch": "c-sent-mismatch-behind",
-                    "attempt_no": attempt_no,
-                    "doc_lnd": doc_lnd,
-                    "actual_id_from_dps": actual_id_owned,
-                    "returned_lnd": returned_lnd,
-                    "rationale":
-                        "SENT doc was answered with its fiscal number; last_chk returned our own OLDER taken document — the answer is behind, not a mismatch; held in SENT, asked again on the next pass",
-                });
-                audit_log::append_tx(
-                    tx,
-                    "fiscal_document",
-                    &entity_id,
-                    SENT_PROBE_LAST_CHK_BEHIND_EVENT,
-                    Severity::Info,
-                    None,
-                    Some(&payload.to_string()),
-                )
-                .await?;
-            }
-            let Some(waits) = fiscal_documents::waiting_answer_behind(&mut **tx, &fiscal_number)
-                .await?
-                .into_iter()
-                .find(|d| d.document_id == doc_id && d.is_shown())
-            else {
-                return Ok::<(), anyhow::Error>(());
-            };
-            if audit_log::exists_tx(
-                tx,
-                "fiscal_document",
-                &entity_id,
-                SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
-            )
-            .await?
-            {
-                return Ok(());
-            }
-            let mut payload = serde_json::json!({
-                "document_id": entity_id,
-                "doc_lnd": waits.lnd,
-                "doc_type": waits.doc_type.as_str(),
-                "server_fiscal_no": waits.server_fiscal_no,
-                "actual_id_from_dps": actual_id_owned,
-                "first_behind_at": waits.first_behind_at,
-                "age_secs": waits.age_secs,
-            });
-            if waits.blocks_z_report() {
-                payload["blocks"] = serde_json::json!("Z_REPORT");
-            }
-            audit_log::append_tx(
-                tx,
-                "fiscal_document",
-                &entity_id,
-                SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
-                Severity::Warning,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await?;
-            Ok(())
+            append_answer_behind_rows_tx(tx, &rows).await
         })
     })
     .await?;
-    // After the commit: a rolled-back row is written by the next pass.
+    answer_behind_rows_committed(doc_id);
+    Ok(())
+}
+
+/// One answer that is behind a document of ours, as its rows tell it
+/// ([`append_answer_behind_rows_tx`]). The SENT probe and the offline drain's confirmation
+/// (`offline_sync::kvt2_confirm`) record the same fact by the same rows.
+pub(crate) struct AnswerBehindRows {
+    pub(crate) fiscal_number: String,
+    pub(crate) document_id: DocumentId,
+    /// The state the document waits in (it is not changed).
+    pub(crate) held_in: DocState,
+    /// The question's own `transport_trace` row, where the asker keeps one.
+    pub(crate) attempt_no: Option<i32>,
+    /// The number the tax service named: our own older document's.
+    pub(crate) actual_id: String,
+    pub(crate) doc_lnd: i64,
+    pub(crate) returned_lnd: i64,
+    /// `"probe"` or `"drain"`.
+    pub(crate) asked_by: &'static str,
+}
+
+impl AnswerBehindRows {
+    /// How the question's own `transport_trace` row ends.
+    pub(crate) fn trace_completion(
+        &self,
+        wire_call_started_at: String,
+        wire_call_finished_at: String,
+    ) -> transport_trace::AttemptCompletion {
+        transport_trace::AttemptCompletion {
+            wire_call_started_at,
+            wire_call_finished_at,
+            outcome_kind: transport_trace::OutcomeKind::RetryableServer,
+            server_fiscal_no: Some(self.actual_id.clone()),
+            server_status_code: None,
+            error_kind: Some("LAST_CHK_BEHIND".to_string()),
+            error_message: Some(format!(
+                "last_chk returned id={}, our own older document \
+                 (lnd={} < this doc lnd={}): the answer is behind; \
+                 held in {}",
+                self.actual_id,
+                self.returned_lnd,
+                self.doc_lnd,
+                self.held_in.as_str(),
+            )),
+            retry_class: None,
+        }
+    }
+}
+
+/// The audit rows of an answer that is behind: [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] (Info), once
+/// per document per run, and [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`] (Warning), once per
+/// document for good, when `fiscal_documents::waiting_answer_behind` shows the document. The caller
+/// calls [`answer_behind_rows_committed`] after its commit.
+pub(crate) async fn append_answer_behind_rows_tx(
+    tx: &mut WriteTxConn<'_>,
+    rows: &AnswerBehindRows,
+) -> anyhow::Result<()> {
+    let entity_id = hex_lower(rows.document_id.as_bytes());
+    let audited = BEHIND_AUDITED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(rows.document_id.as_bytes());
+    if !audited {
+        let held_in = rows.held_in.as_str();
+        let payload = serde_json::json!({
+            "document_id": entity_id,
+            "branch": "c-sent-mismatch-behind",
+            "asked_by": rows.asked_by,
+            "attempt_no": rows.attempt_no,
+            "doc_lnd": rows.doc_lnd,
+            "actual_id_from_dps": rows.actual_id,
+            "returned_lnd": rows.returned_lnd,
+            "rationale": format!(
+                "{held_in} doc was answered with its fiscal number; last_chk returned our own \
+                 OLDER taken document — the answer is behind, not a mismatch; held in {held_in}, \
+                 asked again on the next pass"
+            ),
+        });
+        audit_log::append_tx(
+            tx,
+            "fiscal_document",
+            &entity_id,
+            SENT_PROBE_LAST_CHK_BEHIND_EVENT,
+            Severity::Info,
+            None,
+            Some(&payload.to_string()),
+        )
+        .await?;
+    }
+    let Some(waits) = fiscal_documents::waiting_answer_behind(&mut **tx, &rows.fiscal_number)
+        .await?
+        .into_iter()
+        .find(|d| d.document_id == rows.document_id && d.is_shown())
+    else {
+        return Ok(());
+    };
+    if audit_log::exists_tx(
+        tx,
+        "fiscal_document",
+        &entity_id,
+        SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let mut payload = serde_json::json!({
+        "document_id": entity_id,
+        "doc_lnd": waits.lnd,
+        "doc_type": waits.doc_type.as_str(),
+        "server_fiscal_no": waits.server_fiscal_no,
+        "actual_id_from_dps": rows.actual_id,
+        "asked_by": rows.asked_by,
+        "first_behind_at": waits.first_behind_at,
+        "age_secs": waits.age_secs,
+    });
+    if waits.blocks_z_report() {
+        payload["blocks"] = serde_json::json!("Z_REPORT");
+    }
+    audit_log::append_tx(
+        tx,
+        "fiscal_document",
+        &entity_id,
+        SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+        Severity::Warning,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The transaction of [`append_answer_behind_rows_tx`] has committed: this run has written the
+/// document's Info row. Never before the commit — a rolled-back row is written by the next pass.
+pub(crate) fn answer_behind_rows_committed(doc_id: DocumentId) {
     BEHIND_AUDITED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(*doc_id.as_bytes());
-    Ok(())
 }
 
 /// The audit `event_type` of a `SENT` document completed because the tax service's latest check is
