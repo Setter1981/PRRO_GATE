@@ -3,6 +3,7 @@ test-support	prro	prro	admin_ui::maintenance::tests::a_not_accepted_offline_ruli
 test-support	prro	prro	admin_ui::maintenance::tests::a_not_accepted_ruling_on_a_held_session_end_says_so_in_plain_words	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_readoption_names_the_dropped_offline_codes	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_readoption_says_the_block_is_lifted_only_when_it_was	false
+test-support	prro	prro	admin_ui::maintenance::tests::a_recheck_answered_with_an_older_document_does_not_say_unavailable	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_refused_form_says_what_is_wrong	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_reset_reports_the_mode_in_plain_words	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_ruling_names_cancelled_documents_only_when_there_are_some	false

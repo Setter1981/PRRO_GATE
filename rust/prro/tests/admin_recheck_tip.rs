@@ -700,6 +700,41 @@ async fn a_transport_failure_leaves_the_register_blocked() {
     assert!(audits(app.db(), "ADMIN_TIP_BLOCK_KEPT").await.is_empty());
 }
 
+/// The tax service names our OLDER document: its answer is behind — neither a lift nor a kept
+/// block, "ask later"; the true answer then lifts it as ever.
+#[tokio::test]
+async fn an_answer_that_is_behind_leaves_the_register_blocked_until_the_true_one() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    sell(&app, 1, Ok(ack("SFN-1", vec![]))).await;
+    sell(&app, 2, Ok(ack("SFN-2", vec![]))).await;
+    tip_guard_blocks(&app, Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()))).await;
+    let stub = TaxServiceStub::new();
+    stub.push_last(Ok(ack("SFN-1", vec![])));
+    stub.push_last(Ok(ack("SFN-2", vec![])));
+
+    let err = recheck(&app, &stub).await.unwrap_err();
+
+    match &err {
+        AdminError::TipRecheckUnavailable { reason, .. } => assert_eq!(
+            reason,
+            prro::services::reconciliation::tip_block::REASON_ANSWER_BEHIND
+        ),
+        other => panic!("expected TipRecheckUnavailable, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 75);
+    assert_eq!(node_mode(app.db()).await, "BLOCKED");
+    assert!(audits(app.db(), "ADMIN_TIP_BLOCK_LIFTED").await.is_empty());
+    assert!(audits(app.db(), "ADMIN_TIP_BLOCK_KEPT").await.is_empty());
+
+    let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
+    assert!(
+        matches!(outcome, RecheckTipOutcome::Lifted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
 #[tokio::test]
 async fn a_second_run_after_a_lift_is_refused() {
     let (_dir, app) = blocked_by_tip_mismatch(false).await;
