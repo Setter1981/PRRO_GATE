@@ -925,19 +925,18 @@ async fn probe_a_kill_at_the_codes_request() {
         said.push(format!("6 rounds: {}", describe(&lane, &fn_id).await));
         let fiscal_number = fn_id.clone();
         let reason = "probe".to_string();
-        for name in [
-            "recheck-tip",
-            "adopt-register",
-            "check-held",
-            "retry-delivery",
-            "deliver-rest",
-            "not-accepted",
-            "resume-delivery",
-            "reset-stop-mode",
-            "sale",
-            "adopt-register",
-            "sale",
-        ] {
+        let presses: &[&str] = if down {
+            &["mac-reseed", "check-held", "resume-delivery", "sale", "sale", "z"]
+        } else {
+            &["recheck-tip", "adopt-register", "mac-reseed", "z", "sale"]
+        };
+        for name in presses.iter().copied() {
+            if name == "z" {
+                let idem = format!("z-{}", said.len());
+                let a = lane.pos(0, "Z_REPORT", &idem, NO_GOODS).await;
+                said.push(format!("a Z: {a:?} -> {}", describe(&lane, &fn_id).await));
+                continue;
+            }
             if name == "sale" {
                 lane.ticks(6).await;
                 let idem = format!("again-{}", said.len());
@@ -985,6 +984,21 @@ async fn probe_a_kill_at_the_codes_request() {
                     reason,
                 }),
                 "deliver-rest" => rule("not-accepted-offline-deliver-rest"),
+                // The seed the tax service's latest check gives: the hash of its content — the
+                // server's own tip (its `-12` names it too). Nothing held: no reservation to name.
+                "mac-reseed" => Some(ActionRequest::ResolveOperatorPending {
+                    fiscal_number: fn_id.clone(),
+                    reservation_id: held
+                        .as_ref()
+                        .map_or_else(|| "00".repeat(16), |(reservation, _)| reservation.clone()),
+                    resolution: "mac-reseed".into(),
+                    accepted_fiscal_number: None,
+                    mac_seed: lane
+                        .link
+                        .peer(&fn_id)
+                        .tip()
+                        .map(|t| t.iter().map(|b| format!("{b:02x}")).collect()),
+                }),
                 _ => rule(if held.as_ref().is_some_and(|h| h.1) {
                     "not-accepted-offline"
                 } else {
