@@ -48,7 +48,8 @@ pub mod kind {
     /// An operation the device accepted that the gateway refused, or whose sums (a receipt's,
     /// a shift's before a Z) differ from the device's. The run goes on.
     pub const DIVERGED: &str = "diverged";
-    /// The gateway did not answer after every retry (the run stopped there).
+    /// The gateway did not answer after every retry, or kept saying "come back" for
+    /// `run::BUSY_WAIT_CAP` (the run stopped there).
     pub const GATEWAY_UNREACHABLE: &str = "gateway_unreachable";
     /// The gateway does not say the register is a test one (the run stopped; nothing was sent
     /// to it).
@@ -63,11 +64,13 @@ pub mod kind {
     pub const STATE_WRITE_FAILED: &str = "state_write_failed";
     /// The journal could not be appended to (the run stopped).
     pub const JOURNAL_WRITE_FAILED: &str = "journal_write_failed";
+    /// Lines are missing from a serial link's recording (the text names them). The run goes on.
+    pub const SPOOL_GAP: &str = "spool_gap";
     /// The mirror panicked; the text says where.
     pub const PANIC: &str = "panic";
 
     /// Every kind above.
-    pub const ALL: [&str; 9] = [
+    pub const ALL: [&str; 10] = [
         DIVERGED,
         GATEWAY_UNREACHABLE,
         NOT_TEST_REGISTER,
@@ -76,6 +79,7 @@ pub mod kind {
         STATE_READ_FAILED,
         STATE_WRITE_FAILED,
         JOURNAL_WRITE_FAILED,
+        SPOOL_GAP,
         PANIC,
     ];
 }
@@ -94,12 +98,16 @@ pub mod counter {
     pub const RETRIES: &str = "retries";
     /// Answers with HTTP status 500..=599.
     pub const GATEWAY_5XX: &str = "gateway_5xx";
+    /// Times the gateway said "come back" (HTTP 503 `GATEWAY_UPDATING` / `GATEWAY_STARTING`: it
+    /// installs a new version of itself, or is starting) and the mirror waited to send the same
+    /// request again. Such an answer is not an answer: not a divergence, not a `gateway_5xx`.
+    pub const GATEWAY_BUSY_WAITS: &str = "gateway_busy_waits";
     /// Journal results, as in the journal (see the README).
     pub const MATCH: &str = "match";
     pub const DIVERGED: &str = "diverged";
     pub const UNVERIFIED: &str = "unverified";
     pub const NOT_MIRRORED: &str = "not_mirrored";
-    /// Client frames of no fiscal meaning.
+    /// Client frames of no fiscal meaning, and zero receipts on a shift already open.
     pub const IGNORED: &str = "ignored";
     /// Complete spool lines that are not valid spool lines.
     pub const UNREADABLE_LINES: &str = "unreadable_lines";
@@ -107,6 +115,8 @@ pub mod counter {
     pub const SHIFT_OPENED: &str = "shift_opened";
     /// Complete spool lines (reads) not dealt with yet: how far the mirror is behind the tap.
     pub const SPOOL_LINES_PENDING: &str = "spool_lines_pending";
+    /// Holes in a serial link's recording: lines the tap could not write, or a file cut.
+    pub const SPOOL_GAPS: &str = "spool_gaps";
     pub const STATE_WRITES_FAILED: &str = "state_writes_failed";
     pub const JOURNAL_WRITES_FAILED: &str = "journal_writes_failed";
     pub const HEARTBEAT_WRITES_FAILED: &str = "heartbeat_writes_failed";
@@ -114,12 +124,13 @@ pub mod counter {
     pub const STOPPED: &str = "stopped";
 
     /// Every fixed name above.
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 19] = [
         PASSES,
         OPERATIONS_POSTED,
         COMMANDS_POSTED,
         RETRIES,
         GATEWAY_5XX,
+        GATEWAY_BUSY_WAITS,
         MATCH,
         DIVERGED,
         UNVERIFIED,
@@ -128,6 +139,7 @@ pub mod counter {
         UNREADABLE_LINES,
         SHIFT_OPENED,
         SPOOL_LINES_PENDING,
+        SPOOL_GAPS,
         STATE_WRITES_FAILED,
         JOURNAL_WRITES_FAILED,
         HEARTBEAT_WRITES_FAILED,
@@ -183,7 +195,7 @@ fn os_version() -> Option<String> {
 #[cfg(windows)]
 fn os_version() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    // No API for it without `unsafe` (forbidden in this crate); `ver` prints
+    // No API for it without `unsafe` (denied in this crate); `ver` prints
     // "Microsoft Windows [Version 6.0.6002]". Once, at start; no window.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("cmd")

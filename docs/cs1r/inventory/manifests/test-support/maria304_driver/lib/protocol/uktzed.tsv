@@ -1,3 +1,4 @@
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::a_prefix_of_4_6_8_or_10_digits_is_a_code_and_no_other_length_is	false
 test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::cyrillic_item_with_uktzed_preserves_name_intact	false
 test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::eleven_digits_without_hash_is_not_a_match	false
 test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::empty_name_after_prefix_is_still_valid	false
