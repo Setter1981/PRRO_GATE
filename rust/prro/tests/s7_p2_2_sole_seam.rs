@@ -431,6 +431,19 @@ fn production_resend_door_and_resend_held_each_have_exactly_one_caller() {
     assert_eq!(permit[0].file, STAGE_SEND_RS, "{permit:#?}");
 }
 
+/// The operator-only move out of manual reconciliation is not a whitelist edge
+/// (`probe_escalation_recheck.rs`), so its one caller is pinned: the action «Перевірити в ДПС ще
+/// раз», which puts the question right after it or leaves it to a pass that will.
+#[test]
+fn the_move_out_of_manual_reconciliation_has_exactly_one_production_caller() {
+    let sites = production_callers_of("return_probe_escalated_to_sent_tx");
+    assert_eq!(sites.len(), 1, "{sites:#?}");
+    assert_eq!(
+        sites[0].file, "src/services/reconciliation/document_recheck.rs",
+        "{sites:#?}"
+    );
+}
+
 #[test]
 fn named_call_scanner_excludes_the_test_support_seam_gate_but_not_other_cfgs() {
     let snippet = r#"

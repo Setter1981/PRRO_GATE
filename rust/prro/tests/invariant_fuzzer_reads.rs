@@ -206,6 +206,81 @@ async fn a_begin_the_start_was_told_nothing_new_about_lets_the_register_sell_and
     assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
 }
 
+/// The same BEGIN, the start told that the tax service holds NO document of the register: it goes to
+/// manual reconciliation. «Перевірити в ДПС ще раз» (bd `PRRO_GATE-r2vs`) puts it back to `SENT` and
+/// asks nothing itself — a document of an offline session is the delivery's — and on true answers
+/// the register comes back online by itself with every document confirmed.
+#[tokio::test]
+async fn a_begin_rechecked_by_a_person_is_left_to_the_delivery_and_the_register_comes_back() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane.link.drop_at(3, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::EmptyAnswer, 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    let begin = |docs: &[String]| docs.iter().find(|d| d.contains("SESSION_BEGIN")).cloned();
+    let after = docs(&lane).await;
+    assert!(
+        begin(&after).is_some_and(|d| d.ends_with(":REQUIRES_MANUAL_RECONCILIATION")),
+        "fixture: {after:?}"
+    );
+    assert_eq!(mode(&lane).await, "OFFLINE", "fixture");
+
+    let document_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .bind(gateway::FNS[0])
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    let probes = |lane: &Lane| {
+        let (pool, id) = (lane.db().clone(), document_id.clone());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM transport_trace WHERE lower(hex(document_id)) = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let asked = probes(&lane).await;
+    did(&lane).await;
+    let pressed = lane
+        .press(prro::operator_actions::ActionRequest::RecheckDocument {
+            fiscal_number: gateway::FNS[0].into(),
+            document_id: document_id.clone(),
+        })
+        .await
+        .expect("no kill");
+    assert_eq!(pressed.exit_code, 0, "{pressed:?}");
+    assert!(
+        pressed.report.contains("reason=LEFT_TO_OFFLINE_DELIVERY "),
+        "{pressed:?}"
+    );
+    assert_eq!(probes(&lane).await, asked, "the action put no question");
+    assert_eq!(did(&lane).await, vec![], "nor asked the tax service at all");
+    let after = docs(&lane).await;
+    assert!(
+        begin(&after).is_some_and(|d| d.ends_with(":SENT")),
+        "{after:?}"
+    );
+    assert_eq!(mode(&lane).await, "OFFLINE", "the mode is not its business");
+
+    lane.ticks(10).await;
+    let end = docs(&lane).await;
+    assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
+    assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
+    prro::db::invariant_scan::assert_clean(lane.db()).await;
+}
+
 // ─── directed ─────────────────────────────────────────────────────────────────────
 
 /// Register 0's answered request, which must have been answered at all.
