@@ -221,13 +221,7 @@ fn assert_said(said: &ActionReport, exit_code: i32, word: &str, tail: &str) {
 /// `document` refused `code`: exit 64, nothing changed, no row written, the tax service not asked.
 async fn assert_refused_with_nothing_changed(g: &Gateway, idem: &str, code: &str) {
     let pool = g.app.db();
-    let was = (
-        ledger(pool).await,
-        row_of(pool, idem).await,
-        request_row(pool, idem).await,
-        audit_mark(pool).await,
-        g.tax.last_chks(),
-    );
+    let was = everything(g, idem).await;
     let said = act(g, request(pool, idem).await).await;
     assert_eq!(said.exit_code, 64, "{said:?}");
     assert!(said.stdout.is_empty(), "{said:?}");
@@ -235,14 +229,21 @@ async fn assert_refused_with_nothing_changed(g: &Gateway, idem: &str, code: &str
         said.stderr.iter().any(|l| l.contains(&format!("({code})"))),
         "{code}: {said:?}"
     );
-    let now = (
+    let now = everything(g, idem).await;
+    assert_eq!(now, was, "{code}: something changed");
+}
+
+/// The ledger, every column of the document of request `idem`, its request row, the newest audit
+/// row, and how many times the tax service was asked.
+async fn everything(g: &Gateway, idem: &str) -> impl PartialEq + std::fmt::Debug {
+    let pool = g.app.db();
+    (
         ledger(pool).await,
         row_of(pool, idem).await,
         request_row(pool, idem).await,
         audit_mark(pool).await,
         g.tax.last_chks(),
-    );
-    assert_eq!(now, was, "{code}: something changed");
+    )
 }
 
 /// Every column of the document of request `idem` but `updated_at`, as `(name, quoted value)`.
@@ -895,34 +896,24 @@ async fn without_the_registers_key_nothing_is_asked() {
     g.registry = Arc::new(registry);
     let pool = g.app.db();
 
-    let was = (
-        ledger(pool).await,
-        row_of(pool, "probed").await,
-        request_row(pool, "probed").await,
-        audit_mark(pool).await,
-        g.tax.last_chks(),
-    );
+    let was = everything(&g, "probed").await;
     let said = recheck(&g).await;
     assert_eq!(said.exit_code, 64, "{said:?}");
     assert!(
         said.stdout.is_empty() && !said.stderr.is_empty(),
         "{said:?}"
     );
+    assert_eq!(everything(&g, "probed").await, was);
     let now = page(&g).await;
     assert!(!now.offers_the_recheck());
     assert!(now.says().contains(&own), "{}", now.says());
     assert!(now.says().contains(NO_KEY_TEXT), "{}", now.says());
+    let was = everything(&g, "probed").await;
     let (status, text) = now.press(id, true).await;
     assert_ne!(status, 200, "{text}");
     assert!(text.contains(NO_KEY_TEXT), "{text}");
-    let after = (
-        ledger(pool).await,
-        row_of(pool, "probed").await,
-        request_row(pool, "probed").await,
-        audit_mark(pool).await,
-        g.tax.last_chks(),
-    );
-    assert_eq!(after, was);
+    assert_eq!(everything(&g, "probed").await, was);
+    assert_eq!(doc_state(pool, "probed").await, RMR);
 }
 
 // ─── 8. the two entrances ───────────────────────────────────────────────────────

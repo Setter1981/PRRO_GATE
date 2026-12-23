@@ -45,7 +45,8 @@ use crate::services::reconciliation::operator_completion::DeliverRestRefused;
 const RECHECK_ACTION: &str = "Перевірити в ДПС ще раз";
 
 /// The register's cashier key is not loaded: no action can ask the tax service for it.
-const NO_KEY_TEXT: &str = "Ключ касира для цієї каси не завантажено — служба не може звернутися до \
+const NO_KEY_TEXT: &str =
+    "Ключ касира для цієї каси не завантажено — служба не може звернутися до \
      ДПС від її імені.";
 
 /// The button «Продовжити передачу» and its confirmation's title.
