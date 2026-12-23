@@ -78,7 +78,7 @@ pub struct Config {
 
 impl Config {
     /// The cashier the gateway is told, for a cashier named in the spool.
-    fn cashier(&self, in_spool: &str) -> String {
+    pub(crate) fn cashier(&self, in_spool: &str) -> String {
         self.cashier_map
             .get(in_spool)
             .cloned()
@@ -369,7 +369,7 @@ pub fn add_in_equivalent(call: &SpoolCall) -> Option<SpoolCall> {
 
 /// `ProcessCheck` hands a cash advance to `EPZtoCash` when the converted XML's `pc` attribute
 /// reads "ВИДАЧА КОШТІВ" (vk_WebCheck.cs, method 14).
-fn is_cash_advance(xml: &str) -> bool {
+pub(crate) fn is_cash_advance(xml: &str) -> bool {
     let cleaned = clean_xml(xml);
     let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
         return false;

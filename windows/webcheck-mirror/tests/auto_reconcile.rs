@@ -3,6 +3,7 @@
 //! in the way of the mirroring. Every recording, journal and Z here is invented.
 
 mod common;
+mod program;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -793,28 +794,6 @@ fn run_args(dir: &Path, gateway: &str, extra: &[&str]) -> Vec<String> {
     args
 }
 
-/// `run --follow …` in the background: its stdout lines as they come.
-fn follow_program(args: &[String]) -> (std::process::Child, std::sync::mpsc::Receiver<String>) {
-    use std::io::BufRead;
-    let mut child = Command::new(BIN)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = tx.send(line);
-        }
-    });
-    (child, rx)
-}
-
 #[test]
 fn run_follow_compares_by_itself_a_single_run_and_no_reconcile_do_not() {
     let (gateway, sent) = loopback_gateway(gateway_standard());
@@ -840,15 +819,14 @@ fn run_follow_compares_by_itself_a_single_run_and_no_reconcile_do_not() {
     // Following: the pass, then the shift's verdict.
     let rig = Rig::new();
     write_spool(&rig.spool(), &shift(Some(&webcheck_standard())));
-    let (mut child, lines) = follow_program(&run_args(rig.dir.path(), &gateway, &["--follow"]));
+    let (running, lines) = program::start(&run_args(rig.dir.path(), &gateway, &["--follow"]));
     let first = lines
         .recv_timeout(Duration::from_secs(20))
         .expect("the pass line");
     let second = lines
         .recv_timeout(Duration::from_secs(20))
         .expect("the verdict line");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(running);
     assert!(first.starts_with("{\"pass\":"), "{first}");
     assert_eq!(
         said(&second),
@@ -859,7 +837,7 @@ fn run_follow_compares_by_itself_a_single_run_and_no_reconcile_do_not() {
     // Following with --no-reconcile: the pass, and nothing more.
     let rig = Rig::new();
     write_spool(&rig.spool(), &shift(Some(&webcheck_standard())));
-    let (mut child, lines) = follow_program(&run_args(
+    let (running, lines) = program::start(&run_args(
         rig.dir.path(),
         &gateway,
         &["--follow", "--no-reconcile"],
@@ -868,8 +846,7 @@ fn run_follow_compares_by_itself_a_single_run_and_no_reconcile_do_not() {
         .recv_timeout(Duration::from_secs(20))
         .expect("the pass line");
     let more = lines.recv_timeout(Duration::from_secs(3)).ok();
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(running);
     assert!(first.starts_with("{\"pass\":"), "{first}");
     assert_eq!(more, None);
     assert!(!rig.results().exists());

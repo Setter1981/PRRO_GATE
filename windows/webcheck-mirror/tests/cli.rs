@@ -1,5 +1,7 @@
 //! The program as the operator runs it: `prro-webcheck-mirror translate …`.
 
+mod program;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -287,6 +289,75 @@ fn calls_recorded_through_the_add_in_are_counted_under_the_webcheck_call_they_st
             "mirror:ReportZ (add-in)": 1,
         })
     );
+}
+
+// ── answer ───────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (state, journal) = (path("state.json"), path("journal"));
+    let whole = [
+        "answer",
+        "--gateway",
+        "http://127.0.0.1:1",
+        "--state",
+        &state,
+        "--journal-dir",
+        &journal,
+        "--fn-map",
+        "4000000001=4000000002",
+    ];
+    let refused = |args: &[&str], expected: &str| {
+        let output = run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stderr.starts_with(expected), "{args:?}: {stderr}");
+    };
+    for address in ["0.0.0.0:18090", "192.168.0.7:18090", "localhost:18090"] {
+        let args = [&whole[..], &["--listen", address]].concat();
+        refused(&args, &format!("--listen {address}:"));
+    }
+    for (option, wrong) in [
+        ("--answer-budget-seconds", "9"),
+        ("--answer-budget-seconds", "301"),
+        ("--repeat-window-seconds", "0"),
+        ("--repeat-window-seconds", "3601"),
+        ("--print-url", "http://192.168.0.7:9120"),
+        ("--print-url", "http://localhost:9120"),
+        ("--print-url-by-session", "0"),
+        ("--print-url-by-session", "65536"),
+        ("--print-timeout-ms", "0"),
+        ("--print-timeout-ms", "10001"),
+        ("--printer-map", "4000000001="),
+        // 1C's register is the left one of --fn-map; this is the gateway's.
+        ("--printer-map", "4000000002=front"),
+    ] {
+        let args = [&whole[..], &[option, wrong]].concat();
+        let named = wrong.strip_suffix("=front").unwrap_or(wrong);
+        refused(&args, &format!("{option} {named}:"));
+    }
+    refused(&[&whole[..], &["folder"]].concat(), "answer needs no spool");
+    refused(&whole[..7], "answer needs at least one --fn-map");
+    refused(&whole[..5], "answer needs --journal-dir DIR");
+    refused(&whole[..3], "answer needs --state FILE");
+    refused(&whole[..1], "answer needs --gateway URL");
+    for args in [
+        &["answer-pending"][..],
+        &["answer-pending", "forget"],
+        &["answer-pending", "list", "key"],
+        &["answer-pending", "send", "key"],
+    ] {
+        refused(args, "answer-pending needs list, forget KEY or resend KEY");
+    }
+    // The service is not there, and its state file is not touched behind its back.
+    refused(
+        &["answer-pending", "list", "--listen", "127.0.0.1:1"],
+        "http://127.0.0.1:1: the answer service does not answer",
+    );
+    // Nothing was touched by a start that was refused.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────────────────────
@@ -586,7 +657,6 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
 
 #[test]
 fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new_lines() {
-    use std::io::BufRead;
     let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-follow", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("spool")).unwrap();
@@ -597,34 +667,19 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
     std::fs::write(&spool, format!("{}\n", line(1, "OpenShift", &params))).unwrap();
     let (gateway, received) = accepting_gateway();
 
-    let mut child = Command::new(BIN)
-        .args([
-            "run",
-            "--follow",
-            "--gateway",
-            gateway.as_str(),
-            "--state",
-            dir.join("state.json").to_str().unwrap(),
-            "--journal",
-            dir.join("journal.jsonl").to_str().unwrap(),
-            "--fn-map",
-            "4000000001=4000162280",
-            dir.join("spool").to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for l in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = tx.send(l);
-        }
-    });
+    let (mut running, rx) = program::start(&[
+        "run",
+        "--follow",
+        "--gateway",
+        gateway.as_str(),
+        "--state",
+        dir.join("state.json").to_str().unwrap(),
+        "--journal",
+        dir.join("journal.jsonl").to_str().unwrap(),
+        "--fn-map",
+        "4000000001=4000162280",
+        dir.join("spool").to_str().unwrap(),
+    ]);
     let next = |seconds: u64| {
         rx.recv_timeout(std::time::Duration::from_secs(seconds))
             .ok()
@@ -656,10 +711,9 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
     );
     assert_eq!(next(3), None);
     // Still running — it does not exit on its own.
-    assert!(child.try_wait().unwrap().is_none());
+    assert!(running.0.try_wait().unwrap().is_none());
 
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(running);
     assert_eq!(received.lock().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }

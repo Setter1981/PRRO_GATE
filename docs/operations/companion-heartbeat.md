@@ -153,6 +153,8 @@ Counters (all counts):
 | Counter | Meaning |
 |---|---|
 | `calls_forwarded`, `calls_forwarded.<verb>` | Calls passed to the real WebCheck, in total and by method (`FiscalReceipt`, `AddIn.Call`, …). |
+| `calls_answered`, `calls_answered.<verb>` | Calls of the add-in answered from the gateway, WebCheck not there (its `answer` mode); not counted as forwarded. Absent in the tee's own mode. |
+| `answer_failures` | Of those: times the answering service on the PC gave no answer. |
 | `webcheck_threw` | Calls the real WebCheck threw on (the exception reached 1C as it was). |
 | `webcheck_not_found` | Times 1C asked for the tee and the real WebCheck could not be created. |
 | `objects_created` | Tee objects 1C created. |
@@ -168,6 +170,7 @@ Error kinds:
 | `webcheck_threw` | The real WebCheck threw on a call; `text` = method, exception type and message. |
 | `spool_write_failed` | A call could not be appended to the spool (the call itself was answered). |
 | `heartbeat_write_failed` | This file could not be written — recorded once per run of failures, counted every time. |
+| `answer_failed` | The answering service (`prro-webcheck-mirror answer`) gave no answer to a call; 1C was told "false". |
 
 ### webcheck-mirror
 

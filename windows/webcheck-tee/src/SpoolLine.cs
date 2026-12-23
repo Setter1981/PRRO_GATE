@@ -143,6 +143,8 @@ namespace PrroWebCheckTee
         /// The same, with the parameters as they were AFTER the call (`out`) — the add-in hands
         /// results back through its parameters, and so do the server class's `…EX` methods
         /// through their `ref` one. `outArguments == null` leaves the field out.
+        /// `terminalSession`, the Windows session of the 1С process, is a field a reader may skip:
+        /// on a terminal server a `pid` alone does not say, afterwards, whose 1С it was.
         /// </summary>
         public static string Build(
             DateTimeOffset startedAt,
@@ -153,7 +155,8 @@ namespace PrroWebCheckTee
             string[] outArguments,
             string returned,
             string error,
-            long elapsedMilliseconds)
+            long elapsedMilliseconds,
+            int? terminalSession = null)
         {
             string[] args = RedactArguments(verb, arguments);
             var sb = new StringBuilder(256);
@@ -197,6 +200,10 @@ namespace PrroWebCheckTee
             sb.Append(",\"error\":");
             AppendString(sb, error);
             sb.Append(",\"elapsed_ms\":").Append(elapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
+            if (terminalSession.HasValue)
+            {
+                sb.Append(",\"ts_session\":").Append(terminalSession.Value.ToString(CultureInfo.InvariantCulture));
+            }
             sb.Append('}');
             return sb.ToString();
         }
