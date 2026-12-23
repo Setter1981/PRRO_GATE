@@ -184,8 +184,9 @@ fn a_console_nobody_reads_does_not_hold_1c() {
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
-    // A line is over 100 bytes, a pipe holds 64 KB.
-    for n in 1..=800 {
+    // Past the pipe (64 KB, a line is over 100 bytes) and past the program's own queue of lines
+    // (1000).
+    for n in 1..=2000 {
         assert_eq!(
             call(base, "a", n, 12, json!(["", ""]))["error"],
             Value::Null

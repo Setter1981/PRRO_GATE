@@ -856,10 +856,21 @@ The second entrance (2026-12-22, Linux, on the build server):
   printed, the same document under the same job id, the session's own print service, the copy.
   The request is read by the print service's own types. **Not verified:** a real print service, a
   real printer, a terminal server, what a real 1C sends to `PrintByCheckFn`.
-- 33 tests: `tests/answer_reply.rs` (every method's reply, both outcomes, as a pure function; the
-  fixture of names and numbers), `tests/answer_service.rs` (the program's engine over HTTP against
-  a stub gateway: the three outcomes; each branch of "ask about the earlier one", with the number
-  of POSTs the stub saw; restarts with a pending document and in the middle of a shift; what the
-  journal, the state view and the refusals may hold).
-- **Not verified:** a real 1C, a real gateway behind it, Windows; what a real 1C / BAS reads of
-  each reply and which `Tax` values its packages carry.
+- 11 tests of `tests/answer_reply.rs`: every method's reply, both outcomes, as a pure function; the
+  fixture of names and numbers.
+- 45 tests of `tests/answer_service.rs` (the 10 above among them) drive the **engine inside the
+  test's own process**, over HTTP against a stub gateway: the three outcomes; both kinds of a
+  pending document — by the stub's log of requests, one that may never have arrived is not sent by
+  another document, by a status read or by a restart, and is sent by the same receipt within the
+  window and by `resend`; the window's end; 202 after a lost answer; the budget; a person's
+  orders; restarts; the state file's mode; what the journal, the state view and the refusals hold.
+- 4 tests of `tests/answer_program.rs` drive the **built program**: three tills on two registers
+  in a row and at once, every answer and every console line read; 2000 calls while nobody reads its
+  console; `answer-pending`; that a program started by a test ends with it and inherits nothing.
+  `tests/cli.rs` has the refused starts. An earlier version, tested only through its engine, held
+  the console's lock and never answered a call.
+- Seven deliberate faults, each seen red by the test meant for it: a document sent by another
+  one, `held` after a lost answer, no end to the window, a status read that makes an orphan, 10 s
+  beyond the budget, the console's lock held, an answer that waits for the console.
+- **Not verified:** a real 1C, a real gateway behind it; on Windows it is built, not run; what a
+  real 1C / BAS reads of each reply and which `Tax` values its packages carry.
