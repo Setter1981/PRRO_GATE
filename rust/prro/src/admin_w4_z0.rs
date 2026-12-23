@@ -1627,8 +1627,7 @@ pub async fn run_set_listener(
     let pools = crate::admin::open_for_settings(&cfg)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
-    let result =
-        set_listener_by(&cfg, &pools.main, &pools.secure, &fn_id, port, None, None).await;
+    let result = set_listener_by(&cfg, &pools.main, &pools.secure, &fn_id, port, None, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

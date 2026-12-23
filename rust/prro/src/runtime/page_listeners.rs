@@ -226,7 +226,10 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
 
 /// [`effective`] over the rows as they are now.
 pub async fn load(config: &AppConfig, main: &SqlitePool) -> sqlx::Result<EffectiveSet> {
-    Ok(effective(config, &register_listeners::list_all(main).await?))
+    Ok(effective(
+        config,
+        &register_listeners::list_all(main).await?,
+    ))
 }
 
 /// A port held for a new listener: `listener` is bound to it and listening. Dropped — the port
@@ -290,10 +293,7 @@ pub fn reserve(
 /// Make the page-made listeners bound to `fronts` those of the table: bind what is not bound,
 /// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]).
 /// Returns why a register's listener is not (or not where the table says), by register.
-async fn bind_rows(
-    app: &App,
-    fronts: &ListenerFronts,
-) -> sqlx::Result<HashMap<String, String>> {
+async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<String, String>> {
     let set = load(app.config(), app.db()).await?;
     let mut not_bound: HashMap<String, String> = set
         .skipped
@@ -422,13 +422,8 @@ impl PageListeners {
         actor: Option<&str>,
     ) -> Result<(), CfgAdminError> {
         let turn = self.inner.turn.lock().await;
-        crate::admin_w4_z0::save_listener(
-            self.inner.app.db(),
-            fiscal_number,
-            reserved.addr,
-            actor,
-        )
-        .await?;
+        crate::admin_w4_z0::save_listener(self.inner.app.db(), fiscal_number, reserved.addr, actor)
+            .await?;
         self.inner
             .fronts
             .put_page_listener(fiscal_number, reserved.addr, reserved.listener);

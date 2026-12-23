@@ -149,9 +149,12 @@ const PORT_OUT_OF_RANGE: &str = "Порт слухача — число від 1
 /// The port of the register's listener a person typed; empty — none (the gateway takes a free
 /// one).
 pub(super) fn listener_port(form: &HashMap<String, String>) -> Result<Option<u16>, String> {
-    forms::int(form.get("listener_port").map(String::as_str), "Порт слухача")?
-        .map(|port| u16::try_from(port).map_err(|_| PORT_OUT_OF_RANGE.to_string()))
-        .transpose()
+    forms::int(
+        form.get("listener_port").map(String::as_str),
+        "Порт слухача",
+    )?
+    .map(|port| u16::try_from(port).map_err(|_| PORT_OUT_OF_RANGE.to_string()))
+    .transpose()
 }
 
 /// A message above a page's content.
@@ -1454,7 +1457,10 @@ pub(super) async fn listener_note(
 pub(super) fn listener_not_made(added: &cfg::AddedListener) -> String {
     match added {
         cfg::AddedListener::NotMade(e) => notice(
-            &format!("Касу додано, але слухача для неї не створено. {}", cfg_error_text(e)),
+            &format!(
+                "Касу додано, але слухача для неї не створено. {}",
+                cfg_error_text(e)
+            ),
             Tone::Warn,
         ),
         _ => String::new(),

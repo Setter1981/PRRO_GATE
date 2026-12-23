@@ -165,10 +165,7 @@ async fn a_production_register_is_production_and_a_missing_listener_is_said() {
     assert_eq!(row.fiscal_mode, FiscalMode::Prod);
     // The config names no listener for it: one was made with it, and its address is shown.
     let made = page_listener(&ui.main, FN_B).await.expect("made");
-    assert!(
-        text.contains(&format!("http://127.0.0.1:{made}")),
-        "{text}"
-    );
+    assert!(text.contains(&format!("http://127.0.0.1:{made}")), "{text}");
 
     // A register without one (added before the page made listeners): said, with the way out.
     sqlx::query("DELETE FROM register_listeners")
@@ -263,11 +260,7 @@ async fn the_listener_section_sets_the_port_and_refuses_in_words() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert!(
-        visible_text(&r.body).contains("закріплені"),
-        "{}",
-        r.body
-    );
+    assert!(visible_text(&r.body).contains("закріплені"), "{}", r.body);
 }
 
 #[tokio::test]

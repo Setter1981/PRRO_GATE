@@ -230,11 +230,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn listener_name(fiscal_number: &str, addr: SocketAddr) -> String {
-    format!(
-        "ingress:rest:{fiscal_number}:{}:{}",
-        addr.ip(),
-        addr.port()
-    )
+    format!("ingress:rest:{fiscal_number}:{}:{}", addr.ip(), addr.port())
 }
 
 /// Bind a listener for the settings page. The error is the system's own — a port taken by
@@ -394,12 +390,7 @@ impl ListenerFronts {
     /// is asked to stop: no new connection there, an idle one closed, a request being answered
     /// finishes (axum's graceful shutdown), and the set's stop still waits for it
     /// ([`Self::quiesced`] — one in-flight count for all).
-    pub fn put_page_listener(
-        &self,
-        fiscal_number: &str,
-        addr: SocketAddr,
-        listener: TcpListener,
-    ) {
+    pub fn put_page_listener(&self, fiscal_number: &str, addr: SocketAddr, listener: TcpListener) {
         let mut pages = lock(&self.pages);
         let old = pages
             .serving
@@ -543,11 +534,7 @@ async fn asked_to_stop(mut stop: watch::Receiver<bool>) {
     }
 }
 
-fn spawn_server(
-    bound: Bound,
-    shared: Arc<Shared>,
-    stop: watch::Receiver<bool>,
-) -> JoinHandle<()> {
+fn spawn_server(bound: Bound, shared: Arc<Shared>, stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let Bound {
         listener,
         router,

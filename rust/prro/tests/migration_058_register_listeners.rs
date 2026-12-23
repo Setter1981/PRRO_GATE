@@ -103,10 +103,19 @@ async fn upgrade_from_057_adds_an_empty_table_that_refuses_what_no_listener_may_
     assert_eq!(register_listeners::list_all(&pool).await.unwrap(), vec![]);
 
     for (what, r) in [
-        ("a port below 1024", insert(&pool, FN, "rest_http", "127.0.0.1", 1023).await),
-        ("a port above 65535", insert(&pool, FN, "rest_http", "127.0.0.1", 65536).await),
+        (
+            "a port below 1024",
+            insert(&pool, FN, "rest_http", "127.0.0.1", 1023).await,
+        ),
+        (
+            "a port above 65535",
+            insert(&pool, FN, "rest_http", "127.0.0.1", 65536).await,
+        ),
         ("no kind", insert(&pool, FN, "", "127.0.0.1", 20000).await),
-        ("no address", insert(&pool, FN, "rest_http", "", 20000).await),
+        (
+            "no address",
+            insert(&pool, FN, "rest_http", "", 20000).await,
+        ),
         (
             "a register the gateway does not have",
             insert(&pool, "4999999999", "rest_http", "127.0.0.1", 20000).await,
@@ -115,15 +124,22 @@ async fn upgrade_from_057_adds_an_empty_table_that_refuses_what_no_listener_may_
         assert!(r.is_err(), "{what}");
     }
     for port in [1024, 65535] {
-        insert(&pool, FN, "rest_http", "127.0.0.1", port).await.unwrap();
-        sqlx::query("DELETE FROM register_listeners").execute(&pool).await.unwrap();
+        insert(&pool, FN, "rest_http", "127.0.0.1", port)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM register_listeners")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }
 
 #[tokio::test]
 async fn a_register_has_one_listener_a_port_one_register_and_the_row_goes_with_its_register() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = prro::db::open_pool(&dir.path().join("main.db")).await.unwrap();
+    let pool = prro::db::open_pool(&dir.path().join("main.db"))
+        .await
+        .unwrap();
     for fiscal_number in [OTHER, FN] {
         sqlx::query(
             "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \

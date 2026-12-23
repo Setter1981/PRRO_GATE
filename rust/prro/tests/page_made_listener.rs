@@ -675,10 +675,7 @@ async fn a_saved_port_busy_at_the_start_leaves_the_register_up_and_another_port_
         .serving(OFTEN, None, |g| async move {
             let page = g.sign_in().await;
             assert!(g.live.current().get(FN).is_some(), "the register is up");
-            for path in [
-                format!("/kasa/{FN}"),
-                format!("/kasa/{FN}/nalashtuvannia"),
-            ] {
+            for path in [format!("/kasa/{FN}"), format!("/kasa/{FN}/nalashtuvannia")] {
                 let shown = page.get(&path).await.body;
                 for part in ["Слухач каси не приймає запитів", "Address already in use"] {
                     assert!(shown.contains(part), "{path} {part}: {shown}");
