@@ -884,52 +884,133 @@ async fn plumbing_a_lost_codes_answer_and_the_tail_re_chained() {
     server_is_the_ledgers_chain(&lane, &fn_id, "re-chained").await;
 }
 
-/// What the register does when the process died at the request, the request taken. Three goings on:
-/// the link up at the start; the link down at the start, a sale offline, the link up; a sale online.
+/// What the register does when the process died at the request, the request taken — the link up at
+/// the start; down at the start and a sale offline; down at the start, then up and a sale online —
+/// and what each button answers then.
 #[tokio::test]
 async fn probe_a_kill_at_the_codes_request() {
+    use prro::operator_actions::ActionRequest;
     let mut said = Vec::new();
-    for link_down in [false, true] {
+    for (what, down, up_before_the_sale) in [
+        ("the link up at the start", false, false),
+        ("the link down at the start, a sale offline", true, false),
+        ("the link down at the start, a sale online", true, true),
+    ] {
         let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
         let fn_id = lane.fns()[0].clone();
+        lane.link
+            .on_codes(link::CodesFault::Kill { took: true });
+        if down {
+            lane.link.down_after_a_kill();
+        }
         open_online(&mut lane).await;
         lane.link.set(LinkState::Refused);
         sale_done(&mut lane, "outage-1").await;
         lane.link.set(LinkState::Up);
-        let mut round = 0;
-        while lane.link.served(CallKind::Codes) == 0 && round < 8 {
-            lane.link
-                .on_codes(link::CodesFault::Kill { took: true });
-            if link_down {
-                lane.link.down_after_a_kill();
-            }
-            lane.ticks(1).await;
-            round += 1;
-        }
+        lane.link
+            .on_codes(link::CodesFault::Kill { took: true });
+        lane.ticks(5).await;
         said.push(format!(
-            "link down at the start: {link_down}; after the kill (round {round}, kills {}): {}",
+            "== {what}; kills {}: {}",
             lane.kills,
             describe(&lane, &fn_id).await
         ));
+        if up_before_the_sale {
+            lane.link.set(LinkState::Up);
+        }
         let a = lane.pos(0, "SELL", "after", CASH_SALE).await;
-        said.push(format!("  a sale: {a:?}"));
+        said.push(format!("a sale: {a:?}"));
         lane.link.set(LinkState::Up);
-        lane.ticks(12).await;
-        said.push(format!(
-            "  12 rounds later: {}",
-            describe(&lane, &fn_id).await
-        ));
-        let a = lane.pos(0, "SELL", "after-2", CASH_SALE).await;
-        said.push(format!("  a sale: {a:?}"));
-        lane.reboot().await;
-        lane.ticks(12).await;
-        said.push(format!(
-            "  a restart and 12 rounds later: {}",
-            describe(&lane, &fn_id).await
-        ));
-        said.push(codes_story(&lane).await);
+        lane.ticks(6).await;
+        said.push(format!("6 rounds: {}", describe(&lane, &fn_id).await));
+        let fiscal_number = fn_id.clone();
+        let reason = "probe".to_string();
+        for name in [
+            "recheck-tip",
+            "adopt-register",
+            "check-held",
+            "retry-delivery",
+            "deliver-rest",
+            "not-accepted",
+            "resume-delivery",
+            "reset-stop-mode",
+            "sale",
+            "adopt-register",
+            "sale",
+        ] {
+            if name == "sale" {
+                lane.ticks(6).await;
+                let idem = format!("again-{}", said.len());
+                let a = lane.pos(0, "SELL", &idem, CASH_SALE).await;
+                said.push(format!("a sale: {a:?}"));
+                said.push(describe(&lane, &fn_id).await);
+                continue;
+            }
+            let held: Option<(String, bool)> = sqlx::query_as(
+                "SELECT lower(hex(r.reservation_id)), fd.offline_fiscal_no IS NOT NULL \
+                 FROM node_state ns JOIN delivery_reservation r \
+                      ON r.reservation_id = ns.active_delivery_reservation_id \
+                 JOIN fiscal_documents fd ON fd.document_id = r.document_id \
+                 WHERE ns.fiscal_number = ?",
+            )
+            .bind(&fn_id)
+            .fetch_optional(lane.db())
+            .await
+            .unwrap();
+            let fiscal_number = fiscal_number.clone();
+            let reason = reason.clone();
+            let rule = |resolution: &str| {
+                held.as_ref()
+                    .map(|(reservation, _)| ActionRequest::ResolveOperatorPending {
+                        fiscal_number: fn_id.clone(),
+                        reservation_id: reservation.clone(),
+                        resolution: resolution.to_string(),
+                        accepted_fiscal_number: None,
+                        mac_seed: None,
+                    })
+            };
+            let action = match name {
+                "recheck-tip" => Some(ActionRequest::RecheckTip { fiscal_number }),
+                "adopt-register" => Some(ActionRequest::AdoptRegister {
+                    fiscal_number,
+                    next_z_number: None,
+                    dry_run: false,
+                    resume_after_other_program: true,
+                }),
+                "check-held" => Some(ActionRequest::CheckHeld { fiscal_number }),
+                "retry-delivery" => Some(ActionRequest::RetryDelivery { fiscal_number }),
+                "resume-delivery" => Some(ActionRequest::ResumeDelivery { fiscal_number }),
+                "reset-stop-mode" => Some(ActionRequest::ResetStopMode {
+                    fiscal_number,
+                    reason,
+                }),
+                "deliver-rest" => rule("not-accepted-offline-deliver-rest"),
+                _ => rule(if held.as_ref().is_some_and(|h| h.1) {
+                    "not-accepted-offline"
+                } else {
+                    "not-accepted"
+                }),
+            };
+            let Some(action) = action else { continue };
+            let report = lane.press(action).await.map(|p| p.report);
+            said.push(format!(
+                "{name}: {} -> {}",
+                report.unwrap_or_default().replace("\nTRACE", ""),
+                describe(&lane, &fn_id).await
+            ));
+        }
     }
-    panic!("\nTRACE   {}", said.join("\nTRACE   "));
+    let cut: Vec<String> = said
+        .iter()
+        .flat_map(|l| {
+            let chars: Vec<char> = l.chars().take(800).collect();
+            chars
+                .chunks(260)
+                .map(|c| c.iter().collect::<String>())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    panic!("\nTRACE   {}", cut.join("\nTRACE   "));
 }
 
 /// Three registers in one gateway over one database and one link: each its own server.

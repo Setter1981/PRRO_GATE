@@ -312,8 +312,8 @@ impl LinkChannel {
     }
 
     /// `fault` happens to the next request for offline codes, whichever register's. A drop or a
-    /// refusal: the link is `Up` until then. A kill is armed for the next step only, as
-    /// [`Self::kill_at`]'s.
+    /// refusal: the link is `Up` until then. The mark waits for that request — a kill too, unlike
+    /// [`Self::kill_at`]'s — until the link's state is next set.
     pub fn on_codes(&self, fault: CodesFault) {
         let mut inner = self.inner.lock().unwrap();
         if !matches!(fault, CodesFault::Kill { .. }) {
@@ -501,12 +501,7 @@ impl LinkChannel {
 
     /// Clear a kill mark that did not fire (the step made fewer calls).
     pub fn disarm_kill(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.kill_at = None;
-        inner.down_after_a_kill = false;
-        if matches!(inner.on_codes, Some(CodesFault::Kill { .. })) {
-            inner.on_codes = None;
-        }
+        self.inner.lock().unwrap().kill_at = None;
     }
 
     pub fn kill_armed(&self) -> bool {

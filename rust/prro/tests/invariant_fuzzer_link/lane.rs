@@ -78,7 +78,7 @@ use proptest::prelude::*;
 use sqlx::SqlitePool;
 
 use super::gateway::{self, Answer, Lane};
-use super::link::{CallKind, Fate, LinkState};
+use super::link::{CallKind, CodesFault, Fate, LinkState};
 use super::read_fault::FaultKind;
 use super::reads::Reads;
 
@@ -216,6 +216,16 @@ pub enum Op {
     /// [`Case::new`], wherever it stands; as a step it does nothing.
     OtherProgramBefore {
         reg: usize,
+    },
+    /// The start variant: the registers' offline codes begin as `Pool` says, and the automatic
+    /// request for more is on. Taken by [`Case::new`], wherever it stands.
+    Codes(gateway::Pool),
+    /// `fault` happens to the next request for offline codes, whenever the loop makes it
+    /// (`link::LinkChannel::on_codes`); `down`: a kill takes the link down with it, so the next
+    /// start and what follows find it so.
+    OnCodes {
+        fault: CodesFault,
+        down: bool,
     },
 }
 
@@ -792,7 +802,14 @@ pub struct Case {
 impl Case {
     /// `reads`: the "read answers" lane's part, if the case is that lane's.
     pub async fn new(regs: usize, ops: &[Op], reads: Option<Reads>) -> Case {
-        let lane = Lane::new(regs).await;
+        let pool = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Codes(pool) => Some(*pool),
+                _ => None,
+            })
+            .unwrap_or(gateway::Pool::Plenty);
+        let lane = Lane::with_pool(regs, pool).await;
         let bare = reads.as_ref().is_some_and(|r| r.bare);
         if reads.is_some() {
             lane.link.speak_as_production();
@@ -1177,7 +1194,13 @@ impl Case {
             Op::Person { reg, press } => {
                 self.person_presses(*reg, *press).await;
             }
-            Op::OtherProgramBefore { .. } => {}
+            Op::OnCodes { fault, down } => {
+                self.lane.link.on_codes(*fault);
+                if *down {
+                    self.lane.link.down_after_a_kill();
+                }
+            }
+            Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
         }
     }
 
