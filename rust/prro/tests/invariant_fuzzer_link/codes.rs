@@ -14,8 +14,10 @@
 //! bytes ever left (a reservation with a started call; a send the link delivered or lost) changes
 //! neither its hash nor its stored signed file.
 //!
-//! **P6 and P4** each admit one thing more, exactly: P6 the two rows of [`CODES_FINDINGS`]'
-//! `CODES-1`; P4 the documented refusals of a short pool ([`Case::the_pool_is_short`]).
+//! **P6 and P4** each admit a little more, exactly: P6 the two rows of [`CODES_FINDINGS`]'
+//! `CODES-1` and the one of `CODES-5`; P4 the documented refusals of a short pool
+//! ([`Case::the_pool_is_short`]) and a request the lane itself killed before its document
+//! ([`Case::the_lane_killed_it`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -25,9 +27,9 @@ use prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
 use sha2::{Digest, Sha256};
 
 use super::person::Press;
-use super::{active_hold, is_shift_doc, not_issued, AuditRow, Case, Down, Kind, Op};
+use super::{active_hold, is_shift_doc, not_issued, Ans, AuditRow, Case, Down, Kind, Op};
 use crate::gateway::{self, Pool};
-use crate::link::{content_hash, CodesCall, CodesFault, Fate, LinkEvent};
+use crate::link::{content_hash, CallKind, CodesCall, CodesFault, Fate, LinkEvent};
 
 // ─── the generator ────────────────────────────────────────────────────────────────
 
@@ -305,6 +307,24 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                settle_before_document moves it to the request's hash.",
     },
     CodesFinding {
+        id: "CODES-5",
+        condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
+                    the killed call was that register's latest-check question and that the request \
+                    made no send; the link had earlier lost the answer of a codes request of the \
+                    register that the server took or may have taken",
+        admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
+        still_demanded: "P6 for a second such row and for any other request's; every replay of the \
+                         key answers 422 INBOX_REJECTED; the next request is judged as any",
+        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row",
+        note: "What the row starts: the problem journal records its event type as OUR defect \
+               (problems::classify, the default arm) with no register named (the payload carries \
+               none), and a new such problem wakes the telemetry report (problems/journal.rs, tick); \
+               the maintenance page does not show it (its entity is the request); the node's mode is \
+               not touched (inbox_reaper::apply_reap writes the inbox status and the row). The \
+               question is asked at write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING \
+               only after it, at write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
+    },
+    CodesFinding {
         id: "REST-1",
         condition: "a person ruled `not accepted, deliver the rest` over a document the server \
                     holds, the gateway stored it, and the kept tail was delivered as it was signed",
@@ -341,6 +361,13 @@ pub struct Codes {
     one_sale: HashSet<usize>,
     /// CODES-4: the hashes of the requests the server took whose answer the link dropped.
     answer_lost: HashSet<[u8; 32]>,
+    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
+    maybe_taken: HashSet<usize>,
+    /// CODES-5: did the request just sent die at its question, and the HTTP status it answered.
+    died_at_the_question: bool,
+    status: Option<u16>,
+    /// CODES-5: the keys of the requests that died so, and whether the one row was admitted.
+    dead_requests: HashMap<String, bool>,
     /// REST-1: the stored rulings "deliver the rest" over a document the server held.
     overruled: Vec<Overruled>,
 }
@@ -402,6 +429,9 @@ impl Case {
                     self.codes.answer_lost.extend(c.hash);
                 }
             }
+            if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
+                self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
+            }
             if c.refused == Some(-16) {
                 self.reach.insert(SESSION_OPEN_REFUSAL);
             }
@@ -415,14 +445,103 @@ impl Case {
         }
     }
 
-    /// CODES-1: the Critical rows P6 admits, by `audit_id` (see [`CODES_FINDINGS`]).
+    /// CODES-5's condition (see [`CODES_FINDINGS`]) on the request just sent, from the link's log
+    /// (`before`: its length when the request was sent) and the lane's record of lost answers.
+    pub(super) fn look_at_the_death(
+        &mut self,
+        reg: usize,
+        answer: Option<&gateway::Answer>,
+        before: usize,
+    ) {
+        self.codes.status = answer.map(|a| a.status);
+        let fn_id = &self.lane.registers[reg].fn_id;
+        let events = self.lane.link.events_after(before);
+        let its: Vec<&LinkEvent> = events
+            .iter()
+            .filter(|e| e.phase.starts_with("pos:"))
+            .collect();
+        self.codes.died_at_the_question = answer.is_none()
+            && self.codes.maybe_taken.contains(&reg)
+            && its.iter().all(|e| e.kind != CallKind::Send)
+            && its.last().is_some_and(|e| {
+                e.fate == Fate::Killed
+                    && e.kind == CallKind::LastChk
+                    && e.fn_id.as_ref() == Some(fn_id)
+            });
+    }
+
+    /// The request just sent has key `idem`: if it died at the question, it is remembered.
+    pub(super) fn died_before_its_document(&mut self, idem: &str) {
+        if std::mem::take(&mut self.codes.died_at_the_question) {
+            self.codes
+                .dead_requests
+                .entry(idem.to_string())
+                .or_insert(false);
+        }
+    }
+
+    /// A LANE CORRECTION to P4, under CODES-5's condition: a process the lane killed is not a
+    /// refusal to sell. That one unanswered request only.
+    pub(super) fn the_lane_killed_it(&mut self, idem: &str, ans: &Ans) -> bool {
+        let killed = matches!(ans, Ans::NoAnswer) && self.codes.dead_requests.contains_key(idem);
+        if killed {
+            self.person
+                .count("lane correction: P4 excused a request the lane killed before its document");
+        }
+        killed
+    }
+
+    /// The correction's price: every replay of such a request's key answers the refusal by name.
+    pub(super) fn p3_a_dead_request_is_refused_by_name(&self, idem: &str, ans: &Ans) {
+        if !self.codes.dead_requests.contains_key(idem) {
+            return;
+        }
+        let named = matches!(ans, Ans::Refused(code) if code == "INBOX_REJECTED");
+        if !named || self.codes.status != Some(422) {
+            self.fail(
+                "P3 (an answer is the truth)",
+                format!(
+                    "{idem} died before its document; its replay answered {:?} {ans:?}, not 422 \
+                     INBOX_REJECTED",
+                    self.codes.status
+                ),
+            );
+        }
+    }
+
+    /// CODES-5: is `payload` the one row admitted, of a request that died at the question? (The
+    /// inbox only names the request the row is about.)
+    async fn the_row_of_a_dead_request(&mut self, payload: &str) -> bool {
+        let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        let idem: Option<String> = sqlx::query_scalar(
+            "SELECT idempotency_key FROM ingress_inbox WHERE lower(hex(request_id)) = ?",
+        )
+        .bind(p["request_id"].as_str().unwrap_or_default())
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap();
+        let seen = idem.and_then(|i| self.codes.dead_requests.get_mut(&i));
+        p.get("doc_state").is_some_and(|s| s.is_null())
+            && seen.is_some_and(|seen| !std::mem::replace(seen, true))
+    }
+
+    /// CODES-1 and CODES-5: the Critical rows P6 admits, by `audit_id` (see [`CODES_FINDINGS`]).
     pub(super) async fn codes_rows_admitted(
         &mut self,
         rows: &[AuditRow],
         calls: &[CodesCall],
     ) -> HashSet<i64> {
         let mut admitted = HashSet::new();
-        for (id, event, severity, ..) in rows {
+        for (id, event, severity, payload, _) in rows {
+            if severity == "CRITICAL"
+                && event == "INBOX_REAPER_NO_DOC_TERMINALISED"
+                && self.the_row_of_a_dead_request(payload).await
+            {
+                admitted.insert(*id);
+                self.findings.insert("CODES-5");
+                self.person.count("CODES-5: one row admitted");
+                continue;
+            }
             if severity != "CRITICAL"
                 || !matches!(
                     event.as_str(),

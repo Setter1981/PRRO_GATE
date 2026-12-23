@@ -450,6 +450,15 @@ impl LinkChannel {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 
+    /// How many calls are logged since [`Self::take_events`], and the ones after the first `from`.
+    pub fn events_so_far(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
+
+    pub fn events_after(&self, from: usize) -> Vec<LinkEvent> {
+        self.events.lock().unwrap()[from..].to_vec()
+    }
+
     pub fn state(&self) -> LinkState {
         self.inner.lock().unwrap().state
     }

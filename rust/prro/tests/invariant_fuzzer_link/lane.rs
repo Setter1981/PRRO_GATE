@@ -44,7 +44,7 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -3 and REST-1, each
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
 //!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
@@ -989,6 +989,7 @@ impl Case {
         let idem = format!("r{reg}-{}", self.seq);
         let body = self.lane.body(reg, command, &idem, payload);
         let ans = self.send(reg, command, &body).await;
+        self.died_before_its_document(&idem);
         self.w.takes += 1;
         self.w.reqs.push(Req {
             reg,
@@ -1014,8 +1015,10 @@ impl Case {
         };
         self.asked = command;
         self.lane.link.set_phase(phase);
+        let before = self.lane.link.events_so_far();
         let answer = self.lane.submit(reg, body).await;
         self.lane.link.set_phase("idle");
+        self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
         self.reads_judge(Some((reg, answer.as_ref()))).await;
         if let Some(a) = &answer {
@@ -1319,6 +1322,9 @@ impl Case {
             (r.reg, r.command, r.body.clone(), r.reissued)
         };
         let ans = self.send(reg, command, &body).await;
+        let idem = self.w.reqs[idx].idem.clone();
+        self.p3_a_dead_request_is_refused_by_name(&idem, &ans);
+        self.died_before_its_document(&idem);
         if reissued {
             self.reach.insert("... and its Replay");
         }
@@ -1705,6 +1711,9 @@ impl Case {
             .last()
             .map(|r| r.idem.clone())
             .unwrap_or_default();
+        if self.the_lane_killed_it(&idem, ans) {
+            return;
+        }
         // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
         // unanswered request whose own send made the hold — only where G1's cause can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`

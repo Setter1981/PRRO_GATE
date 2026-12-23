@@ -1245,7 +1245,7 @@ async fn a_kill_at_the_question_before_the_document() -> (Vec<String>, Vec<Strin
 /// that settles a lost codes request: nothing was fiscalised, and the start writes a Critical row
 /// (`INBOX_REAPER_NO_DOC_TERMINALISED`) for an ordinary power cut.
 #[tokio::test]
-#[ignore = "CODES-5: a finding, not fixed"]
+#[ignore = "CODES-5 (bd PRRO_GATE-dc34): a finding, not fixed"]
 async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
     let (reaped, _, story) = a_kill_at_the_question_before_the_document().await;
     assert!(
@@ -1259,6 +1259,33 @@ async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
 async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells() {
     let (_, answers, story) = a_kill_at_the_question_before_the_document().await;
     assert_eq!(answers, ["", "INBOX_REJECTED", "ACK"], "\nTRACE   {story}");
+}
+
+/// CODES-5 through the lane, over a half-open link (P4 judges a sale asked so): the one row
+/// admitted, the killed request excused, its replay refused by name, a new sale judged as any.
+#[test]
+fn codes_5_is_admitted_once_and_its_replay_is_refused_by_name() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::LinkUp,
+            Op::OnCodes {
+                fault: link::CodesFault::Drop { took: true },
+                down: false,
+            },
+            Op::Ticks(6),
+            Op::LinkDown(lane::Down::HalfOpen),
+            Op::Kill { n: 1, took: false },
+            A_SALE,
+            Op::ReplayLast { reg: 0 },
+            Op::LinkUp,
+            A_SALE,
+        ],
+    );
 }
 
 /// CODES-1. The link drops the answer of the automatic request for offline codes, and the journal
