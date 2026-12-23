@@ -270,7 +270,8 @@ pub struct RefModel {
     // the row keeps its OPENING value. This field is the model's mirror of that
     // persisted anchor: it is written to `cash_on_hand` ONLY at a REAL close
     // (online Z happy path, the operator's Accepted ruling on a held Z, the
-    // offline drain finalize), applied as the opening
+    // offline drain finalize, and a close inside a fault window —
+    // `adopt_fault_deferred`), applied as the opening
     // at the NEXT shift-open, and left UNTOUCHED by a force-close (so the next
     // open carries the force-closed shift's opening, exactly like prod).
     pub carry_cash_kop: i64,
@@ -3340,6 +3341,7 @@ impl RefModel {
         .await
         .map(|(m, s, n)| (m.0, s.0, n))
         .unwrap();
+        let shift_before = self.shift_state;
         self.mode = mode;
         self.shift_state = shift_state;
         self.next_lnd = next_lnd;
@@ -3584,6 +3586,36 @@ impl RefModel {
         // `node_state LIMIT 1` row (with two tenants that read handed one FN's drawer
         // to the other's model).
         let fiscal_number: String = self.fn_id.clone();
+        // The cross-shift carry of a shift the window CLOSED by its own closing document (the
+        // night's find of 2026-12-23, `harness_carry_seeded` seed `cc a032d458…1772`): the held
+        // resolver's acceptance of a held Z (edge 10 `Closing → Closed`), or a drain the model
+        // does not predict delivering an offline one (edge 13). Production stores the closing
+        // drawer on exactly these two edges (`shift::transition::closes_by_closing_document`) and
+        // the next shift opens on it; the model's own closes do the same (`apply_online_z_report`,
+        // `apply_operator_complete`, `drain_backlog`), a window's did not, and the next shift
+        // opened on the older carry. Taken HERE, before the legs are re-scoped to an open shift
+        // that is no longer there: the drawer is the model's OWN (its anchor and legs, counted by
+        // the states adopted above) — of reality only the fact of the close is read, from the
+        // shift's ROW (an orphan the start quarantined leaves the projection CLOSED with no
+        // closed shift behind it). A shift the fixture force-closed is `Closed` in the model
+        // before any window, and hands on nothing here, as in production.
+        if matches!(
+            shift_before,
+            ShiftState::Closing | ShiftState::ClosingLocalPendingDrain
+        ) {
+            let closed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM node_state ns \
+                   JOIN shifts s ON s.shift_id = ns.current_shift_id \
+                   WHERE ns.fiscal_number = ? AND s.state = 'CLOSED')",
+            )
+            .bind(&fiscal_number)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if closed {
+                self.carry_cash_kop = self.cash_on_hand();
+            }
+        }
         // bd PRRO_GATE-6hl — the legs' SHIFT SCOPE is adopted too, not just their states.
         //
         // The model normally scopes them itself: a shift-open clears `cash_by_lnd`, mirroring
