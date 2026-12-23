@@ -1327,8 +1327,7 @@ pub struct AnswerBehindDocument {
 impl AnswerBehindDocument {
     /// Whether the answer has been behind long enough for a person to be shown it.
     pub fn is_shown(&self) -> bool {
-        self.age_secs
-            >= crate::services::reconciliation::boot_phase::ANSWER_BEHIND_SHOWN_AFTER_SECS
+        self.age_secs >= crate::services::reconciliation::boot_phase::ANSWER_BEHIND_SHOWN_AFTER_SECS
     }
 
     /// Whether the register refuses the Z report of the shift while this document rests `SENT`: it
