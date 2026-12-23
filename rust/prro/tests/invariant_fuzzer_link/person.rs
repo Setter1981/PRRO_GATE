@@ -42,7 +42,7 @@ use sqlx::SqlitePool;
 
 use prro::operator_actions::ActionRequest;
 
-use super::{active_hold, is_shift_doc, Case, Down, Gaps, Hold, Kind, Op, Shift, B, G4_WAIT};
+use super::{active_hold, is_shift_doc, Ans, Case, Down, Gaps, Hold, Kind, Op, Shift, B, G4_WAIT};
 use crate::gateway::{self, Said};
 use crate::link::LinkState;
 
@@ -112,6 +112,9 @@ pub enum Press {
     /// A ruling out of place: over a hold the server does not have, the button of the OTHER
     /// origin; else the ruling on a reservation already resolved (or none).
     RuleOutOfPlace(Ruling),
+    /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
+    /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
+    SeniorCashiersZ,
 }
 
 fn button() -> impl Strategy<Value = Press> {
@@ -461,8 +464,36 @@ pub const REMEDIES: &[Remedy] = &[
         cause: Cause::ShiftInManualReconciliation,
         name: "remedy: a shift in manual reconciliation",
         when: When::AfterB,
-        press: &[Press::ResumeDelivery],
-        told: "admin-runbook §1 and §3.4; the maintenance page: «Продовжити передачу»",
+        press: &[Press::ResumeDelivery, Press::SeniorCashiersZ],
+        told: "admin-runbook §3.4 (step 3; the maintenance page: «Продовжити передачу») and, when \
+               it is refused DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED, §3.3 (\"a Z-report by a \
+               senior cashier releases the shift\")",
+    },
+];
+
+/// A state a person's TRUTHFUL press leaves and the product names no way out of ("none: escalate",
+/// admin-runbook §3.5): the settle stops for the register, P4 admits its refusals; P1, P2, P3, P6,
+/// P7 and P8 go on.
+pub struct DeadEnd {
+    pub id: &'static str,
+    pub condition: &'static str,
+    pub reproduction: &'static str,
+}
+
+/// The findings of this lane (see [`Case::dead_end`]).
+pub const DEAD_ENDS: &[DeadEnd] = &[
+    DeadEnd {
+        id: "PERSON-1",
+        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
+                    truthful not-accepted-offline on an earlier document, and the tax service \
+                    accepted a document of that offline session",
+        reproduction: "person_1_a_shift_whose_z_a_ruling_cancelled_has_no_way_out",
+    },
+    DeadEnd {
+        id: "PERSON-2",
+        condition: "the current shift is in manual reconciliation and its own offline opening was \
+                    CANCELLED by a truthful not-accepted-offline on an earlier document",
+        reproduction: "person_2_a_shift_whose_opening_a_ruling_cancelled_has_no_way_out",
     },
 ];
 
@@ -580,6 +611,9 @@ const ROWS_OF_A_PRESS: &[&str] = &[
     "ADMIN_GO_ONLINE",
     "ADMIN_TIP_BLOCK_LIFTED",
     "OPERATOR_COMPLETION",
+    // The ruling cancelled the shift's own Z or opening: §3.5's table, the next act is named there.
+    "OPERATOR_COMPLETION_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+    "SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION",
     "OPERATOR_DELIVERY_RETRY",
     "DELIVERY_RETRY_ACCEPTED",
     "DELIVERY_RESUMED_AFTER_STOP",
@@ -714,7 +748,7 @@ impl Case {
             ruled: None,
         };
         match press {
-            Press::Sensible(_) => unreachable!("picked before"),
+            Press::Sensible(_) | Press::SeniorCashiersZ => unreachable!("taken before"),
             Press::ResetStopMode => plain(
                 "reset-stop-mode",
                 ActionRequest::ResetStopMode {
@@ -854,6 +888,7 @@ impl Case {
                 let buttons = self.sensible(reg).await;
                 buttons[k % buttons.len()]
             }
+            Press::SeniorCashiersZ => return self.senior_cashiers_z(reg).await,
             other => other,
         };
         let action = self.concrete(reg, press).await;
@@ -945,6 +980,70 @@ impl Case {
             self.w.regs[reg].rounds_since_press = Some(0);
         }
         said
+    }
+
+    /// [`Press::SeniorCashiersZ`]: the register's cashier is a senior one at the tax service (the
+    /// role as the service's refresh caches it), and sends the Z.
+    async fn senior_cashiers_z(&mut self, reg: usize) -> Option<Said> {
+        use prro::db::repositories::cashier_roles::{replace_for_register, CashierRole};
+        let r = &self.lane.registers[reg];
+        let role = CashierRole {
+            fiscal_number: r.fn_id.clone(),
+            cashier_id: r.cashier.clone(),
+            senior: true,
+            dps_status: Some(1),
+            matched_by: "SKI".into(),
+            refreshed_at: "2026-12-23T00:00:00Z".into(),
+        };
+        replace_for_register(self.lane.db(), &role.fiscal_number.clone(), &[role])
+            .await
+            .unwrap();
+        let mark = self.audit_max().await;
+        let ans = self.request(reg, "Z_REPORT", gateway::NO_GOODS).await;
+        let window = (mark, self.audit_max().await);
+        self.person.windows.push(window);
+        let idx = self.w.reqs.len() - 1;
+        self.p3_answer_is_the_truth(idx, None).await;
+        match ans {
+            Ans::Done { .. } => Some(Said::Done),
+            Ans::Refused(_) => Some(Said::Refused),
+            Ans::NoAnswer => None,
+        }
+    }
+
+    /// The current shift is in manual reconciliation because a truthful ruling cancelled its own
+    /// `SHIFT_OPEN` / `Z_REPORT`: that document's type, and whether the tax service accepted a
+    /// document of its offline session. Until the person's next act the register sells nothing.
+    pub(super) async fn shift_cancelled_by_a_ruling(&self, reg: usize) -> Option<(String, bool)> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT lower(hex(fd.document_id)), fd.doc_type, \
+                    EXISTS (SELECT 1 FROM fiscal_documents o \
+                            WHERE o.offline_session_id = fd.offline_session_id \
+                              AND o.server_fiscal_no IS NOT NULL) \
+             FROM node_state ns \
+             JOIN shifts s ON s.shift_id = ns.current_shift_id \
+             JOIN fiscal_documents fd ON fd.shift_id = s.shift_id \
+             WHERE ns.fiscal_number = ? AND s.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+               AND fd.state = 'CANCELLED' \
+               AND fd.doc_type IN ('SHIFT_OPEN', 'Z_REPORT') \
+             ORDER BY fd.lnd",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        rows.into_iter()
+            .find(|(id, ..)| self.person.given_up.contains(id))
+            .map(|(_, doc_type, accepted)| (doc_type, accepted))
+    }
+
+    /// Does the register stand in one of [`DEAD_ENDS`]?
+    pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
+        match self.shift_cancelled_by_a_ruling(reg).await? {
+            (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
+            (_, true) => Some("PERSON-1"),
+            (_, false) => None,
+        }
     }
 
     /// P7 and P8 (see the module docs).

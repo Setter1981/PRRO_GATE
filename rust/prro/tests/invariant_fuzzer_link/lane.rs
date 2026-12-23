@@ -1631,6 +1631,11 @@ impl Case {
         if self.reads_admits_refusal(reg, ans).await {
             return;
         }
+        // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
+        // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, PERSON-2).
+        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
+            return;
+        }
         let r = &self.w.regs[reg];
         let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
@@ -1685,6 +1690,10 @@ impl Case {
                     continue;
                 }
                 if let Err(why) = self.working(reg).await {
+                    if let Some(finding) = self.dead_end(reg).await {
+                        self.findings.insert(finding);
+                        continue;
+                    }
                     not_working.push((reg, why));
                 }
             }
