@@ -80,10 +80,8 @@ pub enum InlineConfirmOutcome {
     Hold,
     /// Structural drift — `NotFound` / `ServerFiscalIdMismatch` from a
     /// Sent-fresh online send (the server does not recognise the id we just
-    /// got from it).  The caller terminalises the inbox + returns
-    /// `FiscalError::Internal` (500).  An id that is this register's own OLDER
-    /// taken document is no drift but an answer that is behind: a `Hold`
-    /// ([`online_confirm_on_ledger`]).
+    /// got from it).  To the caller the same as `Hold` — the document is issued
+    /// — and recorded ([`online_confirm_on_ledger`]).
     Drift,
 }
 
@@ -106,16 +104,13 @@ pub async fn online_confirm(
         .0
 }
 
-/// [`online_confirm`] of the just-sent document `doc_id`, and one question more (bd
-/// `PRRO_GATE-dhll`): when `lastChk` named ANOTHER number, is it that of one of this register's own
-/// taken documents below `doc_lnd`? Then the answer is behind, not a drift — the rule and the read
-/// of the SENT probe and of the drain (`kvt2_confirm::ask_lastchk_about`): a `Hold`, its rows
-/// written (`asked_by` = `sale`, whatever the document's type), and the online convergence asks
-/// again. Any other number stays the `Drift` it was.
+/// [`online_confirm`] of the just-sent document `doc_id`: its receipt, or `None` — not yet.
 ///
-/// The read and the rows come after the wire call, the read outside any transaction. A database
-/// fault of either says nothing against a document the tax service has just answered with its
-/// number: logged, and a `Hold` too (the convergence asks, and judges, again).
+/// The `Sending → Sent` CAS has stamped the tax service's number, so the document IS issued and the
+/// question only tries to fetch the receipt early: no answer to it refuses the request (bd
+/// `PRRO_GATE-dhll`). With `None` the document stays `SENT`, its request open, and the online
+/// convergence settles it as any other `SENT` document. An answer that does not name the document
+/// is recorded ([`online_confirm_record`]); a database fault there is logged and changes nothing.
 async fn online_confirm_on_ledger(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
@@ -124,71 +119,127 @@ async fn online_confirm_on_ledger(
     doc_id: DocumentId,
     doc_lnd: i64,
     server_fiscal_no: &str,
-) -> InlineConfirmOutcome {
-    let (confirm, observed) = online_confirm_observed(dps, fn_sign, server_fiscal_no).await;
-    let Some(observed) = observed else {
-        return confirm;
-    };
-    let below =
-        fiscal_documents::submitted_below_lnd_with_number(pool, fiscal_number, doc_lnd, &observed)
-            .await;
-    let recorded = match below {
-        Ok(None) => return confirm,
-        Ok(Some(returned_lnd)) => commit_answer_behind_envelope(
+) -> Option<Vec<u8>> {
+    let (confirm, drift) = online_confirm_observed(dps, fn_sign, server_fiscal_no).await;
+    if let Some(reason) = drift {
+        let recorded = online_confirm_record(
             pool,
-            AnswerBehindRows {
-                fiscal_number: fiscal_number.to_string(),
-                document_id: doc_id,
-                held_in: DocState::Sent,
-                attempt_no: None,
-                actual_id: observed,
-                doc_lnd,
-                returned_lnd,
-                asked_by: "sale",
-            },
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    if let Err(error) = recorded {
-        tracing::error!(
             fiscal_number,
-            document_id = %hex_encode_lower(doc_id.as_bytes()),
-            error,
-            "a just-sent document's lastChk named another number, and the ledger could not be \
-             asked or written about it; the document waits SENT"
-        );
+            doc_id,
+            doc_lnd,
+            server_fiscal_no,
+            reason,
+        )
+        .await;
+        if let Err(error) = recorded {
+            tracing::error!(
+                fiscal_number,
+                document_id = %hex_encode_lower(doc_id.as_bytes()),
+                error = format!("{error:#}"),
+                "a just-sent document's lastChk did not name it, and that could not be recorded; \
+                 the document waits SENT"
+            );
+        }
     }
-    InlineConfirmOutcome::Hold
+    match confirm {
+        InlineConfirmOutcome::Acked(kvt1_raw_bytes) => Some(kvt1_raw_bytes),
+        InlineConfirmOutcome::Hold | InlineConfirmOutcome::Drift => None,
+    }
 }
 
-/// The question and its classification, with the number `lastChk` named when it is another one.
+/// What the answer that did not name the just-sent document was, on the document:
+/// - one of this register's own taken documents below `doc_lnd` — behind: the rule, the read and
+///   the rows of the SENT probe and of the drain (`kvt2_confirm::ask_lastchk_about`), `asked_by` =
+///   `sale` whatever the document's type;
+/// - no document at all (for a register's first document that IS "behind") — a Warning,
+///   `INLINE_CONFIRM_EMPTY_ANSWER`;
+/// - any other number — an Error, `INLINE_CONFIRM_DRIFT`.
+///
+/// After the wire call; the read outside any transaction.
+async fn online_confirm_record(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    doc_id: DocumentId,
+    doc_lnd: i64,
+    server_fiscal_no: &str,
+    reason: Kvt2ConfirmStructuralReason,
+) -> anyhow::Result<()> {
+    let (event, severity, payload) = match reason {
+        Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected } => {
+            let below = fiscal_documents::submitted_below_lnd_with_number(
+                pool,
+                fiscal_number,
+                doc_lnd,
+                &observed,
+            )
+            .await?;
+            if let Some(returned_lnd) = below {
+                let rows = AnswerBehindRows {
+                    fiscal_number: fiscal_number.to_string(),
+                    document_id: doc_id,
+                    held_in: DocState::Sent,
+                    attempt_no: None,
+                    actual_id: observed,
+                    doc_lnd,
+                    returned_lnd,
+                    asked_by: "sale",
+                };
+                commit_answer_behind_envelope(pool, rows, None).await?;
+                return Ok(());
+            }
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "doc_lnd": doc_lnd,
+                "expected": expected,
+                "observed": observed,
+            });
+            ("INLINE_CONFIRM_DRIFT", Severity::Error, payload)
+        }
+        // `NotFoundOutsideSentReplay`: the classifier gives no other reason after a fresh send.
+        _ => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "doc_lnd": doc_lnd,
+                "server_fiscal_no": server_fiscal_no,
+            });
+            ("INLINE_CONFIRM_EMPTY_ANSWER", Severity::Warning, payload)
+        }
+    };
+    audit_log::append(
+        pool,
+        "fiscal_document",
+        &hex_encode_lower(doc_id.as_bytes()),
+        event,
+        severity,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The question and its classification, with the reason of a [`InlineConfirmOutcome::Drift`].
 async fn online_confirm_observed(
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     server_fiscal_no: &str,
-) -> (InlineConfirmOutcome, Option<String>) {
+) -> (InlineConfirmOutcome, Option<Kvt2ConfirmStructuralReason>) {
     let result = dps.by_server_fiscal_no(fn_sign, server_fiscal_no).await;
     // `superseded: false` — SEAM-B-3's superseded exception is
     // SentReplay-exclusive; the inline online-confirm path is always
     // SentFresh (the doc was just sent this call), so it can never be
     // superseded by a newer submitted doc.
     let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-    let observed = match &outcome {
-        Kvt2ConfirmOutcome::StructuralDrift {
-            reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, .. },
-            ..
-        } => Some(observed.clone()),
-        _ => None,
-    };
+    let mut drift = None;
     let confirm = match outcome {
         Kvt2ConfirmOutcome::Acked { kvt1_raw_bytes, .. } => {
             InlineConfirmOutcome::Acked(kvt1_raw_bytes)
         }
         Kvt2ConfirmOutcome::Hold { .. } => InlineConfirmOutcome::Hold,
-        Kvt2ConfirmOutcome::StructuralDrift { .. } => InlineConfirmOutcome::Drift,
+        Kvt2ConfirmOutcome::StructuralDrift { reason, .. } => {
+            drift = Some(reason);
+            InlineConfirmOutcome::Drift
+        }
         Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. } => {
             // Structurally unreachable: `classify_check_result` only emits
             // `SentNotFoundDowngrade` for the `SentReplay` source (the
@@ -215,7 +266,7 @@ async fn online_confirm_observed(
             unreachable!("online_confirm: classify_check_result does not produce AnswerBehind")
         }
     };
-    (confirm, observed)
+    (confirm, drift)
 }
 
 /// Decode a `lower(hex(document_id))` (32 lowercase hex chars — the shape
@@ -1946,7 +1997,7 @@ async fn run_staged(
                     )
                     .await
                     {
-                        InlineConfirmOutcome::Acked(kvt1_raw_bytes) => {
+                        Some(kvt1_raw_bytes) => {
                             match advance_to_ack(
                                 pool,
                                 doc_id,
@@ -2070,10 +2121,10 @@ async fn run_staged(
                                 }
                             }
                         }
-                        InlineConfirmOutcome::Hold => Ok(FiscalOutcome {
+                        None => Ok(FiscalOutcome {
                             // Inline lastChk had no KVT1 evidence (transient /
-                            // empty data_sign / an answer that is behind):
-                            // leave the doc at `Sent` → 202
+                            // empty data_sign / an answer that does not name
+                            // the document): leave the doc at `Sent` → 202
                             // IN_PROGRESS; drain/B1 completes the KVT2 confirm.
                             // NOT a terminal failure, NOT a fake ACK. The DPS
                             // id IS known (stamped by stage_send) — informational.
@@ -2084,18 +2135,6 @@ async fn run_staged(
                             report_xml: None,
                             offline: None,
                         }),
-                        InlineConfirmOutcome::Drift => {
-                            // Server does not recognise the id it just gave us;
-                            // the doc stays `Sent`. Terminalise inbox + 500
-                            // (audited divergence — same as the advance-drift arm).
-                            let fe = FiscalError::Internal {
-                                request_id,
-                                code: codes::REPLAY_LEDGER_DRIFT,
-                            };
-                            terminalise_inbox(pool, row, "INLINE_CONFIRM_DRIFT", code_of(&fe))
-                                .await?;
-                            Err(fe)
-                        }
                     }
                 }
             }
