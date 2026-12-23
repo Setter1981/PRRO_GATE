@@ -336,7 +336,43 @@ fn a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z() {
     );
 }
 
-/// PERSON-3. The same case as the test above — the way out exists and works — but the ruling is
+/// The person's steps through the lane, every property judged: the shift above, brought back by
+/// the settle with the table's remedy.
+#[test]
+fn person_the_settle_brings_back_a_shift_whose_z_a_ruling_cancelled() {
+    lane::run_case(1, &a_z_cancelled_by_a_ruling(2));
+}
+
+/// The same, a register the person sent offline over a silent link and never brought back: the
+/// settle presses «Повернутися онлайн».
+#[test]
+fn person_the_settle_brings_back_a_register_sent_offline() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Person {
+                reg: 0,
+                press: lane::person::Press::GoOffline,
+            },
+            Op::LinkDown(lane::Down::Silent),
+            A_SALE,
+        ],
+    );
+}
+
+/// The same, a sale the tax service took and its answer lost: the truthful `accepted`, with the
+/// tax service's own number.
+#[test]
+fn person_a_truthful_accepted_carries_the_servers_number() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[Op::DropAt { n: 1, took: true }, A_SALE, TRUTHFUL_RULING],
+    );
+}
+
+/// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the ruling is
 /// given while the link is down and the drain interrupted (the offline session back in `OPEN`, the
 /// register selling). What the person is told then, by the ruling and by `resume-delivery` after
 /// it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by the offline drain …
