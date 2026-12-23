@@ -82,6 +82,8 @@ try {
     Check 'the Start menu has its shortcuts, the page''s among them' (@(Get-ChildItem -LiteralPath $menu -ErrorAction SilentlyContinue).Count -eq 4 -and @(Get-ChildItem -LiteralPath $menu -Filter '*.url' -ErrorAction SilentlyContinue).Count -eq 1)
     Check 'only the gateway was put there' (-not (Test-Path -LiteralPath (Join-Path $programs 'print-service.exe')) -and -not (Test-Path -LiteralPath (Join-Path $programs 'prro-webcheck-mirror.exe')))
     Check 'the log is beside the installer' ((Read-Text $log) -match '== Gateway')
+    # A word the kit's script prints (HOTOVO): what a person is shown of a failure comes the same way.
+    Check 'and the kit''s Ukrainian output is readable in it' ((Read-Text $log).Contains((-join @(0x413, 0x43E, 0x442, 0x43E, 0x432, 0x43E | ForEach-Object { [char]$_ }))))
 
     Write-Host 'The same installer over it'
     $code = Invoke-Silent $Installer @('/S')

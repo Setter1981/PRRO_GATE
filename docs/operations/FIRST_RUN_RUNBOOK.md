@@ -227,9 +227,9 @@ For the parallel-run rehearsal the kit (`windows/setup`) wraps these commands fo
 register: `gateway-setup.cmd`, `gateway-start.cmd`, `mirror-start.cmd` (see its README).
 
 **Not driven on Windows yet:** signing with a real key, anything that reaches DPS, the test
-suite, and stopping the service. `serve` stops on Ctrl+C only (there is no SIGTERM on Windows),
-and there is no Windows-service wrapper: closing the console window or `taskkill /F` is a hard
-stop. Checked by hand on the same day: after a hard stop the next `serve` starts normally (the
+suite. `serve` in a window stops on Ctrl+C only (there is no SIGTERM on Windows): closing the
+window or `taskkill /F` is a hard stop. As a Windows service it is stopped cleanly
+(`WINDOWS_SERVICE.md`); section 1's installer sets it up that way. Checked by hand on the same day: after a hard stop the next `serve` starts normally (the
 leftover `.pid` file does not block it), and a second `serve` on the same database is refused
 (`singleton lock: another prro process is already running`, exit 70). Recovery of a shift or
 a document that was in flight at the moment of a hard stop has not been driven on Windows.
