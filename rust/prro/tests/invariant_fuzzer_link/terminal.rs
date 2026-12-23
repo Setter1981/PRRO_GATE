@@ -69,6 +69,8 @@ pub struct Hit {
     pub state: String,
     /// The "read answers" finding that sent the document to manual reconciliation, if one did.
     pub finding: Option<&'static str>,
+    /// The inbox reaper wrote that it closed this request over its failed document.
+    pub reaped: bool,
     /// The answers in their order; `at` — the first terminal one.
     pub given: Vec<Given>,
     pub at: usize,
@@ -81,14 +83,15 @@ impl Hit {
             .map_or("never replayed".to_string(), Given::text);
         format!(
             "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
-             {:?}); its first answer: {}\nTRACE   the terminal answer (number {} of {}): {}\nTRACE   its last \
-             replay: {replay}",
+             {:?}; closed by the inbox reaper: {}); its first answer: {}\nTRACE   the terminal \
+             answer (number {} of {}): {}\nTRACE   its last replay: {replay}",
             self.idem,
             self.command,
             self.reg,
             self.document,
             self.state,
             self.finding,
+            self.reaped,
             self.given[0].text(),
             self.at + 1,
             self.given.len(),
@@ -105,23 +108,71 @@ pub struct Known {
 }
 
 /// The known cases (see the module docs).
-pub const P12_KNOWN: &[Known] = &[Known {
-    id: "PRRO_GATE-dhll",
-    what: "the inline confirm of the document just sent is told an OLDER document of the register \
-           (Lag): 500 REPLAY_LEDGER_DRIFT, INLINE_CONFIRM_DRIFT, the key closed; the reads lanes' \
-           READ-1 is the same arm",
-    condition: |hit| {
-        let first = &hit.given[0];
-        hit.at == 0
-            && first.status == Some(500)
-            && first.code == "REPLAY_LEDGER_DRIFT"
-            && first.reads.iter().any(|e| {
-                e.caller.starts_with("inline confirm")
-                    && matches!(e.kind, FaultKind::Lag(_))
-                    && !e.said_nothing
+pub const P12_KNOWN: &[Known] = &[
+    Known {
+        id: "PRRO_GATE-dhll",
+        what: "the inline confirm of the document just sent is told an OLDER document of the \
+               register (Lag): 500 REPLAY_LEDGER_DRIFT, INLINE_CONFIRM_DRIFT, the key closed; the \
+               reads lanes' READ-1 is the same arm",
+        condition: |hit| {
+            refused_by_the_inline_confirm(hit, |e| {
+                matches!(e.kind, FaultKind::Lag(_)) && !e.said_nothing
             })
+        },
     },
-}];
+    Known {
+        id: "PRRO_GATE-dhll (no document)",
+        what: "the same arm, the inline confirm told \"no document of this register\"",
+        condition: |hit| refused_by_the_inline_confirm(hit, |e| e.said_nothing),
+    },
+    Known {
+        id: "READ-2 / PRRO_GATE-3sjt",
+        what: "answered 202 (or done), then one late or empty answer to the convergence's tick \
+               sent the document to manual reconciliation (READ-2), and the replay answers \
+               \"terminally failed\" over it (PRRO_GATE-3sjt: 422 FISCAL_REJECTED; INBOX_REJECTED \
+               once the inbox reaper has closed the row)",
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-2"),
+    },
+    Known {
+        id: "READ-3 / PRRO_GATE-3sjt",
+        what: "the same, the late or empty answer given to a start (READ-3)",
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-3"),
+    },
+    Known {
+        id: "READ-12 / PRRO_GATE-3sjt",
+        what: "the same, the document followed the tax service's latest check, itself in manual \
+               reconciliation, on a true answer (READ-12)",
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-12"),
+    },
+];
+
+/// PRRO_GATE-dhll: the first answer is the refusal, and in that request the inline confirm was
+/// given a broken answer that is `told`.
+fn refused_by_the_inline_confirm(hit: &Hit, told: fn(&ReadEvent) -> bool) -> bool {
+    let first = &hit.given[0];
+    hit.at == 0
+        && first.status == Some(500)
+        && first.code == "REPLAY_LEDGER_DRIFT"
+        && (first.reads.iter()).any(|e| e.caller.starts_with("inline confirm") && told(e))
+}
+
+/// PRRO_GATE-3sjt over `finding`: the lane recorded that the finding sent THIS document to manual
+/// reconciliation, where it stands; the first answer was 202 or done, and every terminal one is a
+/// replay's own — `INBOX_REJECTED` only with the reaper's row for this request.
+fn refused_over_manual_reconciliation(hit: &Hit, finding: &str) -> bool {
+    hit.finding == Some(finding)
+        && hit.state == "REQUIRES_MANUAL_RECONCILIATION"
+        && hit.at > 0
+        && matches!(hit.given[0].status, Some(200 | 202))
+        && (hit.given.iter().filter(|g| g.terminal)).all(|g| {
+            g.status == Some(422)
+                && match g.code.as_str() {
+                    "FISCAL_REJECTED" => true,
+                    "INBOX_REJECTED" => hit.reaped,
+                    _ => false,
+                }
+        })
+}
 
 impl Case {
     /// The documents the server has taken of register `reg`, in its order.
@@ -199,7 +250,19 @@ impl Case {
             .fetch_optional(self.lane.db())
             .await
             .unwrap();
+            let reaped: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM audit_log a JOIN ingress_inbox i \
+                                  ON a.entity_id = lower(hex(i.request_id)) \
+                                WHERE a.event_type = 'INBOX_REAPER_FAILED_DOC_TERMINALISED' \
+                                  AND i.fiscal_number = ? AND i.idempotency_key = ?)",
+            )
+            .bind(fn_id)
+            .bind(&q.idem)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap();
             hits.push(Hit {
+                reaped,
                 reg: q.reg,
                 idem: q.idem.clone(),
                 command: q.command,
@@ -218,11 +281,17 @@ impl Case {
         let judged: usize = (0..self.lane.registers.len())
             .map(|reg| self.taken_by_the_server(reg).len())
             .sum();
-        count("documents the server took in the judged cases", judged);
+        count(
+            "documents the server took in the judged cases".into(),
+            judged,
+        );
         for hit in self.p12_hits().await {
             let known = P12_KNOWN.iter().find(|k| (k.condition)(&hit));
             match known {
-                Some(k) if !self.p12_unmasked => count(k.id, 1),
+                // By the code of the first terminal answer.
+                Some(k) if !self.p12_unmasked => {
+                    count(format!("{}: {}", k.id, hit.given[hit.at].code), 1)
+                }
                 _ => self.fail(P12, hit.text()),
             }
         }
@@ -230,9 +299,9 @@ impl Case {
 }
 
 /// The run's numbers (each test function is its own process under nextest).
-static RUN: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+static RUN: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
-fn count(what: &'static str, n: usize) {
+fn count(what: String, n: usize) {
     *RUN.lock().unwrap().entry(what).or_insert(0) += n;
 }
 
@@ -242,7 +311,10 @@ pub fn print_p12() {
     for (what, n) in run.iter() {
         eprintln!("TRACE   P12 {n:>5}  {what}");
     }
-    for k in P12_KNOWN.iter().filter(|k| !run.contains_key(k.id)) {
-        eprintln!("TRACE   P12     0  {}", k.id);
+    for k in P12_KNOWN {
+        let of_it = format!("{}:", k.id);
+        if !run.keys().any(|what| what.starts_with(&of_it)) {
+            eprintln!("TRACE   P12     0  {}", k.id);
+        }
     }
 }

@@ -171,41 +171,80 @@ fn a_sale_between(before: (FaultKind, usize), after: Vec<Op>) -> ReadsCase {
 /// P12, READ-1's other half: the inline confirm is told "no document of this register" (OK, an
 /// empty id) about the sale it has just sent. The same answer as dhll's.
 #[test]
-#[ignore = "P12 over READ-1: a finding, not fixed: the inline confirm told \"no document\" refuses a \
+#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told \"no document\" refuses a \
             sale the tax service took"]
 fn p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document() {
-    let case = a_sale_between((FaultKind::EmptyAnswer, 1), Vec::new());
-    reads::run_case_masked(&case, false, false);
+    reads::run_case_masked(&a_sale_confirmed_with_no_document(), false, false);
+}
+
+fn a_sale_confirmed_with_no_document() -> ReadsCase {
+    a_sale_between((FaultKind::EmptyAnswer, 1), Vec::new())
+}
+
+/// A sale answered 202 over a silent confirmation; then one late answer, given to `asker`.
+fn a_sale_in_progress_then_a_late_answer(asker: Op) -> ReadsCase {
+    let late = Op::ReadFault {
+        reg: 0,
+        kind: FaultKind::Lag(1),
+        calls: 1,
+    };
+    a_sale_between((FaultKind::Silent, 1), vec![late, asker])
 }
 
 /// P12 over READ-2: the sale is answered 202 (its confirmation silent, an ordinary fault); the
 /// convergence's tick is told the document before it, once, and sends the sale to manual
 /// reconciliation; from then on the key is refused.
 #[test]
-#[ignore = "P12 over READ-2: a finding, not fixed: a sale answered 202 and taken is refused for good \
-            after one late answer to the tick"]
+#[ignore = "PRRO_GATE-3sjt over READ-2: a finding, not fixed: a sale answered 202 and taken is refused \
+            for good after one late answer to the tick"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_the_tick() {
-    let late = Op::ReadFault {
-        reg: 0,
-        kind: FaultKind::Lag(1),
-        calls: 1,
-    };
-    let case = a_sale_between((FaultKind::Silent, 1), vec![late, Op::Ticks(1)]);
+    let case = a_sale_in_progress_then_a_late_answer(Op::Ticks(1));
     reads::run_case_masked(&case, false, false);
 }
 
 /// P12 over READ-3: the same, the late answer given to a start.
 #[test]
-#[ignore = "P12 over READ-3: a finding, not fixed: a sale answered 202 and taken is refused for good \
-            after one late answer to a start"]
+#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a sale answered 202 and taken is refused \
+            for good after one late answer to a start"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start() {
-    let late = Op::ReadFault {
-        reg: 0,
-        kind: FaultKind::Lag(1),
-        calls: 1,
-    };
-    let case = a_sale_between((FaultKind::Silent, 1), vec![late, Op::Reboot]);
+    let case = a_sale_in_progress_then_a_late_answer(Op::Reboot);
     reads::run_case_masked(&case, false, false);
+}
+
+/// The other known cases of P12, as the lanes judge them: each is seen, once, under its own name and
+/// with its own code (after the start the reaper has closed the row, after the tick it has not).
+#[test]
+fn p12_knows_each_of_its_cases_by_name() {
+    let cases = [
+        (
+            a_sale_confirmed_with_no_document(),
+            "PRRO_GATE-dhll (no document)",
+            "REPLAY_LEDGER_DRIFT",
+        ),
+        (
+            a_sale_in_progress_then_a_late_answer(Op::Ticks(1)),
+            "READ-2 / PRRO_GATE-3sjt",
+            "FISCAL_REJECTED",
+        ),
+        (
+            a_sale_in_progress_then_a_late_answer(Op::Reboot),
+            "READ-3 / PRRO_GATE-3sjt",
+            "INBOX_REJECTED",
+        ),
+    ];
+    for (case, id, code) in cases {
+        let hits = reads::run_case_masked(&case, false, true);
+        let [hit] = hits.as_slice() else {
+            panic!("{id}: one request is refused though its document is taken: {hits:#?}");
+        };
+        let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
+            .filter(|k| (k.condition)(hit))
+            .map(|k| k.id)
+            .collect();
+        assert_eq!(known, [id], "{}", hit.text());
+        assert_eq!(hit.given[hit.at].code, code, "{}", hit.text());
+        assert_eq!(hit.reaped, code == "INBOX_REJECTED", "{}", hit.text());
+    }
 }
 
 /// The same case as the lanes judge it: P12 sees it, and it is that known case and no other. (It
