@@ -204,18 +204,27 @@ fn a_full_log_is_moved_aside_whole_lines_only_and_two_files_are_the_most() {
     }
     assert_eq!(read("p.log"), "one--\ntwo--\n");
     log.write_all(b"three\n").unwrap();
-    assert_eq!((read("p.log.1"), read("p.log")), ("one--\ntwo--\n".into(), "three\n".into()));
+    assert_eq!(
+        (read("p.log.1"), read("p.log")),
+        ("one--\ntwo--\n".into(), "three\n".into())
+    );
 
     // Opened again (a restart): what is there counts.
     drop(log);
     let mut log = LogFile::with_max(path, 12).unwrap();
     log.write_all(b"four-\n").unwrap();
     log.write_all(b"five-\n").unwrap();
-    assert_eq!((read("p.log.1"), read("p.log")), ("three\nfour-\n".into(), "five-\n".into()));
+    assert_eq!(
+        (read("p.log.1"), read("p.log")),
+        ("three\nfour-\n".into(), "five-\n".into())
+    );
     // A line longer than a file: kept whole in one of its own.
     log.write_all(b"a line of its own\n").unwrap();
     assert_eq!(read("p.log"), "a line of its own\n");
-    assert_eq!(std::fs::read_dir(dir.path().join("logs")).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("logs")).unwrap().count(),
+        2
+    );
 }
 
 #[test]
@@ -256,8 +265,11 @@ fn a_console_program_with_a_log_file_logs_there() {
     assert!(log.is_file());
 
     // A log that cannot be written is said at once.
-    std::fs::write(&config, format!("log_file = '{}'\n{FILE_PRINTER}", dir.path().display()))
-        .unwrap();
+    std::fs::write(
+        &config,
+        format!("log_file = '{}'\n{FILE_PRINTER}", dir.path().display()),
+    )
+    .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_print-service"))
         .arg("--config")
         .arg(&config)
