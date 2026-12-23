@@ -1421,6 +1421,90 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
     );
 }
 
+/// CODES-3 twice over (2400 cases on 52300e6a, seed 6acda9cf): the receipt resting in `KVT1` is shut
+/// behind a codes request the PC died at; the person puts the chain right (`mac-reseed`), and the one
+/// sale that would confirm the receipt also lifts the stop of the automatic request — the pool is
+/// still short, the next request is the tax service's latest check before the pass that confirms.
+/// Gives how the receipt stands after the first sale and after the second, and the story.
+async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
+    use prro::operator_actions::ActionRequest;
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(&mut lane, "outage-1").await;
+    lane.link.set(LinkState::Up);
+    for _ in 0..8 {
+        if lane.kills > 0 {
+            break;
+        }
+        lane.link
+            .on_codes(link::CodesFault::Kill { took: false });
+        lane.ticks(1).await;
+    }
+    let mut said = vec![describe(&lane, &fn_id).await];
+    lane.link.kill_at(2, true);
+    let a = lane.pos(0, "SELL", "rests", CASH_SALE).await;
+    said.push(format!(
+        "a sale: {a:?} -> {}",
+        describe(&lane, &fn_id).await
+    ));
+    // The PC dies at the next request, taken, and starts with the link down.
+    let kills = lane.kills;
+    lane.link.down_after_a_codes_kill(true);
+    lane.link.on_codes(link::CodesFault::Kill { took: true });
+    lane.ticks(1).await;
+    said.push(format!(
+        "kills {kills} -> {}: {}",
+        lane.kills,
+        describe(&lane, &fn_id).await
+    ));
+    lane.link.set(LinkState::Up);
+    let a = lane.pos(0, "SELL", "held", CASH_SALE).await;
+    said.push(format!(
+        "a sale: {a:?} -> {}",
+        describe(&lane, &fn_id).await
+    ));
+    let held: Option<String> = sqlx::query_scalar(
+        "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state \
+         WHERE fiscal_number = ? AND active_delivery_reservation_id IS NOT NULL",
+    )
+    .bind(&fn_id)
+    .fetch_optional(lane.db())
+    .await
+    .unwrap();
+    let seed = (lane.link.peer(&fn_id).tip())
+        .map(|t| t.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let report = lane
+        .press(ActionRequest::ResolveOperatorPending {
+            fiscal_number: fn_id.clone(),
+            reservation_id: held.unwrap_or_default(),
+            resolution: "mac-reseed".into(),
+            accepted_fiscal_number: None,
+            mac_seed: seed,
+        })
+        .await
+        .map(|p| p.report);
+    said.push(format!("mac-reseed: {report:?}"));
+    let mut rests = Vec::new();
+    for idem in ["first", "second"] {
+        let a = lane.pos(0, "SELL", idem, CASH_SALE).await;
+        lane.ticks(10).await;
+        let now = describe(&lane, &fn_id).await;
+        rests.push(now.contains("SELL:KVT1"));
+        said.push(format!("the {idem} sale: {a:?}, 10 rounds: {now}"));
+    }
+    said.push(codes_story(&lane).await);
+    (rests[0], rests[1], said.join("\nTRACE   "))
+}
+
+/// The first sale does not cure CODES-3 when a codes request follows it, and the second does.
+#[tokio::test]
+async fn a_cure_sale_followed_by_a_codes_request_needs_a_second_one() {
+    let (after_one, after_two, story) = a_cure_sale_and_the_next_codes_request().await;
+    assert_eq!((after_one, after_two), (true, false), "\nTRACE   {story}");
+}
+
 /// REST-1. The person says "not accepted — deliver the rest" of a receipt the tax service HOLDS.
 /// The drain's look reads the tax service's latest check, finds it is that very receipt — what the
 /// tail was signed on — and rightly sends the tail as it is; but the ledger keeps the receipt
