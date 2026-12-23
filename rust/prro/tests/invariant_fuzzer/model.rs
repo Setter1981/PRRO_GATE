@@ -105,6 +105,21 @@ pub enum ExpectedOutcome {
     Replenish { granted: bool },
 }
 
+/// The model's mirror of an outstanding ambiguous code request (`RefModel::pending_t112`) — what
+/// production's settling of it reads, in the model's own symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingT112 {
+    /// The seed the request was built on (production's `built_on_seed`).
+    pub built_on: Option<[u8; 32]>,
+    /// The request's symbol — the peer's tip once it processed it.
+    pub request: [u8; 32],
+    /// The newest accepted document then (production's `accepted_lnd`).
+    pub accepted_lnd: Option<i64>,
+    /// Is the peer's LATEST CHECK (what `lastChk` answers) still the request? It stops being so
+    /// when the peer takes anything else; a `-12` that only DECLARES a tip does not change it.
+    pub peer_latest_is_request: bool,
+}
+
 /// Deterministic in-memory ledger predictor for one `fiscal_number`.
 #[derive(Debug, Clone)]
 pub struct RefModel {
@@ -306,6 +321,22 @@ pub struct RefModel {
     /// it from).
     pub peer_unknown: bool,
 
+    /// 2026-12-21 — an `AmbiguousUnasked` code request whose answer was lost and whose question
+    /// got no answer either: production's OUTSTANDING ambiguity
+    /// (`offline_code_replenish::outstanding_ambiguity`), which the next replenish — or, since
+    /// 2026-12-22, the next ONLINE document — settles first.
+    pub pending_t112: Option<PendingT112>,
+
+    /// 2026-12-22 — the request's symbol the LAST op settled before its online document
+    /// (production's `CLEARED` row with the trigger `before_document`); `None`: it settled
+    /// nothing. The harness holds the real rows to it.
+    pub settled_before_document: Option<[u8; 32]>,
+
+    /// Does `node_state.current_shift_id` name a shift? A reality-synced PRECONDITION
+    /// (`fence_active`'s pattern): the Z's dispatch refuses a register without one before the
+    /// write path's staged lane, so before the step that settles a lost code-request answer.
+    pub current_shift_known: bool,
+
     /// CS-3 S7-2 — is the FN's **active-reservation fence** raised?  This is a STRICTLY WIDER
     /// predicate than `held_reservation.is_some()` and the two must not be conflated:
     /// `held_reservation` is only the `OUTCOME_OBSERVED` + `PENDING_APPLY` window (an
@@ -329,6 +360,12 @@ pub struct RefModel {
     /// shift state is not CREATED / CLOSED / ERROR); `false` for a single register.  An offline
     /// SHIFT_OPEN is then refused before anything is minted.
     pub cashier_busy_elsewhere: bool,
+
+    /// bd `PRRO_GATE-frt` — the shift state the drain's STOP moved the shift from: what prod's
+    /// Critical `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` row records as `current_shift_state`, the
+    /// evidence "resume delivery" cross-checks its derivation against (its D7). `None` when the
+    /// shift is not in manual reconciliation by a drain stop (another escalation, or none).
+    pub drain_stop_from: Option<ShiftState>,
 
     /// PRRO_GATE-91b — the register's time axis: the clock, the stamps the offline / shift
     /// limits are computed from, the emergency regime and the crossings it recorded
@@ -710,8 +747,12 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -745,8 +786,12 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -782,8 +827,12 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -817,8 +866,12 @@ impl RefModel {
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
+            pending_t112: None,
+            settled_before_document: None,
+            current_shift_known: true,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            drain_stop_from: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
@@ -1015,10 +1068,14 @@ impl RefModel {
         // PRRO_GATE-91b — a request past a time limit is refused row-less before anything is
         // minted (`inline::enforce_time_budgets`, in the pre-mint lane after the close reserve).
         self.time.refusal = None;
+        self.settled_before_document = None;
         if let Some(doc) = self.time_judged_doc(op) {
             if self.judge_time(doc).is_some() {
                 return ExpectedOutcome::NoMutation;
             }
+        }
+        if self.reaches_the_document_step(op) {
+            self.settle_before_online_document();
         }
         match op {
             // The clock moves; nothing reaches the gateway.
@@ -1162,7 +1219,11 @@ impl RefModel {
                 self.shift_state = ShiftState::Closed;
                 // The time gate runs before the shift guard: judged on the closed shift (its
                 // SHIFT_OPEN still anchors `node_state.current_shift_id`).
-                self.judge_time(DocType::Sell);
+                if self.judge_time(DocType::Sell).is_none() {
+                    // The shift guard is the acquire's: past the time gate the sale still meets
+                    // the step that settles a lost code-request answer.
+                    self.settle_before_online_document();
+                }
                 ExpectedOutcome::NoMutation
             }
             // A true replay (re-runs an already-DONE row) — no fiscal mutation.
@@ -1260,6 +1321,14 @@ impl RefModel {
     fn peer_accepts(&mut self, tip: [u8; 32]) {
         self.peer_seen.insert(tip);
         self.peer_tip = Some(tip);
+        // 2026-12-21 — the peer's latest check is no longer the outstanding request once it takes
+        // anything else. A `-12` only NAMES its tip (`DPS_RECOVERY_TIP`): it takes nothing, and
+        // its latest check stays what it was.
+        if let Some(pending) = self.pending_t112.as_mut() {
+            if tip != pending.request && tip != DPS_RECOVERY_TIP {
+                pending.peer_latest_is_request = false;
+            }
+        }
     }
 
     /// Peer-tip axis PHASE C (spec §8.3) — ADOPT the peer's tip from the harness.
@@ -1271,12 +1340,19 @@ impl RefModel {
     /// would have derived that peer state itself.  Between faults the mirror is fully independent,
     /// which is where its teeth are.
     pub fn sync_peer_tip(&mut self, class: ModelTipClass, peer_saw_our_tip: bool) {
+        // A hand-over, not a mover: whether the peer's latest check is still an outstanding code
+        // request is read off the class — a document tip means it took one since; a non-document
+        // tip is the request (or a tip a `-12` only declared, which leaves the latest check).
+        let latest_was_request = self.pending_t112.map(|p| p.peer_latest_is_request);
         match class {
             ModelTipClass::Genesis => self.peer_tip = None,
             ModelTipClass::Doc(lnd) => self.peer_accepts(synth_unsigned_hash(lnd)),
             ModelTipClass::NonDoc => {
                 self.peer_accepts(synth_unsigned_hash(ADOPTED_NON_DOC_ORDINAL))
             }
+        }
+        if let (Some(pending), Some(was)) = (self.pending_t112.as_mut(), latest_was_request) {
+            pending.peer_latest_is_request = was && matches!(class, ModelTipClass::NonDoc);
         }
         // bd `PRRO_GATE-h7b` — the `seen` question is handed over for the same reason the tip is:
         // it is a fact about the environment, and across a fault window the model cannot re-derive
@@ -1457,6 +1533,11 @@ impl RefModel {
         }
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
         self.escalate_orphaned_pending_drain_shift();
+        // frt: after an `Accepted` ruling prod's post-step resumes delivery (the shift back to its
+        // state before a drain's stop); with nothing to resume it is a quiet no-op.
+        if matches!(kind, OperatorResolutionKind::Accepted) {
+            self.resume_delivery_after_ruling();
+        }
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
         // (delivery_reservation.rs:1374 `if online`) — an OFFLINE-origin doc already advanced the
         // seed at issuance, so its Accepted completion leaves the tip untouched.  MacReseed is
@@ -1543,6 +1624,26 @@ impl RefModel {
             // mirroring prod's ordering is what turned an internal disagreement into the finding.
             return ExpectedOutcome::Replenish { granted: false };
         }
+        // 2026-12-21 — an OUTSTANDING ambiguity (an earlier `AmbiguousUnasked`) is settled FIRST,
+        // before the request is built (production's step 2c, `clear_locked`), mirroring its rule:
+        // a document accepted since lifts it; the seed moved since, or a peer whose latest check is
+        // no longer that request → refused `CODES_REQUEST_PENDING_CLEAR`, nothing sent, nothing
+        // moved; else the request was processed → the seed advances to it (no codes), then the
+        // leaf plays on that seed.
+        if let Some(pending) = self.pending_t112 {
+            if self.newest_accepted_lnd() > pending.accepted_lnd
+                || self.seed == Some(pending.request)
+            {
+                // Lifted by an accepted document, or the seed already is the request's hash
+                // (`already_there`): over, nothing moves.
+                self.pending_t112 = None;
+            } else if self.seed != pending.built_on || !pending.peer_latest_is_request {
+                return ExpectedOutcome::Replenish { granted: false };
+            } else {
+                self.seed = Some(pending.request);
+                self.pending_t112 = None;
+            }
+        }
         // bd `PRRO_GATE-h7b` — DPS chain-checks the T=112 request, so a leaf is an INTENT, not a
         // fact. On a `<MAC>` it has never accepted it answers `-12` and its tip does not move (live
         // probe, 2026-08-01); on a STALE-but-seen one it accepts and re-bases (the [N=1] H2
@@ -1550,7 +1651,12 @@ impl RefModel {
         let tip_is_foreign = self
             .seed
             .is_some_and(|seed| !self.peer_seen.contains(&seed));
-        if tip_is_foreign && matches!(leaf, ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous) {
+        if tip_is_foreign
+            && matches!(
+                leaf,
+                ReplenishLeaf::Granted | ReplenishLeaf::Ambiguous | ReplenishLeaf::AmbiguousUnasked
+            )
+        {
             return ExpectedOutcome::Replenish { granted: false };
         }
         match leaf {
@@ -1580,14 +1686,117 @@ impl RefModel {
             // comes from a namespace of its own (`AMBIGUOUS_T112_BASE`), so it can never collide
             // with a granted replenish's — see `ambiguous_t112_count` for why reusing that counter
             // is a trap.
+            //
+            // 2026-12-21 — and the same call now ASKS: the simulated tax service's latest check is
+            // the request, so production advances the seed to its hash with its witness — a
+            // granted request without codes. Both sides land on the one fresh symbol; no fork.
             ReplenishLeaf::Ambiguous => {
                 self.ambiguous_t112_count += 1;
-                self.peer_accepts(synth_unsigned_hash(
-                    AMBIGUOUS_T112_BASE - self.ambiguous_t112_count,
-                ));
+                let request = synth_unsigned_hash(AMBIGUOUS_T112_BASE - self.ambiguous_t112_count);
+                self.peer_accepts(request);
+                self.seed = Some(request);
+                ExpectedOutcome::Replenish { granted: false }
+            }
+            // The former `Ambiguous`: the question after the lost answer got no answer either —
+            // nothing on our side, the peer re-based, and the ambiguity is OUTSTANDING.
+            ReplenishLeaf::AmbiguousUnasked => {
+                let built_on = self.seed;
+                let accepted_lnd = self.newest_accepted_lnd();
+                self.ambiguous_t112_count += 1;
+                let request = synth_unsigned_hash(AMBIGUOUS_T112_BASE - self.ambiguous_t112_count);
+                self.peer_accepts(request);
+                self.pending_t112 = Some(PendingT112 {
+                    built_on,
+                    request,
+                    accepted_lnd,
+                    peer_latest_is_request: true,
+                });
                 ExpectedOutcome::Replenish { granted: false }
             }
         }
+    }
+
+    /// 2026-12-22 — does `op`'s request, the time gate passed, reach the write path's step that
+    /// settles a lost code-request answer before an online document (`inline::run_staged`: after
+    /// the pre-mint gates, before `stage_acquire`)? The guards of the acquire (the shift, the
+    /// drawer, a sibling, a replay) come after it; what comes before it is the interpreter's own
+    /// refusal of an op off its lane, the conversion's, and the Z's dispatch.
+    /// `SellWithClosedShift` forces its state first and settles in its own arm.
+    fn reaches_the_document_step(&self, op: &Op) -> bool {
+        match op {
+            Op::OnlineSell(_)
+            | Op::OfflineSell
+            | Op::OnlineReturn(_)
+            | Op::OfflineReturn
+            | Op::OnlineServiceIn(_)
+            | Op::OnlineServiceOut(_)
+            | Op::OnlineEpz(_)
+            | Op::OnlineShiftOpen(_)
+            | Op::L5Probe(L5Kind::Valid) => true,
+            Op::PaidSell(_) | Op::PaidReturn(_) => {
+                paid_refusal(op, self.drawer_as_read()).is_none()
+            }
+            Op::OnlineZReport(_) => self.z_dispatch_passes(),
+            Op::DuplicateIdemKey => match self.time.replay_doc {
+                Some(DocType::ZReport | DocType::ShiftClose) => self.z_dispatch_passes(),
+                Some(_) => true,
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Does the Z's dispatch let a Z through to the staged lane (`inline::run_z_dispatch`): a
+    /// shift to close, not in manual reconciliation (a senior's Z releases it — `ZBy`'s own), and
+    /// quiescent?
+    fn z_dispatch_passes(&self) -> bool {
+        self.current_shift_known
+            && self.shift_state != ShiftState::RequiresManualReconciliation
+            && !self.has_z_quiescence_blocker()
+    }
+
+    /// 2026-12-22 — production's `offline_code_replenish::settle_before_document`: an outstanding
+    /// ambiguity of a register trading ONLINE is settled before the document is signed. Lifted by
+    /// a document accepted since → nothing written; an undelivered offline backlog or a delivery
+    /// in flight → not asked; the seed already the request's → over, nothing moves; the peer's
+    /// latest check is the request → the seed advances to it; anything else → still outstanding.
+    /// (`not_processed` needs the gap to pass, which no run lives long enough for.) The document
+    /// goes on whatever happened here.
+    fn settle_before_online_document(&mut self) {
+        let Some(pending) = self.pending_t112 else {
+            return;
+        };
+        if self.mode != NodeMode::Online {
+            return;
+        }
+        if self.newest_accepted_lnd() > pending.accepted_lnd {
+            self.pending_t112 = None;
+            return;
+        }
+        if self.undrained_offline_backlog() || self.fence_active {
+            return;
+        }
+        let already_there = self.seed == Some(pending.request);
+        if already_there || (self.seed == pending.built_on && pending.peer_latest_is_request) {
+            self.seed = Some(pending.request);
+            self.pending_t112 = None;
+            self.settled_before_document = Some(pending.request);
+        }
+    }
+
+    /// The newest document the tax service has accepted (`SENT` … `ACK`) — production's
+    /// `offline_code_replenish::newest_accepted_lnd`, over the model's own documents.
+    fn newest_accepted_lnd(&self) -> Option<i64> {
+        self.docs
+            .iter()
+            .filter(|(_, st)| {
+                matches!(
+                    st,
+                    DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+                )
+            })
+            .map(|(lnd, _)| *lnd)
+            .max()
     }
 
     /// L6 — X-report (поточний звіт): a pure read.  ALWAYS `NoMutation` — the
@@ -1627,6 +1836,7 @@ impl RefModel {
     pub fn predict_crash_completed_sell(&mut self) -> ExpectedOutcome {
         // PRRO_GATE-91b — the completed sell passed the time gate first.
         self.time.refusal = None;
+        self.settled_before_document = None;
         if self.judge_time(DocType::Sell).is_some() {
             return ExpectedOutcome::NoMutation;
         }
@@ -1956,6 +2166,93 @@ impl RefModel {
         });
         if !live {
             self.shift_state = ShiftState::RequiresManualReconciliation;
+            // frt: escalated by another caller than the drain's stop — its row is the newest.
+            self.drain_stop_from = None;
+        }
+    }
+
+    /// bd `PRRO_GATE-frt` — "resume delivery", the post-step of an `Accepted` ruling
+    /// (`admin::resolve_operator_pending_by` → `services::reconciliation::delivery_resume`), its
+    /// rule written out in the model's own terms (the model is one shift at a time — no detached
+    /// shift — and its offline lane is one session, whose documents are `offline_origin_lnds`):
+    /// D1 the shift in manual reconciliation; D2 / D7 by the drain's stop (`drain_stop_from`);
+    /// D3 the node `GOING_ONLINE` after the ruling, with a live session; D4 nothing pending (the
+    /// ruling just discharged the one hold the fence allows); D5 every document of the session
+    /// `ACK` or in the drain's cohort states; D6 the state before the stop DERIVED from the
+    /// model's documents — the current shift's closing document (a lifecycle lnd after its
+    /// SHIFT_OPEN, live, exactly one, of the session) → `ClosingLocalPendingDrain`, else its
+    /// SHIFT_OPEN (live) of the session → `OpenedLocalPendingDrain`, else that SHIFT_OPEN `Ack`
+    /// → `Opened` (a fixture shift has no SHIFT_OPEN: not derivable); D7 that state equals what
+    /// the stop recorded. Then the shift returns to it; nothing else moves.
+    fn resume_delivery_after_ruling(&mut self) {
+        if self.shift_state != ShiftState::RequiresManualReconciliation {
+            return;
+        }
+        let Some(recorded) = self.drain_stop_from else {
+            return;
+        };
+        let session_live = matches!(
+            self.session,
+            Some(
+                OfflineSessionState::Opening
+                    | OfflineSessionState::Open
+                    | OfflineSessionState::Draining
+            )
+        );
+        if self.mode != NodeMode::GoingOnline || !session_live {
+            return;
+        }
+        let deliverable = self.offline_origin_lnds.iter().all(|lnd| {
+            self.docs.get(lnd).is_some_and(|state| {
+                matches!(
+                    state,
+                    DocState::Ack
+                        | DocState::OfflineLocalAck
+                        | DocState::Sent
+                        | DocState::Kvt1
+                        | DocState::ErrorRetryable
+                        | DocState::Kvt2
+                )
+            })
+        });
+        if !deliverable {
+            return;
+        }
+        let live = |state: Option<&DocState>| {
+            state.is_some_and(|s| {
+                !matches!(
+                    s,
+                    DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                )
+            })
+        };
+        let opened_at = self.shift_open_lnds.iter().next_back().copied();
+        let closing: Vec<i64> = self
+            .shift_lifecycle_lnds
+            .iter()
+            .copied()
+            .filter(|lnd| !self.shift_open_lnds.contains(lnd))
+            .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
+            .filter(|lnd| live(self.docs.get(lnd)))
+            .collect();
+        let derived = match closing.as_slice() {
+            [z] if self.offline_origin_lnds.contains(z) => {
+                Some(ShiftState::ClosingLocalPendingDrain)
+            }
+            [] => match opened_at.filter(|open| live(self.docs.get(open))) {
+                Some(open) if self.offline_origin_lnds.contains(&open) => {
+                    Some(ShiftState::OpenedLocalPendingDrain)
+                }
+                Some(open) if self.docs.get(&open) == Some(&DocState::Ack) => {
+                    Some(ShiftState::Opened)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if derived == Some(recorded) {
+            self.shift_state = recorded;
+            self.drain_stop_from = None;
         }
     }
 
@@ -2773,6 +3070,8 @@ impl RefModel {
                 // — record_outcome commits PENDING_APPLY + STOP and the Sending→Rejected doc CAS is
                 // deferred to APPLY (never runs), so the HEAD doc rests SENDING, NOT terminal Rejected.
                 self.docs.insert(first, DocState::Sending);
+                // frt: the stop records the state it moved the shift from.
+                self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
                 // CS-3 S7-1: the offline-origin reject-hold flips the node to STOP_MODE
                 // (record_outcome's `offline_reject_hold` early halt); seed unchanged; no 2nd wire
@@ -2810,6 +3109,8 @@ impl RefModel {
                     WireResponse::HeldWithPeer(PeerTruth::NotTook) => {}
                     _ => self.peer_unknown = true,
                 }
+                // frt: the stop records the state it moved the shift from.
+                self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
                 // CS-3 S7-1: the WrapperBug HOLD flips the node to STOP_MODE (record_outcome halt).
                 self.mode = NodeMode::StopMode;
@@ -2931,6 +3232,35 @@ impl RefModel {
         self.mode = mode;
         self.shift_state = shift_state;
         self.next_lnd = next_lnd;
+        // frt: the drain stop's evidence, adopted like the rest — the state its Critical row
+        // recorded, when the newest Critical row about the current shift is the drain's stop and
+        // the shift is still in manual reconciliation (a stop inside a fault window the model did
+        // not predict is resumed by prod all the same).
+        self.drain_stop_from = None;
+        if shift_state == ShiftState::RequiresManualReconciliation {
+            let newest: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT a.event_type, a.event_payload_json FROM audit_log a \
+                 JOIN node_state n ON n.fiscal_number = ? \
+                 WHERE a.entity_type = 'shift' AND a.severity = 'CRITICAL' \
+                   AND a.entity_id = lower(hex(n.current_shift_id)) \
+                 ORDER BY a.audit_id DESC LIMIT 1",
+            )
+            .bind(&self.fn_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some((event, Some(payload))) = newest {
+                if event == "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL" {
+                    self.drain_stop_from = serde_json::from_str::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|v| {
+                            v["current_shift_state"]
+                                .as_str()
+                                .and_then(ShiftState::from_sql_str)
+                        });
+                }
+            }
+        }
         // STRUCTURAL seed: Some iff real Some (synthetic placeholder bytes) — read
         // through the tagged `read_seed_fixture` wrapper.  The synthetic per-lnd
         // placeholder must track the ACTUAL chain tip — the doc whose
@@ -3052,6 +3382,45 @@ impl RefModel {
         .fetch_one(pool)
         .await
         .unwrap();
+        // 2026-12-21 — an outstanding ambiguous code request the fault window settled is settled
+        // for the model too; one that is still outstanding keeps the model's own symbols. Settled
+        // means: a document accepted inside the window lifted it, or the START settled it with
+        // its tip guard's own `lastChk` (item 4(d)). Processed at the start → the real seed is the
+        // request's hash, a `T112_CONFIRMED_LATE` value no document carries — which the seed
+        // re-derivation above kept on the old marker — so the model's seed is the request's
+        // symbol, exactly where its own settling (`apply_replenish`) would have put it.
+        if let Some(pending) = self.pending_t112 {
+            let still_outstanding =
+                prro::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+                    pool,
+                    &self.fn_id,
+                )
+                .await
+                .unwrap()
+                .is_some();
+            if !still_outstanding {
+                let confirmed_late_seed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM node_state n \
+                      WHERE n.fiscal_number = ?1 \
+                        AND n.last_known_unsigned_xml_sha256 IS NOT NULL \
+                        AND NOT EXISTS(SELECT 1 FROM fiscal_documents d \
+                                        WHERE d.fiscal_number = ?1 \
+                                          AND d.unsigned_xml_sha256 = n.last_known_unsigned_xml_sha256) \
+                        AND EXISTS(SELECT 1 FROM chain_seed_transitions w \
+                                    WHERE w.fiscal_number = ?1 \
+                                      AND w.source = 'T112_CONFIRMED_LATE' \
+                                      AND w.new_seed = n.last_known_unsigned_xml_sha256))",
+                )
+                .bind(&self.fn_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if confirmed_late_seed {
+                    self.seed = Some(pending.request);
+                }
+                self.pending_t112 = None;
+            }
+        }
 
         // B10 — re-derive the boundary-doc flags from the real ledger.  Without
         // this a crash+reboot over a session that already minted a DocType=9
@@ -3260,6 +3629,10 @@ impl RefModel {
             .unwrap();
         self.mode = mode;
         self.shift_state = shift_state;
+        // frt: a shift out of manual reconciliation carries no stop's evidence.
+        if shift_state != ShiftState::RequiresManualReconciliation {
+            self.drain_stop_from = None;
+        }
         // The ACTIVE (OPEN / DRAINING) session — the one a sell / drain
         // dispatches on (matches `current_open_or_draining_session`).
         //

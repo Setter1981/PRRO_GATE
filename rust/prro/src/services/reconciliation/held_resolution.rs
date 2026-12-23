@@ -34,8 +34,9 @@
 //! that it does not hold the document, so the resolver sends the SAME stored bytes again
 //! ([`crate::services::write_path::stage_send::resend_held`]): at most
 //! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`] wire attempts per document in total, the first send included,
-//! one per resolver pass; an ONLINE-origin document of the kinds above only (an offline-origin one
-//! is the drain's — E2). The answer decides:
+//! one per resolver pass, [`HELD_RESEND_MIN_GAP_SECS`] after the newest attempt; an ONLINE-origin
+//! document of the kinds above (the node seed still its `previous_hash`), or a drain hold (slice
+//! E2, below). The answer decides:
 //!
 //!   * an id → `Accepted` through the same completion as a `lastChk` proof;
 //!   * `-12` whose `store` is the document's own content hash (the tax service refuses an exact copy
@@ -43,8 +44,89 @@
 //!     only a `lastChk` showing our document, with its id, resolves. Never on `-12` alone;
 //!   * anything else → the hold stays.
 //!
+//! When the attempts are spent the resolver goes on asking `lastChk` only (our document there →
+//! accepted); sending further is the operator's («Передати ще раз», below — no cap). Since bd
+//! `PRRO_GATE-e69` step 3 an attempt that provably NEVER LEFT (the evidence below) is not counted
+//! against the cap — nothing of it reached the tax service: the cap is three attempts that MAY
+//! have reached it (`delivery_reservation::authorize_resend`).
+//!
+//! The minimum gap guards a previous attempt that may still be in flight at the tax service. One
+//! that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}` evidence: the
+//! first send's on its reservation, `delivery_reservation::is_never_left_evidence`; a resend's on
+//! its own `transport_trace` row, `transport_trace::RESEND_NEVER_LEFT_ERROR_KIND`) was never in
+//! flight: after such a newest attempt the gap does not apply, online and drain holds alike. Every
+//! earlier attempt was permitted only after the gap from the one before it (or after one that never
+//! left), so none of them can be in flight either.
+//!
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
+//!
+//! ## A transient hold of the drain (slice E2, bd `PRRO_GATE-e69` step 2)
+//!
+//! The drain sends the offline backlog; a link lost in the middle of it (a send that never left, or
+//! a lost answer) holds an OFFLINE document the same way (`record_outcome` stops the register), and
+//! escalates no shift. Such a DRAIN HOLD — a transient hold whose document is offline-origin and a
+//! document of the register's live session (`DRAINING`; `OPEN` after an interrupted drain — the
+//! section below), the stop over it having sent no shift to
+//! manual reconciliation ([`is_drain_hold`], one definition read here and by the permit) — is this
+//! resolver's too, of ANY document type the drain sends (the session's BEGIN, a sale, a return,
+//! service cash, a cash advance, a shift open or a Z issued offline; not the session's END, an
+//! online issuance whose type stays the operator's):
+//!
+//!   * `lastChk` shows the held document → accepted with the tax service's id, the same completion
+//!     ([`accept_with_tax_service_id`], this resolver's actor), then what the operator's «Передати
+//!     ще раз» does after its acceptance and nothing more: part 1's resume
+//!     (`delivery_resume::resume_after_ruling`) — for a drain hold always its quiet no-op (D1: no
+//!     shift in manual reconciliation, by the definition). [`converge_after_accept`] runs no
+//!     convergence arm for an offline document: it rests `SENT`, the node `GOING_ONLINE`, and the
+//!     drain's next tick replays it (`lastChk` → `KVT1` → `KVT2` → `ACK`) and delivers the rest of
+//!     the backlog and the END;
+//!   * `lastChk` shows its predecessor → the resend arm above with the drain's rules: NO seed check
+//!     (the predecessor is proven on the wire by that `lastChk`, as for the operator's resend), the
+//!     cap, the gap (waived after an attempt that never left), not a hold boot restored, the bytes
+//!     check;
+//!   * anything else, or no answer → the hold stays.
+//!
+//! A hold of a DEFINITE refusal is never this resolver's: its SELECT is the transient relation. Nor
+//! is a transient one whose drain stop escalated a shift (the drain judged it one for a person — our
+//! own defect behind an answer it could not use, the `WrapperBug` routing over a lost-answer leaf):
+//! it is resolved exactly as before slice E2 (an offline document of the types above accepted from
+//! `lastChk`, never sent again), and nothing is sent on a register with a shift in manual
+//! reconciliation.
+//!
+//! ## While the tax service cannot be asked (bd `PRRO_GATE-e69` step 3)
+//!
+//! The register sells offline while the tax service cannot be asked; once it answers, today's
+//! rules apply unchanged. A pass whose `lastChk` could not be asked (a transport-level no-answer)
+//! does nothing by itself and spends no attempt: it REPORTS it
+//! ([`HeldResolution::last_chk_not_asked`]), and the supervisor's held-probe tick interrupts the
+//! drain stopped over its hold (`offline_sync::drain_interrupt::interrupt`: `STOP_MODE →
+//! OFFLINE`, the session `DRAINING → OPEN`; already interrupted → nothing). `prro admin
+//! check-held` does not interrupt. A pass whose `lastChk` WAS answered, over a drain interrupted
+//! with this hold, first restores the classic stop (`drain_interrupt::restore_stop`, its own short
+//! transaction) and then runs everything below exactly as it is: accepted → the completion takes
+//! the register `STOP_MODE → GOING_ONLINE` and the drain's own `OPEN → DRAINING` follows; a
+//! resend with no answer leaves the classic stop (the next pass that cannot ask interrupts
+//! again); anything the tax service answers that does not heal (an unknown tip, a definite
+//! refusal of the resend, the attempts spent) leaves the register stopped, as before. A drain hold
+//! is a document of the register's live session `DRAINING` or `OPEN`
+//! ([`DRAIN_HOLD_SESSION_STATES`]): an offline document rests `SENDING` under an `OPEN` session
+//! only after an interrupt.
+//!
+//! ## The operator's authority beside it (bd `PRRO_GATE-frt` part 3)
+//!
+//! The same door (`stage_send::resend_held`) has a second caller: the operator's «Передати ще раз»
+//! ([`super::delivery_retry`]) for an OFFLINE document the drain holds — a definite refusal's hold,
+//! which this resolver never touches, and a transient one whose attempts the resolver has spent.
+//! Each resend carries its authority (`delivery_reservation::ResendAuthority`): this resolver's is
+//! exactly its rules above (`ResendAuthority::held_resolver`: the cap of
+//! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; transient holds — online ones of its document types with the
+//! seed check, drain holds of any type without it); the operator's — a person's decision, recorded
+//! at every press — is an offline-origin drain hold of a retried class, no seed check (the
+//! predecessor is proven by `lastChk`, asked with this module's [`decide`]), no cap, the same
+//! minimum gap (no never-left waiver) and the same bytes check. Its acceptance is this module's
+//! completion with the tax service's id ([`accept_with_tax_service_id`]), the operator as the
+//! actor.
 //!
 //! ## What an `Accept` does
 //!
@@ -56,7 +138,8 @@
 //! ([`converge_after_accept`]); otherwise the next sale could land first, the `SENT` probe would see
 //! that newer check, take the "superseded" branch, and the accepted document would rest `SENT`
 //! forever (blocking the shift's Z quiescence). The CLI's `resolve-operator-pending` runs the same
-//! [`converge_after_accept`] after an operator `Accepted`.
+//! [`converge_after_accept`] after an operator `Accepted`. For a drain hold, part 1's resume comes
+//! first and the convergence leaves the document to the drain (slice E2, above).
 //!
 //! ## Fences
 //!
@@ -67,17 +150,20 @@
 //!   re-drives an `ERROR_RETRYABLE` sibling. Boot never sends.
 //! * Wire calls run under the register's lease but outside every write transaction (invariant #1).
 //! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
-//!   service in/out and cash advance. Shift documents (their Z closing-cash and shift edges), a
-//!   register whose `node_state` was rebuilt at boot (NC-03, operator-only) and a document without a
-//!   content hash are left to the operator.
+//!   service in/out and cash advance — and, slice E2, a drain hold of any type. ONLINE shift
+//!   documents (their Z closing-cash and shift edges), the session's END, an offline document
+//!   outside the session being delivered or under a drain stop that escalated a shift, a register
+//!   whose `node_state` was rebuilt at boot (NC-03, operator-only) and a document without a content
+//!   hash are left to the operator.
 //! * A race with the operator is settled by the completion's own authority CAS (generation + active
 //!   pointer + `PENDING_APPLY`): the second resolution fails and its transaction rolls back.
 
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
+use super::delivery_resume::{manual_reconciliation, resume_after_ruling};
 use super::held_evidence_probe::{self, HeldEvidence};
 use super::last_chk_probe::{self, ProbeOutcome};
 use super::online_convergence;
@@ -87,7 +173,8 @@ use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
-    CompletionResult, OperatorResolution, ReservationId, HELD_TRANSIENT_HOLD_FROM_WHERE,
+    CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
+    HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
 use crate::db::tx::with_immediate;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
@@ -158,6 +245,65 @@ pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
 
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
 pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
+
+/// The states of the register's LIVE offline session a drain hold's document belongs to — the one
+/// definition: `DRAINING` (the session being delivered) or `OPEN` (the same session after the
+/// drain was interrupted while the tax service could not be asked, bd `PRRO_GATE-e69` step 3 —
+/// an offline document rests `SENDING` under an `OPEN` session only after an interrupt). Read by
+/// [`is_drain_hold`], by `delivery_retry::check` (T1) and by `accepted_check::drain_held`.
+pub(crate) const DRAIN_HOLD_SESSION_STATES: [&str; 2] = ["OPEN", "DRAINING"];
+
+/// [`DRAIN_HOLD_SESSION_STATES`] as an SQL list, `('OPEN','DRAINING')` (compile-time constants
+/// only — no user input).
+pub(crate) fn drain_hold_session_states_sql() -> String {
+    let quoted: Vec<String> = DRAIN_HOLD_SESSION_STATES
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect();
+    format!("({})", quoted.join(","))
+}
+
+/// Slice E2 — "A DRAIN HOLD", the one definition, read by this resolver's scope check and by the
+/// resend permit under its authority (`delivery_reservation::authorize_resend`): the held document
+/// of `reservation_id` is OFFLINE-origin (`offline_fiscal_no` set) and a document of the
+/// register's live offline session, `DRAINING` or `OPEN` ([`DRAIN_HOLD_SESSION_STATES`];
+/// `ux_offline_active` allows one live session) — a document of the backlog the drain delivers,
+/// whatever its type (the session's BEGIN, a sale, a return, service cash, a cash advance, a
+/// shift open or a Z issued offline) — AND the stop over it sent no shift of the register to manual reconciliation (part 1's D1,
+/// `delivery_resume::manual_reconciliation`). A drain escalates the shifts when it judges the
+/// outcome one for a person (a definite refusal; or our own defect behind an answer it could not
+/// use — the `WrapperBug` routing over a lost-answer leaf, which the reservation records as
+/// `TransientRetry`): such a hold stays the operator's, and every op on such a register sends
+/// nothing. The session's END is never one (an ONLINE issuance, no session on its row), nor is any
+/// online document. Reads only, on the caller's connection.
+pub(crate) async fn is_drain_hold(
+    conn: &mut SqliteConnection,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    let row: Option<(bool, String)> = sqlx::query_as(&format!(
+        "SELECT fd.offline_fiscal_no IS NOT NULL AND EXISTS ( \
+                    SELECT 1 FROM offline_sessions os \
+                     WHERE os.offline_session_id = fd.offline_session_id \
+                       AND os.fiscal_number = dr.fiscal_number \
+                       AND os.state IN {}), \
+                dr.fiscal_number \
+         FROM delivery_reservation dr \
+         JOIN fiscal_documents fd \
+           ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
+         WHERE dr.reservation_id = ?",
+        drain_hold_session_states_sql()
+    ))
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((of_the_session_delivered, fiscal_number)) = row else {
+        return Ok(false);
+    };
+    if !of_the_session_delivered {
+        return Ok(false);
+    }
+    Ok(manual_reconciliation(conn, &fiscal_number).await?.none())
+}
 
 /// What the tax service's latest check says about the held document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +423,10 @@ pub struct HeldResolution {
     pub wire_attempts: i64,
     /// E1a: the verdict of the hold's latest `HELD_RESEND_RESULT`, if it was ever resent.
     pub last_resend_verdict: Option<String>,
+    /// bd `PRRO_GATE-e69` step 3: the pass's `lastChk` could not be asked (a transport-level
+    /// no-answer). Reported only — the supervisor's held-probe tick interrupts a drain stopped
+    /// over its hold on it (`offline_sync::drain_interrupt`); the pass itself does not.
+    pub last_chk_not_asked: bool,
 }
 
 /// One resolution attempt for a register. The caller holds the register's write lease
@@ -294,6 +444,19 @@ pub async fn resolve_held_for_fn(
     else {
         return Ok(None);
     };
+    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked — reported, nothing else (the
+    // supervisor decides about the mode). It answered and the drain is interrupted over this
+    // hold — the classic stop first, in its own short transaction, then the logic below exactly
+    // as it is: a register the tax service does not heal stays stopped, as before.
+    let last_chk_not_asked = matches!(probe, ProbeOutcome::TransportRetry { .. });
+    if !last_chk_not_asked {
+        crate::services::offline_sync::drain_interrupt::restore_stop(
+            pool,
+            fiscal_number,
+            HELD_RESOLVER_ACTOR,
+        )
+        .await?;
+    }
     let outcome = resolve_observed(pool, view, fiscal_number, &evidence, &probe).await?;
     // What the operator needs next to the verdict: attempts used, and what the last resend got.
     // ordering-justified: `audit_id` is the rowid alias — unique, so "latest" has one winner.
@@ -314,6 +477,7 @@ pub async fn resolve_held_for_fn(
         outcome,
         wire_attempts,
         last_resend_verdict,
+        last_chk_not_asked,
     }))
 }
 
@@ -346,7 +510,16 @@ async fn resolve_observed(
             why: "the hold changed under the probe",
         });
     }
-    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+    let reservation_id: ReservationId = reservation_blob
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("reservation_id != 16 bytes"))?;
+    // Slice E2: a drain hold is the resolver's whatever its type; any other hold only of these.
+    let drain_hold = {
+        let mut conn = pool.acquire().await?;
+        is_drain_hold(&mut conn, reservation_id).await?
+    };
+    if !drain_hold && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
         return Ok(HeldOutcome::NotEligible {
             why: "document type is operator-only in this slice (shift documents and others)",
         });
@@ -371,10 +544,6 @@ async fn resolve_observed(
         });
     };
 
-    let reservation_id: ReservationId = reservation_blob
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("reservation_id != 16 bytes"))?;
     let doc_arr: [u8; 16] = doc_blob
         .as_slice()
         .try_into()
@@ -388,10 +557,10 @@ async fn resolve_observed(
         Decision::Keep(KeepReason::Predecessor { .. }) => {
             match resend_arm(pool, view, reservation_id, &h, previous_hash.as_deref()).await? {
                 Ok(accepted) => accepted,
-                Err(reason) => return Ok(HeldOutcome::Kept(reason)),
+                Err(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
             }
         }
-        Decision::Keep(reason) => return Ok(HeldOutcome::Kept(reason)),
+        Decision::Keep(reason) => return kept(pool, reservation_id, drain_hold, reason).await,
     };
 
     if let Err(e) = accept_held_with_proof(
@@ -416,6 +585,9 @@ async fn resolve_observed(
         });
     }
 
+    if drain_hold {
+        resume_after_drain_hold(pool, fiscal_number).await;
+    }
     let document_state = converge_after_accept(pool, view, fiscal_number, document_id).await?;
     Ok(HeldOutcome::Accepted {
         server_fiscal_no,
@@ -423,13 +595,123 @@ async fn resolve_observed(
     })
 }
 
+/// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
+/// over a DRAIN hold that ended in a verdict for a person: the tax service's latest check is
+/// neither the held document nor its predecessor (a foreign tip), or cannot be read (bd
+/// `PRRO_GATE-e69` step 3, review round R1). A definite refusal of a resend is already recorded
+/// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
+/// by [`hold_needs_a_person`].
+pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
+
+/// The reasons a pass keeps a hold for a PERSON (review round R1): a foreign tip, an unreadable
+/// answer — and the same shown by the `lastChk` asked after a resend refused as a copy. Not "the
+/// attempts are spent" (nothing was refused), not a lagging or missing answer.
+fn needs_a_person(reason: &KeepReason) -> bool {
+    match reason {
+        KeepReason::Foreign { .. } | KeepReason::Unreadable { .. } => true,
+        KeepReason::DuplicateNotShown { after } => needs_a_person(after),
+        _ => false,
+    }
+}
+
+/// The hold stays for `reason`; over a drain hold a reason for a person is marked, once per
+/// reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one short transaction — the mark that ends the
+/// interrupts for this hold (`offline_sync::drain_interrupt`, I6).
+async fn kept(
+    pool: &SqlitePool,
+    reservation_id: ReservationId,
+    drain_hold: bool,
+    reason: KeepReason,
+) -> anyhow::Result<HeldOutcome> {
+    if drain_hold && needs_a_person(&reason) {
+        let entity = hex_lower(&reservation_id);
+        let payload = serde_json::json!({
+            "reservation_id": entity,
+            "reason": format!("{reason:?}"),
+        })
+        .to_string();
+        with_immediate(pool, move |tx| {
+            Box::pin(async move {
+                let marked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM audit_log WHERE entity_type = 'delivery_reservation' \
+                       AND entity_id = ? AND event_type = ?)",
+                )
+                .bind(&entity)
+                .bind(HELD_NEEDS_A_PERSON_EVENT)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !marked {
+                    audit_log::append_tx(
+                        tx,
+                        "delivery_reservation",
+                        &entity,
+                        HELD_NEEDS_A_PERSON_EVENT,
+                        Severity::Warning,
+                        Some(HELD_RESOLVER_ACTOR),
+                        Some(&payload),
+                    )
+                    .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+        })
+        .await?;
+    }
+    Ok(HeldOutcome::Kept(reason))
+}
+
+/// Review round R1 — has the tax service ever answered about THIS reservation with a verdict for
+/// a person: the resolver's [`HELD_NEEDS_A_PERSON_EVENT`] mark, or a definite refusal of a resend
+/// of its bytes (the resend's `HELD_RESEND_RESULT` row with verdict `Refused` — the resolver's or
+/// the operator's)? Monotone for the reservation's life. Reads only, on the caller's connection.
+pub(crate) async fn hold_needs_a_person(
+    conn: &mut SqliteConnection,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+          WHERE entity_type = 'delivery_reservation' AND entity_id = ? \
+            AND (event_type = ? \
+                 OR (event_type = ? AND json_extract(event_payload_json, '$.verdict') = 'Refused')))",
+    )
+    .bind(hex_lower(&reservation_id))
+    .bind(HELD_NEEDS_A_PERSON_EVENT)
+    .bind(HELD_RESEND_RESULT_EVENT)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Slice E2 — after a drain hold's acceptance, what the operator's «Передати ще раз» does after
+/// its acceptance and nothing more: part 1's resume (`delivery_resume::resume_after_ruling`, the
+/// resolver as the actor). For a drain hold it is always the quiet no-op (D1, no row): by
+/// [`is_drain_hold`] no shift of the register is in manual reconciliation, and nothing else can
+/// write under the register's lease. The acceptance stands whatever it answers: a refusal writes
+/// its own row, a fault is logged, and `prro admin resume-delivery` remains.
+async fn resume_after_drain_hold(pool: &SqlitePool, fiscal_number: &str) {
+    let resumed = resume_after_ruling(
+        pool,
+        fiscal_number,
+        Some(HELD_RESOLVER_ACTOR),
+        &crate::services::time_budget::SystemClock,
+    )
+    .await;
+    if let Err(e) = resumed {
+        tracing::warn!(
+            target: "prro::services::reconciliation::held_resolution",
+            fiscal_number,
+            error = %e,
+            "delivery not resumed after the resolver's acceptance — prro admin resume-delivery"
+        );
+    }
+}
+
 /// `HELD_AUTO_RESOLVED.proof`: `lastChk` showed our document.
-const PROOF_LAST_CHK: &str = "last_chk";
+pub(crate) const PROOF_LAST_CHK: &str = "last_chk";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was answered with an id.
-const PROOF_RESEND_ANSWER: &str = "resend_answer";
+pub(crate) const PROOF_RESEND_ANSWER: &str = "resend_answer";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was refused as a duplicate of our document and the
 /// `lastChk` asked right after showed our document, with its id.
-const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
+pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
 
 /// E1a — the resend arm, entered only on `Keep(Predecessor)`. `Ok(Ok((id, proof)))`: accept with
 /// that id; `Ok(Err(reason))`: the hold stays.
@@ -440,14 +722,14 @@ async fn resend_arm(
     held_unsigned_xml_sha256: &[u8; 32],
     held_previous_hash: Option<&[u8]>,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
-    // The scope gates (document type, online origin, NC-03) live in the permit itself
-    // (`delivery_reservation::authorize_resend`), so every caller of `resend_held` meets them.
+    // The scope gates (document type and online origin — or a drain hold, slice E2 — and NC-03)
+    // live in the permit itself (`delivery_reservation::authorize_resend` under the resolver's
+    // authority), so every resend under this authority meets them.
     let verdict = stage_send::resend_held(
         pool,
         view.dps,
         reservation_id,
-        HELD_RESEND_MAX_WIRE_ATTEMPTS,
-        HELD_RESEND_MIN_GAP_SECS,
+        &ResendAuthority::held_resolver(),
     )
     .await?;
     Ok(match verdict {
@@ -508,7 +790,40 @@ async fn accept_held_with_proof(
     lnd: i64,
     proof: &'static str,
 ) -> Result<CompletionResult, OperatorCompletionError> {
+    accept_with_tax_service_id(
+        pool,
+        fiscal_number,
+        reservation_id,
+        server_fiscal_no,
+        content_sha256,
+        lnd,
+        proof,
+        Some(HELD_RESOLVER_ACTOR),
+        HELD_AUTO_RESOLVED_EVENT,
+    )
+    .await
+}
+
+/// THE acceptance of a held document with the tax service's OWN id (from `lastChk` or the answer
+/// to a resend): the operator-completion orchestrator with `Accepted { server_fiscal_no }`, its
+/// `OPERATOR_COMPLETION` row carrying `actor`, plus one CRITICAL `event` row saying where the id
+/// came from (`proof`), in ONE `BEGIN IMMEDIATE`; any refusal rolls the whole thing back. The held
+/// resolver's (actor [`HELD_RESOLVER_ACTOR`], [`HELD_AUTO_RESOLVED_EVENT`]) and the operator's
+/// «Передати ще раз» (`delivery_retry`) — the same completion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn accept_with_tax_service_id(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    server_fiscal_no: &str,
+    content_sha256: &[u8; 32],
+    lnd: i64,
+    proof: &'static str,
+    actor: Option<&str>,
+    event: &'static str,
+) -> Result<CompletionResult, OperatorCompletionError> {
     let sfn = server_fiscal_no.to_string();
+    let actor_owned = actor.map(str::to_string);
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "reservation_id": hex_lower(&reservation_id),
@@ -526,16 +841,16 @@ async fn accept_held_with_proof(
                 tx,
                 reservation_id,
                 OperatorResolution::Accepted { fiscal_number: sfn },
-                Some(HELD_RESOLVER_ACTOR),
+                actor_owned.as_deref(),
             )
             .await?;
             audit_log::append_tx(
                 tx,
                 "delivery_reservation",
                 &entity,
-                HELD_AUTO_RESOLVED_EVENT,
+                event,
                 Severity::Critical,
-                Some(HELD_RESOLVER_ACTOR),
+                actor_owned.as_deref(),
                 Some(&payload),
             )
             .await

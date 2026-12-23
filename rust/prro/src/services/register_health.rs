@@ -31,8 +31,9 @@ pub struct Counters {
     /// Offline work is enabled for the register.
     pub offline_enabled: bool,
     /// The automatic request for offline codes is stopped for the register: its last
-    /// request got no answer (or the chains disagree), and no later document has been
-    /// accepted since (`offline_sync::auto_replenish`).
+    /// request broke off half-way or the chains disagree, and no later document has been
+    /// accepted since (`offline_sync::auto_replenish`). A lost answer is not a stop — it is
+    /// [`codes_request_pending_check`] until the tax service is asked.
     pub auto_replenish_stopped: bool,
     /// Seconds since the register's current shift was opened — the 24 h shift budget
     /// (`time_budget::Budgets::shift_seconds`); `None` when there is no shift to measure.
@@ -148,12 +149,97 @@ pub fn attention_with_detached(
     counters: &Counters,
     detached: DetachedShifts,
 ) -> Vec<&'static str> {
+    attention_with_held(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        false,
+    )
+}
+
+/// Whether a document of the register is held for its delivery while the register sells offline
+/// (bd `PRRO_GATE-e69` step 3 — a drain hold resting under an interrupted drain,
+/// `offline_sync::drain_interrupt`'s one predicate). Reads only.
+pub async fn delivery_held_selling_offline(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(pool, fiscal_number)
+        .await
+}
+
+/// Whether an earlier request for offline codes lost its answer and the tax service has not yet
+/// been asked whether it processed it (`offline_code_replenish::outstanding_ambiguity` — the one
+/// reader): the next request, or the service's automatic tick, asks first. Reads only.
+pub async fn codes_request_pending_check(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    Ok(
+        crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
+            pool,
+            fiscal_number,
+        )
+        .await?
+        .is_some(),
+    )
+}
+
+/// [`attention_with_held`] for a register that may have a request for offline codes waiting
+/// for its check ([`codes_request_pending_check`]): `CODES_REQUEST_PENDING_CHECK`, last. With
+/// nothing waiting the answer is [`attention_with_held`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with_codes_check(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+    codes_request_pending_check: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention_with_held(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        held_selling_offline,
+    );
+    if codes_request_pending_check {
+        reasons.push("CODES_REQUEST_PENDING_CHECK");
+    }
+    reasons
+}
+
+/// [`attention_with_detached`] for a register that may sell offline with a document held for
+/// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
+/// but the held document waits for the tax service, and if it does not heal by itself it needs
+/// a person — `DELIVERY_HELD_SELLING_OFFLINE`, beside `NODE_STOP_MODE`'s place (a register is
+/// one or the other). With nothing held the answer is [`attention_with_detached`]'s.
+pub fn attention_with_held(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     match mode {
         NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
         NodeMode::Blocked => reasons.push("NODE_BLOCKED"),
         NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
+    }
+    if held_selling_offline {
+        reasons.push("DELIVERY_HELD_SELLING_OFFLINE");
     }
     if shift_state == ShiftState::RequiresManualReconciliation
         || detached.in_manual_reconciliation > 0

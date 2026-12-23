@@ -12,6 +12,10 @@
 |---|---|
 | FN entered STOP_MODE (Tier 2 auto-escalation) | `prro admin reset-stop-mode` після root-cause resolution |
 | FN `BLOCKED` by the boot tip guard (`TIP_GUARD_STALE_LEDGER`, divergence `MISMATCH`) and the DPS's latest check may be our own tip (e.g. after a request for offline codes) | first restart the service — it re-checks the tip by itself and lifts the block when the DPS confirms our tip (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`); the same check without a start, service stopped: `prro admin recheck-tip --config <path> --fn <FN>`; a real divergence stays `BLOCKED` either way (see `BACKUP_RESTORE_RUNBOOK.md` §3) |
+| The drain stopped on a refused offline document that the tax service DOES hold (its shifts in manual reconciliation) | rule it `accepted` with its number — the number is checked with the tax service first (exit 65 `ACCEPTED_NOT_CONFIRMED`: not the number it holds; exit 75: ask later), then delivery resumes by itself; if that step was refused or did not run: `prro admin resume-delivery --config <path> --fn <FN>` (§3.4) |
+| The link dropped in the middle of the drain (a lost answer, a send that never left) | nothing at first — the service heals it by itself once the link is back: it asks the tax service, accepts the document if the tax service has it, else sends the same document again (at most three attempts in all); the drain then carries on (§3.5) |
+| The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got, after the service's own three attempts) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
+| A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -136,6 +140,142 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked | retry when it answers |
 | `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
 | `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
+| `SHIFT_RELEASE_DETACHED_SHIFT_PRESENT` | the register has a shift closed offline before the current one and not closed yet (a detached shift) — the current shift is not released while it stays | escalate (support) |
+
+### 3.4 A drain stop ruled `Accepted` — delivery resumes (`resume-delivery`)
+
+**Symptom**: the drain was refused on an offline document (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`, one
+row per shift), the register went `STOP_MODE`, every not-closed shift `REQUIRES_MANUAL_RECONCILIATION`,
+the document held for a ruling — and the tax service DOES hold the document (the operator sees it in
+the tax service's cabinet under a fiscal number).
+
+**Steps** (operator decision 2026-12-21, bd `PRRO_GATE-frt`):
+1. The ruling: `prro admin resolve-operator-pending ... --resolution accepted --accepted-fiscal-number
+   <the number in the cabinet>` (or «Прийнято ДПС…» on the maintenance page). The ruling's own
+   post-step resumes delivery: every shift returns to its state before the stop (the current one to
+   `OPENED` / `OPENED_LOCAL_PENDING_DRAIN` / `CLOSING_LOCAL_PENDING_DRAIN`, each detached one to
+   `CLOSING_LOCAL_PENDING_DRAIN`), a CRITICAL `DELIVERY_RESUMED_AFTER_STOP` row lists them, and the
+   command prints `ADMIN_RESUME_DELIVERY OK …` after the ruling's line. Nothing else changes.
+2. The next drain tick confirms the held document against the tax service's latest check (no
+   re-send), delivers the rest and the END, and the register goes `ONLINE`.
+3. If the resume was refused (the ruling stands; its stderr — or the page — says why, one WARNING
+   `DELIVERY_RESUME_REFUSED` row) or the service stopped before it: `prro admin resume-delivery
+   --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
+   the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
+4. The ruling is checked before it is stored (bd `PRRO_GATE-frt` part 2): the gateway first asks
+   the tax service the drain replay's own question about the held document. A number it does not
+   confirm is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the
+   tax service's latest document for the register and the typed number, one WARNING
+   `ACCEPTED_RULING_NOT_CONFIRMED` row, nothing else changes (the document stays held, the register
+   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. If the tax service
+   cannot be asked — exit 75, `ACCEPTED_CHECK_UNAVAILABLE`, nothing written: rule again when the link
+   is back (the drain could not go on without it anyway). An `accepted` ruling on any other
+   document (an online one) is not asked anything.
+
+**Refusals** (nothing changes but one WARNING `DELIVERY_RESUME_REFUSED` row naming the code; on the
+ruling's post-step `NOTHING_TO_RESUME` writes nothing):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `DELIVERY_RESUME_NOTHING_TO_RESUME` | no shift of the register is in manual reconciliation (e.g. a lost answer, which never escalates a shift) | nothing to do |
+| `DELIVERY_RESUME_NOT_A_DRAIN_STOP` | the register has no offline session being delivered — the stop was not the drain's | escalate (support) |
+| `DELIVERY_RESUME_NODE_MODE` | the register is not `GOING_ONLINE` (still `STOP_MODE`: the held document is not ruled; or `BLOCKED`) | rule first (`resolve-operator-pending`) / lift the block |
+| `DELIVERY_RESUME_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
+| `DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE` | a document of the session is in a state the drain cannot carry on from (e.g. ruled `not-accepted-offline`: that is the rollback path, §3.3) | escalate (support) |
+| `DELIVERY_RESUME_SHIFT_NOT_RESTORABLE` | a shift's state before the stop cannot be derived from its documents | escalate (support) |
+| `DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH` | the journal's record of the stop disagrees with the derived state, or the shift was escalated by something other than the drain | escalate (support) |
+
+### 3.5 A drain stop — which tool when (`retry-delivery`, «Передати ще раз»)
+
+**Symptom**: the drain stopped on an offline document (the register `STOP_MODE`, the document held
+for a ruling).
+
+**What heals by itself** (bd `PRRO_GATE-e69` step 2, slice E2): when the link drops in the middle of
+the drain — the answer is lost, or the send never left the computer — the service keeps asking the
+tax service (every 10 s for the first 10 minutes of the stop, then every minute; while the link is
+down a question gets no answer, nothing else is done and no attempt is spent). Once it answers: the
+document is already there → it
+is recorded as accepted with the tax service's number (a CRITICAL `HELD_AUTO_RESOLVED` row, actor
+`system:held-resolver`), nothing is sent; the one before it is there → the SAME stored document is
+sent again — at once if the previous attempt never left the computer, else after the resend window
+of that attempt — at most THREE attempts in all, the first send included (an attempt that never
+left the computer is not counted: nothing of it reached the tax service). Accepted → the drain
+carries on by itself, the END is sent, the session closes, the register is back `ONLINE`. This is so
+for every document of the backlog: the session's BEGIN, a sale, a return, service cash, a shift
+opened or closed offline. No one needs to press anything.
+
+**While the tax service cannot be asked, the register sells offline** (bd `PRRO_GATE-e69` step 3):
+the link drops in the middle of the drain and stays down. Instead of a register refusing every sale
+until the link is back, the service's loops interrupt the drain: the register goes back to `OFFLINE`,
+its offline session to `OPEN` again (a WARNING `OFFLINE_DRAIN_INTERRUPTED` row: the cause, the mode
+it came from, the held document if any) and the cashier SELLS OFFLINE as before the link came back —
+in the same offline session, the receipts numbered and chained after the last one issued, the 36-hour
+limit counted from the session's own start and the offline codes as always. Two causes:
+`lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
+document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
+service's question about it gets no answer. What the cashier sees: sales accepted offline. What
+support sees: the status page's attention `DELIVERY_HELD_SELLING_OFFLINE` while a document is held
+(the register sells, one document waits for the tax service), `OFFLINE` mode, the interrupt's row.
+While a document is held the return-online probe leaves the register alone and `prro admin go-online`
+is refused (`DELIVERY_HELD`, exit 64; on the page: «Документ каси чекає на передачу до ДПС…») — only
+the held document's resolution takes the register back. Once the tax service answers, the service
+first puts the classic stop back (an INFO `OFFLINE_DRAIN_INTERRUPT_ENDED` row, `by` = the resolver /
+the operator / boot) and today's rules apply unchanged: the document there → accepted; the one
+before it → sent again; any other answer → the register stays STOPPED for a person, exactly as
+below — and after such an answer (another tip, an answer the service could not read, a refusal of
+the document sent again: a `HELD_NEEDS_A_PERSON` / `HELD_RESEND_RESULT` `Refused` row) the drain is
+never interrupted again over that document (`HOLD_NEEDS_A_PERSON`). A half-open link (the drain
+starts, then the link drops again) cycles at the drain back-off's pace (§5): between the cycles the
+register sells offline, the return-online probe waiting for the drain to be due. A restart in this
+state first issues offline a sale the process died in the middle of, then puts the classic stop back
+(nothing is sent; the register sells offline again after the first question that gets no answer). An
+operator's own drain and `check-held` never interrupt.
+
+**When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
+itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
+not use — another number than the document's): the service sends nothing on such a register; after
+the service's three attempts a lost document waits for «Передати ще раз»; a hold around which the
+register's state was rebuilt at the start (NC-03), and the session's END held, wait for their
+rulings. Then first look in the taxpayer's cabinet: does the tax service hold the
+document?
+
+| What you see | What to press |
+|---|---|
+| The tax service HOLDS it (a number in the cabinet) | `accepted` with that number (§3.4) — checked with the tax service first |
+| It does NOT hold it: it refused for a cause outside the document that support has removed (the register's or the cashier's key registration, a block lifted), or the answer was lost / the link dropped, it never got it and the service's own three attempts are spent | **«Передати ще раз»** / `prro admin retry-delivery --config <path> --fn <FN>` |
+| The refusal is the chain mismatch (`-12`) | `mac-reseed` (its own ruling) |
+| Nothing else helps and the document must be given up | `not-accepted-offline` — the LAST resort: the document and every later offline document of the session are cancelled (customers are served again online), the chain rewound — INCLUDING the receipts sold while the drain was interrupted (they chain after the document given up) |
+
+On a register selling offline over a held document (above), «Передати ще раз» and every ruling first
+put the classic stop back (`OFFLINE_DRAIN_INTERRUPT_ENDED`, `by: operator`) and then work exactly as on
+a stopped register; an action that is refused or gets no answer leaves the register stopped (the
+service interrupts again once its own question gets no answer).
+
+**What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
+latest document first. Already ours — the document is recorded as accepted with the tax service's
+number, nothing is sent. The one before ours — the SAME stored document is sent once more (not
+re-signed, not renumbered); accepted — the shifts return to their states before the stop and the
+drain carries on by itself. Refused again — nothing changes (the message says the tax service's
+code and text; remove the cause and press again — there is no limit, every press is recorded).
+No answer — the document stays held; press again later: the tax service is asked first whether it
+got it. A CRITICAL `OPERATOR_DELIVERY_RETRY` row records every press that sent something; the
+acceptance is a CRITICAL `DELIVERY_RETRY_ACCEPTED` row. A press inside the resend window of the
+previous attempt answers «wait N s» (exit 75); a `not-accepted-offline` ruling in that window is
+refused too.
+
+Exit 0 — accepted; 64 — not a document this sends again (nothing changed but one WARNING
+`DELIVERY_RETRY_REFUSED` row); 65 — the tax service's answer does not allow it; 75 — try again later.
+
+| Code | Meaning | Action |
+|---|---|---|
+| `DELIVERY_RETRY_NOT_A_DRAIN_HOLD` | no offline document of the session being delivered is held (an online document, the session's END, nothing held) | its own ruling (`resolve-operator-pending`, `check-held`) |
+| `DELIVERY_RETRY_NODE_MODE` | the register is not `STOP_MODE` (`BLOCKED`: `recheck-tip`) | lift the block |
+| `DELIVERY_RETRY_CLASS_NOT_RETRIED` | the outcome is the chain mismatch (`mac-reseed`) or an answer that cannot be read (`check-held`, then a ruling) | that ruling |
+| `DELIVERY_RETRY_RESTORED_HOLD` | the register's state was rebuilt at the start around this hold | escalate (support) |
+| `DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN` | the tax service's latest document is neither this one nor the one before it | check the register in the cabinet; escalate (support) |
+| `DELIVERY_RETRY_REFUSED_AGAIN` | the tax service refused the document again (its code and text) | remove the cause, press again |
+| `DELIVERY_RETRY_NOT_PERMITTED` | the stored document differs from what was sent (a CRITICAL `HELD_RESEND_BYTES_DIFFER` row), or it is missing | escalate (support) |
+| `DELIVERY_RETRY_TOO_SOON` / `_NO_ANSWER` / `_TAX_SERVICE_UNAVAILABLE` / `_COPY_NOT_SHOWN` / `_NOT_STORED` | wait, no answer, no link, the tax service's answers disagree, the acceptance not stored | press again later |
 
 ---
 
@@ -166,6 +306,9 @@ code; HTTP 422 unless noted):
 | `OFFLINE_DRAIN_PARTIAL` | Info | Some docs held; finalize NotEligible per `DocsHeldAtSent`/`DocsHeldAtKvt1`/`DocsErRedriveQueued` reason |
 | `OFFLINE_DRAIN_KVT2_ADVANCED` | Info | Per-doc Envelope 1a/1b/1a-replay advance (Sent/Kvt1 → Kvt2) |
 | `STAGE_FINALIZE_ACK` | Info | Per-doc Envelope 2 (Kvt2 → Ack terminal) |
+| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain: the register back to `OFFLINE`, the session `DRAINING → OPEN` (§3.5) |
+| `OFFLINE_DRAIN_INTERRUPT_ENDED` | Info | The tax service answers (or an operator acts, or boot): the classic stop restored over the held document (§3.5) |
+| `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
 
 ---
 
@@ -184,7 +327,7 @@ After any Hold outcome on FN-A, per-FN backoff schedules next drain tick:
 
 **Per-FN isolation**: Backoff on FN-A не torcha FN-B.  Healthy FNs continue normal drain cadence.
 
-**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately.
+**Reset triggers**: Any non-Hold advance (Acked / StructuralDrift halt) immediately clears counter → next tick eligible immediately. An interrupted drain (§3.5) does NOT clear it: the return-online probe leaves an `OFFLINE` register alone while its drain is not due, so after the link is back the register leaves `OFFLINE` within one back-off window (at most 30 min, plus one probe and one drain interval) and sells offline meanwhile.
 
 **30min cap rationale**: aligns з 36h offline cap window (cert.NotAfter-2160min) — ~72 retries fit, sufficient coverage without operator alert spam.
 
@@ -625,6 +768,48 @@ minimum — it asks again when its free codes fall to it — so size the MINIMUM
   `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
   the code. A minimum above what one request brings needs several requests while online.
+
+**A code request whose answer was lost** (manual or automatic). A code request is a link of the
+tax service's chain: if it processed the request and the answer was lost, its tip is the request
+while the register's chain is not, and the next document would earn `-12`. Nobody has to act:
+
+- at once, in the same call, the service asks the tax service's latest check (`lastChk`):
+  - it IS the request → the register's chain seed moves to the request (as a granted answer would
+    have moved it; witness `T112_CONFIRMED_LATE` in `chain_seed_transitions`), journal
+    `OFFLINE_CODES_REQUEST_CLEARED` with `"outcome": "processed"` (Info). No codes arrived with it:
+    the next request brings them (the tax service hands out its whole unused stock again);
+  - it is what the register's chain ended with → only once the held resolver's resend gap
+    (`HELD_RESEND_MIN_GAP_SECS`: the longest request deadline + 1 minute) has passed since the loss
+    is that proof: `OFFLINE_CODES_REQUEST_CLEARED`, `"outcome": "not_processed"`, nothing else
+    changes. Earlier the tax service may still be processing the request, so nothing is written and
+    the request waits for its check (the question right after the loss is always inside the gap);
+  - no answer, or anything else → nothing is written and the request WAITS FOR ITS CHECK: the
+    register's status says `CODES_REQUEST_PENDING_CHECK` («очікує перевірки»);
+- a restart while it waits: the start's tip guard asks the tax service's latest check anyway, and
+  settles the request with that very answer before it judges the tip — processed, the guard passes
+  (no `TIP_GUARD_STALE_LEDGER` block for this cause any more); unanswered, the guard defers as for
+  any unanswered question and the request keeps waiting. A register an earlier version BLOCKED for
+  this cause (`MISMATCH`) is lifted the same way by the next start's recheck of the block, or by
+  «Перевірити в ДПС» / `prro admin recheck-tip`;
+- while it waits, every next code request asks first and is sent only once that is settled;
+  otherwise it is refused `CODES_REQUEST_PENDING_CLEAR` — nothing signed or sent, nothing written
+  (`prro admin request-offline-codes`: exit as for a failed request; try again later). The
+  automatic request does the same on each of its passes after its back-off, writes no row for a
+  pass that could not ask, and requests codes as soon as it is settled;
+- while it waits, the next document issued ONLINE (a sale, a Z, the automatic Z) asks first as well,
+  before it is signed: settled, the document is accepted (journal row `"trigger":
+  "before_document"`). The question never refuses the document: unanswered again, or showing the old
+  tip too soon after the loss, the document goes out as it is — and earns `-12` only if the tax
+  service did process the request (or processes it in between). A document issued offline does not
+  ask;
+- `"outcome": "already_there"`: the register's chain seed had got to the request's hash another way
+  (an operator's reseed to the tip the tax service named) — settled, nothing asked, nothing moved;
+- what still refuses it: an undelivered offline backlog (drain first) and a document in flight —
+  the same preconditions as a request. A document the tax service accepts after the lost request
+  also settles it (the two chains met again);
+- the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
+  hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
+  version carries neither and waits for nothing.
 
 ---
 

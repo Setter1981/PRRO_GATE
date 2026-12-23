@@ -2,8 +2,8 @@
 //!
 //! Periodic background task that, when node mode is `Offline`,
 //! calls a lightweight read-only DPS probe (`status_rro`) to
-//! detect that DPS is reachable AND reports the FN as online.
-//! On success: flips `node_state.mode` from `Offline` to
+//! detect that DPS is reachable AND may take the FN's documents
+//! (hard line 1 below).  On success: flips `node_state.mode` from `Offline` to
 //! `GoingOnline`.  W9 backlog drain owns the subsequent
 //! `GoingOnline → Online` transition.
 //!
@@ -13,8 +13,19 @@
 //! for the full operator-pinned design.  Six hard lines this
 //! module enforces:
 //!
-//!   1. `StatusSnapshot::online == true` is the SINGLE success
-//!      predicate.  No multi-field composition.
+//!   1. DPS answered, and either `StatusSnapshot::online == true`,
+//!      or `online == false` while DPS holds THIS register's own
+//!      live offline session: the FN's `OPEN` session has its
+//!      BEGIN in a state that means DPS took it (`SENT` / `KVT1` /
+//!      `KVT2` / `ACK`).  From a session's BEGIN until its END DPS
+//!      reports the register as not online (live experiment E19,
+//!      `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`), and an
+//!      interrupted drain (`drain_interrupt`) leaves exactly that
+//!      state: the way back is to go on delivering that session.
+//!      Any other `online == false` (the BEGIN never delivered or
+//!      dead, no BEGIN, no live session) is a failure: the session
+//!      held there is not ours and a drain would be refused.
+//!      (Until 2026-12-22 `online == true` was the only success.)
 //!   2. `open_shift` / `last_signer` are AUDIT FIELDS ONLY.
 //!   3. `Offline → GoingOnline` only inside `with_immediate` with
 //!      explicit CAS `WHERE mode = 'OFFLINE'`.
@@ -30,9 +41,9 @@
 //! `DpsChannel::ping`.  Rationale (per design freeze §10 +
 //! memory `m3b-w8-review-criteria` axis 6): `statusRro` is a
 //! read-only surface that returns the full [`StatusSnapshot`]
-//! shape — `online`, `open_shift`, `last_signer`.  The single
-//! success predicate is `StatusSnapshot::online == true`
-//! (operator hard line 1); `open_shift` and `last_signer` are
+//! shape — `online`, `open_shift`, `last_signer`.  Of these only
+//! `online` takes part in the success predicate (operator hard
+//! line 1); `open_shift` and `last_signer` are
 //! AUDIT FIELDS ONLY (operator hard line 2) and are recorded
 //! verbatim in `RETURN_ONLINE_PROBE_SUCCESS` /
 //! `RETURN_ONLINE_PROBE_FAILED` payloads for forensics.  `ping`
@@ -47,7 +58,9 @@
 //! - **I1** (no foreign IO inside SQLite write tx): probe's
 //!   `status_rro` DPS call happens OUTSIDE any `with_immediate`
 //!   envelope.  The success-path mode flip is one short envelope;
-//!   the wire call is in its own pool-bound phase.
+//!   the wire call is in its own pool-bound phase.  The read of the
+//!   session and its BEGIN (`online == false` only) is a short
+//!   envelope of its own, AFTER the wire call.
 //! - **I8** (state-machine correctness): only the
 //!   `Offline → GoingOnline` edge is written; `GoingOnline →
 //!   Online` is W9's responsibility.  CAS WHERE clause prevents
@@ -64,12 +77,48 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::db::models::enums::{NodeMode, Severity};
-use crate::db::repositories::{audit_log, node_state};
+use crate::db::models::enums::{DocState, NodeMode, Severity};
+use crate::db::models::ids::OfflineSessionId;
+use crate::db::repositories::{audit_log, node_state, offline_sessions};
 use crate::db::tx::with_immediate;
+use crate::services::write_path::inline::session_begin_state_tx;
+use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
 use crate::transports::dps::error::{AuthorizationKind, DpsError};
+
+/// The tax service took the document: its send was answered (`Sending → Sent`) and nothing since
+/// said otherwise. The states of the "submitted" cohort of
+/// `fiscal_documents::last_submitted_server_fiscal_no`.
+fn tax_service_took(state: DocState) -> bool {
+    matches!(
+        state,
+        DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+    )
+}
+
+/// The register's own live offline session the tax service holds (hard line 1): its `OPEN`
+/// session — the only live state a register in `OFFLINE` has — when the tax service took that
+/// session's BEGIN, found the way the write path finds it ([`session_begin_state_tx`]). `None`:
+/// no such session. Reads only, in a short transaction of its own; no wire call here.
+async fn own_session_at_tax_service(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<Option<OfflineSessionId>> {
+    let fn_owned = fiscal_number.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let Some(session_id) =
+                offline_sessions::current_active_session_id_tx(tx, &fn_owned).await?
+            else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let begin = session_begin_state_tx(tx, &fn_owned, session_id).await?;
+            Ok(begin.is_some_and(tax_service_took).then_some(session_id))
+        })
+    })
+    .await
+}
 
 /// Stable string taxonomy for [`DpsError`] variants, embedded in
 /// `RETURN_ONLINE_PROBE_FAILED` audit payloads under the
@@ -169,7 +218,8 @@ pub enum TickOutcome {
         reason: SkipReason,
     },
     /// Probe ran AND failed — DPS error OR DPS reported
-    /// `online == false` OR CAS missed.  Mode unchanged.
+    /// `online == false` without holding this register's own
+    /// session OR CAS missed.  Mode unchanged.
     Failed {
         fiscal_number: String,
         reason: FailureReason,
@@ -189,6 +239,10 @@ pub enum SkipReason {
     /// `node_state` row missing — probe has no FN to act on.
     /// Bootstrap-time race; next tick will re-evaluate.
     NodeStateMissing,
+    /// bd `PRRO_GATE-e69` step 3 — mode is `Offline` but an unresolved delivery reservation
+    /// rests (a drain hold under an interrupted drain): only the completion of that hold takes
+    /// the register to `GoingOnline`. Skipped BEFORE the wire call, no audit row.
+    DeliveryHeld,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +251,8 @@ pub enum FailureReason {
     /// audit payload `dps_error_class`.
     DpsError,
     /// DPS call succeeded but returned `StatusSnapshot { online:
-    /// false, ... }`.  Audit payload carries the full snapshot.
+    /// false, ... }`, and it holds no live session of this register
+    /// (hard line 1).  Audit payload carries the full snapshot.
     DpsReportsOffline,
     /// Mode flip CAS missed — concurrent mode change after the
     /// step-1 read.  No-op + audit; next tick re-evaluates.
@@ -217,9 +272,12 @@ pub enum FailureReason {
 ///   2. Emit `RETURN_ONLINE_PROBE_ATTEMPT` audit (Info).
 ///   3. Call `dps.status_rro(fn_sign)` — OUTSIDE any
 ///      `with_immediate` envelope (I1).
-///   4. Branch on result.  **Hard line 1**: only
-///      `Ok(StatusSnapshot { online: true, .. })` is success;
-///      `online == false` and DPS errors both → failure path.
+///   4. Branch on result.  **Hard line 1**: success is
+///      `Ok(StatusSnapshot { online: true, .. })`, or `online ==
+///      false` while DPS holds this register's own live session
+///      (`own_session_at_tax_service`, read here, after the wire
+///      call); any other `online == false` and DPS errors → failure
+///      path.
 ///      **Hard line 2**: `open_shift` and `last_signer` are
 ///      recorded in audit payload (success AND failure) but do
 ///      NOT participate in branching.
@@ -227,7 +285,9 @@ pub enum FailureReason {
 ///      `with_immediate` with explicit `WHERE mode = 'OFFLINE'`
 ///      CAS (**hard line 3**).  CAS miss → typed failure
 ///      (concurrent mode change).
-///   6. Emit `RETURN_ONLINE_PROBE_SUCCESS` audit.
+///   6. Emit `RETURN_ONLINE_PROBE_SUCCESS` audit: `dps_online` as
+///      answered, `own_session_held_by_tax_service` — the session's
+///      id when that was the way (`null` when DPS answered online).
 pub async fn run_tick_for_fn(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
@@ -264,7 +324,21 @@ pub async fn run_tick_for_fn(
             });
         }
         NodeMode::Offline => {
-            // Proceed.
+            // bd `PRRO_GATE-e69` step 3 — an unresolved delivery reservation rests (a drain
+            // hold under an interrupted drain): nothing but the completion takes such a register
+            // to GOING_ONLINE, so the probe skips it BEFORE the wire call and writes no row (the
+            // held resolver heals it once the tax service answers).
+            if crate::db::repositories::delivery_reservation::fn_fence_active_pool(
+                pool,
+                fiscal_number,
+            )
+            .await?
+            {
+                return Ok(TickOutcome::Skipped {
+                    fiscal_number: fiscal_number.to_string(),
+                    reason: SkipReason::DeliveryHeld,
+                });
+            }
         }
         NodeMode::Blocked
         | NodeMode::StopMode
@@ -333,8 +407,14 @@ pub async fn run_tick_for_fn(
         }
     };
 
-    // ─── Step 4: success predicate (hard line 1: online == true only) ─
-    if !snapshot.online {
+    // ─── Step 4: success predicate (hard line 1: online, or not online
+    //     because DPS holds this register's own live session) ─────────
+    let own_session = if snapshot.online {
+        None
+    } else {
+        own_session_at_tax_service(pool, fiscal_number).await?
+    };
+    if !snapshot.online && own_session.is_none() {
         // open_shift / last_signer recorded for forensics (hard
         // line 2 — audit only, not branch condition).
         let payload_failed = serde_json::json!({
@@ -420,6 +500,8 @@ pub async fn run_tick_for_fn(
         "dps_open_shift": snapshot.open_shift,
         "dps_online": snapshot.online,
         "dps_last_signer": snapshot.last_signer,
+        "own_session_held_by_tax_service":
+            own_session.map(|id| hex_lower(id.as_bytes())),
     });
     audit_log::append(
         pool,

@@ -2462,6 +2462,35 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
     .await
 }
 
+/// bd `PRRO_GATE-e69` step 3, review round R6 — the first step of boot's order for a register
+/// that sells offline over a resting drain hold (an interrupted drain): its documents not issued
+/// yet (`PREPARED` / `SIGNED`: a sale the process died in the middle of) are settled while the
+/// register is still `OFFLINE`, by the same per-document dispatch boot runs for any offline
+/// register (the offline acknowledgement — no wire call). Only then does the caller give the
+/// classic stop back (`drain_interrupt::restore_stop`), which the per-register pass preserves
+/// (branch f). The register's other pending documents are not visited here: the held one rests
+/// `SENDING`, and that dispatch would move it to `ERROR_RETRYABLE` under the hold. The outcomes
+/// join `summary.docs_advanced`. The caller checks that the hold rests offline.
+pub async fn settle_unissued_before_stop(
+    _guard: &super::ReconcileGuard<'_>,
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    deps: Option<&super::RuntimeView<'_>>,
+    summary: &mut ReconciliationSummary,
+) -> anyhow::Result<()> {
+    use crate::db::models::enums::DocState;
+    let mut histogram = DispatchHistogram::default();
+    for doc in crate::db::repositories::fiscal_documents::list_pending_for_fn(pool, fiscal_number)
+        .await?
+        .iter()
+        .filter(|doc| matches!(doc.state, DocState::Prepared | DocState::Signed))
+    {
+        dispatch_pending_doc(pool, doc, deps, &mut histogram).await?;
+    }
+    summary.docs_advanced.merge(&histogram);
+    Ok(())
+}
+
 pub async fn run_boot_reconciliation(
     _guard: &super::ReconcileGuard<'_>,
     pool: &SqlitePool,
@@ -3029,6 +3058,15 @@ pub async fn run_boot_tip_guard(
 
     match outcome {
         returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
+            // 2026-12-21 — an outstanding lost code-request answer is settled with THIS answer
+            // first (processed → our seed is the request's hash and the verdict below is ours).
+            crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+                pool,
+                fiscal_number,
+                &returned,
+                crate::services::offline_sync::offline_code_replenish::TRIGGER_BOOT_TIP_GUARD,
+            )
+            .await;
             // DPS returned a check: whether it is our tip is decided in ONE place,
             // shared with the operator's `admin recheck-tip` (`tip_consistency`).
             match tip_consistency(pool, fiscal_number, &returned).await? {
@@ -3222,6 +3260,17 @@ pub enum TipConsistency {
     Diverged { dps_last_chk_id: String },
 }
 
+/// The tax service's chain tip as its latest check (`lastChk`) shows it:
+/// `sha256(eContent(data_sign))` — the hash of the signed content it holds (an attached CMS).
+/// `None` when `data_sign` carries no readable content. The recipe [`tip_consistency`] trusts,
+/// shared with the late confirmation of a code request whose answer was lost
+/// (`offline_code_replenish::clear_ambiguity`), so the two cannot compute the tip differently.
+pub fn last_chk_content_hash(data_sign: &[u8]) -> Option<[u8; 32]> {
+    prro_crypto::cms::signed_data::extract_econtent(data_sign)
+        .ok()
+        .map(|content| Sha256::digest(&content).into())
+}
+
 /// Is the check DPS returned from `lastChk` our own tip?  The ONE decision shared by the
 /// boot tip guard ([`run_boot_tip_guard`]) and the operator's `admin recheck-tip`, so the
 /// two cannot drift apart.
@@ -3268,10 +3317,7 @@ pub async fn tip_consistency(
             actual_id,
             data_sign,
         } => {
-            let theirs: Option<[u8; 32]> =
-                prro_crypto::cms::signed_data::extract_econtent(data_sign)
-                    .ok()
-                    .map(|content| Sha256::digest(&content).into());
+            let theirs: Option<[u8; 32]> = last_chk_content_hash(data_sign);
             let ours =
                 fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, fiscal_number)
                     .await?;

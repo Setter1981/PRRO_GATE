@@ -46,6 +46,7 @@ use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
 use crate::runtime::registry_reload::{self, Reloader};
 use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
 use crate::services::offline_sync::auto_replenish;
+use crate::services::offline_sync::drain_interrupt::Cause as DrainInterruptCause;
 use crate::services::offline_sync::return_online_probe::run_tick_for_fn;
 use crate::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use crate::transports::dps::channel::DpsChannel;
@@ -1618,6 +1619,18 @@ async fn drain_tick(
                     ?outcome,
                     "drain tick complete"
                 );
+                // bd `PRRO_GATE-e69` step 3 — the drain reports its tick held because the head's
+                // `lastChk` could not be asked: the register sells offline again while the tax
+                // service cannot be asked. The decision about the mode is this loop's, as
+                // `OFFLINE → GOING_ONLINE` is the probe loop's; an operator's own drain does not
+                // interrupt. Here, ABOVE `App::drain_offline_backlog_scheduled`, whose own
+                // back-off behaviour after a transport hold is pinned (`rec2_scheduled_after_…`).
+                if let crate::app::ScheduledDrainOutcome::Ran(summary) = &outcome {
+                    if summary.held_because_lastchk_not_asked() {
+                        interrupt_after_tick(app, fn_id, DrainInterruptCause::LastChkUnreachable)
+                            .await;
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!(
@@ -1628,6 +1641,79 @@ async fn drain_tick(
                 );
             }
         }
+    }
+}
+
+/// bd `PRRO_GATE-e69` step 3 — one of the supervisor's loops interrupts a drain
+/// (`App::interrupt_drain`, under the register's write lease). The drain's back-off is left as
+/// it is (review round R3): the return-online probe tick waits for it ([`probe_tick`]). A refused
+/// condition changes nothing and is logged by its name; a fault is logged, never propagated (the
+/// loops' F1 contract).
+async fn interrupt_after_tick(app: &App, fn_id: &str, cause: DrainInterruptCause) {
+    match app.interrupt_drain(fn_id, cause).await {
+        Ok(Ok(interrupted)) => {
+            tracing::warn!(
+                target: "prro::runtime::supervisor",
+                fiscal_number = fn_id,
+                ?interrupted,
+                "drain interrupted: the tax service cannot be asked; the register sells offline"
+            );
+        }
+        Ok(Err(refused)) => {
+            tracing::info!(
+                target: "prro::runtime::supervisor",
+                fiscal_number = fn_id,
+                condition = refused.code(),
+                "drain not interrupted: {refused:?}"
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                fiscal_number = fn_id,
+                error = ?e,
+                "drain interrupt failed"
+            );
+        }
+    }
+}
+
+/// The supervisor's scheduled drain pass ([`drain_tick`], the real one) over `fn_ids`, for
+/// integration tests (the crate's `*_for_testing` seam pattern): no shutdown pending.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn drain_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_ids: &[String]) {
+    let (_keep, shutdown) = watch::channel(false);
+    drain_tick(app, registry, fn_ids, &shutdown).await;
+}
+
+/// The supervisor's return-online probe pass ([`probe_tick`], the real one) over `fn_ids`, for
+/// integration tests: no shutdown pending.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn probe_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_ids: &[String]) {
+    let (_keep, shutdown) = watch::channel(false);
+    probe_tick(app, registry, fn_ids, &shutdown).await;
+}
+
+/// The supervisor's held-probe loop's state across passes, for integration tests: the real
+/// pass ([`held_probe_tick`]) with its per-register back-off kept between calls.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct HeldProbeLoopForTesting {
+    backoff: HeldProbeBackoff,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl HeldProbeLoopForTesting {
+    /// One held-probe pass over `fn_ids`, as the loop runs it (no shutdown pending). Returns
+    /// whether some register was inside its stopped window.
+    pub async fn tick(
+        &mut self,
+        app: &App,
+        registry: &BindingsRegistry,
+        fn_ids: &[String],
+    ) -> bool {
+        let (_keep, shutdown) = watch::channel(false);
+        held_probe_tick(app, registry, fn_ids, &shutdown, &mut self.backoff).await
     }
 }
 
@@ -1900,6 +1986,14 @@ async fn held_probe_tick(
                     ?resolution,
                     "held-send resolver: verdict for the resting hold"
                 );
+                // bd `PRRO_GATE-e69` step 3 — the pass reports that the hold's `lastChk` could
+                // not be asked: a drain stopped over its hold sells offline again (the interrupt's
+                // own conditions decide — a drain hold, STOP_MODE; already interrupted → nothing).
+                // This loop's decision, under the register's lease; `check-held` does not.
+                if resolution.last_chk_not_asked {
+                    interrupt_after_tick(app, fn_id, DrainInterruptCause::HeldLastChkUnreachable)
+                        .await;
+                }
             }
             Ok(None) => {
                 // No hold rests: nothing to wait out.
@@ -2502,6 +2596,14 @@ async fn probe_tick(
         let Some(b) = registry.get(fn_id) else {
             continue;
         };
+        // bd `PRRO_GATE-e69` step 3, review round R3 — a register whose scheduled drain is not
+        // due (its back-off window is open) is neither asked nor moved: leaving `OFFLINE`, where
+        // it sells, for `GOING_ONLINE`, where it does not, is of no use before the drain may run.
+        // So after an interrupted drain the cycles of a half-open link follow the drain's own
+        // back-off, and the register sells offline in between.
+        if !app.drain_due(fn_id).await {
+            continue;
+        }
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {

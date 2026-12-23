@@ -134,6 +134,9 @@ pub struct AcquiredCode {
 /// - `Opening → Open` (open succeeded, audit `OFFLINE_SESSION_OPENED`)
 /// - `Open → Draining` (return-online detected, audit `OFFLINE_SESSION_DRAIN_STARTED`)
 /// - `Draining → Closed` (drain complete, audit `OFFLINE_SESSION_CLOSED`)
+/// - `Draining → Open` (bd `PRRO_GATE-e69` step 3: the drain interrupted while the tax service
+///   cannot be asked — the register sells offline in the same session again; only
+///   `offline_sync::drain_interrupt::interrupt` takes it, audit `OFFLINE_DRAIN_INTERRUPTED`)
 /// - `Opening → Aborted` / `Open → Aborted` / `Draining → Aborted`
 ///   (operator / drain failure, audit `OFFLINE_SESSION_ABORTED`)
 ///
@@ -148,6 +151,7 @@ pub fn allowed_transition(from: OfflineSessionState, to: OfflineSessionState) ->
             | (Open, Draining)
             | (Open, Aborted)
             | (Draining, Closed)
+            | (Draining, Open)
             | (Draining, Aborted)
     )
 }

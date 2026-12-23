@@ -478,7 +478,18 @@ pub struct NewestSend {
     /// its row was created when the wire start is not recorded yet — by SQLite's clock, the clock
     /// both columns are written in UTC against.
     pub age_secs: i64,
+    /// Slice E2 — the newest real send is a closed RESEND whose request provably never left: its
+    /// row carries [`RESEND_NEVER_LEFT_ERROR_KIND`], which only the resend door writes. A first
+    /// send's evidence is its reservation's, never this row's (so `false` for it).
+    pub resend_never_left: bool,
 }
+
+/// Slice E2 — the `error_kind` of a RESEND's row whose transport-minted evidence proves the
+/// request was never written (`NoResponse{LocalHandshakeFailure}`,
+/// `delivery_reservation::is_never_left_evidence`): written by `stage_send::resend_held` only (a
+/// resend mints no reservation, so its own row is where its evidence is kept), read by
+/// [`newest_send_tx`]. Any other resend row keeps the first send's forensic tag (`Transport`, …).
+pub const RESEND_NEVER_LEFT_ERROR_KIND: &str = "LocalHandshakeFailure";
 
 /// [`NewestSend`] of `doc_id`; `None` when the document has no real send at all. One read shared by
 /// the resend permit (`delivery_reservation::authorize_resend`: budget + minimum gap) and the
@@ -489,22 +500,25 @@ pub async fn newest_send_tx(
 ) -> sqlx::Result<Option<NewestSend>> {
     // ordering-justified: `attempt_no` is unique per document by the allocator (see
     // `last_attempt_error_message_tx`), so "newest" has exactly one row.
-    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+    let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM transport_trace WHERE document_id = ? AND is_probe = 0), \
                 completed_at IS NULL, \
                 CAST((julianday('now') - julianday(COALESCE(wire_call_started_at, started_at))) \
-                     * 86400 AS INTEGER) \
+                     * 86400 AS INTEGER), \
+                completed_at IS NOT NULL AND error_kind IS ? \
          FROM transport_trace WHERE document_id = ? AND is_probe = 0 \
          ORDER BY attempt_no DESC LIMIT 1",
     )
     .bind(DbDocumentId(doc_id))
+    .bind(RESEND_NEVER_LEFT_ERROR_KIND)
     .bind(DbDocumentId(doc_id))
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(row.map(|(sends, open, age_secs)| NewestSend {
+    Ok(row.map(|(sends, open, age_secs, never_left)| NewestSend {
         sends,
         open: open != 0,
         age_secs,
+        resend_never_left: never_left != 0,
     }))
 }
 

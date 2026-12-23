@@ -438,11 +438,13 @@ mod pins {
         assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
     }
 
-    /// The guard's TRUE block, and its way out.  An AMBIGUOUS code request (the tax service
-    /// processed it, the reply was lost) leaves the tax service ending on a check our chain does
-    /// not end with: the start blocks (MISMATCH) — a legitimate block on a diverged run, which the
-    /// settle may park.  A later GRANTED code request re-bases both chains, and the next start's
-    /// recheck (`tip_block::recheck_at_boot`) lifts the block by content.
+    /// Formerly the guard's TRUE block, and its way out: an AMBIGUOUS code request (processed, the
+    /// reply AND the question after it lost) left the tax service ending on a check our chain did
+    /// not end with, the start blocked (MISMATCH), and a later granted request plus the next
+    /// start's recheck lifted it. Since 2026-12-21 (item 4(d)) the start settles the outstanding
+    /// ambiguity with its tip guard's own `lastChk` answer BEFORE judging it — so there is no
+    /// block to lift any more (the name is kept: tests are not renamed). Pinned now: no block at
+    /// either start, settled once by the first start, the register online.
     #[tokio::test]
     async fn harness_ambiguous_code_request_blocks_and_a_granted_one_lifts_it() {
         let ctx = crate::interp::FuzzCtx::new_online_open_shift().await;
@@ -450,7 +452,8 @@ mod pins {
         let ctx = crate::run_harness(
             &[
                 Op::OnlineSell(DpsScript::ack_path()),
-                Op::Replenish(ReplenishLeaf::Ambiguous),
+                // 2026-12-21: unanswered — an answered question settles the request at once.
+                Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
                 Op::Reboot,
                 Op::Replenish(ReplenishLeaf::Granted),
                 Op::Reboot,
@@ -460,18 +463,18 @@ mod pins {
         )
         .await;
         let blocks = audit_payloads(&ctx.pool, ctx.fn_id(), "TIP_GUARD_STALE_LEDGER").await;
-        assert_eq!(
-            blocks.len(),
-            1,
-            "exactly one block, at the first start: {blocks:?}"
+        assert!(blocks.is_empty(), "no block at either start: {blocks:?}");
+        let cleared = audit_payloads(&ctx.pool, ctx.fn_id(), "OFFLINE_CODES_REQUEST_CLEARED").await;
+        assert_eq!(cleared.len(), 1, "settled once: {cleared:?}");
+        assert_eq!(payload_field(&cleared[0], "trigger"), "boot_tip_guard");
+        assert_eq!(payload_field(&cleared[0], "outcome"), "processed");
+        let ok = audit_payloads(&ctx.pool, ctx.fn_id(), "TIP_GUARD_OK").await;
+        assert!(
+            ok.iter()
+                .all(|p| payload_field(p, "matched_by") == "CHAIN_TIP_CONTENT"),
+            "both starts find the tax service's tip by content: {ok:?}"
         );
-        assert_eq!(payload_field(&blocks[0], "divergence"), "MISMATCH");
-        let lifted = audit_payloads(&ctx.pool, ctx.fn_id(), "TIP_GUARD_BLOCK_LIFTED_AT_BOOT").await;
-        assert_eq!(
-            lifted.len(),
-            1,
-            "the second start lifts the block: {lifted:?}"
-        );
+        assert!(ok.len() >= 2, "both starts ran the guard: {ok:?}");
         assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
     }
 
