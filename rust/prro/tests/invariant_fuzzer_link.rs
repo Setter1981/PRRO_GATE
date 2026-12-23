@@ -1139,6 +1139,114 @@ async fn codes_1_a_lost_codes_answer_is_a_critical_row() {
     assert!(critical.is_empty(), "\nTRACE   {critical:?}");
 }
 
+/// CODES-3. The pool is short after an outage; the PC dies at the question about a sale the tax
+/// service has just taken, the start brings the sale to `KVT1`, and the automatic request for codes
+/// is made before the next pass that confirms documents. From then on the tax service's latest check
+/// is OUR request, which has no document and no id of ours: the pass reads it as a foreign check
+/// (`KVT2_CONFIRM_STRUCTURAL_DRIFT`), the sale rests `KVT1`, and the shift's Z waits for it — until
+/// another document is sold.
+#[tokio::test]
+#[ignore = "CODES-3: a finding, not fixed"]
+async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(&mut lane, "outage-1").await;
+    lane.link.set(LinkState::Up);
+    // The request's own moment is the first round the register is back; a death at it (it never
+    // left) puts the next one to the round after the sale's death.
+    for _ in 0..8 {
+        if lane.kills > 0 {
+            break;
+        }
+        lane.link
+            .on_codes(link::CodesFault::Kill { took: false });
+        lane.ticks(1).await;
+    }
+    let mut said = vec![format!(
+        "kills {}: {}",
+        lane.kills,
+        describe(&lane, &fn_id).await
+    )];
+    lane.link.kill_at(2, true);
+    let a = lane.pos(0, "SELL", "last-sale", CASH_SALE).await;
+    said.push(format!("the last sale: {a:?}"));
+    said.push(describe(&lane, &fn_id).await);
+    lane.ticks(10).await;
+    said.push(format!("10 rounds: {}", describe(&lane, &fn_id).await));
+    let z = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
+    said.push(format!("the Z: {z:?}"));
+    lane.reboot().await;
+    lane.ticks(10).await;
+    let z_later = lane.pos(0, "Z_REPORT", "z-2", NO_GOODS).await;
+    said.push(format!("a restart, 10 rounds, the Z: {z_later:?}"));
+    let b = lane.pos(0, "SELL", "one-more", CASH_SALE).await;
+    lane.ticks(3).await;
+    said.push(format!("one more sale: {b:?}"));
+    said.push(describe(&lane, &fn_id).await);
+    let z_after = lane.pos(0, "Z_REPORT", "z-3", NO_GOODS).await;
+    said.push(format!("the Z: {z_after:?}"));
+    said.push(codes_story(&lane).await);
+    assert!(
+        z.is_some_and(|z| z.done()),
+        "\nTRACE   {}",
+        said.join("\nTRACE   ")
+    );
+}
+
+/// REST-1. The person says "not accepted — deliver the rest" of a receipt the tax service HOLDS.
+/// The drain's look reads the tax service's latest check, finds it is that very receipt — what the
+/// tail was signed on — and rightly sends the tail as it is; but the ledger keeps the receipt
+/// superseded, and its chain is broken from then on (`invariant_scan`: the delivered tail chains
+/// from a document that is not in the chain).
+#[tokio::test]
+#[ignore = "REST-1: a finding, not fixed"]
+async fn rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds() {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(&mut lane, "held").await;
+    sale_done(&mut lane, "behind").await;
+    lane.link.drop_at(4, true);
+    lane.ticks(2).await;
+    let reservation_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(&fn_id)
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    let mut said = vec![describe(&lane, &fn_id).await];
+    let ruled = lane
+        .press(prro::operator_actions::ActionRequest::ResolveOperatorPending {
+            fiscal_number: fn_id.clone(),
+            reservation_id,
+            resolution: "not-accepted-offline-deliver-rest".into(),
+            accepted_fiscal_number: None,
+            mac_seed: None,
+        })
+        .await;
+    said.push(ruled.map(|p| p.report).unwrap_or_default());
+    lane.link.set(LinkState::Up);
+    lane.ticks(5).await;
+    said.push(describe(&lane, &fn_id).await);
+    let a = lane.pos(0, "SELL", "after", CASH_SALE).await;
+    said.push(format!("a sale: {a:?}"));
+    lane.reboot().await;
+    lane.ticks(3).await;
+    said.push(format!("a restart: {}", describe(&lane, &fn_id).await));
+    said.push(format!("at the server: {:?}", at_server(&lane, &fn_id)));
+    said.push(codes_story(&lane).await);
+    let violations = scan(lane.db()).await;
+    assert!(
+        violations.is_empty(),
+        "\nTRACE   {violations:?}\nTRACE   {}",
+        said.join("\nTRACE   ")
+    );
+}
+
 /// Three registers in one gateway over one database and one link: each its own server.
 #[tokio::test]
 async fn plumbing_three_registers_one_link_their_own_servers() {
