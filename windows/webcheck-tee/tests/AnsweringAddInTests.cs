@@ -379,6 +379,8 @@ public class AnsweringAddInTests : IDisposable
     {
         const string secret = "S3cr3t-P@ss";
         const string file = "C:\\keys\\cashier.dat";
+        // An error of an earlier call does not outlive the accepted setting.
+        Call(-1);
         foreach (string name in new[] { "keypass", " KeyPass ", "PASSWORD", "Пароль" })
         {
             Assert.Equal(true, Call(0, name, secret));
@@ -400,10 +402,10 @@ public class AnsweringAddInTests : IDisposable
         Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
         Assert.DoesNotContain("cashier.dat", text, StringComparison.Ordinal);
         List<JsonElement> lines = SpoolLines();
-        Assert.Equal(9, lines.Count);
-        Assert.Equal(new[] { "0", null, "KeyPath", "***" }, Strings(lines[4].GetProperty("args")));
-        Assert.Equal(new[] { "KeyPath", "***" }, Strings(lines[4].GetProperty("out")));
-        Assert.Equal(new[] { "0", null, "fn", Register }, Strings(lines[8].GetProperty("args")));
+        Assert.Equal(10, lines.Count);
+        Assert.Equal(new[] { "0", null, "KeyPath", "***" }, Strings(lines[5].GetProperty("args")));
+        Assert.Equal(new[] { "KeyPath", "***" }, Strings(lines[5].GetProperty("out")));
+        Assert.Equal(new[] { "0", null, "fn", Register }, Strings(lines[9].GetProperty("args")));
     }
 
     [Fact]

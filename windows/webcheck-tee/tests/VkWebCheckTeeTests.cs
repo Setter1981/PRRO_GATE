@@ -338,6 +338,21 @@ public class VkWebCheckTeeTests : IDisposable
     }
 
     [Fact]
+    public void A_setting_that_is_no_password_is_recorded_whole_while_WebCheck_answers()
+    {
+        // Only the class's other mode leaves every setting's value but the register's out.
+        Array parameters = new object[] { "keypath", "C:\\keys\\k.jks" };
+        object returned = null;
+
+        _tee.CallAsFunc(0, ref returned, ref parameters);
+
+        Assert.Equal(new[] { "func0:keypath|C:\\keys\\k.jks" }, _fake.Seen);
+        JsonElement line = Assert.Single(SpoolLines());
+        Assert.Equal(new[] { "0", null, "keypath", "C:\\keys\\k.jks" }, Strings(line.GetProperty("args")));
+        Assert.Equal(new[] { "keypath", "C:\\keys\\k.jks" }, Strings(line.GetProperty("out")));
+    }
+
+    [Fact]
     public void The_add_ins_own_exception_reaches_1C_as_it_was_and_is_recorded()
     {
         var boom = new COMException("Помилка компоненти", unchecked((int)0x80020009));

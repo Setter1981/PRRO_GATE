@@ -430,7 +430,7 @@ The server variant's entries (2026-12-19):
 
 The `answer` mode (2026-12-23):
 
-- Verified: 112 tests on Linux (45 new), with and without `-p:TeeNet40=true`, against a stand-in
+- Verified: 113 tests on Linux (46 new), with and without `-p:TeeNet40=true`, against a stand-in
   service on the loopback: the methods equal the fixture the service's tests read; a call's JSON and
   the answer's way back into 1C's parameters, types and odd characters included; no service, a
   silent one, 15 kinds of nonsense, other HTTP statuses → false and error 4; the register set
@@ -438,9 +438,12 @@ The `answer` mode (2026-12-23):
   of this PC; the mode's spellings; the heartbeat's counters. Both DLLs build, warnings as errors.
 - `smoke.ps1` on Windows, .NET Framework 4.8: the net461 DLL in a 64-bit process and the net40
   one in a 32-bit process, 54 checks each, 9 of them this mode's. `mode.ps1 -DryRun` on a PC with
-  the tee installed.
-- **Not verified:** a real 1C in this mode; `mode.ps1` without `-DryRun`; `status.ps1`'s new lines
-  (its syntax only); a terminal server; the class against the real service (each has been tested
+  the tee installed; `status.ps1`'s mode line there (`tee`).
+- Teeth seen (each broken, its tests RED, restored, GREEN): a setting's value recorded; the
+  register set while the service was away not sent again; an answer with another number of
+  parameters accepted; the last error not cleared; the tee hiding a setting it recorded before;
+  another PC's address accepted.
+- **Not verified:** a real 1C in this mode; `mode.ps1` without `-DryRun`; a terminal server; the class against the real service (each has been tested
   against a stand-in of the other, with the contract's JSON in both).
 
 **Not verified** — has never been run:
