@@ -7,8 +7,9 @@
 
     install -> the service runs with NO registers and its settings page answers -> the same
     installer over it (stop, a copy of the databases, start) -> over an update the gateway has not
-    finished: refused, the service untouched -> uninstall -> the service and the programs are gone,
-    the databases and settings are still there.
+    finished: refused, the service untouched -> uninstall by Windows' own command -> the service and
+    the programs are gone, the databases and settings are still there -> install over them ->
+    uninstall in place, for its exit code.
 
   Uses the installer's REAL names and folders (Program Files, ProgramData, the service list): it
   refuses to run where any of them is there already, and leaves the data folder behind. For a
@@ -60,13 +61,45 @@ function Invoke-Silent([string]$file, [string[]]$arguments) {
     Write-Host "        ($(Split-Path -Leaf $file) $($arguments[0]): exit $($p.ExitCode), $([int]$clock.Elapsed.TotalSeconds) s)"
     return $p.ExitCode
 }
-function Read-Text([string]$path) { if (Test-Path -LiteralPath $path) { return [IO.File]::ReadAllText($path) } else { return '' } }
+# Shared for writing: a log is read while the uninstaller still writes it, and must not stop it.
+function Read-Text([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    $reader = New-Object System.IO.StreamReader ([IO.File]::Open($path, 'Open', 'Read', 'ReadWrite'))
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
 function Test-Page([string]$tomlText) {
     if ($tomlText -notmatch 'listen = "127\.0\.0\.1:(\d+)"') { return $false }
     try { return ([string](Invoke-WebRequest -Uri "http://127.0.0.1:$($Matches[1])/login" -UseBasicParsing -TimeoutSec 5).Content).Contains('action="/login"') }
     catch { return $false }
 }
 function Get-State { $s = Get-Service -Name $serviceName -ErrorAction SilentlyContinue; if ($s) { return [string]$s.Status } else { return 'none' } }
+
+function Wait-Until([int]$seconds, [scriptblock]$done) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $seconds) {
+        if (& $done) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return [bool](& $done)
+}
+function Get-Left { return (@(Get-ChildItem -LiteralPath $programs -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' ') }
+# The Start menu's shortcut that starts the uninstaller ('' - there is none).
+function Get-UninstallShortcut {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($link in @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')) {
+        $target = $shell.CreateShortcut($link.FullName).TargetPath
+        if ($target -like '*\uninstall-prro.exe') { return $target }
+    }
+    return ''
+}
+function Test-Removed {
+    Check 'the service is gone' ((Get-State) -eq 'none') (Get-State)
+    Check 'the programs are gone' (@((Get-Left) -split ' ' | Where-Object { $_ -and $_ -ne 'uninstall-prro.exe' }).Count -eq 0) (Get-Left)
+    Check 'the list of installed programs and the Start menu no longer have it' (-not (Test-Path -LiteralPath $uninstallKey) -and -not (Test-Path -LiteralPath $menu))
+    Check 'the databases and the settings are still there' ((Test-Path -LiteralPath $database) -and (Test-Path -LiteralPath (Join-Path $data 'gateway\var\prro_secure.sqlite3')) -and (Read-Text $toml) -ceq $tomlText)
+}
+$removedWord = -join @(0x412, 0x418, 0x414, 0x410, 0x41B, 0x415, 0x41D, 0x41E | ForEach-Object { [char]$_ })             # VYDALENO
+$failedWord = -join @(0x41D, 0x415, 0x20, 0x412, 0x418, 0x419, 0x428, 0x41B, 0x41E | ForEach-Object { [char]$_ })       # NE VYISHLO
 
 # What the gateway itself says of the two choices, asked beside the running service.
 function Get-Choices {
@@ -137,21 +170,37 @@ try {
     [IO.File]::WriteAllText($record, "test`r`n")
     Check 'refused: exit 3, the service was not touched' ($code -eq 3 -and (Get-State) -eq 'Running' -and (Test-Page $tomlText)) "exit=$code"
 
-    Write-Host 'A silent uninstallation'
-    # _?= : run from where it is and wait (otherwise it copies itself to TEMP and returns at once);
-    # the uninstaller's own file and the folder then stay.
+    # The road a person uses: the command Windows has in its list of installed programs. The
+    # uninstaller copies itself to TEMP and returns at once, so its exit code says nothing: the
+    # result is what is left and the last line of its log.
+    Write-Host 'Uninstallation as Windows runs it (the command in the list of installed programs)'
+    $entry = Get-ItemProperty -LiteralPath $uninstallKey
+    Check 'the silent command is the person''s one with /S, the Start menu''s shortcut the same program' ($entry.QuietUninstallString -ceq "$($entry.UninstallString) /S" -and $entry.UninstallString -ceq "`"$programs\uninstall-prro.exe`"" -and (Get-UninstallShortcut) -eq "$programs\uninstall-prro.exe") "$($entry.QuietUninstallString); $(Get-UninstallShortcut)"
+    Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"$($entry.QuietUninstallString)`"" -WindowStyle Hidden
+    $gone = Wait-Until 180 { -not (Test-Path -LiteralPath $programs) -or (Read-Text $uninstallLog).Contains($failedWord) }
+    Check 'it finished, with nothing left of the program''s folder' ($gone -and -not (Test-Path -LiteralPath $programs)) (Get-Left)
+    [void](Wait-Until 20 { (Read-Text $uninstallLog).Contains($removedWord) })
+    Check 'its log says: removed' ((Read-Text $uninstallLog).Contains($removedWord) -and -not (Read-Text $uninstallLog).Contains($failedWord))
+    Test-Removed
+
+    Write-Host 'Installed again over the data that was left'
+    $code = Invoke-Silent $Installer @('/S')
+    Check 'exits 0, the service runs with the settings that were there' ($code -eq 0 -and (Get-State) -eq 'Running' -and (Test-Page $tomlText) -and (Read-Text $toml) -ceq $tomlText) "exit=$code"
+
+    # _?= : it runs where it is and is waited for, so its exit code is its own; then its own file is
+    # deleted a moment after it ends.
+    Write-Host 'Uninstallation in place, for the exit code'
     $code = Invoke-Silent (Join-Path $programs 'uninstall-prro.exe') @('/S', "_?=$programs")
     Check 'exits 0' ($code -eq 0) "exit=$code"
-    Check 'the service is gone' ((Get-State) -eq 'none') (Get-State)
-    Check 'the programs are gone' (@(Get-ChildItem -LiteralPath $programs -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'uninstall-prro.exe' }).Count -eq 0) (@(Get-ChildItem -LiteralPath $programs -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' ')
-    Check 'the list of installed programs and the Start menu no longer have it' (-not (Test-Path -LiteralPath $uninstallKey) -and -not (Test-Path -LiteralPath $menu))
-    Check 'the databases and the settings are still there' ((Test-Path -LiteralPath $database) -and (Test-Path -LiteralPath (Join-Path $data 'gateway\var\prro_secure.sqlite3')) -and (Read-Text $toml) -ceq $tomlText)
+    Test-Removed
+    [void](Wait-Until 40 { -not (Test-Path -LiteralPath $programs) })
+    Check 'the uninstaller''s own file and the folder are gone soon after' (-not (Test-Path -LiteralPath $programs)) (Get-Left)
     $passed = ($failures -eq 0)
 }
 finally {
     if (-not $passed) {
         foreach ($file in @($log, $uninstallLog)) { Write-Host "---- $file"; Write-Host (Read-Text $file) }
-        foreach ($file in @(Get-ChildItem -Path (Join-Path $data 'gateway\logs') -Filter '*.log' -ErrorAction SilentlyContinue)) { Write-Host "---- $($file.FullName)"; Get-Content -LiteralPath $file.FullName -Tail 40 | Write-Host }
+        foreach ($file in @(Get-ChildItem -Path (Join-Path $data 'gateway\logs') -Filter '*.log' -ErrorAction SilentlyContinue)) { Write-Host "---- $($file.FullName)"; Get-Content -LiteralPath $file.FullName -Tail 40 -Encoding UTF8 | Write-Host }
     }
     if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
         # Whatever happened above, do not leave the service behind.

@@ -105,6 +105,21 @@ function Get-CommandExe([string]$command) {
     return ''
 }
 
+# Процес $id і ті, що його запустили, за таблицею { id, parent, started } (started - рядок WMI, за ним
+# порівнюється час). Номер, який після виходу батька дістався іншій програмі, - не батько: той
+# запущений пізніше за дитину.
+function Get-ProcessLine([int]$id, $table) {
+    $line = @($id)
+    $child = @($table | Where-Object { $_.id -eq $id })
+    while ($child.Count -eq 1) {
+        $parent = @($table | Where-Object { $_.id -eq $child[0].parent -and $line -notcontains $_.id -and [string]::CompareOrdinal($_.started, $child[0].started) -le 0 })
+        if ($parent.Count -ne 1) { break }
+        $line += [int]$parent[0].id
+        $child = $parent
+    }
+    return $line
+}
+
 # Файли баз з prro.toml ([database] db_path / secure_db_path; відносні - від папки шлюзу).
 function Get-DatabaseFiles([string]$toml, [string]$gatewayDir) {
     $section = [regex]::Match($toml, '(?ms)^\[database\][ \t]*\r?$(.*?)(?=^\[|\z)').Groups[1].Value
@@ -198,12 +213,17 @@ function Get-OpenOneCRefusal {
     return "Відкрита 1С: $(@($running | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '). Вона може тримати файли шлюзу. Закрийте всі вікна 1С і запустіть ще раз. Нічого не змінено."
 }
 
-# Програми, що ще працюють з папки програми (після зупинки служб - чужі сеанси, вікно шлюзу).
+# Програми, що ще працюють з папки програми (після зупинки служб - чужі сеанси, вікно шлюзу). Без
+# нас самих: запущений з «_?=» uninstall-prro.exe працює просто з цієї папки і чекає на цей скрипт.
 function Get-RunningFromFolder {
+    $table = @(Get-WmiObject -Class Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+            [pscustomobject]@{ id = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; started = [string]$_.CreationDate }
+        })
+    $own = @(Get-ProcessLine $PID $table)
     return @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
             $path = ''
             try { $path = [string]$_.Path } catch { }
-            Test-PathInside $path $InstallDir
+            ($own -notcontains $_.Id) -and (Test-PathInside $path $InstallDir)
         })
 }
 

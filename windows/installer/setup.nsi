@@ -548,6 +548,17 @@ Function un.onInit
   File "/oname=$PLUGINSDIR\installer.ps1" "installer.ps1"
 FunctionEnd
 
+; Started plainly, the uninstaller is a copy in TEMP and its own file is already deleted by the section.
+; Started in place (_?=, to wait for its exit code) it holds that file: a hidden cmd deletes it, and the
+; empty folder, once this process is gone. Not "on the next restart": that would delete the uninstaller
+; of a new installation made before it.
+Function un.onUninstSuccess
+  ${If} ${FileExists} "$INSTDIR\uninstall-prro.exe"
+    SetOutPath "$TEMP"
+    ExecShell "open" "$SYSDIR\cmd.exe" '/C "for /L %i in (1,1,20) do @if exist "$INSTDIR\uninstall-prro.exe" (ping -n 2 127.0.0.1 >nul & del /q "$INSTDIR\uninstall-prro.exe") else (rmdir "$INSTDIR" & exit)"' SW_HIDE
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
   DetailPrint "Зупиняю і знімаю служби, повертаю 1С її попередній компонент..."
   Push "Remove"
@@ -572,6 +583,7 @@ Section "Uninstall"
   RMDir "${MENU}"
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
   ${If} ${FileExists} "$INSTDIR\*.*"
+  ${AndIfNot} ${FileExists} "$INSTDIR\uninstall-prro.exe"
     DetailPrint "У папці $INSTDIR лишилися файли: їх клав не цей встановлювач або їх тримає інша програма."
   ${EndIf}
   DetailPrint "Бази шлюзу, ключі, налаштування і журнали залишилися в $APPDATA\${FOLDER}."

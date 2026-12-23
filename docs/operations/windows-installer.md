@@ -131,8 +131,10 @@ prro-setup-<version>-win64-test.exe /S [/REPORTS=0|1|2] [/UPDATEBUTTONONLY]
 ```
 
 Exit codes: 0 — done; 3 — refused, nothing changed; 2 — a step failed. The gateway alone is
-installed (plus the components already there). `_?=` makes the uninstaller wait and return its code;
-its own file and the folder then stay. `/D=` is not offered: the folder is fixed. Without `/REPORTS`
+installed (plus the components already there). `_?=` makes the uninstaller run in place, so that
+its exit code can be waited for; its own file and the empty folder go a few seconds after it ends.
+Without `_?=` it copies itself to the temporary folder and the command returns at once with 0: the result
+is then in its log (that is also how Windows and the Start menu start it). `/D=` is not offered: the folder is fixed. Without `/REPORTS`
 nothing is sent (0): nobody saw the page. Another value is refused. Over an existing gateway both are
 ignored.
 

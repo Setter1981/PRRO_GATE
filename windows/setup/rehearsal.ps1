@@ -1084,7 +1084,7 @@ switch ($Action) {
             # Через cmd: перенаправление вывода байт в байт, Ctrl+C доходит до шлюза.
             & $env:ComSpec /c "`"$GatewayExe`" serve --config prro.toml >> serve.log 2>&1"
             Write-Host "Шлюз остановлен (код $LASTEXITCODE). Последние строки журнала:"
-            Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue
+            Get-Content -LiteralPath $log -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue
         }
         finally { Pop-Location }
     }

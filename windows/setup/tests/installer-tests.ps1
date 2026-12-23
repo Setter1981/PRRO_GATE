@@ -70,6 +70,21 @@ try {
     Check 'a folder whose name only begins the same is another' (-not (Test-PathInside 'C:\Program Files\PrroWebCheckRig2\prro.exe' 'C:\Program Files\PrroWebCheckRig'))
     Check 'no path is not inside' (-not (Test-PathInside '' 'C:\Program Files\PrroWebCheckRig'))
 
+    Write-Host 'Our own processes are not "still running from the folder"'
+    $processes = @(
+        @{ id = 100; parent = 4; started = '20261223233300.000000+000' }    # the desktop
+        @{ id = 200; parent = 100; started = '20261223233305.000000+000' }  # uninstall-prro.exe, in place (_?=)
+        @{ id = 300; parent = 200; started = '20261223233306.000000+000' }  # this script's PowerShell
+        @{ id = 400; parent = 100; started = '20261223233301.000000+000' }  # a gateway in a window
+        @{ id = 500; parent = 600; started = '20261223233302.000000+000' }  # its parent's number went to a later program
+        @{ id = 600; parent = 100; started = '20261223233309.000000+000' }
+        @{ id = 700; parent = 700; started = '20261223233302.000000+000' }
+    ) | ForEach-Object { [pscustomobject]$_ }
+    Check 'the uninstaller that waits for the script is ours, the gateway beside it is not' ((@(Get-ProcessLine 300 $processes) -join ' ') -eq '300 200 100') (@(Get-ProcessLine 300 $processes) -join ' ')
+    Check 'a number taken over by a later program is not a parent' ((@(Get-ProcessLine 500 $processes) -join ' ') -eq '500')
+    Check 'its own parent: no endless walk' ((@(Get-ProcessLine 700 $processes) -join ' ') -eq '700')
+    Check 'no table: the process itself' ((@(Get-ProcessLine 300 @()) -join ' ') -eq '300')
+
     Write-Host 'Which databases are copied'
     $gateway = Join-Path $work 'gateway'
     $names = { param($toml) (@(Get-DatabaseFiles $toml $gateway) | ForEach-Object { Split-Path -Leaf $_ }) -join ' ' }
