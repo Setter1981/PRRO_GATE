@@ -1213,6 +1213,16 @@ pub async fn complete_probe_trace_tip_superseded(
 /// ([`complete_probe_trace_last_chk_behind`]).
 pub const SENT_PROBE_LAST_CHK_BEHIND_EVENT: &str = "SENT_PROBE_LAST_CHK_BEHIND";
 
+/// The audit `event_type` of a `SENT` document whose answer has been behind for
+/// [`ANSWER_BEHIND_SHOWN_AFTER_SECS`]: one Warning row per document for its whole life. The problem
+/// journal counts it as the tax service's, and its watchdog leaves such a document out.
+pub const SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT: &str = "SENT_DOCUMENT_WAITS_ANSWER_BEHIND";
+
+/// How long the tax service's answer may stay behind a `SENT` document before a person is shown it:
+/// 15 minutes from the document's first [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] row
+/// (`fiscal_documents::waiting_answer_behind`). A sign only: it bounds nothing.
+pub const ANSWER_BEHIND_SHOWN_AFTER_SECS: i64 = 900;
+
 /// The documents this run of the gateway has written [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] for: the
 /// convergence tick asks again every pass, and the row is written once per document per run.
 static BEHIND_AUDITED: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>> =
@@ -1222,12 +1232,15 @@ static BEHIND_AUDITED: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>> =
 /// one (`fiscal_documents::submitted_below_lnd_with_number`): the answer is behind our own proof (a
 /// `SENT` document was answered with its number), it says nothing against the document. No
 /// document-state change: the in-flight probe trace is completed (`RetryableServer`, carrying the
-/// returned id) and [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] is written, once per document per run; the
-/// document stays `SENT` and is asked about again on the next pass. One `with_immediate` envelope;
-/// the wire probe already ran outside it.
+/// returned id) and [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] (Info) is written, once per document per
+/// run; the document stays `SENT` and is asked about again on the next pass. Once the first of those
+/// rows is [`ANSWER_BEHIND_SHOWN_AFTER_SECS`] old, [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`]
+/// (Warning) is written, once per document for good (asked of `audit_log` in the transaction that
+/// writes it, not remembered). One `with_immediate` envelope; the wire probe already ran outside it.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_probe_trace_last_chk_behind(
     pool: &SqlitePool,
+    fiscal_number: &str,
     doc_id: DocumentId,
     attempt_no: i32,
     wire_call_started_at: &str,
@@ -1239,6 +1252,7 @@ pub async fn complete_probe_trace_last_chk_behind(
     let wire_started = wire_call_started_at.to_string();
     let wire_finished = wire_call_finished_at.to_string();
     let actual_id_owned = actual_id.to_string();
+    let fiscal_number = fiscal_number.to_string();
     let audited = BEHIND_AUDITED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1270,30 +1284,69 @@ pub async fn complete_probe_trace_last_chk_behind(
                     "transport_trace last-chk-behind completion: rows_affected = {n} (expected 1; doc {doc_id:?}, attempt_no = {attempt_no})"
                 );
             }
-            if audited {
-                return Ok::<(), anyhow::Error>(());
+            let entity_id = hex_lower(doc_id.as_bytes());
+            if !audited {
+                let payload = serde_json::json!({
+                    "document_id": entity_id,
+                    "branch": "c-sent-mismatch-behind",
+                    "attempt_no": attempt_no,
+                    "doc_lnd": doc_lnd,
+                    "actual_id_from_dps": actual_id_owned,
+                    "returned_lnd": returned_lnd,
+                    "rationale":
+                        "SENT doc was answered with its fiscal number; last_chk returned our own OLDER taken document — the answer is behind, not a mismatch; held in SENT, asked again on the next pass",
+                });
+                audit_log::append_tx(
+                    tx,
+                    "fiscal_document",
+                    &entity_id,
+                    SENT_PROBE_LAST_CHK_BEHIND_EVENT,
+                    Severity::Info,
+                    None,
+                    Some(&payload.to_string()),
+                )
+                .await?;
             }
-            let payload = serde_json::json!({
-                "document_id": hex_lower(doc_id.as_bytes()),
-                "branch": "c-sent-mismatch-behind",
-                "attempt_no": attempt_no,
-                "doc_lnd": doc_lnd,
+            let Some(waits) = fiscal_documents::waiting_answer_behind(&mut **tx, &fiscal_number)
+                .await?
+                .into_iter()
+                .find(|d| d.document_id == doc_id && d.is_shown())
+            else {
+                return Ok::<(), anyhow::Error>(());
+            };
+            if audit_log::exists_tx(
+                tx,
+                "fiscal_document",
+                &entity_id,
+                SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            let mut payload = serde_json::json!({
+                "document_id": entity_id,
+                "doc_lnd": waits.lnd,
+                "doc_type": waits.doc_type.as_str(),
+                "server_fiscal_no": waits.server_fiscal_no,
                 "actual_id_from_dps": actual_id_owned,
-                "returned_lnd": returned_lnd,
-                "rationale":
-                    "SENT doc was answered with its fiscal number; last_chk returned our own OLDER taken document — the answer is behind, not a mismatch; held in SENT, asked again on the next pass",
+                "first_behind_at": waits.first_behind_at,
+                "age_secs": waits.age_secs,
             });
+            if waits.blocks_z_report() {
+                payload["blocks"] = serde_json::json!("Z_REPORT");
+            }
             audit_log::append_tx(
                 tx,
                 "fiscal_document",
-                &hex_lower(doc_id.as_bytes()),
-                SENT_PROBE_LAST_CHK_BEHIND_EVENT,
+                &entity_id,
+                SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
                 Severity::Warning,
                 None,
                 Some(&payload.to_string()),
             )
             .await?;
-            Ok::<(), anyhow::Error>(())
+            Ok(())
         })
     })
     .await?;
@@ -3846,6 +3899,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 // the document stays SENT, asked again on the next pass, no limit counted.
                 match complete_probe_trace_last_chk_behind(
                     pool,
+                    &doc.fiscal_number,
                     doc_id,
                     attempt_no,
                     &wire_started,

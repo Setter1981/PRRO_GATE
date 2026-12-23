@@ -1308,6 +1308,92 @@ pub async fn is_submitted_number(
     .await
 }
 
+/// A document waiting for the tax service's answer that is behind ([`waiting_answer_behind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerBehindDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub doc_type: DocType,
+    /// The number its send was answered with.
+    pub server_fiscal_no: String,
+    /// When the tax service was FIRST seen to answer late about this document: `created_at` of its
+    /// earliest `SENT_PROBE_LAST_CHK_BEHIND` row, over all runs. Not when it was sent, and never
+    /// moved (the document's own `updated_at` is, by every hold of the drain).
+    pub first_behind_at: String,
+    /// Seconds since `first_behind_at`, by SQLite's clock.
+    pub age_secs: i64,
+}
+
+impl AnswerBehindDocument {
+    /// Whether the answer has been behind long enough for a person to be shown it.
+    pub fn is_shown(&self) -> bool {
+        self.age_secs
+            >= crate::services::reconciliation::boot_phase::ANSWER_BEHIND_SHOWN_AFTER_SECS
+    }
+
+    /// Whether the register refuses the Z report of the shift while this document rests `SENT`: it
+    /// is of the types [`list_shift_pending_receipts_for_z_quiescence`] waits for.
+    pub fn blocks_z_report(&self) -> bool {
+        matches!(
+            self.doc_type,
+            DocType::Sell
+                | DocType::Return
+                | DocType::ServiceIn
+                | DocType::ServiceOut
+                | DocType::CashAdvanceEpz
+        )
+    }
+}
+
+/// The documents of `fiscal_number` that rest `SENT` now and about which the tax service has named
+/// one of our OLDER documents at least once (an audit row `SENT_PROBE_LAST_CHK_BEHIND`), by `lnd`.
+///
+/// THE one read of "the tax service answers late": the SENT probe's Warning
+/// (`boot_phase::complete_probe_trace_last_chk_behind`), the status's `TAX_ANSWER_BEHIND` and the
+/// maintenance page's line all take it, and decide by [`AnswerBehindDocument::is_shown`]. The age is
+/// computed here and nowhere else, by SQLite's clock against the row's own `CURRENT_TIMESTAMP`.
+pub async fn waiting_answer_behind<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<AnswerBehindDocument>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let rows: Vec<(DbDocumentId, i64, DbDocType, String, String, i64)> = sqlx::query_as(
+        "SELECT document_id, lnd, doc_type, server_fiscal_no, first_behind_at, \
+                CAST((julianday('now') - julianday(first_behind_at)) * 86400 AS INTEGER) \
+         FROM (SELECT fd.document_id, fd.lnd, fd.doc_type, \
+                      COALESCE(fd.server_fiscal_no, '') AS server_fiscal_no, \
+                      (SELECT MIN(a.created_at) FROM audit_log a \
+                        WHERE a.entity_type = 'fiscal_document' \
+                          AND a.entity_id = lower(hex(fd.document_id)) \
+                          AND a.event_type = ?2) AS first_behind_at \
+                 FROM fiscal_documents fd \
+                WHERE fd.fiscal_number = ?1 AND fd.state = 'SENT') \
+         WHERE first_behind_at IS NOT NULL \
+         ORDER BY lnd",
+    )
+    .bind(fiscal_number)
+    .bind(crate::services::reconciliation::boot_phase::SENT_PROBE_LAST_CHK_BEHIND_EVENT)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, lnd, doc_type, server_fiscal_no, first_behind_at, age_secs)| {
+                AnswerBehindDocument {
+                    document_id: document_id.0,
+                    lnd,
+                    doc_type: doc_type.0,
+                    server_fiscal_no,
+                    first_behind_at,
+                    age_secs,
+                }
+            },
+        )
+        .collect())
+}
+
 /// NC-04 (external-critic finding, adjudicated 2026-06-11) — the FN's NEWEST
 /// pending-submitted row by `lnd`, REGARDLESS of `server_fiscal_no` validity:
 /// the max-`lnd` doc in `{SENT, KVT1, KVT2}` (the in-flight submitted cohort —

@@ -31,6 +31,7 @@ use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::DocType;
+use crate::db::repositories::fiscal_documents::{self, AnswerBehindDocument};
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
@@ -202,6 +203,34 @@ async fn rechain_refused(
                 .unwrap_or_else(|| "причина не записана".to_string());
             (code, at)
         }))
+}
+
+/// The documents waiting for the tax service's late answer that a person is shown, a line each, and
+/// under them what the gateway does about it; empty when there is none. In every mode, no button:
+/// the register sells and asks again by itself.
+fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
+    let mut out = String::new();
+    for d in waiting.iter().filter(|d| d.is_shown()) {
+        let z_waits = if d.blocks_z_report() {
+            " Z-звіт каса не прийме, доки документ не підтверджено."
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "<p>ДПС відповідає із запізненням: документ № {} ({}) чекає підтвердження з {}. \
+             Продавати можна.{z_waits}</p>",
+            esc(&d.server_fiscal_no),
+            esc(&doc_word(d.doc_type.as_str())),
+            esc(&kyiv_str(&d.first_behind_at))
+        ));
+    }
+    if !out.is_empty() {
+        out.push_str(
+            "<p class=\"small\">Шлюз питає ДПС щохвилини й підтвердить документ сам. Якщо це \
+             триває довше години — зверніться до підтримки.</p>",
+        );
+    }
+    out
 }
 
 async fn mode(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<String>> {
@@ -468,6 +497,10 @@ async fn render(
         )),
         Ok(None) => {}
         Err(e) => return internal_error("audit_log", &e),
+    }
+    match fiscal_documents::waiting_answer_behind(pool, fiscal_number).await {
+        Ok(waiting) => body.push_str(&answer_behind_lines(&waiting)),
+        Err(e) => return internal_error("waiting_answer_behind", &e),
     }
     body.push_str("</div>");
 

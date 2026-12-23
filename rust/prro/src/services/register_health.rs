@@ -217,6 +217,50 @@ pub fn attention_with_codes_check(
     reasons
 }
 
+/// Whether a document of the register has waited for the tax service's late answer long enough for a
+/// person to be shown it (`fiscal_documents::waiting_answer_behind`, the one read). In every mode:
+/// the register that stopped asking (offline) still has the document. Reads only.
+pub async fn tax_answer_behind(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    Ok(
+        crate::db::repositories::fiscal_documents::waiting_answer_behind(pool, fiscal_number)
+            .await?
+            .iter()
+            .any(|d| d.is_shown()),
+    )
+}
+
+/// [`attention_with_codes_check`] for a register that may have a document waiting for the tax
+/// service's late answer ([`tax_answer_behind`]): `TAX_ANSWER_BEHIND`, last. The register sells;
+/// its Z report waits for the document. With nothing waiting the answer is
+/// [`attention_with_codes_check`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with_answer_behind(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+    codes_request_pending_check: bool,
+    tax_answer_behind: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention_with_codes_check(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        held_selling_offline,
+        codes_request_pending_check,
+    );
+    if tax_answer_behind {
+        reasons.push("TAX_ANSWER_BEHIND");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs

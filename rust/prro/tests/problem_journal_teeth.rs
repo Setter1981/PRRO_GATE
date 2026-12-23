@@ -308,6 +308,22 @@ fn each_known_code_gets_its_class() {
     assert!(wrong.is_empty(), "wrong classes:\n{}", wrong.join("\n"));
 }
 
+/// The tax service's late answers are the tax service's, whoever met them: the start's guard or
+/// the question about a document that has waited long enough to be shown.
+#[test]
+fn a_late_answer_is_the_tax_services_problem() {
+    for kind in [
+        "SENT_DOCUMENT_WAITS_ANSWER_BEHIND",
+        "TIP_GUARD_DEFERRED_ANSWER_BEHIND",
+    ] {
+        assert_eq!(
+            classify(Source::Audit, kind, ""),
+            ProblemClass::TaxService,
+            "{kind}"
+        );
+    }
+}
+
 /// The explanation is chosen by where a problem was seen and what it is: each known pair
 /// carries the sentence that tells the technician what happened.
 #[test]
@@ -480,6 +496,35 @@ fn a_row_names_its_register_or_the_gateway() {
 }
 
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
+
+/// A document waiting for the tax service's late answer reaches the collector without the report's
+/// period: a NEW problem of that kind wakes the reporter — no other kind of the tax service's does,
+/// and its repeat does not.
+#[tokio::test]
+async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_tax_service_problem()
+{
+    let d = db().await;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()))
+        .with_wake(wake.clone());
+    for (event, wakes) in [
+        ("KVT2_CONFIRM_HOLD", false),
+        ("TIP_GUARD_DEFERRED_ANSWER_BEHIND", false),
+        ("SENT_DOCUMENT_WAITS_ANSWER_BEHIND", true),
+    ] {
+        warn(&d.main, event).await;
+        let summary = j.tick().await.unwrap();
+        assert_eq!(
+            (summary.new_problems, summary.new_our_defects),
+            (1, 0),
+            "{event}"
+        );
+        assert_eq!(woken(&wake).await, wakes, "{event}");
+    }
+    warn(&d.main, "SENT_DOCUMENT_WAITS_ANSWER_BEHIND").await;
+    assert_eq!(j.tick().await.unwrap().new_problems, 0);
+    assert!(!woken(&wake).await, "a repeat wakes nobody");
+}
 
 #[tokio::test]
 async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_defect() {

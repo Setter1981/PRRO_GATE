@@ -905,7 +905,11 @@ pub async fn build_status_at(
         crate::services::register_health::codes_request_pending_check(main_pool, fiscal_number)
             .await
             .map_err(read("codes_request_pending_check"))?;
-    let attention = crate::services::register_health::attention_with_codes_check(
+    let tax_answer_behind =
+        crate::services::register_health::tax_answer_behind(main_pool, fiscal_number)
+            .await
+            .map_err(read("tax_answer_behind"))?;
+    let attention = crate::services::register_health::attention_with_answer_behind(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -914,6 +918,7 @@ pub async fn build_status_at(
         detached,
         held_selling_offline,
         codes_request_pending_check,
+        tax_answer_behind,
     );
 
     Ok(StatusResponse {

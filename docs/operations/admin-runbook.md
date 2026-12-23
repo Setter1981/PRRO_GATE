@@ -18,6 +18,7 @@
 | An ONLINE sale, return, service cash, cash advance, shift open or Z report is held after a lost answer and the service's own three attempts are spent (the register `STOP_MODE`, no offline session) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked; accepted, the register works on (§3.5). An online `SHIFT_CLOSE` is not sent again — its ruling |
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
+| The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -372,6 +373,26 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `DELIVERY_RETRY_NOT_PERMITTED` | the stored document differs from what was sent (a CRITICAL `HELD_RESEND_BYTES_DIFFER` row), or it is missing | escalate (support) |
 | `DELIVERY_RETRY_TOO_SOON` / `_NO_ANSWER` / `_TAX_SERVICE_UNAVAILABLE` / `_COPY_NOT_SHOWN` / `_NOT_STORED` | wait, no answer, no link, the tax service's answers disagree, the acceptance not stored | press again later |
 
+### 3.6 The tax service answers late (`TAX_ANSWER_BEHIND`)
+
+**Symptom**: the register's status carries `TAX_ANSWER_BEHIND`, and the maintenance page says «ДПС
+відповідає із запізненням: документ № … чекає підтвердження з …».
+
+**What it means**: the tax service took the document (it answered the send with a fiscal number), but
+asked for its latest document it keeps naming an OLDER one of this register. Nothing is wrong with
+the document. The line appears 15 minutes after the tax service was first seen to answer late. The
+time it shows is that moment, NOT the time the document was sent.
+
+**What goes on meanwhile**: the register sells. The Z report is refused until the document is
+confirmed when the document is a receipt (a sale, a return, service cash, a cash advance); the page
+says so for such a document only.
+
+**What to do**: nothing at first. The service asks the tax service every minute while the register is
+`ONLINE` (offline it does not ask; the line stays) and confirms the document by itself; the line and
+the code then go away by themselves. Longer than an hour — support: compare the document's number
+with the taxpayer's cabinet. The problem journal has one entry of the tax service's class,
+`SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
+
 ---
 
 ## 4. Audit event glossary
@@ -409,7 +430,8 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost, or the document before the undelivered ones was ruled "not accepted — deliver the rest", and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
 | `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
-| `SENT_PROBE_LAST_CHK_BEHIND` | Warning | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run). No action |
+| `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run). No action |
+| `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
 
 ---
 
