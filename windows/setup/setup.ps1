@@ -75,7 +75,7 @@ $Files = @(
     'prro-webcheck-mirror.exe',
     'setup.ps1', 'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd',
     'prro.exe', 'rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'mapping.ps1', 'mapping.cmd',
-    'gateway-setup.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
+    'gateway-setup.cmd', 'gateway-install.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
     'gateway-service-on.cmd', 'gateway-service-off.cmd',
     'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd',
     'rig-trust.ps1', 'README.txt',

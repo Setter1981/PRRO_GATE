@@ -9,6 +9,18 @@ belong to the retired Python gateway and are not read by this binary.
 
 ## 1. Install and start — no register needed yet
 
+**On Windows: the installer**, `prro-setup-<version>-<platform>.exe` (built 2026-12-23, not yet run on
+a PC by a person). It puts the program in place, starts it as a Windows service with no registers, set
+up for the tax service's TEST server, and opens the settings page, where registers and cashiers are added
+(a listener for each in `prro.toml`: section 2). It updates an earlier installation in place. Step by
+step, with its refusals and its log: `windows-installer.md`.
+
+Without the installer — the kit's scripts, `windows/setup`: `setup-files-only.cmd` (the files), then
+`gateway-install.cmd` (the same service with no registers), or `gateway-setup.cmd` and
+`gateway-service-on.cmd` for registers that repeat WebCheck's.
+
+By hand, on any system:
+
 ```bash
 prro migrate --config prro.toml      # creates and migrates both databases
 prro doctor  --config prro.toml      # config / DB / lock / listen-port preflight

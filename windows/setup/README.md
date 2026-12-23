@@ -19,6 +19,7 @@ GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build
 | `uninstall.cmd`, `status.cmd` | `setup.ps1 -Uninstall` (elevated: the tee's `uninstall.ps1`, then exactly the recorded Defender exclusions — kept if the tee could not be removed) and `setup.ps1 -Status` (the tee's `status.ps1`, the pre-flight lines, the recorded exclusions, who has access to the gateway folder) |
 | `summary.cmd PROD=TEST` | `prro-webcheck-mirror translate --summary` over every recorded day — counts only |
 | `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup [-DryRun]`: reads WebCheck's `settings.ini` and the answers file (below), prints one summary, asks one `Y`, writes `prro.toml` (demo DPS, a listener per register) and `rehearsal.settings.json` (the mapping, pre-filled), then `prro.exe migrate`, `admin add-fn --fiscal-mode test` (offline codes from WebCheck), `prro-webcheck-import.exe` per chosen register (it calls `prro.exe admin add-operator` per cashier; fallback: `admin add-operator`, the gateway prompts for the key password). Refuses to run over an existing setup. |
+| `gateway-install.cmd` | `rehearsal.ps1 -Action GatewayInstall`: the gateway with **no registers**, straight as a Windows service (test DPS); it waits until the settings page answers. Asks nothing. Settings and databases already there are left as they are. What the installer calls (`../installer`, `docs/operations/windows-installer.md`). After it `gateway-setup.cmd` refuses: the gateway is set up. |
 | `prro-webcheck-import.exe` | `windows/webcheck-import`: the cashiers of one WebCheck register, with the keys and passwords WebCheck holds, registered through the gateway's `admin add-operator --if-absent --outcome-codes` (password on its stdin). The gateway core reads no other program's data. |
 | `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
@@ -39,7 +40,7 @@ GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build
 | `README.txt` | the operator's instructions (Russian) |
 
 The kit's `.ps1` files and `README.txt` are written with a UTF-8 byte-order mark and CRLF by
-`build.sh`: Windows PowerShell 5.1 reads a script without the mark as ANSI and would garble the
+`kit-scripts.sh` (called by `build.sh` and by the installer's build): Windows PowerShell 5.1 reads a script without the mark as ANSI and would garble the
 Russian messages. The sources here have neither.
 
 ## The gateway instead of WebCheck
@@ -175,7 +176,8 @@ print who has access.
 self-contained, ASCII, Windows PowerShell 5.1 and pwsh, a fake WebCheck folder (cp1251
 `settings.ini` with three registers), a `.cmd` stub for `prro.exe`, injected SAC / Defender
 readings and fake Defender operations; never the real `%ProgramData%\WebCheck`, registry or
-Defender. CI runs both in `windows-smoke` before the gateway build.
+Defender. CI runs both in `windows-smoke` before the gateway build, and with them
+`windows/setup/tests/installer-tests.ps1` (the refusals of `../installer/installer.ps1`: pure functions).
 `windows/setup/tests/answer-mode-tests.ps1` (the decisions of **The gateway instead of WebCheck**;
 pure functions, invented data) runs in `webcheck-tee` with the tee's own script tests.
 

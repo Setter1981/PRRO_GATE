@@ -13,9 +13,7 @@
 # exe (prro.exe) is taken from $GATEWAY_EXE, which must be set: it is built on Windows
 # (docs/operations/FIRST_RUN_RUNBOOK.md, 3d).
 #
-# The PowerShell scripts and README of the kit are written with a UTF-8 byte-order mark and
-# CRLF line ends: Windows PowerShell 5.1 reads a script without the mark as ANSI, which would
-# turn the Russian messages into garbage.
+# The scripts and texts are written by kit-scripts.sh (a byte-order mark and CRLF line ends).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -69,11 +67,6 @@ else
   cp "$root/rust/target/x86_64-pc-windows-msvc/release/print-service.exe" "$kit/"
 fi
 
-# Text files: BOM + CRLF for PowerShell 5.1 and Notepad; .cmd files: CRLF, no BOM (cmd.exe
-# would try to run the mark as a command).
-with_bom_crlf() { printf '\xEF\xBB\xBF' > "$2"; sed 's/\r$//; s/$/\r/' "$1" >> "$2"; }
-crlf() { sed 's/\r$//; s/$/\r/' "$1" > "$2"; }
-
 echo "== gateway exe"
 [ -n "${GATEWAY_EXE:-}" ] || { echo "GATEWAY_EXE is not set: the Windows build of the gateway (prro.exe)" >&2; exit 1; }
 cp "$GATEWAY_EXE" "$kit/prro.exe"
@@ -87,34 +80,7 @@ else
 fi
 
 echo "== scripts"
-for f in install.ps1 uninstall.ps1 mode.ps1 status.ps1 smoke.ps1; do
-  with_bom_crlf "$root/windows/webcheck-tee/$f" "$kit/$f"
-done
-with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
-with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
-with_bom_crlf "$here/rig-mapping.ps1" "$kit/rig-mapping.ps1"
-with_bom_crlf "$here/rig-webcheck.ps1" "$kit/rig-webcheck.ps1"
-with_bom_crlf "$here/rig-trust.ps1" "$kit/rig-trust.ps1"
-with_bom_crlf "$here/rig-answer.ps1" "$kit/rig-answer.ps1"
-with_bom_crlf "$here/webcheck-answer-trial.ps1" "$kit/webcheck-answer-trial.ps1"
-with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
-with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
-with_bom_crlf "$here/README.txt" "$kit/README.txt"
-# For whoever puts the gateway in WebCheck's place: the kit's own messages name this file.
-with_bom_crlf "$root/docs/operations/webcheck-replacement.md" "$kit/webcheck-replacement.txt"
-with_bom_crlf "$here/print-service.toml" "$kit/print-service.toml"
-with_bom_crlf "$here/print-service-trial.ps1" "$kit/print-service-trial.ps1"
-with_bom_crlf "$here/print-session-trial.ps1" "$kit/print-session-trial.ps1"
-for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
-         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
-         mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
-         print-service-on.cmd print-service-off.cmd print-service-trial.cmd \
-         setup-files-only.cmd webcheck-answer-service-on.cmd webcheck-answer-service-off.cmd \
-         webcheck-answer-on.cmd webcheck-answer-off.cmd webcheck-answer-status.cmd webcheck-answer-trial.cmd \
-         print-session-on.cmd print-session-off.cmd print-session-trial.cmd \
-         maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
-  crlf "$here/$f" "$kit/$f"
-done
+bash "$here/kit-scripts.sh" "$kit"
 # The developer's answers for the rehearsal gateway (README.md, "Answers file"): optional, never
 # committed.
 if [ -n "${GATEWAY_ANSWERS:-}" ]; then

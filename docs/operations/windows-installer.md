@@ -1,0 +1,97 @@
+# The Windows installer: what it does, step by step
+
+For support. `prro-setup-<version>-<platform>.exe` (`windows/installer`), a wizard in Ukrainian named
+«ПРРО шлюз». It sets nothing up itself: every step is `installer.ps1`, which calls the kit's own
+scripts (`windows/setup/rehearsal.ps1`, `setup.ps1`) — the ones behind the `.cmd` files.
+
+**State, 2026-12-23:** built and its contents checked on Linux. **Not run on any Windows PC yet**; the
+first run is CI's `windows-smoke` (silent, the gateway only), then a person's on a test PC. Not signed:
+Windows shows "Unknown publisher", and SmartScreen may ask.
+
+## Where it works
+
+- `win64` — 64-bit Windows; `vista32` — the 32-bit programs, for 32-bit Windows.
+- **Windows PowerShell 3.0 or later is required** (every step is a script). Where it is older the
+  installer refuses at its start, before the first page, and changes nothing.
+  **Windows Vista is thereby excluded**: its last PowerShell is 2.0. So is Windows 7 as installed (2.0)
+  until Windows Management Framework 3.0 or later is put on it.
+- Smart App Control switched on: refused (Windows would not run unsigned programs).
+- A tax service address is not asked: a new gateway is set up for the **TEST** server, as
+  `gateway-setup.cmd` does. Nothing in the wizard offers production.
+
+## The wizard
+
+Welcome → components (the folder is shown there; it is fixed) → installation → finish. No licence page.
+
+| component | what the wizard does |
+|---|---|
+| Шлюз (required) | installs it and starts it as a Windows service |
+| Відповіді 1С замість WebCheck | puts the files there; Start menu → «Завершити налаштування - відповіді 1С» runs `webcheck-answer-service-on.cmd` in its own window. It needs register pairs first (`mapping.cmd` in the program folder); the switch itself is `webcheck-answer-on.cmd` (`webcheck-replacement.md`) |
+| Друк чеків | puts the files there; Start menu → «Завершити налаштування - друк чеків» runs `print-service-on.cmd`: the first time it makes the settings file and stops, a printer must be named in it, then once more |
+
+A component already on the PC is ticked and cannot be cleared: it is updated with the gateway.
+
+## The steps
+
+| # | step | what happens | if it fails |
+|---|---|---|---|
+| 1 | Check (before the first page) | changes nothing. Refuses: no administrator rights; Smart App Control on; a **newer** `prro.exe` installed (it is asked `prro.exe version`), or one that does not answer; an update the gateway began itself is not finished (`prro.exe.update-state.json` beside `prro.exe`: any phase but `confirmed`, `rolled_back`, `not_installed`, or a file that cannot be read); the kit's services installed from another folder; 1C open while our add-in is on the PC | exit 3 |
+| 2 | Stop | the answering and printing services are stopped (they stay registered, with their printers and addresses); the gateway's is taken off by `GatewayServiceOff`; anything still running from the folder is named and refused. What was stopped is kept in `installer-stopped.json` until it is started again | what was stopped is started again; exit 2 |
+| 3 | Backup | only where a gateway is set up: both databases (with `-wal` / `-shm` if there), `prro.toml` and the old `prro.exe` are copied to `gateway\installer-backup\<time>`. The gateway has no command that makes a backup, so this is a copy of files, taken after the service has stopped and only if nobody holds them | as 2 |
+| 4 | Trust | Defender exclusions for the kit's three folders, as `setup.cmd` adds; recorded, removed by the uninstaller | a warning in the log |
+| 5 | Files | written to `%ProgramFiles%\PrroWebCheckRig`; then the uninstaller, the entry in the list of installed programs, the Start menu | as 2, naming the file |
+| 6 | Gateway | `rehearsal.ps1 -Action GatewayInstall` (`gateway-install.cmd`). A new PC: `prro.toml` with no registers, both databases, an empty mapping. Settings that are there are left byte for byte. Then the folder's rights, the service `PrroRehearsalGateway`, its start, and a wait (at least a minute) until the settings page answers. Then what step 2 stopped | the files stay installed; the gateway's log and the copies are named; exit 2 |
+
+The finish page has a ticked box that opens the settings page (`http://127.0.0.1:8443/`, or the next free
+port up to 8452). It is asked for a PIN: the factory one is 2101 and must be changed
+(`admin-runbook.md`).
+
+**A register added on the settings page gets no requests from the cash-register program until it has a
+listener in `prro.toml` (`[[listeners]]`), and a listener added there takes effect after the service is
+restarted** — the page says so itself, and so does the installer's last page.
+
+## Silent
+
+```
+prro-setup-<version>-win64.exe /S
+"C:\Program Files\PrroWebCheckRig\uninstall-prro.exe" /S _?=C:\Program Files\PrroWebCheckRig
+```
+
+Exit codes: 0 — done; 3 — refused, nothing changed; 2 — a step failed. The gateway alone is
+installed (plus the components already there). `_?=` makes the uninstaller wait and return its code;
+its own file and the folder then stay. `/D=` is not offered: the folder is fixed.
+
+## The log
+
+`prro-setup.log` beside the installer (in `%TEMP%` if nothing can be written there), added to at every
+run: every step, every line the scripts printed, the exit codes. The uninstaller's:
+`%ProgramData%\PrroWebCheckRig\prro-uninstall.log`. A failure shows the script's own last lines.
+
+## Removal
+
+Refused while an update of the gateway is unfinished, while 1C is open, or **while the gateway answers
+1C** (then first `webcheck-answer-off.cmd`). Otherwise: the services are taken off by the scripts' "off"
+actions, then `setup.ps1 -Uninstall` (what `uninstall.cmd` does: 1C's entry given back to WebCheck, our
+Defender exclusions removed), then the files the installer put there. **The databases, the keys, the
+settings, the logs and the copies stay in `%ProgramData%\PrroWebCheckRig`**, and the answering service's in
+`%ProgramData%\PRRO\answer`; nothing ever deletes them.
+
+## The way back after an update
+
+Not automatic. Stop the service; put `prro.exe` and both databases of
+`gateway\installer-backup\<time>` back **together** (an older program refuses a newer database) and start.
+**Only if no document was issued since**: documents issued after the copy are not in it, and a gateway
+that does not know its own latest documents breaks the register's chain. In doubt — support first.
+
+## Self-update
+
+The folder and `prro.exe`'s place in it are what the self-update expects (`self-update.md`): it goes on
+working as after the scripts. Its files beside `prro.exe` (`prro.exe.previous` and the like) are left
+alone by an installation and removed by the uninstaller. After a self-update the version in Windows'
+list of installed programs stays the installer's: only the installer writes it.
+
+## Building
+
+`windows/installer/build.sh --kit <kit folder> --out <folder>` (its first comment has the rest);
+`windows/cross-build/build-kit.sh` calls it when `PRRO_TEE_DLL` is set. What is left out of the kit:
+`windows/installer/excluded.txt`. Beside the installer a `.txt` lists what is in it and what is not.

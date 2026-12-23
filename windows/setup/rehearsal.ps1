@@ -17,6 +17,10 @@
                    кассир и ключ спрашиваются, пароль ключа спрашивает шлюз. Перед записью —
                    сводка и одно подтверждение (Y); -DryRun — только сводка; -Yes — без
                    подтверждения (для проверки комплекта).
+    GatewayInstall  шлюз БЕЗ КАСС, сразу службой Windows: настройки (тестовый сервер ДПС), базы,
+                   служба; проверяет, что отвечает страница администрирования. Кассы заводят на ней.
+                   Ничего не спрашивает; его зовёт установщик (windows/installer). Настройки и базы,
+                   которые уже есть, не трогает — только ставит службу. Нужны права администратора.
     GatewayAddRegister  добавляет шлюзу ещё одну ТЕСТОВУЮ кассу (свой порт, свой кассир) и
                    записывает её в соответствия. Шлюз при этом должен быть остановлен.
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
@@ -79,7 +83,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'PrintSessionOn', 'PrintSessionOff', 'AnswerServiceOn', 'AnswerServiceOff', 'WebCheckAnswerOn', 'WebCheckAnswerOff', 'WebCheckAnswerStatus', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayInstall', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'PrintSessionOn', 'PrintSessionOff', 'AnswerServiceOn', 'AnswerServiceOff', 'WebCheckAnswerOn', 'WebCheckAnswerOff', 'WebCheckAnswerStatus', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -93,7 +97,7 @@ param(
     [int]$Port = 18080,
     # Не заводить кассира (ключ) — только касса и база.
     [switch]$SkipOperator,
-    # Только показать, что было бы сделано, ничего не записывать (GatewaySetup, GatewayServiceOn,
+    # Только показать, что было бы сделано, ничего не записывать (GatewaySetup, GatewayInstall, GatewayServiceOn,
     # AnswerServiceOn, WebCheckAnswerOn, WebCheckAnswerOff).
     [switch]$DryRun,
     # Не ждать подтверждения (для проверки комплекта; при запущенной 1С — спросит всё равно).
@@ -426,6 +430,40 @@ function Get-GatewayService { return Get-Service -Name $ServiceName -ErrorAction
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Закрыть папку шлюза, установить службу и запустить её (GatewayServiceOn, GatewayInstall).
+# Дождаться, что шлюз отвечает, — дело вызвавшего действия: у каждого своя проверка.
+function Install-GatewayService($aclSpec, [string]$logs) {
+    Step 'Права на папку шлюза'
+    $aclFailures = @(Set-GatewayDirAcl $GatewayDir $aclSpec)
+    if ($aclFailures.Count -gt 0) {
+        Fail ("Не удалось закрыть папку шлюза $GatewayDir; служба не установлена:`n  " + ($aclFailures -join "`n  "))
+    }
+    Write-Host "  $GatewayDir и всё в ней: полный доступ только у SYSTEM и Администраторов."
+    Write-Host '  Запись прослойки и папка зеркала не тронуты.'
+
+    Step 'Служба Windows'
+    $code = Invoke-Gateway @('service', 'install', '--config', $ConfigFile, '--name', $ServiceName)
+    if ($code -ne 0) { Fail "Не удалось установить службу (код $code)." }
+
+    Step 'Запуск'
+    try { Start-Service -Name $ServiceName }
+    catch { Fail "Служба установлена, но не запустилась: $($_.Exception.Message) Журнал шлюза: $logs" }
+}
+
+# Адрес страницы администрирования из prro.toml ('' — страница выключена или адреса нет).
+function Get-AdminPageUrl([string]$toml) {
+    $section = [regex]::Match($toml, '(?ms)^\[admin_ui\][ \t]*\r?$(.*?)(?=^\[|\z)').Groups[1].Value
+    if ($section -notmatch '(?m)^[ \t]*enabled[ \t]*=[ \t]*true\b') { return '' }
+    if ($section -match '(?m)^[ \t]*listen[ \t]*=[ \t]*"(127\.0\.0\.1:\d+)"') { return "http://$($Matches[1])/" }
+    return ''
+}
+
+# Отвечает ли по этому адресу страница администрирования шлюза: её форма входа.
+function Test-AdminPage([string]$url) {
+    try { return ([string](Invoke-WebRequest -Uri "$($url)login" -UseBasicParsing -TimeoutSec 5).Content).Contains('action="/login"') }
+    catch { return $false }
 }
 
 # Файл автозапуска при входе в Windows. Шлюз, установленный службой, запускается сам —
@@ -766,6 +804,72 @@ switch ($Action) {
         exit 0
     }
 
+    'GatewayInstall' {
+        if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Немає $GatewayExe — комплект неповний." }
+        if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Потрібні права адміністратора: запустіть gateway-install.cmd (він попросить їх сам).' }
+        if (Get-GatewayService) { Fail "Службу $ServiceName вже встановлено. Стан - rehearsal-status.cmd." }
+        if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
+
+        # Настройки уже есть (обновление поверх, снятая служба) — они остаются как есть, до байта.
+        $isNew = -not (Test-Path -LiteralPath $ConfigFile)
+        if ($isNew) {
+            $adminPort = Select-AdminPort @()
+            if ($adminPort -eq 0) {
+                Fail 'Порти 127.0.0.1:8443-8452 для сторінки налаштувань зайняті іншими програмами: служба шлюзу не запуститься. Звільніть один із них і повторіть. Нічого не записано.'
+            }
+            $toml = New-GatewayToml @() $false $adminPort (Get-SiteSettings $null)
+        }
+        else { $toml = [System.IO.File]::ReadAllText($ConfigFile, $Utf8) }
+        $page = Get-AdminPageUrl $toml
+        if (-not $isNew) {
+            # Шлюз, запущенный в окне, держит базу; занятый порт кассы не даст службе запуститься.
+            if ($page -and (Test-AdminPage $page)) { Fail "Шлюз зараз працює у вікні ($page відповідає). Зупиніть його (Ctrl+C у його вікні) і повторіть." }
+            if (Test-Path -LiteralPath $SettingsFile) {
+                $busy = @(Get-BusyListenerPorts (Get-RigMapping (Read-Settings)).registers)
+                if ($busy.Count -gt 0) { Fail ("Службу не встановлено: порт каси зайнятий іншою програмою на цьому комп'ютері. Звільніть порт і повторіть.`n  " + ($busy -join "`n  ")) }
+            }
+        }
+        if ($DryRun) {
+            Step 'Що було б зроблено (-DryRun, нічого не змінюється)'
+            if ($isNew) { Write-Host "Нові налаштування: $ConfigFile (без кас, ТЕСТОВИЙ сервер податкової: $DemoDps), нові бази в $(Join-Path $GatewayDir 'var')." }
+            else { Write-Host "Налаштування і бази вже є, лишаються як є: $ConfigFile" }
+            Write-Host "Служба: prro.exe service install --config $ConfigFile --name $ServiceName, потім запуск."
+            Write-Host "Сторінка налаштувань: $page"
+            exit 0
+        }
+
+        if ($isNew) {
+            Step 'Папки, налаштування і бази шлюзу (без кас, тестовий сервер податкової)'
+            New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var') | Out-Null
+            [System.IO.File]::WriteAllText($ConfigFile, $toml, $Utf8)
+            Write-Host "  $ConfigFile"
+            if ((Invoke-Gateway @('migrate', '--config', 'prro.toml')) -ne 0) { Fail 'Не вдалося створити базу шлюзу.' }
+        }
+        # Пустые соответствия: остальные действия комплекта читают этот файл (состояние, окно
+        # mapping.cmd, ответы 1С) и без него отвечают «запустите gateway-setup.cmd».
+        if (-not (Test-Path -LiteralPath $SettingsFile)) {
+            [System.IO.File]::WriteAllText($SettingsFile, "{`n  `"registers`": [],`n  `"cashiers`": [],`n  `"pay_forms`": []`n}`n", $Utf8)
+            Write-Host "  $SettingsFile"
+        }
+
+        $logs = Join-Path $GatewayDir 'logs'
+        Install-GatewayService (Get-GatewayDirAclSpec) $logs
+        $running = $false
+        for ($i = 0; $i -lt 120 -and -not $running; $i++) {
+            Start-Sleep -Milliseconds 500
+            # Страница выключена в настройках — остаётся то, что служба не остановилась сама.
+            $running = if ($page) { Test-AdminPage $page } else { $i -ge 10 -and (Get-GatewayService).Status -eq 'Running' }
+        }
+        if (-not $running) { Fail "Службу запущено, але сторінка налаштувань $page не відповідає. Журнал шлюзу: $logs" }
+        if (Test-Path -LiteralPath $StartupEntry) { Write-StartupEntry }
+
+        Step 'Готово'
+        Write-Host "Шлюз працює службою Windows ($ServiceName) і запускається разом із Windows."
+        if ($page) { Write-Host "Сторінка налаштувань: $page" }
+        Write-Host "Журнал шлюзу (читається від адміністратора): $logs"
+        Write-Host 'Зняти службу: gateway-service-off.cmd.'
+    }
+
     'GatewayAddRegister' {
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
         if (-not (Test-Path -LiteralPath $ConfigFile)) { Fail 'Шлюз ещё не настроен: сначала gateway-setup.cmd.' }
@@ -922,21 +1026,7 @@ switch ($Action) {
             exit 0
         }
 
-        Step 'Права на папку шлюза'
-        $aclFailures = @(Set-GatewayDirAcl $GatewayDir $aclSpec)
-        if ($aclFailures.Count -gt 0) {
-            Fail ("Не удалось закрыть папку шлюза $GatewayDir; служба не установлена:`n  " + ($aclFailures -join "`n  "))
-        }
-        Write-Host "  $GatewayDir и всё в ней: полный доступ только у SYSTEM и Администраторов."
-        Write-Host '  Запись прослойки и папка зеркала не тронуты.'
-
-        Step 'Служба Windows'
-        $code = Invoke-Gateway @('service', 'install', '--config', $ConfigFile, '--name', $ServiceName)
-        if ($code -ne 0) { Fail "Не удалось установить службу (код $code)." }
-
-        Step 'Запуск'
-        try { Start-Service -Name $ServiceName }
-        catch { Fail "Служба установлена, но не запустилась: $($_.Exception.Message) Журнал шлюза: $logs" }
+        Install-GatewayService $aclSpec $logs
         $status = $null
         for ($i = 0; $i -lt 120 -and -not $status; $i++) {
             Start-Sleep -Milliseconds 500

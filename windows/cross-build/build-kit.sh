@@ -17,6 +17,10 @@
 # already at <commit> is never overwritten (move it away first). On a failure the rest is still
 # built, the failures are listed in <commit>.partial/FAILED.txt, there is no VERSION.txt, exit 1.
 #
+# With PRRO_TEE_DLL (a built PrroWebCheckTee.dll: this script does not compile it) the kit also
+# gets the installers, prro-setup-<version>-<platform>.exe with a .txt of what is in each
+# (../installer/build.sh; needs NSIS, checked before the build). Without it VERSION.txt says so.
+#
 # Environment (all optional): PRRO_TARGET_ROOT — cargo's target folders, one per platform
 # under it (default $HOME/targets/cross-build/<checkout>: one per checkout, common.sh says
 # why); PRRO_TOOLCHAIN, PRRO_CARGO as in build-one.sh.
@@ -51,6 +55,14 @@ commit="$(git -C "$root" rev-parse --short=8 HEAD)"
 version="$(awk -F'"' '/^version *=/ { print $2; exit }' "$root/rust/prro/Cargo.toml")"
 [ -n "$version" ] || die "no version in rust/prro/Cargo.toml"
 
+# The installers' own needs, asked now and not after an hour of building.
+tee_dll="${PRRO_TEE_DLL:-}"
+if [ -n "$tee_dll" ]; then
+    [ -f "$tee_dll" ] || die "PRRO_TEE_DLL: no such file: $tee_dll"
+    [ -x "${NSIS_HOME:-$HOME/opt/nsis}/usr/bin/makensis" ] || command -v makensis >/dev/null 2>&1 ||
+        die "PRRO_TEE_DLL is set but NSIS is not here (NSIS_HOME, \$HOME/opt/nsis or makensis on PATH)"
+fi
+
 mkdir -p "$out_root"
 out_root="$(cd "$out_root" && pwd)"
 case "$out_root/" in
@@ -77,6 +89,15 @@ for platform in "${PLATFORMS[@]}"; do
     done
 done
 
+if [ -n "$tee_dll" ] && [ "${#failed[@]}" -eq 0 ]; then
+    for platform in "${PLATFORMS[@]}"; do
+        echo
+        echo "== $platform installer"
+        bash "$here/../installer/build.sh" --kit "$partial/$platform" --dll "$tee_dll" --out "$partial" ||
+            failed+=("$platform installer")
+    done
+fi
+
 # The checkout must still be the commit the kit is named after.
 if [ "$(git -C "$root" rev-parse HEAD)" != "$commit_full" ] ||
     [ -n "$(git -C "$root" status --porcelain)" ]; then
@@ -98,6 +119,14 @@ rustc_version="$("$rustc_bin" +"$toolchain" -V 2>/dev/null || echo "rustc $toolc
     echo "commit $commit_full"
     echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "toolchain $rustc_version; mingw-w64 gcc $(i686-w64-mingw32-gcc-posix -dumpversion) (i686), $(x86_64-w64-mingw32-gcc -dumpversion) (x86_64)"
+    echo
+    echo "[installers]"
+    if [ -n "$tee_dll" ]; then
+        (cd "$partial" && sha256sum prro-setup-*.exe)
+        echo "PrroWebCheckTee.dll given to them: $(sha256sum "$tee_dll" | cut -d' ' -f1)"
+    else
+        echo "none: PRRO_TEE_DLL was not set"
+    fi
     for platform in "${PLATFORMS[@]}"; do
         echo
         echo "[$platform]"

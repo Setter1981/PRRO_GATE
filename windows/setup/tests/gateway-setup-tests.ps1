@@ -675,6 +675,46 @@ try {
     if ($run.code -ne 0) { Show-Output $run }
     Remove-Answers
 
+    # ---- the gateway with no registers, as a service (what the installer calls) ----------------
+    Write-Host 'GatewayInstall: no registers, no questions; the settings page is what it waits for'
+    $noService = @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall'
+    Check '-DryRun: exit 0, names the page and the test server, writes nothing, no call' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/' -and $run.out.Contains('cabinet.tax.gov.ua:9443') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    if ($run.code -ne 0) { Show-Output $run }
+    $held = Start-Holding @(8443..8452)
+    try { $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' } finally { Stop-Holding $held }
+    Check '8443-8452 all held: refused naming the ports, nothing written' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    if (-not $isAdmin) {
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall'
+        Check 'without an administrator: refused naming gateway-install.cmd, nothing written' ($run.code -ne 0 -and $run.out.Contains('gateway-install.cmd') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+        Write-Host '  skip  the writes need an administrator (CI runs them)'
+    }
+    else {
+        # The stub "installs" no service, so the start fails: what is written before it is the check
+        # here; the whole action against the real prro.exe is scripts/windows/installer-smoke.ps1.
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall'
+        $empty = $run.data
+        $emptyToml = Join-Path $empty 'gateway\prro.toml'
+        $written = if (Test-Path -LiteralPath $emptyToml) { [IO.File]::ReadAllText($emptyToml) } else { '' }
+        Check 'the service that is not there is a failure (exit 1), after migrate and service install' ($run.code -eq 1 -and $run.calls.Count -eq 2 -and $run.calls[0] -match '^migrate --config prro\.toml' -and $run.calls[1] -match '^service install --config ') "exit=$($run.code) $($run.calls -join ' | ')"
+        Check 'prro.toml: no listener, the test server, the page on, offline codes, updates off, the limits stay' (($written -ne '') -and $written -notmatch '\[\[listeners\]\]' -and (Get-TomlSection $written 'supervisor.dps') -match '(?m)^endpoint = "https://cabinet\.tax\.gov\.ua:9443"$' -and (Get-TomlSection $written 'admin_ui') -match '(?m)^enabled = true$' -and (Test-AutoCodes $written) -and (Test-CommandUrl $written) -and (Test-SiteSections $written $defaultTelemetryUrl '' $defaultManifestUrl) -and $written.Contains('emergency_regime = false'))
+        $mapping = Get-RigMapping ([IO.File]::ReadAllText((Join-Path $empty 'rehearsal.settings.json')) | ConvertFrom-Json)
+        Check 'the mapping file is there and empty' (@($mapping.registers).Count -eq 0 -and @($mapping.cashiers).Count -eq 0 -and @($mapping.pay_forms).Count -eq 0)
+        $status = Invoke-Setup '' @() $noService 'Status' $empty
+        Check 'the status of a gateway with no registers runs' ($status.code -eq 0) "exit=$($status.code)"
+        if ($status.code -ne 0) { Show-Output $status }
+
+        # Over settings that are there already (an update, a service taken off): not a byte changed.
+        $own = $written.Replace("`n[supervisor]`n", "`n# the person's own line`n[supervisor]`n").Replace("`n", "`r`n")
+        [IO.File]::WriteAllText($emptyToml, $own)
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall' $empty
+        Check 'settings already there: left as they are, no migrate, the service installed' ([IO.File]::ReadAllText($emptyToml) -eq $own -and $run.calls.Count -eq 1 -and $run.calls[0] -match '^service install ') "exit=$($run.code) $($run.calls -join ' | ')"
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $empty
+        Check 'the page''s address is read from settings saved with CRLF' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/') "exit=$($run.code)"
+        if ($run.code -ne 0) { Show-Output $run }
+    }
+
     # ---- the emergency regime: lift the 36 h / 168 h offline limits (owner's ruling 2026-12-16)
     Write-Host 'Emergency regime: one answers-file key or one question, in the summary and in prro.toml'
     $regimeRegisters = '"registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ]'
