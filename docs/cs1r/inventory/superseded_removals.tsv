@@ -204,3 +204,19 @@ prro::offline_close_reserve_covers_every_code_document	today_an_offline_shift_op
 # closed by the drain") — a claim no longer true. Replaced in the new shift_detached_drain.rs by the
 # test of the same flow and the new answer; the old body's facts that still hold are asserted there.
 prro::shift_open_beside_closing	with_the_seam_open_a_drained_session_with_a_detached_shift_today	prro::shift_detached_drain	two_shifts_in_one_session_one_drain_delivers_everything_and_closes_the_detached_shift	design slice 3: the finalize closes the detached shift in its one transaction (edge 13, its closing drawer stored — under CARRY the next shift's opening); still asserted: one tick delivers the six documents and finalizes, the END issued, the session CLOSED, the register ONLINE, the current shift OPENED (edge 5), the oracle clean
+#
+# Pending (branch feat/delivery-resume, bd PRRO_GATE-frt, operator decision 2026-12-21): after the
+# operator's Accepted ruling on the held document of an offline drain's stop the register's shifts
+# return to their states before the stop ("resume delivery") and the drain carries on. The slice-3
+# characterisation of shift_detached_drain.rs pinned TODAY's answer across a shift boundary (every
+# shift stays in manual reconciliation, the next drain tick does nothing) — a claim no longer true.
+# Replaced in the new delivery_resume.rs by the test of the same flow (two shifts, the refused
+# document in the detached shift, the Accepted ruling) and the new answer.
+prro::shift_detached_drain	characterisation_an_accepted_ruling_across_shifts_leaves_every_shift_in_manual_reconciliation	prro::delivery_resume	two_shifts_return_when_the_refused_document_is_the_detached_shifts	resume delivery: after the Accepted ruling the ruling's post-step returns every shift (the current one OPENED_LOCAL_PENDING_DRAIN, the detached one CLOSING_LOCAL_PENDING_DRAIN) in one transaction and the next drain tick finishes: the detached shift CLOSED, the current OPENED, the register ONLINE; still asserted: the ruling is carried out and the node leaves the stop
+#
+# Pending (branch feat/accepted-ruling-checked, bd PRRO_GATE-frt part 2): an Accepted ruling on
+# the held document of an offline drain's stop is checked with the tax service before it is
+# stored. Part 1's pin that a number the tax service does not confirm, stored unchecked, wedges
+# the drain's replay (LASTCHK_ID_MISMATCH at every tick) named a state the entrance can no longer
+# produce; replaced by the test that the wrong number is refused at the ruling.
+prro::delivery_resume	an_accepted_number_the_tax_service_does_not_confirm_halts_the_resumed_drain_on_its_replay	prro::accepted_ruling_checked	a_wrong_number_after_a_definite_refusal_is_refused_then_the_right_one_resumes	part 2: the wrong number is refused at the ruling (exit 65, one Warning row, nothing changed, the register still stopped); still asserted: nothing is sent on the wrong number, and with the right one delivery resumes and the drain finishes

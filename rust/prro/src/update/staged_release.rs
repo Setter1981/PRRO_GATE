@@ -86,4 +86,22 @@ mod tests {
             assert_eq!(load(&staged), None, "{missing} missing: incomplete");
         }
     }
+
+    /// Files already gone are forgotten; one that cannot be deleted is an error — the caller
+    /// must not take the release for forgotten.
+    #[test]
+    fn a_file_that_cannot_be_deleted_is_an_error_and_one_not_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir_in(dir.path());
+        remove(&staged).expect("nothing staged, nothing to forget");
+        store(&staged, b"{\"m\":1}", "ed25519 aa", b"ed25519 bb\n").unwrap();
+        remove(&staged).unwrap();
+        assert_eq!(load(&staged), None);
+        for stuck in [MANIFEST, SIG, SIG2] {
+            // A folder in the file's place: `remove_file` fails on it, on every system.
+            std::fs::create_dir(staged.join(stuck)).unwrap();
+            assert!(remove(&staged).is_err(), "{stuck}");
+            std::fs::remove_dir(staged.join(stuck)).unwrap();
+        }
+    }
 }

@@ -1,3 +1,4 @@
+live-dps	prro	prro	runtime::fn_gate::tests::a_mark_belongs_to_one_register	false
 live-dps	prro	prro	runtime::fn_gate::tests::different_fns_do_not_contend	false
 live-dps	prro	prro	runtime::fn_gate::tests::dropping_the_guard_releases_the_gate	false
 live-dps	prro	prro	runtime::fn_gate::tests::many_waiters_one_at_a_time	false

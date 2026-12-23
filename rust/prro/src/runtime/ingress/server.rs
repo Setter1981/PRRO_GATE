@@ -897,13 +897,23 @@ pub async fn build_status_at(
     let detached = crate::services::register_health::detached_shifts(main_pool, fiscal_number)
         .await
         .map_err(read("detached_shifts"))?;
-    let attention = crate::services::register_health::attention_with_detached(
+    let held_selling_offline =
+        crate::services::register_health::delivery_held_selling_offline(main_pool, fiscal_number)
+            .await
+            .map_err(read("delivery_held_selling_offline"))?;
+    let codes_request_pending_check =
+        crate::services::register_health::codes_request_pending_check(main_pool, fiscal_number)
+            .await
+            .map_err(read("codes_request_pending_check"))?;
+    let attention = crate::services::register_health::attention_with_codes_check(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
         key_expiry_warning,
         &counters,
         detached,
+        held_selling_offline,
+        codes_request_pending_check,
     );
 
     Ok(StatusResponse {

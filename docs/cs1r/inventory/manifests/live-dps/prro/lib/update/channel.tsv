@@ -1,2 +1,3 @@
 live-dps	prro	prro	update::channel::tests::a_channels_name	false
 live-dps	prro	prro	update::channel::tests::only_the_channels_segment_of_the_address_is_replaced	false
+live-dps	prro	prro	update::channel::tests::what_each_refusal_means_to_who_asks	false

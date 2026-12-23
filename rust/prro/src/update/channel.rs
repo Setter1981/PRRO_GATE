@@ -470,6 +470,28 @@ mod tests {
         }
     }
 
+    /// Each refusal: the command line's exit code; whether it passes by itself (the collector's
+    /// wish is then not recorded as refused); whether asking again is worth a wait.
+    #[test]
+    fn what_each_refusal_means_to_who_asks() {
+        let why = || "why".to_string();
+        for (refused, exit_code, passing, worth_a_wait) in [
+            (Refused::BadName, 64, false, false),
+            (Refused::NotAllowed, 69, false, false),
+            (Refused::NoSource, 69, false, false),
+            (Refused::NoChannelInAddress, 69, false, false),
+            (Refused::NotProven(why()), 69, false, true),
+            (Refused::Busy, 75, true, false),
+            (Refused::NotServing, 69, true, false),
+            (Refused::Staged(why()), 70, false, true),
+            (Refused::Database(why()), 70, false, true),
+        ] {
+            assert_eq!(refused.exit_code(), exit_code, "{refused:?}");
+            assert_eq!(refused.passing(), passing, "{refused:?}");
+            assert_eq!(refused.worth_a_wait(), worth_a_wait, "{refused:?}");
+        }
+    }
+
     #[test]
     fn a_channels_name() {
         for good in ["demo", "a", "7", "pilot-2", &"x".repeat(32)] {

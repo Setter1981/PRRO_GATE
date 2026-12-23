@@ -335,10 +335,11 @@ async fn what_is_asked_is_clamped() {
         "24 h is the longest one answer gives"
     );
 
-    // No more often than configured, or for no time at all: nothing changes.
+    // No more often than configured, or for no time at all: nothing changes. (Asked for longer
+    // than the interval: a pace taken up would still hold at the next report.)
     for asked in [
-        faster(900, 600),
-        faster(5_000, 600),
+        faster(900, 86_400),
+        faster(5_000, 86_400),
         faster(30, 0),
         faster(0, 0),
     ] {
@@ -347,6 +348,100 @@ async fn what_is_asked_is_clamped() {
         assert!(r.at(0).await.queued);
         assert_eq!(r.reports(0, 900).await, [900], "{asked}");
         assert_eq!(r.said(), pace(900, None), "{asked}");
+    }
+}
+
+/// The log lines of this test's thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+impl Log {
+    /// What was said of the pace since the last look: `begun <every_s>` / `ended` / `run out`.
+    fn of_the_pace(&self) -> Vec<String> {
+        let text = std::mem::take(&mut *self.0.lock().unwrap());
+        String::from_utf8(text)
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                if l.contains("the collector asked for more frequent reports") {
+                    let (_, every_s) = l.split_once("every_s=").expect("the line names the pace");
+                    Some(format!("begun {}", every_s.trim()))
+                } else if l.contains("the collector ended the faster report pace") {
+                    Some("ended".into())
+                } else {
+                    l.contains("the faster report pace has run out")
+                        .then(|| "run out".into())
+                }
+            })
+            .collect()
+    }
+}
+
+/// The log tells when the collector's pace begins, changes and ends — once each, though the
+/// collector repeats its wish with every answer; a wish for no time at all is no pace.
+#[tokio::test]
+async fn the_log_tells_each_change_of_the_pace_once() {
+    let log = Log::default();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let s = Stub::new(&faster(30, 3600)).await;
+    let mut r = Rig::new(&s.url, "").await;
+    assert!(r.at(0).await.queued);
+    assert_eq!(log.of_the_pace(), ["begun 30"]);
+    assert_eq!(r.reports(0, 60).await, [30, 60]);
+    assert_eq!(log.of_the_pace(), [""; 0], "the same wish repeated");
+    s.answers(&faster(60, 3600));
+    assert!(r.at(90).await.queued);
+    assert_eq!(log.of_the_pace(), ["begun 60"]);
+    s.answers(PLAIN);
+    assert!(r.at(150).await.queued);
+    assert_eq!(log.of_the_pace(), ["ended"]);
+    s.answers(&faster(30, 0));
+    assert!(r.at(1050).await.queued);
+    assert_eq!(r.reports(1050, 1100).await, [0u64; 0]);
+    assert_eq!(log.of_the_pace(), [""; 0], "none before, none now");
+}
+
+/// Advice is kept (for the admin overview) with its version alone or its notice alone.
+#[tokio::test]
+async fn advice_with_only_a_version_or_only_a_notice_is_kept() {
+    for (answer, version, notice) in [
+        (r#"{"latest_version":"9.9.9"}"#, Some("9.9.9"), None),
+        (r#"{"notice":"planned works"}"#, None, Some("planned works")),
+    ] {
+        let s = Stub::new(answer).await;
+        let mut r = Rig::new(&s.url, "").await;
+        assert!(r.at(0).await.queued);
+        let kept = prro::problems::store::meta_get(&r.main, prro::telemetry::runner::META_ADVICE)
+            .await
+            .unwrap()
+            .expect("kept");
+        let kept: c::Advice = serde_json::from_str(&kept).unwrap();
+        assert_eq!(
+            (kept.latest_version.as_deref(), kept.notice.as_deref()),
+            (version, notice)
+        );
     }
 }
 

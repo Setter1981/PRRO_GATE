@@ -685,6 +685,83 @@ async fn an_interrupted_drain_is_counted_apart_from_a_partial_pass_and_a_held_do
     assert_eq!(s.ended_at, None);
 }
 
+/// READER ONLY from here to the next heading: the rows are set by hand.
+///
+/// The operator's go-online and the probe's success may both stand in one session (the drain gave
+/// up in between): the register was brought back by the one that came first.
+#[tokio::test]
+async fn the_first_of_the_probe_and_the_operator_brought_the_register_back() {
+    let rig = rig().await;
+    rig.sell_and_return_in_an_outage().await;
+    let operator = format!(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity) \
+         VALUES ('fn', '{FN}', 'ADMIN_GO_ONLINE', 'INFO')"
+    );
+    let probe = format!(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity) \
+         VALUES ('node_state', '{FN}', 'RETURN_ONLINE_PROBE_SUCCESS', 'INFO')"
+    );
+    rig.sql(&operator).await;
+    rig.sql(&probe).await;
+    let s = rig.the_session().await;
+    assert!(s.operator_go_online_at.is_some() && s.link_detected_at.is_some());
+    assert_eq!(s.returned_by.as_deref(), Some("operator"));
+
+    rig.sql("DELETE FROM audit_log WHERE event_type = 'ADMIN_GO_ONLINE'")
+        .await;
+    rig.sql(&operator).await;
+    let s = rig.the_session().await;
+    assert!(s.operator_go_online_at.is_some() && s.link_detected_at.is_some());
+    assert_eq!(s.returned_by.as_deref(), Some("probe"));
+}
+
+/// A finished session that lacks a row: without an END its drain finished with the last of its own
+/// documents — if it was CLOSED, for an ABORTED one had no whole backlog accepted; without its
+/// ending row nobody knows where its span ends, and what needs the span is absent.
+#[tokio::test]
+async fn a_finished_session_that_lacks_a_row_says_only_what_the_others_prove() {
+    let rig = rig().await;
+    rig.sell_and_return_in_an_outage().await;
+    rig.probe(Ok(snapshot(true))).await;
+    rig.drain(takes_all()).await;
+    rig.spread().await;
+    let the_end_accepted = rig.row_at("MAX", "STAGE_FINALIZE_ACK").await;
+    assert_eq!(rig.the_session().await.drain_finished_at, the_end_accepted);
+
+    // The END is no longer to be found by the request id the drain derives for it.
+    rig.sql(
+        "UPDATE fiscal_documents SET request_id = randomblob(16) \
+         WHERE doc_type = 'OFFLINE_SESSION_END'",
+    )
+    .await;
+    let the_last_of_its_own = rig
+        .text(
+            "SELECT replace(created_at, ' ', 'T') || 'Z' FROM audit_log \
+             WHERE event_type = 'STAGE_FINALIZE_ACK' ORDER BY audit_id DESC LIMIT 1 OFFSET 1",
+        )
+        .await;
+    assert_ne!(the_end_accepted.as_ref(), Some(&the_last_of_its_own));
+    let s = rig.the_session().await;
+    assert_eq!(s.state, "CLOSED");
+    assert_eq!(s.drain_finished_at, Some(the_last_of_its_own));
+
+    rig.sql(
+        "UPDATE offline_sessions SET state = 'ABORTED', aborted_at = closed_at, closed_at = NULL",
+    )
+    .await;
+    let s = rig.the_session().await;
+    assert_eq!(s.ended_as.as_deref(), Some("ABORTED"));
+    assert_eq!(s.drain_finished_at, None);
+
+    assert_eq!(s.probes_failed, Some(0), "its span is known");
+    assert!(s.link_detected_at.is_some());
+    rig.sql("DELETE FROM audit_log WHERE event_type = 'OFFLINE_SESSION_CLOSED'")
+        .await;
+    let s = rig.the_session().await;
+    assert_eq!(s.probes_failed, None, "its span is not known");
+    assert_eq!(s.link_detected_at, None);
+}
+
 // ── a report when a register's node mode changes ─────────────────────────────────────────────
 
 /// The node modes of the reports waiting in the queue (nothing takes them: the address refuses),

@@ -11,13 +11,38 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::decimal::{self, DecimalError};
+use crate::heartbeat::TRANSLATION_GAP_CODES;
+use crate::server::{self, KeptReply, Read};
 use crate::spool::SpoolCall;
 
 /// The gateway's wire schema version (`dto.rs`, `SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: &str = "1.0";
+
+/// What the runner does with a call 1C made through WebCheck's SERVER variant that translates
+/// (`--server-entrance`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerEntrance {
+    /// Send it, as a call through the first entrance.
+    #[default]
+    Send,
+    /// Journal what would go (`SERVER_SHOW_ONLY`), send nothing.
+    Show,
+}
+
+impl ServerEntrance {
+    /// `send` | `show`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "send" => Some(Self::Send),
+            "show" => Some(Self::Show),
+            _ => None,
+        }
+    }
+}
 
 /// What the operator configures.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +55,9 @@ pub struct Config {
     /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); the others are rows of the
     /// register's own `PayForms` table. [`Config::new`] maps the four default forms.
     pub pay_map: BTreeMap<u32, String>,
+    /// The production fiscal number → WebCheck's id of the form an advance payment of a check
+    /// package is made with, where it is not 4 (`--advance-form`).
+    pub advance_forms: server::AdvanceForms,
     /// Cashier (tax number) named in the spool → cashier registered on the gateway. Optional:
     /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
     /// another cashier's key than the one 1C works under.
@@ -43,6 +71,9 @@ pub struct Config {
     /// (`ACQUIRER_SLIP_DEFERRED`); with this set the receipt goes without them, and says so in
     /// its notes.
     pub drop_acquirer_slip: bool,
+    /// Calls through WebCheck's SERVER variant: send them, or only show what would go. Read by
+    /// the runner; [`translate`] says the same either way.
+    pub server_entrance: ServerEntrance,
 }
 
 impl Config {
@@ -69,9 +100,11 @@ impl Config {
         Self {
             fn_map: BTreeMap::new(),
             pay_map,
+            advance_forms: BTreeMap::new(),
             cashier_map: BTreeMap::new(),
             include_refused: false,
             drop_acquirer_slip: false,
+            server_entrance: ServerEntrance::Send,
         }
     }
 }
@@ -91,6 +124,18 @@ pub struct Session {
     /// Process id → the gateway's fiscal number of the receipt that process has just had
     /// mirrored, until WebCheck's number for it is seen (see [`Session::receipt_mirrored`]).
     pub awaiting_check_id: BTreeMap<u32, String>,
+    /// The same for a receipt made through the server variant's COM class, by WebCheck register:
+    /// one 1C process works several registers there, and each has its own reply to read.
+    pub awaiting_by_register: BTreeMap<String, AwaitedNumber>,
+}
+
+/// A receipt of the server entrance both sides issued, whose WebCheck number is not read yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitedNumber {
+    /// The process that made it: the reply another one reads may be another receipt's.
+    pub pid: u32,
+    /// The gateway's fiscal number of it.
+    pub gateway: String,
 }
 
 /// How many receipt-number pairs are remembered. A return of an older receipt goes to the
@@ -108,11 +153,26 @@ impl Session {
     ///   once;
     /// * through the COM object the call returns only `true`; 1C reads the number from the
     ///   `StatusBarXML` it asks next (`CheckID`, `ClassFiscal.cs:1083`), which is where
-    ///   [`translate`] completes the pair ([`Session::receipt_mirrored`]).
+    ///   [`translate`] completes the pair ([`Session::receipt_mirrored`]);
+    /// * through the server variant's add-in it is in the call itself too (parameter 5);
+    /// * through its COM class it is in the reply kept for the REGISTER, which 1C reads with
+    ///   `StatusBarXML(<that register>)` ([`Session::reply_read`]).
     pub fn receipt_issued(&mut self, call: &SpoolCall, gateway_fiscal_id: &str) {
         if call.verb == ADD_IN_CALL {
             if let Some(webcheck) = add_in_fiscal_number(call) {
                 self.pair(webcheck, gateway_fiscal_id.to_owned());
+            }
+        } else if let Read::Fiscal(restated) = server::read(call) {
+            if restated.add_in {
+                if let Some(webcheck) = server::add_in_receipt_number(call) {
+                    self.pair(webcheck, gateway_fiscal_id.to_owned());
+                }
+            } else if let Some(register) = restated.register() {
+                let awaited = AwaitedNumber {
+                    pid: call.pid,
+                    gateway: gateway_fiscal_id.to_owned(),
+                };
+                self.awaiting_by_register.insert(register, awaited);
             }
         } else {
             self.receipt_mirrored(call.pid, gateway_fiscal_id);
@@ -124,6 +184,26 @@ impl Session {
     pub fn receipt_mirrored(&mut self, pid: u32, gateway_fiscal_id: &str) {
         self.awaiting_check_id
             .insert(pid, gateway_fiscal_id.to_owned());
+    }
+
+    /// Process `pid` read a register's kept reply (it is handed out once): if that process has a
+    /// receipt of that register waiting for its number and the reply names one, pair them.
+    fn reply_read(&mut self, pid: u32, reply: &KeptReply) {
+        let ours = self
+            .awaiting_by_register
+            .get(&reply.register)
+            .is_some_and(|awaited| awaited.pid == pid);
+        if !ours {
+            return;
+        }
+        let Some(awaited) = self.awaiting_by_register.remove(&reply.register) else {
+            return;
+        };
+        let of_another =
+            server::named_register(&reply.text).is_some_and(|named| named != reply.register);
+        if let (Some(check_id), false) = (check_id_of(&reply.text), of_another) {
+            self.pair(check_id, awaited.gateway);
+        }
     }
 
     fn pair(&mut self, webcheck: String, gateway: String) {
@@ -211,7 +291,7 @@ pub enum Outcome {
 }
 
 /// The WebCheck methods that create fiscal documents or switch the register's mode.
-const FISCAL_VERBS: [&str; 8] = [
+pub(crate) const FISCAL_VERBS: [&str; 8] = [
     "OpenShift",
     "FiscalReceipt",
     "ReportZ",
@@ -221,6 +301,9 @@ const FISCAL_VERBS: [&str; 8] = [
     "OnlineToOffline",
     "OfflineToOnline",
 ];
+
+/// Those of [`FISCAL_VERBS`] that switch the register's mode: never sent.
+const MODE_SWITCHES: [&str; 2] = ["OnlineToOffline", "OfflineToOnline"];
 
 fn not_mirrored(code: &'static str, detail: impl Into<String>) -> Outcome {
     Outcome::NotMirrored {
@@ -298,8 +381,81 @@ fn is_cash_advance(xml: &str) -> bool {
         .any(|pc| pc.trim().to_uppercase() == "ВИДАЧА КОШТІВ")
 }
 
+// ── the server variant: WebCheck's second entrance ──────────────────────────
+
+/// A recorded call as the journal and the summary name it: the WebCheck call it stands for,
+/// marked with the way in — `ReportZ`, `ReportZ (add-in)`, `ReportZ (server)`,
+/// `ReportZ (server add-in)`; the tee's own verb for a call that stands for none.
+pub fn label(call: &SpoolCall) -> String {
+    if let Some(equivalent) = add_in_equivalent(call) {
+        format!("{} (add-in)", equivalent.verb)
+    } else if let Read::Fiscal(restated) = server::read(call) {
+        let way_in = if restated.add_in {
+            "server add-in"
+        } else {
+            "server"
+        };
+        format!("{} ({way_in})", restated.call.verb)
+    } else {
+        call.verb.clone()
+    }
+}
+
+/// The WebCheck call a [`label`] names, without its way in.
+pub fn webcheck_call(label: &str) -> &str {
+    label.split_once(" (").map_or(label, |(call, _)| call)
+}
+
+/// A call through the second entrance. A fiscal one goes the first entrance's way when it can
+/// be restated as that entrance's call and reads completely as one; otherwise nothing is
+/// guessed: `SERVER_FORMAT_UNKNOWN`, with what the reading stumbled on, or a code of its own.
+fn server_call(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
+    let restated = match server::read_with(call, &config.advance_forms) {
+        Read::NotServer | Read::Other => {
+            if let Some(reply) = server::kept_reply(call) {
+                session.reply_read(call.pid, &reply);
+            }
+            return Outcome::Ignored;
+        }
+        Read::Unknown((code, detail)) => return not_mirrored(code, detail),
+        Read::Fiscal(restated) => *restated,
+    };
+    let register = restated.register();
+    if let Some(register) = &register {
+        // The register's kept reply is this operation's from now on, refused or not: a number
+        // still awaited can no longer be read.
+        session.awaiting_by_register.remove(register);
+    }
+    if call.accepted() && MODE_SWITCHES.contains(&restated.call.verb.as_str()) {
+        // Never sent, whatever its argument looks like.
+        return mode_switch();
+    }
+    let outcome = match restated.problem {
+        None => fiscal(&restated.call, config, session),
+        Some((code, detail)) => {
+            let unmapped = register.filter(|register| !config.fn_map.contains_key(register));
+            if let Some(refused) = refusal(call, config) {
+                refused
+            } else if let Some(register) = unmapped {
+                not_mirrored("FN_NOT_MAPPED", register)
+            } else {
+                not_mirrored(code, detail)
+            }
+        }
+    };
+    match outcome {
+        Outcome::NotMirrored { code, detail } if TRANSLATION_GAP_CODES.contains(&code) => {
+            not_mirrored("SERVER_FORMAT_UNKNOWN", format!("{code}: {detail}"))
+        }
+        outcome => outcome,
+    }
+}
+
 /// Translate one recorded call. `session` is updated by shift opens and Z reports.
 pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
+    if server::is_server(call) {
+        return server_call(call, config, session);
+    }
     if call.verb == ADD_IN_CALL {
         return match add_in_equivalent(call) {
             Some(equivalent) => translate(&equivalent, config, session),
@@ -319,17 +475,30 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
         // A new receipt of this process: a number still awaited belongs to an older one.
         session.awaiting_check_id.remove(&call.pid);
     }
-    // In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw
-    // never is — there is no telling what state it left.
+    fiscal(call, config, session)
+}
+
+/// `WEBCHECK_REFUSED` for a call WebCheck did not answer `true` to: it refused (or threw), no
+/// document was made on the production side, so there is nothing to make on ours.
+///
+/// In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw never
+/// is — there is no telling what state it left.
+fn refusal(call: &SpoolCall, config: &Config) -> Option<Outcome> {
     let rehearsed = config.include_refused && refused_plainly(call);
-    if !call.accepted() && !rehearsed {
-        // WebCheck refused (or threw): no document was made on the production side, so
-        // there is nothing to make on ours.
-        let why = call
-            .error
-            .clone()
-            .unwrap_or_else(|| format!("returned {}", call.ret.as_deref().unwrap_or("nothing")));
-        return not_mirrored("WEBCHECK_REFUSED", why);
+    if call.accepted() || rehearsed {
+        return None;
+    }
+    let why = call
+        .error
+        .clone()
+        .unwrap_or_else(|| format!("returned {}", call.ret.as_deref().unwrap_or("nothing")));
+    Some(not_mirrored("WEBCHECK_REFUSED", why))
+}
+
+/// One of [`FISCAL_VERBS`], whichever way it came in.
+fn fiscal(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
+    if let Some(refused) = refusal(call, config) {
+        return refused;
     }
     let Some(xml) = call.args.first().and_then(|a| a.as_deref()) else {
         return not_mirrored("NO_ARGUMENT", "the call has no XML argument");
@@ -502,11 +671,15 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
                 slip_of(top),
             ),
         },
-        _ => not_mirrored(
-            "MODE_SWITCH_NOT_MIRRORED",
-            "the gateway decides online/offline by itself",
-        ),
+        _ => mode_switch(),
     }
+}
+
+fn mode_switch() -> Outcome {
+    not_mirrored(
+        "MODE_SWITCH_NOT_MIRRORED",
+        "the gateway decides online/offline by itself",
+    )
 }
 
 /// WebCheck answered `false` — a refusal, as opposed to an exception or a missing answer.

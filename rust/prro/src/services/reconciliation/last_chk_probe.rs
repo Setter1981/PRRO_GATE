@@ -37,6 +37,8 @@
 //! dispatches per the outcome to the appropriate `boot_phase::*`
 //! helper.
 
+use crate::db::models::enums::DocType;
+use crate::services::write_path::error_routing::{route_dps_error, RetryClass};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckSignBlob};
 use crate::transports::dps::error::DpsError;
@@ -87,7 +89,54 @@ pub enum ProbeOutcome {
     /// probes).  Distinct from `DecodeEscalate` so an operator
     /// dashboard alarming on certificate-auth failures can fire on
     /// the right signal instead of conflating with protocol drift.
-    Unexpected { dps_error: String },
+    ///
+    /// `dps_error` is its text, for the audit rows; `class` is the write path's own class of the
+    /// same error (`error_routing::route_dps_error`): `TransientRetry` for an error that settles
+    /// nothing — an error status of the call, the service's `-3` / `-4` — read by the held
+    /// resolver (`held_resolution::says_nothing`).
+    Unexpected {
+        dps_error: String,
+        class: RetryClass,
+    },
+}
+
+/// [`ProbeOutcome::Unexpected`] of `err`. The write path classes an error per document type only
+/// for a document that closes a shift (`-2`, `-15`); a question about the latest check is no such
+/// document, so it is classed as any other one.
+fn unexpected(err: &DpsError) -> ProbeOutcome {
+    ProbeOutcome::Unexpected {
+        dps_error: format!("{err}"),
+        class: route_dps_error(err, DocType::Sell, true).retry_class,
+    }
+}
+
+impl ProbeOutcome {
+    /// "THE TAX SERVICE HOLDS NO DOCUMENT OF THIS REGISTER" — the one definition the held paths
+    /// read (`held_evidence_probe`, `held_resolution::decide`). It arrives in two shapes:
+    ///
+    ///   * [`ProbeOutcome::NotFound`] — `DpsError::NotFound`. The gRPC channel's `lastChk` never
+    ///     answers it (`transports::dps::dto::try_decode_check_response`); the test doubles do;
+    ///   * an OK answer with an EMPTY id and an EMPTY content — what the real service answers for
+    ///     a register with no documents (the test server, `prro doctor --live`). [`probe`]
+    ///     classifies it by the id alone: `Match` for an expected id `""`, else `Mismatch`.
+    ///
+    /// Strict on purpose: an id without a content, or a content without an id, says the service
+    /// holds SOMETHING — a document must not be sent again on it. (Adoption reads "no document"
+    /// off the empty content alone, `adopt::observe`: it sends nothing on it.)
+    pub fn holds_no_document(&self) -> bool {
+        let (id, data_sign) = match self {
+            Self::NotFound => return true,
+            Self::Match { ack } => (ack.id.as_str(), ack.data_sign.as_slice()),
+            Self::Mismatch {
+                actual_id,
+                data_sign,
+            } => (actual_id.as_str(), data_sign.as_slice()),
+            Self::TransportRetry { .. } | Self::DecodeEscalate { .. } | Self::Unexpected { .. } => {
+                return false
+            }
+        };
+        id.trim().is_empty() && data_sign.is_empty()
+    }
 }
 
 /// Issue a single `DpsChannel::last_chk` call and classify the
@@ -116,24 +165,20 @@ pub async fn probe(
         // RA — COMPATIBILITY PROJECTION (not an ideal semantic classification):
         // `RemoteStatus` (R1) and `Indeterminate` (slice A) are handled EXPLICITLY here
         // (rather than accidentally via the `Err(other)` catch-all below), but map to the
-        // exact SAME `Unexpected { dps_error: format!("{err}") }` the catch-all already
+        // exact SAME `Unexpected` (the error's text) the catch-all already
         // produced — byte-identical, so RA is behaviour-neutral vs the current wire path.
         // Making the arm explicit documents the intent and lets the pins exercise the real
         // variants.  Dedicated `ProbeOutcome` variants for these (with their own durable
         // labels / severity / dashboards) are a FUTURE slice, out of RA scope.
         Err(err @ (DpsError::RemoteStatus { .. } | DpsError::Indeterminate { .. })) => {
-            ProbeOutcome::Unexpected {
-                dps_error: format!("{err}"),
-            }
+            unexpected(&err)
         }
         // W9.4 L4 fix: surface unexpected variants distinctly so
         // operator alerting can fire on the right signal.
         // `last_chk` is a query path; Authorization / Server { code }
         // / etc. belong to submit paths.  Don't conflate with
         // DecodeEscalate (protocol drift).
-        Err(other) => ProbeOutcome::Unexpected {
-            dps_error: format!("{other}"),
-        },
+        Err(other) => unexpected(&other),
     }
 }
 
@@ -273,6 +318,40 @@ mod tests {
         assert!(matches!(out, ProbeOutcome::NotFound));
     }
 
+    /// Both shapes of "no document of this register", whatever id was expected — and nothing else.
+    #[tokio::test]
+    async fn holds_no_document_is_not_found_or_an_answer_with_neither_id_nor_content() {
+        let answer = |id: &str, data_sign: Vec<u8>| {
+            Ok(CheckAck {
+                id: id.into(),
+                id_sign: vec![],
+                data_sign,
+            })
+        };
+        let rows: Vec<(Result<CheckAck, DpsError>, bool)> = vec![
+            (Err(DpsError::NotFound), true),
+            (answer("", vec![]), true),
+            (answer(" ", vec![]), true),
+            (answer("ID-1", vec![]), false),
+            (answer("", vec![1]), false),
+            (answer("ID-1", vec![1]), false),
+            (Err(DpsError::Transport("reset".into())), false),
+            (Err(DpsError::Decode("bad".into())), false),
+            (Err(DpsError::Internal("fault".into())), false),
+        ];
+        for (last_chk_response, expected) in rows {
+            let stub = StubChannel { last_chk_response };
+            for expected_id in ["", "abc-123"] {
+                let out = probe(&stub, &fn_sign(), expected_id).await;
+                assert_eq!(
+                    out.holds_no_document(),
+                    expected,
+                    "{out:?} (expected id {expected_id:?})"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn probe_transport_retry_on_transport_error() {
         let stub = StubChannel {
@@ -311,7 +390,7 @@ mod tests {
         };
         let out = probe(&stub, &fn_sign(), "abc-123").await;
         match out {
-            ProbeOutcome::Unexpected { dps_error } => {
+            ProbeOutcome::Unexpected { dps_error, .. } => {
                 assert!(
                     dps_error.contains("wrapper-side fault"),
                     "Unexpected.dps_error should carry the formatted error: {dps_error}"
@@ -335,7 +414,7 @@ mod tests {
         };
         let out = probe(&stub, &fn_sign(), "abc-123").await;
         match out {
-            ProbeOutcome::Unexpected { dps_error } => assert!(
+            ProbeOutcome::Unexpected { dps_error, .. } => assert!(
                 dps_error.contains("remote status") && dps_error.contains("creds rejected"),
                 "RemoteStatus must project to Unexpected with the Display text: {dps_error}"
             ),
@@ -359,7 +438,7 @@ mod tests {
         };
         let out = probe(&stub, &fn_sign(), "abc-123").await;
         match out {
-            ProbeOutcome::Unexpected { dps_error } => assert!(
+            ProbeOutcome::Unexpected { dps_error, .. } => assert!(
                 dps_error.contains("indeterminate") && dps_error.contains("server unknown"),
                 "Indeterminate must project to Unexpected with the Display text: {dps_error}"
             ),
