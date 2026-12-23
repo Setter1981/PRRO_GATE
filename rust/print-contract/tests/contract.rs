@@ -2,7 +2,7 @@
 
 use print_contract::{
     reason, Align, Base, DriverPage, Item, JobAnswer, Method, Mode, Outcome, PrintRequest,
-    PrinterRef, PrinterStatus, Size, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
+    PrinterList, PrinterRef, PrinterStatus, Size, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
     SCHEMA_VERSION,
 };
 use serde_json::json;
@@ -169,6 +169,7 @@ fn answers_leave_out_what_is_not_there() {
         skipped: vec![],
         duplicate: false,
         pages: None,
+        system_printer: None,
     };
     assert_eq!(
         serde_json::to_value(&a).unwrap(),
@@ -237,6 +238,42 @@ fn a_windows_driver_answer_says_its_pages_and_its_state_the_drivers_page() {
     v["page"]["scale"] = json!(100);
     let err = serde_json::from_value::<PrinterStatus>(v).unwrap_err();
     assert!(err.to_string().contains("unknown field"), "{err}");
+}
+
+/// The answers of a printer that is not `@default`, exactly as the service wrote them before
+/// `system_printer` existed: read and written again they are the same bytes — no key, no `null` —
+/// so a caller built from the older contract (which refuses unknown fields) goes on reading them.
+#[test]
+fn an_answer_without_a_system_printer_is_byte_for_byte_what_it_was() {
+    let status = r#"{"schema_version":1,"name":"front","method":"windows_raw","state":"ready","queued":0,"capabilities":{"base":"80mm","chars_per_line":48,"code_page":"cp1251","code_page_number":46,"cut":"partial","qr":"native","drawer":true},"last_error":"device_connect: x","last_error_at":"2026-12-20T10:15:30.123Z","last_printed_at":"2026-12-20T10:15:31.123Z"}"#;
+    let parsed: PrinterStatus = serde_json::from_str(status).unwrap();
+    assert_eq!(parsed.system_printer, None);
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), status);
+    let list = format!(r#"{{"schema_version":1,"printers":[{status}]}}"#);
+    let parsed: PrinterList = serde_json::from_str(&list).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), list);
+
+    for job in [
+        r#"{"schema_version":1,"outcome":"printed","job_id":"order-1042"}"#,
+        r#"{"schema_version":1,"outcome":"printed","job_id":"order-1042","skipped":[{"index":6,"kind":"cut"}],"duplicate":true,"pages":1}"#,
+        r#"{"schema_version":1,"outcome":"failed","reason_code":"device_connect","reason_text":"x","job_id":"order-1042"}"#,
+    ] {
+        let parsed: JobAnswer = serde_json::from_str(job).unwrap();
+        assert_eq!(parsed.system_printer, None);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), job);
+    }
+}
+
+#[test]
+fn an_answer_of_a_default_printer_names_the_windows_printer() {
+    let job = r#"{"schema_version":1,"outcome":"printed","job_id":"j1","system_printer":"POS-80 (redirected 7)"}"#;
+    let parsed: JobAnswer = serde_json::from_str(job).unwrap();
+    assert_eq!(
+        parsed.system_printer.as_deref(),
+        Some("POS-80 (redirected 7)")
+    );
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), job);
+    assert_eq!(SCHEMA_VERSION, 1);
 }
 
 #[test]

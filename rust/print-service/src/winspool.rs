@@ -23,7 +23,8 @@ use std::ptr;
 
 use print_contract::SystemPrinter;
 use windows_sys::Win32::Foundation::{
-    GetLastError, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, HANDLE,
+    GetLastError, BOOL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    HANDLE,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, EndDocPrinter, EndPagePrinter, EnumPrintersW, GetDefaultPrinterW, GetJobW,
@@ -117,6 +118,10 @@ impl Spooler for WinSpool {
 
     fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError> {
         system_printers()
+    }
+
+    fn default_printer(&self) -> Result<Option<String>, SpoolError> {
+        default_printer()
     }
 }
 
@@ -424,25 +429,45 @@ fn job_view(name: &str, job: u32) -> Result<Option<JobView>, SpoolError> {
     }))
 }
 
-/// The default printer's name for the user the service runs as; `None` when there is none.
-fn default_printer() -> Option<String> {
-    let mut len = 0u32;
-    // SAFETY: a null buffer with length 0 asks for the length (in characters, the NUL included).
-    unsafe { GetDefaultPrinterW(ptr::null_mut(), &mut len) };
-    if len == 0 {
-        return None;
+/// The default printer's name, now, for the user the service runs as; `None` when there is none
+/// (`ERROR_FILE_NOT_FOUND` is how Windows says it).
+fn default_printer() -> Result<Option<String>, SpoolError> {
+    let mut buf: Vec<u16> = Vec::new();
+    // Again when the name grew between the two calls (another printer became the default one).
+    for _ in 0..4 {
+        let mut len = buf.len() as u32;
+        let at = if buf.is_empty() {
+            ptr::null_mut()
+        } else {
+            buf.as_mut_ptr()
+        };
+        // SAFETY: `at` is null with length 0 (that asks for the length, in characters, the NUL
+        // included) or a buffer with room for `len` characters.
+        if unsafe { GetDefaultPrinterW(at, &mut len) } != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..end]);
+            return Ok((!name.is_empty()).then_some(name));
+        }
+        // SAFETY: GetLastError only reads this thread's last-error value.
+        match unsafe { GetLastError() } {
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            ERROR_INSUFFICIENT_BUFFER if len as usize > buf.len() => buf = vec![0; len as usize],
+            code => return Err(error("GetDefaultPrinterW", code)),
+        }
     }
-    let mut buf = vec![0u16; len as usize];
-    // SAFETY: `buf` has room for `len` characters, as `len` says.
-    if unsafe { GetDefaultPrinterW(buf.as_mut_ptr(), &mut len) } == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+    Err(SpoolError::new(
+        "GetDefaultPrinterW",
+        ERROR_INSUFFICIENT_BUFFER,
+        "the name kept growing",
+    ))
 }
 
 pub(crate) fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
-    let default = default_printer().map(|d| d.to_lowercase());
+    // Without an answer about the default printer the list is still the list: none is marked.
+    let default = default_printer()
+        .ok()
+        .flatten()
+        .map(|d| d.to_lowercase());
     let mut returned = 0u32;
     let buf = filled("EnumPrintersW", |at, size, needed| {
         // SAFETY: no server name (null: this computer); level 2 asks for PRINTER_INFO_2W

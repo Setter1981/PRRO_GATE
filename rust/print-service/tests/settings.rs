@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
 use print_service::codepage::CodePage;
-use print_service::config::{DriverSettings, Platform, Target};
+use print_service::config::{DriverSettings, Platform, Target, DEFAULT_PRINTER};
 use print_service::Settings;
 
 const ONE_PRINTER: &str = r#"
@@ -143,6 +143,50 @@ fn a_windows_raw_printer_needs_a_windows_name_that_is_not_empty() {
     assert!(t.contains("control character"), "{t}");
 }
 
+/// `printer = "@default"`: for the two Windows methods, spelled exactly so, and not for a
+/// Windows service.
+#[test]
+fn the_default_printer_is_for_the_windows_methods_and_not_for_a_service() {
+    let raw = WINDOWS_PRINTER.replace("POS-80", "@default");
+    let s = Settings::from_toml_on(&raw, Platform::Windows).unwrap();
+    assert_eq!(
+        s.printers[0].target,
+        Target::WindowsPrinter(DEFAULT_PRINTER.into())
+    );
+    let t = s.for_a_service().unwrap_err().0;
+    assert!(t.starts_with("printer #1 (\"front\"): printer = \"@default\""), "{t}");
+    let driver = DRIVER_PRINTER.replace("Receipt printer", "@default");
+    let s = Settings::from_toml_on(&driver, Platform::Windows).unwrap();
+    let Target::WindowsDriver(d) = &s.printers[0].target else {
+        panic!("{:?}", s.printers[0].target)
+    };
+    assert_eq!(d.printer, "@default");
+    let t = s.for_a_service().unwrap_err().0;
+    assert!(t.starts_with("printer #1 (\"front\"): printer = \"@default\""), "{t}");
+
+    // Printers the settings name are a service's, unchanged.
+    for toml in [WINDOWS_PRINTER, DRIVER_PRINTER, ONE_PRINTER] {
+        let s = Settings::from_toml_on(toml, Platform::Windows).unwrap();
+        assert_eq!(s.clone().for_a_service(), Ok(s));
+    }
+
+    // Not for the other methods, whatever the key.
+    let t = refused_on_windows(&format!("{ONE_PRINTER}printer = \"@default\"\n"));
+    assert!(t.contains("printer is for method"), "{t}");
+    let t = refused_on_windows(&ONE_PRINTER.replace("192.0.2.10:9100", "@default"));
+    assert!(t.contains("not host:port"), "{t}");
+    // Another spelling is not looked for as a printer's name.
+    for other in ["@Default", " @default", "@DEFAULT "] {
+        let t = refused_on_windows(&WINDOWS_PRINTER.replace("POS-80", other));
+        assert!(t.contains("printer #1 (\"front\")"), "{other:?}: {t}");
+        assert!(t.contains("written exactly \"@default\""), "{other:?}: {t}");
+    }
+    let t = Settings::from_toml_on(&raw, Platform::Other("linux"))
+        .unwrap_err()
+        .0;
+    assert!(t.contains("works only on Windows"), "{t}");
+}
+
 #[test]
 fn the_defaults() {
     let s = Settings::from_toml(ONE_PRINTER).unwrap();
@@ -247,9 +291,17 @@ fn the_kits_starter_settings_ask_for_a_printer_and_every_example_in_them_is_acce
             Method::EscposTcp,
             Method::WindowsRaw,
             Method::WindowsDriver,
+            Method::WindowsDriver,
             Method::File
         ]
     );
+    // The second windows_driver example is a session's printer.
+    let default: Vec<bool> = s
+        .printers
+        .iter()
+        .map(|p| matches!(&p.target, Target::WindowsDriver(d) if d.printer == DEFAULT_PRINTER))
+        .collect();
+    assert_eq!(default, [false, false, false, true, false]);
     assert_eq!(s.listen.to_string(), "127.0.0.1:9120");
     // Ukrainian text prints (a windows_driver printer has no code page).
     for p in s
