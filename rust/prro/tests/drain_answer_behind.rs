@@ -518,6 +518,8 @@ async fn while_the_answer_lags_the_register_sells_offline_and_then_delivers_ever
     assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 3);
     nothing_wrong_was_said(pool, mark).await;
     assert_eq!(errors.said(), "", "no error in the log");
+    tracing::error!("the watcher hears an error");
+    assert!(errors.said().contains("the watcher hears"), "a deaf watcher");
 }
 
 /// The first BEHIND row moved back by years.
