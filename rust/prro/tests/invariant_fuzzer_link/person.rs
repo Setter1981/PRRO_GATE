@@ -1595,7 +1595,9 @@ impl Case {
             // The process died inside the press (no answer at all): it was not refused, the person
             // presses again.
             if self.person.last_report.is_empty() {
-                before.map(|h| ruled.remove(&h));
+                if let Some(h) = before {
+                    ruled.remove(&h);
+                }
                 return;
             }
             self.note_the_last_rows().await;
