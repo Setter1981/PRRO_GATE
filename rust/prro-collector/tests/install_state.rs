@@ -249,6 +249,43 @@ async fn the_installations_page_says_the_same_in_full_and_of_each_register() {
     }
 }
 
+/// Reports sent one after another arrive within one second: the one of the higher number is the
+/// newest, and what it does not name was not in it — also when the collector's clock went back.
+#[tokio::test]
+async fn of_two_reports_in_one_moment_the_later_number_says_what_there_is() {
+    let h = harness("").await;
+    let (cookie, _) = h.login().await;
+    let shown = || async {
+        let page = h.get("/", Some(&cookie)).await.body;
+        let row = row(&page, "ПК", &format!("/install/{NEW}"));
+        (
+            row[10].clone(),
+            row[4].starts_with("webcheck-mirror: <span class=\"b n\">не в останньому звіті"),
+        )
+    };
+    let one = |seq| {
+        let mut r = full(seq);
+        r.registers.truncate(1);
+        r.companions.clear();
+        r
+    };
+    let (all, only_one) = (("2 / 3".to_string(), false), ("1 / 1".to_string(), true));
+    assert_eq!(h.report(&full(1)).await.status, 200);
+    assert_eq!(shown().await, all);
+    assert_eq!(h.report(&one(3)).await.status, 200);
+    assert_eq!(shown().await, only_one);
+    // The late one between them changes nothing.
+    assert_eq!(h.report(&full(2)).await.status, 200);
+    assert_eq!(shown().await, only_one);
+    // Named again, they are there again.
+    assert_eq!(h.report(&full(4)).await.status, 200);
+    assert_eq!(shown().await, all);
+
+    h.clock.set(t("2026-12-14T07:58:00Z"));
+    assert_eq!(h.report(&one(5)).await.status, 200);
+    assert_eq!(shown().await, only_one);
+}
+
 /// An older gateway — or this one gone back to an older version — says none of it: "—" everywhere,
 /// and nothing of the newer report stays; a register no longer reported does not keep its settings
 /// on the page.

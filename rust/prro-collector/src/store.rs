@@ -436,6 +436,20 @@ pub async fn apply_arrived_report(
         );
     }
     if latest {
+        // Whether a row was in the newest report is read from its time (`>= latest_report_at`),
+        // kept to the second: reports sent one after another arrive within one. What the reports
+        // before this one left is made older than it; the rows this one names get its time below.
+        let before = ts(now - chrono::Duration::seconds(1));
+        for sql in [
+            "UPDATE registers SET updated_at = ?1 WHERE install_id = ?2 AND updated_at > ?1",
+            "UPDATE companions SET received_at = ?1 WHERE install_id = ?2 AND received_at > ?1",
+        ] {
+            sqlx::query(sql)
+                .bind(&before)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
         let mut healths = Vec::new();
         for reg in &r.registers {
             // A register that never worked is listed, not judged: not green, not counted.
