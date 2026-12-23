@@ -3,10 +3,10 @@ rem Counts what the recorded calls would become on the gateway side. Prints numb
 rem no receipt content - so the output can be shared. Sends nothing anywhere.
 rem
 rem Usage:  summary.cmd <register number in 1C>=<test register number> [more options]
-rem Example: summary.cmd 4001601370=4001601370
+rem Example: summary.cmd 4000000012=4000000012
 if "%~1"=="" (
   echo Usage: summary.cmd ^<register number in the spool^>=^<register number on the gateway^>
-  echo Example: summary.cmd 4001601370=4001601370
+  echo Example: summary.cmd 4000000012=4000000012
   pause
   exit /b 2
 )

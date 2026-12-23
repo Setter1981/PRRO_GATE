@@ -98,6 +98,9 @@ pub struct Settings {
     pub stop_grace: Duration,
     pub allow_inline_printer: bool,
     pub log_level: tracing::Level,
+    /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
+    /// ([`crate::service`]).
+    pub log_file: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
 }
 
@@ -134,6 +137,8 @@ struct RawSettings {
     allow_inline_printer: bool,
     #[serde(default = "default_log_level")]
     log_level: String,
+    #[serde(default)]
+    log_file: Option<PathBuf>,
     #[serde(default)]
     printer: Vec<toml::Value>,
 }
@@ -250,6 +255,15 @@ impl Settings {
                 raw.log_level
             ))
         })?;
+        if raw
+            .log_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(err(
+                "log_file is empty: give a file's path, or leave the key out",
+            ));
+        }
 
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
@@ -282,9 +296,18 @@ impl Settings {
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
             log_level,
+            log_file: raw.log_file,
             printers,
         })
     }
+}
+
+/// `log_file` of settings that are refused for something else: a service says why in the file
+/// the person will look at.
+pub fn log_file_of(text: &str) -> Option<PathBuf> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let path = table.get("log_file")?.as_str()?;
+    (!path.is_empty()).then(|| path.into())
 }
 
 /// `printer #2 ("kitchen")` — how messages name an entry.

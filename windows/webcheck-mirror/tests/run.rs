@@ -570,14 +570,14 @@ fn a_mapped_cashier_is_used_for_the_whole_shift_including_who_closes_it() {
     let mut rig = Rig::new();
     rig.config
         .cashier_map
-        .insert(CASHIER.to_owned(), "3685909053".to_owned());
+        .insert(CASHIER.to_owned(), "3987654321".to_owned());
     rig.write(&[open_shift(1), sale(2), z_report(3, "0")]);
     let mut gateway = Fake::new(accepts_everything);
 
     rig.pass(&mut gateway).expect("pass");
 
     assert!(
-        gateway.sent.iter().all(|c| c["cashier_id"] == "3685909053"),
+        gateway.sent.iter().all(|c| c["cashier_id"] == "3987654321"),
         "{:?}",
         gateway.sent
     );

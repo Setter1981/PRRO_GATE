@@ -11,10 +11,13 @@ on:
     branches: [main]
     paths:
       - "windows/webcheck-tee/**"
+      # The table of the add-in's methods, which the class is compared with.
+      - "windows/webcheck-mirror/tests/fixtures/addin_methods.tsv"
       - ".github/workflows/webcheck-tee.yml"
   pull_request:
     paths:
       - "windows/webcheck-tee/**"
+      - "windows/webcheck-mirror/tests/fixtures/addin_methods.tsv"
       - ".github/workflows/webcheck-tee.yml"
 
 permissions:

@@ -1,0 +1,533 @@
+//! The invariant fuzzer's "READ ANSWERS" lane (bd `PRRO_GATE-1v1`): the tax service's answers to
+//! the gateway's questions (`lastChk`, `statusRro`) are late, silent or wrong for a while. Its own
+//! test binary over the link lane's harness (`invariant_fuzzer_link/`): the same gateway, link,
+//! witness and properties, plus
+//! - [`read_fault`] — the channel's broken answers, who asked and what the asker did with one;
+//! - [`reads`] — the step, the generators, the properties R1–R4, the findings, the counters.
+
+#![allow(dead_code)]
+
+mod admin_ui_common;
+mod common;
+mod drain_stop_common;
+
+#[path = "invariant_fuzzer_link/gateway.rs"]
+mod gateway;
+#[path = "invariant_fuzzer_link/lane.rs"]
+mod lane;
+#[path = "invariant_fuzzer_link/link.rs"]
+mod link;
+#[path = "invariant_fuzzer_link/read_fault.rs"]
+mod read_fault;
+#[path = "invariant_fuzzer_link/reads.rs"]
+mod reads;
+
+use gateway::Lane;
+use lane::{Down, Kind, Op};
+use proptest::prelude::*;
+use proptest::test_runner::{FileFailurePersistence, TestRunner};
+use read_fault::FaultKind;
+use reads::ReadsCase;
+
+/// Run the lane over `strategy`'s cases, its regressions in `file`; print the counters and R4's
+/// table at the end, pass or fail.
+fn harness(
+    title: &str,
+    strategy: impl Strategy<Value = ReadsCase>,
+    link_too: bool,
+    file: &'static str,
+) {
+    let cases = lane::link_cases(lane::fuzz_cases());
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(file))),
+        max_shrink_iters: 48,
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let started = std::time::Instant::now();
+    let result = runner.run(&strategy, |case| {
+        reads::run_case(&case, link_too);
+        Ok(())
+    });
+    eprintln!("TRACE {title}: {:.0} s", started.elapsed().as_secs_f64());
+    let red = reads::print_stats(title, cases, lane::fuzz_cases());
+    if let Err(e) = result {
+        panic!("{title}: {e}");
+    }
+    assert!(red.is_empty(), "\nTRACE {title}: {}", red.join("\nTRACE "));
+}
+
+/// Read faults alone: the link is up for the whole case.
+#[test]
+fn harness_reads_only() {
+    harness(
+        "harness_reads_only",
+        reads::reads_only(),
+        false,
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_reads.regressions"
+        ),
+    );
+}
+
+/// Read faults and the link lane's whole alphabet.
+#[test]
+fn harness_reads_and_link() {
+    harness(
+        "harness_reads_and_link",
+        reads::reads_and_link(),
+        true,
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_reads.link.regressions"
+        ),
+    );
+}
+
+#[test]
+fn read_findings_are_well_formed() {
+    reads::findings_are_well_formed();
+}
+
+/// Two fixed cases of the generated alphabet, judged as they are there (R1): the held resolver over
+/// a document the tax service never took — an online sale, a drained one — told of the latest check
+/// in an envelope it cannot open. The generated cases meet this about three times in a hundred, too
+/// rarely for one short run to be sure of it.
+#[test]
+fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
+    let unopenable = Op::ReadFault {
+        reg: 0,
+        kind: FaultKind::Unopenable,
+        calls: 1,
+    };
+    let sale = Op::Doc {
+        reg: 0,
+        kind: Kind::Sale,
+    };
+    let lost = |n| Op::DropAt { n, took: false };
+    let online = vec![
+        lost(1),
+        sale.clone(),
+        unopenable.clone(),
+        Op::LinkUp,
+        Op::Ticks(3),
+    ];
+    let drained = vec![
+        Op::LinkDown(Down::Refused),
+        sale,
+        lost(4),
+        Op::Ticks(1),
+        unopenable,
+        Op::LinkUp,
+        Op::Ticks(1),
+    ];
+    for ops in [online, drained] {
+        let case = ReadsCase {
+            regs: 1,
+            bare: false,
+            ops,
+        };
+        reads::run_case(&case, true);
+    }
+}
+
+/// READ-14, red until it is fixed (`harness_reads_and_link`; made smaller by hand). An offline
+/// session's BEGIN was taken by the tax service and its confirmation lost; the start is told of the
+/// check before it (READ-3), and the BEGIN goes to manual reconciliation. The tax service holds the
+/// register's session, so it answers "not online"; the return-online probe takes the session for the
+/// register's own only while its BEGIN is `SENT` / `KVT1` / `KVT2` / `ACK`
+/// (`return_online_probe::own_session_at_tax_service`). The register stays `OFFLINE` for good, every
+/// answer true, and refuses every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`). Judged on the
+/// gateway itself: the lane masks READ-14.
+#[tokio::test]
+#[ignore = "READ-14: the BEGIN the tax service took is in manual reconciliation, so the return-online \
+            probe does not take the session for the register's own: OFFLINE for good"]
+async fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane.link.drop_at(3, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::Lag(1), 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    lane.ticks(90).await;
+    let docs = docs(&lane).await;
+    assert_eq!(
+        mode(&lane).await,
+        "ONLINE",
+        "READ-14, ninety rounds of true answers later: {docs:?}"
+    );
+}
+
+// ─── directed ─────────────────────────────────────────────────────────────────────
+
+/// Register 0's answered request, which must have been answered at all.
+async fn ask(lane: &mut Lane, command: &str, idem: &str, payload: &str) -> gateway::Answer {
+    lane.pos(0, command, idem, payload).await.expect("no kill")
+}
+
+/// What the askers of the distorted questions did since the last look: `(asker, what it did)`.
+async fn did(lane: &Lane) -> Vec<(&'static str, String)> {
+    lane.link.close_reads().await;
+    lane.link
+        .take_reads()
+        .iter()
+        .map(|e| (e.caller, e.did()))
+        .collect()
+}
+
+/// Audit rows of the held resolver and the drain after `from`.
+async fn held_rows(lane: &Lane, from: i64) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT event_type || ' ' || COALESCE(event_payload_json, '') FROM audit_log \
+         WHERE audit_id > ? AND (event_type LIKE 'HELD%' OR event_type LIKE 'OFFLINE_DRAIN%') \
+         ORDER BY audit_id",
+    )
+    .bind(from)
+    .fetch_all(lane.db())
+    .await
+    .unwrap()
+}
+
+/// One register, its shift opened online and one sale made.
+async fn a_register_that_sells() -> Lane {
+    let mut lane = Lane::new(1).await;
+    lane.link.speak_as_production();
+    let a = ask(&mut lane, "SHIFT_OPEN", "open-1", gateway::NO_GOODS).await;
+    assert!(a.done(), "{a:?}");
+    let a = ask(&mut lane, "SELL", "sale-1", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane
+}
+
+/// Every document of register 0: `lnd:type:state`.
+async fn docs(lane: &Lane) -> Vec<String> {
+    gateway::ledger(lane.db(), gateway::FNS[0])
+        .await
+        .iter()
+        .map(|d| format!("{}:{}:{}", d.lnd, d.doc_type, d.state))
+        .collect()
+}
+
+async fn mode(lane: &Lane) -> String {
+    gateway::node_mode(lane.db(), gateway::FNS[0]).await
+}
+
+/// Print where register 0 stands: its mode, its documents, an answer to its program.
+async fn say(lane: &Lane, when: &str, answer: Option<&gateway::Answer>) {
+    let answer = answer.map_or(String::new(), |a| {
+        format!("answered {} {}; ", a.status, a.code)
+    });
+    let (mode, docs) = (mode(lane).await, docs(lane).await);
+    eprintln!("TRACE LASTS {when}: {answer}{mode} {docs:?}");
+}
+
+/// How long each finding lasts, on true answers from then on (printed: `TRACE LASTS`). Asserted is
+/// only what must stay true: the next start lifts READ-4's block, and a late answer at the drain's
+/// confirm heals by itself. What a finding does wrong is not pinned here.
+#[tokio::test]
+async fn how_long_a_finding_lasts() {
+    let fn_id = gateway::FNS[0];
+
+    // READ-4: blocked at a start; ninety rounds; the next start.
+    let mut lane = a_register_that_sells().await;
+    lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+    lane.reboot().await;
+    say(&lane, "READ-4 after the start", None).await;
+    lane.ticks(90).await;
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(&lane, "READ-4 a sale ninety rounds later", Some(&a)).await;
+    lane.reboot().await;
+    say(&lane, "READ-4 after the next start", None).await;
+    assert_eq!(mode(&lane).await, "ONLINE");
+
+    // READ-1 / READ-11: the refused request's document; the shift's Z; a start; the Z again.
+    let mut lane = a_register_that_sells().await;
+    lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(&lane, "READ-1 the sale", Some(&a)).await;
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(&lane, "READ-1 its replay at once", Some(&a)).await;
+    lane.ticks(1).await;
+    say(&lane, "READ-11 one round later", None).await;
+    lane.ticks(89).await;
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    say(&lane, "READ-11 its replay ninety rounds later", Some(&a)).await;
+    let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
+    say(&lane, "READ-11 the shift's Z", Some(&a)).await;
+    lane.reboot().await;
+    say(&lane, "READ-11 after a start", None).await;
+    let a = ask(&mut lane, "Z_REPORT", "z-2", gateway::NO_GOODS).await;
+    say(&lane, "READ-11 the Z after the start", Some(&a)).await;
+
+    // READ-2 / READ-12: the document in manual reconciliation; the Z; a start; one more.
+    for sale_after in [false, true] {
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+        lane.ticks(1).await;
+        say(&lane, "READ-2 after the tick", None).await;
+        let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        say(&lane, "READ-2 the replay of its request", Some(&a)).await;
+        if sale_after {
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            say(&lane, "READ-2 one more sale", Some(&a)).await;
+        }
+        let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
+        say(&lane, "READ-2 the shift's Z", Some(&a)).await;
+        lane.reboot().await;
+        say(&lane, "READ-12 after a start", None).await;
+        lane.reboot().await;
+        lane.ticks(90).await;
+        say(&lane, "READ-12 one more start, ninety rounds", None).await;
+    }
+
+    // The drain's confirm told something late, five times running.
+    for kind in [FaultKind::Lag(1), FaultKind::EmptyAnswer] {
+        for calls in [1, 2, 5] {
+            let mut lane = a_register_that_sells().await;
+            lane.link.set(link::LinkState::Refused);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            lane.link.set(link::LinkState::Up);
+            lane.link.set_read_fault(fn_id, kind, calls);
+            let mut rounds = 0;
+            while mode(&lane).await != "ONLINE" && rounds < 90 {
+                lane.ticks(1).await;
+                rounds += 1;
+            }
+            let label = kind.label();
+            let when = format!("the drain's confirm, {label} x {calls}, {rounds} rounds later");
+            say(&lane, &when, None).await;
+            if kind == FaultKind::Lag(1) {
+                assert_eq!(mode(&lane).await, "ONLINE", "after {rounds} rounds");
+            }
+        }
+    }
+}
+
+/// The same (printed: `TRACE LASTS`) of a DRAINED document whose confirmation was lost — the
+/// session's BEGIN, the sale, the session's END — when a start asks about it: told the truth, told
+/// something late. Asserted: told the truth, no document goes to manual reconciliation and the
+/// register sells.
+#[tokio::test]
+async fn how_long_a_finding_over_a_drained_document_lasts() {
+    let fn_id = gateway::FNS[0];
+    for (what, call) in [("BEGIN", 3), ("sale", 5), ("END", 7)] {
+        for late in [false, true] {
+            let mut lane = a_register_that_sells().await;
+            lane.link.set(link::LinkState::Refused);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            lane.link.drop_at(call, true);
+            lane.ticks(1).await;
+            let about = format!("the {what}, late {late}:");
+            say(&lane, &format!("{about} its confirm lost"), None).await;
+            lane.link.set(link::LinkState::Up);
+            if late {
+                lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+            }
+            lane.reboot().await;
+            say(&lane, &format!("{about} after the start"), None).await;
+            did(&lane).await;
+            lane.link.set_read_fault(fn_id, FaultKind::Unopenable, 1);
+            lane.ticks(1).await;
+            let asked = did(&lane).await;
+            say(&lane, &format!("{about} a round, {asked:?}"), None).await;
+            lane.link.clear_read_faults();
+            lane.ticks(89).await;
+            say(&lane, &format!("{about} ninety rounds"), None).await;
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            say(&lane, &format!("{about} a sale"), Some(&a)).await;
+            lane.reboot().await;
+            lane.ticks(5).await;
+            say(&lane, &format!("{about} one more start"), None).await;
+            lane.link.set(link::LinkState::Refused);
+            let a = ask(&mut lane, "SELL", "sale-4", gateway::CASH_SALE).await;
+            say(&lane, &format!("{about} a sale, the link down"), Some(&a)).await;
+            if !late {
+                let docs = docs(&lane).await;
+                assert!(a.done(), "{about} {a:?}");
+                assert!(!docs.iter().any(|d| d.contains("MANUAL")), "{docs:?}");
+            }
+        }
+    }
+    // The block a start puts on it, lifted by a start told something late: the register on its way
+    // online, the document in manual reconciliation in its open session.
+    for (what, call) in [("BEGIN", 3), ("sale", 5)] {
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.drop_at(call, true);
+        lane.ticks(1).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
+        lane.reboot().await;
+        lane.reboot().await;
+        say(&lane, &format!("the {what}, two starts"), None).await;
+        lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 5);
+        lane.reboot().await;
+        lane.link.clear_read_faults();
+        say(&lane, &format!("the {what}, a third, told late"), None).await;
+        let from: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(audit_id), 0) FROM audit_log")
+            .fetch_one(lane.db())
+            .await
+            .unwrap();
+        lane.ticks(3).await;
+        for row in held_rows(&lane, from).await {
+            eprintln!("TRACE LASTS     {row}");
+        }
+        lane.ticks(87).await;
+        let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+        say(
+            &lane,
+            &format!("the {what}, ninety rounds, a sale"),
+            Some(&a),
+        )
+        .await;
+    }
+}
+
+/// "No document" in the shape production's client gives (OK, an empty id) and in the shape the test
+/// doubles give (`Err(NotFound)`): the same question by the same caller over the same ledger.
+#[tokio::test]
+async fn no_document_the_two_shapes_and_what_each_caller_does() {
+    let shapes = [FaultKind::EmptyAnswer, FaultKind::NotFoundOfTheDoubles];
+    let mut rows: Vec<String> = Vec::new();
+    for shape in shapes {
+        let fn_id = gateway::FNS[0];
+        // Every scene must have reached the asker it is about.
+        let mut put = |at: &str, asker: &str, seen: Vec<(&'static str, String)>| {
+            assert!(
+                seen.iter().any(|(caller, _)| caller.starts_with(asker)),
+                "{at}: the broken answer was not given to {asker}: {seen:?}"
+            );
+            for (caller, what) in seen {
+                rows.push(format!("{} | {at} | {caller} | {what}", shape.label()));
+            }
+        };
+        // The start over a confirmed tip, then the next start.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, shape, 1);
+        lane.reboot().await;
+        put(
+            "the start, the tip ACK",
+            "start: tip guard",
+            did(&lane).await,
+        );
+        // The start over a tip SENT (its confirmation was silent).
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        did(&lane).await;
+        lane.link.set_read_fault(fn_id, shape, 5);
+        lane.reboot().await;
+        put(
+            "the start, the tip SENT",
+            "start: SENT probe",
+            did(&lane).await,
+        );
+        // The convergence's tick over the same.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, FaultKind::Silent, 1);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        did(&lane).await;
+        lane.link.set_read_fault(fn_id, shape, 1);
+        lane.ticks(1).await;
+        put(
+            "the tick, a document SENT",
+            "tick: SENT probe",
+            did(&lane).await,
+        );
+        // The inline confirm.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, shape, 1);
+        let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        let mut seen = did(&lane).await;
+        for s in &mut seen {
+            s.1 = format!("{} + answered {} {}", s.1, a.status, a.code);
+        }
+        put("a sale", "inline confirm", seen);
+        // The drain's confirm.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, shape, 1);
+        lane.ticks(1).await;
+        put("the drain", "drain: confirm fresh", did(&lane).await);
+        // ... and asked again by its next pass.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, shape, 2);
+        lane.ticks(2).await;
+        put(
+            "the drain's next pass",
+            "drain: confirm replay",
+            did(&lane).await.split_off(1),
+        );
+        // The held resolver over a drain hold the service does hold.
+        let mut lane = a_register_that_sells().await;
+        lane.link.set(link::LinkState::Refused);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        lane.link.drop_at(2, true);
+        lane.ticks(1).await;
+        lane.link.set(link::LinkState::Up);
+        lane.link.set_read_fault(fn_id, shape, 1);
+        lane.ticks(8).await;
+        put(
+            "the held resolver, a drain hold",
+            "held probe",
+            did(&lane).await,
+        );
+        rows.push(format!(
+            "{} | ... and eight rounds later the register is {}",
+            shape.label(),
+            gateway::node_mode(lane.db(), fn_id).await
+        ));
+    }
+    // The truth itself, no fault: the register's FIRST document — a shift open, online: a first
+    // shift is never opened offline (auto_entry, ShiftNotOpened) — was lost before the service took
+    // it: the service holds no document of the register when the held probe asks.
+    for production in [true, false] {
+        let mut lane = Lane::new(1).await;
+        if production {
+            lane.link.speak_as_production();
+        }
+        let fn_id = gateway::FNS[0];
+        lane.link.drop_at(1, false);
+        let a = ask(&mut lane, "SHIFT_OPEN", "open-1", gateway::NO_GOODS).await;
+        assert!(!a.done(), "{a:?}");
+        assert!(lane.link.peer(fn_id).wire_issues().is_empty());
+        let from: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(audit_id), 0) FROM audit_log")
+            .fetch_one(lane.db())
+            .await
+            .unwrap();
+        lane.link.set(link::LinkState::Up);
+        lane.ticks(30).await;
+        rows.push(format!(
+            "THE TRUTH, {} | the held resolver, the service holds nothing | 30 rounds later the \
+             register is {}, the service holds {} documents",
+            if production {
+                "OK with an empty id"
+            } else {
+                "Err(NotFound)"
+            },
+            gateway::node_mode(lane.db(), fn_id).await,
+            lane.link.peer(fn_id).wire_issues().len()
+        ));
+        for row in held_rows(&lane, from).await {
+            rows.push(format!("    {row}"));
+        }
+    }
+    for row in &rows {
+        eprintln!("TRACE SHAPE {row}");
+    }
+}

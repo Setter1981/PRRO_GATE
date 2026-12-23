@@ -53,6 +53,14 @@ mod print_oracle;
 // The time axis (PRRO_GATE-91b): the model's own derivation of the 24 h / 36 h / 168 h limits.
 #[path = "invariant_fuzzer/time_model.rs"]
 mod time_model;
+// The LINK lane (PRRO_GATE-1v1, lane 1: a bad link and a PC that restarts — the link as a state of
+// the case, faults anywhere in a drain, kills at any wire call, six properties instead of a
+// predicted ledger) is its own test binary: `tests/invariant_fuzzer_link.rs` (`harness_link`,
+// `harness_link_multi_fn`).
+// The stop-reason oracle (bd PRRO_GATE-1v1): a stop needs a named cause (S1), nothing registered
+// twice or missing at the tax service (S2), the all-clear settle over the supervisor's real loops.
+#[path = "invariant_fuzzer/stop_oracle.rs"]
+mod stop_oracle;
 
 use slice3::S3Op;
 
@@ -6167,6 +6175,12 @@ async fn run_harness_s3(
         panic!("terminal ledger identities: {}", d.0);
     }
     terminal_print_check(&ctx).await;
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    stop_oracle::end_of_case(
+        &[(&ctx, stop_oracle::model_shift_open(model.shift_state))],
+        None,
+    )
+    .await;
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -6337,6 +6351,12 @@ async fn run_harness_multi_s3(
         }
         terminal_print_check(ctx).await;
     }
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    let regs: Vec<(&interp::FuzzCtx, bool)> = pairs
+        .iter()
+        .map(|(ctx, model)| (ctx, stop_oracle::model_shift_open(model.shift_state)))
+        .collect();
+    stop_oracle::end_of_case(&regs, None).await;
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
@@ -6378,10 +6398,12 @@ async fn s3_step(
         }
     }
     let before = TimeBefore::of(model, s3);
+    let watch = stop_oracle::watch_begin(ctx).await;
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
     }
+    stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
     class
 }
 
@@ -8638,6 +8660,8 @@ proptest! {
     /// corpus's ops decode as before).
     #[test]
     fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, false, false, lifted);
     }
 
@@ -8645,6 +8669,8 @@ proptest! {
     /// drain / manual-recon lane only exists offline (the teeth live here).
     #[test]
     fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_offline_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, true, false, lifted);
     }
 
@@ -8658,6 +8684,8 @@ proptest! {
         offline in any::<bool>(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_carry_seeded");
+        _case.input(format!("ops = {ops:?}, offline = {offline}, lifted = {lifted:?}"));
         drive_in_regime(&ops, offline, true, lifted);
     }
 }
@@ -8681,6 +8709,8 @@ proptest! {
         ops in strategy::multi_fn_op_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_multi_fn_online_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, false, lifted);
     }
 
@@ -8691,6 +8721,8 @@ proptest! {
         ops in strategy::multi_fn_op_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_multi_fn_mixed_seeded");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, true, lifted);
     }
 }
@@ -8817,6 +8849,8 @@ proptest! {
     /// `GoOffline` and `ZBy`.
     #[test]
     fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_slice3");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         drive_s3_in_regime(case.0, &case.1, lifted);
     }
 }
@@ -8838,6 +8872,8 @@ proptest! {
         ops in slice3::s3_multi_sequence(),
         lifted in strategy::lifted(),
     ) {
+        let _case = stop_oracle::case("harness_slice3_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
     }
 }
@@ -9859,6 +9895,201 @@ fn regression_offline_z_drain_carries_the_closing_drawer() {
         true,
         true,
     );
+}
+
+/// The night's find of 2026-12-23 (`harness_carry_seeded`, seed `cc a032d458…1772`), as printed:
+/// a sale whose answer was lost and a Z whose hold the held resolver settles by itself
+/// (`HeldResolve`), then a shift open the tax service gives no usable answer to. See
+/// [`carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on`] for what production does.
+fn night_find_1223_ops() -> Vec<Op> {
+    let settled = || Op::HeldResolve(DpsScript(vec![WireResponse::Ack]));
+    vec![
+        Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::Took)),
+        settled(),
+        Op::AdvanceClock(3594),
+        Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+        Op::AdvanceClock(833),
+        settled(),
+        Op::AdvanceClock(2168),
+        Op::OnlineShiftOpen(DpsScript(vec![WireResponse::Superseded])),
+    ]
+}
+
+/// The night's find of 2026-12-23, through the harness: the minimal case and the variant its first
+/// panics named (3 000 = a 15 000 sale less a 12 000 return; the open answered `-4`), and the same
+/// Z followed by an open that is accepted, whose X report and card cash-out read the drawer.
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_the_closing_drawer() {
+    drive_in_mode(&night_find_1223_ops(), false, true);
+}
+
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_a_sale_less_a_return() {
+    drive_in_mode(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::PaidReturn(op::ReturnShape::Cash),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            Op::OnlineShiftOpen(DpsScript(vec![WireResponse::UnknownStatus(-4)])),
+        ],
+        false,
+        true,
+    );
+}
+
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_into_an_accepted_shift() {
+    drive_in_mode(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+            Op::OnlineEpz(DpsScript::ack_path()),
+        ],
+        false,
+        true,
+    );
+}
+
+/// The offline twin: the first drain leaves the sale sent with no receipt, so the second one is a
+/// drain the model does not predict (`drain_backlog`: a document mid-wire) — and it is the one
+/// that delivers the offline Z and closes the shift (edge 13).
+#[test]
+fn regression_an_offline_z_closed_by_an_unpredicted_drain_carries_the_closing_drawer() {
+    drive_in_mode(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::send_ack_then_last_not_found()),
+            Op::Drain(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        true,
+        true,
+    );
+}
+
+/// The night's find of 2026-12-23 without the model: what PRODUCTION's ledger holds after the
+/// printed case, on a CARRY register and on a RESET one. The sale and the Z belong to the first
+/// shift, which the resolver's acceptance of the Z closed (`CLOSING → CLOSED`) storing its closing
+/// drawer; the open the tax service did not answer left its own shift `OPENING` with no cash
+/// document of its own, opened on that drawer (CARRY) or on 0 (RESET).
+#[tokio::test]
+async fn carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on() {
+    for (carry, opening) in [(true, 15_000), (false, 0)] {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        if carry {
+            ctx.set_cash_carry().await;
+        }
+        for op in night_find_1223_ops() {
+            let real = interp::run_op(&mut ctx, &op).await;
+            eprintln!("TRACE carry={carry} after {op:?} -> {real:?}");
+            for row in cash_rows_of(&ctx).await {
+                eprintln!("TRACE     {row}");
+            }
+        }
+        let audit: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT audit_id, entity_type, event_type, severity FROM audit_log ORDER BY audit_id",
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        for (id, entity, event, severity) in &audit {
+            eprintln!("TRACE carry={carry} audit {id}: {event} [{severity}] on {entity}");
+        }
+
+        let shifts: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT state, opening_cash_mode, cash_balance_kop FROM shifts \
+             WHERE fiscal_number = ? ORDER BY rowid",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(shifts.len(), 2, "{shifts:?}");
+        assert_eq!(
+            (shifts[0].0.as_str(), shifts[0].2),
+            ("CLOSED", 15_000),
+            "the accepted Z closed the first shift on its own cash: {shifts:?}"
+        );
+        let mode = if carry { "CARRY" } else { "RESET" };
+        assert_eq!(
+            shifts[1],
+            ("OPENING".to_string(), mode.to_string(), opening),
+            "the unanswered open's shift: {shifts:?}"
+        );
+
+        let docs: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT d.doc_type, d.state, \
+                    (SELECT COUNT(*) FROM shifts e WHERE e.fiscal_number = s.fiscal_number \
+                       AND e.rowid <= s.rowid) \
+             FROM fiscal_documents d JOIN shifts s ON s.shift_id = d.shift_id \
+             WHERE d.fiscal_number = ? ORDER BY d.lnd",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        let docs: Vec<(&str, &str, i64)> = docs
+            .iter()
+            .map(|(t, s, n)| (t.as_str(), s.as_str(), *n))
+            .collect();
+        assert_eq!(
+            docs,
+            [
+                ("SELL", "ACK", 1),
+                ("Z_REPORT", "ACK", 1),
+                ("SHIFT_OPEN", "SENDING", 2),
+            ],
+            "(kind, state, the shift's ordinal)"
+        );
+        assert_eq!(
+            prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            opening,
+            "the drawer production reads"
+        );
+        assert_eq!(
+            prro::services::cash_ledger::reconcile_opening_anchor(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            Some((opening, opening)),
+            "the opening re-derived from the journal is the stored one"
+        );
+        oracle::assert_clean(&ctx.pool).await;
+    }
+}
+
+/// The rows the drawer is derived from, one line each: the register, its shifts, its documents.
+async fn cash_rows_of(ctx: &interp::FuzzCtx) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'node: ' || n.mode || ', shift ' || n.shift_state || ', current shift #' || \
+                COALESCE((SELECT s.rowid FROM shifts s WHERE s.shift_id = n.current_shift_id), '-') \
+         FROM node_state n WHERE n.fiscal_number = ?1 \
+         UNION ALL \
+         SELECT 'shift #' || s.rowid || ': ' || s.state || ', opened ' || s.opening_cash_mode || \
+                ', cash_balance_kop ' || s.cash_balance_kop \
+         FROM shifts s WHERE s.fiscal_number = ?1 \
+         UNION ALL \
+         SELECT 'lnd ' || d.lnd || ': ' || d.doc_type || ' ' || d.state || ', shift #' || \
+                COALESCE((SELECT s.rowid FROM shifts s WHERE s.shift_id = d.shift_id), '-') || \
+                ', fiscal id ' || COALESCE(d.server_fiscal_no, '-') \
+         FROM fiscal_documents d WHERE d.fiscal_number = ?1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let drawer = prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+        .await
+        .unwrap();
+    rows.push(format!("cash_on_hand: {drawer}"));
+    rows
 }
 
 /// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `cc e90495b2…` in
@@ -12118,6 +12349,17 @@ async fn run_reality_in_regime(
         }
         terminal_print_check(&reg.ctx).await;
     }
+    // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
+    let ends: Vec<(&interp::FuzzCtx, bool)> = regs
+        .iter()
+        .map(|reg| {
+            (
+                &reg.ctx,
+                stop_oracle::model_shift_open(reg.model.shift_state),
+            )
+        })
+        .collect();
+    Box::pin(stop_oracle::end_of_case(&ends, Some(&book))).await;
     RealityRun {
         regs,
         refusals,
@@ -12158,6 +12400,11 @@ async fn reality_step(
         stale.is_empty(),
         "reality lane: refusals given outside any step: {stale:?}"
     );
+    // bd PRRO_GATE-1v1 — the reality lane's step is judged by its plan (S1a).
+    let watch = match &plan {
+        reality::Plan::Skip(_) => None,
+        _ => stop_oracle::watch_begin(&reg.ctx).await,
+    };
     let expected: Vec<String> = match &plan {
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
@@ -12231,6 +12478,30 @@ async fn reality_step(
         "reality lane on {label}: the simulated tax server refused (left), the model predicted \
          (right)"
     );
+    let judged = match &plan {
+        reality::Plan::Core { op, wire, .. } => stop_oracle::Step::Reality {
+            op: Some(op),
+            refused: matches!(wire, Some((_, _, Some(_)))),
+            drain: false,
+            drain_halt: false,
+            label: plan.label(),
+        },
+        reality::Plan::Drain { halt, .. } => stop_oracle::Step::Reality {
+            op: None,
+            refused: false,
+            drain: true,
+            drain_halt: halt.is_some(),
+            label: plan.label(),
+        },
+        _ => stop_oracle::Step::Reality {
+            op: None,
+            refused: false,
+            drain: false,
+            drain_halt: false,
+            label: plan.label(),
+        },
+    };
+    stop_oracle::watch_end(watch, &reg.ctx, judged).await;
     log.extend(got);
     plan.label()
 }
@@ -12385,6 +12656,8 @@ proptest! {
     /// offline sessions and their drains, from closed and open starts.
     #[test]
     fn harness_reality(case in reality::case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_reality");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
     }
 }

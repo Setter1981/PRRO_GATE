@@ -19,12 +19,14 @@ on:
     paths:
       - "rust/print-contract/**"
       - "rust/print-service/**"
+      - "windows/setup/print-service.toml"
       - "rust/Cargo.lock"
       - ".github/workflows/print-service.yml"
   pull_request:
     paths:
       - "rust/print-contract/**"
       - "rust/print-service/**"
+      - "windows/setup/print-service.toml"
       - "rust/Cargo.lock"
       - ".github/workflows/print-service.yml"
 

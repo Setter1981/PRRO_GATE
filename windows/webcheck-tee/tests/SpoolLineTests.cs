@@ -189,6 +189,17 @@ public class LineFormatTests
     }
 
     [Fact]
+    public void The_Windows_session_is_one_more_field_at_the_end_of_the_same_line()
+    {
+        string without = SpoolLine.Build(At, 4242, 7, "OpenShift", new[] { "<x/>" }, null, "true", null, 412);
+        string with = SpoolLine.Build(At, 4242, 7, "OpenShift", new[] { "<x/>" }, null, "true", null, 412, 3);
+
+        Assert.DoesNotContain("ts_session", without);
+        Assert.Equal(without.Substring(0, without.Length - 1) + ",\"ts_session\":3}", with);
+        Assert.Equal(1, Parse(with).GetProperty("v").GetInt32());
+    }
+
+    [Fact]
     public void A_call_that_threw_has_no_return_value_and_carries_the_error()
     {
         string line = SpoolLine.Build(At, 1, 1, "OpenShift", new[] { "<x/>" }, null, "System.Exception: boom \"quoted\"", 3);
