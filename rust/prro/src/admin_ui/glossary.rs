@@ -78,6 +78,11 @@ pub fn attention(code: &str) -> Option<&'static str> {
         }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
         "NODE_CRYPTO_DEGRADED" => "Не вдається підписувати документи — перевірте ключ касира.",
+        "DELIVERY_HELD_SELLING_OFFLINE" => {
+            "Зв'язку з ДПС немає посеред передачі офлайн-документів: каса продає офлайн, а один \
+             документ чекає, доки ДПС відповість. Щойно зв'язок повернеться, передача продовжиться \
+             сама; якщо ні — зверніться до підтримки."
+        }
         "SHIFT_REQUIRES_MANUAL_RECONCILIATION" => {
             "Зміна потребує ручного розбору: ДПС не прийняла частину офлайн-документів."
         }
@@ -93,7 +98,13 @@ pub fn attention(code: &str) -> Option<&'static str> {
         "NO_OFFLINE_CODES" => "Закінчилися офлайн-коди: без зв'язку з ДПС каса не зможе працювати.",
         "OFFLINE_MONTH_LIMIT_REACHED" => "Вичерпано місячний ліміт роботи офлайн (168 год).",
         "AUTO_REPLENISH_STOPPED" => {
-            "Автоматичний запит офлайн-кодів зупинено: остання спроба не отримала відповіді."
+            "Автоматичний запит офлайн-кодів зупинено: остання спроба перервалася або ДПС \
+             відповіла, що ланцюжок підписів розходиться. Запит відновиться сам, щойно ДПС \
+             прийме наступний документ каси."
+        }
+        "CODES_REQUEST_PENDING_CHECK" => {
+            "Відповідь ДПС на запит офлайн-кодів не надійшла — запит очікує перевірки: перед \
+             наступним запитом кодів служба запитає в ДПС її останній чек."
         }
         _ => return None,
     })
@@ -257,6 +268,20 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",
+        // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
+        // offline drain stopped at, the shifts return to their states before the stop.
+        "DELIVERY_RESUMED_AFTER_STOP" => {
+            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
+        }
+        "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
+        "ACCEPTED_RULING_NOT_CONFIRMED" => {
+            "рішення «прийнято» не записано: податкова не підтверджує номер документа"
+        }
+        "OPERATOR_DELIVERY_RETRY" => "офлайн-документ передано ще раз (рішення оператора)",
+        "DELIVERY_RETRY_ACCEPTED" => {
+            "податкова прийняла документ, переданий ще раз (або вже мала його)"
+        }
+        "DELIVERY_RETRY_REFUSED" => "документ ще раз не передано (відмова)",
         "OFFLINE_SESSION_OPENED" => "почалася робота офлайн",
         "OFFLINE_SESSION_DRAIN_STARTED" => "почалася передача офлайн-документів",
         "OFFLINE_SESSION_CLOSED" => "робота офлайн завершена",
@@ -452,6 +477,7 @@ mod tests {
             "NO_OFFLINE_CODES",
             "OFFLINE_MONTH_LIMIT_REACHED",
             "AUTO_REPLENISH_STOPPED",
+            "CODES_REQUEST_PENDING_CHECK",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }

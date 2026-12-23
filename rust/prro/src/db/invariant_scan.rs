@@ -267,6 +267,14 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // SENDING with no reservation; a `CALL_STARTED` (crash-mid-wire) reservation; a stale
     // generation / non-active pointer; a clean `Accepted` stalled pre-apply without STOP; an
     // arbitrary planted `PENDING_APPLY` not matching the active-generation witness.
+    // bd `PRRO_GATE-e69` step 3 — the same witness is clean ALSO under an interrupted drain
+    // (the register sells offline while the tax service cannot be asked), exactly as production
+    // makes that state (review round R5, written out here, not called from production): the node
+    // `OFFLINE`; a TRANSIENT hold (`routing_class = 'TransientRetry'`); the document
+    // offline-origin and a document of the register's live `OPEN` session; no shift of the
+    // register in manual reconciliation (the projection, any shift row); no NC-03 restored mark
+    // for the reservation; no verdict for a person over it (the resolver's `HELD_NEEDS_A_PERSON`
+    // mark, a resend's `HELD_RESEND_RESULT` with verdict `Refused`). Nothing else loosens.
     let sending: Vec<(String,)> = sqlx::query_as(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
          WHERE fd.state = 'SENDING' \
@@ -279,7 +287,32 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                AND r.apply_state = 'PENDING_APPLY' \
                AND r.reservation_id = ns.active_delivery_reservation_id \
                AND r.authorized_generation = ns.delivery_generation \
-               AND ns.mode IN ('STOP_MODE', 'BLOCKED') )",
+               AND (ns.mode IN ('STOP_MODE', 'BLOCKED') \
+                    OR (ns.mode = 'OFFLINE' \
+                        AND r.routing_class = 'TransientRetry' \
+                        AND fd.offline_fiscal_no IS NOT NULL \
+                        AND EXISTS (SELECT 1 FROM offline_sessions os \
+                                     WHERE os.offline_session_id = fd.offline_session_id \
+                                       AND os.fiscal_number = fd.fiscal_number \
+                                       AND os.state = 'OPEN') \
+                        AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                        AND NOT EXISTS (SELECT 1 FROM shifts sh \
+                                         WHERE sh.fiscal_number = fd.fiscal_number \
+                                           AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION') \
+                        AND NOT EXISTS (SELECT 1 FROM audit_log a \
+                             WHERE a.event_type = \
+                                   'BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED' \
+                               AND a.entity_id = r.fiscal_number \
+                               AND json_extract(a.event_payload_json, \
+                                                '$.restored_reservation_id') \
+                                   = lower(hex(r.reservation_id))) \
+                        AND NOT EXISTS (SELECT 1 FROM audit_log a \
+                             WHERE a.entity_type = 'delivery_reservation' \
+                               AND a.entity_id = lower(hex(r.reservation_id)) \
+                               AND (a.event_type = 'HELD_NEEDS_A_PERSON' \
+                                    OR (a.event_type = 'HELD_RESEND_RESULT' \
+                                        AND json_extract(a.event_payload_json, '$.verdict') \
+                                            = 'Refused'))))) )",
     )
     .fetch_all(pool)
     .await?;

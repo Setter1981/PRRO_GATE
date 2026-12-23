@@ -204,7 +204,19 @@ pub enum ReplenishLeaf {
     /// ONLY in where the peer's tip ends up. The consequence is a real-world trap — every later
     /// document chains onto a tip DPS has moved past, earning `-12` until an operator reseeds to the
     /// value DPS itself named.
+    ///
+    /// **Since 2026-12-21 the same call ASKS** (`offline_code_replenish::clear_ambiguity`): the
+    /// simulated tax service answers that `lastChk` from its own ledger, its latest check is the
+    /// request, and production advances the seed to the request's hash with its witness — a
+    /// granted request without codes. The trap above is now [`ReplenishLeaf::AmbiguousUnasked`]'s.
     Ambiguous,
+    /// The answer is lost after DPS processed the request AND the `lastChk` that follows it gets no
+    /// answer either. **Appended LAST** (corpus-index preservation).
+    ///
+    /// The former `Ambiguous` prediction, unchanged: nothing on our side, the peer re-based. And
+    /// the register now holds an OUTSTANDING ambiguity: a later `Replenish(_)` settles it first (the
+    /// tax service is asked again, and this time answers) and only then plays its own leaf.
+    AmbiguousUnasked,
 }
 
 /// Operation alphabet (spec §5).  Wire-hitting ops carry a [`DpsScript`]; there

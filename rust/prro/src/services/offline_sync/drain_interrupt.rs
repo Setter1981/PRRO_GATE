@@ -1,0 +1,447 @@
+//! The interrupted drain (bd `PRRO_GATE-e69`, step 3): while the tax service cannot be asked, a
+//! register whose offline backlog was being delivered goes back to selling offline.
+//!
+//! **The principle.** The register sells offline while the tax service cannot be asked; once it
+//! answers, today's rules apply unchanged (heal, or stay stopped for a person).
+//!
+//! The link drops in the middle of the drain. Before this module nothing returned the register to
+//! `OFFLINE` — there was no `GOING_ONLINE → OFFLINE` and no `DRAINING → OPEN`: a replay whose
+//! `lastChk` could not be asked left every sale refused (`NODE_GOING_ONLINE`), a send with no
+//! answer left the register in `STOP_MODE` over its hold until the tax service answered again.
+//! Yet the outage simply goes on, and offline is what an outage is for. Live facts (the test
+//! server, experiments E4 and E19b): an offline session whose delivery broke off goes on — after
+//! minutes and after 9.8 hours — from the same place, and documents CREATED AFTER the delivery
+//! began are accepted into it.
+//!
+//! ## The two moves
+//!
+//! [`interrupt`] — ONE write transaction: the node `GOING_ONLINE | STOP_MODE → OFFLINE` (a CAS on
+//! the mode read), the session `DRAINING → OPEN` when it is `DRAINING` (an edge of
+//! `offline_sessions::allowed_transition`), one Warning [`INTERRUPTED_EVENT`] row (the cause, the
+//! mode it came from, the session's state, the held document if any). Its conditions, checked in
+//! that transaction in this order; a failed one changes nothing and returns its name
+//! ([`NotInterrupted::code`]):
+//!
+//! * I1 `NO_LIVE_SESSION` — the register has a live offline session (`OPEN` or `DRAINING`);
+//! * I2 `SESSION_END_MINTED` — the session's END does not exist: no row carries the END's
+//!   per-session request id (`backlog_drain::session_end_request_id`), in ANY state. An END minted
+//!   and not issued is still the session's END (the drain's END step adopts it, the crash-recovery
+//!   finalize runs that step first — bd `PRRO_GATE-y84`, #608 — and never mints a second), and a
+//!   terminal one can never be replaced (the request id is unique): after any END row nothing may
+//!   follow it in the session;
+//! * I3 `MANUAL_RECONCILIATION` — no shift of the register is in manual reconciliation
+//!   (`delivery_resume::manual_reconciliation(..).none()`, the one definition);
+//! * I4 `RESERVATION_NOT_A_DRAIN_HOLD` / `RESTORED_HOLD` — an unresolved reservation of the
+//!   register (the S7-2 fence predicate), if there is one, is the resting transient hold of a
+//!   drain (`held_resolution::is_drain_hold`, whose live session is `OPEN` or `DRAINING`: an
+//!   offline document rests `SENDING` under an `OPEN` session only after an interrupt) and not
+//!   one boot restored around a lost `node_state` row (NC-03);
+//! * I6 `HOLD_NEEDS_A_PERSON` (review round R1) — the tax service has never answered about THIS
+//!   hold with a verdict for a person: a foreign tip or an unreadable answer (the resolver's
+//!   `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its bytes (the resend's
+//!   `HELD_RESEND_RESULT` row, verdict `Refused`) — `held_resolution::hold_needs_a_person`.
+//!   Such an answer is final for the hold: the register stays stopped for a person. "The
+//!   attempts are spent" is not such a verdict (nothing was refused);
+//! * I5 `MODE` — the node is `GOING_ONLINE`, or `STOP_MODE` WITH such a hold (a stop without one
+//!   has another cause — 50 holds, a sent document the tax service does not know, boot — and is
+//!   not touched).
+//!
+//! [`restore_stop`] — the node `OFFLINE → STOP_MODE` when a drain hold rests under an interrupted
+//! drain ([`hold_rests_offline`]); one Info [`INTERRUPT_ENDED_EVENT`] row. The session stays
+//! `OPEN`: the existing completion moves `STOP_MODE → GOING_ONLINE` (a live session exists) and
+//! the drain's own `OPEN → DRAINING` follows.
+//!
+//! ## Who calls them
+//!
+//! The decision to interrupt is a decision about the register's MODE, and it belongs to the
+//! supervisor's loops (as `OFFLINE → GOING_ONLINE` belongs to its return-online probe tick) — not
+//! to the drain function or the resolver's core, which only REPORT what they met:
+//!
+//! * the supervisor's scheduled drain tick (`runtime::supervisor`), when the drain reports its
+//!   tick held because the `lastChk` of a `SENT` / `KVT1` head could not be asked
+//!   (`DrainSummary::held_because_lastchk_not_asked`; a transport-level no-answer, NOT an answer
+//!   that does not show the document yet) — cause [`Cause::LastChkUnreachable`], under the App
+//!   reconcile mutex AND the register's write lease, in that order (`App::interrupt_drain`). The
+//!   drain's back-off is NOT cleared: the supervisor's return-online probe tick leaves a register
+//!   alone while its scheduled drain is not due (review round R3), so a half-open link cycles at
+//!   the drain back-off's pace and the register sells offline between the cycles;
+//! * the supervisor's held-probe tick, when the resolver's pass reports that the `lastChk` of a
+//!   resting hold could not be asked (`HeldResolution::last_chk_not_asked`) — cause
+//!   [`Cause::HeldLastChkUnreachable`], under the register's write lease.
+//!
+//! Every caller of [`interrupt`] holds the register's write lease (review round R2): the
+//! offline gates of a sale (the close's code reserve, the 36-hour limit) run before its
+//! acquire, under the lease, and rely on nothing moving the register INTO `OFFLINE` meanwhile.
+//!
+//! An operator's own drain and `prro admin check-held` do not interrupt: a person is there.
+//! [`restore_stop`] is called where the classic stop is needed: by the resolver's pass when
+//! `lastChk` was answered (before slice E2's logic, unchanged after it), by the operator's
+//! «Передати ще раз» and rulings before they run (`operator_actions`), and by boot before its
+//! per-register loop (boot only ever sees the classic stop) — after it has settled, while the
+//! register is still `OFFLINE`, the documents not issued yet of a sale the process died in the
+//! middle of (`boot_phase::settle_unissued_before_stop`, review round R6). A sale cannot
+//! interleave badly: every interrupt runs under the register's write lease (which every sale
+//! holds from its first gate to its last write), and each move is one `BEGIN IMMEDIATE` with a
+//! CAS on the mode it read; boot's `restore_stop` moves towards `STOP_MODE`, which a sale's
+//! acquire refuses in its own transaction.
+//!
+//! While a hold rests under the interrupt, the register issues offline: the three fence checks of
+//! offline issuance (and the session BEGIN's own "issued?" check) let through exactly the case of
+//! [`hold_rests_offline`] ([`offline_issuance_fenced_tx`], one predicate). Nothing but the
+//! completion takes such a register to `GOING_ONLINE`: the return-online probe skips it and the
+//! operator's `go-online` refuses it.
+//!
+//! Invariant #1: pure SQL — no network, no crypto anywhere here.
+
+use sqlx::{SqliteConnection, SqlitePool};
+
+use crate::db::models::enums::{NodeMode, OfflineSessionState, Severity};
+use crate::db::models::ids::OfflineSessionId;
+use crate::db::repositories::delivery_reservation::{
+    self, ReservationId, HELD_TRANSIENT_HOLD_FROM_WHERE,
+};
+use crate::db::repositories::fiscal_documents::TransitionOutcome;
+use crate::db::repositories::{audit_log, offline_sessions};
+use crate::db::tx::{with_immediate, WriteTxConn};
+use crate::db::types::{DbOfflineSessionId, DbOfflineSessionState};
+use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::reconciliation::delivery_resume::manual_reconciliation;
+use crate::services::reconciliation::held_resolution::{
+    hold_needs_a_person, is_drain_hold, NC03_RESTORED_EVENT,
+};
+use crate::services::write_path::types::hex_encode_lower as hex_lower;
+
+/// The Warning row of an interrupt (entity `node_state`, the register).
+pub const INTERRUPTED_EVENT: &str = "OFFLINE_DRAIN_INTERRUPTED";
+/// The Info row of [`restore_stop`] (entity `node_state`, the register).
+pub const INTERRUPT_ENDED_EVENT: &str = "OFFLINE_DRAIN_INTERRUPT_ENDED";
+
+/// Why the drain is interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The drain's `lastChk` of a `SENT` / `KVT1` head could not be asked.
+    LastChkUnreachable,
+    /// The resolver's `lastChk` over a resting drain hold could not be asked.
+    HeldLastChkUnreachable,
+}
+
+impl Cause {
+    /// The row's `cause`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LastChkUnreachable => "lastchk_unreachable",
+            Self::HeldLastChkUnreachable => "held_lastchk_unreachable",
+        }
+    }
+}
+
+/// Why the drain was NOT interrupted — the condition that failed (nothing was changed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotInterrupted {
+    /// I1 — the register has no `OPEN` / `DRAINING` offline session.
+    NoLiveSession,
+    /// I2 — the session's END was minted.
+    SessionEndMinted,
+    /// I3 — a shift of the register is in manual reconciliation.
+    ManualReconciliation,
+    /// I4 — an unresolved reservation of the register is not the resting hold of a drain.
+    ReservationNotADrainHold,
+    /// I4 — the hold is one boot restored around a lost `node_state` row (NC-03).
+    RestoredHold,
+    /// I6 — the tax service has answered about this hold with a verdict for a person.
+    HoldNeedsAPerson,
+    /// I5 — the node's mode allows no interrupt.
+    Mode { mode: String },
+}
+
+impl NotInterrupted {
+    /// The condition's stable name.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoLiveSession => "NO_LIVE_SESSION",
+            Self::SessionEndMinted => "SESSION_END_MINTED",
+            Self::ManualReconciliation => "MANUAL_RECONCILIATION",
+            Self::ReservationNotADrainHold => "RESERVATION_NOT_A_DRAIN_HOLD",
+            Self::RestoredHold => "RESTORED_HOLD",
+            Self::HoldNeedsAPerson => "HOLD_NEEDS_A_PERSON",
+            Self::Mode { .. } => "MODE",
+        }
+    }
+}
+
+/// An interrupt that was carried out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interrupted {
+    /// The mode the node came from.
+    pub mode_from: NodeMode,
+    /// The session's state before (`OPEN` stays `OPEN`, `DRAINING` became `OPEN`).
+    pub session_from: OfflineSessionState,
+    pub offline_session_id: OfflineSessionId,
+}
+
+/// The resting drain hold of `fiscal_number`, on the caller's connection: the reservation of the
+/// resting TRANSIENT hold (`HELD_TRANSIENT_HOLD_FROM_WHERE`) when it is a drain hold
+/// (`held_resolution::is_drain_hold`), with its document's id. `None` for anything else.
+async fn resting_drain_hold(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(ReservationId, Vec<u8>)>> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(&format!(
+        "SELECT dr.reservation_id, fd.document_id {HELD_TRANSIENT_HOLD_FROM_WHERE} \
+         AND dr.fiscal_number = ? LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((reservation, document)) = row else {
+        return Ok(None);
+    };
+    let Ok(reservation_id) = ReservationId::try_from(reservation.as_slice()) else {
+        return Ok(None);
+    };
+    if !is_drain_hold(conn, reservation_id).await? {
+        return Ok(None);
+    }
+    Ok(Some((reservation_id, document)))
+}
+
+/// The node's mode, on the caller's connection (`None` without a `node_state` row).
+async fn node_mode(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(fiscal_number)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// THE state of an interrupted drain over a hold — the one predicate read by [`restore_stop`],
+/// by the fence exemption ([`offline_issuance_fenced_tx`]), by the session BEGIN's check and by
+/// the status page: the node is `OFFLINE` and the register's unresolved reservation is a resting
+/// drain hold. Returns that hold (its reservation and its document's id). Reads only.
+pub(crate) async fn hold_rests_offline(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(ReservationId, Vec<u8>)>> {
+    if node_mode(conn, fiscal_number).await?.as_deref() != Some(NodeMode::Offline.as_str()) {
+        return Ok(None);
+    }
+    resting_drain_hold(conn, fiscal_number).await
+}
+
+/// The offline-issuance fence (CS-3 S7-2) with its ONE exemption, inside the caller's
+/// `BEGIN IMMEDIATE`: `true` (refuse) when the register has an unresolved delivery reservation —
+/// unless it is a drain hold resting under an interrupted drain ([`hold_rests_offline`]). Read by
+/// the three fence checks of offline issuance (`inline::ensure_offline_session_begin`,
+/// `stage_sign::resolve_offline_dps_code`, `stage_offline_ack`); every other fence refusal is
+/// unchanged. A document issued then chains after the last issued one, as always: the chain seed
+/// is not touched by a hold.
+pub(crate) async fn offline_issuance_fenced_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    if !delivery_reservation::fn_fence_active_tx(tx, fiscal_number).await? {
+        return Ok(false);
+    }
+    Ok(hold_rests_offline(tx, fiscal_number).await?.is_none())
+}
+
+/// THE interrupt (module docs): I1–I5 in one write transaction, then the moves and the row.
+/// `Ok(Err(..))`: the condition that failed, nothing changed. The caller holds the lock of its
+/// loop (`App::interrupt_drain`).
+pub async fn interrupt(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    cause: Cause,
+) -> anyhow::Result<Result<Interrupted, NotInterrupted>> {
+    let fn_owned = fiscal_number.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let fiscal_number = fn_owned.as_str();
+            // I1 — a live session (`ux_offline_active` allows one).
+            let live: Option<(DbOfflineSessionId, DbOfflineSessionState)> = sqlx::query_as(
+                "SELECT offline_session_id, state FROM offline_sessions \
+                 WHERE fiscal_number = ? AND state IN ('OPEN', 'DRAINING') LIMIT 1",
+            )
+            .bind(fiscal_number)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((session, session_state)) = live else {
+                return Ok(Err(NotInterrupted::NoLiveSession));
+            };
+            let (session_id, session_from) = (session.0, session_state.0);
+            // I2 — no END row of the session, in any state.
+            let end_request_id = session_end_request_id(fiscal_number, session_id);
+            let end_minted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM fiscal_documents WHERE request_id = ?)",
+            )
+            .bind(end_request_id.as_bytes().as_slice())
+            .fetch_one(&mut **tx)
+            .await?;
+            if end_minted {
+                return Ok(Err(NotInterrupted::SessionEndMinted));
+            }
+            // I3 — no shift in manual reconciliation.
+            if !manual_reconciliation(tx, fiscal_number).await?.none() {
+                return Ok(Err(NotInterrupted::ManualReconciliation));
+            }
+            // I4 — an unresolved reservation is the resting hold of a drain, not a restored one.
+            let hold = if delivery_reservation::fn_fence_active_tx(tx, fiscal_number).await? {
+                let Some((reservation_id, document)) =
+                    resting_drain_hold(tx, fiscal_number).await?
+                else {
+                    return Ok(Err(NotInterrupted::ReservationNotADrainHold));
+                };
+                let restored: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? \
+                       AND entity_id = ? \
+                       AND json_extract(event_payload_json, '$.restored_reservation_id') = ?)",
+                )
+                .bind(NC03_RESTORED_EVENT)
+                .bind(fiscal_number)
+                .bind(hex_lower(&reservation_id))
+                .fetch_one(&mut **tx)
+                .await?;
+                if restored {
+                    return Ok(Err(NotInterrupted::RestoredHold));
+                }
+                // I6 — the tax service has not answered about this hold with a verdict for a
+                // person (review round R1): such an answer is final for the hold.
+                if hold_needs_a_person(tx, reservation_id).await? {
+                    return Ok(Err(NotInterrupted::HoldNeedsAPerson));
+                }
+                Some((reservation_id, document))
+            } else {
+                None
+            };
+            // I5 — the mode: GOING_ONLINE, or STOP_MODE over such a hold.
+            let mode = node_mode(tx, fiscal_number)
+                .await?
+                .unwrap_or_else(|| "<no node_state row>".to_string());
+            let mode_from = match mode.as_str() {
+                "GOING_ONLINE" => NodeMode::GoingOnline,
+                "STOP_MODE" if hold.is_some() => NodeMode::StopMode,
+                _ => return Ok(Err(NotInterrupted::Mode { mode })),
+            };
+
+            // The moves: the node (a CAS on the mode read), the session when DRAINING.
+            let moved = sqlx::query(
+                "UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ? AND mode = ?",
+            )
+            .bind(fiscal_number)
+            .bind(mode_from.as_str())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            anyhow::ensure!(
+                moved == 1,
+                "drain interrupt: the mode CAS {} -> OFFLINE moved {moved} rows",
+                mode_from.as_str()
+            );
+            if session_from == OfflineSessionState::Draining {
+                let outcome = offline_sessions::transition_state(
+                    tx,
+                    session_id,
+                    OfflineSessionState::Draining,
+                    OfflineSessionState::Open,
+                    None,
+                )
+                .await?;
+                anyhow::ensure!(
+                    outcome == TransitionOutcome::Applied,
+                    "drain interrupt: the session CAS DRAINING -> OPEN produced {outcome:?}"
+                );
+            }
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "cause": cause.as_str(),
+                "mode_from": mode_from.as_str(),
+                "mode_to": NodeMode::Offline.as_str(),
+                "offline_session_id": hex_lower(session_id.as_bytes()),
+                "session_from": session_from.as_str(),
+                "held_reservation_id": hold.as_ref().map(|(r, _)| hex_lower(r)),
+                "held_document_id": hold.as_ref().map(|(_, d)| hex_lower(d)),
+            });
+            audit_log::append_tx(
+                tx,
+                "node_state",
+                fiscal_number,
+                INTERRUPTED_EVENT,
+                Severity::Warning,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(Ok(Interrupted {
+                mode_from,
+                session_from,
+                offline_session_id: session_id,
+            }))
+        })
+    })
+    .await
+}
+
+/// THE restore (module docs): the node `OFFLINE → STOP_MODE` when a drain hold rests under an
+/// interrupted drain ([`hold_rests_offline`]), one Info [`INTERRUPT_ENDED_EVENT`] row naming
+/// `by` (who needed the classic stop: the resolver, the operator, boot), in one write
+/// transaction. `false`: nothing to restore, nothing written. The session stays as it is.
+pub async fn restore_stop(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    by: &'static str,
+) -> anyhow::Result<bool> {
+    let fn_owned = fiscal_number.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let fiscal_number = fn_owned.as_str();
+            let Some((reservation_id, document)) = hold_rests_offline(tx, fiscal_number).await?
+            else {
+                return Ok::<bool, anyhow::Error>(false);
+            };
+            let moved = sqlx::query(
+                "UPDATE node_state SET mode = 'STOP_MODE' \
+                 WHERE fiscal_number = ? AND mode = 'OFFLINE'",
+            )
+            .bind(fiscal_number)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            anyhow::ensure!(
+                moved == 1,
+                "restore stop: the mode CAS OFFLINE -> STOP_MODE moved {moved} rows"
+            );
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "by": by,
+                "mode_from": NodeMode::Offline.as_str(),
+                "mode_to": NodeMode::StopMode.as_str(),
+                "held_reservation_id": hex_lower(&reservation_id),
+                "held_document_id": hex_lower(&document),
+            });
+            audit_log::append_tx(
+                tx,
+                "node_state",
+                fiscal_number,
+                INTERRUPT_ENDED_EVENT,
+                Severity::Info,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// [`hold_rests_offline`] on a pool connection, for readers outside a transaction (the status
+/// page's `attention`, the return-online probe's skip and the drain's prerequisite read the fence
+/// itself).
+pub async fn hold_rests_offline_now(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    Ok(hold_rests_offline(&mut conn, fiscal_number)
+        .await?
+        .is_some())
+}

@@ -206,6 +206,9 @@ struct Inner {
     /// ONE instance.  Distinct from `reconcile_mutex` (App-wide drain/reconcile
     /// gate) — see [`crate::runtime::fn_gate::FnWriteGate`].
     fn_write_gate: crate::runtime::fn_gate::FnWriteGate,
+    /// The registers whose lost code-request answer is worth asking about before the next online
+    /// document ([`App::unsettled_codes`]).
+    unsettled_codes: crate::runtime::fn_gate::UnsettledCodesMarks,
     /// The write paths running detached from the request that started them
     /// ([`App::write_path_tasks`]).
     write_path_tasks: tokio_util::task::TaskTracker,
@@ -413,6 +416,7 @@ impl App {
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
+                unsettled_codes: Default::default(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
                 updates: std::sync::OnceLock::new(),
                 listener_fronts: std::sync::OnceLock::new(),
@@ -473,6 +477,14 @@ impl App {
     /// contracts.
     pub async fn acquire_fn_gate(&self, fiscal_number: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.fn_write_gate.acquire(fiscal_number).await
+    }
+
+    /// The in-memory marks of the registers whose lost code-request answer is worth asking the tax
+    /// service about before the next online document (a hint; the ledger is the truth — see
+    /// [`UnsettledCodesMarks`](crate::runtime::fn_gate::UnsettledCodesMarks)). Set by the request
+    /// that lost its answer and by the start; read by the write path.
+    pub fn unsettled_codes(&self) -> &crate::runtime::fn_gate::UnsettledCodesMarks {
+        &self.inner.unsettled_codes
     }
 
     /// Per-FN decision tree (W0-3 §4.3, 6 branches).
@@ -683,6 +695,53 @@ impl App {
                 dropped = res_pass.dropped,
                 "boot-first reservation pass resolved crashed/pending delivery reservations"
             );
+        }
+
+        // bd `PRRO_GATE-e69` step 3 — a register that was selling offline over a resting drain
+        // hold (an interrupted drain) gets the classic stop back BEFORE the per-register loop,
+        // so boot only ever sees the stop it preserves (branch f): no `Sending → ErrorRetryable`
+        // over the hold, no stuck-document alarm. Boot cannot know whether the tax service can
+        // be asked; the resolver's first pass that cannot ask interrupts the drain again. No wire
+        // I/O, short transactions, under the recon mutex. Review round R6 — the ORDER: first its
+        // documents not issued yet (a sale the process died in the middle of) are settled as for
+        // any offline register, while it is still `OFFLINE` (`settle_unissued_before_stop`); the
+        // stop after.
+        for fn_cfg in &fns {
+            let held_offline =
+                crate::services::offline_sync::drain_interrupt::hold_rests_offline_now(
+                    pool,
+                    &fn_cfg.fiscal_number,
+                )
+                .await
+                .map_err(BootError::Database)?;
+            if held_offline {
+                let view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
+                boot_phase::settle_unissued_before_stop(
+                    &_recon_guard,
+                    pool,
+                    &fn_cfg.fiscal_number,
+                    view.as_ref(),
+                    &mut summary,
+                )
+                .await
+                .map_err(|e| match e.downcast::<sqlx::Error>() {
+                    Ok(sqlx_err) => BootError::Database(sqlx_err),
+                    Err(other) => BootError::ReconciliationFailed {
+                        fiscal_number: fn_cfg.fiscal_number.clone(),
+                        source: other,
+                    },
+                })?;
+            }
+            crate::services::offline_sync::drain_interrupt::restore_stop(
+                pool,
+                &fn_cfg.fiscal_number,
+                "boot",
+            )
+            .await
+            .map_err(|source| BootError::ReconciliationFailed {
+                fiscal_number: fn_cfg.fiscal_number.clone(),
+                source,
+            })?;
         }
 
         for fn_cfg in &fns {
@@ -896,6 +955,15 @@ impl App {
                 }
             }
         }
+        // A lost code-request answer the start did not settle (its guard's question unanswered,
+        // skipped, or shown the old tip inside the gap) is worth asking about before the next
+        // online document: the mark lives in memory, so the start takes it from the ledger.
+        crate::services::offline_sync::offline_code_replenish::mark_from_the_ledger(
+            pool,
+            self.unsettled_codes(),
+            &fn_cfg.fiscal_number,
+        )
+        .await;
         Ok(())
     }
 
@@ -1177,6 +1245,70 @@ impl App {
         .await
     }
 
+    /// bd `PRRO_GATE-e69` step 3 — the supervisor's interrupt of a drain
+    /// (`offline_sync::drain_interrupt::interrupt`), ALWAYS under the register's write lease
+    /// (review round R2: a sale's offline gates run before its acquire, under the lease, and rely
+    /// on nothing moving the register INTO `OFFLINE` meanwhile). For the drain's report also
+    /// under the App reconcile mutex the drain runs under, taken FIRST — the one order: no path
+    /// takes the reconcile mutex while holding a register's lease (the mutex is taken only by the
+    /// boot reconciliation, `bring_up_fn` (before the reload takes any lease), the drain entries
+    /// and here). No wire call.
+    pub async fn interrupt_drain(
+        &self,
+        fiscal_number: &str,
+        cause: crate::services::offline_sync::drain_interrupt::Cause,
+    ) -> anyhow::Result<
+        Result<
+            crate::services::offline_sync::drain_interrupt::Interrupted,
+            crate::services::offline_sync::drain_interrupt::NotInterrupted,
+        >,
+    > {
+        use crate::services::offline_sync::drain_interrupt::{self, Cause};
+        match cause {
+            Cause::LastChkUnreachable => {
+                let _recon = self.inner.reconcile_mutex.lock().await;
+                let _gate = self.acquire_fn_gate(fiscal_number).await;
+                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
+            }
+            Cause::HeldLastChkUnreachable => {
+                let _gate = self.acquire_fn_gate(fiscal_number).await;
+                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
+            }
+        }
+    }
+
+    /// Integration tests: `elapsed` passes for `fiscal_number`'s drain back-off — its next
+    /// eligible moment moves `elapsed` earlier (the held count is kept), as if that much time had
+    /// gone by. Nothing else of the App is touched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn advance_drain_backoff_for_testing(
+        &self,
+        fiscal_number: &str,
+        elapsed: std::time::Duration,
+    ) {
+        let mut map = self.inner.backoff_state.lock().await;
+        if let Some(state) = map.get_mut(fiscal_number) {
+            if let Some(earlier) = state.next_eligible.checked_sub(elapsed) {
+                state.next_eligible = earlier;
+            }
+        }
+    }
+
+    /// bd `PRRO_GATE-e69` step 3, review round R3 — is `fiscal_number`'s scheduled drain due
+    /// (no back-off window open: [`Self::drain_offline_backlog_scheduled`] would run it now)? The
+    /// supervisor's return-online probe tick leaves a register alone while it is not: leaving
+    /// `OFFLINE` (where it sells) for `GOING_ONLINE` (where it does not) is of no use before the
+    /// drain may run. One read of the back-off state; nothing written.
+    pub async fn drain_due(&self, fiscal_number: &str) -> bool {
+        let map = self.inner.backoff_state.lock().await;
+        crate::services::offline_sync::backoff::check_eligibility(
+            &map,
+            fiscal_number,
+            std::time::Instant::now(),
+        )
+        .is_none()
+    }
+
     /// T3 (RULING 3.4) — the UNCONDITIONAL shift-limit auto-Z for one FN.
     ///
     /// Reads the 24h shift budget against the injected `clock` (the SAME seam the
@@ -1211,6 +1343,7 @@ impl App {
             &gate,
             fiscal_number,
             clock,
+            self.unsettled_codes(),
         )
         .await
     }

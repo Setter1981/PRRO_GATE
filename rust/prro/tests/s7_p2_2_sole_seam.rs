@@ -285,11 +285,15 @@ fn production_send_chk_has_zero_call_sites_no_wire_bypass() {
 //
 // The held resolver may send a held document's SAME stored bytes again. That second wire path is
 // pinned the same way: the resend door `submit::resubmit_held` has EXACTLY ONE production caller,
-// inside `stage_send.rs` (`stage_send::resend_held`), and `resend_held` has EXACTLY ONE production
-// caller, inside `held_resolution.rs` (the resolver's arm, entered only when `lastChk` shows the
-// predecessor). The `send_chk_observed` pin above stays as it is: both doors share the one call site.
+// inside `stage_send.rs` (`stage_send::resend_held`), and `resend_held` has EXACTLY TWO production
+// callers, each with its own authority, each entered only when `lastChk` shows the predecessor:
+// the resolver's arm in `held_resolution.rs` (an online document, by itself) and, since bd
+// `PRRO_GATE-frt` part 3, the operator's «Передати ще раз» in `delivery_retry.rs` (an offline
+// document the drain holds; a person's decision). The `send_chk_observed` pin above stays as it
+// is: both doors share the one call site.
 
 const HELD_RESOLUTION_RS: &str = "src/services/reconciliation/held_resolution.rs";
+const DELIVERY_RETRY_RS: &str = "src/services/reconciliation/delivery_retry.rs";
 
 /// Test-only code: `#[cfg(test)]`, or the crate's `*_for_testing` seam gate
 /// `#[cfg(any(test, feature = "test-support"))]` (never compiled into a production build).
@@ -405,14 +409,16 @@ fn production_resend_door_and_resend_held_each_have_exactly_one_caller() {
     assert_eq!(door[0].file, STAGE_SEND_RS, "{door:#?}");
 
     let resend = production_callers_of("resend_held");
+    let mut files: Vec<&str> = resend.iter().map(|site| site.file.as_str()).collect();
+    files.sort_unstable();
     assert_eq!(
-        resend.len(),
-        1,
-        "E1a: `stage_send::resend_held` must have EXACTLY ONE production caller (the held \
-         resolver's arm). Found {}: {resend:#?}",
+        files,
+        vec![DELIVERY_RETRY_RS, HELD_RESOLUTION_RS],
+        "`stage_send::resend_held` must have EXACTLY TWO production callers — the held \
+         resolver's arm and the operator's «Передати ще раз», one call each. Found {}: \
+         {resend:#?}",
         resend.len()
     );
-    assert_eq!(resend[0].file, HELD_RESOLUTION_RS, "{resend:#?}");
 
     let permit = production_callers_of("authorize_resend");
     assert_eq!(

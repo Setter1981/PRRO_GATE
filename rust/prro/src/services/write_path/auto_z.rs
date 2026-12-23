@@ -134,6 +134,8 @@ fn is_auto_z_closable(state: ShiftState) -> bool {
 
 /// Run the unconditional shift-limit auto-Z for one FN (see module docs).
 /// Caller holds the FN write-lease (`_gate`) for the whole scope (INV-2).
+/// `unsettled_codes`: the App's marks — an automatic Z issued online settles a lost code-request
+/// answer first, as any online document does (`TimeBudgetGate::unsettled_codes`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_auto_z_if_over_limit(
     pool: &SqlitePool,
@@ -144,6 +146,7 @@ pub async fn run_auto_z_if_over_limit(
     _gate: &OwnedMutexGuard<()>,
     fiscal_number: &str,
     clock: &dyn Clock,
+    unsettled_codes: &crate::runtime::fn_gate::UnsettledCodesMarks,
 ) -> anyhow::Result<AutoZOutcome> {
     // (1) Is there an open, closable shift?
     let ns = match node_state::get(pool, fiscal_number).await? {
@@ -348,7 +351,8 @@ pub async fn run_auto_z_if_over_limit(
             session_36h: false,
             month_168h: false,
         },
-    );
+    )
+    .with_unsettled_codes(unsettled_codes);
 
     match inline::run(
         pool,

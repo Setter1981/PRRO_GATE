@@ -281,6 +281,15 @@ pub async fn recheck_as(
     let outcome = last_chk_probe::probe(dps, fn_sign, &expected).await;
     let verdict = match outcome {
         returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
+            // 2026-12-21 — a block left by an outstanding lost code-request answer: settled with
+            // THIS answer first, as the start's guard does.
+            crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+                pool,
+                fiscal_number,
+                &returned,
+                crate::services::offline_sync::offline_code_replenish::TRIGGER_TIP_RECHECK,
+            )
+            .await;
             tip_consistency(pool, fiscal_number, &returned).await?
         }
         // The tax service has no check at all: not our tip.

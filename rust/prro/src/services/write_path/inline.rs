@@ -1488,6 +1488,30 @@ async fn run_staged(
     )
     .await?;
 
+    // A code request (T=112) whose answer was lost is a link of the tax service's chain it may
+    // have taken while our seed stayed behind: settle it BEFORE this document is signed on that
+    // seed (`stage_sign` reads it into `previous_hash`).  HERE because the register's mode is
+    // final now — the automatic offline entry, the one thing in this lane that changes it, ran
+    // first — while nothing of the document exists yet: no row, no local number, no reservation.
+    // For a register trading ONLINE and MARKED only (an unmarked one costs a set lookup); an
+    // offline document is not the subject.  Under the caller's per-FN lease, the question outside
+    // every write tx (INV-1).  Never refuses: whatever it finds, the document goes on as before.
+    // Boxed so that this future does not grow by the question's (the stack note in `run`).
+    if let Some(marks) = budget_gate.unsettled_codes {
+        if marks.is_set(&row.fiscal_number) {
+            Box::pin(
+                crate::services::offline_sync::offline_code_replenish::settle_before_document(
+                    pool,
+                    dps,
+                    fn_sign,
+                    marks,
+                    &row.fiscal_number,
+                ),
+            )
+            .await;
+        }
+    }
+
     let acq = match stage_acquire::run_with(
         pool,
         pool_secure,
@@ -2517,8 +2541,9 @@ fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing:
 ///     session there is no offline shift to protect and no BEGIN to reserve for;
 ///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
 ///
-/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sent, Kvt1, Kvt2, Ack}`
-/// (the ISSUED set — the code is already consumed).  EVERYTHING else — `None`
+/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sending, Sent, Kvt1, Kvt2, Ack}`
+/// (the ISSUED set — the code is already consumed; `Sending`: a BEGIN held under an interrupted
+/// drain, bd `PRRO_GATE-e69` step 3).  EVERYTHING else — `None`
 /// AND terminal-FAILED (Aborted/Rejected/Cancelled/RMR, which
 /// `ensure_offline_session_begin` RE-mints) — counts as MISSING, so its code is
 /// reserved (residual-hole #1).  This mirrors that helper's admit set verbatim.
@@ -2605,13 +2630,16 @@ async fn enforce_offline_close_reserve(
         return Ok(());
     };
 
-    // BEGIN "present" iff it rests in the ISSUED set (code already consumed).
-    // None + terminal-FAILED both count as MISSING (residual-hole #1): the BEGIN
-    // seam re-mints those, so their code must be reserved.
+    // BEGIN "present" iff it rests in the ISSUED set (code already consumed) — `SENDING`
+    // included: the drain moves an issued BEGIN `OFFLINE_LOCAL_ACK → SENDING`, and a BEGIN held
+    // there under an interrupted drain (bd `PRRO_GATE-e69` step 3, review round R4) must not be
+    // reserved a second time. None + terminal-FAILED both count as MISSING (residual-hole #1):
+    // the BEGIN seam re-mints those, so their code must be reserved.
     let begin_present = matches!(
         begin_state,
         Some(
             DocState::OfflineLocalAck
+                | DocState::Sending
                 | DocState::Sent
                 | DocState::Kvt1
                 | DocState::Kvt2
@@ -2901,7 +2929,12 @@ async fn ensure_offline_session_begin(
     // delivery reservation): the BEGIN's sign would be refused its code by that very fence
     // (`stage_sign`) and the BEGIN would rest ABORTED — a slot its session can never refill
     // (the BEGIN's identity is per session). Same pre-mint refusal, nothing minted (S3-F2).
-    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool)>;
+    // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
+    // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
+    // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
+    // OFFLINE_LOCAL_ACK, the seed advanced): `begin_held_offline`, the documents after it chain
+    // as always.
+    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Require an active OPEN session (the doc would defer at offline-ack
@@ -2922,9 +2955,33 @@ async fn ensure_offline_session_begin(
             .fetch_optional(&mut **tx)
             .await?;
             let fenced =
-                crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
-                    .await?;
-            Ok(Some((session_id, st, has_code.is_some() && !fenced)))
+                crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
+                    tx, &fn_owned,
+                )
+                .await?;
+            let begin_held_offline =
+                match crate::services::offline_sync::drain_interrupt::hold_rests_offline(
+                    tx, &fn_owned,
+                )
+                .await?
+                {
+                    Some((_, held_document)) => sqlx::query_scalar::<_, bool>(
+                        "SELECT doc_type = 'OFFLINE_SESSION_BEGIN' AND offline_session_id = ? \
+                     FROM fiscal_documents WHERE document_id = ?",
+                    )
+                    .bind(crate::db::types::DbOfflineSessionId(session_id))
+                    .bind(held_document)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .unwrap_or(false),
+                    None => false,
+                };
+            Ok(Some((
+                session_id,
+                st,
+                has_code.is_some() && !fenced,
+                begin_held_offline,
+            )))
         })
     })
     .await
@@ -2933,7 +2990,7 @@ async fn ensure_offline_session_begin(
         code: codes::ACQUIRE_INTERNAL,
     })?;
 
-    let Some((session_id, begin_state, pool_has_code)) = probe else {
+    let Some((session_id, begin_state, pool_has_code, begin_held_offline)) = probe else {
         // No active OPEN session → nothing to bracket yet.  The doc proceeds;
         // offline-ack defers it (NoActiveSession) per the established asymmetry.
         return Ok(());
@@ -3027,6 +3084,9 @@ async fn ensure_offline_session_begin(
             )
             .await
         }
+        // bd `PRRO_GATE-e69` step 3 — the BEGIN is the drain hold resting under an
+        // interrupted drain: issued (offline), its delivery held — proceed.
+        Some(DocState::Sending) if begin_held_offline => Ok(()),
         // Crashed mid-sign, below OLA (PREPARED/SIGNED/ENCRYPTED/SENDING/
         // ERROR_RETRYABLE) → fail-closed RETRYABLE (Decision 5 / HOLE A): no doc
         // of any type may sign past a non-issued BEGIN.  Boot-resume drives it.

@@ -264,6 +264,10 @@ fn core_op() -> impl Strategy<Value = Op> {
             // back until now not because the contract was unknown (the live capture landed in #351)
             // but because the harness had no peer to move — see `ReplenishLeaf::Ambiguous`.
             Just(ReplenishLeaf::Ambiguous),
+            // 2026-12-21 — APPENDED LAST (corpus-index preservation). The answer lost AND the
+            // question that follows it unanswered: the register holds an outstanding ambiguity
+            // that a later replenish settles first.
+            Just(ReplenishLeaf::AmbiguousUnasked),
         ]
         .prop_map(Op::Replenish),
         // Peer-tip axis PHASE C-2 — APPENDED LAST (corpus-index preservation). `Crash(Send)` with

@@ -104,9 +104,12 @@ request_timeout_seconds = 30
 # Ask the tax service for offline codes by itself when a register is running low: ONLINE,
 # shift OPENED, nothing of an offline session still to send, free codes at or below the
 # minimum. A register's own min_offline_codes / max_offline_codes (when not 0) win over the
-# two numbers here. If a request gets NO ANSWER the automation stops for that register (the
-# status says AUTO_REPLENISH_STOPPED) and resumes by itself after the tax service has
-# accepted a later document of that register.
+# two numbers here. If a request gets NO ANSWER the service asks the tax service whether it
+# processed it; until that is settled (the status says CODES_REQUEST_PENDING_CHECK) the
+# automation asks for no codes and tries again after each backoff, and goes on once it is
+# settled. A request that breaks off half-way, or a tax service that says the chains differ,
+# stops the automation for that register (the status says AUTO_REPLENISH_STOPPED) until the
+# tax service has accepted a later document of that register.
 # Default: off - codes then come only from `prro admin request-offline-codes`.
 # auto_replenish_codes = true
 # auto_replenish_min_free = 50                    # 1..2000

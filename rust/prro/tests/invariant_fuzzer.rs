@@ -780,6 +780,9 @@ fn generator_emits_both_replenish_leaves() {
     // side, so a dropped arm costs nothing visible and quietly removes the only generative source
     // of a peer-ahead chain fork.
     let mut ambiguous = 0usize;
+    // 2026-12-21 — the fourth leaf: the answer lost AND the question after it unanswered, the only
+    // generative source of an OUTSTANDING ambiguity that a later replenish settles first.
+    let mut unasked = 0usize;
     for _ in 0..2000 {
         let seq = strat.new_tree(&mut runner).unwrap().current();
         for op in &seq {
@@ -787,14 +790,20 @@ fn generator_emits_both_replenish_leaves() {
                 Op::Replenish(ReplenishLeaf::Granted) => granted += 1,
                 Op::Replenish(ReplenishLeaf::ServerReject) => rejected += 1,
                 Op::Replenish(ReplenishLeaf::Ambiguous) => ambiguous += 1,
+                Op::Replenish(ReplenishLeaf::AmbiguousUnasked) => unasked += 1,
                 _ => {}
             }
         }
     }
+    // Floors lowered 60 -> 35 when the fourth leaf was appended (2026-12-21): `prop_oneof!` splits
+    // the weight evenly, and the measured per-leaf count on the deterministic runner is now 51-57
+    // (granted 57, reject 51, asked 52, unasked 56). 35 keeps both teeth — a dropped arm gives 0, a
+    // halved weight lands near 27, under the floor — with more than two standard deviations of
+    // room below the lowest measured leaf.
     assert!(
-        ambiguous >= 60,
-        "the ambiguous T=112 leaf is under-emitted ({ambiguous} over 2000 seqs) — bd \
-         PRRO_GATE-2ds loses its generative coverage silently"
+        ambiguous >= 35 && unasked >= 35,
+        "an ambiguous T=112 leaf is under-emitted (asked={ambiguous}, unasked={unasked} over \
+         2000 seqs) — bd PRRO_GATE-2ds loses its generative coverage silently"
     );
     // Density floor, same reasoning as the UnknownStatus lanes: a dropped arm gives 0 and a halved
     // weight roughly halves the count, so a floor well below the expected value still trips hard.
@@ -804,7 +813,7 @@ fn generator_emits_both_replenish_leaves() {
     // would have RED-ed on a healthy generator. 60 keeps both teeth — a dropped arm still gives 0,
     // and a halved weight lands near 48, under the floor.
     assert!(
-        granted >= 60 && rejected >= 60,
+        granted >= 35 && rejected >= 35,
         "Replenish under-emitted (granted={granted}, reject={rejected} over 2000 seqs) — the \
          appended arm is dropped or severely skewed (anti-silent-zero)"
     );
@@ -846,8 +855,13 @@ fn generator_emits_both_peer_truths_on_leaf_and_crash() {
         "the annotated held leaf is under-emitted (took={leaf_took}, not_took={leaf_not} over 2000 \
          seqs) — the model's peer mirror silently falls back behind the `peer_unknown` gate"
     );
+    // Floor lowered 100 -> 75 (2026-12-21): the floor sat inside one standard deviation of the
+    // expected ~110 per truth (one `core_op` arm of 29, split two ways), so ANY change to the
+    // alphabet that shifts the deterministic stream could trip it — appending a replenish leaf
+    // measured took=99, not_took=119. 75 keeps both teeth (a dropped arm gives 0, a halved weight
+    // lands near 55) with more than two standard deviations of room.
     assert!(
-        crash_took >= 100 && crash_not >= 100,
+        crash_took >= 75 && crash_not >= 75,
         "CrashSend is under-emitted (took={crash_took}, not_took={crash_not} over 2000 seqs) — the \
          out-of-script crash dimension is dropped, and every Crash(Send) goes back to blinding the \
          axis for the rest of its sequence"
@@ -1774,6 +1788,68 @@ async fn held_reservation_survives_reboot_then_operator_releases() {
         &[
             Op::OnlineSell(DpsScript::unknown_status(-4)),
             Op::Reboot,
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
+/// bd `PRRO_GATE-frt` — "resume delivery" [end-to-end]. A definite drain refusal stops the
+/// register (the shift in manual reconciliation, the backlog head held); the operator's
+/// `Accepted` ruling's post-step returns the shift to its state before the stop — the model
+/// predicting it by its OWN derivation (the shift's documents) cross-checked with the state the
+/// stop recorded, `run_harness` asserting the predicted shift against the ledger after the op.
+/// The generative alphabet did not compose the two at 256 cases; these drive both derivable
+/// states of the offline lane and the one it cannot derive:
+/// * a shift opened offline in the session → back to `OpenedLocalPendingDrain`;
+/// * the fixture shift (no SHIFT_OPEN document) closed offline → back to
+///   `ClosingLocalPendingDrain` (its Z is the closing document of the session);
+/// * the fixture shift still open → not derivable: prod refuses (`SHIFT_NOT_RESTORABLE`), the
+///   shift stays in manual reconciliation, and the model says the same.
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_resumes_a_shift_opened_offline() {
+    let ctx = interp::FuzzCtx::new_offline_closed_shift(6).await;
+    let model = RefModel::new_offline_closed_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineShiftOpen,
+            Op::OfflineSell,
+            Op::GoOnline(DpsScript::send_then_reject()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_resumes_a_shift_closed_offline() {
+    let ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
+    let model = RefModel::new_offline_open_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::send_then_reject()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn directed_an_accepted_drain_stop_of_an_underivable_shift_stays_stopped() {
+    let ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
+    let model = RefModel::new_offline_open_shift(6);
+    let _ = run_harness(
+        &[
+            Op::OfflineSell,
+            Op::GoOnline(DpsScript::send_then_reject()),
             Op::OperatorComplete(OperatorResolutionKind::Accepted),
         ],
         ctx,
@@ -2785,8 +2861,10 @@ async fn phase_d_ambiguous_t112_strands_us_behind_and_the_named_seed_recovers() 
         .peer_tip_hex()
         .expect("an accepted send moves the peer onto that document");
 
-    // 2 — the ambiguous replenish. Client-side: a refusal, nothing persisted.
-    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    // 2 — the ambiguous replenish. Client-side: a refusal, nothing persisted. (2026-12-21: the
+    //     trap needs the question after the lost answer to go unanswered too — `AmbiguousUnasked`;
+    //     an answered one settles the request at once, `phase_d_an_answered_question_...`.)
+    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
     assert!(
         matches!(out, interp::RealOutcome::Refused(_)),
         "a lost reply must persist NOTHING — the codes, the seed advance and the witness all ride \
@@ -2806,7 +2884,11 @@ async fn phase_d_ambiguous_t112_strands_us_behind_and_the_named_seed_recovers() 
          and the rest of this pin proves nothing"
     );
 
-    // 3 — the trap. The next document chains onto a tip DPS has moved past.
+    // 3 — the trap. The next document chains onto a tip DPS has moved past. (2026-12-22: a MARKED
+    //     register settles the lost answer before that document and never gets here —
+    //     `phase_d_an_unanswered_question_is_settled_before_the_next_document`; the trap is what
+    //     a register whose in-memory mark was lost still meets.)
+    ctx.unsettled_codes().clear(ctx.fn_id());
     let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     assert!(
         ctx.active_held_reservation().await.is_some(),
@@ -2859,8 +2941,8 @@ async fn phase_d_a_granted_replenish_heals_the_ambiguous_fork() {
     let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     let agreed_tip = ctx.peer_tip_hex().expect("an accepted send moves the peer");
 
-    // 1 — the fork.
-    let _ = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    // 1 — the fork (the question after the lost answer unanswered too, 2026-12-21).
+    let _ = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
     assert_ne!(
         ctx.peer_tip_hex().as_deref(),
         Some(agreed_tip.as_str()),
@@ -2991,7 +3073,8 @@ fn phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish() {
     let mut model = RefModel::new_online_open_shift();
     let before = model.peer_tip;
 
-    let out = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    // 2026-12-21: the fork is the unanswered leaf's (an answered question settles it at once).
+    let out = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
     assert_eq!(
         out,
         ExpectedOutcome::Replenish { granted: false },
@@ -3013,7 +3096,7 @@ fn phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish() {
 
     // The trap: a second fork must not reuse the first one's symbol.
     model.codes_issued = 0; // what the harness's post-replenish re-sync does
-    let _ = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
     assert_ne!(
         model.peer_tip, first,
         "a second ambiguous replenish must mint a DISTINCT tip — reusing the first reads as 'the \
@@ -3040,11 +3123,284 @@ async fn phase_d_model_and_harness_agree_across_an_ambiguous_replenish() {
             Op::OnlineSell(DpsScript::ack_path()),
             Op::Replenish(ReplenishLeaf::Ambiguous),
             Op::Replenish(ReplenishLeaf::Granted),
+            // 2026-12-21 — and across an UNANSWERED one, settled by the next replenish first.
+            Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
+            Op::Replenish(ReplenishLeaf::Granted),
         ],
         ctx,
         model,
     )
     .await;
+}
+
+/// 2026-12-21 — the lost answer is ASKED about in the same call: the simulated tax service's
+/// latest check is the request it processed, so production advances the seed to the request's
+/// hash with its witness and no codes. The peer and our side agree again — the run is NOT marked
+/// diverged — and the next document goes through with the derived `-12` armed.
+///
+/// *Tooth:* the ambiguous arm asking nothing (today's `AmbiguousUnasked`) leaves our seed behind
+/// the peer and the next send earns a hold — the last assertion REDs.
+#[tokio::test]
+async fn phase_d_an_answered_question_settles_the_lost_answer_and_leaves_no_fork() {
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+    ctx.peer_enable_derived_rejects();
+    let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    let agreed_tip = ctx.peer_tip_hex().expect("an accepted send moves the peer");
+
+    let out = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::Ambiguous)).await;
+    assert!(
+        matches!(&out, interp::RealOutcome::Refused(r) if r.contains("AnswerLostConfirmedLate")),
+        "no codes arrived, the request is confirmed processed: {out:?}"
+    );
+    let ours = ctx.read_seed().await.map(|s| hex_of_slice(&s));
+    assert_ne!(
+        ours.as_deref(),
+        Some(agreed_tip.as_str()),
+        "our seed followed the request"
+    );
+    assert_eq!(ours, ctx.peer_tip_hex(), "both sides on the request's hash");
+    assert!(
+        ctx.peer_diverged().is_none(),
+        "an answered question leaves no fork: {:?}",
+        ctx.peer_diverged()
+    );
+    let confirmed_late: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chain_seed_transitions \
+         WHERE fiscal_number = ? AND source = 'T112_CONFIRMED_LATE'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(confirmed_late, 1, "the witness of the late confirmation");
+
+    let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    assert!(
+        ctx.active_held_reservation().await.is_none(),
+        "the next document chains onto the tip the tax service holds — no -12. peer_tip={:?} \
+         our_seed={:?}",
+        ctx.peer_tip_hex(),
+        ctx.read_seed().await.map(|s| hex_of_slice(&s))
+    );
+}
+
+/// 2026-12-21 — an UNANSWERED question leaves the ambiguity outstanding; the next replenish — any
+/// leaf — settles it FIRST: here a server refusal, so the seed moves (to the request it settled)
+/// with no codes. Through the full harness: the model predicts the settling and the harness's
+/// replenish oracle accepts a seed that moved without a grant only because the model said so.
+#[tokio::test]
+async fn phase_d_an_unanswered_question_is_settled_by_the_next_replenish_first() {
+    let ctx = interp::FuzzCtx::new_online_open_shift().await;
+    let model = RefModel::new_online_open_shift();
+    let ctx = run_harness(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
+            Op::Replenish(ReplenishLeaf::ServerReject),
+            Op::Replenish(ReplenishLeaf::Granted),
+            Op::OnlineSell(DpsScript::ack_path()),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+    let settled: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(event_payload_json, '$.trigger') FROM audit_log \
+         WHERE entity_id = ? AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' ORDER BY audit_id",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        settled,
+        vec!["before_request".to_string()],
+        "settled once, by the replenish after it"
+    );
+}
+
+/// 2026-12-22 — and so does the next ONLINE DOCUMENT: the sale after an unanswered question first
+/// settles the lost answer (the seed advances to the request's hash), then chains onto it. Through
+/// the full harness, so the model predicts the settling and every document's link; and the
+/// divergence the lost answer opened is over with that sale, so the peer's own mismatch assertion
+/// is back for the rest of the run.
+///
+/// *Tooth:* the write path's step removed → the harness's "settled exactly when the model predicts
+/// it" REDs on the first sale after the loss.
+#[tokio::test]
+async fn phase_d_an_unanswered_question_is_settled_before_the_next_document() {
+    let ctx = run_harness(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::Replenish(ReplenishLeaf::AmbiguousUnasked),
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineReturn(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::ack_path()),
+        ],
+        interp::FuzzCtx::new_online_open_shift().await,
+        RefModel::new_online_open_shift(),
+    )
+    .await;
+    let settled: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(event_payload_json, '$.trigger') FROM audit_log \
+         WHERE entity_id = ? AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' ORDER BY audit_id",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        settled,
+        vec!["before_document".to_string()],
+        "settled once, before the sale after it"
+    );
+    assert!(
+        ctx.peer_diverged().is_none(),
+        "the sale chained onto the request — no fork left: {:?}",
+        ctx.peer_diverged()
+    );
+    assert!(
+        !ctx.unsettled_codes().is_set(ctx.fn_id()),
+        "the mark went with it"
+    );
+}
+
+/// 2026-12-22 — with the derived `-12` armed (a tax service that remembers its chain) the document
+/// after an unanswered question is accepted: no hold, no person.
+#[tokio::test]
+async fn phase_d_a_document_after_an_unanswered_question_earns_no_refusal() {
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+    ctx.peer_enable_derived_rejects();
+    let _ = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    let _ = interp::run_op(&mut ctx, &Op::Replenish(ReplenishLeaf::AmbiguousUnasked)).await;
+    assert!(ctx.peer_diverged().is_some(), "the lost answer is a fork");
+
+    let out = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
+    assert!(
+        matches!(&out, interp::RealOutcome::Doc(d) if d.doc_state == DocState::Ack),
+        "accepted: {out:?}"
+    );
+    assert!(ctx.active_held_reservation().await.is_none(), "no -12");
+    assert_eq!(
+        ctx.read_seed().await.map(|s| hex_of_slice(&s)),
+        ctx.peer_tip_hex(),
+        "both sides on the sale"
+    );
+}
+
+/// 2026-12-22 — the model: the next online document settles the ambiguity first — also one the
+/// shift guard refuses after it; an op that issues nothing online leaves it outstanding.
+#[test]
+fn phase_d_model_settles_an_ambiguity_before_the_next_online_document() {
+    let mut model = RefModel::new_online_open_shift();
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+    let pending = model.pending_t112.expect("outstanding");
+
+    let _ = model.apply(&Op::OfflineServiceIn);
+    assert!(model.pending_t112.is_some(), "nothing issued online");
+    assert_eq!(model.settled_before_document, None);
+
+    let out = model.apply(&Op::OnlineSell(DpsScript::ack_path()));
+    assert_eq!(model.settled_before_document, Some(pending.request));
+    assert!(model.pending_t112.is_none());
+    assert!(
+        matches!(&out, ExpectedOutcome::Mutated(m) if m.previous_hash == Some(pending.request)),
+        "the sale chains onto the request: {out:?}"
+    );
+
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+    let pending = model.pending_t112.expect("outstanding again");
+    let out = model.apply(&Op::SellWithClosedShift);
+    assert_eq!(out, ExpectedOutcome::NoMutation);
+    assert_eq!(
+        model.seed,
+        Some(pending.request),
+        "settled, then the shift guard refused the sale"
+    );
+}
+
+/// 2026-12-21, item 4(d) — the stop oracle's minimal case on the base: `[GoOnline,
+/// OnlineZReport, Replenish(Ambiguous), Reboot]` left the register BLOCKED by the start's tip
+/// guard. Now the lost answer is settled in the same call (`Ambiguous`) or, when the question
+/// after it went unanswered too (`AmbiguousUnasked`), by the START itself with its tip guard's own
+/// `lastChk` — either way the register is not blocked, and the model's re-sync after the start
+/// puts its seed where production's settling put the real one (the harness checks every step).
+#[tokio::test]
+async fn phase_d_the_start_after_a_lost_code_answer_does_not_block_the_register() {
+    for (leaf, trigger) in [
+        (ReplenishLeaf::Ambiguous, "answer_lost"),
+        (ReplenishLeaf::AmbiguousUnasked, "boot_tip_guard"),
+    ] {
+        let ctx = run_harness(
+            &[
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::OnlineZReport(DpsScript::ack_path()),
+                Op::Replenish(leaf),
+                Op::Reboot,
+                Op::OnlineShiftOpen(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_ne!(
+            ctx.read_node_mode().await,
+            prro::db::models::enums::NodeMode::Blocked,
+            "{leaf:?}: the start must not block the register"
+        );
+        let blocks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE entity_id = ? AND event_type = 'TIP_GUARD_STALE_LEDGER'",
+        )
+        .bind(ctx.fn_id())
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(blocks, 0, "{leaf:?}: no tip-guard block");
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.trigger') FROM audit_log \
+             WHERE entity_id = ? AND event_type = 'OFFLINE_CODES_REQUEST_CLEARED' \
+             ORDER BY audit_id",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            triggers,
+            vec![trigger.to_string()],
+            "{leaf:?}: settled once"
+        );
+    }
+}
+
+/// 2026-12-21 — the model: an answered question moves OUR seed with the peer (no fork, no
+/// outstanding ambiguity); an unanswered one leaves an outstanding ambiguity that the next
+/// replenish settles before its own leaf.
+#[test]
+fn phase_d_model_settles_an_ambiguity_before_the_next_replenish() {
+    let mut model = RefModel::new_online_open_shift();
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::Ambiguous));
+    assert_eq!(
+        model.seed, model.peer_tip,
+        "asked at once: both sides on the request"
+    );
+    assert!(model.pending_t112.is_none());
+
+    let before = model.seed;
+    let _ = model.apply(&Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+    assert_eq!(model.seed, before, "unanswered: our side did not move");
+    let pending = model.pending_t112.expect("outstanding");
+    assert_eq!(model.peer_tip, Some(pending.request), "the peer re-based");
+
+    let out = model.apply(&Op::Replenish(ReplenishLeaf::ServerReject));
+    assert_eq!(out, ExpectedOutcome::Replenish { granted: false });
+    assert_eq!(
+        model.seed,
+        Some(pending.request),
+        "settled first: the seed is the request's"
+    );
+    assert!(model.pending_t112.is_none());
 }
 
 /// bd `PRRO_GATE-h7b` — a GRANTED replenish is impossible on a tip DPS has never accepted, and the
@@ -6316,8 +6672,13 @@ struct HoldFacts {
     doc: String,
     lnd: i64,
     doc_type: String,
-    /// Online origin (no offline fiscal number): only these are ever sent again.
+    /// Online origin (no offline fiscal number).
     online: bool,
+    /// Slice E2 — a drain hold: offline origin, a document of the register's offline session being
+    /// delivered (`DRAINING`), and no shift of the register in manual reconciliation (the drain
+    /// stop escalated none). Written out here, not read from production's predicate. Only these
+    /// and online documents are ever sent again.
+    drain_hold: bool,
     /// The document's sends the server has received so far.
     sends: usize,
     /// The server holds the document (it issued it a fiscal id).
@@ -6330,16 +6691,22 @@ struct HoldFacts {
 /// The register's resolvable hold, if one rests (see [`HoldFacts`]).
 async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, i64, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+    let row: Option<(String, i64, String, bool, Option<Vec<u8>>, bool)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.offline_fiscal_no IS NULL, \
-                fd.previous_hash {} AND dr.fiscal_number = ? LIMIT 1",
+                fd.previous_hash, \
+                fd.offline_fiscal_no IS NOT NULL AND EXISTS(SELECT 1 FROM offline_sessions s \
+                    WHERE s.offline_session_id = fd.offline_session_id AND s.state = 'DRAINING') \
+                AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                    AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION') \
+         {} AND dr.fiscal_number = ? LIMIT 1",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(ctx.fn_id())
     .fetch_optional(&ctx.pool)
     .await
     .expect("read the resolvable hold");
-    let (doc, lnd, doc_type, online, prev) = row?;
+    let (doc, lnd, doc_type, online, prev, drain_hold) = row?;
     let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
     // The server's latest check is the document (or code request) it holds as its tip — what
     // its `lastChk` shows (the resolver's view of it, `interp::ServerWithContent`).
@@ -6360,27 +6727,30 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
         lnd,
         doc_type,
         online,
+        drain_hold,
     })
 }
 
-/// Lost answer (audit row 10, F10) — one held-resolver pass held to slice E1a's rules against
-/// the simulated tax server (the per-op oracle already holds "resend only by identical bytes, at
-/// most one fiscal id per document"), for a hold of a kind the resolver acts on:
+/// Lost answer (audit row 10, F10) — one held-resolver pass held to slices E1a's and E2's rules
+/// against the simulated tax server (the per-op oracle already holds "resend only by identical
+/// bytes, at most one fiscal id per document"), for a hold of a kind the resolver acts on — an
+/// online document of the kinds below, or (E2) a drain hold of any kind:
 ///   1. a pass sends at most once, and a document goes out at most three times in all;
-///   2. an offline-origin document is never sent again (it is the drain's);
+///   2. an offline-origin document that is not a drain hold is never sent again;
 ///   3. no acceptance the server cannot show: an accepted document is one the server holds;
 ///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
-///      shows it — `lastChk` does not lag, E5);
+///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold rests `SENT` (or on),
+///      the drain's to take on;
 ///   5. the server shows the predecessor and attempts remain → exactly one resend;
-///   6. a resend's answer decides: an id → accepted (`ACK`); a lost answer → the hold stays.
+///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays.
 async fn held_resolve_checks(
     ctx: &interp::FuzzCtx,
     script: &DpsScript,
     before: Option<HoldFacts>,
     real: &interp::RealOutcome,
 ) {
-    // The kinds slice E1a resolves (its module documentation); a shift document's hold is the
-    // operator's, and nothing here holds the pass to anything for it.
+    // The kinds slice E1a resolves online (its module documentation); an online shift document's
+    // hold is the operator's, and nothing here holds the pass to anything for it.
     const RESOLVABLE: [&str; 5] = [
         "SELL",
         "RETURN",
@@ -6389,7 +6759,7 @@ async fn held_resolve_checks(
         "CASH_ADVANCE_EPZ",
     ];
     let Some(h) = before else { return };
-    if !RESOLVABLE.contains(&h.doc_type.as_str()) {
+    if !h.drain_hold && !RESOLVABLE.contains(&h.doc_type.as_str()) {
         return;
     }
     let max = prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS;
@@ -6407,10 +6777,10 @@ async fn held_resolve_checks(
         Some(DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack)
     );
     let label = format!(
-        "held resolver {script:?} on lnd {} ({}, online origin {}; before: {} sends, server holds \
-         it {}, shows its predecessor {}; after: {sent} sends, server holds it {issued}, state \
-         {state:?}) answered {real:?}",
-        h.lnd, h.doc_type, h.online, h.sends, h.issued, h.predecessor_shown
+        "held resolver {script:?} on lnd {} ({}, online origin {}, drain hold {}; before: {} \
+         sends, server holds it {}, shows its predecessor {}; after: {sent} sends, server holds it \
+         {issued}, state {state:?}) answered {real:?}",
+        h.lnd, h.doc_type, h.online, h.drain_hold, h.sends, h.issued, h.predecessor_shown
     );
     assert!(
         sent <= h.sends + 1,
@@ -6420,10 +6790,11 @@ async fn held_resolve_checks(
         sent as i64 <= max,
         "1. more than {max} wire attempts for one document — {label}"
     );
-    if !h.online {
+    if !h.online && !h.drain_hold {
         assert_eq!(
             sent, h.sends,
-            "2. an offline-origin document sent again — {label}"
+            "2. an offline-origin document outside the session being delivered sent again — \
+             {label}"
         );
     }
     if accepted {
@@ -6432,17 +6803,22 @@ async fn held_resolve_checks(
             "3. accepted a document the server does not hold — {label}"
         );
     }
-    if !h.online {
+    if !h.online && !h.drain_hold {
         return;
     }
+    // Accepted by the pass: online, converged to `ACK`; a drain hold, `SENT` or on (the drain's).
+    let resolved = if h.drain_hold {
+        accepted
+    } else {
+        state == Some(DocState::Ack)
+    };
     if h.issued {
         assert_eq!(
             sent, h.sends,
             "4. sent again a document the server holds — {label}"
         );
-        assert_eq!(
-            state,
-            Some(DocState::Ack),
+        assert!(
+            resolved,
             "4. the server shows the held document and the pass did not accept it — {label}"
         );
     }
@@ -6456,7 +6832,7 @@ async fn held_resolve_checks(
     if sent == h.sends + 1 {
         match script.0.first() {
             Some(WireResponse::Ack) => assert!(
-                state == Some(DocState::Ack) && issued,
+                resolved && issued,
                 "6. the resend was answered with an id and the document is not accepted — {label}"
             ),
             Some(WireResponse::LostWithPeer(_)) => assert_eq!(
@@ -6989,6 +7365,8 @@ async fn harness_step(
             .last_row_operation_type()
             .and_then(|t| prro::db::models::enums::DocType::from_sql_str(&t));
     }
+    model.current_shift_known = ctx.current_shift_known().await;
+    let settled_before = ctx.codes_settled_before_a_document().await;
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -7023,6 +7401,9 @@ async fn harness_step(
     // (pre-O2: Op::Crash → Fault → check_differential Ok(()) → the FaultOrRecovery
     // arm resync'd, silently adopting the real DB).  A wire-reached Crash
     // (RealOutcome::Crashed) and every Reboot stay Fault.
+    // 2026-12-21 — the model's own seed before the op: a settled lost code-request answer moves
+    // the seed WITHOUT a grant, and only the model's prediction can say it should have.
+    let model_seed_before = model.seed;
     let expected = match (op, &real) {
             // O2: an offline-node crash completes as a real offline sell.  With
             // B10 it may interpose a BEGIN (→ `Recovered`, two-doc) or not (→
@@ -7047,6 +7428,26 @@ async fn harness_step(
     time_refusal_check(&real, model.time.refusal, &format!("{op:?}"));
 
     let class = oracle::classify(&expected);
+    // 2026-12-22 — a lost code-request answer settled BEFORE the op's online document: exactly when
+    // the model says so (across a fault the model adopts reality instead). From there on "before
+    // the op" means before its DOCUMENT: the tip the document is held to is the one the settling
+    // left — the request's hash, by its own witness.
+    let (mut prior_tip, mut seed_at_op_start) = (prior_tip, seed_at_op_start);
+    if class != oracle::OpClass::FaultOrRecovery {
+        assert_eq!(
+            ctx.codes_settled_before_a_document().await - settled_before,
+            i64::from(model.settled_before_document.is_some()),
+            "{op:?}: a lost code-request answer is settled before the document exactly when the \
+             model predicts it ({:?})",
+            model.settled_before_document
+        );
+        if model.settled_before_document.is_some()
+            && model.settled_before_document != seed_at_op_start
+        {
+            prior_tip = ctx.newest_confirmed_late_seed().await;
+            seed_at_op_start = model.settled_before_document;
+        }
+    }
     match class {
         // bd PRRO_GATE-hpc — T=112 replenish.  NARROW, ASSERTED carve-out from the
         // "a seed advance implies an issuance" assumption: the seed DID move, and the op DID NOT
@@ -7058,10 +7459,15 @@ async fn harness_step(
             let granted = matches!(&real, interp::RealOutcome::Replenished { .. });
             let seed_after = ctx.read_seed().await;
             let seed_moved = seed_after.as_deref() != prior_tip.as_deref();
+            // 2026-12-21 — or the model settled a lost answer as processed (no codes, the seed
+            // moved to the request): predicted, not tolerated.
+            let model_moved_it = model.seed != model_seed_before;
             assert_eq!(
-                seed_moved, granted,
-                "replenish {op:?}: the chain seed must move IFF DPS granted codes \
-                     (granted={granted}, seed_moved={seed_moved})"
+                seed_moved,
+                granted || model_moved_it,
+                "replenish {op:?}: the chain seed must move IFF DPS granted codes or the model \
+                     settled a lost answer as processed (granted={granted}, \
+                     model_moved_it={model_moved_it}, seed_moved={seed_moved})"
             );
             // The load-bearing half: a replenish allocates NO lnd.  This is what makes the
             // witness's `lnd_at_write` ordering frame (migration 040) meaningful — a doc that
@@ -12590,8 +12996,12 @@ fn lost_answer_and_paid_receipts_meet_their_paths() {
     };
     let resends = count(&|k| k.ends_with("after a resend"));
     let from_last_chk = count(&|k| k == "held: accepted");
+    // `resends` floor 3 -> 2 (2026-12-21): appending the fourth replenish leaf shifted the
+    // deterministic stream, and these 384 cases now meet the resend path twice (measured: `kept
+    // (ResendUnanswered) after a resend x2`, `accepted x10`). Still more than once, and a lane that
+    // never meets it still gives 0.
     assert!(
-        resends >= 3
+        resends >= 2
             && from_last_chk >= 1
             && count(&|k| k == "paid: SELL written Online with change") >= 1
             && count(&|k| k == "paid: SELL written Offline with change") >= 1

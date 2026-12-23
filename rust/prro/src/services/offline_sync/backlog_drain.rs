@@ -64,8 +64,10 @@
 //!   handles SENT → Kvt1 advance pre-W12, but spec §6 I4 mandates
 //!   that drain itself owns the rediscovery path.
 //! - **TransientRetry-stranded pending-drain shifts (HIGH-C4-8,
-//!   2026-05-21)**: a doc that hits `RetryClass::TransientRetry`
-//!   during C4 drain moves OFFLINE_LOCAL_ACK → Sending →
+//!   2026-05-21; historical — since the CS-3 S7-1 cutover a transient
+//!   send outcome is HELD `SENDING` + STOP, never `ErrorRetryable`; see
+//!   "A link lost in the middle of the drain" below)**: a doc that hits
+//!   `RetryClass::TransientRetry` during C4 drain moves OFFLINE_LOCAL_ACK → Sending →
 //!   ErrorRetryable (via stage_send Pattern B routing).  C4 sibling-
 //!   continue is correct (non-manual-recon), but the doc exits the
 //!   C4 OFFLINE_LOCAL_ACK-only scan while the shift remains in
@@ -102,6 +104,34 @@
 //!
 //! Tests in `tests/backlog_drain_types.rs` (Commit 2) lock all four
 //! invariants at the API boundary.
+//!
+//! ## A link lost in the middle of the drain (bd `PRRO_GATE-e69`, today)
+//!
+//! What the drain does when the tax service stops answering mid-delivery — and what it leaves to
+//! others:
+//!
+//! - **A send with no answer** (a lost answer, a send that never left, `-3`): `record_outcome`
+//!   holds the document `SENDING` under an `OUTCOME_OBSERVED` + `PENDING_APPLY` reservation and
+//!   stops the register (`STOP_MODE`). The document leaves the cohort; it does NOT go to
+//!   `ERROR_RETRYABLE` and is NOT retried by the next tick (the drain skips a register in
+//!   `STOP_MODE`). The held resolver (`reconciliation::held_resolution`, slice E2) accepts it
+//!   from `lastChk` or sends the same bytes again; the supervisor's held-probe tick interrupts
+//!   the drain while that `lastChk` cannot be asked (`drain_interrupt`).
+//! - **A `SENT` / `KVT1` head whose `lastChk` could not be asked** (a transport-level no-answer):
+//!   held as before (`HoldFnDrain`, the `consecutive_holds` counter, Tier 1 / Tier 2), and
+//!   REPORTED in the summary (`DrainSummary::held_because_lastchk_not_asked`). The drain decides
+//!   nothing about the register's mode: the supervisor's scheduled drain tick interrupts the drain
+//!   on that report (`drain_interrupt`: the register `OFFLINE`, the session `OPEN` again, the
+//!   drain back-off kept) — the register sells offline while the tax service cannot be asked;
+//!   once the drain is due the return-online probe brings it back, and the drain resumes with
+//!   that document's replay.
+//!   An answer that does not show the document yet is not this: it stays the hold, as before.
+//!   An explicit drain (the operator's) does not interrupt.
+//! - **An unresolved delivery reservation rests** when the drain would start (a hold under an
+//!   interrupted drain, the register put to `GOING_ONLINE` by hand): the tick is skipped
+//!   (`OFFLINE_DRAIN_SKIPPED_HOLD_RESTS`) before the `OPEN → DRAINING` CAS — its send would meet
+//!   the S7-2 fence and escalate a shift. Only the hold's completion takes such a register to
+//!   `GOING_ONLINE`.
 
 use crate::app::BootError;
 use crate::db::models::enums::{DocState, NodeMode, OfflineSessionState, Severity, ShiftState};
@@ -206,6 +236,10 @@ pub struct DrainSummary {
     er_redrive_queued: usize,
     per_doc_failures: Vec<(DocumentId, String)>,
     finalized: bool,
+    /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
+    /// head could not be asked (a transport-level no-answer). Reported only: the drain decides
+    /// nothing about the register's mode; the supervisor's scheduled tick reads it.
+    held_because_lastchk_not_asked: bool,
 }
 
 impl DrainSummary {
@@ -223,7 +257,22 @@ impl DrainSummary {
             er_redrive_queued: 0,
             per_doc_failures: Vec::new(),
             finalized: false,
+            held_because_lastchk_not_asked: false,
         }
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — record that the tick was held because the head's `lastChk`
+    /// could not be asked.
+    fn record_held_because_lastchk_not_asked(&mut self) {
+        self.held_because_lastchk_not_asked = true;
+    }
+
+    /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
+    /// head could not be asked (a transport-level no-answer, not an answer that does not show
+    /// the document yet). The supervisor's scheduled drain tick interrupts the drain on it
+    /// (`drain_interrupt`); the drain itself does not.
+    pub fn held_because_lastchk_not_asked(&self) -> bool {
+        self.held_because_lastchk_not_asked
     }
 
     /// Record a successful per-doc advancement.  Routing is governed
@@ -1048,6 +1097,33 @@ async fn drain_recording<'a>(
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 
+    // ─── Step 3b: no unresolved delivery reservation rests (bd `PRRO_GATE-e69` step 3) ──
+    // A held document (a drain hold resting under an interrupted drain — the probe and the
+    // operator's go-online never take such a register to GOING_ONLINE, only the hold's
+    // completion does) must be resolved before the drain sends anything: its send would meet
+    // the S7-2 fence inside `stage_send`, fail as a manual-recon class and ESCALATE a shift.
+    // Skipped before the OPEN → DRAINING CAS, nothing written but the skip row.
+    if delivery_reservation::fn_fence_active_pool(pool, fiscal_number)
+        .await
+        .map_err(BootError::Database)?
+    {
+        let payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "current_mode": ns.mode.as_str(),
+            "session_id": hex_lower(session_id.as_bytes()),
+            "session_state": session_state.as_str(),
+        });
+        append_skip_row(
+            pool,
+            fiscal_number,
+            "OFFLINE_DRAIN_SKIPPED_HOLD_RESTS",
+            &payload,
+            skip_rows,
+        )
+        .await?;
+        return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+    }
+
     // If session is OPEN, transition to DRAINING + emit W5 audit in
     // one with_immediate envelope (mirrors OfflineSessionService::
     // start_drain shape).  Re-entry (state already DRAINING) is a
@@ -1161,10 +1237,13 @@ async fn drain_recording<'a>(
         //     would wedge forever per M2-N2a).
         //   - transient / retryable (HoldFnDrain, ERROR_RETRYABLE,
         //     probe-required `Failed{manual_recon:false}`) → halt the chain
-        //     for THIS tick only, NO Manual; the doc stays in the cohort and
-        //     retries next tick — preserving the §6.5 retry budget + REC-1
-        //     tier degradation (a transient blip must NOT escalate to Manual
-        //     on the first hold).
+        //     for THIS tick only, NO Manual — preserving the §6.5 retry budget
+        //     + REC-1 tier degradation (a transient blip must NOT escalate to
+        //     Manual on the first hold).  A HoldFnDrain / ERROR_RETRYABLE doc
+        //     stays in the cohort and is re-probed next tick.  A SEND with no
+        //     answer is NOT retried next tick: `record_outcome` holds it
+        //     `SENDING` (out of the cohort) and stops the register; the held
+        //     resolver owns it (bd `PRRO_GATE-e69`, module docs).
         match verdict {
             DocVerdict::Advanced => {
                 // ACK predecessor — the strict chain may advance to lnd+1.
@@ -1223,15 +1302,25 @@ async fn drain_recording<'a>(
                     )
                     .await?;
                 }
+                // bd `PRRO_GATE-e69` step 3 — the head's `lastChk` could NOT BE ASKED (a
+                // transport-level no-answer): the drain only REPORTS it in its summary; the
+                // decision about the register's mode is the supervisor's scheduled drain tick's
+                // (`drain_interrupt`). An answer that does not show the document yet is not this.
+                if lastchk_could_not_be_asked(class, projection) {
+                    summary.record_held_because_lastchk_not_asked();
+                }
                 break;
             }
             DocVerdict::Failed {
                 class,
                 manual_recon: false,
             } => {
-                // Transient/retryable (ERROR_RETRYABLE / probe-required):
-                // halt the chain THIS tick, NO Manual; the doc stays in the
-                // cohort and retries next tick (ER class-guard / re-probe).
+                // Transient/retryable (ERROR_RETRYABLE / probe-required, or a
+                // send with no answer): halt the chain THIS tick, NO Manual.
+                // An ER / probe-required doc stays in the cohort (ER class-guard
+                // / re-probe next tick); a send with no answer is HELD by
+                // `record_outcome` (`SENDING`, the register `STOP_MODE`) — not
+                // retried by the drain, the held resolver's (module docs).
                 // Already recorded as a per-doc failure by `process_one_doc`.
                 let _ = class;
                 break;
@@ -1434,6 +1523,18 @@ pub enum HoldFnDrainProjection {
     /// next-tick ER cohort dispatch + bounded Pattern B redrive.
     /// Exclusive to `SentNotFoundDowngrade` outcome.
     ErRedriveQueued,
+}
+
+/// bd `PRRO_GATE-e69` step 3 — a hold of a `SENT` / `KVT1` head whose `lastChk` could not be
+/// asked: the transport-level no-answer (`Kvt2ConfirmHoldReason::DpsTransport` →
+/// [`FailureClass::Transport`]). Every other hold class is an ANSWER (a server status, an
+/// authorization refusal, an undecodable reply, a receipt not usable yet) and is not this.
+fn lastchk_could_not_be_asked(class: FailureClass, projection: HoldFnDrainProjection) -> bool {
+    class == FailureClass::Transport
+        && matches!(
+            projection,
+            HoldFnDrainProjection::HeldAtSent | HoldFnDrainProjection::HeldAtKvt1
+        )
 }
 
 /// Map `RetryClass` → "is this a manual-recon-class outcome for
@@ -3080,6 +3181,11 @@ async fn dead_anchor_of(
     ))
 }
 
+/// The Critical row the drain's stop writes per shift it moves to manual reconciliation
+/// (entity `shift`; payload `current_shift_state` — the shift's state BEFORE the stop). Read
+/// back by `reconciliation::delivery_resume` as the stop's evidence.
+pub(crate) const DRAIN_STOP_EVENT: &str = "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL";
+
 /// W9b C4 drain manual-escalation wrapper — preserves the
 /// `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` event.  Caller (drain loop) returns
 /// the current summary IMMEDIATELY after (subsequent backlog docs are NOT
@@ -3099,7 +3205,7 @@ async fn escalate_drain_to_manual(
         failed_doc_id,
         failure_class,
         halt_position,
-        "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL",
+        DRAIN_STOP_EVENT,
         "OFFLINE_DRAIN_HALTED_NO_ESCALATABLE_SHIFT",
     )
     .await?
@@ -3270,8 +3376,10 @@ fn session_end_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId
 
 /// Deterministic synthetic `request_id` for the session-END inbox row
 /// (`sha256(session_end_idempotency_key)[..16]`, idempotent per offline
-/// session), so a re-drive re-fetches the same row.
-fn session_end_request_id(
+/// session), so a re-drive re-fetches the same row. Also how
+/// `reconciliation::delivery_resume` finds a session's END (its row carries no
+/// `offline_session_id`).
+pub(crate) fn session_end_request_id(
     fiscal_number: &str,
     session_id: OfflineSessionId,
 ) -> crate::db::models::ids::RequestId {

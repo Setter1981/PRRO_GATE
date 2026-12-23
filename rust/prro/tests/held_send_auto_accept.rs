@@ -2450,8 +2450,12 @@ async fn r8b_a_hold_restored_by_the_nc03_boot_rebuild_is_not_sent_again() {
     assert_hold_untouched(&app, 2, res).await;
 }
 
-/// R8 (E1a only) — an OFFLINE-origin hold whose latest check is its predecessor is not sent again:
-/// it is the drain's (slice E2). The permit itself does not apply the online seed rule to it.
+/// R8 — an OFFLINE-origin hold whose latest check is its predecessor is not sent again unless it
+/// is a drain hold: since slice E2 a transient hold of the drain is the resolver's
+/// (`tests/drain_hold_auto_resend.rs`), so the hold here is made one OUTSIDE the session being
+/// delivered (its session made `CLOSED`: not the register's live session — since bd
+/// `PRRO_GATE-e69` step 3 an `OPEN` session is the drain hold's too, after an interrupted drain).
+/// The permit itself does not apply the online seed rule to it.
 #[tokio::test]
 async fn r8c_an_offline_origin_hold_is_not_sent_again() {
     let (_dir, app) = boot_app().await;
@@ -2491,6 +2495,13 @@ async fn r8c_an_offline_origin_hold_is_not_sent_again() {
         let _ = app.drain_offline_backlog_scheduled(FN, &v).await;
     }
     assert_eq!(node_mode(app.db()).await, "STOP_MODE", "the drain is held");
+    sqlx::query(
+        "UPDATE offline_sessions SET state = 'CLOSED' WHERE fiscal_number = ? AND state = 'DRAINING'",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
     let (offline_no, prev): (Option<i64>, Option<Vec<u8>>) = sqlx::query_as(
         "SELECT offline_fiscal_no, previous_hash FROM fiscal_documents \
          WHERE fiscal_number = ? AND state = 'SENDING'",
