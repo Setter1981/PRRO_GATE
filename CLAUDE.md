@@ -205,13 +205,21 @@ the projection already holds.
 **An answer that is behind** (bd `PRRO_GATE-l78f`): when `lastChk` names one of this register's
 own taken documents BELOW the one asked about (`fiscal_documents::submitted_below_lnd_with_number`),
 the tax service's answer is behind our own proof — not a foreign check. The SENT probe
-(`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Warning
+(`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Info
 `SENT_PROBE_LAST_CHK_BEHIND` once per document per run, asked again on the next pass, counted
 toward no limit. The boot tip guard and `admin recheck-tip` read the same answer as
 `TipConsistency::AnswerBehind` (`TIP_GUARD_DEFERRED_ANSWER_BEHIND`): no block, and a standing block
 is neither lifted nor confirmed by it. A check that is not ours still escalates / blocks as before,
 and an EMPTY answer against a `SENT` document still escalates on purpose (bd `PRRO_GATE-r2vs`).
-Open: a tax service that stays behind for good leaves the document `SENT` without a bound.
+Fifteen minutes after the document's first such row (`ANSWER_BEHIND_SHOWN_AFTER_SECS`, by SQLite's
+clock; the one read is `fiscal_documents::waiting_answer_behind`) a person is shown it, in every
+node mode: the status's `TAX_ANSWER_BEHIND`, a line on the maintenance page, and — written only by
+the probe's arm — one Warning `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` per document for good. The problem
+journal classes it and `TIP_GUARD_DEFERRED_ANSWER_BEHIND` as the tax service's; a new problem of the
+first kind wakes the reporter, and the watchdog's `DOC_STUCK` skips only a `SENT` document that
+already has that row. It is a sign only: no transition, no limit (operator's decision 2026-12-23).
+Open: the drain's confirm does not know this answer (`KVT2_CONFIRM_STRUCTURAL_DRIFT`, bd
+`PRRO_GATE-acif`), and a person has no ruling on a document that waits for good (bd `PRRO_GATE-r2vs`).
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is

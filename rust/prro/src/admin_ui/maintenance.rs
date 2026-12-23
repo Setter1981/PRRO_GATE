@@ -226,8 +226,10 @@ fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
     }
     if !out.is_empty() {
         out.push_str(
-            "<p class=\"small\">Шлюз питає ДПС щохвилини й підтвердить документ сам. Якщо це \
-             триває довше години — зверніться до підтримки.</p>",
+            // "While the register is online": an offline register does not ask, so the sentence
+            // must be true in every mode the line is shown in.
+            "<p class=\"small\">Поки каса онлайн, шлюз питає ДПС щохвилини й підтвердить документ \
+             сам. Якщо це триває довше години — зверніться до підтримки.</p>",
         );
     }
     out

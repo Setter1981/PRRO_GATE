@@ -38,7 +38,7 @@ const CODE: &str = "TAX_ANSWER_BEHIND";
 /// The first words of the maintenance page's line.
 const LINE: &str = "ДПС відповідає із запізненням";
 /// The first words of what stands under it.
-const UNDER_THE_LINE: &str = "Шлюз питає ДПС щохвилини";
+const UNDER_THE_LINE: &str = "Поки каса онлайн, шлюз питає ДПС щохвилини";
 const GUARD_BEHIND: &str = "TIP_GUARD_DEFERRED_ANSWER_BEHIND";
 const MISMATCH: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
 const TICKS: usize = 7;
