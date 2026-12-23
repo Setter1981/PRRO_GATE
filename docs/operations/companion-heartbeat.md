@@ -11,6 +11,7 @@ Writers today:
 |---|---|---|
 | `webcheck-tee` | COM pass-through loaded **inside 1C's process** | `windows/webcheck-tee/src/Heartbeat.cs` |
 | `webcheck-mirror` | Replays the tee's spool against the gateway | `windows/webcheck-mirror/src/heartbeat.rs` |
+| `webcheck-answer` | Answers 1C from the gateway in WebCheck's place (`prro-webcheck-mirror answer`) | `windows/webcheck-mirror/src/heartbeat.rs`, `src/answer_service.rs` |
 | `maria304-tap` | Recorder between 1C and a Maria-304 | `windows/maria304-tap/src/heartbeat.rs` (fields: its README) |
 | `maria304-mirror` | Replays the tap's spool against the gateway | `windows/maria304-mirror/src/heartbeat.rs` (counters and kinds: its README) |
 
@@ -26,6 +27,8 @@ One companions folder per PC. The default is
   `PRRO_WEBCHECK_TEE_COMPANIONS` (of the 1C process) overrides the folder.
 - **webcheck-mirror** writes only when started with `run --heartbeat-dir <folder>`; there is no
   default. Point it at the same folder as the tee.
+- **webcheck-answer** writes only when started with `answer --heartbeat-dir <folder>` (the site kit's
+  service is); the same shape, `host` and timing as webcheck-mirror's.
 - **maria304-tap** always writes its heartbeat in its spool folder (its `status` reads it there),
   and ALSO in the companions folder when started with `--heartbeat-dir <folder>` (`run`, or
   `service install`). It writes every 10 s; it has no `rss_bytes` on Windows.
@@ -230,3 +233,31 @@ Error kinds:
 | `journal_write_failed` | The journal could not be appended to; the run stopped. |
 | `translation_gap` | WebCheck accepted a call the translator cannot read (one of the "should not happen" `not_mirrored` codes). |
 | `panic` | The mirror panicked; `text` = file:line:column and the message. Written by a panic hook before the process dies (best effort). |
+
+### webcheck-answer
+
+`host` and `rss_bytes` as webcheck-mirror's. Counted since the process started (no
+`counters_since`).
+
+| Counter | Kind | Meaning |
+|---|---|---|
+| `calls_answered` | count | Calls of 1C's add-in answered, whatever the answer. |
+| `calls_refused` | count | Of those: answered `false`. |
+| `documents_issued` | count | Documents the gateway issued for 1C's calls. |
+| `outcomes_unknown` | count | Documents whose outcome was not known when 1C was answered. |
+| `orphaned` | count | Documents left behind: issued, or perhaps issued, without 1C knowing. |
+| `prints_failed` | count | Issued documents that were not handed to the printer. |
+| `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed` | count | Failed writes of the state file, the journal, this file. |
+| `documents_pending` | **gauge** | Documents without a known outcome now. |
+| `orphans_kept` | **gauge** | Orphans nobody has dealt with (`answer-pending`). |
+| `not_printed_kept` | **gauge** | Documents that stand as not printed now. |
+| `stopped` | **gauge** | As webcheck-mirror's. |
+
+Any `documents_pending` or `orphans_kept` above zero for long is somebody's work
+([`webcheck-replacement.md`](webcheck-replacement.md)). Error kinds: `state_write_failed`,
+`journal_write_failed`, `panic`, as webcheck-mirror's.
+
+The gateway forwards the file like any other and the collector shows its counters on the install's
+page. The collector's **daily** figures and its trouble list know counters by name: of these only
+`state_writes_failed` and `journal_writes_failed`. The rest would have to be added there
+(`rust/prro-collector/src/reports.rs`).
