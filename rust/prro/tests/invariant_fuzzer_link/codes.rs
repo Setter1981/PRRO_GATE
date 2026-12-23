@@ -1,0 +1,682 @@
+//! The offline codes in the link lane (bd `PRRO_GATE-1v1`, step 5): the small pools and the
+//! automatic request for more ([`Op::Codes`], [`gateway::Pool`]), the faults on that request
+//! ([`Op::OnCodes`]), the re-chain of the undelivered offline tail by each of its two causes, and
+//! the properties P10 and P11.
+//!
+//! **P10 — codes** ([`Case::p10_codes`], after every step): a code is in at most one issued
+//! document; every code a document carries was given to this register by the server; what the server
+//! saw used it gave; the pool holds what arrived, less what a document took, less what an adoption
+//! dropped; a request is made only with the shift `OPENED`.
+//!
+//! **P11 — the printed hash** ([`Case::p11_printed_hashes`], after every round and every step): a
+//! document's hash changes only by an `OFFLINE_TAIL_RECHAINED` row that names the old one and the
+//! new one; the row's `count` is the number of the documents it names, each once; a document whose
+//! bytes ever left (a reservation with a started call; a send the link delivered or lost) changes
+//! neither its hash nor its stored signed file.
+//!
+//! **P6 and P4** each admit one thing more, exactly: P6 the two rows of [`CODES_FINDINGS`]'
+//! `CODES-1`; P4 the documented refusals of a short pool ([`Case::the_pool_is_short`]).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use proptest::prelude::*;
+use sha2::{Digest, Sha256};
+
+use super::person::Press;
+use super::{active_hold, is_shift_doc, not_issued, AuditRow, Case, Down, Kind, Op};
+use crate::gateway::{self, Pool};
+use crate::link::{CodesCall, CodesFault, Fate, LinkEvent};
+
+// ─── the generator ────────────────────────────────────────────────────────────────
+
+/// What this file adds to a case, drawn after everything else: the pool, and blocks each with its
+/// place among the case's steps.
+pub type Additions = (Pool, Vec<(prop::sample::Index, Vec<Op>)>);
+
+pub fn additions(regs: usize) -> impl Strategy<Value = Additions> {
+    let placed = |block: BoxedStrategy<Vec<Op>>, n: std::ops::RangeInclusive<usize>| {
+        proptest::collection::vec((any::<prop::sample::Index>(), block), n)
+    };
+    prop_oneof![
+        3 => placed(super::person::rest_block(regs), 0..=2)
+            .prop_map(|blocks| (Pool::Plenty, blocks)),
+        6 => (placed(codes_block(regs), 1..=2), placed(super::person::rest_block(regs), 0..=1))
+            .prop_map(|(mut blocks, rest)| {
+                blocks.extend(rest);
+                (Pool::Few, blocks)
+            }),
+        1 => placed(codes_block(regs), 1..=2).prop_map(|blocks| (Pool::Empty, blocks)),
+    ]
+}
+
+/// An outage of a sale or two — the pool is short after it — and `fault` on the request the loop
+/// makes when the register is back.
+fn ask(reg: usize, sales: usize, fault: CodesFault, down: bool) -> Vec<Op> {
+    let mut ops = vec![Op::LinkUp, Op::LinkDown(Down::Refused)];
+    ops.extend(sell(reg, sales));
+    ops.extend([Op::LinkUp, Op::OnCodes { fault, down }, Op::Ticks(6)]);
+    ops
+}
+
+fn sell(reg: usize, n: usize) -> Vec<Op> {
+    vec![
+        Op::Doc {
+            reg,
+            kind: Kind::Sale
+        };
+        n
+    ]
+}
+
+/// Mostly taken: the interesting half.
+fn took() -> impl Strategy<Value = bool> {
+    prop_oneof![3 => Just(true), 1 => Just(false)]
+}
+
+/// A block around the request for codes (see the module docs).
+pub fn codes_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+    prop_oneof![
+        // The answer lost, offline receipts on the old seed (the shift's Z now and then), the link
+        // back: the drain finds the request as the latest check and re-chains.
+        6 => (0..regs, 1..=2usize, took(), 1..=4usize, any::<bool>()).prop_map(
+            |(reg, before, took, after, z)| {
+                let mut ops = ask(reg, before, CodesFault::Drop { took }, false);
+                ops.extend(sell(reg, after));
+                if z {
+                    ops.push(Op::ZReport { reg });
+                }
+                ops.extend([Op::LinkUp, Op::Ticks(3)]);
+                ops
+            }
+        ),
+        // ... a restart or a kill between the request and the first offline receipt.
+        2 => (0..regs, 1..=2usize, 1..=3usize, any::<bool>()).prop_map(
+            |(reg, before, after, killed)| {
+                let mut ops = ask(reg, before, CodesFault::Drop { took: true }, false);
+                if killed {
+                    ops.extend([Op::Kill { n: 1, took: false }, Op::Ticks(1)]);
+                } else {
+                    ops.push(Op::Reboot);
+                }
+                ops.extend(sell(reg, after));
+                ops.extend([Op::LinkUp, Op::Ticks(3)]);
+                ops
+            }
+        ),
+        // ... a kill inside the drain tick that re-chains.
+        3 => (0..regs, 1..=3usize, 3..=6usize, any::<bool>()).prop_map(
+            |(reg, after, n, taken)| {
+                let mut ops = ask(reg, 1, CodesFault::Drop { took: true }, false);
+                ops.extend(sell(reg, after));
+                ops.extend([
+                    Op::LinkUp,
+                    Op::Kill { n, took: taken },
+                    Op::Ticks(1),
+                    Op::Ticks(3),
+                ]);
+                ops
+            }
+        ),
+        // ... a second request lost on top of the first.
+        2 => (0..regs, 1..=3usize).prop_map(|(reg, after)| {
+            let mut ops = ask(reg, 1, CodesFault::Drop { took: true }, false);
+            ops.extend([
+                Op::LinkUp,
+                Op::OnCodes {
+                    fault: CodesFault::Drop { took: true },
+                    down: false,
+                },
+                Op::Ticks(10),
+            ]);
+            ops.extend(sell(reg, after));
+            ops.extend([Op::LinkUp, Op::Ticks(3)]);
+            ops
+        }),
+        // ... an online sale with the link up (`settle_before_document`).
+        2 => (0..regs, 1..=2usize, took()).prop_map(|(reg, before, took)| {
+            let mut ops = ask(reg, before, CodesFault::Drop { took }, false);
+            ops.push(Op::LinkUp);
+            ops.extend(sell(reg, 1));
+            ops.push(Op::Ticks(2));
+            ops
+        }),
+        // The process dies at the request (CODES-2 when it was taken).
+        1 => (0..regs, any::<bool>(), any::<bool>()).prop_map(|(reg, took, down)| {
+            let mut ops = ask(reg, 1, CodesFault::Kill { took }, down);
+            ops.extend(sell(reg, 1));
+            ops.extend([Op::LinkUp, Op::Ticks(3)]);
+            ops
+        }),
+        // The request never leaves.
+        1 => (0..regs, 1..=2usize).prop_map(|(reg, after)| {
+            let mut ops = ask(reg, 1, CodesFault::Refuse, false);
+            ops.extend(sell(reg, after));
+            ops.extend([Op::LinkUp, Op::Ticks(3)]);
+            ops
+        }),
+        // The pool runs out inside an offline session.
+        2 => (0..regs, 5..=7usize).prop_map(|(reg, sales)| {
+            let mut ops = vec![Op::LinkUp, Op::Ticks(2), Op::LinkDown(Down::Refused)];
+            ops.extend(sell(reg, sales));
+            ops.extend([Op::LinkUp, Op::Ticks(3)]);
+            ops
+        }),
+        // The request refused -16: the server's offline session is open and the gateway's is not.
+        // Nothing truthful brings that about (the request waits for a delivered session), so the
+        // person says of the session's BEGIN, taken by the server, that it was not accepted.
+        2 => (0..regs).prop_map(|reg| {
+            let mut ops = vec![Op::LinkUp, Op::Ticks(3), Op::LinkDown(Down::Refused)];
+            ops.extend(sell(reg, 1));
+            ops.extend([
+                Op::DropAt { n: 2, took: true },
+                Op::Ticks(1),
+                Op::Person {
+                    reg,
+                    press: Press::Rule { truthful: false },
+                },
+                Op::LinkUp,
+                Op::Ticks(8),
+            ]);
+            ops
+        }),
+    ]
+    .boxed()
+}
+
+// ─── what must be reached ─────────────────────────────────────────────────────────
+
+const REQUEST_MADE: &str = "codes: a request made by the loop";
+const ANSWER_LOST: &str = "codes: a request taken, its answer lost";
+const SESSION_OPEN_REFUSAL: &str = "codes: a request refused -16 (the server's session is open)";
+const POOL_SHORT: &str = "codes: the pool out inside an offline session, a receipt refused";
+const KILL_IN_RECHAIN: &str = "re-chain: a kill inside the tick that re-chained";
+const KEPT_Z: &str = "re-chain: a kept Z delivered";
+
+/// Demanded as the lane's [`super::REACH`].
+pub const CODES_REACH: &[&str] = &[
+    REQUEST_MADE,
+    ANSWER_LOST,
+    SESSION_OPEN_REFUSAL,
+    POOL_SHORT,
+    "re-chain after a lost codes answer: a document or more",
+    "re-chain after a lost codes answer: 3 documents or more",
+    "re-chain after a ruling: a document or more",
+    "re-chain after a ruling: 3 documents or more",
+    "re-chain after a lost codes answer: the tail accepted",
+    "re-chain after a ruling: the tail accepted",
+    KEPT_Z,
+    KILL_IN_RECHAIN,
+    "deliver the rest refused: DELIVER_REST_OVER_SESSION_BEGIN",
+    "deliver the rest refused: DELIVER_REST_OVER_SHIFT_OPEN",
+    "deliver the rest refused: DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT",
+];
+
+/// The counters of one cause: `(any, three or more, the tail accepted)`.
+fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match cause {
+        "codes_request_confirmed_late" => Some((CODES_REACH[4], CODES_REACH[5], CODES_REACH[8])),
+        "ruling_not_accepted" => Some((CODES_REACH[6], CODES_REACH[7], CODES_REACH[9])),
+        _ => None,
+    }
+}
+
+// ─── the findings ─────────────────────────────────────────────────────────────────
+
+/// A finding of the codes' part, known and not fixed (as [`super::person::PersonFinding`]).
+pub struct CodesFinding {
+    pub id: &'static str,
+    pub condition: &'static str,
+    pub admitted: &'static str,
+    pub still_demanded: &'static str,
+    pub reproduction: &'static str,
+    pub note: &'static str,
+}
+
+pub const CODES_FINDINGS: &[CodesFinding] = &[
+    CodesFinding {
+        id: "CODES-1",
+        condition: "a link fault alone writes OFFLINE_CODES_REQUEST_AMBIGUOUS and \
+                    AUTO_REPLENISH_AMBIGUOUS as Critical: the link's log of the same step shows a \
+                    codes request of that same register whose answer did not come back",
+        admitted: "P6: these two rows of that register",
+        still_demanded: "P6 for every other row, AUTO_REPLENISH_FORK_SUSPECTED included; all else",
+        reproduction: "codes_1_a_lost_codes_answer_is_a_critical_row",
+        note: "Who reads the severity: the problem journal takes WARNING, ERROR and CRITICAL alike \
+               (problems/journal.rs); the maintenance page shows the register's newest CRITICAL row \
+               (admin_ui/maintenance.rs, last_critical). Nothing found that stops or blocks on it.",
+    },
+    CodesFinding {
+        id: "CODES-2",
+        condition: "the process died at a codes request of the register that the server took, and \
+                    the server has accepted no document of the register since",
+        admitted: "P4, P5, P6, P9 and P2's end for that register",
+        still_demanded: "P1, P2 after every step, P3, P7, P8, P10, P11; everything for the other \
+                         registers; WORKING after the remedy where there is one: an online receipt \
+                         held for the chain is ruled mac-reseed (person::REMEDIES), and from the \
+                         ruling on everything is asked of the register again",
+        reproduction: "codes_2_a_kill_at_a_taken_codes_request_blocks_the_register, \
+                       codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail",
+        note: "The ledger holds only AUTO_REPLENISH_ATTEMPT: nothing explains the server's tip. The \
+               link up at the start: BLOCKED (TIP_GUARD_STALE_LEDGER) — no document, no ruling, no \
+               adoption, and nothing the product offers brings it back. The link down, then an \
+               offline receipt: the session's BEGIN is held for the chain and mac-reseed is not \
+               defined for an offline document; the only way out cancels the customer's receipt \
+               and gives up the next sale too. The request's hash is known before the call \
+               (offline_code_replenish::replenish_signed_by builds the XML, then sends), so a row \
+               written before the send could carry it. `prro admin request-offline-codes` calls the \
+               same function and has the same hole, without even the AUTO_REPLENISH_ATTEMPT row.",
+    },
+];
+
+// ─── the case's part ──────────────────────────────────────────────────────────────
+
+/// The codes' part of a case's state.
+#[derive(Default)]
+pub struct Codes {
+    /// Every document's hash when last looked at.
+    hashes: HashMap<String, String>,
+    /// The documents whose bytes left: the digest of the stored signed file.
+    left: HashMap<String, [u8; 32]>,
+    /// The audit row P11 has read up to.
+    mark: i64,
+    /// The re-chained documents not yet seen accepted, and the cause.
+    rechained: BTreeMap<String, String>,
+    /// Codes an adoption dropped, by register.
+    dropped: HashMap<usize, i64>,
+    /// CODES-2: the register, and how many documents the server had of it.
+    unexplained: HashMap<usize, usize>,
+}
+
+impl Case {
+    fn reg_of(&self, fn_id: &str) -> Option<usize> {
+        self.lane.registers.iter().position(|r| r.fn_id == fn_id)
+    }
+
+    /// CODES-2 on register `reg` (see [`CODES_FINDINGS`]).
+    pub(super) fn tip_unexplained(&self, reg: usize) -> bool {
+        self.codes.unexplained.get(&reg).is_some_and(|had| {
+            let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+            peer.wire_issues().len() == *had
+        })
+    }
+
+    /// CODES-2 with a way out: an online receipt is held for the chain, and the `mac-reseed`
+    /// ruling is defined for it. (A shift document has none, an offline document has none.)
+    pub(super) async fn freed_by_a_reseed(&self, reg: usize) -> bool {
+        let hold = active_hold(self.lane.db(), &self.lane.registers[reg].fn_id).await;
+        self.tip_unexplained(reg)
+            && hold.is_some_and(|h| {
+                h.online && !is_shift_doc(&h.doc_type) && h.doc_type != "OFFLINE_SESSION_END"
+            })
+    }
+
+    /// The reseed was done: CODES-2 is over, every property is asked of the register again.
+    pub(super) fn the_tip_is_explained(&mut self, reg: usize) {
+        self.codes.unexplained.remove(&reg);
+    }
+
+    /// The step's requests for codes: the reach counters, CODES-2's registers.
+    pub(super) fn look_at_codes_calls(&mut self, calls: &[CodesCall]) {
+        for c in calls {
+            self.reach.insert(REQUEST_MADE);
+            let fate = match (c.fate, c.refused) {
+                (_, Some(code)) => format!("refused {code}"),
+                (Fate::Served, None) => "served".into(),
+                (fate, None) => format!("{fate:?}, taken: {}", c.reached),
+            };
+            self.note(format!("a codes request of {}: {fate}", c.fn_id));
+            self.person.count(format!("codes request: {fate}"));
+            if c.taken_unanswered() {
+                self.reach.insert(ANSWER_LOST);
+            }
+            if c.refused == Some(-16) {
+                self.reach.insert(SESSION_OPEN_REFUSAL);
+            }
+            if c.fate == Fate::Killed && c.taken_unanswered() {
+                let had = self.lane.link.peer(&c.fn_id).wire_issues().len();
+                if let Some(reg) = self.reg_of(&c.fn_id) {
+                    self.codes.unexplained.insert(reg, had);
+                    self.findings.insert("CODES-2");
+                }
+            }
+        }
+    }
+
+    /// CODES-1: the Critical rows P6 admits, by `audit_id` (see [`CODES_FINDINGS`]).
+    pub(super) async fn codes_rows_admitted(
+        &mut self,
+        rows: &[AuditRow],
+        calls: &[CodesCall],
+    ) -> HashSet<i64> {
+        let mut admitted = HashSet::new();
+        for (id, event, severity, ..) in rows {
+            if severity != "CRITICAL"
+                || !matches!(
+                    event.as_str(),
+                    "OFFLINE_CODES_REQUEST_AMBIGUOUS" | "AUTO_REPLENISH_AMBIGUOUS"
+                )
+            {
+                continue;
+            }
+            let register: String =
+                sqlx::query_scalar("SELECT entity_id FROM audit_log WHERE audit_id = ?")
+                    .bind(id)
+                    .fetch_one(self.lane.db())
+                    .await
+                    .unwrap();
+            if calls
+                .iter()
+                .any(|c| c.fn_id == register && c.fate != Fate::Served)
+            {
+                admitted.insert(*id);
+                self.findings.insert("CODES-1");
+                self.person.count(format!("CODES-1 admitted: {event}"));
+            }
+        }
+        admitted
+    }
+
+    /// The register a Critical row is about, when it is one under CODES-2.
+    pub(super) async fn rows_of_unexplained_tips(&self, rows: &[AuditRow]) -> HashSet<i64> {
+        let mut admitted = HashSet::new();
+        if self.codes.unexplained.is_empty() {
+            return admitted;
+        }
+        for (id, _, severity, payload, _) in rows {
+            if severity != "CRITICAL" {
+                continue;
+            }
+            let entity: String =
+                sqlx::query_scalar("SELECT entity_id FROM audit_log WHERE audit_id = ?")
+                    .bind(id)
+                    .fetch_one(self.lane.db())
+                    .await
+                    .unwrap();
+            let about = self
+                .lane
+                .registers
+                .iter()
+                .position(|r| r.fn_id == entity || payload.contains(&r.fn_id));
+            if about.is_some_and(|reg| self.tip_unexplained(reg)) {
+                admitted.insert(*id);
+            }
+        }
+        admitted
+    }
+
+    /// P4's documented refusals of a pool too short for the receipt: the three codes, each only
+    /// with as few free codes as its own rule says (`inline::enforce_offline_close_reserve`,
+    /// `ensure_offline_session_begin`, `auto_entry`).
+    pub(super) async fn the_pool_is_short(&mut self, reg: usize, code: &str) -> bool {
+        let fn_id = self.lane.registers[reg].fn_id.clone();
+        let (free, begin): (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM offline_codes \
+                      WHERE fiscal_number = ?1 AND consumed_at IS NULL), \
+                    EXISTS (SELECT 1 FROM fiscal_documents fd \
+                            JOIN offline_sessions s \
+                              ON s.offline_session_id = fd.offline_session_id \
+                            WHERE s.fiscal_number = ?1 AND s.state = 'OPEN' \
+                              AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
+                              AND fd.state IN ('OFFLINE_LOCAL_ACK', 'SENDING', 'SENT', 'KVT1', \
+                                               'KVT2', 'ACK'))",
+        )
+        .bind(&fn_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
+        let short = match code {
+            "OFFLINE_CODE_RESERVE_HELD" => free < 2 + i64::from(!begin),
+            "OFFLINE_SESSION_BEGIN_PENDING" => free == 0 && !begin,
+            "DPS_UNREACHABLE" => free == 0,
+            _ => false,
+        };
+        if short {
+            if begin {
+                self.reach.insert(POOL_SHORT);
+            }
+            self.person.count(format!("the pool short: {code}"));
+        }
+        short
+    }
+
+    /// P10 (see the module docs).
+    pub(super) async fn p10_codes(&mut self, rows: &[AuditRow], calls: &[CodesCall]) {
+        if self.reads.is_some() {
+            return;
+        }
+        for (_, event, _, payload, _) in rows {
+            if event != "REGISTER_ADOPTED_FROM_TAX_SERVICE" {
+                continue;
+            }
+            let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+            let n = p["offline_codes_dropped"]["count"].as_i64().unwrap_or(0);
+            let reg = (0..self.lane.registers.len())
+                .find(|&r| payload.contains(&self.lane.registers[r].fn_id));
+            if let Some(reg) = reg {
+                *self.codes.dropped.entry(reg).or_insert(0) += n;
+            }
+        }
+        if let Some(c) = calls.iter().find(|c| c.shift_state != "OPENED") {
+            self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
+        }
+        for reg in 0..self.lane.registers.len() {
+            let fn_id = self.lane.registers[reg].fn_id.clone();
+            let arrived = self.lane.link.codes_arrived(&fn_id);
+            let given: HashSet<&String> = arrived.iter().collect();
+            let docs = gateway::ledger(self.lane.db(), &fn_id).await;
+            let mut issued: HashMap<&String, &gateway::LedgerDoc> = HashMap::new();
+            let mut used: HashSet<&String> = HashSet::new();
+            for d in &docs {
+                let Some(code) = &d.offline_code else {
+                    continue;
+                };
+                if !given.contains(code) {
+                    self.fail(
+                        P10,
+                        format!("{fn_id}: a code the server never gave the register: {d:?}"),
+                    );
+                }
+                used.insert(code);
+                if not_issued(&d.state) {
+                    continue;
+                }
+                if let Some(other) = issued.insert(code, d) {
+                    self.fail(
+                        P10,
+                        format!("{fn_id}: one code in two issued documents: {other:?}, {d:?}"),
+                    );
+                }
+            }
+            let free: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \
+                   AND consumed_at IS NULL",
+            )
+            .bind(&fn_id)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap();
+            let dropped = self.codes.dropped.get(&reg).copied().unwrap_or(0);
+            let want = arrived.len() as i64 - used.len() as i64 - dropped;
+            if free != want {
+                self.fail(
+                    P10,
+                    format!(
+                        "{fn_id}: {free} free codes, not {want}: {} arrived, {} in documents, \
+                         {dropped} dropped by an adoption",
+                        arrived.len(),
+                        used.len()
+                    ),
+                );
+            }
+            let peer = self.lane.link.peer(&fn_id);
+            let gave: HashSet<String> = peer.issued_codes().into_iter().collect();
+            if gave.len() != peer.issued_codes().len() {
+                self.fail(P10, format!("{fn_id}: the server gave one code twice"));
+            }
+            if let Some(code) = peer.used_codes().iter().find(|c| !gave.contains(*c)) {
+                self.fail(
+                    P10,
+                    format!("{fn_id}: the server took a code it never gave: {code}"),
+                );
+            }
+        }
+    }
+
+    /// The stored signed file's digest.
+    async fn signed_file(&self, document_id: &str) -> [u8; 32] {
+        let content: Vec<u8> = sqlx::query_scalar(
+            "SELECT content FROM document_files WHERE lower(hex(document_id)) = ? \
+               AND kind = 'SIGNED_XML'",
+        )
+        .bind(document_id)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap()
+        .unwrap_or_default();
+        Sha256::digest(&content).into()
+    }
+
+    /// P11 (see the module docs), over what happened since it last looked. `round`: the link's
+    /// events of the round just made.
+    pub(super) async fn p11_printed_hashes(&mut self, round: &[LinkEvent]) {
+        if self.reads.is_some() {
+            return;
+        }
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT audit_id, COALESCE(event_payload_json, '') FROM audit_log \
+             WHERE audit_id > ? AND event_type = 'OFFLINE_TAIL_RECHAINED' ORDER BY audit_id",
+        )
+        .bind(self.codes.mark)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        let docs: Vec<(String, String, String, String, bool)> = sqlx::query_as(
+            "SELECT lower(hex(fd.document_id)), lower(hex(fd.unsigned_xml_sha256)), fd.state, \
+                    fd.doc_type, \
+                    EXISTS (SELECT 1 FROM delivery_reservation r \
+                            WHERE r.document_id = fd.document_id AND r.call_started_at IS NOT NULL) \
+             FROM fiscal_documents fd WHERE fd.unsigned_xml_sha256 IS NOT NULL",
+        )
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        for (id, payload) in &rows {
+            self.codes.mark = *id;
+            self.a_rechain_row(payload);
+        }
+        if !rows.is_empty()
+            && round
+                .iter()
+                .any(|e| e.fate == Fate::Killed && matches!(e.phase, "probe" | "drain"))
+        {
+            self.reach.insert(KILL_IN_RECHAIN);
+        }
+        if !rows.is_empty() {
+            for (id, was) in self.codes.left.clone() {
+                if self.signed_file(&id).await != was {
+                    self.fail(
+                        P11,
+                        format!("the bytes of {id} had left, and its stored file changed"),
+                    );
+                }
+            }
+        }
+        for (id, hash, state, doc_type, left) in docs {
+            if let Some(known) = self.codes.hashes.get(&id) {
+                if known != &hash {
+                    self.fail(
+                        P11,
+                        format!(
+                            "{doc_type} {id} ({state}): its hash went {known} -> {hash}, and no \
+                             OFFLINE_TAIL_RECHAINED row says so"
+                        ),
+                    );
+                }
+            }
+            if left && !self.codes.left.contains_key(&id) {
+                let file = self.signed_file(&id).await;
+                self.codes.left.insert(id.clone(), file);
+            }
+            if state == "ACK" {
+                if let Some(cause) = self.codes.rechained.remove(&id) {
+                    if let Some((_, _, accepted)) = reach_of(&cause) {
+                        self.reach.insert(accepted);
+                    }
+                    if doc_type == "Z_REPORT" && cause == "ruling_not_accepted" {
+                        self.reach.insert(KEPT_Z);
+                    }
+                }
+            }
+            self.codes.hashes.insert(id, hash);
+        }
+    }
+
+    /// One `OFFLINE_TAIL_RECHAINED` row: what it says is applied to the hashes known.
+    fn a_rechain_row(&mut self, payload: &str) {
+        let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        let cause = text(&p["cause"]);
+        let documents = p["documents"].as_array().cloned().unwrap_or_default();
+        if documents.is_empty() || p["count"].as_u64() != Some(documents.len() as u64) {
+            self.fail(P11, format!("the row's count is not its documents: {payload}"));
+        }
+        let Some((any, three, _)) = reach_of(&cause) else {
+            self.fail(P11, format!("a cause the lane does not know: {payload}"));
+        };
+        self.reach.insert(any);
+        if documents.len() >= 3 {
+            self.reach.insert(three);
+        }
+        self.person.count(format!("re-chain, {cause}"));
+        let mut named = HashSet::new();
+        for d in &documents {
+            let (id, old, new) = (
+                text(&d["document_id"]),
+                text(&d["printed_sha256"]),
+                text(&d["new_sha256"]),
+            );
+            if !named.insert(id.clone()) {
+                self.fail(P11, format!("{id} is twice in one row: {payload}"));
+            }
+            if let Some(known) = self.codes.hashes.get(&id) {
+                if known != &old {
+                    self.fail(
+                        P11,
+                        format!("{id}: the row's old hash is {old}, it was {known}"),
+                    );
+                }
+            }
+            let delivered = hash32(&old)
+                .is_some_and(|h| self.lane.link.attempts(&h).delivered_or_lost > 0);
+            if delivered || self.codes.left.contains_key(&id) {
+                self.fail(
+                    P11,
+                    format!("{id}: its bytes had left, and it was re-chained: {payload}"),
+                );
+            }
+            self.codes.hashes.insert(id.clone(), new);
+            self.codes.rechained.insert(id, cause.clone());
+        }
+    }
+
+    /// The first look, over the prefix's documents.
+    pub(super) async fn codes_begin(&mut self) {
+        self.codes.mark = self.audit_mark;
+        let calls = self.lane.link.take_codes_calls();
+        self.look_at_codes_calls(&calls);
+        self.p11_printed_hashes(&[]).await;
+    }
+}
+
+const P10: &str = "P10 (codes: given by the server, each used once)";
+const P11: &str = "P11 (a printed hash changes only by a recorded re-chain)";
+
+fn hash32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes: Result<Vec<u8>, _> = (0..32)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16))
+        .collect();
+    bytes.ok()?.try_into().ok()
+}

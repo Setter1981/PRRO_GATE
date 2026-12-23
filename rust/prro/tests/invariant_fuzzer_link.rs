@@ -884,35 +884,42 @@ async fn plumbing_a_lost_codes_answer_and_the_tail_re_chained() {
     server_is_the_ledgers_chain(&lane, &fn_id, "re-chained").await;
 }
 
-/// What the register does when the process died at the request, the request taken — the link up at
-/// the start; down at the start and a sale offline; down at the start, then up and a sale online —
-/// and what each button answers then.
-#[tokio::test]
-async fn probe_a_kill_at_the_codes_request() {
+/// Where the person finds the register after the process died at a TAKEN codes request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterTheKill {
+    /// The link up at the start.
+    LinkUp,
+    /// The link down at the start; a sale offline; the link back.
+    OfflineSale,
+    /// The link down at the start, then back; a sale online.
+    OnlineSale,
+}
+
+/// The process dies at the automatic codes request, the server took it; six rounds of the link up
+/// later the person does `acts` one by one (a button, or `sale` / `z` from the POS). Gives the last
+/// sale's answer code, the register's mode, and the story.
+async fn after_a_kill_at_a_taken_codes_request(
+    after: AfterTheKill,
+    acts: &[&str],
+) -> (String, String, String) {
     use prro::operator_actions::ActionRequest;
     let mut said = Vec::new();
-    for (what, down, up_before_the_sale) in [
-        ("the link up at the start", false, false),
-        ("the link down at the start, a sale offline", true, false),
-        ("the link down at the start, a sale online", true, true),
-    ] {
+    let mut last_sale = String::new();
+    let (down, up_before_the_sale) = (
+        after != AfterTheKill::LinkUp,
+        after == AfterTheKill::OnlineSale,
+    );
+    let mode;
+    {
         let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
         let fn_id = lane.fns()[0].clone();
-        lane.link
-            .on_codes(link::CodesFault::Kill { took: true });
         if down {
             lane.link.down_after_a_kill();
         }
-        open_online(&mut lane).await;
-        lane.link.set(LinkState::Refused);
-        sale_done(&mut lane, "outage-1").await;
-        lane.link.set(LinkState::Up);
-        lane.link
-            .on_codes(link::CodesFault::Kill { took: true });
-        lane.ticks(5).await;
+        a_codes_request_under(&mut lane, Some(link::CodesFault::Kill { took: true })).await;
+        assert_eq!(lane.kills, 1);
         said.push(format!(
-            "== {what}; kills {}: {}",
-            lane.kills,
+            "after the kill: {}",
             describe(&lane, &fn_id).await
         ));
         if up_before_the_sale {
@@ -925,12 +932,7 @@ async fn probe_a_kill_at_the_codes_request() {
         said.push(format!("6 rounds: {}", describe(&lane, &fn_id).await));
         let fiscal_number = fn_id.clone();
         let reason = "probe".to_string();
-        let presses: &[&str] = if down {
-            &["mac-reseed", "check-held", "resume-delivery", "sale", "sale", "z"]
-        } else {
-            &["recheck-tip", "adopt-register", "mac-reseed", "z", "sale"]
-        };
-        for name in presses.iter().copied() {
+        for name in acts.iter().copied() {
             if name == "z" {
                 let idem = format!("z-{}", said.len());
                 let a = lane.pos(0, "Z_REPORT", &idem, NO_GOODS).await;
@@ -941,6 +943,7 @@ async fn probe_a_kill_at_the_codes_request() {
                 lane.ticks(6).await;
                 let idem = format!("again-{}", said.len());
                 let a = lane.pos(0, "SELL", &idem, CASH_SALE).await;
+                last_sale = a.as_ref().map(|a| a.code.clone()).unwrap_or_default();
                 said.push(format!("a sale: {a:?}"));
                 said.push(describe(&lane, &fn_id).await);
                 continue;
@@ -1013,6 +1016,8 @@ async fn probe_a_kill_at_the_codes_request() {
                 describe(&lane, &fn_id).await
             ));
         }
+        mode = node_mode(lane.db(), &fn_id).await;
+        said.push(codes_story(&lane).await);
     }
     let cut: Vec<String> = said
         .iter()
@@ -1024,7 +1029,101 @@ async fn probe_a_kill_at_the_codes_request() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    panic!("\nTRACE   {}", cut.join("\nTRACE   "));
+    (last_sale, mode, cut.join("\nTRACE   "))
+}
+
+/// CODES-2, the link up at the start. The PC dies at the automatic request for offline codes, after
+/// the tax service took it; nothing in the ledger explains the tax service's tip (only
+/// `AUTO_REPLENISH_ATTEMPT` is written before the call), and the start's tip guard blocks the
+/// register. No document (a sale and a Z: `NODE_BLOCKED`), no ruling (nothing is held), no adoption
+/// (`ADOPT_SHIFT_OPEN`: a request is made only with the shift open), and `recheck-tip` keeps the
+/// block: the shop stands, and nothing the product offers brings it back.
+#[tokio::test]
+#[ignore = "CODES-2: a known finding, not fixed"]
+async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
+    let acts = [
+        "recheck-tip",
+        "adopt-register",
+        "check-held",
+        "mac-reseed",
+        "z",
+        "sale",
+    ];
+    let (sale, mode, story) =
+        after_a_kill_at_a_taken_codes_request(AfterTheKill::LinkUp, &acts).await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+}
+
+/// CODES-2, the link down at the start and a sale made offline: the drain does not explain the tax
+/// service's tip, the session's BEGIN is refused for the chain and held. `mac-reseed`, which the
+/// refusal of `retry-delivery` names, is "not defined for an offline-origin document"; "deliver the
+/// rest" is refused over a BEGIN.
+#[tokio::test]
+#[ignore = "CODES-2: a known finding, not fixed"]
+async fn codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail() {
+    let acts = [
+        "retry-delivery",
+        "mac-reseed",
+        "deliver-rest",
+        "resume-delivery",
+        "sale",
+    ];
+    let (sale, mode, story) =
+        after_a_kill_at_a_taken_codes_request(AfterTheKill::OfflineSale, &acts).await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+}
+
+/// The same register's only way out, and its price: "not accepted (offline)" cancels the receipt
+/// the customer holds, the next sale is stopped for the chain, and `mac-reseed` over THAT one — an
+/// online document — gives the seed right.
+#[tokio::test]
+async fn a_kill_at_a_taken_codes_request_offline_costs_two_receipts() {
+    let acts = ["not-accepted", "sale", "mac-reseed", "sale", "sale"];
+    let (sale, mode, story) =
+        after_a_kill_at_a_taken_codes_request(AfterTheKill::OfflineSale, &acts).await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+    assert!(story.contains("SELL:CANCELLED"), "\nTRACE   {story}");
+}
+
+/// CODES-2 with an online sale after it: held for the chain, and `mac-reseed` with the seed the tax
+/// service's latest check gives brings the register back (the sale itself is not registered).
+#[tokio::test]
+async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_reseed() {
+    let acts = ["retry-delivery", "mac-reseed", "sale", "sale"];
+    let (sale, mode, story) =
+        after_a_kill_at_a_taken_codes_request(AfterTheKill::OnlineSale, &acts).await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+}
+
+/// CODES-1. The link drops the answer of the automatic request for offline codes, and the journal
+/// gets two Critical rows, though the register goes on selling and settles it by itself.
+#[tokio::test]
+#[ignore = "CODES-1: a known finding, not fixed"]
+async fn codes_1_a_lost_codes_answer_is_a_critical_row() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    a_codes_request_under(&mut lane, Some(link::CodesFault::Drop { took: true })).await;
+    let critical: Vec<String> =
+        sqlx::query_scalar("SELECT event_type FROM audit_log WHERE severity = 'CRITICAL'")
+            .fetch_all(lane.db())
+            .await
+            .unwrap();
+    assert!(critical.is_empty(), "\nTRACE   {critical:?}");
 }
 
 /// Three registers in one gateway over one database and one link: each its own server.

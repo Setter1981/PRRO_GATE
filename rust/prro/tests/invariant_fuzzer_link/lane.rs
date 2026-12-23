@@ -82,9 +82,12 @@ use super::link::{CallKind, CodesFault, Fate, LinkState};
 use super::read_fault::FaultKind;
 use super::reads::Reads;
 
+#[path = "codes.rs"]
+pub mod codes;
 #[path = "person.rs"]
 pub mod person;
 
+use codes::Codes;
 use person::{Person, Press};
 
 /// P4's bound: whole rounds after the link last changed by which a register that had something in
@@ -363,9 +366,15 @@ pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
         }
         ops
     });
-    // The lane's own steps are drawn first: a committed seed keeps drawing the same ones.
-    (own, person::additions(regs)).prop_map(|(own, additions)| {
-        let mut ops = person::with_the_person(own, additions);
+    // The lane's own steps are drawn first, then the person's, then the codes': a committed seed
+    // keeps drawing the same ones of each.
+    (own, person::additions(regs), codes::additions(regs)).prop_map(|(own, additions, codes)| {
+        let (pool, blocks) = codes;
+        let steps = person::with_the_person(own, additions);
+        let mut ops = person::with_the_person(steps, (None, blocks));
+        if pool != gateway::Pool::Plenty {
+            ops.insert(0, Op::Codes(pool));
+        }
         let mut total = 0usize;
         for op in ops.iter_mut() {
             if let Op::Ticks(n) = op {
@@ -684,10 +693,10 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
          {fuzz_cases}; the rest: the regression seeds)"
     );
     let Some(s) = guard.as_ref() else {
-        return [REACH, person::PERSON_REACH].concat();
+        return [REACH, codes::CODES_REACH, person::PERSON_REACH].concat();
     };
     let mut not_reached = Vec::new();
-    for name in REACH {
+    for name in REACH.iter().chain(codes::CODES_REACH) {
         let n = s.reach.get(name).copied().unwrap_or(0);
         let mark = if n == 0 {
             not_reached.push(*name);
@@ -795,6 +804,8 @@ pub struct Case {
     pub reads: Option<Reads>,
     /// The support person's part.
     person: Person,
+    /// The offline codes' part.
+    codes: Codes,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
 }
@@ -846,6 +857,7 @@ impl Case {
             masked_regs: HashSet::new(),
             reads,
             person: Person::default(),
+            codes: Codes::default(),
             asked: "",
         };
         let elsewhere: BTreeSet<usize> = ops
@@ -876,6 +888,7 @@ impl Case {
             );
         }
         case.audit_mark = case.audit_max().await;
+        case.codes_begin().await;
         case
     }
 
@@ -1219,6 +1232,7 @@ impl Case {
             let alive = self.lane.ticks(1).await;
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
+            self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
                 let fn_id = self.lane.registers[reg].fn_id.clone();
                 if let Some(h) = hold {
@@ -1412,6 +1426,9 @@ impl Case {
     async fn after_step(&mut self, gaps_before: &[Gaps]) {
         let events = self.lane.link.take_events();
         self.look_at_events(&events).await;
+        self.p11_printed_hashes(&events).await;
+        let calls = self.lane.link.take_codes_calls();
+        self.look_at_codes_calls(&calls);
         if self.lane.boots_link_down > 0 {
             self.reach.insert("a boot with the link down");
         }
@@ -1457,6 +1474,13 @@ impl Case {
                 "AUTO_GO_OFFLINE" => {
                     self.reach.insert("an automatic offline entry");
                 }
+                "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
+                    let code = p["code"].as_str().unwrap_or("?");
+                    self.person.count(format!("re-chain refused: {code}"));
+                }
+                "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ" => {
+                    self.person.count("re-chain not judged: the tip not read");
+                }
                 "HELD_AUTO_RESOLVED" => match p["proof"].as_str() {
                     Some("last_chk") => {
                         self.reach
@@ -1474,7 +1498,10 @@ impl Case {
         self.p1_ledger("after the step").await;
         self.p2_server_holds_what_was_issued().await;
         self.reads_state().await;
-        self.p6_no_critical_row(&rows, gaps_before, &gaps_after);
+        self.p10_codes(&rows, &calls).await;
+        let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
+        admitted.extend(self.rows_of_unexplained_tips(&rows).await);
+        self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
         }
@@ -1648,7 +1675,10 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
+        if matches!(ans, Ans::Done { .. })
+            || self.person.misled.contains(&reg)
+            || self.tip_unexplained(reg)
+        {
             return;
         }
         let now = self.gaps(reg).await;
@@ -1686,6 +1716,12 @@ impl Case {
         let g4_own = now.g4 && own_hold;
         if g1 || g2 || g4 || g4_own || self.reads_explains(reg).is_some() {
             return;
+        }
+        // The offline codes are short: the product's documented refusals.
+        if let Some(code) = refused_code {
+            if self.the_pool_is_short(reg, code).await {
+                return;
+            }
         }
         if self.reads_admits_refusal(reg, ans).await {
             return;
@@ -1749,7 +1785,9 @@ impl Case {
         loop {
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if self.person.misled.contains(&reg) {
+                if self.person.misled.contains(&reg)
+                    || (self.tip_unexplained(reg) && !self.freed_by_a_reseed(reg).await)
+                {
                     continue;
                 }
                 if let Err(why) = self.working(reg).await {
@@ -1922,9 +1960,13 @@ impl Case {
 
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
-    async fn p2_final(&self) {
+    async fn p2_final(&mut self) {
+        let mut unconfirmed = 0;
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
+            if self.masked_regs.contains(&reg)
+                || self.person.misled.contains(&reg)
+                || self.tip_unexplained(reg)
+            {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
@@ -1970,10 +2012,13 @@ impl Case {
                 if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
                     continue;
                 }
-                // PERSON-4: never confirmed, its request is answered 202 for good.
+                // PERSON-4 (and PERSON-1): a document of the current shift never confirmed, its
+                // request answered 202 for good.
                 if row.is_some_and(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
-                    && self.dead_end(reg).await.is_some()
+                    && matches!(self.dead_end(reg).await, Some("PERSON-1" | "PERSON-4"))
+                    && self.of_the_current_shift(reg, &id).await
                 {
+                    unconfirmed += 1;
                     continue;
                 }
                 if self.reads_admits_at_server(reg, &id).await {
@@ -1991,11 +2036,21 @@ impl Case {
                 }
             }
         }
+        for _ in 0..unconfirmed {
+            self.person
+                .count("P2's end: an unconfirmed document of a dead shift admitted");
+        }
     }
 
-    /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, or a
-    /// person's own action.
-    fn p6_no_critical_row(&self, rows: &[AuditRow], before: &[Gaps], after: &[Gaps]) {
+    /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, a person's
+    /// own action, or a codes finding (`of_codes`, by `audit_id`: [`codes::CODES_FINDINGS`]).
+    fn p6_no_critical_row(
+        &self,
+        rows: &[AuditRow],
+        before: &[Gaps],
+        after: &[Gaps],
+        of_codes: &HashSet<i64>,
+    ) {
         let fns: Vec<&str> = (self.lane.registers.iter())
             .map(|r| r.fn_id.as_str())
             .collect();
@@ -2013,6 +2068,7 @@ impl Case {
                 r.2 == "CRITICAL"
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
+                    && !of_codes.contains(&r.0)
                     && !misled(r)
             })
             .collect();
