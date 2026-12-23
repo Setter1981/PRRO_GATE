@@ -276,16 +276,27 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                     latest check is a codes request (so it took no document since), and nothing else \
                     keeps the register from WORKING",
         admitted: "P5 and P9 in the settle, for that register: after G4_WAIT rounds the lane makes \
-                   ONE sale on it (once per register and case, counted)",
-        still_demanded: "WORKING after that sale, and every other property throughout",
+                   ONE sale on it (counted); and a SECOND one (counted apart) when the whole \
+                   condition holds again behind another request, which the server took after the \
+                   first sale. The same request again, or a third time, is red",
+        still_demanded: "WORKING after the sale, and every other property throughout",
         reproduction: "codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt",
         note: "The request need not be lost: an ordinary granted one does it. The check has no id of \
                a document of ours, so the confirmation is KVT2_CONFIRM_STRUCTURAL_DRIFT on every \
                tick and the chain proof, which would hold, is never asked. A receipt so resting \
                refuses the shift's Z (503 Z_QUIESCENCE_PENDING), after a restart too. The five-tick \
                bound never fires here, for a SHIFT_OPEN of the current shift either: it counts \
-               only SupersededHeld ticks, and these are errors. Any newer accepted document cures \
-               it, a service cash-in too (a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in).",
+               only SupersededHeld ticks, and these are errors. A newer accepted document cures \
+               it, a service cash-in too (a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in) \
+               — unless the next codes request comes before the pass that confirms: the document \
+               also lifts the stop of that request \
+               (a_cure_sale_followed_by_a_codes_request_needs_a_second_one). In production the \
+               request is not made in the sale's flow: only the probe loop's tick asks (60 s, \
+               config/mod.rs:779), when its look for codes is due (runtime/supervisor.rs:2563; every \
+               300 s, config/mod.rs:648), and the confirming pass runs every 60 s \
+               (config/mod.rs:903). So the confirmation normally comes first; the request does only \
+               when its look falls between the sale and the next confirming pass. (The lane looks \
+               for codes far more often.)",
     },
     CodesFinding {
         id: "CODES-4",
@@ -357,8 +368,8 @@ pub struct Codes {
     dropped: HashMap<usize, i64>,
     /// CODES-2: the register, and how many documents the server had of it.
     unexplained: HashMap<usize, usize>,
-    /// CODES-3: the registers the settle made its one sale on.
-    one_sale: HashSet<usize>,
+    /// CODES-3: the sales the settle made, by register.
+    cure_sales: HashMap<usize, Vec<CureSale>>,
     /// CODES-4: the hashes of the requests the server took whose answer the link dropped.
     answer_lost: HashSet<[u8; 32]>,
     /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
@@ -370,6 +381,21 @@ pub struct Codes {
     dead_requests: HashMap<String, bool>,
     /// REST-1: the stored rulings "deliver the rest" over a document the server held.
     overruled: Vec<Overruled>,
+}
+
+/// A codes request the server took: its content's hash, and which one of the register's it was.
+#[derive(Debug, Clone, Copy)]
+struct Request {
+    hash: [u8; 32],
+    number: u64,
+}
+
+/// One sale of CODES-3's cure: the request it was made behind, and whether the server took it (it
+/// was the latest check right after).
+#[derive(Debug)]
+struct CureSale {
+    behind: Request,
+    sale_was_the_latest: bool,
 }
 
 /// An untruthful "not accepted — deliver the rest" the gateway stored (REST-1).
@@ -570,16 +596,14 @@ impl Case {
 
     /// CODES-3 on register `reg` (see [`CODES_FINDINGS`]): nothing keeps it from WORKING but online
     /// documents in `KVT1` that the server holds, and the server's latest check is a codes request
-    /// (so the server took no document of the register since: a document would be the latest).
-    async fn shut_behind_a_codes_request(&self, reg: usize) -> bool {
+    /// (so the server took no document of the register since: a document would be the latest). Gives
+    /// that request.
+    async fn shut_behind_a_codes_request(&self, reg: usize) -> Option<Request> {
         let fn_id = &self.lane.registers[reg].fn_id;
         let peer = self.lane.link.peer(fn_id);
-        // The id the server model mints for a request (`promote_code_request`).
-        let request = peer
-            .latest_check()
-            .is_some_and(|c| c.id.starts_with("PEER-T112-"));
-        if !request || self.working(reg).await.is_ok() {
-            return false;
+        let request = self.request_standing(reg)?;
+        if self.working(reg).await.is_ok() {
+            return None;
         }
         let holds: HashSet<String> = (peer.wire_issues().into_iter())
             .filter_map(|w| w.document_id)
@@ -592,29 +616,73 @@ impl Case {
             })
             .map(|d| d.document_id)
             .collect();
-        !resting.is_empty() && self.working_but_for(reg, &resting).await.is_ok()
+        (!resting.is_empty() && self.working_but_for(reg, &resting).await.is_ok())
+            .then_some(request)
     }
 
-    /// CODES-3's cure, once per register in a settle that has had [`super::G4_WAIT`] rounds: one
-    /// sale. Everything is asked of the register after it as of any other.
+    /// The codes request that is the server's latest check of register `reg`, if one is.
+    fn request_standing(&self, reg: usize) -> Option<Request> {
+        let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+        let check = peer.latest_check()?;
+        // The id the server model mints for a request, counting them (`promote_code_request`).
+        let number = check.id.strip_prefix("PEER-T112-")?.parse().ok()?;
+        Some(Request {
+            hash: content_hash(&check.data_sign)?,
+            number,
+        })
+    }
+
+    /// CODES-3's cure, in a settle that has had [`super::G4_WAIT`] rounds: one sale — and a second
+    /// one when the first was accepted and the server took ANOTHER request after it. Everything is
+    /// asked of the register after it as of any other; the same request again, or a third time, is
+    /// red.
     pub(super) async fn one_sale_behind_a_codes_request(&mut self, rounds: usize) {
         if self.reads.is_some() || rounds < super::G4_WAIT {
             return;
         }
         for reg in 0..self.lane.registers.len() {
-            if self.person.misled.contains(&reg)
-                || self.codes.one_sale.contains(&reg)
-                || !self.shut_behind_a_codes_request(reg).await
-            {
+            if self.person.misled.contains(&reg) {
                 continue;
             }
-            self.codes.one_sale.insert(reg);
+            let Some(request) = self.shut_behind_a_codes_request(reg).await else {
+                continue;
+            };
+            let made = self.codes.cure_sales.entry(reg).or_default();
+            let counter = match made.as_slice() {
+                [] => "CODES-3: first cure sale in the settle",
+                // The sale was the latest check when it was made, so a request that stands now and
+                // that the server counted later was taken after it.
+                [first]
+                    if first.sale_was_the_latest
+                        && request.hash != first.behind.hash
+                        && request.number > first.behind.number =>
+                {
+                    "CODES-3: second cure sale in the settle"
+                }
+                made => {
+                    let made = format!("{made:?}");
+                    self.fail(
+                        "P9 (every stop that needs a person has a remedy that works)",
+                        format!("CODES-3 on r{reg} again behind {request:?}, the sales made: {made}"),
+                    );
+                }
+            };
             self.findings.insert("CODES-3");
-            self.person.count("CODES-3: one sale in the settle");
-            self.note(format!("CODES-3 on r{reg}: one sale"));
+            self.person.count(counter);
+            self.note(format!("CODES-3 on r{reg}: one sale, behind {request:?}"));
             let gaps_before = self.all_gaps().await;
             self.request(reg, "SELL", gateway::CASH_SALE).await;
             let idx = self.w.reqs.len() - 1;
+            let sale_was_the_latest = {
+                let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+                let newest = peer.wire_issues().pop().and_then(|w| w.document_id);
+                self.request_standing(reg).is_none()
+                    && matches!(&self.w.reqs[idx].ans, Ans::Done { doc, .. } if Some(doc) == newest.as_ref())
+            };
+            (self.codes.cure_sales.entry(reg).or_default()).push(CureSale {
+                behind: request,
+                sale_was_the_latest,
+            });
             self.p3_answer_is_the_truth(idx, None).await;
             self.after_step(&gaps_before).await;
         }

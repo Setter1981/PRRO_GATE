@@ -1503,6 +1503,16 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
 async fn a_cure_sale_followed_by_a_codes_request_needs_a_second_one() {
     let (after_one, after_two, story) = a_cure_sale_and_the_next_codes_request().await;
     assert_eq!((after_one, after_two), (true, false), "\nTRACE   {story}");
+    // The first sale is accepted itself, and it lifted the stop of the automatic request.
+    let first = (story.lines())
+        .find(|l| l.contains("the first sale"))
+        .unwrap_or_default();
+    assert!(
+        first.matches(":KVT1").count() == 1
+            && first.contains("code: \"ACK\"")
+            && story.contains("AUTO_REPLENISH_RESUMED"),
+        "\nTRACE   {story}"
+    );
 }
 
 /// REST-1. The person says "not accepted — deliver the rest" of a receipt the tax service HOLDS.
