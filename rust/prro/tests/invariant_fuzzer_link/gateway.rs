@@ -507,7 +507,13 @@ impl Lane {
                 Pressed {
                     said: said(&result, report.exit_code),
                     exit_code: report.exit_code,
-                    report: format!("{report:?}"),
+                    report: format!(
+                        "exit {}: {}",
+                        report.exit_code,
+                        [report.stdout, report.stderr]
+                            .concat()
+                            .join("\nTRACE       ")
+                    ),
                 }
             }
             .boxed_local()

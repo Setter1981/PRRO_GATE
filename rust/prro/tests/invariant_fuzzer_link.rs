@@ -271,17 +271,29 @@ fn explore_dead_ends() {
         reg: 0,
         press: Press::Rule { truthful: true },
     };
-    for n in 2..=4 {
+    let wrap = |t: String| -> String {
+        t.lines()
+            .flat_map(|l| {
+                let c: Vec<char> = l.chars().collect();
+                c.chunks(250)
+                    .map(|c| format!("TRACE ~{}", c.iter().collect::<String>()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for n in 2..=2 {
         let (said, trace) = after_every_remedy(&[
-            Op::ZReport { reg: 0 },
-            Op::RefuseAt { n: 1 },
-            Op::ShiftOpen { reg: 0 },
+            Op::LinkDown(lane::Down::Refused),
             sale.clone(),
+            Op::ZReport { reg: 0 },
             Op::DropAt { n, took: false },
             Op::Ticks(4),
             rule.clone(),
         ]);
-        eprintln!("TRACE NEVER-LEFT n={n}: {said:?}\nTRACE   {trace}");
+        eprintln!("TRACE Z n={n}: {said:?}\n{}", wrap(trace));
+        continue;
+        #[allow(unreachable_code)]
         let (said, trace) = after_every_remedy(&[
             Op::ZReport { reg: 0 },
             Op::Person {
