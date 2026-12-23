@@ -787,9 +787,7 @@ async fn refused_a_document_of_another_session_behind_the_first() {
     .await;
     execute(
         pool,
-        &format!(
-            "UPDATE fiscal_documents SET offline_session_id = X'{other}' WHERE lnd = {third}"
-        ),
+        &format!("UPDATE fiscal_documents SET offline_session_id = X'{other}' WHERE lnd = {third}"),
     )
     .await;
     assert_eq!(
