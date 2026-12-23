@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::Parser;
 use print_service::cli::{Cli, Command, ServiceCommand};
+use print_service::config::Platform;
 use print_service::log::LogFile;
 use print_service::{service, Settings};
 
@@ -25,7 +26,7 @@ fn service_command(args: &[&str]) -> ServiceCommand {
     assert_eq!(cli.config, None);
     match cli.command {
         Some(Command::Service { command }) => command,
-        None => panic!("no service command in {args:?}"),
+        _ => panic!("no service command in {args:?}"),
     }
 }
 
@@ -178,6 +179,28 @@ fn install_refuses_settings_the_service_would_refuse() {
         let e = service::installation(&config).unwrap_err();
         let want = format!("method \"{method}\" needs printer = ");
         assert!(format!("{e:#}").contains(&want), "{e:#}");
+    }
+}
+
+/// `@default` is a person's own printer; a service has no person.
+#[test]
+fn install_refuses_the_default_printer_naming_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("settings.toml");
+    for method in ["windows_raw", "windows_driver"] {
+        let till = format!(
+            "{FILE_PRINTER}[[printer]]\nname = \"till\"\nmethod = \"{method}\"\nprinter = \"POS-80\"\nbase = \"80mm\"\n"
+        );
+        std::fs::write(&config, &till).unwrap();
+        service::installation_on(&config, Platform::Windows).unwrap();
+        std::fs::write(&config, till.replace("POS-80", "@default")).unwrap();
+        let e = service::installation_on(&config, Platform::Windows).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("printer #2 (\"till\"): printer = \"@default\" is the default printer of"),
+            "{e}"
+        );
+        assert!(e.contains("print-service session"), "{e}");
     }
 }
 

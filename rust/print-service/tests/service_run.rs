@@ -7,6 +7,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+use print_service::config::Platform;
 use print_service::service::{self, EXIT_FAILED};
 
 #[test]
@@ -17,7 +18,9 @@ fn a_start_that_fails_says_why_in_the_log_and_a_good_one_serves_until_the_stop()
     let log = || std::fs::read_to_string(&log_file).unwrap_or_default();
     let fails = |want: &str| {
         let before = log().len();
-        let code = service::serve(
+        // As a Windows build checks the settings, on every platform.
+        let code = service::serve_on(
+            Platform::Windows,
             "PrintTest",
             &config,
             |_| panic!("a failed start was reported as running"),
@@ -36,6 +39,11 @@ fn a_start_that_fails_says_why_in_the_log_and_a_good_one_serves_until_the_stop()
     let unnamed = "[[printer]]\nname = \"front\"\nmethod = \"windows_raw\"\nbase = \"80mm\"\n";
     std::fs::write(&config, unnamed).unwrap();
     fails("printer #1 (\"front\"): method \"windows_raw\" needs printer = ");
+
+    // The default printer: a person's, and a service has none.
+    let default = unnamed.replace("base", "printer = \"@default\"\nbase");
+    std::fs::write(&config, default).unwrap();
+    fails("printer #1 (\"front\"): printer = \"@default\" is the default printer of a person's");
 
     // The address is taken.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, PrinterSettings, Settings, Target};
-use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, Unavailable};
+use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
 use crate::driver::{Drawer, WindowsDriver};
 use crate::render::{self, Layout, Refusal};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
@@ -220,6 +220,7 @@ impl Printer {
             last_error_at: inner.last_error_at.map(rfc3339),
             last_printed_at: inner.last_printed_at.map(rfc3339),
             page,
+            system_printer: self.device.system_printer(),
         }
     }
 
@@ -250,8 +251,8 @@ impl Printer {
 
     /// `wait` mode, after the job went into a print queue of the system: follow it there for at
     /// most `wait` (see [`Device::follow`]).
-    pub async fn follow(&self, queue_job: u32, wait: Duration) -> (Outcome, Option<String>) {
-        self.device.follow(queue_job, wait).await
+    pub async fn follow(&self, job: &QueueJob, wait: Duration) -> (Outcome, Option<String>) {
+        self.device.follow(job, wait).await
     }
 
     fn finish(&self, job: Job, result: Result<Handover, DeviceError>, ms: u64) {
@@ -277,21 +278,25 @@ impl Printer {
         self.pending.fetch_sub(1, Ordering::SeqCst);
         let bytes = job.payload.len();
         match result {
-            Ok(Handover::Taken) => {
-                tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", bytes, ms, "job");
-                job.status.send_replace(JobStatus::Printed(Handover::Taken));
-            }
-            Ok(Handover::Queued(queue_job)) => {
-                tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", queue_job, bytes, ms, "job");
-                job.status
-                    .send_replace(JobStatus::Printed(Handover::Queued(queue_job)));
-            }
-            Ok(h @ Handover::Drawn { queue_job, pages }) => {
-                tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", queue_job, pages, ms, "job");
+            Ok(h) => {
+                // `system_printer` (what `@default` was) is in the line only when there is one.
+                let system_printer = h.system_printer();
+                match &h {
+                    Handover::Taken => {
+                        tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", bytes, ms, "job");
+                    }
+                    Handover::Queued(q) => {
+                        tracing::info!(printer = %self.name, system_printer, job_id = %job.id, outcome = "printed", queue_job = q.number, bytes, ms, "job");
+                    }
+                    Handover::Drawn { job: q, pages } => {
+                        tracing::info!(printer = %self.name, system_printer, job_id = %job.id, outcome = "printed", queue_job = q.number, pages, ms, "job");
+                    }
+                }
                 job.status.send_replace(JobStatus::Printed(h));
             }
             Err(e) => {
-                tracing::warn!(printer = %self.name, job_id = %job.id, outcome = "failed", reason = e.code, bytes, ms, "job");
+                let system_printer = e.system_printer.as_deref();
+                tracing::warn!(printer = %self.name, system_printer, job_id = %job.id, outcome = "failed", reason = e.code, bytes, ms, "job");
                 job.status.send_replace(JobStatus::Failed(e));
             }
         }

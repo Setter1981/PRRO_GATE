@@ -1,4 +1,5 @@
-//! The command line: `--config <file>` serves in the console; `service …` is the Windows service.
+//! The command line: `--config <file>` serves in the console; `service …` is the Windows service;
+//! `session …` serves in a person's Windows session.
 
 use std::path::PathBuf;
 
@@ -30,6 +31,17 @@ pub enum Command {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
+    },
+    /// The print service in a person's own Windows session (a terminal server: every cashier's
+    /// printer is redirected into the cashier's session). Started at logon in every session; it
+    /// shows no window and ends with the session.
+    Session {
+        /// The settings file (TOML), one for every session. Its `listen` is not used here.
+        #[arg(long)]
+        config: PathBuf,
+        /// Listen on 127.0.0.1:<base port + number of the Windows session>.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        base_port: u16,
     },
 }
 
