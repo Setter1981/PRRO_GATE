@@ -315,14 +315,8 @@ pub async fn run_auto_z_if_over_limit(
         entity_id: shift_hex.clone(),
         exhausted_event: ATTEMPTS_EXHAUSTED_EVENT,
     };
-    let (row, new) = match internal_attempts::claim(
-        pool,
-        purpose,
-        entry,
-        refused_by_the_mode(ns.mode),
-    )
-    .await?
-    {
+    let refused = refused_by_the_mode(ns.mode);
+    let (row, new) = match internal_attempts::claim(pool, purpose, entry, refused).await? {
         Claim::New(row) => {
             // The schedule, not the 24h limit, is what closes this shift: said once per shift.
             // Best-effort.

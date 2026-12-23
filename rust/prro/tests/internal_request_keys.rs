@@ -597,10 +597,7 @@ async fn a_begin_whose_process_died_before_the_document_is_made_again() {
             inbox_reaper::sweep(pool, None).await.expect("the reaper");
         }
         issue(&g, CASHIER_A, "SELL", "sell-2", CASH_SALE).await;
-        assert_eq!(
-            attempts(pool, BEGIN).await,
-            are(&[("", "-"), ("#2", OLA)])
-        );
+        assert_eq!(attempts(pool, BEGIN).await, are(&[("", "-"), ("#2", OLA)]));
         assert_eq!(requests(pool, BEGIN).await[0].1, "REJECTED", "closed");
         let closed = audit_rows(pool, LEFT_OPEN_CLOSED).await;
         assert_eq!(closed.len(), usize::from(!reaper_first), "{closed:?}");
@@ -645,17 +642,9 @@ async fn a_crash_in_the_middle_of_the_second_begin() {
 #[tokio::test]
 async fn a_begin_in_flight_gets_no_second() {
     let mut g = offline_with_nothing_sold().await;
-    dies_over_the_begin(
-        &mut g,
-        "sell-1",
-        &[("", "PROCESSING", Some("PREPARED"))],
-    )
-    .await;
+    dies_over_the_begin(&mut g, "sell-1", &[("", "PROCESSING", Some("PREPARED"))]).await;
     refused(&g, "sell-2").await;
-    assert_eq!(
-        attempts(g.app.db(), BEGIN).await,
-        are(&[("", "PREPARED")])
-    );
+    assert_eq!(attempts(g.app.db(), BEGIN).await, are(&[("", "PREPARED")]));
 }
 
 /// The table's rows for a BEGIN whose document exists. CRAFTED: an issued BEGIN with nothing
