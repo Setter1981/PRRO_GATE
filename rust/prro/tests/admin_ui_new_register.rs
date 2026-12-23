@@ -798,6 +798,7 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         events,
         [
             ("ADMIN_FN_REGISTERED".to_string(), admin.clone()),
+            ("ADMIN_FN_LISTENER_SET".to_string(), admin.clone()),
             (
                 "ADMIN_OPERATOR_REGISTRATION_ATTEMPTED".to_string(),
                 admin.clone()
