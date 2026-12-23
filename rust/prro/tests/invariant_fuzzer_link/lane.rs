@@ -2015,7 +2015,7 @@ impl Case {
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&mut self) {
-        let mut unconfirmed = 0;
+        let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
             if self.masked_regs.contains(&reg)
                 || self.person.misled.contains(&reg)
@@ -2067,13 +2067,29 @@ impl Case {
                     continue;
                 }
                 // PERSON-4 (and PERSON-1): a document of the current shift never confirmed, its
-                // request answered 202 for good.
-                if row.is_some_and(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
-                    && matches!(self.dead_end(reg).await, Some("PERSON-1" | "PERSON-4"))
-                    && self.of_the_current_shift(reg, &id).await
+                // request answered 202 for good. Any other document so, in a register a finding
+                // left dead, is admitted too and counted apart: narrowed to the text above, the
+                // 2400 run on a564db06 was red (seed 0b9a0f75).
+                if let Some(d) =
+                    row.filter(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
                 {
-                    unconfirmed += 1;
-                    continue;
+                    if let Some(finding) = self.dead_end(reg).await {
+                        let current = self.of_the_current_shift(reg, &id).await;
+                        unconfirmed.push(
+                            if current && matches!(finding, "PERSON-1" | "PERSON-4") {
+                                "P2's end: an unconfirmed document of a dead shift admitted".into()
+                            } else {
+                                format!(
+                                    "P2's end, beyond the entry's text: {finding}, a {} in {} of \
+                                     {} shift",
+                                    d.doc_type,
+                                    d.state,
+                                    if current { "the current" } else { "an earlier" }
+                                )
+                            },
+                        );
+                        continue;
+                    }
                 }
                 if self.reads_admits_at_server(reg, &id).await {
                     continue;
@@ -2090,9 +2106,8 @@ impl Case {
                 }
             }
         }
-        for _ in 0..unconfirmed {
-            self.person
-                .count("P2's end: an unconfirmed document of a dead shift admitted");
+        for admitted in unconfirmed {
+            self.person.count(admitted);
         }
     }
 
