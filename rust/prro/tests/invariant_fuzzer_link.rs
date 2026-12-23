@@ -1136,15 +1136,9 @@ async fn codes_1_a_lost_codes_answer_is_a_critical_row() {
     assert!(critical.is_empty(), "\nTRACE   {critical:?}");
 }
 
-/// CODES-3. The pool is short after an outage; the PC dies at the question about a sale the tax
-/// service has just taken, the start brings the sale to `KVT1`, and the automatic request for codes
-/// is made before the next pass that confirms documents. From then on the tax service's latest check
-/// is OUR request, which has no document and no id of ours: the pass reads it as a foreign check
-/// (`KVT2_CONFIRM_STRUCTURAL_DRIFT`), the sale rests `KVT1`, and the shift's Z waits for it — until
-/// another document is sold.
-#[tokio::test]
-#[ignore = "CODES-3: a finding, not fixed"]
-async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
+/// A document (`SELL`, or the `SHIFT_OPEN` of the next shift) killed at the question about it, in
+/// `KVT1` since the start; then 10 rounds, the first of them asking for codes.
+async fn a_codes_request_over_a_kvt1_document(doc: &str) -> (Lane, Vec<String>) {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
     let fn_id = lane.fns()[0].clone();
     open_online(&mut lane).await;
@@ -1152,7 +1146,7 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
     sale_done(&mut lane, "outage-1").await;
     lane.link.set(LinkState::Up);
     // The request's own moment is the first round the register is back; a death at it (it never
-    // left) puts the next one to the round after the sale's death.
+    // left) puts the next one to the round after the document's death.
     for _ in 0..8 {
         if lane.kills > 0 {
             break;
@@ -1165,12 +1159,81 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
         lane.kills,
         describe(&lane, &fn_id).await
     )];
+    let payload = if doc == "SELL" { CASH_SALE } else { NO_GOODS };
+    if doc == "SHIFT_OPEN" {
+        let z = lane.pos(0, "Z_REPORT", "z-0", NO_GOODS).await;
+        said.push(format!("the Z of the shift before: {z:?}"));
+    }
     lane.link.kill_at(2, true);
-    let a = lane.pos(0, "SELL", "last-sale", CASH_SALE).await;
-    said.push(format!("the last sale: {a:?}"));
+    let a = lane.pos(0, doc, "killed", payload).await;
+    said.push(format!("the {doc}: {a:?}"));
     said.push(describe(&lane, &fn_id).await);
     lane.ticks(10).await;
     said.push(format!("10 rounds: {}", describe(&lane, &fn_id).await));
+    (lane, said)
+}
+
+/// CODES-3, what ends it and what does not: the five-tick bound of the convergence never counts
+/// these ticks, so a `SHIFT_OPEN` so resting does not send its shift to manual reconciliation; and a
+/// service cash-in, like a sale, brings the document to `ACK` and the shift's Z through.
+#[tokio::test]
+async fn a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in() {
+    for doc in ["SELL", "SHIFT_OPEN"] {
+        let (mut lane, mut said) = a_codes_request_over_a_kvt1_document(doc).await;
+        let fn_id = lane.fns()[0].clone();
+        assert!(
+            describe(&lane, &fn_id)
+                .await
+                .contains(&format!("{doc}:KVT1")),
+            "the {doc} does not rest in KVT1 — is CODES-3 fixed?\nTRACE   {}",
+            said.join("\nTRACE   ")
+        );
+        let counted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type LIKE 'CONVERGE_SUPERSEDED_SHIFT%'",
+        )
+        .fetch_one(lane.db())
+        .await
+        .unwrap();
+        let shift: String =
+            sqlx::query_scalar("SELECT shift_state FROM node_state WHERE fiscal_number = ?")
+                .bind(&fn_id)
+                .fetch_one(lane.db())
+                .await
+                .unwrap();
+        said.push(format!(
+            "ticks counted towards the bound: {counted}; the shift {shift}"
+        ));
+        let cash = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":5000,"return_kopecks":0}}"#;
+        let a = lane.pos(0, "SERVICE_IN", "cash-in", cash).await;
+        lane.ticks(3).await;
+        said.push(format!("a cash-in: {a:?}"));
+        let after = describe(&lane, &fn_id).await;
+        said.push(after.clone());
+        let z = lane.pos(0, "Z_REPORT", "z-end", NO_GOODS).await;
+        said.push(format!("the Z: {z:?}"));
+        assert!(
+            counted == 0
+                && shift == "OPENED"
+                && !after.contains("KVT1")
+                && z.is_some_and(|z| z.done()),
+            "{doc}\nTRACE   {}",
+            said.join("\nTRACE   ")
+        );
+        clean(&lane, doc).await;
+    }
+}
+
+/// CODES-3. The pool is short after an outage; the PC dies at the question about a sale the tax
+/// service has just taken, the start brings the sale to `KVT1`, and the automatic request for codes
+/// is made before the next pass that confirms documents. From then on the tax service's latest check
+/// is OUR request, which has no document and no id of ours: the pass reads it as a foreign check
+/// (`KVT2_CONFIRM_STRUCTURAL_DRIFT`), the sale rests `KVT1`, and the shift's Z waits for it — until
+/// another document is sold.
+#[tokio::test]
+#[ignore = "CODES-3: a finding, not fixed"]
+async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
+    let (mut lane, mut said) = a_codes_request_over_a_kvt1_document("SELL").await;
+    let fn_id = lane.fns()[0].clone();
     let z = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
     said.push(format!("the Z: {z:?}"));
     lane.reboot().await;
@@ -1236,7 +1299,28 @@ async fn rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds() {
     lane.ticks(3).await;
     said.push(format!("a restart: {}", describe(&lane, &fn_id).await));
     said.push(format!("at the server: {:?}", at_server(&lane, &fn_id)));
-    said.push(codes_story(&lane).await);
+    let left: (String, bool, Option<String>) = sqlx::query_as(
+        "SELECT state, chain_superseded_at IS NOT NULL, server_fiscal_no FROM fiscal_documents \
+         WHERE fiscal_number = ? AND lnd = 3",
+    )
+    .bind(&fn_id)
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    said.push(format!(
+        "the ruled-out receipt (state, superseded, number): {left:?}"
+    ));
+    // Every row after the ruling: does one say the drain found the receipt at the tax service?
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type || ' ' || substr(COALESCE(event_payload_json, ''), 1, 160) \
+         FROM audit_log WHERE audit_id > (SELECT MAX(audit_id) FROM audit_log \
+                                          WHERE event_type = 'OPERATOR_COMPLETION') \
+         ORDER BY audit_id",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    said.extend(rows);
     let violations = scan(lane.db()).await;
     assert!(
         violations.is_empty(),

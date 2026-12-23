@@ -10,3 +10,4 @@ cc b2a0561c1958a10ce9cd275b6dd24786a32af09bfbbf337285efc661d67451bf # shrinks to
 cc 25ecf1430f41a4a714d204877367425ddbef53abb5b00abd4e48a5c1253cd26a # shrinks to (2, [Kill { n: 2, took: false }, ZReport { reg: 0 }, Kill { n: 1, took: false }, ZReport { reg: 0 }, ShiftOpen { reg: 0 }, Ticks(1), Replay { reg: 0, i: 2 }, Doc { reg: 0, kind: Sale }, RefuseAt { n: 1 }, Doc { reg: 1, kind: Sale }, ReplayLast { reg: 1 }, Ticks(5), Doc { reg: 0, kind: Sale }, LinkDown(Refused), Reboot, Doc { reg: 0, kind: Sale }])
 cc dbf0646d7b89950d0ba4e216a3b497a0f945f28c6f0fcca1ca0a833454b6cc1a # night run 2026-12-22 on d870eb93, run 3: a shift open refused with the link down, asked again, 202
 cc 1eca948bd0cb9917a4977189a268ba285dc25c9a27cc6fb4df7e0ccad6d23c5f # night run 2026-12-22 on d870eb93, run 4: the same
+cc 7cc9bc6670c0107313e9e3c42f88696079f470a9303caca61d819e37bcbf7bf5 # REST-1: deliver the rest over a receipt the server holds

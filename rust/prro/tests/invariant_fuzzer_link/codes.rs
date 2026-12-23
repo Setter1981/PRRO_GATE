@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proptest::prelude::*;
+use prro::db::invariant_scan::Violation;
 use sha2::{Digest, Sha256};
 
 use super::person::Press;
@@ -266,6 +267,37 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                written before the send could carry it. `prro admin request-offline-codes` calls the \
                same function and has the same hole, without even the AUTO_REPLENISH_ATTEMPT row.",
     },
+    CodesFinding {
+        id: "CODES-3",
+        condition: "the register has online documents in KVT1 that the server holds, the server's \
+                    latest check is a codes request (so it took no document since), and nothing else \
+                    keeps the register from WORKING",
+        admitted: "P5 and P9 in the settle, for that register: after G4_WAIT rounds the lane makes \
+                   ONE sale on it (once per register and case, counted)",
+        still_demanded: "WORKING after that sale, and every other property throughout",
+        reproduction: "codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt",
+        note: "The request need not be lost: an ordinary granted one does it. The check has no id of \
+               a document of ours, so the confirmation is KVT2_CONFIRM_STRUCTURAL_DRIFT on every \
+               tick and the chain proof, which would hold, is never asked. A receipt so resting \
+               refuses the shift's Z (503 Z_QUIESCENCE_PENDING), after a restart too. The five-tick \
+               bound never fires here, for a SHIFT_OPEN of the current shift either: it counts \
+               only SupersededHeld ticks, and these are errors. Any newer accepted document cures \
+               it, a service cash-in too (a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in).",
+    },
+    CodesFinding {
+        id: "REST-1",
+        condition: "a person ruled `not accepted, deliver the rest` over a document the server \
+                    holds, the gateway stored it, and the kept tail was delivered as it was signed",
+        admitted: "P1: one ChainBreak per such ruling, of a document of the ruling's kept_tail whose \
+                   previous hash is the ruled-out document's, while the server holds that document",
+        still_demanded: "every other violation, of that register too; the rest as for every \
+                         untruthful ruling (the register is misled)",
+        reproduction: "rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds",
+        note: "The drain's look proves the ruling untrue (the latest check IS the ruled-out \
+               document) and sends the tail as it is, but writes nothing: in the end the ruled-out \
+               receipt rests REQUIRES_MANUAL_RECONCILIATION with chain_superseded_at set and no \
+               server number, and no row says that the tax service's latest check was it.",
+    },
 ];
 
 // ─── the case's part ──────────────────────────────────────────────────────────────
@@ -285,6 +317,22 @@ pub struct Codes {
     dropped: HashMap<usize, i64>,
     /// CODES-2: the register, and how many documents the server had of it.
     unexplained: HashMap<usize, usize>,
+    /// CODES-3: the registers the settle made its one sale on.
+    one_sale: HashSet<usize>,
+    /// REST-1: the stored rulings "deliver the rest" over a document the server held.
+    overruled: Vec<Overruled>,
+}
+
+/// An untruthful "not accepted — deliver the rest" the gateway stored (REST-1).
+struct Overruled {
+    fn_id: String,
+    /// The document ruled out, and its hash.
+    document_id: String,
+    hash: String,
+    /// `kept_tail` of the ruling's own `OPERATOR_COMPLETION` row.
+    kept_tail: HashSet<String>,
+    /// Its broken link was admitted (counted once).
+    seen: bool,
 }
 
 impl Case {
@@ -374,6 +422,139 @@ impl Case {
             }
         }
         admitted
+    }
+
+    /// CODES-3 on register `reg` (see [`CODES_FINDINGS`]): nothing keeps it from WORKING but online
+    /// documents in `KVT1` that the server holds, and the server's latest check is a codes request
+    /// (so the server took no document of the register since: a document would be the latest).
+    async fn shut_behind_a_codes_request(&self, reg: usize) -> bool {
+        let fn_id = &self.lane.registers[reg].fn_id;
+        let peer = self.lane.link.peer(fn_id);
+        // The id the server model mints for a request (`promote_code_request`).
+        let request = peer
+            .latest_check()
+            .is_some_and(|c| c.id.starts_with("PEER-T112-"));
+        if !request || self.working(reg).await.is_ok() {
+            return false;
+        }
+        let holds: HashSet<String> = (peer.wire_issues().into_iter())
+            .filter_map(|w| w.document_id)
+            .collect();
+        let resting: HashSet<String> = gateway::ledger(self.lane.db(), fn_id)
+            .await
+            .into_iter()
+            .filter(|d| {
+                d.state == "KVT1" && d.offline_code.is_none() && holds.contains(&d.document_id)
+            })
+            .map(|d| d.document_id)
+            .collect();
+        !resting.is_empty() && self.working_but_for(reg, &resting).await.is_ok()
+    }
+
+    /// CODES-3's cure, once per register in a settle that has had [`super::G4_WAIT`] rounds: one
+    /// sale. Everything is asked of the register after it as of any other.
+    pub(super) async fn one_sale_behind_a_codes_request(&mut self, rounds: usize) {
+        if self.reads.is_some() || rounds < super::G4_WAIT {
+            return;
+        }
+        for reg in 0..self.lane.registers.len() {
+            if self.person.misled.contains(&reg)
+                || self.codes.one_sale.contains(&reg)
+                || !self.shut_behind_a_codes_request(reg).await
+            {
+                continue;
+            }
+            self.codes.one_sale.insert(reg);
+            self.findings.insert("CODES-3");
+            self.person.count("CODES-3: one sale in the settle");
+            self.note(format!("CODES-3 on r{reg}: one sale"));
+            let gaps_before = self.all_gaps().await;
+            self.request(reg, "SELL", gateway::CASH_SALE).await;
+            let idx = self.w.reqs.len() - 1;
+            self.p3_answer_is_the_truth(idx, None).await;
+            self.after_step(&gaps_before).await;
+        }
+    }
+
+    /// The gateway stored an untruthful "deliver the rest" over `document_id`: REST-1's register.
+    /// `window`: the press's audit rows.
+    pub(super) async fn overruled(&mut self, reg: usize, document_id: &str, window: (i64, i64)) {
+        let fn_id = self.lane.registers[reg].fn_id.clone();
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT event_payload_json FROM audit_log WHERE audit_id > ? AND audit_id <= ? \
+               AND event_type = 'OPERATOR_COMPLETION' ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(window.0)
+        .bind(window.1)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap();
+        let p: serde_json::Value = row
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        let kept_tail = (p["kept_tail"].as_array().into_iter().flatten())
+            .filter_map(|d| d["doc"].as_str().map(String::from))
+            .collect();
+        let hash = gateway::ledger(self.lane.db(), &fn_id)
+            .await
+            .into_iter()
+            .find(|d| d.document_id == document_id)
+            .and_then(|d| d.hash)
+            .map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .unwrap_or_default();
+        self.codes.overruled.push(Overruled {
+            fn_id,
+            document_id: document_id.to_string(),
+            hash,
+            kept_tail,
+            seen: false,
+        });
+    }
+
+    /// `violations` less what REST-1 admits (see [`CODES_FINDINGS`]): for each such ruling ONE
+    /// broken link, of a document of its kept tail, to the document it ruled out, which the server
+    /// holds.
+    pub(super) async fn less_the_overruled(
+        &mut self,
+        violations: Vec<Violation>,
+    ) -> Vec<Violation> {
+        let mut used = HashSet::new();
+        let mut left = Vec::new();
+        for v in violations {
+            let Violation::ChainBreak {
+                fiscal_number,
+                lnd,
+                found_hex,
+                ..
+            } = &v
+            else {
+                left.push(v);
+                continue;
+            };
+            let broken = gateway::ledger(self.lane.db(), fiscal_number)
+                .await
+                .into_iter()
+                .find(|d| d.lnd == *lnd)
+                .map(|d| d.document_id)
+                .unwrap_or_default();
+            let ruling = self.codes.overruled.iter().position(|o| {
+                &o.fn_id == fiscal_number
+                    && &o.hash == found_hex
+                    && o.kept_tail.contains(&broken)
+                    && (self.lane.link.peer(fiscal_number).wire_issues().iter())
+                        .any(|w| w.document_id.as_ref() == Some(&o.document_id))
+            });
+            match ruling {
+                Some(i) if used.insert(i) => {
+                    self.findings.insert("REST-1");
+                    if !std::mem::replace(&mut self.codes.overruled[i].seen, true) {
+                        self.person.count("REST-1: one broken link admitted");
+                    }
+                }
+                _ => left.push(v),
+            }
+        }
+        left
     }
 
     /// The register a Critical row is about, when it is one under CODES-2.

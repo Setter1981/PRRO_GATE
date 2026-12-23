@@ -1269,6 +1269,10 @@ impl Case {
                 }
             ));
             if stored {
+                if *ruling == Ruling::DeliverRest {
+                    let window = (mark, self.audit_max().await);
+                    self.overruled(reg, &h.document_id, window).await;
+                }
                 self.person.misled.insert(reg);
                 return said;
             }
