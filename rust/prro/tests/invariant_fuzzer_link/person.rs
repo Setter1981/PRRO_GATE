@@ -1210,7 +1210,10 @@ impl Case {
         ));
         for name in super::codes::CODES_REACH {
             let refusal = name.strip_prefix("deliver the rest refused: ");
-            if refusal.is_some_and(|code| self.person.last_report.contains(code)) {
+            // Over the document held now, not over a reservation resolved long ago.
+            if action.ruled.is_some()
+                && refusal.is_some_and(|code| self.person.last_report.contains(code))
+            {
                 self.reach.insert(name);
             }
         }

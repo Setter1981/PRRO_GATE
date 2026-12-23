@@ -934,6 +934,19 @@ async fn after_a_kill_at_a_taken_codes_request(
         let reason = "probe".to_string();
         for name in acts.iter().copied() {
             if name == "z" {
+                // A SENIOR cashier's, as `Press::SeniorCashiersZ`.
+                use prro::db::repositories::cashier_roles::{replace_for_register, CashierRole};
+                let role = CashierRole {
+                    fiscal_number: fn_id.clone(),
+                    cashier_id: lane.registers[0].cashier.clone(),
+                    senior: true,
+                    dps_status: Some(1),
+                    matched_by: "SKI".into(),
+                    refreshed_at: "2026-12-23T00:00:00Z".into(),
+                };
+                replace_for_register(lane.db(), &fn_id, &[role])
+                    .await
+                    .unwrap();
                 let idem = format!("z-{}", said.len());
                 let a = lane.pos(0, "Z_REPORT", &idem, NO_GOODS).await;
                 said.push(format!("a Z: {a:?} -> {}", describe(&lane, &fn_id).await));
@@ -1035,9 +1048,9 @@ async fn after_a_kill_at_a_taken_codes_request(
 /// CODES-2, the link up at the start. The PC dies at the automatic request for offline codes, after
 /// the tax service took it; nothing in the ledger explains the tax service's tip (only
 /// `AUTO_REPLENISH_ATTEMPT` is written before the call), and the start's tip guard blocks the
-/// register. No document (a sale and a Z: `NODE_BLOCKED`), no ruling (nothing is held), no adoption
-/// (`ADOPT_SHIFT_OPEN`: a request is made only with the shift open), and `recheck-tip` keeps the
-/// block: the shop stands, and nothing the product offers brings it back.
+/// register. No document (a sale and a senior cashier's Z: `NODE_BLOCKED`), no ruling (nothing is
+/// held), no adoption (`ADOPT_SHIFT_OPEN`: a request is made only with the shift open), and
+/// `recheck-tip` keeps the block: the shop stands, and nothing the product offers brings it back.
 #[tokio::test]
 #[ignore = "CODES-2: a known finding, not fixed"]
 async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
