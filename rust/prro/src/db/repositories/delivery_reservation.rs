@@ -638,6 +638,117 @@ pub const HELD_TRANSIENT_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
        AND dr.authorized_generation = ns.delivery_generation \
        AND fd.state = 'SENDING'";
 
+/// The resting hold WHATEVER its routing class: [`HELD_TRANSIENT_HOLD_FROM_WHERE`] without its
+/// `routing_class` clause (a unit test pins the two together), the same aliases. The operator's
+/// "send it again" ([`ResendAuthority::Operator`], bd `PRRO_GATE-frt` part 3) is permitted for the
+/// hold of a definite refusal too, so its permit and its checks
+/// (`services::reconciliation::delivery_retry`) read this relation and judge the class
+/// themselves. Callers append `AND …` for their key. Only ever interpolated as this compile-time
+/// constant (no user input).
+pub const RESTING_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
+     JOIN fiscal_documents fd \
+       ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
+     JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
+     WHERE dr.state = 'OUTCOME_OBSERVED' \
+       AND dr.apply_state = 'PENDING_APPLY' \
+       AND dr.reservation_id = ns.active_delivery_reservation_id \
+       AND dr.authorized_generation = ns.delivery_generation \
+       AND fd.state = 'SENDING'";
+
+/// Whose decision ONE resend of a held document's stored bytes is: the rules its permit checks
+/// ([`authorize_resend`]) and the actor its journal rows carry (`stage_send::resend_held`). Both
+/// send the SAME stored bytes through the same door, mint no reservation and record the attempt
+/// the same way — and both only after the tax service's `lastChk` showed the held document's
+/// PREDECESSOR (for the register's first document: no check at all — "no document of this
+/// register"). Below, "its predecessor is proven by `lastChk`" means either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResendAuthority {
+    /// Slice E1a — the held resolver, by itself (`held_resolution`), exactly its rules: a resting
+    /// TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]), one of the resolver's document types,
+    /// ONLINE origin, not a hold boot restored (NC-03), the bytes equal to the first send's, the node
+    /// seed equal to the document's `previous_hash`, at most `max_wire_attempts` real attempts in
+    /// total (the first send included), `min_gap_secs` since the newest. Slice E2 (bd
+    /// `PRRO_GATE-e69` step 2): a DRAIN HOLD (`held_resolution::is_drain_hold`) is the resolver's
+    /// too — of any document type, offline origin, NO seed check (its predecessor is proven on the
+    /// wire by the `lastChk` that opened the resend arm); the cap, the restored-hold refusal and the
+    /// bytes check as for an online document. For either, the minimum gap does not apply after a
+    /// newest attempt that provably NEVER LEFT (the transport's `NoResponse{LocalHandshakeFailure}`
+    /// evidence — the reservation's for the first send, the resend's own trace row for a resend):
+    /// it was never in flight. The held END of the session being delivered
+    /// (`held_resolution::is_held_session_end`) is the resolver's under the online rules.
+    HeldResolver {
+        max_wire_attempts: i64,
+        min_gap_secs: i64,
+    },
+    /// bd `PRRO_GATE-frt` part 3 — the operator's «Передати ще раз»
+    /// (`services::reconciliation::delivery_retry`), after the tax service's `lastChk` showed the
+    /// held document's predecessor (for the register's first document: no check at all): a resting
+    /// hold ([`RESTING_HOLD_FROM_WHERE`]) whose routing class is one that action sends again
+    /// (`delivery_retry::class_sent_again`): OFFLINE origin, or an ONLINE `TransientRetry` hold of
+    /// one of the resolver's document types or of the session's held END; not a hold boot restored,
+    /// the bytes equal to the first send's. For an offline document NO seed check (its
+    /// predecessor is proven on the wire, by that `lastChk`); an online one keeps the resolver's.
+    /// NO cap (every operator re-send is a person's recorded decision; the cap guards the automatic
+    /// re-send) — the minimum gap since the newest attempt stays. `actor` — the operator (`None`:
+    /// the command line).
+    Operator {
+        min_gap_secs: i64,
+        actor: Option<String>,
+    },
+}
+
+impl ResendAuthority {
+    /// The held resolver's authority, with its constants
+    /// (`held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS`, `HELD_RESEND_MIN_GAP_SECS`).
+    pub fn held_resolver() -> Self {
+        use crate::services::reconciliation::held_resolution::{
+            HELD_RESEND_MAX_WIRE_ATTEMPTS, HELD_RESEND_MIN_GAP_SECS,
+        };
+        Self::HeldResolver {
+            max_wire_attempts: HELD_RESEND_MAX_WIRE_ATTEMPTS,
+            min_gap_secs: HELD_RESEND_MIN_GAP_SECS,
+        }
+    }
+
+    /// The operator's authority, with the resolver's minimum gap.
+    pub fn operator(actor: Option<&str>) -> Self {
+        Self::Operator {
+            min_gap_secs:
+                crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS,
+            actor: actor.map(str::to_string),
+        }
+    }
+
+    /// The actor of the resend's journal rows.
+    pub fn actor(&self) -> Option<&str> {
+        match self {
+            Self::HeldResolver { .. } => {
+                Some(crate::services::reconciliation::held_resolution::HELD_RESOLVER_ACTOR)
+            }
+            Self::Operator { actor, .. } => actor.as_deref(),
+        }
+    }
+
+    /// The cap on real wire attempts, the first send included (`None`: no cap).
+    pub fn max_wire_attempts(&self) -> Option<i64> {
+        match self {
+            Self::HeldResolver {
+                max_wire_attempts, ..
+            } => Some(*max_wire_attempts),
+            Self::Operator { .. } => None,
+        }
+    }
+
+    /// The least time since the newest wire attempt.
+    pub fn min_gap_secs(&self) -> i64 {
+        match self {
+            Self::HeldResolver { min_gap_secs, .. } | Self::Operator { min_gap_secs, .. } => {
+                *min_gap_secs
+            }
+        }
+    }
+}
+
 /// The permit for ONE resend of a held document's stored bytes (slice E1a) — minted only by
 /// [`authorize_resend`], consumed by value at the resend door
 /// (`services::write_path::submit::resubmit_held`).
@@ -712,13 +823,20 @@ pub enum ResendRefused {
         "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
     )]
     NotHeld,
-    /// Scope: the document type is not one the held resolver resolves (shift documents, session
-    /// boundaries, … stay the operator's).
+    /// Scope: the document type is not one the held resolver resolves (a `SHIFT_CLOSE`, a session's
+    /// END whose stop escalated a shift, … stay the operator's ruling) — under the operator's
+    /// authority too, for an online document.
     #[error("document type {doc_type} is not resent (operator-only)")]
     NotResendableType { doc_type: String },
-    /// Scope (E1a): an offline-origin document's resend is the drain's (slice E2).
-    #[error("offline-origin document: its resend is not in this slice")]
+    /// Scope (the resolver's authority): an offline-origin document that is NOT a drain hold
+    /// (`held_resolution::is_drain_hold` — not a document of the register's session being
+    /// delivered, or its drain stop sent a shift to manual reconciliation).
+    #[error("offline-origin document that is not a transient hold of the drain: not resent")]
     OfflineOrigin,
+    /// The operator's authority: the hold's routing class is not one the operator's action sends
+    /// again (`delivery_retry::class_sent_again`).
+    #[error("routing class {class:?} is not one the operator's resend sends again")]
+    ClassNotRetried { class: Option<String> },
     /// Scope: boot rebuilt the register's `node_state` around this hold (NC-03) — operator-only.
     #[error("node_state was rebuilt at boot around this hold (NC-03): operator-only")]
     RestoredHold,
@@ -750,17 +868,36 @@ pub enum ResendRefused {
 ///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
 ///   2. scope: a document type the held resolver resolves
 ///      (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, [`ResendRefused::NotResendableType`]); online
-///      origin ([`ResendRefused::OfflineOrigin`] — E2 lifts this one branch); not a hold that boot
-///      restored around a lost `node_state` row ([`ResendRefused::RestoredHold`]);
+///      origin ([`ResendRefused::OfflineOrigin`]); not a hold that boot restored around a lost
+///      `node_state` row ([`ResendRefused::RestoredHold`]) — slice E2: a DRAIN HOLD
+///      (`held_resolution::is_drain_hold`) passes the first two whatever its type, and the held
+///      END of the session being delivered (`held_resolution::is_held_session_end`, online
+///      origin) passes the first, under either authority;
 ///   3. `envelope_hash` (of the envelope the caller rebuilt from the stored signed file) equals the
 ///      reservation's stored envelope hash ([`ResendRefused::BytesDiffer`]);
 ///   4. the node seed equals the document's `previous_hash` — the 4-pre check of the first send,
-///      repeated because time has passed ([`ResendRefused::SeedMoved`]);
+///      repeated because time has passed ([`ResendRefused::SeedMoved`]) — not for a drain hold,
+///      whose predecessor (for the register's first document: that there is no check at all) the
+///      `lastChk` before the resend proved;
 ///   5. the document's real wire attempts (`transport_trace`, `is_probe = 0`, the first send
-///      included) are fewer than `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
+///      included) that MAY have reached the tax service — bd `PRRO_GATE-e69` step 3: not those
+///      that provably never left (`attempts_that_may_have_left`) — are fewer than
+///      `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
 ///   6. the newest of them started on the wire (or, with no wire start recorded, was created) at
 ///      least `min_gap_secs` ago — the previous attempt may otherwise still be in flight at the tax
-///      service ([`ResendRefused::TooSoon`]).
+///      service ([`ResendRefused::TooSoon`]) — unless that newest attempt provably NEVER LEFT (slice
+///      E2: the first send's reservation evidence, [`is_never_left_evidence`]; a resend's own trace
+///      row, `transport_trace::NewestSend::resend_never_left`): it was never in flight.
+///
+/// Those are the held resolver's rules ([`ResendAuthority::HeldResolver`]). Under the
+/// operator's authority ([`ResendAuthority::Operator`], bd `PRRO_GATE-frt` part 3) steps 1–2 read:
+/// a resting hold of ANY routing class ([`RESTING_HOLD_FROM_WHERE`], [`ResendRefused::NotHeld`]),
+/// an online document only of the types of step 2 or the session's held END
+/// ([`ResendRefused::NotResendableType`]), its class
+/// one the operator's action sends again (`delivery_retry::class_sent_again` — online only
+/// `TransientRetry`, [`ResendRefused::ClassNotRetried`]), not a hold boot restored; step 3 the same;
+/// step 4 for an online document only (an offline one's predecessor the `lastChk` proved); step 5
+/// does not apply (no cap); step 6 the same, without the never-left exception.
 ///
 /// On success it records the attempt — a `transport_trace` row (`is_probe = 0`, the stored envelope
 /// hash, the document's own profile ids) — and returns the permit carrying its `attempt_no`: minting
@@ -771,11 +908,15 @@ pub(crate) async fn authorize_resend(
     tx: &mut WriteTxConn<'_>,
     reservation_id: ReservationId,
     envelope_hash: &[u8; 32],
-    max_wire_attempts: i64,
-    min_gap_secs: i64,
+    authority: &ResendAuthority,
 ) -> Result<ResendPermit, ResendRefused> {
+    use crate::services::reconciliation::delivery_retry::class_sent_again;
     use crate::services::reconciliation::held_resolution::{
-        AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
+        is_drain_hold, is_held_session_end, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
+    };
+    let hold = match authority {
+        ResendAuthority::HeldResolver { .. } => HELD_TRANSIENT_HOLD_FROM_WHERE,
+        ResendAuthority::Operator { .. } => RESTING_HOLD_FROM_WHERE,
     };
     #[allow(clippy::type_complexity)]
     let row: Option<(
@@ -792,6 +933,7 @@ pub(crate) async fn authorize_resend(
         String,          // fd.backend_profile_id
         String,          // fd.transport_profile_id
         bool,            // restored by the NC-03 boot rebuild
+        Option<String>,  // dr.routing_class
     )> = sqlx::query_as(&format!(
         "SELECT dr.document_id, dr.envelope_hash, dr.dps_protocol_id, \
                 dr.protocol_contract_version, dr.capability_profile_version, \
@@ -801,8 +943,9 @@ pub(crate) async fn authorize_resend(
                 EXISTS(SELECT 1 FROM audit_log a WHERE a.event_type = ? \
                          AND a.entity_id = dr.fiscal_number \
                          AND json_extract(a.event_payload_json, '$.restored_reservation_id') \
-                             = lower(hex(dr.reservation_id))) \
-         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.reservation_id = ?"
+                             = lower(hex(dr.reservation_id))), \
+                dr.routing_class \
+         {hold} AND dr.reservation_id = ?"
     ))
     .bind(NC03_RESTORED_EVENT)
     .bind(&reservation_id[..])
@@ -823,17 +966,48 @@ pub(crate) async fn authorize_resend(
         backend_profile_id,
         transport_profile_id,
         restored,
+        routing_class,
     )) = row
     else {
         return Err(ResendRefused::NotHeld);
     };
+    // E2: whether the hold is a drain hold — the resolver's one definition
+    // (`held_resolution::is_drain_hold`); read only under its authority.
+    let drain_hold = match authority {
+        ResendAuthority::HeldResolver { .. } => is_drain_hold(tx, reservation_id)
+            .await
+            .map_err(ResendRefused::Db)?,
+        ResendAuthority::Operator { .. } => false,
+    };
+    // The held END of the session being delivered: sent again under either authority, by its own
+    // one definition (its type is not one of `AUTO_RESOLVABLE_DOC_TYPES`).
+    let held_end = is_held_session_end(tx, reservation_id)
+        .await
+        .map_err(ResendRefused::Db)?;
 
-    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
-        return Err(ResendRefused::NotResendableType { doc_type });
-    }
-    if offline_fiscal_no.is_some() {
-        // E1a: the drain's (slice E2 replaces this branch with the offline rules).
-        return Err(ResendRefused::OfflineOrigin);
+    match authority {
+        ResendAuthority::HeldResolver { .. } => {
+            // E2: a drain hold is the resolver's whatever its type; any other hold only of the
+            // resolver's types (or the session's held END) and of ONLINE origin (E1a, unchanged).
+            if !drain_hold && !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+                return Err(ResendRefused::NotResendableType { doc_type });
+            }
+            if offline_fiscal_no.is_some() && !drain_hold {
+                return Err(ResendRefused::OfflineOrigin);
+            }
+        }
+        ResendAuthority::Operator { .. } => {
+            // An online document: only the holds the resolver's own resend arm may take.
+            let online = offline_fiscal_no.is_none();
+            if online && !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+                return Err(ResendRefused::NotResendableType { doc_type });
+            }
+            if !class_sent_again(online, routing_class.as_deref()) {
+                return Err(ResendRefused::ClassNotRetried {
+                    class: routing_class,
+                });
+            }
+        }
     }
     if restored {
         return Err(ResendRefused::RestoredHold);
@@ -850,7 +1024,10 @@ pub(crate) async fn authorize_resend(
         ))
     })?;
 
-    if node_seed.as_deref() != previous_hash.as_deref() {
+    // An online document's predecessor check, under either authority; an offline one (the
+    // resolver's drain hold, E2, or the operator's re-send) has its predecessor proven by the
+    // `lastChk` asked just before (`held_resolution::decide`).
+    if offline_fiscal_no.is_none() && node_seed.as_deref() != previous_hash.as_deref() {
         return Err(ResendRefused::SeedMoved);
     }
 
@@ -868,14 +1045,28 @@ pub(crate) async fn authorize_resend(
         return Err(ResendRefused::NotHeld);
     };
     let used = newest.sends;
-    let within_budget = used < max_wire_attempts;
-    if !within_budget {
-        return Err(ResendRefused::AttemptsSpent {
-            used,
-            max: max_wire_attempts,
-        });
+    if let Some(max_wire_attempts) = authority.max_wire_attempts() {
+        // bd `PRRO_GATE-e69` step 3: attempts that provably NEVER LEFT are not counted against
+        // the cap — nothing of them reached the tax service.
+        let counted = attempts_that_may_have_left(tx, reservation_id, document_id, used)
+            .await
+            .map_err(ResendRefused::Db)?;
+        let within_budget = counted < max_wire_attempts;
+        if !within_budget {
+            return Err(ResendRefused::AttemptsSpent {
+                used: counted,
+                max: max_wire_attempts,
+            });
+        }
     }
-    let settled = newest.age_secs >= min_gap_secs;
+    let min_gap_secs = authority.min_gap_secs();
+    // E2: the gap guards a previous attempt that may still be in flight; one that provably never
+    // left was never in flight (the resolver's authority, online and drain holds alike).
+    let settled = newest.age_secs >= min_gap_secs
+        || (matches!(authority, ResendAuthority::HeldResolver { .. })
+            && newest_attempt_never_left(tx, reservation_id, &newest)
+                .await
+                .map_err(ResendRefused::Db)?);
     if !settled {
         return Err(ResendRefused::TooSoon {
             wait_secs: min_gap_secs - newest.age_secs,
@@ -910,9 +1101,67 @@ pub(crate) async fn authorize_resend(
     })
 }
 
+/// bd `PRRO_GATE-e69` step 3 — the document's real attempts (`sends`, the first send included)
+/// that MAY have reached the tax service: all of them but those that provably never left (the
+/// transport's `NoResponse{LocalHandshakeFailure}` evidence — the first send's on its
+/// reservation, [`is_never_left_evidence`]; a resend's on its own closed `transport_trace` row,
+/// `transport_trace::RESEND_NEVER_LEFT_ERROR_KIND`, which only the resend door writes). The
+/// resolver's cap counts these; the evidence is the one slice E2's minimum-gap waiver reads.
+async fn attempts_that_may_have_left(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    sends: i64,
+) -> sqlx::Result<i64> {
+    let resends_never_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transport_trace \
+         WHERE document_id = ? AND is_probe = 0 AND completed_at IS NOT NULL \
+           AND error_kind IS ?",
+    )
+    .bind(crate::db::types::DbDocumentId(document_id))
+    .bind(crate::db::repositories::transport_trace::RESEND_NEVER_LEFT_ERROR_KIND)
+    .fetch_one(&mut **tx)
+    .await?;
+    let first: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT evidence_kind, evidence_text FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await?;
+    let first_never_left =
+        first.is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref()));
+    Ok(sends - resends_never_left - i64::from(first_never_left))
+}
+
+/// Slice E2 — did the document's NEWEST real attempt provably never leave (the transport's
+/// `NoResponse{LocalHandshakeFailure}` evidence, [`is_never_left_evidence`])? The first send's
+/// evidence is the reservation's own (the only real send so far: `newest.sends == 1`); a resend
+/// records its evidence on its own `transport_trace` row
+/// (`transport_trace::NewestSend::resend_never_left`), the reservation keeping the first send's.
+/// Counting the document's real sends as this hold's attempts is the cap's own convention; a
+/// newest row it cannot place says "no" (the gap then applies).
+async fn newest_attempt_never_left(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    newest: &crate::db::repositories::transport_trace::NewestSend,
+) -> sqlx::Result<bool> {
+    if newest.sends != 1 {
+        return Ok(newest.resend_never_left);
+    }
+    let evidence: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT evidence_kind, evidence_text FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(evidence
+        .is_some_and(|(kind, text)| is_never_left_evidence(kind.as_deref(), text.as_deref())))
+}
+
 /// [`authorize_resend`] for integration tests (the crate's `*_for_testing` seam pattern): the same
-/// function, the same transaction contract. Production code calls [`authorize_resend`] only from
-/// `stage_send::resend_held` (pinned by `tests/s7_p2_2_sole_seam.rs`).
+/// function, the same transaction contract, under the held resolver's authority with the given
+/// limits. Production code calls [`authorize_resend`] only from `stage_send::resend_held` (pinned
+/// by `tests/s7_p2_2_sole_seam.rs`).
 #[cfg(any(test, feature = "test-support"))]
 pub async fn authorize_resend_for_testing(
     tx: &mut WriteTxConn<'_>,
@@ -925,10 +1174,23 @@ pub async fn authorize_resend_for_testing(
         tx,
         reservation_id,
         envelope_hash,
-        max_wire_attempts,
-        min_gap_secs,
+        &ResendAuthority::HeldResolver {
+            max_wire_attempts,
+            min_gap_secs,
+        },
     )
     .await
+}
+
+/// [`authorize_resend`] under any `authority`, for integration tests (the same seam pattern).
+#[cfg(any(test, feature = "test-support"))]
+pub async fn authorize_resend_as_for_testing(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    envelope_hash: &[u8; 32],
+    authority: &ResendAuthority,
+) -> Result<ResendPermit, ResendRefused> {
+    authorize_resend(tx, reservation_id, envelope_hash, authority).await
 }
 
 /// Why [`record_outcome`] refused (nothing is mutated on any of these — fail-closed).
@@ -1581,6 +1843,13 @@ pub enum OperatorResolution {
     /// signing), and every LATER offline `OFFLINE_LOCAL_ACK` successor in the session is cancelled
     /// atomically (any later ISSUED successor fails the completion closed — a fork guard).
     NotAcceptedOffline,
+    /// An OFFLINE-origin document DPS did not accept, and the offline documents behind it are still
+    /// to be delivered: the held document is ruled out exactly as by [`Self::NotAcceptedOffline`],
+    /// but its later `OFFLINE_LOCAL_ACK` successors are KEPT and the seed stays on the last of them.
+    /// The drain re-chains them onto what the tax service last took before it sends the first one
+    /// (`backlog_drain::look_before_the_first_send`). With no successor it IS `NotAcceptedOffline`
+    /// (the seed rewound). Only a person's: the held resolver never rules it.
+    NotAcceptedOfflineDeliverRest,
     /// `MacReseedPending` (-12): the operator supplies the corrected chain seed. ONLINE origin only.
     MacReseed { seed: [u8; 32] },
 }
@@ -1623,6 +1892,22 @@ pub struct CompletionResult {
     /// completion: `None` = no rewind (any other resolution); `Some(None)` = rewound to GENESIS
     /// (the document chained off genesis); `Some(Some(h))` = rewound to the 32-byte predecessor hash.
     pub rewound_predecessor_seed: Option<Option<[u8; 32]>>,
+    /// The offline documents behind the held one that a `NotAcceptedOfflineDeliverRest` completion
+    /// left to be delivered (`(document_id, lnd)`, in `lnd` order) — then nothing was cancelled and
+    /// the seed was not rewound. Empty for every other resolution, and for that one with nothing
+    /// behind the held document.
+    pub kept_tail: Vec<(DocumentId, i64)>,
+}
+
+impl OperatorResolution {
+    /// A ruling that an OFFLINE-origin document was not accepted — with the documents behind it
+    /// cancelled or kept.
+    pub fn rules_out_offline(&self) -> bool {
+        matches!(
+            self,
+            Self::NotAcceptedOffline | Self::NotAcceptedOfflineDeliverRest
+        )
+    }
 }
 
 /// Why [`complete_operator_pending`] refused (nothing is mutated on any of these).
@@ -1802,9 +2087,7 @@ pub async fn complete_operator_pending(
     // shift-family is likewise doc/cohort/seed here + the OLPD/CLPD rollback in the service.
     match &resolution {
         OperatorResolution::NotAccepted if !online => return Err(CompletionError::OriginMismatch),
-        OperatorResolution::NotAcceptedOffline if online => {
-            return Err(CompletionError::OriginMismatch)
-        }
+        r if r.rules_out_offline() && online => return Err(CompletionError::OriginMismatch),
         OperatorResolution::MacReseed { .. } if !online => {
             return Err(CompletionError::MacReseedNotOfflineDefined)
         }
@@ -1882,6 +2165,7 @@ pub async fn complete_operator_pending(
     let mut stamped_sfn: Option<String> = None;
     let mut cancelled_cohort: Vec<(DocumentId, i64)> = Vec::new();
     let mut rewound_predecessor_seed: Option<Option<[u8; 32]>> = None;
+    let mut kept_tail: Vec<(DocumentId, i64)> = Vec::new();
     match &resolution {
         OperatorResolution::Accepted { fiscal_number: f } => {
             if f.is_empty() {
@@ -1916,7 +2200,8 @@ pub async fn complete_operator_pending(
             // seed unchanged.
             doc_to_rmr(tx, doc_id).await?;
         }
-        OperatorResolution::NotAcceptedOffline => {
+        OperatorResolution::NotAcceptedOffline
+        | OperatorResolution::NotAcceptedOfflineDeliverRest => {
             // CS-3 gap 4b (the cross-check ensured `!online`): atomically cancel the later OLA
             // cohort (fork guard — any later ISSUED successor fails closed) + rewind the chain to
             // THIS document's own immutable `previous_hash`, then move the doc manual/terminal.
@@ -1925,34 +2210,61 @@ pub async fn complete_operator_pending(
                     "offline not-accepted document has no offline_session_id".into(),
                 ))
             })?;
-            let cancelled = offline_cohort_cleanup(tx, &fiscal_number, session, doc_lnd).await?;
-            let prev: Option<[u8; 32]> = match &doc_previous_hash {
-                Some(v) => Some(v.as_slice().try_into().map_err(|_| {
-                    CompletionError::Db(sqlx::Error::Decode("previous_hash != 32 bytes".into()))
-                })?),
-                None => None,
-            };
-            // Rewind (Some -> predecessor, None -> genesis NULL). `false` = missing FN -> breach.
-            let ok = crate::db::repositories::node_state::set_last_known_xml_sha_nullable_tx(
-                tx,
-                &fiscal_number,
-                prev.as_ref(),
-            )
-            .await
-            .map_err(CompletionError::Db)?;
-            if !ok {
-                return Err(CompletionError::NodeStateMissing);
+            let successors = undelivered_successors(tx, &fiscal_number, session, doc_lnd).await?;
+            let deliver_rest = matches!(
+                resolution,
+                OperatorResolution::NotAcceptedOfflineDeliverRest
+            );
+            if deliver_rest && !successors.is_empty() {
+                // «Deliver the rest»: nothing is cancelled and the seed is NOT rewound — the
+                // register's next document chains after the last kept one. The first kept document
+                // chains from the held one's own hash until the drain re-chains the tail.
+                kept_tail = successors;
+            } else {
+                cancel_successors(tx, &successors).await?;
+                // The held document may itself be one a «deliver the rest» ruling kept, sent and
+                // held before any re-chain: then its `previous_hash` is a ruled-out document's own
+                // hash, and the chain goes back to what the tax service last took.
+                let prev: Option<[u8; 32]> =
+                    match crate::db::repositories::fiscal_documents::last_taken_before(
+                        &mut **tx,
+                        &fiscal_number,
+                        doc_previous_hash,
+                    )
+                    .await
+                    .map_err(CompletionError::Db)?
+                    .hash
+                    {
+                        Some(v) => Some(v.as_slice().try_into().map_err(|_| {
+                            CompletionError::Db(sqlx::Error::Decode(
+                                "previous_hash != 32 bytes".into(),
+                            ))
+                        })?),
+                        None => None,
+                    };
+                // Rewind (Some -> predecessor, None -> genesis NULL). `false` = missing FN -> breach.
+                let ok = crate::db::repositories::node_state::set_last_known_xml_sha_nullable_tx(
+                    tx,
+                    &fiscal_number,
+                    prev.as_ref(),
+                )
+                .await
+                .map_err(CompletionError::Db)?;
+                if !ok {
+                    return Err(CompletionError::NodeStateMissing);
+                }
+                cancelled_cohort = successors;
+                rewound_predecessor_seed = Some(prev);
             }
-            cancelled_cohort = cancelled;
-            rewound_predecessor_seed = Some(prev);
             // Mark the held doc CHAIN-SUPERSEDED: its MAC contribution was rewound away, so the
             // active-chain-tip projection (`active_chain_tip_unsigned_xml_sha256`, used by NC-03 boot +
             // MacReseed guard-B + the `invariant_scan` seed check) reads THIS doc's `previous_hash` as
             // the tip — otherwise an NC-03 boot resurrects THIS doc's hash instead of the rewound seed
             // (H0). SAME tx as the rewind + `doc_to_rmr` (atomicity is load-bearing:
             // a crash between a committed rewind and a separate marker write would leave seed=H0 with
-            // no marker → boot re-picks H1). Set once; ONLY this NotAcceptedOffline arm sets it —
-            // `is_issued`/RMR-state alone never marks (bd PRRO_GATE-2nk).
+            // no marker → boot re-picks H1). Set once; ONLY this arm sets it —
+            // `is_issued`/RMR-state alone never marks (bd PRRO_GATE-2nk). With the tail kept it
+            // says the same — the tax service never took it — and the tip is the tail's last.
             sqlx::query(
                 "UPDATE fiscal_documents SET chain_superseded_at = datetime('now') \
                  WHERE document_id = ? AND chain_superseded_at IS NULL",
@@ -2093,29 +2405,29 @@ pub async fn complete_operator_pending(
         server_fiscal_no: stamped_sfn,
         cancelled_cohort,
         rewound_predecessor_seed,
+        kept_tail,
     })
 }
 
-/// CS-3 gap 4b — atomically clean the OFFLINE OLA cohort of successors LATER than `this_lnd` in
-/// the same offline session, on the caller's `WriteTxConn` (design §3.4, fork-safety rev2 §2.2).
+/// CS-3 gap 4b — the OFFLINE OLA cohort of successors LATER than `this_lnd` in the same offline
+/// session, on the caller's `WriteTxConn` (design §3.4, fork-safety rev2 §2.2). Reads only.
 ///
 /// **Fork fence.** The later-successor read is TX-BOUND — the same `BEGIN IMMEDIATE` snapshot the
 /// RESERVED write-lock already froze against concurrent drain writers (NEVER the pool-bound
 /// `list_pending_for_session`). ALL rows are classified BEFORE any mutation: only a later
-/// `OFFLINE_LOCAL_ACK` successor is cancellable (via the sole `(OfflineLocalAck, Cancelled)` edge);
+/// `OFFLINE_LOCAL_ACK` successor may be cancelled or kept to be delivered (it never left);
 /// a `CANCELLED` / `ABORTED` successor is dead and ignored; a `SENDING` successor is in-flight; a
 /// pre-OLA `PREPARED` / `SIGNED` / `ENCRYPTED` successor is a structural breach; anything else is
 /// ISSUED (advanced the local MAC seed at OLA — `OFFLINE_ISSUED_STATES`) and rewinding this
 /// predecessor would fork the chain. Each of those fails the completion closed, mutating nothing
-/// (a late `Err` still rolls the whole tx back). Each cancel CAS is asserted `Applied` (the in-tx
-/// TOCTOU re-check). Returns the cancelled `(document_id, lnd)` list for the caller's P4 audit.
-async fn offline_cohort_cleanup(
+/// (a late `Err` still rolls the whole tx back). Returns the `(document_id, lnd)` list for the
+/// caller's P4 audit.
+async fn undelivered_successors(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
     offline_session_id: &[u8],
     this_lnd: i64,
 ) -> Result<Vec<(DocumentId, i64)>, CompletionError> {
-    use crate::db::repositories::fiscal_documents::{transition_state, TransitionOutcome};
     // C2 — tx-bound later-successor read (same snapshot as the RESERVED lock).
     let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
         "SELECT document_id, state, lnd FROM fiscal_documents \
@@ -2129,7 +2441,7 @@ async fn offline_cohort_cleanup(
     .map_err(CompletionError::Db)?;
 
     // C3 — classify ALL rows first (fork fence); never mutate mid-scan.
-    let mut cancellable: Vec<(DocumentId, i64)> = Vec::new();
+    let mut undelivered: Vec<(DocumentId, i64)> = Vec::new();
     for (id_blob, state, lnd) in &rows {
         let arr: [u8; 16] = id_blob.as_slice().try_into().map_err(|_| {
             CompletionError::Db(sqlx::Error::Decode(
@@ -2139,7 +2451,7 @@ async fn offline_cohort_cleanup(
         let id = DocumentId::from_bytes(arr);
         let id_hex = hex_lower_bytes(id_blob);
         match state.as_str() {
-            "OFFLINE_LOCAL_ACK" => cancellable.push((id, *lnd)),
+            "OFFLINE_LOCAL_ACK" => undelivered.push((id, *lnd)),
             // Dead / non-issued — not a live fork, ignore.
             "CANCELLED" | "ABORTED" => {}
             // Mid-wire on the online ladder.
@@ -2163,8 +2475,17 @@ async fn offline_cohort_cleanup(
         }
     }
 
-    // C4 — cancel every cancellable OLA successor; assert `Applied` (in-tx TOCTOU re-check).
-    for (id, _lnd) in &cancellable {
+    Ok(undelivered)
+}
+
+/// CS-3 gap 4b — cancel every one of [`undelivered_successors`] (the sole
+/// `(OfflineLocalAck, Cancelled)` edge), each CAS asserted `Applied` (the in-tx TOCTOU re-check).
+async fn cancel_successors(
+    tx: &mut WriteTxConn<'_>,
+    successors: &[(DocumentId, i64)],
+) -> Result<(), CompletionError> {
+    use crate::db::repositories::fiscal_documents::{transition_state, TransitionOutcome};
+    for (id, _lnd) in successors {
         let outcome = transition_state(tx, *id, DocState::OfflineLocalAck, DocState::Cancelled)
             .await
             .map_err(CompletionError::Db)?;
@@ -2172,7 +2493,7 @@ async fn offline_cohort_cleanup(
             return Err(CompletionError::DocTransitionFailed(outcome));
         }
     }
-    Ok(cancellable)
+    Ok(())
 }
 
 /// Lowercase-hex a byte slice (for typed-error document ids). Local — avoids a repo→service
@@ -2214,5 +2535,46 @@ fn completion_from_apply(e: ApplyError) -> CompletionError {
         ApplyError::Db(db) => CompletionError::Db(db),
         // The adapters + `doc_from_sending` only ever produce the four above.
         other => CompletionError::Db(sqlx::Error::Decode(format!("unexpected: {other}").into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The resting hold of the operator's resend is the resolver's transient hold without its
+    /// class clause, word for word: the two relations cannot drift apart.
+    #[test]
+    fn the_resting_hold_is_the_transient_hold_without_its_class() {
+        let class_clause = "AND dr.routing_class = 'TransientRetry' ";
+        assert_eq!(
+            HELD_TRANSIENT_HOLD_FROM_WHERE.matches(class_clause).count(),
+            1
+        );
+        assert_eq!(
+            HELD_TRANSIENT_HOLD_FROM_WHERE.replace(class_clause, ""),
+            RESTING_HOLD_FROM_WHERE
+        );
+    }
+
+    /// Each authority's limits and actor: the resolver's are its constants; the operator has no
+    /// cap and the resolver's gap.
+    #[test]
+    fn each_authority_carries_its_own_limits() {
+        use crate::services::reconciliation::held_resolution::{
+            HELD_RESEND_MAX_WIRE_ATTEMPTS, HELD_RESEND_MIN_GAP_SECS, HELD_RESOLVER_ACTOR,
+        };
+        let resolver = ResendAuthority::held_resolver();
+        assert_eq!(
+            resolver.max_wire_attempts(),
+            Some(HELD_RESEND_MAX_WIRE_ATTEMPTS)
+        );
+        assert_eq!(resolver.min_gap_secs(), HELD_RESEND_MIN_GAP_SECS);
+        assert_eq!(resolver.actor(), Some(HELD_RESOLVER_ACTOR));
+        let operator = ResendAuthority::operator(Some("admin_ui"));
+        assert_eq!(operator.max_wire_attempts(), None);
+        assert_eq!(operator.min_gap_secs(), HELD_RESEND_MIN_GAP_SECS);
+        assert_eq!(operator.actor(), Some("admin_ui"));
+        assert_eq!(ResendAuthority::operator(None).actor(), None);
     }
 }

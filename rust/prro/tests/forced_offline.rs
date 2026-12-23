@@ -640,6 +640,74 @@ async fn the_hold_ends_when_the_codes_run_out() {
     rig.ledger_is_clean().await;
 }
 
+/// The shift's 24 hours stop the sales, but going back online would not bring them back: the hold
+/// stands.
+#[tokio::test]
+async fn the_shifts_24_hours_do_not_end_the_hold() {
+    let rig = rig().await;
+    rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
+    rig.pass(25 * H);
+    assert_eq!(rig.sale_refused().await, "SHIFT_DURATION_LIMIT_EXCEEDED");
+    assert!(!rig.asks().await);
+    assert_eq!(rig.removed().await, []);
+    rig.ledger_is_clean().await;
+}
+
+/// A term given in place of a standing one counts from its own command, in the same run of the
+/// service that already counted the first: neither the longer nor the shorter keeps the old end.
+#[tokio::test]
+async fn a_replaced_term_counts_from_its_own_command() {
+    let rig = rig().await;
+    rig.go_offline(Entry::AdminPage, H).await.unwrap();
+    assert!(!rig.asks().await, "the first term is being counted");
+    rig.go_offline(Entry::AdminPage, 3 * H).await.unwrap();
+    rig.pass(H);
+    assert!(!rig.asks().await, "the first term's end is no end now");
+    rig.go_offline(Entry::AdminPage, 60).await.unwrap();
+    rig.pass(59);
+    assert!(!rig.asks().await);
+    rig.pass(1);
+    assert!(rig.asks().await, "a minute, not the three hours");
+    assert_eq!(rig.removed().await, because("TERM_ENDED"));
+    rig.deliver(0).await;
+    rig.ledger_is_clean().await;
+}
+
+/// On a register held already, a go-offline without a term or without a reason is refused as on
+/// any register that is not online, and the standing term stays.
+#[tokio::test]
+async fn a_standing_term_is_replaced_only_by_a_term_with_a_reason() {
+    let rig = rig().await;
+    rig.go_offline(Entry::AdminPage, H).await.unwrap();
+    let standing = rig.hold().await.unwrap();
+    rig.pass(60);
+
+    let no_term = rig.go_offline(Entry::AdminPage, 0).await;
+    assert!(
+        matches!(&no_term, Err(AdminError::NotInExpectedMode { observed_mode, .. }) if observed_mode == "OFFLINE"),
+        "{no_term:?}"
+    );
+    let no_reason = rig
+        .actions
+        .run_in_service(
+            OperatorAction::GoOffline {
+                fiscal_number: FN.into(),
+                reason: "  ".into(),
+                for_s: 2 * H,
+            },
+            Entry::AdminPage,
+        )
+        .await;
+    assert!(
+        matches!(no_reason, Err(AdminError::EmptyReason)),
+        "{no_reason:?}"
+    );
+
+    assert_eq!(rig.hold().await, Some(standing));
+    assert_eq!(rig.rows(offline_hold::REPLACED).await, []);
+    rig.ledger_is_clean().await;
+}
+
 /// A person's go-online ends it. A row of a session that is over — left behind by whatever —
 /// holds no later one.
 #[tokio::test]
@@ -951,6 +1019,90 @@ async fn a_refused_wish_changes_nothing_and_is_recorded_once() {
         }
         r.ledger_is_clean().await;
     }
+}
+
+/// What only the go-offline itself can refuse has a code of its own in the report too: the month's
+/// limit, a register in another mode, a delivery in flight.
+#[tokio::test]
+async fn a_go_offline_refused_by_its_own_checks_is_said_by_its_code() {
+    // A document on its way: reserved, not called yet (a fixture, not a ledger a sale leaves).
+    let on_its_way = format!(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, lnd, doc_type, \
+         state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+         payload_sha256_canonical) VALUES (zeroblob(16), randomblob(16), '{FN}', 99, 'SELL', \
+         'SENDING', 'b', 't', 'ONLINE', '{START}', '{{}}', zeroblob(32)); \
+         INSERT INTO delivery_reservation (reservation_id, document_id, fiscal_number, attempt_no, \
+         dps_protocol_id, protocol_contract_version, envelope_hash) \
+         VALUES (randomblob(16), zeroblob(16), '{FN}', 1, 'FSCO_ZZD', 1, zeroblob(32))"
+    );
+    let month_spent = format!(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, \
+         closed_at) VALUES (randomblob(16), '{FN}', 'CLOSED', '2026-07-03T11:00:00Z', '{START}')"
+    );
+    for (sql, code, mode) in [
+        (month_spent.as_str(), "MONTH_LIMIT_REACHED", "ONLINE"),
+        (
+            "UPDATE node_state SET mode = 'STOP_MODE'",
+            "MODE_STOP_MODE",
+            "STOP_MODE",
+        ),
+        (on_its_way.as_str(), "DELIVERY_IN_FLIGHT", "ONLINE"),
+    ] {
+        let mut r = Reporting::new("").await;
+        r.sql(sql).await;
+        r.collector.wishes(vec![(FN, H, "w1")], vec![]);
+        r.answered().await;
+        r.report_soon().await;
+        assert_eq!(r.outcome(), said("w1", code));
+        assert_eq!(r.refusals().await, [code]);
+        assert_eq!(r.mode().await, mode, "{code}");
+        assert_eq!(r.hold().await, None, "{code}");
+    }
+}
+
+/// A wish that cannot be read — no such number, no id, a term already over — is passed over
+/// without a word, and does not stand in the way of a good one for the same register.
+#[tokio::test]
+async fn a_wish_that_cannot_be_read_is_passed_over() {
+    let long_number = "4".repeat(21);
+    let long_wish = "w".repeat(65);
+    let mut r = Reporting::new("").await;
+    let unreadable = vec![
+        ("40000000AB", H, "b1"),
+        ("", H, "b2"),
+        (long_number.as_str(), H, "b3"),
+        (FN, H, ""),
+        (FN, H, long_wish.as_str()),
+        (FN, 0, "b4"),
+    ];
+    r.collector.wishes(unreadable.clone(), vec![]);
+    r.answered().await;
+    r.answered().await;
+    assert_eq!(r.said().offline_wishes.len(), 0, "{:?}", r.said());
+    assert_eq!(r.refusals().await, [""; 0]);
+    assert_eq!(r.mode().await, "ONLINE");
+
+    let with_a_good_one = [unreadable, vec![(FN, H, "w1")]].concat();
+    r.collector.wishes(with_a_good_one, vec![]);
+    r.answered().await;
+    r.report_soon().await;
+    assert_eq!(r.outcome(), said("w1", "DONE"));
+    assert_eq!(r.mode().await, "OFFLINE");
+    r.ledger_is_clean().await;
+}
+
+/// One wish a register: a return beside a go-offline wins, and the go-offline is not carried out.
+#[tokio::test]
+async fn a_return_beside_a_go_offline_wins() {
+    let mut r = Reporting::new("").await;
+    r.collector
+        .wishes(vec![(FN, H, "away")], vec![(FN, "back")]);
+    r.answered().await;
+    assert_eq!(r.mode().await, "ONLINE");
+    r.report_soon().await;
+    assert_eq!(r.outcome(), said("back", "DONE"));
+    assert_eq!(r.rows("ADMIN_GO_OFFLINE").await.len(), 0);
+    r.ledger_is_clean().await;
 }
 
 /// The config's switch stops a return too, and a standing hold runs out by itself.

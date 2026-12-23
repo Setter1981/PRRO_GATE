@@ -168,6 +168,65 @@ pub async fn release_shift_from_manual_reconciliation(
     Ok(outcome)
 }
 
+/// "Resume delivery" (operator decision 2026-12-21): return the register's CURRENT shift out of
+/// `REQUIRES_MANUAL_RECONCILIATION` to `to` — the state it had before an offline drain's stop,
+/// `Opened` / `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain` — row AND projection
+/// together, inside the caller's envelope: operator-only seam #4
+/// ([`shifts::resume_from_manual_reconciliation_tx`]) and the projection mirror, the same
+/// pairing as [`release_shift_from_manual_reconciliation`]. The 18-edge whitelist is not
+/// widened.
+///
+/// Preconditions, each an `Err` checked before anything is written: `to` is one of the three;
+/// `shift_id` is the register's current shift (`node_state.current_shift_id` — a detached shift
+/// returns with [`release_detached_shift_from_manual_reconciliation`], which writes the row
+/// only). That `to` IS the state before the stop is the caller's proof: its ONE calling module,
+/// `services::reconciliation::delivery_resume`, derives it from the ledger and cross-checks it
+/// with the drain's stop record (pinned by `tests/delivery_resume.rs`) — for "resume delivery" and
+/// for a `NotAcceptedOffline` ruling on the shift's own `SHIFT_OPEN` / Z.
+///
+/// Returns the CAS outcome; on `Applied` the projection is mirrored (`rows_affected != 1` →
+/// `Err`, rolling back the caller's envelope).
+pub async fn resume_current_shift_after_stop(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    to: ShiftState,
+) -> anyhow::Result<TransitionOutcome> {
+    let shift_hex = hex_lower(shift_id.as_bytes());
+    if !matches!(
+        to,
+        ShiftState::Opened
+            | ShiftState::OpenedLocalPendingDrain
+            | ShiftState::ClosingLocalPendingDrain
+    ) {
+        return Err(anyhow::anyhow!(
+            "resume_current_shift_after_stop({fiscal_number}): → {to} refused for shift \
+             {shift_hex} — a shift returns from a drain's stop only to OPENED, \
+             OPENED_LOCAL_PENDING_DRAIN or CLOSING_LOCAL_PENDING_DRAIN",
+            to = to.as_str(),
+        ));
+    }
+    if !is_current_shift_tx(tx, fiscal_number, shift_id).await? {
+        return Err(anyhow::anyhow!(
+            "resume_current_shift_after_stop({fiscal_number}): shift {shift_hex} is not the \
+             register's current shift — a detached shift returns with \
+             release_detached_shift_from_manual_reconciliation"
+        ));
+    }
+    let outcome = shifts::resume_from_manual_reconciliation_tx(tx, shift_id, to).await?;
+    if let TransitionOutcome::Applied = outcome {
+        mirror_projection_tx(
+            tx,
+            fiscal_number,
+            shift_id,
+            ShiftState::RequiresManualReconciliation,
+            to,
+        )
+        .await?;
+    }
+    Ok(outcome)
+}
+
 /// Force an orphan shift row to `ERROR` (raw, bypassing the §4.1
 /// whitelist and the operator force seam).
 ///
@@ -402,8 +461,10 @@ pub async fn create_shift_in_mode_tx(
 // test-only seam `write_path::shift_beside_closing` — a production build still refuses a shift
 // open on a closing register. Slice 3: the drain's finalize closes every detached shift (edge 13,
 // `backlog_drain::close_detached_shifts_tx`) and a stop moves every one still closing (edge 14,
-// `backlog_drain::escalate_fn_to_manual_recon`); the release back has no production caller (the
-// way out of a stop across a shift boundary awaits the operator's decision).
+// `backlog_drain::escalate_fn_to_manual_recon`); the release back is called by "resume delivery"
+// (`reconciliation::delivery_resume`, operator decision 2026-12-21): after the operator's
+// `Accepted` ruling on the held document of a drain's stop, every detached shift returns to
+// `CLOSING_LOCAL_PENDING_DRAIN`, in the transaction that returns the current shift too.
 //
 // Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
 

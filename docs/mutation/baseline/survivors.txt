@@ -40,6 +40,7 @@ prro/src/app.rs:554:27: replace > with >= in App::reconcile_pending_inner
 prro/src/app.rs:821:13: replace || with && in App::drain_offline_backlog_scheduled
 prro/src/app.rs:820:39: replace > with < in App::drain_offline_backlog_scheduled
 prro/src/app.rs:821:44: replace > with < in App::drain_offline_backlog_scheduled
+prro/src/app.rs:1229:44: replace > with < in App::drain_scheduled
 prro/src/config/mod.rs:269:9: replace OfflineCfg::enforcement_toggles -> crate::services::time_budget::EnforcementToggles with Default::default()
 prro/src/config/mod.rs:278:5: replace default_return_online_probe_interval_seconds -> u64 with 0
 prro/src/config/mod.rs:417:5: replace default_auto_z_interval_seconds -> u64 with 0
@@ -122,8 +123,11 @@ prro/src/runtime/ingress/handler.rs:279:5: replace hex32 -> String with String::
 prro/src/runtime/ingress/handler.rs:279:5: replace hex32 -> String with "xyzzy".into()
 prro/src/runtime/ingress/replay.rs:112:28: replace match guard t >= 0 with true in build_accepted
 prro/src/runtime/ingress/server.rs:283:5: replace status_read_error -> Response with Default::default()
+prro/src/services/offline_sync/backlog_drain.rs:1127:41: replace || with && in look_before_the_first_send
 prro/src/services/offline_sync/backlog_drain.rs:2235:5: replace outcome_as_str -> &'static str with "xyzzy"
 prro/src/services/offline_sync/kvt2_confirm.rs:1410:5: replace iso8601_now -> String with String::new()
+prro/src/services/offline_sync/rechain.rs:651:62: replace && with || in signer_of
+prro/src/services/offline_sync/rechain.rs:651:71: replace > with >= in signer_of
 prro/src/services/reconciliation/boot_phase.rs:375:13: replace + with - in DispatchHistogram::total_visited
 prro/src/services/reconciliation/boot_phase.rs:369:13: replace + with * in DispatchHistogram::total_visited
 prro/src/services/reconciliation/boot_phase.rs:368:13: replace + with * in DispatchHistogram::total_visited
@@ -183,6 +187,7 @@ prro/src/telemetry/build.rs:608:23: replace * with + in build_case
 prro/src/telemetry/build.rs:608:23: replace * with / in build_case
 prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
 prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
+prro/src/telemetry/offline_sessions.rs:205:51: replace < with <= in one
 prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
@@ -205,4 +210,13 @@ prro-updater/src/scheduler/sddl.rs:19:50: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:60: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:74: replace | with ^
 prro/src/runtime/ingress/fronts.rs:406:9: replace <impl Drop for ListenerFronts>::drop with ()
+prro/src/update/controller.rs:733:70: replace < with <= in UpdateController::answer_wish
 prro/src/update/controller.rs:846:19: replace < with <= in UpdateController::as_installed
+prro/src/services/reconciliation/delivery_resume.rs:697:36: replace match guard session.as_slice() == session_id.as_bytes().as_slice() with true in closing_state
+prro/src/services/reconciliation/delivery_resume.rs:929:38: replace match guard event == DRAIN_STOP_EVENT with true in stopped_on_a_ruled_out_document
+prro/src/services/reconciliation/delivery_retry.rs:301:9: replace RetryRefused::recorded -> bool with true
+prro/src/services/reconciliation/delivery_retry.rs:467:20: replace match guard held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) with true in check
+prro/src/admin.rs:1742:9: replace <impl std::fmt::Display for DeliveryHeldRefusal>::fmt -> std::fmt::Result with Ok(Default::default())
+prro/src/services/reconciliation/held_resolution.rs:919:5: replace resume_after_drain_hold with ()
+prro/src/services/offline_sync/offline_code_replenish.rs:751:31: replace < with <= in clear_locked
+prro/src/services/offline_sync/offline_code_replenish.rs:392:9: replace ClearOutcome::is_settled -> bool with false

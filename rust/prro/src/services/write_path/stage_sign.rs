@@ -38,7 +38,7 @@ use crate::db::models::{
     ids::DocumentId,
 };
 use crate::db::repositories::{
-    audit_log, delivery_reservation, document_files,
+    audit_log, document_files,
     document_files::DocumentFileKind,
     fiscal_documents::{self as fd, DocumentRow, TransitionOutcome},
     fiscal_number_config as fn_config, node_state, offline_sessions,
@@ -743,25 +743,25 @@ pub async fn re_sign_after_mac_recovery(
 
 /// Inputs for [`build_canonical_and_sign_no_tx`].  Lifetime of all
 /// `&'a` references must outlive the await of the returned future.
-struct NoTxBuildSignInputs<'a> {
-    ctx: &'a SigningContext,
-    wire_artifact_kind: WireArtifactKind,
-    fn_id: &'a str,
-    tax_number: &'a str,
-    business_ts: &'a str,
-    payload_json: &'a str,
-    total_sum_kop: Option<i64>,
-    lnd: i64,
-    z_report_number: Option<i64>,
+pub(crate) struct NoTxBuildSignInputs<'a> {
+    pub(crate) ctx: &'a SigningContext,
+    pub(crate) wire_artifact_kind: WireArtifactKind,
+    pub(crate) fn_id: &'a str,
+    pub(crate) tax_number: &'a str,
+    pub(crate) business_ts: &'a str,
+    pub(crate) payload_json: &'a str,
+    pub(crate) total_sum_kop: Option<i64>,
+    pub(crate) lnd: i64,
+    pub(crate) z_report_number: Option<i64>,
     /// `None` for shifts without a prior chain (W6 first SHIFT_OPEN);
     /// `Some(_)` for everyday SELL/RETURN/Z_REPORT and for MAC
     /// recovery (where the recovered hash is always known).
-    previous_hash: Option<&'a [u8; 32]>,
+    pub(crate) previous_hash: Option<&'a [u8; 32]>,
     /// B9 Slice A — opaque offline code emitted as `<MAC ID='{code}'>` in the
     /// SIGNED bytes.  `Some` only for OFFLINE-origin docs stamped at sign;
     /// `None` → bare `<MAC>` (online path, byte-identical; also the MAC-recovery
     /// re-sign path, which is online-lane).
-    offline_dps_code: Option<String>,
+    pub(crate) offline_dps_code: Option<String>,
     /// W4-Z2a piece 14 (external review CRIT-1 close) — full
     /// `TaxResolutionSnapshot` instead of just the canonical-keyed
     /// calc_map.  Drives BOTH:
@@ -785,7 +785,7 @@ struct NoTxBuildSignInputs<'a> {
     ///     mapping, no tax_groups → derive_check_tax_summaries
     ///     surfaces TaxMappingNotWired if items carry tax_group_1
     ///     OR tax_group_2 — translate_tax_group invoked per-field).
-    tax_resolution: Option<TaxResolutionSnapshot>,
+    pub(crate) tax_resolution: Option<TaxResolutionSnapshot>,
 }
 
 /// W6 stage 3-NO-TX body, factored out so the W10.4 MAC recovery
@@ -880,9 +880,13 @@ async fn abort_deterministic_defect(
     }
 }
 
-async fn build_canonical_and_sign_no_tx(
-    inputs: NoTxBuildSignInputs<'_>,
-) -> Result<(Vec<u8>, [u8; 32], SignedCmsBytes), SignError> {
+/// The canonical XML of `inputs` and its sha256 — the build half of
+/// [`build_canonical_and_sign_no_tx`], pure CPU, no key used.  Also the re-chain's
+/// (`offline_sync::rechain`): it first rebuilds a stored document from its pinned inputs to prove
+/// it can, then builds it on its new previous hash.
+pub(crate) fn build_canonical_no_tx(
+    inputs: &NoTxBuildSignInputs<'_>,
+) -> Result<(Vec<u8>, [u8; 32]), SignError> {
     let ts_str = format_kyiv_local(inputs.business_ts)?;
     let typed_payload = parse_payload(
         inputs.wire_artifact_kind,
@@ -942,6 +946,13 @@ async fn build_canonical_and_sign_no_tx(
         out.copy_from_slice(digest.as_slice());
         out
     };
+    Ok((unsigned_xml, unsigned_xml_sha256))
+}
+
+pub(crate) async fn build_canonical_and_sign_no_tx(
+    inputs: NoTxBuildSignInputs<'_>,
+) -> Result<(Vec<u8>, [u8; 32], SignedCmsBytes), SignError> {
+    let (unsigned_xml, unsigned_xml_sha256) = build_canonical_no_tx(&inputs)?;
 
     let signed_payload = inputs
         .ctx
@@ -1113,8 +1124,10 @@ async fn resolve_offline_dps_code(
     // quiescent scan.)
     // CS-3 S7-2 — fail-closed FN fence: refuse consuming an offline code (which
     // stamps offline issuance + advances the chain) while a delivery reservation
-    // is in-flight (INACTIVE today).
-    if delivery_reservation::fn_fence_active_tx(tx, fn_id).await? {
+    // is in-flight — except a drain hold resting under an interrupted drain (bd
+    // `PRRO_GATE-e69` step 3, the one exemption, `drain_interrupt`).
+    if crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(tx, fn_id).await?
+    {
         return Err(anyhow::anyhow!(
             "stage_sign offline-code refused: FN {fn_id} has an active delivery reservation (S7-2 fence)"
         ));

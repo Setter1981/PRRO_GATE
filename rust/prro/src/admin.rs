@@ -267,6 +267,19 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// GO_ONLINE refused (bd `PRRO_GATE-e69` step 3): a document of the register is held for its
+    /// delivery (an unresolved delivery reservation — a drain hold resting while the register
+    /// sells offline after an interrupted drain). Nothing but that hold's completion takes the
+    /// register to GOING_ONLINE (the held resolver heals it once the tax service answers, or
+    /// «Передати ще раз» / a ruling). Nothing was written.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: go-online refused (DELIVERY_HELD): a document \
+         of the register is held for its delivery — the register returns online when that \
+         document is resolved (by itself once the tax service answers, or with retry-delivery / \
+         resolve-operator-pending); nothing was changed"
+    )]
+    DeliveryHeld { fiscal_number: String },
+
     /// The operator's GO_OFFLINE refused: the register has no offline code its offline
     /// session's first document (the BEGIN) could take, so offline it could issue nothing.
     /// Nothing was written. The automatic entry refuses the same way, by the same count
@@ -374,6 +387,108 @@ pub enum AdminError {
     ResolutionRefusedAcrossShifts {
         fiscal_number: String,
         reason: String,
+    },
+
+    /// `resolve-operator-pending --resolution not-accepted-offline` on the shift's OWN offline
+    /// `SHIFT_OPEN` / Z, whose shift the ruling cannot take back
+    /// (`delivery_resume::HeldShiftRefused`). Carried as [`AdminError::ResolutionRefused`] is
+    /// (exit 65, nothing mutated); its own variant so the admin page can say what stops it.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {reason} \
+         (nothing was mutated)"
+    )]
+    ResolutionRefusedByItsShift {
+        fiscal_number: String,
+        reason: String,
+    },
+
+    /// `resolve-operator-pending --resolution not-accepted` on the held END of the offline session
+    /// being delivered: an END is settled only by its delivery
+    /// (`OperatorCompletionError::NotAcceptedOverSessionEnd`). Carried as
+    /// [`AdminError::ResolutionRefused`] is; its own variant only so the admin page can say it in
+    /// plain words.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {reason} \
+         (nothing was mutated)"
+    )]
+    ResolutionRefusedOverSessionEnd {
+        fiscal_number: String,
+        reason: String,
+    },
+
+    /// `resolve-operator-pending --resolution not-accepted-offline-deliver-rest` on a document
+    /// without which the rest cannot be delivered, or one with no rest
+    /// (`operator_completion::DeliverRestRefused`). Carried as [`AdminError::ResolutionRefused`] is
+    /// (exit 65, nothing mutated); its own variant so the admin page can say which.
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused: {refusal} \
+         (nothing was mutated)"
+    )]
+    DeliverRestRefused {
+        fiscal_number: String,
+        refusal: crate::services::reconciliation::operator_completion::DeliverRestRefused,
+    },
+
+    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
+    /// drain's stop: the tax service, asked the drain replay's own question before the ruling is
+    /// stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
+    /// Refused, nothing mutated but one Warning `ACCEPTED_RULING_NOT_CONFIRMED` row; carried in
+    /// the family of the other refused rulings (exit 65).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
+         (ACCEPTED_NOT_CONFIRMED): the tax service does not confirm {typed:?} for the held \
+         document — its latest document for the register is {} — check the number in the \
+         taxpayer's cabinet (nothing was mutated)",
+        .tax_service_last.as_deref().unwrap_or("none")
+    )]
+    AcceptedNotConfirmed {
+        fiscal_number: String,
+        typed: String,
+        tax_service_last: Option<String>,
+    },
+
+    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
+    /// drain's stop: the tax service could not be asked the check's question (no link, an error
+    /// answer). Not done, nothing written — ask later (exit 75, as `TipRecheckUnavailable`).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
+         (ACCEPTED_CHECK_UNAVAILABLE): an accepted ruling on a document the offline drain holds \
+         is checked with the tax service first, and it could not be asked ({reason}) — the \
+         drain could not go on without it either; rule again when the tax service answers \
+         (nothing was mutated)"
+    )]
+    AcceptedCheckUnavailable {
+        fiscal_number: String,
+        reason: String,
+    },
+
+    /// `resume-delivery`: a precondition failed
+    /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
+    /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
+    #[error(
+        "admin: fiscal_number {:?}: resume-delivery refused ({}): {} (nothing was changed)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DeliveryResumeRefused {
+        fiscal_number: String,
+        refusal: Box<crate::services::reconciliation::delivery_resume::ResumeRefused>,
+    },
+
+    /// `retry-delivery` («Передати ще раз»): not done
+    /// (`services::reconciliation::delivery_retry::RetryRefused`, its stable code, sentence and
+    /// exit code — 64 a precondition, 65 the tax service's answer, 75 later). Nothing was changed
+    /// but the refusal's journal row, or the rows of the attempt it sent.
+    #[error(
+        "admin: fiscal_number {:?}: retry-delivery not done ({}): {}",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DeliveryRetryRefused {
+        fiscal_number: String,
+        refusal: Box<crate::services::reconciliation::delivery_retry::RetryRefused>,
     },
 
     /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
@@ -486,6 +601,7 @@ impl AdminError {
             | AdminError::PasswordMismatch
             | AdminError::NotInExpectedMode { .. }
             | AdminError::DeliveryInFlight { .. }
+            | AdminError::DeliveryHeld { .. }
             | AdminError::NoOfflineCodes { .. }
             | AdminError::OfflineDisabled { .. }
             | AdminError::HeldByAPerson { .. }
@@ -498,14 +614,22 @@ impl AdminError {
             | AdminError::NoSubmittedTip(_)
             | AdminError::NoOperatorKey(_)
             | AdminError::CashierChangeRefused(_)
-            | AdminError::AdoptRefused { .. } => 64,
+            | AdminError::AdoptRefused { .. }
+            | AdminError::DeliveryResumeRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
-            AdminError::TipRecheckUnavailable { .. } => 75,
+            AdminError::TipRecheckUnavailable { .. }
+            | AdminError::AcceptedCheckUnavailable { .. } => 75,
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
+            // 64 a precondition, 65 the tax service's answer, 75 later (`RetryRefused`).
+            AdminError::DeliveryRetryRefused { refusal, .. } => refusal.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
-            | AdminError::ResolutionRefusedAcrossShifts { .. } => 65,
+            | AdminError::ResolutionRefusedAcrossShifts { .. }
+            | AdminError::ResolutionRefusedByItsShift { .. }
+            | AdminError::ResolutionRefusedOverSessionEnd { .. }
+            | AdminError::DeliverRestRefused { .. }
+            | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
             // EX_IOERR (74): input device failure.
@@ -545,12 +669,20 @@ pub struct ResolveOutcome {
     pub server_fiscal_no: Option<String>,
     /// gap-4b offline-cohort successors cancelled (non-zero only for an offline not-accepted).
     pub cancelled_cohort_count: usize,
+    /// The offline documents a "not accepted — deliver the rest" ruling left to be delivered.
+    pub kept_tail_count: usize,
     /// bd PRRO_GATE-wcq — the ruling left the pending-drain shift without its anchor document
     /// (it was in the cancelled cohort), and the shift was escalated to manual reconciliation.
     pub orphaned_shift_escalated: bool,
     /// bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the document's state once the
     /// convergence ran (`ACK` when it reached the end; `None` when no convergence was attempted).
     pub document_state_after: Option<String>,
+    /// bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, "resume delivery"
+    /// (the register's shifts back to their states before an offline drain's stop): resumed,
+    /// refused, or failed. `None` — another ruling, or nothing to resume (no shift in manual
+    /// reconciliation).
+    pub delivery_resume:
+        Option<crate::services::reconciliation::delivery_resume::DeliveryResumeOutcome>,
 }
 
 impl ResolveOutcome {
@@ -827,8 +959,9 @@ pub use crate::services::reconciliation::tip_block::BLOCK_CAUSE_EVENTS;
 /// The result of `recheck-tip` that is not an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecheckTipOutcome {
-    /// The tax service confirmed our tip; the block was lifted to `mode_after`
-    /// (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
+    /// The tax service confirmed our tip — or its latest check is our own code request whose
+    /// answer was lost (`matched_by` = `tip_block::MATCHED_BY_OWN_REQUEST`); the block was lifted
+    /// to `mode_after` (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
     Lifted {
         fiscal_number: String,
         expected_server_fiscal_no: String,
@@ -1159,6 +1292,8 @@ pub async fn resolve_operator_pending_by(
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
+    let resumes =
+        matches!(resolution, OperatorResolution::Accepted { .. }) || resolution.rules_out_offline();
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
@@ -1181,6 +1316,22 @@ pub async fn resolve_operator_pending_by(
                 reason: oce.to_string(),
             }
         }
+        Ok(oce @ OperatorCompletionError::HeldShift(_)) => {
+            AdminError::ResolutionRefusedByItsShift {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
+        }
+        Ok(oce @ OperatorCompletionError::NotAcceptedOverSessionEnd) => {
+            AdminError::ResolutionRefusedOverSessionEnd {
+                fiscal_number: fn_for_err.clone(),
+                reason: oce.to_string(),
+            }
+        }
+        Ok(OperatorCompletionError::DeliverRest(refusal)) => AdminError::DeliverRestRefused {
+            fiscal_number: fn_for_err.clone(),
+            refusal,
+        },
         Ok(oce) => AdminError::ResolutionRefused {
             fiscal_number: fn_for_err.clone(),
             reason: oce.to_string(),
@@ -1230,6 +1381,52 @@ pub async fn resolve_operator_pending_by(
         }
     };
 
+    // (4) bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, "resume
+    // delivery": the held document of an offline drain's stop is ruled, so the register's shifts
+    // return to their states before the stop and the next drain tick carries on — or, nothing left
+    // to deliver, completes the session (`delivery_resume`, the ONE implementation the command
+    // `resume-delivery` and the maintenance page call too). Were it lost between the two commits,
+    // the drain's next pass repeats it for a ruled-out document. Own transaction, AFTER the
+    // ruling committed: a refusal or a fault never turns the committed ruling into an error — it
+    // is logged, recorded (a refusal: one `DELIVERY_RESUME_REFUSED` row; nothing to resume —
+    // no shift in manual reconciliation, as after a lost answer — writes nothing) and returned.
+    let delivery_resume = if resumes {
+        use crate::services::reconciliation::delivery_resume::{
+            resume_after_ruling, DeliveryResumeOutcome, ResumeError,
+        };
+        match resume_after_ruling(
+            pool,
+            fiscal_number,
+            actor,
+            &crate::services::time_budget::SystemClock,
+        )
+        .await
+        {
+            Ok(None) => None,
+            Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
+            Err(ResumeError::Refused(refusal)) => {
+                tracing::warn!(
+                    fiscal_number,
+                    code = refusal.code(),
+                    "operator completion: delivery not resumed after the ruling — {}",
+                    refusal.message()
+                );
+                Some(DeliveryResumeOutcome::Refused(refusal))
+            }
+            Err(ResumeError::Internal(e)) => {
+                tracing::error!(
+                    fiscal_number,
+                    error = %format!("{e:#}"),
+                    "operator completion: delivery resume failed — the ruling stands; run prro \
+                     admin resume-delivery"
+                );
+                Some(DeliveryResumeOutcome::Failed(format!("{e:#}")))
+            }
+        }
+    } else {
+        None
+    };
+
     let mode_target = match result.mode_target {
         ModeTarget::Online => "ONLINE",
         ModeTarget::GoingOnline => "GOING_ONLINE",
@@ -1243,9 +1440,68 @@ pub async fn resolve_operator_pending_by(
         seed_advanced: result.seed_advanced,
         server_fiscal_no: result.server_fiscal_no,
         cancelled_cohort_count: result.cancelled_cohort.len(),
+        kept_tail_count: result.kept_tail.len(),
         orphaned_shift_escalated,
         document_state_after: None,
+        delivery_resume,
     })
+}
+
+/// `prro admin resume-delivery --fn <FN>` (and the maintenance page's «Продовжити передачу»):
+/// after the operator's ruling on the held document of an offline drain's stop, the
+/// register's shifts return to their states before the stop
+/// ([`crate::services::reconciliation::delivery_resume::resume_delivery`]). A register the
+/// database does not know is refused before anything is written; a refusal leaves one
+/// `DELIVERY_RESUME_REFUSED` row. The caller holds the register's write lease.
+pub async fn resume_delivery_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> Result<crate::services::reconciliation::delivery_resume::Resumed, AdminError> {
+    use crate::services::reconciliation::delivery_resume::{resume_delivery, ResumeError};
+    read_mode(pool, fiscal_number).await?;
+    resume_delivery(pool, fiscal_number, actor, clock)
+        .await
+        .map_err(|e| match e {
+            ResumeError::Refused(refusal) => AdminError::DeliveryResumeRefused {
+                fiscal_number: fiscal_number.to_string(),
+                refusal: Box::new(refusal),
+            },
+            ResumeError::Internal(e) => {
+                AdminError::Infrastructure(format!("resume-delivery: {e:#}"))
+            }
+        })
+}
+
+/// `prro admin retry-delivery --fn <FN>` (and the maintenance page's «Передати ще раз»): send an
+/// offline document the drain holds, or an online one held after a lost answer, once more — the same
+/// stored bytes, after the tax service's `lastChk` showed its predecessor
+/// ([`crate::services::reconciliation::delivery_retry::retry_delivery`]); accepted with the tax
+/// service's id, then delivery resumes (an online document: the caller drives it on to `ACK`,
+/// `held_resolution::converge_after_accept_for_reservation`). A register the database does not know
+/// is refused before
+/// anything is written. The caller holds the register's write lease; `dps` and `fn_sign` are the
+/// register's own.
+pub async fn retry_delivery_by(
+    pool: &SqlitePool,
+    dps: &dyn crate::transports::dps::channel::DpsChannel,
+    fn_sign: &crate::transports::dps::dto::CheckSignBlob,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> Result<crate::services::reconciliation::delivery_retry::Retried, AdminError> {
+    use crate::services::reconciliation::delivery_retry::{retry_delivery, RetryError};
+    read_mode(pool, fiscal_number).await?;
+    retry_delivery(pool, dps, fn_sign, fiscal_number, actor, clock)
+        .await
+        .map_err(|e| match e {
+            RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
+                fiscal_number: fiscal_number.to_string(),
+                refusal: Box::new(refusal),
+            },
+            RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
+        })
 }
 
 /// bd `PRRO_GATE-6bj` step 2 — [`resolve_operator_pending`] followed, for an `Accepted` ruling, by
@@ -1355,7 +1611,8 @@ pub async fn go_offline(
 
 /// [`go_offline`] for a caller that is not the operator: the same gate and the same
 /// machinery, recorded under `audit_event` instead of `ADMIN_GO_OFFLINE` (the automatic
-/// entry on an outage, `services::offline_sync::auto_entry`). The session's `opened_at` is the
+/// entry on an outage, `services::offline_sync::auto_entry` — its row is a WARNING: routine
+/// recovery, not a person's decision). The session's `opened_at` is the
 /// wall clock, like the App's drain that later closes it (`App::drain_offline_backlog_*`).
 pub(crate) async fn go_offline_as(
     pool: &SqlitePool,
@@ -1475,6 +1732,19 @@ impl std::fmt::Display for DeliveryInFlightRefusal {
 
 impl std::error::Error for DeliveryInFlightRefusal {}
 
+/// The in-envelope refusal of [`go_online_inner`] while a document is held for its delivery —
+/// mapped to [`AdminError::DeliveryHeld`].
+#[derive(Debug)]
+struct DeliveryHeldRefusal;
+
+impl std::fmt::Display for DeliveryHeldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a document of the register is held for its delivery")
+    }
+}
+
+impl std::error::Error for DeliveryHeldRefusal {}
+
 /// The operator's go-offline (`operator_actions`, both entrances) past an ENFORCED monthly limit:
 /// refused with [`AdminError::MonthLimitReached`] by the automatic entry's own predicate
 /// ([`crate::services::time_budget::offline_month_used_up`]). Reads only, before anything is
@@ -1517,8 +1787,9 @@ pub(crate) async fn refuse_go_offline_past_month_limit(
 ///      OPEN session exists BEFORE any offline doc (closes the
 ///      Offline-but-no-session window that `stage_offline_ack` Step-4 would
 ///      otherwise reject with `NoActiveSession`).
-///   3. Emit `OFFLINE_SESSION_OPENED` (W5 parity) + `ADMIN_GO_OFFLINE`
-///      Critical audit rows.
+///   3. Emit `OFFLINE_SESSION_OPENED` (W5 parity) + the `audit_event` row:
+///      `ADMIN_GO_OFFLINE` Critical, `AUTO_GO_OFFLINE` (the automatic entry)
+///      Warning.
 ///
 /// The session's `opened_at` is the wall clock here; [`go_offline_inner_at`] takes it from the
 /// caller's clock.
@@ -1578,6 +1849,14 @@ async fn go_offline_inner_at(
         Hold::new(&id_hex, actor.unwrap_or(BY_CLI), hold_s, now)
     });
     let hold_until = hold.as_ref().map(|h| h.until);
+    // The automatic entry on an outage is routine recovery — nobody has to act; the operator's
+    // command stays CRITICAL.
+    let severity =
+        if audit_event == crate::services::offline_sync::auto_entry::AUTO_GO_OFFLINE_EVENT {
+            crate::db::models::enums::Severity::Warning
+        } else {
+            crate::db::models::enums::Severity::Critical
+        };
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1633,7 +1912,8 @@ async fn go_offline_inner_at(
                 None,
             )
             .await?;
-            // (3b) ADMIN_GO_OFFLINE Critical audit with the mode transition.
+            // (3b) `audit_event` (ADMIN_GO_OFFLINE Critical / AUTO_GO_OFFLINE Warning) with the
+            // mode transition.
             let mut payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "reason": reason_owned,
@@ -1651,7 +1931,7 @@ async fn go_offline_inner_at(
                 "fn",
                 &fn_owned,
                 audit_event,
-                crate::db::models::enums::Severity::Critical,
+                severity,
                 actor_owned.as_deref(),
                 Some(&payload.to_string()),
             )
@@ -1733,6 +2013,15 @@ async fn go_online_inner(
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
+            // bd `PRRO_GATE-e69` step 3 — while a document is held for its delivery (a drain
+            // hold under an interrupted drain), nothing but that hold's completion takes the
+            // register to GOING_ONLINE: the S7-2 fence predicate, refused before anything is
+            // written.
+            if crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
+                .await?
+            {
+                return Err(anyhow::Error::new(DeliveryHeldRefusal));
+            }
             let flipped =
                 crate::db::repositories::node_state::set_mode_going_online_tx(tx, &fn_owned)
                     .await?;
@@ -1768,7 +2057,15 @@ async fn go_online_inner(
         })
     })
     .await
-    .map_err(|e| AdminError::Infrastructure(format!("go_online envelope: {e}")))?;
+    .map_err(|e| {
+        if e.downcast_ref::<DeliveryHeldRefusal>().is_some() {
+            AdminError::DeliveryHeld {
+                fiscal_number: fiscal_number.to_string(),
+            }
+        } else {
+            AdminError::Infrastructure(format!("go_online envelope: {e}"))
+        }
+    })?;
 
     Ok(GoOnlineOutcome {
         fiscal_number: fiscal_number.to_string(),
@@ -4292,8 +4589,10 @@ mod tests {
             seed_advanced: sfn.is_some(),
             server_fiscal_no: sfn.map(str::to_string),
             cancelled_cohort_count: 0,
+            kept_tail_count: 0,
             orphaned_shift_escalated: false,
             document_state_after: after.map(str::to_string),
+            delivery_resume: None,
         }
     }
 

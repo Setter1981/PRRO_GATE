@@ -176,6 +176,31 @@ pub async fn update_last_known_xml_sha_tx(
     Ok(res.rows_affected() == 1)
 }
 
+/// Advance the chain seed to `new` ONLY if it still holds `expected` (`None` = genesis), tx-bound
+/// — a compare-and-set. `true` = applied; `false` = the seed holds something else now (or the row
+/// is missing), and nothing was written.
+///
+/// For a mover that decided OUTSIDE the transaction, on a seed it read earlier, and must not
+/// overwrite a seed another mover set in between: the late confirmation of a code request whose
+/// answer was lost (`offline_code_replenish::clear_ambiguity`).
+pub async fn cas_last_known_xml_sha_tx(
+    tx: &mut WriteTxConn<'_>,
+    fn_id: &str,
+    expected: Option<&[u8; 32]>,
+    new: &[u8; 32],
+) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE node_state SET last_known_unsigned_xml_sha256 = ? \
+         WHERE fiscal_number = ? AND last_known_unsigned_xml_sha256 IS ?",
+    )
+    .bind(&new[..])
+    .bind(fn_id)
+    .bind(expected.map(|h| h.to_vec()))
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// CS-3 gap 4b — set (or CLEAR to genesis NULL) the chain seed for an FN, tx-bound.
 ///
 /// Unlike [`update_last_known_xml_sha_tx`] (which only ever writes a non-NULL 32-byte hash), the
@@ -411,7 +436,8 @@ pub async fn allocate_next_lnd(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sqlx::R
 /// envelope; on retry, stage 3-PRE reads the persisted value back and
 /// does NOT call this allocator again.  Partial UNIQUE index
 /// `ux_fd_fn_zrn` (migration 009; since 050 it does not count a
-/// `REJECTED` document) is the fail-closed downstream guard against any
+/// `REJECTED` document, since 057 nor one a "not accepted" ruling took
+/// out of the chain) is the fail-closed downstream guard against any
 /// drift.
 ///
 /// Returns the allocated z_report_number; returns `RowNotFound` if the
@@ -430,11 +456,12 @@ pub async fn allocate_z_report_number(tx: &mut WriteTxConn<'_>, fn_id: &str) -> 
 }
 
 /// Operator decision 2026-12-13 — give back the Z number `n` of a Z / close the tax
-/// service DEFINITELY refused: the number was never accepted, so the retried Z carries it
+/// service DEFINITELY refused, or a person ruled out (`NotAcceptedOffline`, the ruled-out Z itself
+/// or one cancelled behind it): the number was never accepted, so the retried Z carries it
 /// again (no gap in the numbering).  The inverse of [`allocate_z_report_number`], guarded:
 /// only when the counter is exactly `n + 1` (nothing allocated since); otherwise nothing
-/// moves.  The refused document keeps `n`; migration 050 lets the retry carry it beside a
-/// `REJECTED` one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.
+/// moves.  The refused document keeps `n`; migrations 050 / 057 let the retry carry it beside a
+/// `REJECTED` / ruled-out one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.
 pub async fn give_back_z_report_number(
     tx: &mut WriteTxConn<'_>,
     fn_id: &str,

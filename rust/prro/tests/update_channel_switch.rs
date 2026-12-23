@@ -25,7 +25,7 @@ use prro::telemetry::{consent, queue, TelemetryHandle};
 use prro::update::apply::Layout;
 use prro::update::auto_install::{self, AutoInstall};
 use prro::update::controller::{
-    answer, QuietProbe, UpdateController, UpdateRequest, WAITS_FOR_OPERATOR,
+    answer, run_command, QuietProbe, UpdateController, UpdateRequest, WAITS_FOR_OPERATOR,
 };
 use prro::update::decision::Snapshot;
 use prro::update::manifest::{
@@ -463,6 +463,87 @@ async fn a_refused_wish_changes_nothing_and_is_recorded_once() {
     }
 }
 
+/// A wish that meets an install already asked for is no refusal of the channel: nothing is
+/// recorded, no report says it, and the wish repeated is carried out once the way is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wish_met_by_a_busy_updater_is_not_refused_but_carried_out_later() {
+    let mut r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    r.updates.check().await.unwrap();
+    r.updates.install_by_operator("cli").await.unwrap();
+    r.collector_answers(&wishes("pilot"));
+    r.report_at(0).await;
+    assert_eq!(
+        r.asked_of("pilot").await.len(),
+        3,
+        "the wish was tried: the channel was verified"
+    );
+    assert_eq!(r.channel().await, ("demo".into(), None));
+    assert_eq!(r.refusals().await, []);
+    assert!(!r.at(30).await.queued, "there is nothing to say of it");
+    assert_eq!(r.report_at(900).await.channel_refused, None);
+
+    assert!(r.updates.take_install_request().is_some(), "asked for");
+    r.report_at(1_800).await;
+    assert_eq!(r.channel().await, ("pilot".into(), by("collector")));
+    assert_eq!(r.refusals().await, []);
+}
+
+/// The reports say WHEN the channel was switched and when a request was refused: a moment, to the
+/// second, between just before and just after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_and_a_refusal_carry_their_moment() {
+    let mut r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    let from = Utc::now() - Duration::seconds(1);
+    r.updates.set_channel("pilot", "cli").await.unwrap();
+    r.updates.set_channel("absent", "cli").await.unwrap_err();
+    let to = Utc::now();
+    let said = r.report_at(0).await;
+    for at in [
+        said.channel_set_at.expect("switched"),
+        said.channel_refused.expect("refused").at,
+    ] {
+        let moment = DateTime::parse_from_rfc3339(&at).unwrap_or_else(|e| panic!("{at:?}: {e}"));
+        assert!(from < moment && moment <= to, "{from} < {at} <= {to}");
+    }
+}
+
+/// `prro admin update status` with the service stopped names the channel in force as the running
+/// one does: the switch from the database, else the config file's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_of_a_stopped_service_names_the_channel() {
+    let r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    let file = r.dir.path().join("prro.toml");
+    let address = r.updates_cfg.manifest_url.clone().unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n[updates]\nenabled = true\nmanifest_url = \"{address}\"\n",
+            config_toml(r.dir.path())
+        ),
+    )
+    .unwrap();
+    let status = || run_command(&file, UpdateRequest::Status);
+    let said = status().await;
+    assert_eq!(said.exit_code, 0, "{said:?}");
+    assert_eq!(
+        said.stdout.last().unwrap(),
+        "channel=demo (the config file's)"
+    );
+    r.updates.set_channel("pilot", "cli").await.unwrap();
+    let said = status().await;
+    assert_eq!(said.exit_code, 0, "{said:?}");
+    assert!(
+        said.stdout
+            .last()
+            .unwrap()
+            .starts_with("channel=pilot (set by cli at "),
+        "{said:?}"
+    );
+}
+
 /// The channel is changed; that is all: nothing is downloaded with updates off, nothing is
 /// installed by itself with "only by the button" on.
 #[tokio::test(flavor = "multi_thread")]
@@ -824,4 +905,20 @@ async fn the_admin_page_shows_and_switches_the_channel() {
         );
     }
     assert_eq!(r.channel().await, ("pilot".into(), by("admin_ui")));
+
+    // Chosen by another entrance: said in words too.
+    r.publish("stable", "0.3.0").await;
+    for (channel, via, words) in [
+        ("demo", "cli", "командою prro admin"),
+        ("stable", "collector", "розробник (збирач звітів)"),
+    ] {
+        r.updates.set_channel(channel, via).await.unwrap();
+        let page = send(&router, get("/shliuz", Some(&cookie))).await;
+        ok_page(&page);
+        let text = seen(&page.body);
+        assert!(
+            text.contains(&format!("Канал {channel} Вибрано {words}")),
+            "{text}"
+        );
+    }
 }
