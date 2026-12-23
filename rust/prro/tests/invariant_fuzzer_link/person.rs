@@ -1155,7 +1155,7 @@ impl Case {
                 resolution: ruling.resolution().into(),
                 accepted_fiscal_number: (ruling == Ruling::Accepted)
                     .then(|| MADE_UP_NUMBER.to_string()),
-                mac_seed: None,
+                mac_seed: (ruling == Ruling::MacReseed).then(|| "00".repeat(32)),
             },
             ruled: None,
         }
