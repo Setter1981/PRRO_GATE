@@ -588,6 +588,9 @@ pub struct Req {
     pub ans: Ans,
     /// Its send never left and it was re-issued offline.
     pub reissued: bool,
+    /// Its place among the register's requests by the moment the gateway took it: when it was
+    /// first asked, or — refused then — when it was asked again and not refused.
+    taken: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +613,8 @@ pub struct RegW {
 pub struct Witness {
     pub regs: Vec<RegW>,
     pub reqs: Vec<Req>,
+    /// The last [`Req::taken`] given.
+    takes: usize,
     pub rounds_since_change: usize,
 }
 
@@ -809,6 +814,7 @@ impl Case {
                     n
                 ],
                 reqs: Vec::new(),
+                takes: 0,
                 rounds_since_change: 0,
             },
             ops: ops.to_vec(),
@@ -936,6 +942,7 @@ impl Case {
         let idem = format!("r{reg}-{}", self.seq);
         let body = self.lane.body(reg, command, &idem, payload);
         let ans = self.send(reg, command, &body).await;
+        self.w.takes += 1;
         self.w.reqs.push(Req {
             reg,
             idem,
@@ -943,6 +950,7 @@ impl Case {
             command,
             ans: ans.clone(),
             reissued: false,
+            taken: self.w.takes,
         });
         let ans = self.reads_after_fresh_answer(ans).await;
         self.witness_after_answer(reg, command, &ans, true);
@@ -1267,21 +1275,30 @@ impl Case {
             return;
         }
         self.p3_answer_is_the_truth(idx, Some(&ans)).await;
+        // Refused before (a shift opened with the link down: 503) and not now: the gateway takes
+        // the request only now — it is the register's newest, whatever its place in the list.
+        let taken_now = matches!(before, Ans::Refused(_)) && !matches!(ans, Ans::Refused(_));
+        if taken_now {
+            self.w.takes += 1;
+            self.w.reqs[idx].taken = self.w.takes;
+        }
         let new = match (&before, &ans) {
-            (_, Ans::NoAnswer) => before.clone(),
             (Ans::Done { .. }, _) => before.clone(),
+            (Ans::Refused(_), Ans::NoAnswer) => Ans::NoAnswer,
+            (_, Ans::NoAnswer) => before.clone(),
             (_, a) => a.clone(),
         };
         self.w.reqs[idx].ans = new.clone();
-        // Not answered done before: nothing came back, or it was refused (a shift opened with the
-        // link down: 503) and the same request, asked again with the link up, is done now.
+        // Not answered done before: nothing came back, or it was refused and is done now.
         if !matches!(before, Ans::Done { .. }) {
             match &ans {
                 Ans::Done { .. } => {
                     // A late answer about an OLD shift document does not move the shift past a
                     // newer one of the register (answered done, or not answered: then `Unknown`).
-                    let newer = self.w.reqs[idx + 1..].iter().any(|q| {
+                    let taken = self.w.reqs[idx].taken;
+                    let newer = self.w.reqs.iter().any(|q| {
                         q.reg == reg
+                            && q.taken > taken
                             && matches!(q.command, "SHIFT_OPEN" | "Z_REPORT")
                             && !matches!(q.ans, Ans::Refused(_))
                     });
@@ -1290,6 +1307,11 @@ impl Case {
                     if newer {
                         self.w.regs[reg].shift = shift;
                     }
+                }
+                // Taken now and not answered ("in flight", or the process died): the gateway may
+                // finish it by itself, as a fresh request's.
+                Ans::NoAnswer if taken_now => {
+                    self.witness_after_answer(reg, command, &ans, false);
                 }
                 Ans::Refused(_) | Ans::NoAnswer => {}
             }
