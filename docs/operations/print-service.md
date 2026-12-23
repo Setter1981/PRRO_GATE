@@ -51,9 +51,9 @@ print-service --config /etc/print-service/settings.toml
 
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
-exits. The log goes to the standard error output, one line per job (printer, job id, outcome,
-bytes, milliseconds; for a Windows printer also the Windows queue's job number — never the
-job's text).
+exits. The log goes to the standard error output, or to a file (`log_file`, below): one line per
+job (printer, job id, outcome, bytes, milliseconds; for a Windows printer also the Windows
+queue's job number — never the job's text).
 
 A call into Windows that never returns (a print spooler that hangs) cannot be cancelled: it
 keeps one thread until Windows returns. The exit does not wait for such a call longer than a
@@ -68,21 +68,62 @@ Caused by:
     printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw, windows_driver)
 ```
 
-### As a Windows service — not in this version
+### As a Windows service
 
-The program runs as a console program on Windows too. Running it under the Windows service
-manager comes later; what is known now:
+It then runs without a window and without anybody signed in, and starts with Windows. From an
+administrator's command prompt:
 
-- A service runs as `LocalSystem` (or another service account), not as the person at the
-  computer. It sees the computer's **local** printers only — a printer the person connected for
-  themselves (`\\server\printer`, a per-user network connection) is not visible to it. Add such
-  a printer as a local printer of the computer (for example a local printer on a Standard
-  TCP/IP port), and `GET /v1/system/printers` of the running service shows what it can see.
-- The default printer of the service account is not the person's default printer.
-- The stop: the service's control handler, on "stop", completes the `shutdown` future that
-  `print_service::serve(settings, listener, shutdown)` already takes (for example by sending on a
-  one-shot channel), reports "stop pending" with a wait hint of at least `stop_grace_ms` +
-  `max_wait_ms`, and reports "stopped" when `serve` returns. Nothing else of the service changes.
+```
+print-service service install --config C:\ProgramData\print-service\settings.toml
+sc start PrroPrintService
+print-service service uninstall
+```
+
+- **`install`** checks the settings first (refused settings are not registered), then registers
+  the service `PrroPrintService` — `--name <name>` gives another name (letters, digits, `-`, `_`,
+  `.`; then `uninstall` needs the same `--name`). It does not start it. The service runs as
+  `LocalSystem`, starts with Windows, and Windows starts it again after a crash: after 1 minute,
+  1 minute, then 5 minutes, counted afresh after a day. The program must stay where it is: the
+  service runs that very file.
+- **`uninstall`** stops the service and removes it. It waits for the stop up to 90 seconds
+  (`--wait-seconds`); a service that has not stopped by then is left as it is — it is never
+  killed. The settings and the log stay.
+- **Changed settings** are read at the next start: `sc stop PrroPrintService`, then `sc start`.
+- **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
+- **The log** is `logs\print-service.log` beside the settings, or `log_file`.
+- **A start that fails** — refused settings, the address taken by another program, a log file
+  that cannot be written — is reported to Windows at once ("service-specific error 1"), and the
+  last lines of the log say why. Such a service stays stopped until somebody starts it. (When
+  the settings name a `log_file` that cannot be written, the reason is in
+  `logs\print-service.log`.)
+- **The stop** (also when the computer shuts down) is the same as Ctrl-C in a console. Windows is
+  told it may take `stop_grace_ms` + `max_wait_ms` and a few seconds more. At a shutdown Windows
+  may give a service less than that (10 seconds by default on newer versions).
+
+`service run` is what Windows starts; in a console use `print-service --config`.
+
+The parallel-run kit (`windows/setup`) does this with two files: `print-service-on.cmd` (the
+first run puts the settings file in place to be filled in, the second installs and starts the
+service) and `print-service-off.cmd`. The kit does not turn it on by itself.
+
+**What a service sees.** `LocalSystem` is not the person at the computer:
+
+- It sees the computer's **local** printers only. A printer the person connected for themselves
+  (`\\server\printer`, a per-user network connection) is not visible to it. Add such a printer
+  as a local printer of the computer (for example a local printer on a Standard TCP/IP port).
+- The person's default printer is not its default printer. That is why the service never prints
+  on "the default printer": a `windows_raw` or `windows_driver` printer without `printer = "…"`
+  is refused at start (in a console too).
+
+**Checking a printer under the service** — with the service running (what a console program can
+print on proves nothing about the service), in PowerShell:
+
+```powershell
+# What the service itself sees; the name goes into `printer = "…"` as it is here.
+(Invoke-RestMethod http://127.0.0.1:9120/v1/system/printers).printers
+# The test sheet on the printer `front` of the settings: "printed", and look at the paper.
+Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test
+```
 
 ## Settings
 
@@ -104,6 +145,11 @@ stop_grace_ms = 5000
 allow_inline_printer = false
 # error, warn, info, debug or trace.
 log_level = "info"
+# Write the log to this file instead of the console. At 10 MB it is renamed to <file>.1
+# (replacing the previous one) and begun anew: never more than two files. A relative path starts
+# from the current folder; under Windows as a service, from the settings' folder.
+# Left out: the console (a Windows service: logs\print-service.log beside the settings).
+#log_file = "/var/log/print-service.log"
 
 [[printer]]
 name = "front"
@@ -437,8 +483,7 @@ the QR sharp). The driver is asked first, within the wait; if it cannot be, the 
 
 ## What it does not do (yet)
 
-- No Linux device files or CUPS, no COM ports, no OPOS, and it does not run as a Windows
-  service yet.
+- No Linux device files or CUPS, no COM ports, no OPOS.
 - Listens on this computer only.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.

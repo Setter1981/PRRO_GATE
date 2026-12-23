@@ -72,6 +72,36 @@ foreach ($entry in $Entries) {
     }
 }
 
+# Who answers the add-in's calls (mode.ps1). Read as the class reads it (RealWebCheck.cs,
+# TeeSettings): the first view that has the value.
+$setting = @{ 'AddInMode' = ''; 'AnswerUrl' = '' }
+foreach ($name in @($setting.Keys)) {
+    foreach ($v in $views) {
+        $hklm = Open-Hklm $v.View
+        try {
+            $settings = $hklm.OpenSubKey($SettingKey)
+            if ($null -ne $settings) {
+                try {
+                    if (Test-Blank $setting[$name]) { $setting[$name] = [string]$settings.GetValue($name) }
+                } finally { $settings.Close() }
+            }
+        } finally {
+            $hklm.Close()
+        }
+    }
+}
+$mode = $setting['AddInMode'].Trim()
+$url  = $setting['AnswerUrl'].Trim()
+if (Test-Blank $url) { $url = 'http://127.0.0.1:18090' }
+Write-Host ''
+if ((Test-Blank $mode) -or ($mode -ieq 'tee')) {
+    Write-Host 'AddIn.vk_WebCheck mode: tee - WebCheck answers, the calls are recorded.'
+} elseif ($mode -ieq 'answer') {
+    Write-Host "AddIn.vk_WebCheck mode: ANSWER - the gateway answers through $url; WebCheck is not used."
+} else {
+    Write-Host "AddIn.vk_WebCheck mode: '$mode' IS NOT A MODE - 1C cannot create the add-in. Run mode.ps1."
+}
+
 if (Test-Path -LiteralPath $Spool) {
     $files = @(Get-ChildItem -LiteralPath $Spool -Filter 'calls-*.jsonl' | Sort-Object Name)
     Write-Host ''

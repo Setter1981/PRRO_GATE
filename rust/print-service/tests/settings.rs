@@ -153,6 +153,7 @@ fn the_defaults() {
     assert_eq!(s.stop_grace, Duration::from_secs(5));
     assert!(!s.allow_inline_printer);
     assert_eq!(s.log_level, tracing::Level::INFO);
+    assert_eq!(s.log_file, None);
     let p = &s.printers[0];
     assert_eq!(p.name, "front");
     assert_eq!(p.method, Method::EscposTcp);
@@ -218,6 +219,60 @@ fn the_documented_example_is_accepted() {
         s.printers[2].target,
         Target::Dir("/var/lib/print-service/out".into())
     );
+}
+
+/// The starter settings of the site kit, as the kit ships them and as a person fills them in.
+#[test]
+fn the_kits_starter_settings_ask_for_a_printer_and_every_example_in_them_is_accepted() {
+    let starter = include_str!("../../../windows/setup/print-service.toml");
+    // windows/setup/build.sh writes the byte-order mark and CRLF; Notepad may keep them.
+    let shipped = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
+    let t = refused_on_windows(&shipped(starter));
+    assert!(t.contains("nothing to print to"), "{t}");
+
+    // An example is lines `#key = value`; what is only said is `# words`.
+    let filled: String = starter
+        .lines()
+        .map(|line| match line.strip_prefix('#') {
+            Some(setting) if setting.starts_with(|c: char| c != ' ' && c != '#') => setting,
+            _ => line,
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let s = Settings::from_toml_on(&shipped(&filled), Platform::Windows).unwrap();
+    let methods: Vec<Method> = s.printers.iter().map(|p| p.method).collect();
+    assert_eq!(
+        methods,
+        [
+            Method::EscposTcp,
+            Method::WindowsRaw,
+            Method::WindowsDriver,
+            Method::File
+        ]
+    );
+    assert_eq!(s.listen.to_string(), "127.0.0.1:9120");
+    // Ukrainian text prints (a windows_driver printer has no code page).
+    for p in s
+        .printers
+        .iter()
+        .filter(|p| p.method != Method::WindowsDriver)
+    {
+        for letter in "іІґҐєЄїЇ".chars() {
+            assert!(
+                p.caps.code_page.encode(letter).is_some(),
+                "{}: {letter}",
+                p.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_log_file_is_taken_as_given_and_an_empty_one_is_refused() {
+    let s = Settings::from_toml(&format!("log_file = \"logs/p.log\"\n{ONE_PRINTER}")).unwrap();
+    assert_eq!(s.log_file, Some("logs/p.log".into()));
+    let t = refused(&format!("log_file = \"\"\n{ONE_PRINTER}"));
+    assert!(t.contains("log_file is empty"), "{t}");
 }
 
 #[test]

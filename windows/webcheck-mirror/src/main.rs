@@ -2,6 +2,8 @@
 //! `prro-webcheck-mirror run …`       — send it, and journal what the gateway answered.
 //! `prro-webcheck-mirror reconcile …` — a day's Z reports, WebCheck's beside the gateway's.
 //! `prro-webcheck-mirror service …`   — `run --follow` as a Windows service (install / uninstall / run).
+//! `prro-webcheck-mirror answer …`    — answer 1C's add-in calls from the gateway, WebCheck not called.
+//! `prro-webcheck-mirror answer-pending …` — a person's look at the documents `answer` has no outcome for.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use prro_webcheck_mirror::answer_service;
 use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
 use prro_webcheck_mirror::build_info;
 use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
+use prro_webcheck_mirror::printing;
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{
     pass_line, spool_files, Counts, FollowOptions, HttpGateway, Retry, Runner, Settings,
@@ -31,6 +35,11 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
                             <webcheck register>=<gateway register> <spool folder>
        prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
        prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
+       prro-webcheck-mirror answer --gateway URL --state FILE --journal-dir DIR --fn-map FN=FN
+                            [--listen 127.0.0.1:PORT] [--answer-budget-seconds N]
+                            [--repeat-window-seconds N]
+                            [--print-url URL --printer-map FN=NAME] [options]
+       prro-webcheck-mirror answer-pending list | forget KEY | resend KEY [--listen 127.0.0.1:PORT]
        prro-webcheck-mirror --version
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
@@ -52,6 +61,16 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
              (default DIR: `logs` beside the journal; 30 days kept). uninstall stops it
              gracefully (waiting up to N s, default 90) and removes it; the state file, the
              journal and the logs stay.
+  answer     WebCheck is NOT there: the add-in class (windows/webcheck-tee, AddInMode = answer)
+             asks this service, and 1C is answered from the gateway. Every accepted receipt is
+             a fiscal document of the gateway's register. Listens on this PC's loopback only
+             (default 127.0.0.1:18090). A document whose outcome is not known is kept in the
+             state file - never delete it while the service has one (answer-pending list).
+  answer-pending
+             Asks the RUNNING answer service (at --listen, the same default). list: the documents
+             without a known outcome and those 1C does not know of - no receipt contents. forget:
+             drops one. resend: asks the gateway about it now, under its own key - IF IT HAD
+             NEVER ARRIVED, IT IS ISSUED NOW. Each is written to the service's journal.
 
 options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
@@ -91,11 +110,35 @@ options:
                         lines with both sides' sums, the gateway's message on a diverged call;
                         names: line names and codes only, no sums, no message; off: shifts as
                         counters only, a diverged call's codes. Never people, tax numbers, goods
+  --listen HOST:PORT    answer, answer-pending: the loopback address the service listens on
+  --journal-dir DIR     answer only: every answered call, a file a day (calls-YYYYMMDD.jsonl, the
+                        tee's format)
+  --answer-budget-seconds N
+                        answer only: how long one call may keep 1C waiting, all in all (default 120,
+                        10..300). What is not decided by then is told as not known, or as not
+                        issued when the gateway took nothing
+  --repeat-window-seconds N
+                        answer only: the same document asked again within N seconds after its outcome
+                        became unknown is the cashier repeating it: one receipt. Later it is a new
+                        sale (default 600, 1..3600)
+  --print-url URL       answer only: hand issued receipts, Z and X reports and cash receipts to
+                        the print service at URL (http://127.0.0.1:9120; this PC only). Without it
+                        nothing is printed
+  --printer-map FN=NAME answer only: 1C's register -> its printer's name at the print service
+                        (repeatable; a register without one is not printed)
+  --print-url-by-session PORT
+                        answer only: a terminal server where every Windows session runs its own
+                        print service: session N's listens on 127.0.0.1:PORT+N. A call without a
+                        known session goes to --print-url
+  --print-timeout-ms N  answer only: how long the print service may take (default 3000, at most
+                        10000). What becomes of the paper never changes the answer to 1C
 ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(&args, &mut std::io::stdout().lock()) {
+    // Not locked: `answer` prints from another thread, which would wait for ever for a lock held
+    // here.
+    match dispatch(&args, &mut std::io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -125,6 +168,16 @@ struct Options {
     no_reconcile: bool,
     /// `--heartbeat-detail`.
     detail: Option<Detail>,
+    /// `answer --listen`.
+    listen: Option<String>,
+    /// `answer --journal-dir`.
+    journal_dir: Option<PathBuf>,
+    /// `answer --answer-budget-seconds`.
+    answer_budget: Option<u64>,
+    /// `answer --repeat-window-seconds`.
+    repeat_window: Option<u64>,
+    /// `answer`'s `--print-…` and `--printer-map`.
+    printing: printing::Settings,
     paths: Vec<String>,
 }
 
@@ -135,6 +188,18 @@ impl Options {
             detail: self.detail.unwrap_or(DEFAULT_DETAIL),
         }
     }
+}
+
+fn seconds(
+    option: &str,
+    value: &str,
+    within: &std::ops::RangeInclusive<u64>,
+) -> Result<u64, String> {
+    let seconds = value.parse::<u64>().ok().filter(|s| within.contains(s));
+    seconds.ok_or_else(|| {
+        let (least, most) = (within.start(), within.end());
+        format!("{option} {value}: expected {least}..{most} seconds")
+    })
 }
 
 /// An option that takes a value must also be named in `absolute_run_arguments`.
@@ -152,12 +217,53 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
             "--last" => options.last = true,
             "--no-reconcile" => options.no_reconcile = true,
-            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
-            | "--heartbeat-detail" | "--server-entrance" => {
+            "--gateway"
+            | "--state"
+            | "--journal"
+            | "--heartbeat-dir"
+            | "--date"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--listen"
+            | "--journal-dir"
+            | "--answer-budget-seconds"
+            | "--repeat-window-seconds"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
                 match arg.as_str() {
+                    "--listen" => options.listen = Some(value.clone()),
+                    "--journal-dir" => options.journal_dir = Some(PathBuf::from(value)),
+                    "--answer-budget-seconds" => {
+                        let within =
+                            answer_service::MIN_BUDGET_SECS..=answer_service::MAX_BUDGET_SECS;
+                        options.answer_budget = Some(seconds(arg, value, &within)?);
+                    }
+                    "--repeat-window-seconds" => {
+                        let within = 1..=answer_service::MAX_REPEAT_WINDOW_SECS;
+                        options.repeat_window = Some(seconds(arg, value, &within)?);
+                    }
+                    "--print-url" => options.printing.url = Some(printing::loopback_url(value)?),
+                    "--print-url-by-session" => {
+                        let port = value.parse::<u16>().ok().filter(|port| *port > 0);
+                        options.printing.session_base_port = Some(port.ok_or_else(|| {
+                            format!("--print-url-by-session {value}: expected a port number")
+                        })?);
+                    }
+                    "--print-timeout-ms" => {
+                        let within = 1..=printing::MAX_TIMEOUT_MS;
+                        let millis = value.parse::<u64>().ok().filter(|ms| within.contains(ms));
+                        options.printing.timeout =
+                            Duration::from_millis(millis.ok_or_else(|| {
+                                format!(
+                                    "--print-timeout-ms {value}: expected 1..{} milliseconds",
+                                    printing::MAX_TIMEOUT_MS
+                                )
+                            })?);
+                    }
                     "--gateway" => options.gateway = Some(value.clone()),
                     "--state" => options.state = Some(PathBuf::from(value)),
                     "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
@@ -176,7 +282,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
-            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form" => {
+            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form"
+            | "--printer-map" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -194,6 +301,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options
                             .config
                             .cashier_map
+                            .insert(left.to_owned(), right.to_owned());
+                    }
+                    "--printer-map" => {
+                        if left.is_empty() || right.is_empty() {
+                            return Err(format!("--printer-map {value}: expected FN=PRINTER"));
+                        }
+                        options
+                            .printing
+                            .printer_by_register
                             .insert(left.to_owned(), right.to_owned());
                     }
                     "--gateway-map" => {
@@ -246,6 +362,8 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Some("run") => run_command(&parse(&args[1..])?, out),
         Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
         Some("service") => service_command(&args[1..], out),
+        Some("answer") => answer_command(&parse(&args[1..])?, out),
+        Some("answer-pending") => answer_pending_command(&parse(&args[1..])?, out),
         Some("--version" | "-V") if args.len() == 1 => writeln!(
             out,
             "prro-webcheck-mirror {} {}",
@@ -255,6 +373,162 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .map_err(|e| e.to_string()),
         _ => Err(USAGE.to_owned()),
     }
+}
+
+fn answer_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let missing = |what: &str| format!("answer needs {what}\n\n{USAGE}");
+    let listen = options
+        .listen
+        .as_deref()
+        .unwrap_or(answer_service::DEFAULT_LISTEN);
+    let address = answer_service::loopback(listen)?;
+    let gateway = options
+        .gateway
+        .clone()
+        .ok_or_else(|| missing("--gateway URL"))?;
+    let state = options
+        .state
+        .clone()
+        .ok_or_else(|| missing("--state FILE"))?;
+    let journal_dir = options
+        .journal_dir
+        .clone()
+        .ok_or_else(|| missing("--journal-dir DIR"))?;
+    if options.config.fn_map.is_empty() {
+        return Err(missing(
+            "at least one --fn-map FN=FN (1C's register = the gateway's)",
+        ));
+    }
+    if !options.paths.is_empty() {
+        return Err(missing("no spool: it answers 1C itself"));
+    }
+    let printers = &options.printing.printer_by_register;
+    if let Some(unknown) = printers
+        .keys()
+        .find(|register| !options.config.fn_map.contains_key(*register))
+    {
+        return Err(format!(
+            "--printer-map {unknown}: no --fn-map names this register (it is 1C's number, the left one)"
+        ));
+    }
+    let budget = options
+        .answer_budget
+        .unwrap_or(answer_service::DEFAULT_BUDGET_SECS);
+    let repeat_window = options
+        .repeat_window
+        .unwrap_or(answer_service::DEFAULT_REPEAT_WINDOW_SECS);
+    // The address first: a second service on it must not touch the first one's state file.
+    let listener = std::net::TcpListener::bind(address).map_err(|e| format!("{address}: {e}"))?;
+    let engine = answer_service::Engine::new(&answer_service::Settings {
+        gateway,
+        gateway_by_register: options.gateway_by_register.clone(),
+        config: options.config.clone(),
+        state,
+        journal_dir,
+        timing: answer_service::Timing::of(Duration::from_secs(budget)),
+        repeat_window: Duration::from_secs(repeat_window),
+        printing: options.printing.clone(),
+    })?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    writeln!(out, "ANSWERING on http://{address}").map_err(|e| e.to_string())?;
+    let prints = options.printing.url.is_some() || options.printing.session_base_port.is_some();
+    let paper = if prints && !printers.is_empty() {
+        let named: Vec<String> = printers.iter().map(|(r, p)| format!("{r}={p}")).collect();
+        format!("PRINTING {}", named.join(" "))
+    } else {
+        "PRINTING nothing (it takes --print-url and --printer-map)".to_owned()
+    };
+    writeln!(out, "{paper}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    answer_service::serve(&std::sync::Arc::new(engine), &listener);
+    Ok(())
+}
+
+/// Always through the running service: the state file has one writer, and `resend` needs the
+/// service's gateway addresses.
+fn answer_pending_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let listen = options
+        .listen
+        .as_deref()
+        .unwrap_or(answer_service::DEFAULT_LISTEN);
+    let address = answer_service::loopback(listen)?;
+    let paths: Vec<&str> = options.paths.iter().map(String::as_str).collect();
+    let (action, key) = match paths[..] {
+        ["list"] => ("list", ""),
+        [action @ ("forget" | "resend"), key] => (action, key),
+        _ => {
+            return Err(format!(
+                "answer-pending needs list, forget KEY or resend KEY\n\n{USAGE}"
+            ))
+        }
+    };
+    let order = json!({"v": 1, "action": action, "key": key});
+    // `resend` takes as long as a call may, and the wait for the register before it.
+    let within = Duration::from_secs(answer_service::MAX_BUDGET_SECS + 30);
+    let answered = ureq::post(&format!("http://{address}/v1/addin/pending"))
+        .timeout(within)
+        .set("Content-Type", "application/json")
+        .send_string(&order.to_string());
+    let answer = match answered {
+        Ok(response) => response.into_string().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            let body: Value = serde_json::from_str(&body).unwrap_or_default();
+            let why = body["error"].as_str().unwrap_or("refused");
+            return Err(format!("answer-pending {action}: {why}"));
+        }
+        Err(ureq::Error::Transport(e)) => {
+            return Err(format!(
+                "http://{address}: the answer service does not answer ({}). Start it first: \
+                 starting it sends nothing to the gateway",
+                e.kind()
+            ))
+        }
+    };
+    let answer: Value =
+        serde_json::from_str(&answer).map_err(|_| format!("http://{address}: not our service"))?;
+    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+    let mut lines = Vec::new();
+    if action == "list" {
+        for (list, what) in [("pending", "PENDING"), ("orphans", "ORPHAN")] {
+            for entry in answer[list].as_array().into_iter().flatten() {
+                let state = match (entry["outcome"].as_str(), entry["held"].as_bool()) {
+                    (Some("issued"), _) => format!("issued {}", text(&entry["fiscal_id"])),
+                    (_, Some(true)) => "unknown, held by the gateway".to_owned(),
+                    (_, Some(false)) => "unknown, may never have arrived".to_owned(),
+                    _ => "unknown".to_owned(),
+                };
+                let age = entry["age_seconds"]
+                    .as_u64()
+                    .map_or_else(|| "?".to_owned(), |s| format!("{} min", s / 60));
+                lines.push(format!(
+                    "{what} {} register {} {} age {age}: {state}",
+                    text(&entry["key"]),
+                    text(&entry["register"]),
+                    text(&entry["kind"]),
+                ));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("NOTHING PENDING, no orphans".to_owned());
+        }
+    } else {
+        let outcome = text(&answer["outcome"]).to_uppercase();
+        let details = [text(&answer["fiscal_id"]), text(&answer["text"])];
+        let details: Vec<&str> = details
+            .iter()
+            .map(String::as_str)
+            .filter(|detail| !detail.is_empty())
+            .collect();
+        lines.push(format!("{outcome} {key} {}", details.join(" ")));
+        if outcome == "ISSUED" {
+            lines.push("1C has not been told of it.".to_owned());
+        }
+    }
+    for line in lines {
+        writeln!(out, "{}", line.trim_end()).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
 }
 
 fn reconcile_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
@@ -613,15 +887,29 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--state" | "--journal" | "--heartbeat-dir" => {
+            "--state" | "--journal" | "--heartbeat-dir" | "--journal-dir" => {
                 made.push(arg.clone());
                 if let Some(path) = rest.next() {
                     made.push(absolute(path)?);
                 }
             }
             // `parse`'s other options that take a value: the value as it is.
-            "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form" => {
+            "--gateway"
+            | "--date"
+            | "--fn-map"
+            | "--pay-map"
+            | "--cashier-map"
+            | "--gateway-map"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--advance-form"
+            | "--listen"
+            | "--answer-budget-seconds"
+            | "--repeat-window-seconds"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms"
+            | "--printer-map" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
@@ -725,7 +1013,7 @@ mod tests {
             "--advance-form",
             "4000000001=5",
             "--cashier-map",
-            "3123456789=3685909053",
+            "3123456789=3987654321",
             "--gateway-map",
             "4000162281=http://127.0.0.1:18081",
             "--date",
@@ -760,7 +1048,7 @@ mod tests {
             "http://127.0.0.1:18081"
         );
         assert_eq!(settings.config.fn_map["4000000001"], "4000162280");
-        assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
+        assert_eq!(settings.config.cashier_map["3123456789"], "3987654321");
         assert_eq!(settings.config.pay_map[&5], "FORM:5");
         assert_eq!(settings.config.advance_forms["4000000001"], 5);
         assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
