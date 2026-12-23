@@ -54,20 +54,21 @@ Var WelcomeText
 !insertmacro MUI_PAGE_WELCOME
 
 !define MUI_COMPONENTSPAGE_SMALLDESC
-!define MUI_COMPONENTSPAGE_TEXT_TOP "Папка програми: $INSTDIR (змінити не можна).$\r$\nШлюз встановлюється і запускається одразу. Інші складові встановлювач лише кладе в цю папку: завершити їх налаштування - з меню «Пуск»."
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Папка програми: $INSTDIR (змінити не можна).$\r$\nШлюз запуститься одразу; решта - лише файли, їх налаштування завершують з меню «Пуск»."
 !insertmacro MUI_PAGE_COMPONENTS
 
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_TITLE "${PRODUCT} встановлено"
 !define MUI_FINISHPAGE_TEXT_LARGE
-!define MUI_FINISHPAGE_TEXT "Шлюз працює і запускатиметься разом із Windows. Каси, ключі та касири додаються на сторінці налаштувань: $Page$\r$\n$\r$\nЩойно встановлений шлюз працює з ТЕСТОВИМ сервером податкової.$\r$\n$\r$\nКаса, додана на сторінці, не отримуватиме запитів від касової програми, доки для неї немає слухача у prro.toml (розділ [[listeners]]); доданий слухач набуде чинності після перезапуску служби."
+!define MUI_FINISHPAGE_TEXT "Шлюз працює і запускатиметься разом із Windows. Каси, ключі та касирів додають на сторінці налаштувань: $Page$\r$\n$\r$\nНовий шлюз налаштовано на ТЕСТОВИЙ сервер податкової."
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ListenerNote
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Відкрити сторінку налаштувань"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenPage
 !insertmacro MUI_PAGE_FINISH
 
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "Служби буде зупинено і знято, файли програми видалено. Бази шлюзу, ключі, налаштування і журнали НЕ видаляються: вони залишаться в $APPDATA\${FOLDER}."
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "Служби і файли програми буде видалено. Бази шлюзу, ключі, налаштування і журнали залишаться в $APPDATA\${FOLDER}."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "${PRODUCT} видалено"
@@ -300,6 +301,16 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPrint} "Служба друку чеків. Лише кладе файли; указати принтер і ввімкнути - з меню «Пуск», «Завершити налаштування - друк чеків»."
 !endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+; What the settings page itself says of a register added on it (rust/prro/src/admin_ui/settings.rs,
+; listener_note). A label of its own under the tick box: the page's text above holds seven lines.
+Function ListenerNote
+  Push $0
+  ${NSD_CreateLabel} 120u 130u 195u 58u "Каса, додана на сторінці, не отримуватиме запитів від касової програми, доки для неї немає слухача у prro.toml (розділ [[listeners]]); доданий слухач набуде чинності після перезапуску служби."
+  Pop $0
+  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  Pop $0
+FunctionEnd
 
 ; The browser is started by the desktop's own Explorer: with the person's rights, not the setup's.
 Function OpenPage

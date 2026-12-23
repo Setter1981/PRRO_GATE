@@ -50,6 +50,9 @@ port up to 8452). It is asked for a PIN: the factory one is 2101 and must be cha
 listener in `prro.toml` (`[[listeners]]`), and a listener added there takes effect after the service is
 restarted** — the page says so itself, and so does the installer's last page.
 
+Do not add the FIRST register with `gateway-add-register.cmd` on a gateway installed this way: it counts
+the new port from the registers already there and, with none, takes port 1. Known, not fixed yet.
+
 ## Silent
 
 ```
