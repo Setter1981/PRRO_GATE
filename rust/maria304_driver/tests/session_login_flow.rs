@@ -240,8 +240,8 @@ fn receipt_full_lifecycle_through_wire() {
     assert_eq!(out, vec!["DONE".to_string(), "READY".to_string()]);
     assert!(session.receipt_open());
 
-    // Receipt-building commands — each replies DONE/READY in M3.
-    // M4 replaces this with real line accumulation.
+    // Receipt-building commands — each replies DONE/READY, a line with its
+    // tax on top before them.
     for cmd in ["FISCgoods1-1000-100", "PSDt1022MERCHANTTERM", "ACLD03ABC"] {
         let out = exchange(
             &mut session,
@@ -252,11 +252,12 @@ fn receipt_full_lifecycle_through_wire() {
             cmd,
             true,
         );
-        assert_eq!(
-            out,
-            vec!["DONE".to_string(), "READY".to_string()],
-            "receipt command {cmd} must succeed",
-        );
+        let expected: &[&str] = if cmd.starts_with("FISC") {
+            &["FISC0000000000", "DONE", "READY"]
+        } else {
+            &["DONE", "READY"]
+        };
+        assert_eq!(out, expected, "receipt command {cmd} must succeed");
     }
     assert_eq!(session.psdt_sequence, 1);
 

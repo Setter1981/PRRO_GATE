@@ -153,7 +153,8 @@ document's tax, so a `--tax-map` to a wrong group is still a `match`.
 `result`: `match` (the gateway accepted, and its sums are the device's), `diverged` (the gateway
 refused what the device accepted — `error_code` says why — or the sums differ; for a Z, the
 shift's figures differ: `shift.differs`), `unverified` (accepted, but the device's answer could
-not be read to compare — and every cash withdrawal, whose device answer is not known yet),
+not be read to compare — and every cash withdrawal, whose device answer is not known yet, and a
+sale whose cash the device may have rounded: `code` `CASH_ROUNDED`),
 `not_mirrored` (`code`, `detail`), `ignored` (`code`, `detail`: not sent, and nothing lost by it —
 a second zero receipt). The journal carries kinds of commands, keys, sums and the
 gateway's verdicts — no goods, no cashier names. The gateway's `error_message` is copied as it
@@ -251,22 +252,85 @@ the field-by-field table.
 | `NREP` | `X_REPORT` (the mirror's own), then `Z_REPORT` |
 | `ZREP` | `X_REPORT` |
 
-**Not mirrored**, with a code: `PERIOD_REPORT` (`FIRN`, `IREN`, `FIRP`, `IREP`),
-`DEVICE_TAX_PROGRAMMING` (`NALG`, `NNAM`), `CASH_ROUNDING` (`SZKR`, `PZKR`), `UNKNOWN_OPCODE`,
+**Receipt adjustments** (`AddDiscount` and the like) all go by one rule. The names that begin
+with `m`, and `BAAR`, take their sum off the receipt; the others add it. Without tax letters they
+are netted into the receipt's one discount or markup. With tax letters the sum is put on the lines
+with the same letters, in proportion to what the lines come to, to the last kopeck. The order of
+the letters does not count here, unlike in `--tax-map`: an adjustment has no way to say a
+calculation order, so `АБ` is also the lines keyed `БА`. This rule has not been seen on a real
+device. The journal's notes name the kinds, never the description.
+
+**Cash rounding.** The gateway's request has no field for it. While the device was allowed to
+round (`SZKR1`, at most what `PZKR` last set or answered; 9.99 when it never did), a sale whose cash
+is above its total by no more than that is sent and is `unverified`, `CASH_ROUNDED` — the gateway
+has the difference as change; one whose cash is below its total by no more than that, and a return
+off by it either way, is `not_mirrored`, `CASH_ROUNDED` — the gateway would refuse it as underpaid.
+
+**Not mirrored**, with a code: those of "Every command" below, `UNKNOWN_OPCODE`,
 `RECEIPT_FRAME_ALONE`; `CANCELLED`, `RECEIPT_NOT_CLOSED`, `PARTIAL_RECEIPT` (a close without its
-`PREP`: the start is not in the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`, `SPOOL_GAP`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
+`PREP`: the start is not in the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`,
+`SPOOL_GAP`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
 `CASHIER_NOT_MAPPED`, `NO_SHIFT_SEEN` (a Z, above); and every refusal of the translator
 (`LINE_SUM`, `TAX_LETTERS_NOT_MAPPED`, `PAYMENT_FORM_NOT_MAPPED`, `CALC_ORDER` (an `NLPR` that
 does not order exactly the line's two taxes), `TAX_NOT_INCLUDED`, `TOTAL_MISMATCH`,
-`PAYMENT_MISMATCH`, `NO_PAYMENT`, `RECEIPT_ADJUSTMENT_NOT_MIRRORED`,
-`RECEIPT_DISCOUNT_BY_TAX_GROUP`, `UNHANDLED_FRAME`, `PARSE`, …) with the frame, its opcode and
+`PAYMENT_MISMATCH`, `NO_PAYMENT`, `CASH_ROUNDED`, `ADJUSTMENT_GROUP_HAS_NO_LINES`,
+`ADJUSTMENT_EXCEEDS_GROUP`, `UNHANDLED_FRAME`, `PARSE`, …) with the frame, its opcode and
 the field in `detail`.
 
-**Ignored** (counted): the session (`CSIN`, `SYNC`, `UPAS`, `SVSL`), queries (`CONF`, `GETD`,
-`GLCN`, `CCAS`, `CFIS`, `CNAL`, `ARTD`), text documents (`DBEG`, `PRTX`, `TEXT`, `CTXT`), article and
-discount reports (`ARTZ`, `DIZV`), drawer, cutter, display, settlement polling (`KASS`, `CUTR`,
-`DISP`…, `MDMD`, `TSES`), device setup (`ARMO`, `DEPT`, `HEAD`, `BOTM`, …). Between the frames of
-a receipt they are not part of it.
+**Ignored** (counted): everything of no fiscal meaning. Between the frames of a receipt such a
+command is not part of it; what was printed there is named in the receipt's notes.
+
+## Every command
+
+Every command name the vendor's client library can send, and the few more the driver knows. The
+same list, by class, is `rust/maria304_driver/src/session/opcodes.rs`; the translator and the
+splitter both go by it (`tests/readme.rs` keeps this table in step). A name not here is not
+mirrored: `UNKNOWN_OPCODE` on its own, `UNHANDLED_FRAME` in a receipt.
+
+Only the commands of an ordinary sale and return, the shift and service cash have been seen in a
+real recording. Everything else here is built and tested from the format alone.
+
+| Command | Class | What happens |
+|---|---|---|
+| `PREP` | receipt open | The body is the department. |
+| `BCHN` | return reference | `return_check_number`: the gateway's reference of the receipt with that device number. |
+| `FICD`, `BFCD` | line (article mode 2) | A line sold / returned. |
+| `FISC`, `BFIS` | line (article mode 0) | The same. Also on the wire: the rate of each tax — not checked, the gateway's rate is not known here — and its kind: a tax added on top of the price is refused, `TAX_NOT_INCLUDED`. |
+| `ARFI`, `ARBF` | line (programmed article) | Refused, `PROGRAMMED_ARTICLE_NOT_SUPPORTED`: the goods are in the device's memory. The library never sends them. |
+| `NLPR` | line attribute | The calculation order of the line's two taxes (`--tax-map`). |
+| `ACLD` | line attribute | The line's excise stamps. |
+| `FINF` | line attribute | The line's extra name, after its name and a space; the whole at most 128 characters, a cut is noted. |
+| `TGCD` | line attribute | The line's barcode. |
+| `mDIS` | adjustment | Discount: off the receipt. For this row and the next five: on tax letters, it goes to the lines with those letters in any order — a rule not seen on a real device. |
+| `mSRT`, `SERT` | adjustment | Gift certificate: off / onto the receipt. |
+| `mBNS`, `BONS` | adjustment | Bonuses: off / on. |
+| `mCLC`, `CLCR` | adjustment | Club card: off / on. |
+| `mAVN`, `AVNS` | adjustment | Advance: off / on. |
+| `BAAR`, `BAAV` | adjustment | Advance refund: off (goods received) / on. |
+| `PSDt` | payment detail | The card slip of a payment form; without a body, a probe — ignored. |
+| `CSHG` | payment detail | Alone in a receipt: `CASH_ADVANCE_EPZ`. Beside anything else refused, `CASH_WITHDRAWAL_SHAPE`. |
+| `FOPL` | payment detail | Extended payment ids: a note, not money. |
+| `CVAL` | payment detail | Foreign currency, by its name; the layout is not known: refused, `UNHANDLED_FRAME` (alone, `RECEIPT_FRAME_ALONE`). |
+| `COMP`, `comp` | close | The payments through `--pay-map`: forms 0..3 / any of 0..19. The RRN is a note. |
+| `CANC` | cancel | The receipt is not mirrored, `CANCELLED`; with none open, ignored. |
+| `nrep` | service operation | `SHIFT_OPEN`. |
+| `NULL` | service operation | `SHIFT_OPEN`, or ignored on a shift already open. |
+| `CAIO` | service operation | `SERVICE_IN` / `SERVICE_OUT`. |
+| `NREP` | service operation | `Z_REPORT` (after an `X_REPORT` of the mirror's own). |
+| `ZREP` | report | `X_REPORT`. |
+| `FIRN`, `IREN`, `FIRP`, `IREP` | report | Period reports, by Z numbers and by dates: refused, `PERIOD_REPORT` — the gateway's request holds neither, and its ingress does not take the command. |
+| `PRAV`, `AVLS`, `CAVL`, `PRBA` | advance receipt | Refused, `ADVANCE_RECEIPT_NOT_SUPPORTED`. The close of such a receipt is a close without a `PREP`: `PARTIAL_RECEIPT`. |
+| `PPRE`, `PSPR`, `PRPR`, `PSUM` | transfer receipt | Refused, `TRANSFER_RECEIPT_NOT_SUPPORTED`. |
+| `GRBG`, `GREN`, `TEXT`, `CTXT`, `PCOD`, `GCPR`, `GCSZ`, `GCLN` | non-fiscal: goods groups, free text, barcodes, pictures | Ignored; in a receipt, a note. |
+| `DBEG`, `PRTX`, `SLPB`, `COPY`, `ARTZ`, `DIZV`, `PFOP` | non-fiscal: text documents, a copy, the article, discount and payment-id reports | Ignored. |
+| `KASS`, `CUTR`, `FEED`, `BEEP`, `DISP`, `DISp`, `DIsp` | non-fiscal: drawer, cutter, paper, sound, display | Ignored; in a receipt, a note. |
+| `CPNX`, `CPCL`, `CPPR`, `PRBF`, `PRFN`, `CLBF`, `CLFN`, `FNST`, `BFST` | non-fiscal: the coupon printer | Ignored. |
+| `CONF`, `CONf`, `GETD`, `GLCN`, `ZSTA`, `CCAS`, `CFIS`, `CFOP`, `CNAL`, `ARTD`, `XMLS`, `XMLX` | read | Ignored. |
+| `SYNC`, `MDMD`, `SPKF`, `TSES` | read: the keep-alive, settlement | Ignored. |
+| `CSIN`, `UPAS`, `SVSL` | session | Ignored; the cashier of `UPAS` is the operation's (`--cashier-map`). |
+| `SZKR`, `PZKR` | setup: cash rounding | Not mirrored, `CASH_ROUNDING`, and followed: see "Cash rounding" above. In a receipt, a note. `PZKR` without a number is a read: ignored. |
+| `NALG`, `NNAM` | setup: the device's tax table | Refused, `DEVICE_TAX_PROGRAMMING`. |
+| `HEAD`, `BOTM`, `BOTm`, `LUPC`, `AUPC`, `CHQR`, `TMOD`, `NCDC`, `STFL`, `PPOD`, `TABL`, `DEPT`, `NPDI`, `ZDNM`, `ARMO`, `prds`, `pset`, `SPAS`, `CTIM`, `BLFI`, `DSTR` | setup | Ignored. |
 
 ## Build and test
 
