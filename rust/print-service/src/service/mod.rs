@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::config::{self, Settings};
+use crate::config::{self, Platform, Settings};
 use crate::log::{self, LogFile};
 use crate::{Program, BLOCKED_CALLS_AT_EXIT};
 
@@ -71,8 +71,15 @@ pub struct Installation {
 /// Check the settings the service is to run with: a service that would only refuse to start is
 /// not registered.
 pub fn installation(config: &Path) -> anyhow::Result<Installation> {
+    installation_on(config, Platform::THIS)
+}
+
+/// [`installation`] as a build for `platform` checks it.
+pub fn installation_on(config: &Path, platform: Platform) -> anyhow::Result<Installation> {
     let config = std::path::absolute(config).context("the settings file's path")?;
-    let settings = Settings::load(&config).context("the settings are refused")?;
+    let settings = Settings::load_on(&config, platform)
+        .and_then(Settings::for_a_service)
+        .context("the settings are refused")?;
     let log = log_path(&config, settings.log_file.as_deref());
     Ok(Installation { config, log })
 }
@@ -117,7 +124,18 @@ pub fn serve(
     running: impl FnOnce(Duration),
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> u32 {
-    let settings = Settings::load(config);
+    serve_on(Platform::THIS, name, config, running, stop)
+}
+
+/// [`serve`] with the settings checked as a build for `platform` checks them.
+pub fn serve_on(
+    platform: Platform,
+    name: &str,
+    config: &Path,
+    running: impl FnOnce(Duration),
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> u32 {
+    let settings = Settings::load_on(config, platform).and_then(Settings::for_a_service);
     let (log, log_opened) = open_log(config, &settings);
     let level = settings
         .as_ref()

@@ -1,5 +1,7 @@
 //! `print-service --config <settings.toml>` — serve until Ctrl-C / SIGTERM, then stop
 //! gracefully. `print-service service install | uninstall | run` — the same as a Windows service.
+//! `print-service session --config <settings.toml> --base-port <port>` — the same in a person's
+//! Windows session (a terminal server).
 
 use std::path::Path;
 
@@ -7,27 +9,56 @@ use anyhow::Context;
 use clap::Parser;
 use print_service::cli::{Cli, Command, ServiceCommand};
 use print_service::log::{self, LogFile};
-use print_service::{Program, Settings};
+use print_service::{session, Program, Settings};
+
+/// SIGTERM; never on a system without it.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        s.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await
+}
 
 async fn shutdown_signal() {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminated() => {}
+    }
+}
+
+/// The stop of a run in a session, which may have no console to press Ctrl-C in: then only the
+/// session's end stops it.
+async fn session_stopped() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
         }
     };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
     tokio::select! {
         _ = ctrl_c => {}
-        _ = term => {}
+        _ = terminated() => {}
     }
+}
+
+fn in_session(config: &Path, base_port: u16) -> anyhow::Result<()> {
+    session::leave_own_console();
+    // Without a console a panic's message has nowhere to go but the log.
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!("{panic}");
+        usual(panic);
+    }));
+    let config = std::path::absolute(config).context("the settings file's path")?;
+    // The settings' relative paths start from the settings' folder: at logon Windows starts the
+    // program in a folder of its own choice. A folder that cannot be entered: the settings in it
+    // cannot be read either, and that is said in the log.
+    if let Some(home) = config.parent() {
+        let _ = std::env::set_current_dir(home);
+    }
+    let own = session::own_folder(std::env::var_os("LOCALAPPDATA"));
+    session::run(&config, base_port, session::id(), &own, session_stopped())
 }
 
 fn console(config: &Path) -> anyhow::Result<()> {
@@ -79,6 +110,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match (cli.command, cli.config) {
         (Some(Command::Service { command }), _) => service(command),
+        (Some(Command::Session { config, base_port }), _) => in_session(&config, base_port),
         (None, Some(config)) => console(&config),
         // The parser has already asked for one of the two.
         (None, None) => anyhow::bail!("--config <file> is required"),

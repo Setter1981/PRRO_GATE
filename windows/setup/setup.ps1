@@ -74,9 +74,10 @@ $Files = @(
 )
 # Файл ответов разработчика (тестовые кассы шлюза репетиции) — копируется, если он есть в комплекте.
 $Files += @(@('gateway-answers.json') | Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })
-# Служба печати - отдельная программа и отдельный шаг (print-service-on.cmd): копируется, если она
-# есть в комплекте.
-$Files += @(@('print-service.exe', 'print-service.toml', 'print-service-on.cmd', 'print-service-off.cmd') |
+# Служба печати - отдельная программа и отдельный шаг (print-service-on.cmd, на сервере терминалов
+# print-session-on.cmd): копируется, если она есть в комплекте.
+$Files += @(@('print-service.exe', 'print-service.toml', 'print-service-on.cmd', 'print-service-off.cmd',
+        'print-session-on.cmd', 'print-session-off.cmd') |
     Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })
 
 # Папки данных комплекта и запись об исключениях Defender, добавленных при установке.

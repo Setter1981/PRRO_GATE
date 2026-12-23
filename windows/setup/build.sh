@@ -60,7 +60,7 @@ else
 fi
 
 # The print service: a program of its own, a member of the gateway's workspace. A person turns it
-# on (print-service-on.cmd); the kit does not.
+# on (print-service-on.cmd, print-session-on.cmd); the kit does not.
 echo "== print service exe"
 if [ -n "${PRINT_SERVICE_EXE:-}" ]; then
   cp "$PRINT_SERVICE_EXE" "$kit/print-service.exe"
@@ -100,10 +100,12 @@ with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
 with_bom_crlf "$here/print-service.toml" "$kit/print-service.toml"
 with_bom_crlf "$here/print-service-trial.ps1" "$kit/print-service-trial.ps1"
+with_bom_crlf "$here/print-session-trial.ps1" "$kit/print-session-trial.ps1"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
          mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
          mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
          print-service-on.cmd print-service-off.cmd print-service-trial.cmd \
+         print-session-on.cmd print-session-off.cmd print-session-trial.cmd \
          maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
   crlf "$here/$f" "$kit/$f"
 done

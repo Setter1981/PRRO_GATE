@@ -1,0 +1,6 @@
+test-support	print-service	print-service::session	a_session_listens_on_its_own_port_and_not_on_the_settings_and_logs_in_the_persons_folder	false
+test-support	print-service	print-service::session	a_session_that_cannot_start_says_why_in_its_log_and_ends	false
+test-support	print-service	print-service::session	a_session_whose_log_file_cannot_be_written_logs_in_the_persons_folder_and_runs	false
+test-support	print-service	print-service::session	every_session_has_a_log_file_of_its_own	false
+test-support	print-service	print-service::session	the_port_is_the_base_port_and_the_sessions_number	false
+test-support	print-service	print-service::session	the_session_form_takes_the_settings_and_a_base_port	false

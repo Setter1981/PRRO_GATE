@@ -254,7 +254,10 @@ async fn the_system_printer_list_marks_the_systems_default_printer_and_no_other(
             windows_default_printer().expect("a default printer once one was set")
         }
     };
-    let svc = Service::start(&windows("front", &p.printer, "")).await;
+    let svc = Service::start(&windows("front", "@default", "")).await;
+    // An `@default` entry is that same printer.
+    let (_, st) = svc.get("/v1/printers/front/status?wait_ms=10000").await;
+    assert_eq!(st["system_printer"], default.as_str(), "{st}");
     let (code, v) = svc.get("/v1/system/printers?wait_ms=10000").await;
     assert_eq!(code, 200, "{v}");
     let marked: Vec<&str> = v["printers"]

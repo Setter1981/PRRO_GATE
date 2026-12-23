@@ -83,7 +83,10 @@ try {
     Check 'and registers nothing' ($null -eq (Get-Trial))
 
     Write-Host '== 2. Install'
-    # A relative folder: it must be the settings' folder, not the system one.
+    # A relative folder: it must be the settings' folder, not the system one. The service does
+    # not create a "file" printer's folder (a missing one is "device_connect", as a printer that
+    # cannot be reached), so the trial makes it.
+    New-Item -ItemType Directory -Path $out | Out-Null
     Write-Config "method = `"file`"`r`ndir = `"out`"`r`ncode_page = `"cp1251`""
     & $program service install --config $config --name $name | Out-Host
     Check 'installed' ($LASTEXITCODE -eq 0 -and $null -ne (Get-Trial)) "exit code $LASTEXITCODE"
@@ -141,7 +144,10 @@ try {
     Check 'the settings and the log are still there' ((Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath $log))
 }
 catch {
-    Check 'the trial went to its end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    # The service's own words, when the failure is an answer of its (a refused job says why).
+    $said = ''
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $said = " | the service: $($_.ErrorDetails.Message)" }
+    Check 'the trial went to its end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))$said"
 }
 finally {
     if ($holder) { $holder.Stop() }

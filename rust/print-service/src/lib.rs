@@ -13,12 +13,13 @@
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`printers`] (queues
 //! and workers), [`api`] (the routes), [`cli`] (the command line), [`log`] (the console or a
-//! file), [`service`] (the program as a Windows service). Operator's guide:
+//! file), [`service`] (the program as a Windows service), [`session`] (the program in a person's
+//! Windows session, on a terminal server; its Windows calls: `winsession`). Operator's guide:
 //! `docs/operations/print-service.md`.
 //!
 //! The output methods differ by operating system and are compiled per platform; the core
-//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool` and `wingdi`,
-//! and in the entry point a macro makes in `service::windows`.
+//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool`, `wingdi` and
+//! `winsession`, and in the entry point a macro makes in `service::windows`.
 
 #![deny(unsafe_code)]
 
@@ -34,11 +35,15 @@ pub mod plan;
 pub mod printers;
 pub mod render;
 pub mod service;
+pub mod session;
 pub mod spooler;
 pub mod time;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod wingdi;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod winsession;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winspool;

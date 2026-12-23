@@ -47,6 +47,15 @@ struct FakeState {
     printers: Result<Vec<SystemPrinter>, SpoolError>,
     /// While true, every read hangs.
     hold_reads: bool,
+    /// The account's default printer.
+    default: Result<Option<String>, SpoolError>,
+    /// The default printer changes to this as soon as a job is handed over.
+    default_after_job: Option<String>,
+    /// How often the default printer was asked for.
+    default_asked: usize,
+    /// The printers whose state was asked, and those whose queue was asked about a job.
+    looked_at: Vec<String>,
+    jobs_asked_of: Vec<String>,
 }
 
 struct Fake {
@@ -75,6 +84,11 @@ impl Fake {
                 }),
                 printers: Ok(Vec::new()),
                 hold_reads: false,
+                default: Ok(None),
+                default_after_job: None,
+                default_asked: 0,
+                looked_at: Vec::new(),
+                jobs_asked_of: Vec::new(),
             }),
             changed: Condvar::new(),
         })
@@ -133,17 +147,22 @@ impl Spooler for Fake {
         s.handed
             .push((printer.to_string(), document.to_string(), bytes.to_vec()));
         s.next_job += 1;
+        if let Some(name) = s.default_after_job.take() {
+            s.default = Ok(Some(name));
+        }
         Ok(s.next_job)
     }
 
-    fn printer(&self, _printer: &str) -> Result<PrinterView, SpoolError> {
-        let s = self.held(self.state.lock().unwrap(), |s| s.hold_reads);
+    fn printer(&self, printer: &str) -> Result<PrinterView, SpoolError> {
+        let mut s = self.held(self.state.lock().unwrap(), |s| s.hold_reads);
+        s.looked_at.push(printer.to_string());
         s.printer.clone()
     }
 
-    fn job(&self, _printer: &str, _job: u32) -> Result<Option<JobView>, SpoolError> {
+    fn job(&self, printer: &str, _job: u32) -> Result<Option<JobView>, SpoolError> {
         let mut s = self.held(self.state.lock().unwrap(), |s| s.hold_reads);
         s.job_reads += 1;
+        s.jobs_asked_of.push(printer.to_string());
         let next = s.looks.pop_front();
         Ok(next.unwrap_or_else(|| s.then.clone()))
     }
@@ -151,6 +170,12 @@ impl Spooler for Fake {
     fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError> {
         let s = self.held(self.state.lock().unwrap(), |s| s.hold_reads);
         s.printers.clone()
+    }
+
+    fn default_printer(&self) -> Result<Option<String>, SpoolError> {
+        let mut s = self.state.lock().unwrap();
+        s.default_asked += 1;
+        s.default.clone()
     }
 }
 
@@ -565,6 +590,168 @@ async fn the_system_printer_list_comes_from_the_print_system_within_the_wait() {
     assert_eq!(code, 400, "{v}");
     assert_eq!(v["reason_code"], "bad_request");
 }
+
+// ── `printer = "@default"` ───────────────────────────────────────────────────
+
+const FIRST: &str = "POS-80 (redirected 3)";
+const THEN: &str = "POS-80 (redirected 7)";
+
+/// Every job and every look asks Windows anew: a printer redirected into a session has another
+/// name after every logon.
+#[tokio::test]
+async fn a_default_printer_is_asked_of_windows_at_every_job_and_every_look() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    let (_reg, app) = start(&fake, &windows("front", "@default", ""));
+    let st = printer_state(&app).await;
+    assert!(
+        st.get("system_printer").is_none(),
+        "nothing asked yet: {st}"
+    );
+
+    for (i, name) in [FIRST, THEN, FIRST].into_iter().enumerate() {
+        fake.set(|s| s.default = Ok(Some(name.into())));
+        let (code, a) = print(&app, &job("wait", &format!("j{i}"), text("x"))).await;
+        assert_eq!(code, 200, "{a}");
+        assert_eq!(a["outcome"], "printed", "{a}");
+        assert_eq!(a["system_printer"], name, "{a}");
+        assert_eq!(printer_state(&app).await["system_printer"], name);
+    }
+    let printers: Vec<String> = fake.get(|s| s.handed.iter().map(|h| h.0.clone()).collect());
+    assert_eq!(printers, [FIRST, THEN, FIRST]);
+
+    for name in [THEN, FIRST] {
+        fake.set(|s| s.default = Ok(Some(name.into())));
+        let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=2000").await;
+        assert_eq!(v["state"], "ready", "{v}");
+        assert_eq!(v["system_printer"], name, "{v}");
+    }
+    assert_eq!(fake.get(|s| s.looked_at.clone()), [THEN, FIRST]);
+
+    // The test page is a job like any other.
+    fake.set(|s| s.default = Ok(Some(THEN.into())));
+    let req = Request::post("/v1/printers/front/test")
+        .body(Body::empty())
+        .unwrap();
+    let (_, a) = send(&app, req).await;
+    assert_eq!(a["outcome"], "printed", "{a}");
+    assert_eq!(a["system_printer"], THEN, "{a}");
+    assert_eq!(fake.get(|s| s.handed.last().unwrap().0.clone()), THEN);
+}
+
+#[tokio::test]
+async fn a_job_is_followed_in_the_queue_it_went_to_when_the_default_printer_changes() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    fake.set(|s| {
+        s.default = Ok(Some(FIRST.into()));
+        s.default_after_job = Some(THEN.into());
+        s.looks = VecDeque::from([Some(job_view(JOB_STATUS_PRINTING, "")), None]);
+    });
+    let (_reg, app) = start(&fake, &windows("front", "@default", ""));
+    let (_, a) = print(&app, &job("wait", "j", text("x"))).await;
+    assert_eq!(a["outcome"], "printed", "{a}");
+    assert_eq!(a["system_printer"], FIRST, "{a}");
+    assert_eq!(fake.get(|s| s.jobs_asked_of.clone()), [FIRST, FIRST]);
+    assert_eq!(fake.get(|s| s.default_asked), 1, "one job, one question");
+}
+
+#[tokio::test]
+async fn without_a_default_printer_a_job_fails_saying_so_and_the_next_one_asks_again() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    let (_reg, app) = start(&fake, &windows("front", "@default", ""));
+    let (code, a) = print(&app, &job("wait", "none", text("x"))).await;
+    assert_eq!(code, 502, "{a}");
+    assert_eq!(a["outcome"], "failed", "{a}");
+    assert_eq!(a["reason_code"], "device_connect", "{a}");
+    let t = a["reason_text"].as_str().unwrap();
+    assert!(t.contains("there is no default printer"), "{t}");
+    assert!(a.get("system_printer").is_none(), "{a}");
+    let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=2000").await;
+    assert_eq!(v["state"], "unreachable", "{v}");
+    assert!(v.get("system_printer").is_none(), "{v}");
+
+    // Windows did not answer: said with its own words.
+    fake.set(|s| {
+        s.default = Err(SpoolError::new(
+            "GetDefaultPrinterW",
+            1722,
+            "The RPC server is unavailable.",
+        ))
+    });
+    let (_, a) = print(&app, &job("wait", "error", text("x"))).await;
+    assert_eq!(a["reason_code"], "device_connect", "{a}");
+    let t = a["reason_text"].as_str().unwrap();
+    assert!(
+        t.contains("GetDefaultPrinterW failed (Windows error 1722)"),
+        "{t}"
+    );
+    assert_eq!(fake.get(|s| s.calls), 0, "nothing was handed over");
+
+    fake.set(|s| s.default = Ok(Some(FIRST.into())));
+    let (_, a) = print(&app, &job("wait", "again", text("x"))).await;
+    assert_eq!(a["outcome"], "printed", "{a}");
+    // ... and it went away again: the printer it was is not shown any more.
+    fake.set(|s| s.default = Ok(None));
+    let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=2000").await;
+    assert_eq!(v["state"], "unreachable", "{v}");
+    assert!(v.get("system_printer").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn a_failed_job_of_a_default_printer_names_the_printer_it_was() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    let toml = format!(
+        "write_timeout_ms = 300\n{}",
+        windows("front", "@default", "")
+    );
+    let (_reg, app) = start(&fake, &toml);
+    fake.set(|s| {
+        s.default = Ok(Some(FIRST.into()));
+        s.fail_next = Some(HandOverError::Failed {
+            step: Step::Open,
+            error: SpoolError::new("OpenPrinterW", 1801, "The printer name is invalid."),
+            written: 0,
+        });
+    });
+    let (_, a) = print(&app, &job("wait", "j1", text("x"))).await;
+    assert_eq!(a["outcome"], "failed", "{a}");
+    assert_eq!(a["system_printer"], FIRST, "{a}");
+    let t = a["reason_text"].as_str().unwrap();
+    assert!(
+        t.starts_with(&format!("Windows printer \"{FIRST}\": ")),
+        "{t}"
+    );
+    // A hand-over that hangs: the printer was known by then.
+    fake.set(|s| {
+        s.default = Ok(Some(THEN.into()));
+        s.hold_hand_over = true;
+    });
+    let (_, a) = print(&app, &job("wait", "j2", text("x"))).await;
+    assert_eq!(a["reason_code"], "device_timeout", "{a}");
+    assert_eq!(a["system_printer"], THEN, "{a}");
+}
+
+#[tokio::test]
+async fn a_printer_the_settings_name_never_asks_for_the_default_one() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    fake.set(|s| s.default = Ok(Some(FIRST.into())));
+    let (_reg, app) = start(&fake, &windows("front", "POS-80", ""));
+    let (_, a) = print(&app, &job("wait", "j", text("x"))).await;
+    assert_eq!(a["outcome"], "printed", "{a}");
+    let (_, v) = get(&app, "/v1/printers/front/status?wait_ms=2000").await;
+    assert_eq!(v["state"], "ready", "{v}");
+    for answer in [a, v] {
+        assert!(answer.get("system_printer").is_none(), "{answer}");
+    }
+    assert_eq!(fake.get(|s| s.default_asked), 0);
+    assert_eq!(fake.get(|s| s.handed[0].0.clone()), "POS-80");
+}
+
+// ── without Windows ──────────────────────────────────────────────────────────
 
 /// This build has no print system: the list says so, and a `windows_raw` printer (one only a
 /// Windows build accepts) fails every job saying why.
