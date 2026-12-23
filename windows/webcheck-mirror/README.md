@@ -10,9 +10,10 @@ command our gateway would receive for the same operation — on a **test** fisca
        └─► spool\calls-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST fiscal number) ─► DPS
 ```
 
-Three commands: `translate` shows what would be sent and why some calls would not be;
+Four commands: `translate` shows what would be sent and why some calls would not be;
 `run` sends it to the gateway and journals what the gateway answered; `reconcile` puts each
-shift's Z report of the gateway beside WebCheck's, line by line.
+shift's Z report of the gateway beside WebCheck's, line by line. The fourth, `answer`, is not part
+of the parallel run: it answers 1C in WebCheck's place (**Answering in WebCheck's place** below).
 
 ## Use
 
@@ -270,6 +271,108 @@ sc start PrroWebCheckMirror
 | Refused at start | If the arguments it was installed with are refused when it starts (another version of the program, a hand-edited command line) or the heartbeat folder cannot be made, the reason goes to the log and the service stops with exit code 2. It is not started again by itself: somebody has to look. |
 | Uninstall | `prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]`: a graceful stop (waiting up to N s, default 90), then the service is removed. A service that does not stop in time is left installed and running — never killed. Not installed: `service "NAME" is not installed`. The state file, the journal, the heartbeat and the logs stay. |
 | By hand | `service run` is for the service manager only: typed in a console it is refused with an explanation. Use `run --follow` in a console. On a system other than Windows a complete `service` command (its arguments accepted) answers one line and exits 2. |
+
+## Answering in WebCheck's place: `answer`
+
+```
+1C ─► the add-in class (windows/webcheck-tee, AddInMode = answer) ─► prro-webcheck-mirror answer ─► gateway ─► DPS
+```
+
+For a register that no longer uses WebCheck: 1C keeps calling the equipment add-in
+`AddIn.vk_WebCheck`, each call comes here over HTTP, and is answered from the gateway. WebCheck
+is not created and need not be installed. **Every receipt sent this way is a real one** of the
+register the gateway serves.
+
+```
+prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
+    --state answer.state.json --journal-dir "%ProgramData%\PRRO\answer-journal" ^
+    --fn-map 4000000001=4000000001
+```
+
+| | |
+|---|---|
+| `--gateway`, `--gateway-map`, `--fn-map`, `--cashier-map`, `--pay-map`, `--advance-form`, `--drop-acquirer-slip` | As for `run`. `--fn-map` maps the number 1C names onto the gateway's register — the same number on both sides when 1C already works under it; a register not listed is refused. |
+| `--listen ADDR` | `127.0.0.1:18090` by default. Only a loopback address, written as numbers; anything else is refused at the start. |
+| `--state FILE` | Sessions, the cashier of each register's open shift, documents without a known outcome (**with their whole command** — receipts), orphans. Written before a document is sent. A damaged file refuses the start: look at it before removing it. |
+| `--journal-dir DIR` | `calls-YYYYMMDD.jsonl`, one line per answered call. |
+| `--answer-wait SECONDS` | How long a document still in progress is waited for: 120 by default, at most 180. |
+
+It runs in a console until stopped. `service install` does not take it yet.
+
+**The call** — one call of 1C, one request; the parameters are strings, numbers, booleans or null:
+
+```
+POST /v1/addin/call
+{"v":1,"session":"<guid of the add-in object>","pid":1234,"ts_session":2,"n":17,
+ "method":14,"name":"ProcessCheck","params":["4000000001",false,"<CheckPackage>…",0,0,"",""]}
+200 {"v":1,"ret":true,"params":[… as many …],"error":null}      or  "error":{"code":8,"text":"…"}
+
+GET /v1/addin/state     sessions, documents without a known outcome, orphans — no receipt, no cashier
+```
+
+`ts_session`, the Windows session of the 1C process, may be absent. `/v1/addin/state` shows it.
+
+**What each method answers** is a pure function (`src/answer.rs`, `reply`) of the call, the
+session, the gateway's answer and its status; the methods, their numbers and names are in
+`tests/fixtures/addin_methods.tsv`, which the C# class is tested against too. On `false` the
+parameters are left as 1C passed them and `GetLastError` has the number and the text: the
+gateway's message with its code in brackets, the number 8 (no open shift), 1006 (already open),
+2 (another register), 4 (no connection), else 1.
+
+**A document ends in one of three ways**
+
+| | 1C gets | Remembered |
+|---|---|---|
+| issued | true and the figures | nothing |
+| not issued for certain: refused, the gateway not reached, or still being updated / started after 15 s | false and the reason | nothing |
+| **not known**: still in progress after `--answer-wait`, or the connection lost after sending | false, «Результат невідомий: документ ще обробляється. Не повторюйте чек, зачекайте» | the command with its key, as PENDING |
+
+While a register has a pending document, every later call for it first asks the gateway about it.
+The gateway has no question "what became of this key", so the same command is sent again under the
+same key and the gateway replays its answer — and if the command had never reached it, issues it
+now. Then:
+
+- refused → forgotten, the new call goes on;
+- still in progress → a new document is answered «Попередній документ ще обробляється» and
+  nothing is made; status and X go on;
+- issued, and the new call is the same document → answered with that document: **one sale, one
+  receipt**. (Two customers buying exactly the same one after another cannot be told from a
+  repeat in this one case.)
+- issued, and the new call is another document → it becomes an **orphan**: a fiscal document 1C
+  does not know of. Kept in the state file and `/v1/addin/state`, written to the journal
+  (`Answer.Orphan`); the new document goes on. Somebody has to enter or return it in 1C.
+
+An orphan with `"outcome":"unknown"` is one the gateway itself cannot say about (an HTTP 500 three
+times over, its own records in disagreement, a document it holds for a person): look at the
+gateway. An answer that could not be handed to 1C (it had gone) leaves its document pending too.
+
+**Refused instead of sold.** What the table below (**What is not translated**) names as a code
+is here a refusal the cashier sees, with the code — the reuse is literal, so what this entrance
+cannot sell is that list. Of its own: `CASHIER_UNKNOWN` (neither the call nor an `OpenShift` seen by
+this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
+
+**Different from WebCheck, on purpose**
+
+- The *check number* (`ProcessCheck`, `GetCurrentStatus`) is the register's **local document
+  number**, not the number of the receipt in the shift: every fiscal document counts, and it does
+  not start over with a shift. `NumberOfDocuments` in the Z is always 0.
+- The name, description and version are ours; the site address is empty.
+- `shiftCashInOut` of `CloseShift` is ignored: what the drawer keeps over the night is the
+  gateway's setting. A return names no original receipt (the package carries no number of it).
+- `PrintByCheckFn` and `DoAdditionalAction` answer false. The key's file and password are
+  accepted by the class and go nowhere: the gateway holds the keys.
+- `GetLineLength` is the paper width of the register's last printable document at the gateway, 32
+  when it has none.
+
+**The journal** has the shape of a spool line, so `translate` reads it; `ts` and the file's day
+are UTC. **Do not give it to `run`**: these calls already are documents of the gateway. It
+holds receipts, like the spool, and is masked by the same rule, except that of a `SetParameter` only
+the register's value is kept. Beyond the spool's fields: `answer_error`, `session`, `ts_session`.
+Nothing of a receipt, no cashier and no key is printed to the console.
+
+**Several Windows sessions (a terminal server).** One service serves the whole PC, whichever
+session it runs in: the loopback address, the state file and the journal are the PC's. Per session
+is only 1C and its add-in object (`session`, `ts_session`).
 
 ## What is translated
 
@@ -630,3 +733,13 @@ The second entrance (2026-12-22, Linux, on the build server):
   `CheckID` (without it a return goes without its reference); whether a package of a return names
   its original anywhere (none is known: such a return is sent without a reference). Nor a run
   against a gateway, nor Windows.
+
+`answer` (2026-12-23, Linux, on the build server):
+
+- 33 tests: `tests/answer_reply.rs` (every method's reply, both outcomes, as a pure function; the
+  fixture of names and numbers), `tests/answer_service.rs` (the program's engine over HTTP against
+  a stub gateway: the three outcomes; each branch of "ask about the earlier one", with the number
+  of POSTs the stub saw; restarts with a pending document and in the middle of a shift; what the
+  journal, the state view and the refusals may hold).
+- **Not verified:** a real 1C, a real gateway behind it, Windows; what a real 1C / BAS reads of
+  each reply and which `Tax` values its packages carry.

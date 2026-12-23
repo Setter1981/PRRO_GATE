@@ -380,7 +380,10 @@ fn the_last_error_lives_until_the_next_call() {
     let (gateway, mut service) = ready(folder.path());
     gateway.says(&[Say::Refuse(422, "NO_OPEN_SHIFT")]);
     assert_eq!(service.sell("1.00")["error"]["code"], 8);
-    assert_eq!(service.last_error(), (8, "відмова (NO_OPEN_SHIFT)".to_owned()));
+    assert_eq!(
+        service.last_error(),
+        (8, "відмова (NO_OPEN_SHIFT)".to_owned())
+    );
     assert_eq!(service.last_error().0, 8);
     service.call(12, json!(["", ""]));
     assert_eq!(service.last_error(), (0, String::new()));
@@ -471,7 +474,10 @@ fn a_gateway_that_keeps_breaking_leaves_an_orphan_and_blocks_nothing() {
     let folder = tempfile::tempdir().unwrap();
     let (gateway, mut service) = ready(folder.path());
     gateway.says(&[Say::Refuse(500, "SEND_INTERNAL")]);
-    assert_eq!(service.sell("1.00")["error"]["text"], "відмова (SEND_INTERNAL)");
+    assert_eq!(
+        service.sell("1.00")["error"]["text"],
+        "відмова (SEND_INTERNAL)"
+    );
     let keys = gateway.keys();
     assert_eq!(keys.len(), 3);
     assert!(keys.iter().all(|key| *key == keys[0]));
@@ -487,7 +493,10 @@ fn a_gateway_that_keeps_breaking_leaves_an_orphan_and_blocks_nothing() {
         Say::Refuse(422, "INBOX_REJECTED"),
         Say::Issued,
     ]);
-    assert_eq!(service.sell("3.00")["error"]["text"], "відмова (SIGN_FAILED)");
+    assert_eq!(
+        service.sell("3.00")["error"]["text"],
+        "відмова (SIGN_FAILED)"
+    );
     assert_eq!(service.state()["orphans"].as_array().unwrap().len(), 1);
 }
 
@@ -512,9 +521,12 @@ fn the_same_receipt_repeated_is_one_document() {
     assert_eq!(repeated["ret"], true);
     assert_eq!(repeated["params"][5], "F-0");
     // Exactly one document: nothing was posted under another key.
-    assert_eq!(gateway.keys(), [key.clone()]);
+    assert_eq!(gateway.keys(), std::slice::from_ref(&key));
     let state = service.state();
-    assert_eq!((&state["pending"], &state["orphans"]), (&json!([]), &json!([])));
+    assert_eq!(
+        (&state["pending"], &state["orphans"]),
+        (&json!([]), &json!([]))
+    );
     // And the next customer's same purchase is a document of its own.
     assert_eq!(service.sell("1.00")["ret"], true);
     assert_eq!(gateway.keys().len(), 2);
@@ -569,7 +581,10 @@ fn a_refused_one_is_forgotten_and_the_new_call_goes_on() {
     assert_eq!(keys[0], key);
     assert_ne!(keys[1], key);
     let state = service.state();
-    assert_eq!((&state["pending"], &state["orphans"]), (&json!([]), &json!([])));
+    assert_eq!(
+        (&state["pending"], &state["orphans"]),
+        (&json!([]), &json!([]))
+    );
 }
 
 #[test]
@@ -580,7 +595,10 @@ fn while_it_is_in_progress_no_new_document_is_made_and_reads_go_on() {
     for sum in ["1.00", "2.00"] {
         let refused = service.sell(sum);
         assert_eq!(refused["ret"], false);
-        assert_eq!(refused["error"]["text"], "Попередній документ ще обробляється");
+        assert_eq!(
+            refused["error"]["text"],
+            "Попередній документ ще обробляється"
+        );
     }
     assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
     assert!(gateway.keys().iter().all(|k| *k == key));
@@ -595,8 +613,11 @@ fn a_refusal_that_does_not_prove_it_was_not_issued_is_kept_for_a_person() {
     let (gateway, mut service, key) = with_pending(folder.path());
     gateway.says(&[Say::Refuse(422, "CASH_INSUFFICIENT"), Say::Issued]);
     // The same receipt is answered `false` this once: the cashier is to look.
-    assert_eq!(service.sell("1.00")["error"]["text"], "відмова (CASH_INSUFFICIENT)");
-    assert_eq!(gateway.keys(), [key.clone()]);
+    assert_eq!(
+        service.sell("1.00")["error"]["text"],
+        "відмова (CASH_INSUFFICIENT)"
+    );
+    assert_eq!(gateway.keys(), std::slice::from_ref(&key));
     assert_eq!(service.state()["orphans"][0]["key"], key);
     assert_eq!(service.state()["orphans"][0]["outcome"], "unknown");
     assert_eq!(service.sell("1.00")["ret"], true);
@@ -738,7 +759,10 @@ fn a_web_page_or_a_malformed_call_is_not_answered() {
         r#"{"v":1,"session":"a b","n":1,"method":9,"params":[""]}"#,
         r#"{"v":1,"session":"a","n":1,"method":9,"params":[[1]]}"#,
     ] {
-        assert!(post(&format!("{here}{json_type}"), wrong).contains(" 400 "), "{wrong}");
+        assert!(
+            post(&format!("{here}{json_type}"), wrong).contains(" 400 "),
+            "{wrong}"
+        );
     }
     assert!(raw(&service, &format!("GET / HTTP/1.1\r\n{here}\r\n")).contains(" 404 "));
 }

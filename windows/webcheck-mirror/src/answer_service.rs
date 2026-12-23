@@ -258,9 +258,7 @@ impl Link {
             by_register: settings
                 .gateway_by_register
                 .iter()
-                .map(|(register, base)| {
-                    (register.clone(), base.trim_end_matches('/').to_owned())
-                })
+                .map(|(register, base)| (register.clone(), base.trim_end_matches('/').to_owned()))
                 .collect(),
             // No connection is kept: a kept one that has died in the meantime would make
             // "nothing was sent" indistinguishable from "the answer was lost".
@@ -273,9 +271,7 @@ impl Link {
     }
 
     fn base_of(&self, gateway_register: &str) -> &str {
-        self.by_register
-            .get(gateway_register)
-            .unwrap_or(&self.base)
+        self.by_register.get(gateway_register).unwrap_or(&self.base)
     }
 
     fn post(&self, command: &Value, timeout: Duration) -> Posted {
@@ -680,11 +676,15 @@ impl Engine {
             let state = locked(&self.state);
             // A shift opening whose outcome is not known yet names its cashier too; so does a
             // closing that has been found issued, which the same closing asked again needs.
-            state.cashier_by_register.get(register).cloned().or_else(|| {
-                state.pending.get(register)?.command["cashier_id"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
+            state
+                .cashier_by_register
+                .get(register)
+                .cloned()
+                .or_else(|| {
+                    state.pending.get(register)?.command["cashier_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
         };
         plan(
             &Asked {
@@ -1230,7 +1230,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, &'static str)> 
         }
     }
     // A web site whose name was made to point at this PC is not this PC.
-    let named = host.rsplit_once(':').map_or(host.as_str(), |(name, _)| name);
+    let named = host
+        .rsplit_once(':')
+        .map_or(host.as_str(), |(name, _)| name);
     let numbered = named.parse::<std::net::Ipv4Addr>();
     if !(named == "localhost" || named == "[::1]" || numbered.is_ok_and(|ip| ip.is_loopback())) {
         return Err((403, "this service answers only to its loopback address"));

@@ -874,6 +874,9 @@ mod tests {
         for nothing in [json!(0), json!(0.0), json!(""), Value::Null, json!("-0")] {
             assert!(amount(nothing).unwrap_err().text.contains("NO_AMOUNT"));
         }
-        assert!(amount(json!("сто")).unwrap_err().text.contains("BAD_NUMBER"));
+        assert!(amount(json!("сто"))
+            .unwrap_err()
+            .text
+            .contains("BAD_NUMBER"));
     }
 }

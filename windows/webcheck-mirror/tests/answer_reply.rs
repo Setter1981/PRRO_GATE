@@ -112,14 +112,19 @@ fn settings_and_descriptions_need_no_gateway() {
     );
     assert_eq!(accepted(4, &nothing), [json!(FN)]);
     let described = accepted(8, &nothing);
-    assert_eq!(described[2..6], [json!("ККТ"), json!(2005), json!(false), json!(false)]);
+    assert_eq!(
+        described[2..6],
+        [json!("ККТ"), json!(2005), json!(false), json!(false)]
+    );
     assert!(described[1].as_str().unwrap().contains(build_info::VERSION));
     assert!(!described.iter().any(|p| p
         .as_str()
         .is_some_and(|p| p.to_lowercase().contains("webcheck"))));
     assert_eq!(
         accepted(9, &nothing),
-        [json!("<?xml version='1.0' encoding='UTF-8' ?><Actions></Actions>")]
+        [json!(
+            "<?xml version='1.0' encoding='UTF-8' ?><Actions></Actions>"
+        )]
     );
     assert_eq!(answered(10, &nothing).ret, json!(build_info::VERSION));
     assert_eq!(
@@ -143,10 +148,7 @@ fn the_last_error_is_told_as_its_number_and_text() {
     session.last_error = Some(Fault::new(8, "зміну не відкрито (NO_OPEN_SHIFT)"));
     let last = reply(3, &came(1), &session, &Seen::default());
     assert_eq!(last.ret, json!(8));
-    assert_eq!(
-        last.params,
-        [json!("зміну не відкрито (NO_OPEN_SHIFT)")]
-    );
+    assert_eq!(last.params, [json!("зміну не відкрито (NO_OPEN_SHIFT)")]);
     assert_eq!(last.error, None);
 }
 
@@ -329,7 +331,10 @@ fn each_document_call_becomes_one_command_of_the_gateways_register() {
     assert_eq!(withdrawal["payload"]["totals"]["return_kopecks"], 5000);
 
     let z = planned(6, &[json!("id"), json!("")], Some("77")).unwrap();
-    assert_eq!((z["command_type"].as_str(), z["cashier_id"].as_str()), (Some("Z_REPORT"), Some("77")));
+    assert_eq!(
+        (z["command_type"].as_str(), z["cashier_id"].as_str()),
+        (Some("Z_REPORT"), Some("77"))
+    );
     // The closing call names somebody else: that person closes.
     let z = planned(6, &[json!("id"), json!(operator)], Some("77")).unwrap();
     assert_eq!(z["cashier_id"], CASHIER);
