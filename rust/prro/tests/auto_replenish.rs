@@ -938,6 +938,7 @@ fn the_feature_is_off_unless_the_config_turns_it_on_and_its_numbers_are_bounded(
 mod pass {
     use super::*;
     use std::path::Path;
+    use std::sync::atomic::Ordering;
 
     use prro::db::repositories::operators as ops_repo;
     use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
@@ -945,6 +946,10 @@ mod pass {
     use prro::runtime::supervisor::auto_replenish_all;
     use prro::services::write_path::stage_sign::SigningContext;
     use prro::transports::dps::channel::DpsChannel;
+    use prro::transports::dps::dto::{
+        CheckAck, CheckEnvelope, CheckSignBlob, RroInfo, StatusSnapshot,
+    };
+    use prro::transports::dps::RawSendObservation;
 
     struct TestKeys;
     #[async_trait]
@@ -959,8 +964,81 @@ mod pass {
         }
     }
 
+    /// A key with a certificate: without one the return probe cannot sign its question, and
+    /// asks nothing.
+    struct SigningKeys;
+    #[async_trait]
+    impl OperatorKeyLoader for SigningKeys {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _key_path: &Path,
+            _password: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            let mut ctx = common::det_signing_ctx_for(operator_id);
+            ctx.session = prro::crypto::session::SigningSession::new_for_test(
+                operator_id.to_string(),
+                [7u8; 32],
+                include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer").to_vec(),
+            );
+            Ok(ctx)
+        }
+    }
+
+    /// A tax service that says it is there, counts how often it was asked, and answers nothing
+    /// else.
+    struct SaysItIsThere(AtomicUsize);
+
+    fn nothing_else<T>() -> Result<T, DpsError> {
+        Err(DpsError::Transport("only statusRro is answered".into()))
+    }
+
+    #[async_trait]
+    impl DpsChannel for SaysItIsThere {
+        async fn send_chk(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            unreachable!("nothing is waiting to be sent")
+        }
+        async fn send_chk_observed(
+            &self,
+            _: CheckEnvelope,
+        ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+            unreachable!("nothing is waiting to be sent")
+        }
+        async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+            nothing_else()
+        }
+        async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            nothing_else()
+        }
+        async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(StatusSnapshot {
+                open_shift: true,
+                online: true,
+                last_signer: "Cashier".into(),
+            })
+        }
+        async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+            nothing_else()
+        }
+        async fn ask_offline_codes(
+            &self,
+            _: CheckEnvelope,
+        ) -> Result<OfflineCodesResponse, DpsError> {
+            nothing_else()
+        }
+    }
+
     /// The register with one operator whose key is loaded, over the given tax service.
     async fn registry_over(app: &App, dps: Arc<dyn DpsChannel>) -> BindingsRegistry {
+        registry_with(app, dps, &TestKeys).await
+    }
+
+    async fn registry_with(
+        app: &App,
+        dps: Arc<dyn DpsChannel>,
+        keys: &dyn OperatorKeyLoader,
+    ) -> BindingsRegistry {
         ops_repo::insert(
             app.db_secure(),
             &ops_repo::NewOperator {
@@ -973,7 +1051,7 @@ mod pass {
         )
         .await
         .expect("operator");
-        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &TestKeys)
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, keys)
             .await
             .expect("registry")
     }
@@ -1052,13 +1130,8 @@ mod pass {
         prro::admin::go_offline(app.db(), FN, "drill")
             .await
             .expect("offline");
-        let dps = scripted();
-        dps.push_status(Ok(prro::transports::dps::dto::StatusSnapshot {
-            open_shift: true,
-            online: true,
-            last_signer: "Cashier".into(),
-        }));
-        let registry = registry_over(&app, dps.clone()).await;
+        let dps = Arc::new(SaysItIsThere(AtomicUsize::new(0)));
+        let registry = registry_with(&app, dps.clone(), &SigningKeys).await;
         let pool = app.db().clone();
         // Run until the register has left OFFLINE - or for twenty seconds at most.
         let came_back = async move {
@@ -1075,9 +1148,17 @@ mod pass {
             .await
             .expect("the service runs and stops");
 
-        assert_eq!(dps.status_calls(), 1, "asked once: the answer brought it back");
+        assert_eq!(
+            dps.0.load(Ordering::SeqCst),
+            1,
+            "asked once: the answer brought it back"
+        );
         let node = node_state::get(app.db(), FN).await.unwrap().unwrap();
-        assert_ne!(node.mode, NodeMode::Offline);
+        assert!(
+            matches!(node.mode, NodeMode::GoingOnline | NodeMode::Online),
+            "{:?}",
+            node.mode
+        );
     }
 
     #[tokio::test]
