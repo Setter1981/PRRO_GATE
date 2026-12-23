@@ -1,6 +1,6 @@
 # The Windows installer: what it does, step by step
 
-For support. `prro-setup-<version>-<platform>.exe` (`windows/installer`), a wizard in Ukrainian named
+For support. `prro-setup-<version>-<platform>-test.exe` or `-production.exe` (`windows/installer`), a wizard in Ukrainian named
 «ПРРО шлюз». It sets nothing up itself: every step is `installer.ps1`, which calls the kit's own
 scripts (`windows/setup/rehearsal.ps1`, `setup.ps1`) — the ones behind the `.cmd` files.
 
@@ -16,8 +16,53 @@ Windows shows "Unknown publisher", and SmartScreen may ask.
   **Windows Vista is thereby excluded**: its last PowerShell is 2.0. So is Windows 7 as installed (2.0)
   until Windows Management Framework 3.0 or later is put on it.
 - Smart App Control switched on: refused (Windows would not run unsigned programs).
-- A tax service address is not asked: a new gateway is set up for the **TEST** server, as
-  `gateway-setup.cmd` does. Nothing in the wizard offers production.
+- A tax service address is not asked: it is the installer's own (the next section). Nothing in the wizard
+  offers the other one.
+
+## Тестовий і бойовий комплект
+
+Two separate installers. The mode is chosen when the installer is built, never on the PC.
+
+| | `…-test.exe` | `…-production.exe` |
+|---|---|---|
+| what its gateway does | documents go to the tax service's test server: not fiscal receipts | **real fiscal receipts** |
+| `[supervisor.dps] endpoint` in a new `prro.toml` | `https://cabinet.tax.gov.ua:9443` | `https://prro.tax.gov.ua:443` (the tax service's own document, `docs/dps_protocol/252407.md`) |
+| everything else in `prro.toml` | — | the same |
+| registers | test ones; the settings page refuses a fiscal register, because the address is the test one | fiscal ones; a register added as a test one still goes to the test server |
+| the parallel run (`GatewaySetup`, `GatewayAddRegister`, the mirror) | as before | refused: the mirror repeats recorded receipts, and here each would be a real one |
+
+The mode is in the file's name, in the window's title of every page, in the pages' headers, in the list
+of installed programs, in the log, and in the kit as `kit-mode.txt` (no such file: a test kit).
+
+**Who may build the production one:** only on the operator's word for that very release:
+`build.sh --mode production --i-have-the-operators-word`; without the second flag it refuses. No script
+here passes it: `build-kit.sh` and CI build the test one.
+
+**A production installer is never run on CI, a build server or a developer's PC**: a gateway set up for
+production may contact the production tax service even with no registers. The scripts refuse it where
+the variable `CI` or a test override `PRRO_RIG_*` is set. It is checked by its text only
+(`rehearsal.ps1 -Action GatewayInstall -DryRun` prints the whole `prro.toml` and changes nothing).
+
+**The two never share a database.** The first installation writes its mode to
+`%ProgramData%\PrroWebCheckRig\gateway\installed-mode.txt`; a gateway from before that record is known by
+its address in `prro.toml`. An installer of the other mode refuses («Тут встановлено тестовий шлюз.
+Бойовий ставиться окремо, на чисту базу.»), exit 3, nothing changed. There is no conversion.
+The gateway's own update replaces `prro.exe` only: the mode stays.
+
+### From test to production on one PC
+
+Uninstalling keeps the data, so the production installer goes on refusing until a person moves it:
+
+1. Close the shift, stop the cash-register program, close 1C.
+2. Uninstall the test gateway («Програми та засоби»). The services are gone, the data stays.
+3. As an administrator rename `%ProgramData%\PrroWebCheckRig` (for example, to `PrroWebCheckRig-test`), and
+   `%ProgramData%\PRRO\answer` if it is there. Rename, do not delete: it is the archive of the test
+   work and holds the keys that were entered.
+4. Run the production installer. It is a new gateway: registers, keys and cashiers are entered again, and
+   the PIN is the factory one again.
+
+Back from production to test the same way, but **never while the production gateway holds documents not
+delivered to the tax service** (offline ones above all): in the renamed folder nobody delivers them.
 
 ## The wizard
 
@@ -60,7 +105,7 @@ there is a key the collector refuses the reports.
 
 | # | step | what happens | if it fails |
 |---|---|---|---|
-| 1 | Check (before the first page) | changes nothing. Refuses: no administrator rights; Smart App Control on; a **newer** `prro.exe` installed (it is asked `prro.exe version`), or one that does not answer; an update the gateway began itself is not finished (`prro.exe.update-state.json` beside `prro.exe`: any phase but `confirmed`, `rolled_back`, `not_installed`, or a file that cannot be read); the kit's services installed from another folder; 1C open while our add-in is on the PC | exit 3 |
+| 1 | Check (before the first page) | changes nothing. Refuses: no administrator rights; Smart App Control on; a **newer** `prro.exe` installed (it is asked `prro.exe version`), or one that does not answer; an update the gateway began itself is not finished (`prro.exe.update-state.json` beside `prro.exe`: any phase but `confirmed`, `rolled_back`, `not_installed`, or a file that cannot be read); the kit's services installed from another folder; a gateway of the other mode (test / production) here; 1C open while our add-in is on the PC | exit 3 |
 | 2 | Stop | the answering and printing services are stopped (they stay registered, with their printers and addresses); the gateway's is taken off by `GatewayServiceOff`; anything still running from the folder is named and refused. What was stopped is kept in `installer-stopped.json` until it is started again | what was stopped is started again; exit 2 |
 | 3 | Backup | only where a gateway is set up: both databases (with `-wal` / `-shm` if there), `prro.toml` and the old `prro.exe` are copied to `gateway\installer-backup\<time>`. The gateway has no command that makes a backup, so this is a copy of files, taken after the service has stopped and only if nobody holds them | as 2 |
 | 4 | Trust | Defender exclusions for the kit's three folders, as `setup.cmd` adds; recorded, removed by the uninstaller | a warning in the log |
@@ -81,7 +126,7 @@ the new port from the registers already there and, with none, takes port 1. Know
 ## Silent
 
 ```
-prro-setup-<version>-win64.exe /S [/REPORTS=0|1|2] [/UPDATEBUTTONONLY]
+prro-setup-<version>-win64-test.exe /S [/REPORTS=0|1|2] [/UPDATEBUTTONONLY]
 "C:\Program Files\PrroWebCheckRig\uninstall-prro.exe" /S _?=C:\Program Files\PrroWebCheckRig
 ```
 
@@ -123,5 +168,6 @@ list of installed programs stays the installer's: only the installer writes it.
 ## Building
 
 `windows/installer/build.sh --kit <kit folder> --out <folder>` (its first comment has the rest);
-`windows/cross-build/build-kit.sh` calls it when `PRRO_TEE_DLL` is set. What is left out of the kit:
+`windows/cross-build/build-kit.sh` calls it when `PRRO_TEE_DLL` is set. It builds the test installer
+unless told otherwise («Тестовий і бойовий комплект»). What is left out of the kit:
 `windows/installer/excluded.txt`. Beside the installer a `.txt` lists what is in it and what is not.

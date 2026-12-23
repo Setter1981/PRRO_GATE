@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Tests of the installer's step script (windows/installer/installer.ps1): the refusals and what it
-  reads. Functions only: no service, no registry, no program of the PC is asked.
+  Tests of the installer's step script (windows/installer/installer.ps1) and of test / production
+  (windows/setup/rig-mode.ps1): the refusals and what they read. Functions only: no service, no registry, no program of the PC is asked.
 
 .DESCRIPTION
   Runs in Windows PowerShell 5.1 and in pwsh:
@@ -77,6 +77,46 @@ try {
     Check 'the kit''s own settings: both, under the gateway folder' ($files.Count -eq 2 -and $files[0].StartsWith($gateway) -and (& $names "[database]`ndb_path = `"var/prro.sqlite3`"`n") -eq 'prro.sqlite3 prro_secure.sqlite3') ($files -join ' ')
     Check 'other names, CRLF, a literal string' ((& $names "[database]`r`ndb_path = `"data/a.db`"`r`nsecure_db_path = 'data/b.db'`r`n[x]`r`n") -eq 'a.db b.db') (& $names "[database]`r`ndb_path = `"data/a.db`"`r`nsecure_db_path = 'data/b.db'`r`n[x]`r`n")
     Check 'a db_path of another section is not taken' ((& $names "[other]`ndb_path = `"z.db`"`n") -eq 'prro.sqlite3 prro_secure.sqlite3')
+
+    Write-Host 'Test or production (windows/setup/rig-mode.ps1)'
+    $modeScript = Join-Path $work 'rig-mode.ps1'
+    $text = [IO.File]::ReadAllText((Join-Path $windows 'setup/rig-mode.ps1'), [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText($modeScript, (($text -replace "`r`n", "`n") -replace "`n", "`r`n"), (New-Object System.Text.UTF8Encoding $true))
+    . $modeScript
+    $kitFolder = Join-Path $work 'a-kit'
+    New-Item -ItemType Directory -Force -Path $kitFolder | Out-Null
+    Check 'a kit without the marker is a test one' ((Get-KitMode $kitFolder) -ceq 'test')
+    foreach ($pair in @(@("test`r`n", 'test'), @("production`r`n", 'production'), @('Production', 'unknown'), @('', 'unknown'), @('test production', 'unknown'))) {
+        [IO.File]::WriteAllText((Join-Path $kitFolder 'kit-mode.txt'), $pair[0])
+        Check "the marker '$($pair[0].Trim())': $($pair[1])" ((Get-KitMode $kitFolder) -ceq $pair[1])
+    }
+    $dps = { param($address) "[admin_ui]`r`nlisten = `"127.0.0.1:8443`"`r`n[supervisor.dps]`r`nendpoint = `"$address`"`r`n[updates]`r`nendpoint = `"https://127.0.0.1:1`"`r`n" }
+    foreach ($pair in @(@('https://cabinet.tax.gov.ua:9443', 'test'), @('http://127.0.0.1:9', 'test'), @('http://localhost:5000', 'test'),
+            @($ProductionDps, 'production'), @('https://cabinet.tax.gov.ua', 'production'), @('https://cabinet.tax.gov.ua.example.invalid:9443', 'production'), @('not an address', 'unknown'))) {
+        Check "the settings' address $($pair[0]): $($pair[1])" ((Get-TomlMode (& $dps $pair[0])) -ceq $pair[1]) (Get-TomlMode (& $dps $pair[0]))
+    }
+    Check 'the production address is the tax service''s own' ($ProductionDps -ceq 'https://prro.tax.gov.ua:443')
+    $data = Join-Path $work 'installed'
+    $there = { (@(Get-InstalledModes $data)) -join ' ' }
+    Check 'an empty place: nothing found' ((& $there) -eq '')
+    New-Item -ItemType Directory -Force -Path (Join-Path $data 'var') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $data 'var/prro.sqlite3'), '')
+    Check 'databases without settings: found, of no known mode' ((& $there) -eq 'unrecorded')
+    [IO.File]::WriteAllText((Join-Path $data 'prro.toml'), (& $dps 'https://cabinet.tax.gov.ua:9443'))
+    Check 'a gateway from before the record: known by its address' ((& $there) -eq 'test')
+    [IO.File]::WriteAllText((Join-Path $data 'installed-mode.txt'), "production`r`n")
+    Check 'the record and the address disagree: both are found' ((& $there) -eq 'production test')
+    foreach ($row in @(
+            @('test', @(), $true), @('production', @(), $true), @('test', @('test'), $true), @('production', @('production'), $true),
+            @('test', @('production'), $false), @('production', @('test'), $false), @('production', @('production', 'test'), $false), @('test', @('production', 'test'), $false),
+            @('production', @('unrecorded'), $false), @('test', @('unrecorded'), $true), @('test', @('unknown'), $false), @('production', @('unknown'), $false),
+            @('unknown', @(), $false), @('unknown', @('test'), $false))) {
+        $said = Get-ModeRefusal $row[0] $row[1] $data
+        Check "a $($row[0]) kit over '$($row[1] -join ' ')': $(if ($row[2]) { 'allowed' } else { 'refused' })" (($said -eq '') -eq $row[2]) $said
+    }
+    Check 'the refusal names where the data is' ((Get-ModeRefusal 'production' @('test') $data).Contains($data))
+    Check 'a production kit under CI or with a test override: does not run, the variable named' ((Get-ProductionRunRefusal 'production' @('PATH', 'CI')).Contains('CI') -and (Get-ProductionRunRefusal 'production' @('PRRO_RIG_DATA')).Contains('PRRO_RIG_DATA'))
+    Check 'without them it does; a test kit always does' ((Get-ProductionRunRefusal 'production' @('PATH', 'CID')) -eq '' -and (Get-ProductionRunRefusal 'test' @('CI', 'PRRO_RIG_DATA')) -eq '')
 
     Write-Host 'What the person is shown of a script that failed'
     $error1 = -join @([char]0x41E, [char]0x428, [char]0x418, [char]0x411, [char]0x41A, [char]0x410)   # OSHIBKA

@@ -66,7 +66,7 @@ the kit was built is a failure too.
 The installers (`../installer`) are the kit's last step, taken when `PRRO_TEE_DLL` names a built
 `PrroWebCheckTee.dll` (nothing here compiles it: it needs a .NET SDK, `../setup/build.sh`) and NSIS 3
 is there (`NSIS_HOME`, default `$HOME/opt/nsis`, else `makensis` on `PATH`):
-`<commit>/prro-setup-<version>-<platform>.exe` and beside each a `.txt` of its contents. Without the
+`<commit>/prro-setup-<version>-<platform>-test.exe` (never the production one) and beside each a `.txt` of its contents. Without the
 variable the kit is built as before and `VERSION.txt` says there is no installer.
 
 To add a program to the kit: one line in `PROGRAMS` —

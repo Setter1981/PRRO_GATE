@@ -1,6 +1,6 @@
 ; The installer of the product (NSIS 3, Modern UI 2). Built by build.sh, which puts this file, the
 ; product's files (kit\) and two generated files beside each other:
-;   defs.nsh   VERSION, BUILD, PLATFORM, OUTFILE, HAVE_ANSWERS / HAVE_PRINT
+;   defs.nsh   VERSION, BUILD, PLATFORM, MODE, OUTFILE, HAVE_ANSWERS / HAVE_PRINT
 ;   files.nsh  the macros FilesGateway, FilesAnswers, FilesPrint: one PutFile per packaged file;
 ;              and DeleteFiles for the uninstaller
 ; It sets nothing up itself: every step is installer.ps1, which calls the kit's own scripts.
@@ -21,6 +21,17 @@ Unicode true
 ; with 0: nobody saw the page.
 !define REPORTS_DEFAULT 1
 !define BUTTONONLY_DEFAULT 0
+; Test or production: chosen at the build, never here. In the window's title of every page, in the
+; pages' headers, in the list of installed programs and in the log.
+!if "${MODE}" == "production"
+  !define MODE_NAME "БОЙОВИЙ режим"
+  !define MODE_LINE "БОЙОВИЙ режим: справжні фіскальні чеки"
+!else if "${MODE}" == "test"
+  !define MODE_NAME "ТЕСТОВИЙ режим"
+  !define MODE_LINE "ТЕСТОВИЙ режим: документи йдуть на тестовий сервер податкової, це не фіскальні чеки"
+!else
+  !error "MODE is test or production, not ${MODE}"
+!endif
 ; The folder and the uninstall key: fixed. The scripts look for the kit in this very folder, and the
 ; print service in sessions is refused anywhere but under Program Files.
 !define FOLDER "PrroWebCheckRig"
@@ -28,6 +39,8 @@ Unicode true
 !define MENU "$SMPROGRAMS\${PRODUCT}"
 
 Name "${PRODUCT}"
+Caption "${PRODUCT} ${VERSION} - ${MODE_NAME}"
+UninstallCaption "Видалення: ${PRODUCT} - ${MODE_NAME}"
 OutFile "${OUTFILE}"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
@@ -40,7 +53,7 @@ BrandingText "${PRODUCT} ${BUILD} (${PLATFORM})"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=1058 "ProductName" "${PRODUCT}"
 VIAddVersionKey /LANG=1058 "ProductVersion" "${BUILD}"
-VIAddVersionKey /LANG=1058 "FileDescription" "Встановлення: ${PRODUCT}"
+VIAddVersionKey /LANG=1058 "FileDescription" "Встановлення: ${PRODUCT} (${MODE_NAME})"
 VIAddVersionKey /LANG=1058 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1058 "LegalCopyright" ""
 
@@ -63,20 +76,23 @@ Var BoxButton
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "${PRODUCT} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
+!define MUI_WELCOMEPAGE_TEXT "${MODE_LINE}.$\r$\n$\r$\n$WelcomeText"
 !insertmacro MUI_PAGE_WELCOME
 
+!define MUI_PAGE_HEADER_SUBTEXT "${MODE_LINE}."
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_COMPONENTSPAGE_TEXT_TOP "Папка програми: $INSTDIR (змінити не можна).$\r$\n$ComponentsText"
 !insertmacro MUI_PAGE_COMPONENTS
 
 Page custom ChoicesPage ChoicesLeave
 
+!define MUI_PAGE_HEADER_SUBTEXT "${MODE_LINE}."
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "${MODE_LINE}."
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_TITLE "${PRODUCT} встановлено"
 !define MUI_FINISHPAGE_TEXT_LARGE
-!define MUI_FINISHPAGE_TEXT "Шлюз працює і запускатиметься разом із Windows. Каси, ключі та касирів додають на сторінці налаштувань: $Page$\r$\n$\r$\nНовий шлюз налаштовано на ТЕСТОВИЙ сервер податкової."
+!define MUI_FINISHPAGE_TEXT "Шлюз працює і запускатиметься разом із Windows. Каси, ключі та касирів додають на сторінці налаштувань: $Page$\r$\n$\r$\n${MODE_LINE}."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ListenerNote
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Відкрити сторінку налаштувань"
@@ -84,7 +100,9 @@ Page custom ChoicesPage ChoicesLeave
 !insertmacro MUI_PAGE_FINISH
 
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "Служби і файли програми буде видалено. Бази шлюзу, ключі, налаштування і журнали залишаться в $APPDATA\${FOLDER}."
+!define MUI_PAGE_HEADER_SUBTEXT "${MODE_LINE}."
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_PAGE_HEADER_SUBTEXT "${MODE_LINE}."
 !insertmacro MUI_UNPAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "${PRODUCT} видалено"
 !define MUI_FINISHPAGE_TEXT "Бази шлюзу, ключі, налаштування і журнали залишилися в $APPDATA\${FOLDER}."
@@ -276,7 +294,7 @@ SectionEnd
 Section "-finish"
   SetOverwrite on
   WriteUninstaller "$INSTDIR\uninstall-prro.exe"
-  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT} (${MODE_NAME})"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\prro.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
@@ -310,7 +328,7 @@ Section "-finish"
     WriteINIStr "${MENU}\Сторінка налаштувань.url" "InternetShortcut" "URL" "$Page"
   ${EndIf}
   DetailPrint "Готово. Сторінка налаштувань: $Page"
-  Push "ВСТАНОВЛЕНО ${BUILD} (${PLATFORM}) у $INSTDIR"
+  Push "ВСТАНОВЛЕНО ${BUILD} (${PLATFORM}) у $INSTDIR. ${MODE_LINE}."
   Call WriteLog
 SectionEnd
 
@@ -332,7 +350,7 @@ Function ChoicesPage
   ${If} $Existing != ""
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Оновлення і звіти" "Усе це можна змінити потім на сторінці налаштувань, «Шлюз»; там же повний перелік - «Що надсилається»."
+  !insertmacro MUI_HEADER_TEXT "Оновлення і звіти (${MODE_NAME})" "Усе це можна змінити потім на сторінці налаштувань, «Шлюз»; там же повний перелік - «Що надсилається»."
   Push $0
   nsDialogs::Create 1018
   Pop $0
@@ -463,12 +481,12 @@ Function .onInit
   ${Else}
     FileClose $0
   ${EndIf}
-  Push "==== $EXEFILE: ${PRODUCT} ${BUILD} (${PLATFORM})"
+  Push "==== $EXEFILE: ${PRODUCT} ${BUILD} (${PLATFORM}). ${MODE_LINE}."
   Call WriteLog
 
 !if "${PLATFORM}" == "win64"
   ${IfNot} ${RunningX64}
-    StrCpy $Reason "Цей встановлювач - для 64-розрядної Windows, а тут 32-розрядна. Візьміть файл prro-setup-...-vista32.exe."
+    StrCpy $Reason "Цей встановлювач - для 64-розрядної Windows, а тут 32-розрядна. Візьміть файл prro-setup-...-vista32-${MODE}.exe."
     Call Refuse
   ${EndIf}
 !endif
@@ -484,6 +502,8 @@ Function .onInit
   InitPluginsDir
   File "/oname=$PLUGINSDIR\installer.ps1" "installer.ps1"
   File "/oname=$PLUGINSDIR\rig-trust.ps1" "kit\rig-trust.ps1"
+  File "/oname=$PLUGINSDIR\rig-mode.ps1" "kit\rig-mode.ps1"
+  File "/oname=$PLUGINSDIR\kit-mode.txt" "kit\kit-mode.txt"
   Push "Check"
   Call RunStep
   ${If} $Reason != ""
@@ -521,7 +541,7 @@ Function un.onInit
   ; Not beside the uninstaller: its folder goes. $APPDATA is ProgramData here.
   CreateDirectory "$APPDATA\${FOLDER}"
   StrCpy $LogFile "$APPDATA\${FOLDER}\prro-uninstall.log"
-  Push "==== Видалення: ${PRODUCT} ${BUILD} (${PLATFORM}), $INSTDIR"
+  Push "==== Видалення: ${PRODUCT} ${BUILD} (${PLATFORM}), $INSTDIR. ${MODE_NAME}"
   Call un.WriteLog
   Call un.FindWindows
   InitPluginsDir

@@ -23,6 +23,8 @@
                    которые уже есть, не трогает — только ставит службу. Нужны права администратора.
                    Обновления включены, канал stable (у репетиции — выключены). -Reports 0|1|2 и
                    -UpdatesByButton — выбор при новой установке, командами самого шлюза.
+                   Режим — тестовый или боевой — у комплекта (kit-mode.txt, rig-mode.ps1); шлюз
+                   другого режима здесь — отказ. -DryRun показывает prro.toml целиком.
     GatewayAddRegister  добавляет шлюзу ещё одну ТЕСТОВУЮ кассу (свой порт, свой кассир) и
                    записывает её в соответствия. Шлюз при этом должен быть остановлен.
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
@@ -160,6 +162,7 @@ $PrintRunName = 'PrroPrintSession'
 . (Join-Path $Kit 'rig-mapping.ps1')
 . (Join-Path $Kit 'rig-webcheck.ps1')
 . (Join-Path $Kit 'rig-trust.ps1')
+. (Join-Path $Kit 'rig-mode.ps1')
 if ($Action -like '*Answer*') { . (Join-Path $Kit 'rig-answer.ps1') }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # Файл ответов разработчика: тестовые кассы шлюза и какие кассы WebCheck на них повторять.
@@ -169,6 +172,8 @@ $AnswersFile = Join-Path $Kit 'gateway-answers.json'
 # PRRO_RIG_DPS_ENDPOINT — только для проверки самого комплекта (закрытый локальный порт
 # вместо сервера ДПС); шлюз примет для тестовой кассы лишь демо-сервер или локальный адрес.
 $DemoDps = if ($env:PRRO_RIG_DPS_ENDPOINT) { $env:PRRO_RIG_DPS_ENDPOINT } else { 'https://cabinet.tax.gov.ua:9443' }
+# Боевой комплект (rig-mode.ps1) — только шлюз установщика, GatewayInstall; его адрес — $ProductionDps.
+$KitMode = Get-KitMode $Kit
 
 function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
 # Что ещё сказать при отказе (GatewayInstall: выбор человека, который не успели применить).
@@ -234,9 +239,11 @@ function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
 # $updatesOn — новая установка шлюза (GatewayInstall): обновления включены; у репетиции — выключены.
-function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null, [bool]$updatesOn = $false) {
+# $mode production — боевой комплект: другой адрес податковой и другая первая строка, больше ничего.
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null, [bool]$updatesOn = $false, [string]$mode = 'test') {
+    $production = ($mode -ceq 'production')
     $lines = @(
-        '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
+        $(if ($production) { '# Шлюз. БОЙОВИЙ режим: справжні фіскальні чеки. Створено встановлювачем.' } else { '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.' })
         'app_name = "prro"'
         'version = "0.1.0"'
         ''
@@ -263,7 +270,7 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$admi
         'enabled = true'
         ''
         '[supervisor.dps]'
-        "endpoint = `"$DemoDps`""
+        "endpoint = `"$(if ($production) { $ProductionDps } else { $DemoDps })`""
         'request_timeout_seconds = 30'
         '# Командный API налоговой, только чтение: список касс, с которыми может работать ключ'
         '# («Заповнити з ДПС» на странице «Нова каса» в админке).'
@@ -619,6 +626,16 @@ function Get-MirrorProcesses {
     return @(Get-Process -Name 'prro-webcheck-mirror' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $answerPid })
 }
 
+# В боевом комплекте нет дороги репетиции: она заводит ТЕСТОВЫЕ кассы, а зеркало повторяет шлюзу
+# записанные чеки WebCheck — здесь каждый такой повтор стал бы настоящим фискальным чеком.
+if ($KitMode -ne 'test' -and @('GatewaySetup', 'GatewayAddRegister', 'MirrorStart', 'AutostartOn') -contains $Action) {
+    Fail "Дії $Action у цьому комплекті немає (його режим: $KitMode). Каси додають на сторінці налаштувань шлюзу. Нічого не змінено."
+}
+if (-not $DryRun -and @('GatewayInstall', 'GatewayServiceOn', 'GatewayStart') -contains $Action) {
+    $refusal = Get-ProductionRunRefusal $KitMode @(Get-ChildItem -Path Env: | ForEach-Object { $_.Name })
+    if ($refusal) { Fail $refusal }
+}
+
 switch ($Action) {
 
     'GatewaySetup' {
@@ -855,6 +872,9 @@ switch ($Action) {
         if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Потрібні права адміністратора: запустіть gateway-install.cmd (він попросить їх сам).' }
         if (Get-GatewayService) { Fail "Службу $ServiceName вже встановлено. Стан - rehearsal-status.cmd." }
         if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
+        # Тестовый и боевой шлюзы не делят базу: комплект другого режима здесь ничего не меняет.
+        $refusal = Get-ModeRefusal $KitMode @(Get-InstalledModes $GatewayDir) $GatewayDir
+        if ($refusal) { Fail $refusal }
 
         # Настройки уже есть (обновление поверх, снятая служба) — они остаются как есть, до байта.
         $isNew = -not (Test-Path -LiteralPath $ConfigFile)
@@ -863,7 +883,7 @@ switch ($Action) {
             if ($adminPort -eq 0) {
                 Fail 'Порти 127.0.0.1:8443-8452 для сторінки налаштувань зайняті іншими програмами: служба шлюзу не запуститься. Звільніть один із них і повторіть. Нічого не записано.'
             }
-            $toml = New-GatewayToml @() $false $adminPort (Get-InstallSite) $true
+            $toml = New-GatewayToml @() $false $adminPort (Get-InstallSite) $true $KitMode
             if ($Reports -gt 0 -or $UpdatesByButton) { $FailNote = "`nВибір «Оновлення і звіти» не застосовано: зробіть його на сторінці налаштувань, «Шлюз»." }
         }
         else { $toml = [System.IO.File]::ReadAllText($ConfigFile, $Utf8) }
@@ -876,9 +896,10 @@ switch ($Action) {
                 if ($busy.Count -gt 0) { Fail ("Службу не встановлено: порт каси зайнятий іншою програмою на цьому комп'ютері. Звільніть порт і повторіть.`n  " + ($busy -join "`n  ")) }
             }
         }
+        $server = if ($KitMode -eq 'production') { "БОЙОВИЙ сервер податкової: $ProductionDps" } else { "ТЕСТОВИЙ сервер податкової: $DemoDps" }
         if ($DryRun) {
             Step 'Що було б зроблено (-DryRun, нічого не змінюється)'
-            if ($isNew) { Write-Host "Нові налаштування: $ConfigFile (без кас, ТЕСТОВИЙ сервер податкової: $DemoDps), нові бази в $(Join-Path $GatewayDir 'var')." }
+            if ($isNew) { Write-Host "Нові налаштування: $ConfigFile (без кас, $server), нові бази в $(Join-Path $GatewayDir 'var')." }
             else { Write-Host "Налаштування і бази вже є, лишаються як є: $ConfigFile" }
             Write-Host "Служба: prro.exe service install --config $ConfigFile --name $ServiceName, потім запуск."
             Write-Host "Сторінка налаштувань: $page"
@@ -891,8 +912,14 @@ switch ($Action) {
             exit 0
         }
 
+        # Режим записывается раньше настроек и баз: прерванная установка — тоже установка этого режима.
+        $modeFile = Join-Path $GatewayDir 'installed-mode.txt'
+        if (-not (Test-Path -LiteralPath $modeFile)) {
+            New-Item -ItemType Directory -Force -Path $GatewayDir | Out-Null
+            [System.IO.File]::WriteAllText($modeFile, "$KitMode`r`n", $Utf8)
+        }
         if ($isNew) {
-            Step 'Папки, налаштування і бази шлюзу (без кас, тестовий сервер податкової)'
+            Step "Папки, налаштування і бази шлюзу (без кас, $server)"
             New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var') | Out-Null
             [System.IO.File]::WriteAllText($ConfigFile, $toml, $Utf8)
             Write-Host "  $ConfigFile"

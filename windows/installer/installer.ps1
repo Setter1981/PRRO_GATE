@@ -10,7 +10,8 @@
     Check    нічого не змінює. Відмовляє: немає прав адміністратора, Windows не запустить
              непідписані програми (Smart App Control), уже стоїть НОВІША версія, оновлення шлюзу не
              завершене (prro.exe.update-state.json), служби шлюзу стоять з іншої папки, відкрита 1С
-             тримає наш компонент. Пише installed.txt - версію, що вже стоїть, і existing.txt, якщо
+             тримає наш компонент, тут стоїть шлюз іншого режиму - тестовий чи бойовий
+             (rig-mode.ps1; режим встановлювача - kit-mode.txt поруч). Пише installed.txt - версію, що вже стоїть, і existing.txt, якщо
              налаштування шлюзу вже є (тоді оновлення і звіти не питають і не змінюють).
     Stop     зупиняє те, що працює з папки програми: службу шлюзу знімає дією комплекту
              GatewayServiceOff, службу відповідей і службу друку лише зупиняє (їхня реєстрація з
@@ -262,7 +263,17 @@ switch ($Step) {
 
     'Check' {
         . (Join-Path $PSScriptRoot 'rig-trust.ps1')
+        . (Join-Path $PSScriptRoot 'rig-mode.ps1')
         if (-not (Test-Administrator)) { Stop-Step 'Потрібні права адміністратора. Нічого не змінено.' }
+        $mode = Get-KitMode $PSScriptRoot
+        Write-Log "   Режим встановлювача: $mode"
+        # І дані, і програма, що вже стоїть: дані могли перенести, а шлюз не видалити.
+        $modes = @(Get-InstalledModes $GatewayDir)
+        if (Test-Path -LiteralPath $Exe) { $modes += Get-KitMode $InstallDir }
+        $refusal = Get-ModeRefusal $mode $modes $GatewayDir
+        if ($refusal) { Stop-Step $refusal }
+        $refusal = Get-ProductionRunRefusal $mode @(Get-ChildItem -Path Env: | ForEach-Object { $_.Name })
+        if ($refusal) { Stop-Step $refusal }
         $readings = Get-KitReadings
         $preflight = Get-KitPreflight $readings.sac $readings.defender 0 0
         foreach ($line in @($preflight.lines | Select-Object -First 2)) { Write-Log "   $line" }

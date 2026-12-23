@@ -18,7 +18,8 @@
   no network, no key, no fiscal document.
 
 .PARAMETER Installer
-  Path to prro-setup-<version>-<platform>.exe.
+  Path to prro-setup-<version>-<platform>-test.exe. Never the production one: a gateway set up for
+  production may contact the production tax service even with no registers.
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory = $true)][string]$Installer)
@@ -27,6 +28,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
+if ($Installer -cnotmatch '-test\.exe$') { throw "refusing to run: $Installer is not the TEST installer" }
 $programs = Join-Path $env:ProgramFiles 'PrroWebCheckRig'
 $data = Join-Path $env:ProgramData 'PrroWebCheckRig'
 $toml = Join-Path $data 'gateway\prro.toml'
@@ -35,6 +37,7 @@ $exe = Join-Path $programs 'prro.exe'
 $state = "$exe.update-state.json"
 $log = Join-Path (Split-Path -Parent $Installer) 'prro-setup.log'
 $uninstallLog = Join-Path $data 'prro-uninstall.log'
+$record = Join-Path $data 'gateway\installed-mode.txt'
 $serviceName = 'PrroRehearsalGateway'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PrroGateway'
 $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) (-join @(0x41F, 0x420, 0x420, 0x41E, 0x20, 0x448, 0x43B, 0x44E, 0x437 | ForEach-Object { [char]$_ }))
@@ -98,6 +101,9 @@ try {
     $path = [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'").PathName
     Check 'the service''s program is the installed one' ($path.IndexOf($exe, [StringComparison]::OrdinalIgnoreCase) -ge 0) $path
     $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+    # TESTOVYI
+    Check 'the list of installed programs says it is the test one' (($null -ne $entry) -and $entry.DisplayName.Contains((-join @(0x422, 0x415, 0x421, 0x422, 0x41E, 0x412, 0x418, 0x419 | ForEach-Object { [char]$_ }))))
+    Check 'and the data folder has it recorded' ((Read-Text $record).Trim() -ceq 'test')
     $version = [string](& $exe version)
     Check 'the list of installed programs has it, with the program''s own version' (($null -ne $entry) -and $version.StartsWith("prro $($entry.DisplayVersion)+")) $version
     Check 'the Start menu has its shortcuts, the page''s among them' (@(Get-ChildItem -LiteralPath $menu -ErrorAction SilentlyContinue).Count -eq 4 -and @(Get-ChildItem -LiteralPath $menu -Filter '*.url' -ErrorAction SilentlyContinue).Count -eq 1)
@@ -123,6 +129,13 @@ try {
     Check 'refused: exit 3' ($code -eq 3) "exit=$code"
     Check 'the log names the state' ((Read-Text $log).Contains('rollback_refused'))
     Check 'the service was not touched' ((Get-State) -eq 'Running' -and (Test-Page $tomlText))
+
+    # Only the record is changed: the gateway itself goes on with its closed local address.
+    Write-Host 'Over a gateway recorded as a production one'
+    [IO.File]::WriteAllText($record, "production`r`n")
+    $code = Invoke-Silent $Installer @('/S')
+    [IO.File]::WriteAllText($record, "test`r`n")
+    Check 'refused: exit 3, the service was not touched' ($code -eq 3 -and (Get-State) -eq 'Running' -and (Test-Page $tomlText)) "exit=$code"
 
     Write-Host 'A silent uninstallation'
     # _?= : run from where it is and wait (otherwise it copies itself to TEMP and returns at once);

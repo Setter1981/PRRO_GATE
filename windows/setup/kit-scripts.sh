@@ -20,7 +20,7 @@ write_kit_scripts() {
   for f in install.ps1 uninstall.ps1 mode.ps1 status.ps1 smoke.ps1; do
     with_bom_crlf "$root/windows/webcheck-tee/$f" "$kit/$f"
   done
-  for f in setup.ps1 rehearsal.ps1 rig-mapping.ps1 rig-webcheck.ps1 rig-trust.ps1 rig-answer.ps1 \
+  for f in setup.ps1 rehearsal.ps1 rig-mapping.ps1 rig-webcheck.ps1 rig-trust.ps1 rig-mode.ps1 rig-answer.ps1 \
            webcheck-answer-trial.ps1 mapping.ps1 maria-tap.ps1 README.txt \
            print-service.toml print-service-trial.ps1 print-session-trial.ps1; do
     with_bom_crlf "$here/$f" "$kit/$f"

@@ -141,6 +141,14 @@ answers file is in the kit.
   side, the cashiers ("Касири та ключі — з WebCheck …; паролі на екран не виводяться"), what is
   written where. `-DryRun` stops there; `-Yes` skips the `Y` (tests, `kit-service-smoke.ps1`).
 
+## Test or production (`rig-mode.ps1`)
+
+This kit is a test one. `kit-mode.txt` beside the scripts (`test` / `production`, written only by
+`../installer/build.sh --mode`; no file = test) makes it a production one: then `GatewayInstall` writes the
+production tax service's address, and `GatewaySetup`, `GatewayAddRegister`, `MirrorStart` and `AutostartOn`
+refuse. A gateway of the other mode already on the PC is a refusal: `docs/operations/windows-installer.md`,
+«Тестовий і бойовий комплект».
+
 ## Windows protections (`rig-trust.ps1`)
 
 The kit's programs are not code-signed. `setup.ps1` first prints three lines, in `-DryRun` too

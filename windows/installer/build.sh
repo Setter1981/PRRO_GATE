@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# The installer of the product: one prro-setup-<version>-<platform>.exe from a BUILT kit folder.
+# The installer of the product: one prro-setup-<version>-<platform>-<mode>.exe from a BUILT kit folder.
 #
 #   windows/installer/build.sh --kit DIR --out DIR [--dll FILE] [--without answers] [--without print]
-#                              [--stage DIR]
+#                              [--stage DIR] [--mode test|production --i-have-the-operators-word]
 #
+#   --mode MODE    test (the default): the gateway it installs talks to the tax service's TEST server.
+#                  production: to the real one, and its receipts are fiscal. Built only on the
+#                  operator's word for this very release, said by the second flag; no script of this
+#                  repository passes it. Never run a production installer on CI or a build server
+#                  (docs/operations/windows-installer.md).
 #   --kit DIR      the folder of ../setup/build.sh (programs, the DLL and the scripts), or one platform's
 #                  folder of ../cross-build/build-kit.sh (programs only: the scripts are then taken
 #                  from THIS checkout, by ../setup/kit-scripts.sh)
@@ -29,14 +34,16 @@ setup="$(cd "$here/../setup" && pwd)"
 # shellcheck source=../setup/kit-scripts.sh
 . "$setup/kit-scripts.sh"
 
-source_kit='' out='' dll='' keep='' answers=1 print=1
+source_kit='' out='' dll='' keep='' answers=1 print=1 mode=test word=0
 while [ $# -gt 0 ]; do
+  if [ "$1" = --i-have-the-operators-word ]; then word=1; shift; continue; fi
   [ $# -ge 2 ] || die "$1 needs a value (or is not known)"
   case "$1" in
     --kit) source_kit="$2" ;;
     --out) out="$2" ;;
     --dll) dll="$2" ;;
     --stage) keep="$2" ;;
+    --mode) mode="$2" ;;
     --without)
       case "$2" in
         answers) answers=0 ;;
@@ -47,6 +54,13 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+case "$mode" in
+  test) [ "$word" = 0 ] || die "--i-have-the-operators-word goes only with --mode production" ;;
+  production)
+    [ "$word" = 1 ] || die "--mode production: REFUSED without --i-have-the-operators-word. A production installer makes REAL fiscal receipts and is built only on the operator's word for this release."
+    echo "!!!!!!!! PRODUCTION INSTALLER: the gateway it installs issues REAL FISCAL RECEIPTS. Do not run it here. !!!!!!!!" ;;
+  *) die "--mode test | production, not '$mode'" ;;
+esac
 [ -d "$source_kit" ] || die "--kit: no such folder: '$source_kit'"
 [ -n "$out" ] || die "--out is required"
 [ -f "$source_kit/prro.exe" ] || die "no prro.exe in $source_kit"
@@ -97,9 +111,9 @@ case "$target" in
   i686-*-windows-*) platform=vista32 ;;
   *) die "prro.exe is built for '$target', no installer for that" ;;
 esac
-name="prro-setup-$version-$platform.exe"
+name="prro-setup-$version-$platform-$mode.exe"
 [ ! -e "$out/$name" ] || die "$out/$name is already there: move it away first"
-echo "== $name: prro $build ($target)"
+echo "== $name: prro $build ($target), mode $mode"
 
 # ---- the stage: setup.nsi, installer.ps1, kit/ and two generated files, side by side
 work="$(mktemp -d)"
@@ -116,6 +130,9 @@ else
 fi
 echo "   scripts: $scripts"
 grep -q "'GatewayInstall'" "$kit/rehearsal.ps1" || die "the kit's rehearsal.ps1 has no action GatewayInstall: the kit is older than this installer"
+[ -f "$kit/rig-mode.ps1" ] || die "the kit has no rig-mode.ps1 (test or production): the kit is older than this installer"
+# What the kit's scripts and the installer read the mode from.
+printf '%s\r\n' "$mode" >"$kit/kit-mode.txt"
 
 # What belongs to the two optional components (their programs, and the scripts that need them);
 # everything else that is not in excluded.txt is the gateway's.
@@ -156,6 +173,7 @@ with_bom_crlf "$here/installer.ps1" "$work/installer.ps1"
   echo "!define VERSION \"$version\""
   echo "!define BUILD \"$build\""
   echo "!define PLATFORM \"$platform\""
+  echo "!define MODE \"$mode\""
   echo "!define OUTFILE \"$name\""
   [ "$answers" = 0 ] || echo "!define HAVE_ANSWERS"
   [ "$print" = 0 ] || echo "!define HAVE_PRINT"
@@ -192,15 +210,15 @@ if ! "$makensis" -V4 -WX "$work/setup.nsi" >"$work/makensis.log" 2>&1; then
 fi
 
 # ---- what makensis says it packed, against what the kit has
-"$python" - "$work" "$out/$name.txt" "$name" "$build ($target)" "$scripts" ${excluded[@]+"${excluded[@]}"} <<'PY'
+"$python" - "$work" "$out/$name.txt" "$name" "$build ($target), mode $mode" "$scripts" ${excluded[@]+"${excluded[@]}"} <<'PY'
 import hashlib, pathlib, re, sys
 work, listing, name, build, scripts, *excluded = sys.argv[1:]
 work = pathlib.Path(work)
 log = (work / "makensis.log").read_text(encoding="utf-8", errors="replace")
 packed = re.findall(r'^File: "([^"]+)"', log, re.M)
 kit = {p.name: p for p in (work / "kit").iterdir()}
-# Beside the kit's files: the installer's own step script and rig-trust.ps1 (unpacked to a
-# temporary folder, for the installer and the uninstaller) and NSIS's plug-ins and picture.
+# Beside the kit's files: the installer's own step script, rig-trust.ps1, rig-mode.ps1 and
+# kit-mode.txt (unpacked to a temporary folder, for the installer and the uninstaller) and NSIS's plug-ins and picture.
 own = {"installer.ps1"}
 aside = [n for n in packed if n not in kit and n not in own]
 missing = sorted(set(kit) - set(packed))

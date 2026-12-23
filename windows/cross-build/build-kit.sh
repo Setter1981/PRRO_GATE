@@ -18,7 +18,7 @@
 # built, the failures are listed in <commit>.partial/FAILED.txt, there is no VERSION.txt, exit 1.
 #
 # With PRRO_TEE_DLL (a built PrroWebCheckTee.dll: this script does not compile it) the kit also
-# gets the installers, prro-setup-<version>-<platform>.exe with a .txt of what is in each
+# gets the TEST installers, prro-setup-<version>-<platform>-test.exe with a .txt of what is in each
 # (../installer/build.sh; needs NSIS, checked before the build). Without it VERSION.txt says so.
 #
 # Environment (all optional): PRRO_TARGET_ROOT — cargo's target folders, one per platform
