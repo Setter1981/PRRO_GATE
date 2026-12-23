@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prro_webcheck_mirror::answer_service::{serve, Engine, Settings, Timing};
+use prro_webcheck_mirror::printing;
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::Config;
 use serde_json::{json, Value};
@@ -26,6 +27,8 @@ const SECRET: &str = "qwerty-secret";
 #[derive(Clone)]
 enum Say {
     Issued,
+    /// Issued, and its print block could not be built.
+    IssuedNoPaper(&'static str),
     Refuse(u16, &'static str),
     InProgress,
     /// Take the whole command and hang up.
@@ -39,6 +42,8 @@ struct Gateway {
     posted: Arc<Mutex<Vec<Value>>>,
     script: Arc<Mutex<Vec<Say>>>,
     shift: Arc<Mutex<&'static str>>,
+    /// Every request's method and path, in order.
+    asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Gateway {
@@ -49,7 +54,9 @@ impl Gateway {
             posted: Arc::default(),
             script: Arc::new(Mutex::new(vec![Say::Issued])),
             shift: Arc::new(Mutex::new("OPENED")),
+            asked: Arc::default(),
         };
+        let asked = Arc::clone(&gateway.asked);
         let posted = Arc::clone(&gateway.posted);
         let script = Arc::clone(&gateway.script);
         let shift = Arc::clone(&gateway.shift);
@@ -61,6 +68,7 @@ impl Gateway {
                 };
                 let mut words = head.split_whitespace();
                 let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                asked.lock().unwrap().push(format!("{method} {path}"));
                 let (status, answer) = match (method, path) {
                     ("POST", "/v1/ingress/webcheck?print=1") => {
                         let command: Value = serde_json::from_str(&body).unwrap();
@@ -91,7 +99,23 @@ impl Gateway {
                                 json!({"ok": false, "error_code": code, "error_message": "відмова"}).to_string(),
                             ),
                             Say::Issued => (200, issued(&command, number).to_string()),
+                            Say::IssuedNoPaper(why) => {
+                                let mut answer = issued(&command, number);
+                                answer["print"] = Value::Null;
+                                answer["print_error"] = json!(why);
+                                (200, answer.to_string())
+                            }
                         }
+                    }
+                    // The reprint of the first two documents: by the id, by the number.
+                    ("GET", path)
+                        if (0..2).any(|n| {
+                            path == format!("/v1/print/{GW_FN}?doc={}", document_id(n))
+                                || path == format!("/v1/print/{GW_FN}?number=F-{n}")
+                        }) =>
+                    {
+                        let number = usize::from(path.ends_with('1'));
+                        (200, json!({"ok": true, "print": block(number)}).to_string())
                     }
                     ("GET", path) if path == format!("/v1/status/{GW_FN}") => (
                         200,
@@ -138,16 +162,36 @@ impl Gateway {
     }
 }
 
+fn document_id(number: usize) -> String {
+    format!("{number:032x}")
+}
+
+/// A print block with every kind of item the gateway's layout makes.
+fn block(number: usize) -> Value {
+    let text = |left: &str, right: Value, align: &str, bold: bool| json!({"t": "text", "left": left, "right": right, "align": align, "bold": bold, "wide": false});
+    json!({"schema": 1, "kind": "SALE", "width_chars": 42, "fiscal_id": format!("F-{number}"),
+    "check_link": format!("https://example.test/F-{number}"),
+    "items": [
+        text("Крамниця", Value::Null, "center", true),
+        {"t": "separator"},
+        text("Хліб Таємний", json!("25,00"), "split", false),
+        {"t": "qr", "content": format!("https://example.test/F-{number}")},
+        {"t": "feed", "lines": 3},
+        {"t": "cut"},
+    ]})
+}
+
 fn issued(command: &Value, number: usize) -> Value {
-    let mut answer = json!({"ok": true, "document_state": "ACK", "fiscal_id": format!("F-{number}"),
-        "print": {"kind": "SALE", "check_link": format!("https://example.test/F-{number}"), "width_chars": 42}});
+    let mut answer = json!({"ok": true, "document_state": "ACK", "document_id": document_id(number),
+        "fiscal_id": format!("F-{number}"), "print": block(number)});
     if command["command_type"] == "Z_REPORT" {
         answer["report_xml"] = json!(format!(
             "<RQ><DAT FN=\"{GW_FN}\"><Z NO=\"7\"><NC NI=\"4\" NO=\"1\"/></Z></DAT></RQ>"
         ));
     }
     if command["command_type"] == "X_REPORT" {
-        answer = json!({"ok": true, "cash_on_hand_kop": 0, "turnover": {}});
+        answer = json!({"ok": true, "cash_on_hand_kop": 0, "turnover": {}, "print": block(number)});
+        answer["print"]["fiscal_id"] = Value::Null;
     }
     answer
 }
@@ -200,6 +244,10 @@ struct Service {
 }
 
 fn start(folder: &Path, gateway: &str) -> Service {
+    start_printing(folder, gateway, &printing::Settings::default())
+}
+
+fn start_printing(folder: &Path, gateway: &str, printing: &printing::Settings) -> Service {
     let mut config = Config::new();
     config.fn_map.insert(FN.to_owned(), GW_FN.to_owned());
     let engine = Engine::new(&Settings {
@@ -209,6 +257,7 @@ fn start(folder: &Path, gateway: &str) -> Service {
         state: folder.join("state.json"),
         journal_dir: folder.join("journal"),
         timing: quick(),
+        printing: printing.clone(),
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -250,10 +299,15 @@ impl Service {
     }
 
     fn sell(&mut self, sum: &str) -> Value {
+        self.sell_as(sum, json!(false))
+    }
+
+    /// `electronic`: `ProcessCheck`'s parameter 1.
+    fn sell_as(&mut self, sum: &str, electronic: Value) -> Value {
         let xml = format!(
             "<CheckPackage><Parameters PaymentType=\"1\"/><Positions><FiscalString Name=\"Хліб Таємний\" Quantity=\"1\" Price=\"{sum}\" SumWithDiscount=\"{sum}\" Tax=\"20\"/></Positions><Payments Cash=\"{sum}\"/></CheckPackage>"
         );
-        self.call(14, json!(["id", false, xml, 0, 0, "", ""]))
+        self.call(14, json!(["id", electronic, xml, 0, 0, "", ""]))
     }
 
     fn last_error(&mut self) -> (i64, String) {
@@ -274,8 +328,12 @@ impl Service {
 
 /// A gateway and a connected service with its shift open; the stub's log is empty.
 fn ready(folder: &Path) -> (Gateway, Service) {
+    ready_printing(folder, &printing::Settings::default())
+}
+
+fn ready_printing(folder: &Path, printing: &printing::Settings) -> (Gateway, Service) {
     let gateway = Gateway::start();
-    let mut service = start(folder, &gateway.base);
+    let mut service = start_printing(folder, &gateway.base, printing);
     service.connect();
     assert_eq!(service.open_shift()["ret"], true);
     gateway.forget();
@@ -504,7 +562,11 @@ fn a_gateway_that_keeps_breaking_leaves_an_orphan_and_blocks_nothing() {
 
 /// A receipt of 1.00 whose outcome 1C was told is not known; the stub's log is empty.
 fn with_pending(folder: &Path) -> (Gateway, Service, String) {
-    let (gateway, mut service) = ready(folder);
+    pending_printing(folder, &printing::Settings::default())
+}
+
+fn pending_printing(folder: &Path, printing: &printing::Settings) -> (Gateway, Service, String) {
+    let (gateway, mut service) = ready_printing(folder, printing);
     gateway.says(&[Say::HangUp]);
     assert_eq!(service.sell("1.00")["error"]["text"], UNKNOWN);
     let key = gateway.keys()[0].clone();
@@ -659,6 +721,7 @@ fn a_damaged_state_file_stops_the_start() {
         state: folder.path().join("state.json"),
         journal_dir: folder.path().join("journal"),
         timing: quick(),
+        printing: printing::Settings::default(),
     });
     assert!(refused.err().unwrap().contains("damaged"));
 }
@@ -692,6 +755,392 @@ fn an_answer_that_did_not_reach_1c_is_not_lost() {
     let before = gateway.keys().len();
     assert_eq!(service.sell("1.00")["params"][5], "F-0");
     assert_eq!(gateway.keys().len(), before);
+}
+
+// ── paper ───────────────────────────────────────────────────────────────────
+
+const PRINTER: &str = "front";
+
+/// A print service on the loopback.
+struct Paper {
+    base: String,
+    port: u16,
+    /// Every `POST /v1/print`, in order.
+    jobs: Arc<Mutex<Vec<Value>>>,
+    /// What it answers to the next ones.
+    answer: Arc<Mutex<Value>>,
+}
+
+impl Paper {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paper = Self {
+            base: format!("http://127.0.0.1:{port}"),
+            port,
+            jobs: Arc::default(),
+            answer: Arc::new(Mutex::new(
+                json!({"schema_version": 1, "outcome": "queued", "job_id": "x"}),
+            )),
+        };
+        let (jobs, answer) = (Arc::clone(&paper.jobs), Arc::clone(&paper.answer));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Some((head, body)) = read_message(&mut stream) else {
+                    continue;
+                };
+                assert!(head.starts_with("POST /v1/print HTTP/1.1"), "{head}");
+                jobs.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap());
+                let answer = answer.lock().unwrap().to_string();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        paper
+    }
+
+    fn jobs(&self) -> Vec<Value> {
+        self.jobs.lock().unwrap().clone()
+    }
+
+    fn job_ids(&self) -> Vec<String> {
+        self.jobs()
+            .iter()
+            .map(|job| job["job_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn says(&self, answer: Value) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn printing(&self) -> printing::Settings {
+        printing_at(&self.base)
+    }
+}
+
+fn printing_at(url: &str) -> printing::Settings {
+    printing::Settings {
+        url: Some(url.to_owned()),
+        printer_by_register: BTreeMap::from([(FN.to_owned(), PRINTER.to_owned())]),
+        ..printing::Settings::default()
+    }
+}
+
+/// An address of this PC nobody listens on.
+fn nobody() -> String {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", closed.local_addr().unwrap())
+}
+
+#[test]
+fn receipts_reports_and_cash_are_printed_and_the_shifts_opening_is_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let gateway = Gateway::start();
+    let mut service = start_printing(folder.path(), &gateway.base, &paper.printing());
+    service.connect();
+    assert_eq!(service.open_shift()["ret"], true);
+    assert!(paper.jobs().is_empty());
+
+    assert_eq!(service.sell("25.00")["ret"], true);
+    assert_eq!(service.call(7, json!(["id", "", -5]))["ret"], true);
+    assert_eq!(service.call(18, json!([FN, ""]))["ret"], true);
+    let x_key = gateway.keys()[3].clone();
+    assert_eq!(service.call(6, json!(["id", "", "", 0, ""]))["ret"], true);
+    assert_eq!(
+        paper.job_ids(),
+        [document_id(1), document_id(2), x_key, document_id(4)]
+    );
+    assert_eq!(service.state()["not_printed"], json!([]));
+
+    // The whole request, and the contract's own reading of it.
+    let job = &paper.jobs()[0];
+    assert_eq!(
+        *job,
+        json!({"schema_version": 1, "printer": PRINTER, "mode": "queue", "job_id": document_id(1),
+        "items": [
+            {"kind": "text", "text": "Крамниця", "align": "center", "bold": true, "size": "normal"},
+            {"kind": "rule", "ch": "-"},
+            {"kind": "pair", "left": "Хліб Таємний", "right": "25,00", "bold": false},
+            {"kind": "qr", "data": "https://example.test/F-1"},
+            {"kind": "feed", "lines": 3},
+            {"kind": "cut"},
+        ]})
+    );
+    serde_json::from_value::<print_contract::PrintRequest>(job.clone()).unwrap();
+}
+
+#[test]
+fn an_electronic_receipt_is_not_printed() {
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (_gateway, mut service) = ready_printing(folder.path(), &paper.printing());
+    for electronic in [json!(true), json!("true")] {
+        assert_eq!(service.sell_as("1.00", electronic)["ret"], true);
+    }
+    assert!(paper.jobs().is_empty());
+    assert_eq!(service.sell_as("1.00", json!("false"))["ret"], true);
+    assert_eq!(paper.jobs().len(), 1);
+}
+
+#[test]
+fn with_printing_off_or_no_printer_named_nothing_is_asked_of_anybody() {
+    let paper = Paper::start();
+    let off = printing::Settings {
+        url: None,
+        ..paper.printing()
+    };
+    let no_printer = printing::Settings {
+        printer_by_register: BTreeMap::new(),
+        ..paper.printing()
+    };
+    for printing in [&off, &no_printer] {
+        let folder = tempfile::tempdir().unwrap();
+        let (gateway, mut service) = ready_printing(folder.path(), printing);
+        gateway.asked.lock().unwrap().clear();
+        assert_eq!(service.sell("1.00")["ret"], true);
+        assert_eq!(service.call(16, json!(["F-0"]))["ret"], false);
+        assert_eq!(
+            *gateway.asked.lock().unwrap(),
+            [
+                "POST /v1/ingress/webcheck?print=1".to_owned(),
+                format!("GET /v1/status/{GW_FN}"),
+            ]
+        );
+        assert_eq!(service.state()["not_printed"], json!([]));
+    }
+    assert!(paper.jobs().is_empty());
+}
+
+#[test]
+fn a_print_service_that_is_down_changes_nothing_for_1c_and_is_remembered() {
+    let (without, with) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_quiet, mut unprinted) = ready(without.path());
+    let (gateway, mut service) = ready_printing(with.path(), &printing_at(&nobody()));
+    assert_eq!(service.sell("1.00"), unprinted.sell("1.00"));
+    assert_eq!(service.last_error(), (0, String::new()));
+    let closing = json!(["id", "", "", 0, ""]);
+    assert_eq!(service.call(6, closing.clone()), unprinted.call(6, closing));
+
+    let failed = service.state()["not_printed"].clone();
+    assert_eq!(failed.as_array().unwrap().len(), 2);
+    assert_eq!(failed[0]["register"], FN);
+    assert_eq!(failed[0]["document_id"], document_id(0));
+    assert_eq!(failed[0]["code"], "PRINT_SERVICE_UNREACHABLE");
+    assert!(failed[0]["at"].as_str().unwrap().ends_with('Z'));
+    let lines: Vec<Value> = journal(with.path())
+        .into_iter()
+        .filter(|line| line["verb"] == "Answer.NotPrinted")
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0]["args"],
+        json!([FN, document_id(0), "PRINT_SERVICE_UNREACHABLE"])
+    );
+    // A restart does not forget it; the register's next paper does.
+    let paper = Paper::start();
+    let mut again = start_printing(with.path(), &gateway.base, &paper.printing());
+    again.n = service.n;
+    assert_eq!(again.state()["not_printed"], failed);
+    assert_eq!(again.open_shift()["ret"], true);
+    assert_eq!(again.state()["not_printed"], failed);
+    assert_eq!(again.sell("2.00")["ret"], true);
+    assert_eq!(paper.jobs().len(), 1);
+    assert_eq!(again.state()["not_printed"], json!([]));
+}
+
+#[test]
+fn why_it_was_not_printed_is_a_code_and_no_word_of_the_receipt() {
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service) = ready_printing(folder.path(), &paper.printing());
+    paper.says(
+        json!({"schema_version": 1, "outcome": "refused", "reason_code": "char_not_in_code_page",
+            "reason_text": "item 2: Хліб Таємний", "character": "і", "job_id": "x"}),
+    );
+    assert_eq!(service.sell("1.00")["ret"], true);
+    paper.says(json!({"schema_version": 1, "outcome": "later"}));
+    assert_eq!(service.sell("2.00")["ret"], true);
+    let sent = paper.jobs().len();
+    gateway.says(&[Say::IssuedNoPaper("header_not_recorded")]);
+    assert_eq!(service.sell("3.00")["ret"], true);
+    assert_eq!(paper.jobs().len(), sent);
+
+    let state = service.state();
+    let codes: Vec<&Value> = state["not_printed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| &failure["code"])
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "char_not_in_code_page",
+            "PRINT_SERVICE_BAD_ANSWER",
+            "header_not_recorded"
+        ]
+    );
+    assert!(!state.to_string().contains("Хліб"));
+}
+
+#[test]
+fn a_print_service_that_never_answers_is_given_up() {
+    let folder = tempfile::tempdir().unwrap();
+    // It takes the connection and says nothing.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut printing = printing_at(&format!("http://{}", silent.local_addr().unwrap()));
+    printing.timeout = Duration::from_millis(300);
+    let (_gateway, mut service) = ready_printing(folder.path(), &printing);
+    let started = std::time::Instant::now();
+    assert_eq!(service.sell("1.00")["ret"], true);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        service.state()["not_printed"][0]["code"],
+        "PRINT_SERVICE_NO_ANSWER"
+    );
+}
+
+#[test]
+fn a_document_found_issued_is_printed_then_and_repeated_under_the_same_job() {
+    // The very receipt repeated: one job.
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    assert!(paper.jobs().is_empty());
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.sell("1.00")["params"][5], "F-0");
+    assert_eq!(paper.job_ids(), [document_id(0)]);
+
+    // Another receipt: the orphan is printed too, before it.
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.sell("2.00")["params"][5], "F-1");
+    assert_eq!(paper.job_ids(), [document_id(0), document_id(1)]);
+
+    // Found by a read: printed once, whatever is read next; the receipt repeated is handed
+    // over whole again, and it is the same job.
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    gateway.says(&[Say::Issued]);
+    for _ in 0..2 {
+        assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
+        assert_eq!(paper.job_ids(), [document_id(0)]);
+    }
+    assert_eq!(service.sell("1.00")["params"][5], "F-0");
+    let jobs = paper.jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0], jobs[1]);
+    assert_eq!(service.state()["not_printed"], json!([]));
+}
+
+#[test]
+fn a_document_found_issued_is_printed_only_if_1c_wanted_paper_and_a_refused_one_never() {
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service) = ready_printing(folder.path(), &paper.printing());
+    gateway.says(&[Say::HangUp, Say::Issued]);
+    assert_eq!(service.sell_as("1.00", json!(true))["ret"], false);
+    // Found by the status, then left behind by another electronic one.
+    assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
+    assert_eq!(service.sell_as("2.00", json!(true))["ret"], true);
+    assert_eq!(service.state()["orphans"].as_array().unwrap().len(), 1);
+    gateway.says(&[Say::Refuse(422, "CASH_CAP_EXCEEDED")]);
+    assert_eq!(service.sell("3.00")["ret"], false);
+    assert!(paper.jobs().is_empty());
+}
+
+#[test]
+fn each_windows_session_is_printed_by_its_own_print_service() {
+    let folder = tempfile::tempdir().unwrap();
+    let (common, third) = (Paper::start(), Paper::start());
+    let printing = printing::Settings {
+        session_base_port: Some(third.port - 3),
+        ..common.printing()
+    };
+    let (gateway, mut service) = ready_printing(folder.path(), &printing);
+    // No session known: the common one.
+    assert_eq!(service.sell("1.00")["ret"], true);
+    assert_eq!((common.jobs().len(), third.jobs().len()), (1, 0));
+    service.ts_session = Some(3);
+    assert_eq!(service.sell("2.00")["ret"], true);
+    assert_eq!((common.jobs().len(), third.jobs().len()), (1, 1));
+    // Told once, it is known.
+    service.ts_session = None;
+    assert_eq!(service.sell("3.00")["ret"], true);
+    assert_eq!((common.jobs().len(), third.jobs().len()), (1, 2));
+
+    // A document found issued by another session's call is printed where it was sold.
+    gateway.says(&[Say::HangUp, Say::Issued]);
+    assert_eq!(service.sell("4.00")["ret"], false);
+    service.session = "22222222-aaaa-bbbb-cccc-000000000002".to_owned();
+    service.ts_session = Some(5);
+    service.connect();
+    assert_eq!((common.jobs().len(), third.jobs().len()), (1, 3));
+}
+
+#[test]
+fn a_copy_is_printed_by_the_fiscal_number_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let paper = Paper::start();
+    let (gateway, mut service) = ready_printing(folder.path(), &paper.printing());
+    for named in [
+        "F-1",
+        " F-1 ",
+        "<Check Number=\"F-1\"/>",
+        "<Check><N>F-1</N></Check>",
+    ] {
+        let answer = service.call(16, json!([named]));
+        assert_eq!(answer["ret"], true, "{named}: {answer}");
+        assert_eq!(answer["params"], json!([named]));
+    }
+    let jobs = paper.jobs();
+    assert_eq!(jobs.len(), 4);
+    for job in &jobs {
+        let id = job["job_id"].as_str().unwrap();
+        let seconds = id.strip_prefix("F-1-r").unwrap();
+        assert!(seconds.parse::<u64>().unwrap() > 1_700_000_000, "{id}");
+        assert_eq!(job["items"].as_array().unwrap().len(), 6);
+    }
+
+    for (named, code) in [
+        ("", "NO_RECEIPT_NUMBER"),
+        ("чек 5", "NO_RECEIPT_NUMBER"),
+        ("F-1&last=1", "NO_RECEIPT_NUMBER"),
+        (
+            "<Check Number=\"F-1\" FN=\"4000000001\"/>",
+            "NO_RECEIPT_NUMBER",
+        ),
+        ("<Check/>", "NO_RECEIPT_NUMBER"),
+        ("<Check", "NO_RECEIPT_NUMBER"),
+        ("F-9", "DOCUMENT_NOT_FOUND"),
+    ] {
+        let refused = service.call(16, json!([named]));
+        assert_eq!(refused["ret"], false, "{named}");
+        let text = refused["error"]["text"].as_str().unwrap();
+        assert!(text.contains(code), "{named}: {text}");
+    }
+    assert_eq!(paper.jobs().len(), 4);
+    // Nothing was issued by any of it.
+    assert!(gateway.posted().is_empty());
+
+    paper.says(json!({"schema_version": 1, "outcome": "refused", "reason_code": "queue_full"}));
+    let refused = service.call(16, json!(["F-1"]));
+    assert_eq!(refused["ret"], false);
+    assert_eq!(refused["error"]["text"], "Чек не надруковано (queue_full)");
+    assert_eq!(service.state()["not_printed"][0]["code"], "queue_full");
 }
 
 // ── what is written, and who may ask ────────────────────────────────────────

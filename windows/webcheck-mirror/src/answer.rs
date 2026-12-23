@@ -325,6 +325,55 @@ fn sets_a_secret(params: &[Value]) -> bool {
     })
 }
 
+/// Does the call want its document on paper, where paper is printed at all? Every one but the
+/// shift's opening, and a receipt 1C calls electronic.
+pub fn wants_paper(method: u32, params: &[Value]) -> bool {
+    match method {
+        number::PROCESS_CHECK => !match params.get(1) {
+            Some(Value::Bool(electronic)) => *electronic,
+            Some(value) => text_of(value).is_some_and(|text| {
+                matches!(
+                    text.trim().to_lowercase().as_str(),
+                    "true" | "1" | "истина" | "істина"
+                )
+            }),
+            None => false,
+        },
+        number::CLOSE_SHIFT | number::CASH_IN_OUT | number::PRINT_X_REPORT => true,
+        _ => false,
+    }
+}
+
+/// The fiscal number `PrintByCheckFn` names: its parameter is that number, or an XML with
+/// exactly one attribute or text that could be one. What a real 1C sends here is not known;
+/// anything less certain is nobody's receipt.
+pub fn receipt_number(params: &[Value]) -> Option<String> {
+    let is_number = |text: &str| {
+        (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+/=".contains(&b))
+    };
+    let given = text_at(params, 0)?;
+    let given = given.trim();
+    if !given.contains('<') {
+        return is_number(given).then(|| given.to_owned());
+    }
+    let cleaned = clean_xml(given);
+    let doc = roxmltree::Document::parse(&cleaned).ok()?;
+    let mut found: Vec<&str> = doc
+        .descendants()
+        .flat_map(|node| {
+            let text = node.is_text().then(|| node.text()).flatten();
+            node.attributes().map(|a| a.value()).chain(text)
+        })
+        .map(str::trim)
+        .filter(|text| is_number(text))
+        .collect();
+    let one = found.pop()?;
+    found.is_empty().then(|| one.to_owned())
+}
+
 /// `ProcessCheck`'s parameter 2 as the document the translation reads, and its verb.
 fn receipt_document(
     xml: &str,
@@ -427,6 +476,9 @@ fn signed_amount(value: Option<&Value>) -> Result<(&'static str, String), Fault>
 /// A document the gateway issued, or the X report it gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
+    /// The gateway's own id of it; the X report has none.
+    #[serde(default)]
+    pub document_id: String,
     /// Empty when the gateway gave none.
     #[serde(default)]
     pub fiscal_id: String,
@@ -447,6 +499,7 @@ impl Document {
             .as_str()
             .and_then(|xml| parse_z(xml, Unit::Kopecks).ok());
         Self {
+            document_id: text(&body["document_id"]).unwrap_or_default(),
             fiscal_id: text(&body["fiscal_id"])
                 .or_else(|| text(&body["print"]["fiscal_id"]))
                 .unwrap_or_default(),
@@ -613,13 +666,14 @@ pub fn reply(method: u32, params: &[Value], session: &SessionView, seen: &Seen) 
             params,
             Fault::new(error::NO_SUCH_ACTION, "Такої дії немає"),
         ),
-        number::PRINT_BY_CHECK_FN => Reply::failed(
-            params,
-            Fault::new(
-                error::OTHER,
-                "Друк копії чека ще недоступний (COPY_NOT_AVAILABLE)",
+        number::PRINT_BY_CHECK_FN => match &seen.answer {
+            GatewayAnswer::Issued(_) => done(Vec::new()),
+            GatewayAnswer::Refused(fault) => Reply::failed(params, fault.clone()),
+            GatewayAnswer::None => Reply::failed(
+                params,
+                Fault::new(error::OTHER, "Друк не увімкнено (PRINTING_OFF)"),
             ),
-        ),
+        },
 
         // Reads: the gateway's status is the answer.
         number::OPEN if seen.status.is_some() => done(vec![(0, register)]),

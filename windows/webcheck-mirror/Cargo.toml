@@ -7,10 +7,14 @@ publish = false
 
 # A standalone package, deliberately NOT a member of the gateway workspace under rust/: it is a
 # test rig that only speaks the gateway's public HTTP ingress, and must not join its crate
-# graph, its merge gate or its inventories.
+# graph, its merge gate or its inventories. (It takes one crate from there, the print service's
+# contract; nothing there takes this one.)
 [workspace]
 
 [dependencies]
+# What `answer` sends to the print service: that service's own types (serde and nothing else),
+# so the two cannot drift apart. The one crate of rust/ this package takes.
+print-contract = { path = "../../rust/print-contract" }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

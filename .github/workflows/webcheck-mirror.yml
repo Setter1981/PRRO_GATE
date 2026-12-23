@@ -8,10 +8,13 @@ on:
     branches: [main]
     paths:
       - "windows/webcheck-mirror/**"
+      # The print service's contract, the one crate of rust/ the mirror takes.
+      - "rust/print-contract/**"
       - ".github/workflows/webcheck-mirror.yml"
   pull_request:
     paths:
       - "windows/webcheck-mirror/**"
+      - "rust/print-contract/**"
       - ".github/workflows/webcheck-mirror.yml"
 
 permissions:

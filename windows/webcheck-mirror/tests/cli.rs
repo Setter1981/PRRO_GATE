@@ -321,6 +321,21 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
         &[&whole[..], &["--answer-wait", "181"]].concat(),
         "--answer-wait 181:",
     );
+    for (option, wrong) in [
+        ("--print-url", "http://192.168.0.7:9120"),
+        ("--print-url", "http://localhost:9120"),
+        ("--print-url-by-session", "0"),
+        ("--print-url-by-session", "65536"),
+        ("--print-timeout-ms", "0"),
+        ("--print-timeout-ms", "10001"),
+        ("--printer-map", "4000000001="),
+        // 1C's register is the left one of --fn-map; this is the gateway's.
+        ("--printer-map", "4000000002=front"),
+    ] {
+        let args = [&whole[..], &[option, wrong]].concat();
+        let named = wrong.strip_suffix("=front").unwrap_or(wrong);
+        refused(&args, &format!("{option} {named}:"));
+    }
     refused(&[&whole[..], &["folder"]].concat(), "answer needs no spool");
     refused(&whole[..7], "answer needs at least one --fn-map");
     refused(&whole[..5], "answer needs --journal-dir DIR");
@@ -330,13 +345,33 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
     let mut child = Command::new(BIN)
-        .args([&whole[..], &["--listen", "127.0.0.1:0"]].concat())
+        .args(
+            [
+                &whole[..],
+                &[
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--print-url",
+                    "http://127.0.0.1:9120",
+                ],
+                &[
+                    "--print-url-by-session",
+                    "9200",
+                    "--print-timeout-ms",
+                    "10000",
+                ],
+                &["--printer-map", "4000000001=front"],
+            ]
+            .concat(),
+        )
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let mut first = String::new();
+    let (mut first, mut second) = (String::new(), String::new());
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     std::io::BufRead::read_line(&mut out, &mut first).unwrap();
+    std::io::BufRead::read_line(&mut out, &mut second).unwrap();
+    assert_eq!(second.trim(), "PRINTING 4000000001=front");
     let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
     let state = ureq::get(&format!("{base}/v1/addin/state"))
         .call()

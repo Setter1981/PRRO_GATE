@@ -40,6 +40,7 @@ fn with_status(shift_state: &str) -> Seen {
 fn issued(shift_state: &str) -> Seen {
     Seen {
         answer: GatewayAnswer::Issued(Document {
+            document_id: "0a1b".to_owned(),
             fiscal_id: "F-1".to_owned(),
             check_link: "https://example.test/c?id=F-1".to_owned(),
             receipts: 5,
@@ -136,7 +137,7 @@ fn settings_and_descriptions_need_no_gateway() {
         (no_action.code, no_action.text.as_str()),
         (23, "Такої дії немає")
     );
-    assert!(refusal(16, &nothing).text.contains("ще недоступний"));
+    assert!(refusal(16, &nothing).text.contains("PRINTING_OFF"));
     assert!(reply(19, &[], &session(), &nothing).error.is_some());
 }
 

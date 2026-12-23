@@ -15,6 +15,7 @@ use prro_webcheck_mirror::answer_service;
 use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
 use prro_webcheck_mirror::build_info;
 use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
+use prro_webcheck_mirror::printing;
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{
     pass_line, spool_files, Counts, FollowOptions, HttpGateway, Retry, Runner, Settings,
@@ -34,7 +35,8 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
        prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
        prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
        prro-webcheck-mirror answer --gateway URL --state FILE --journal-dir DIR --fn-map FN=FN
-                            [--listen 127.0.0.1:PORT] [--answer-wait N] [options]
+                            [--listen 127.0.0.1:PORT] [--answer-wait N]
+                            [--print-url URL --printer-map FN=NAME] [options]
        prro-webcheck-mirror --version
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
@@ -105,6 +107,17 @@ options:
                         tee's format)
   --answer-wait N       answer only: how many seconds a document still in progress is asked about
                         before 1C is told its outcome is not known (default 120, at most 180)
+  --print-url URL       answer only: hand issued receipts, Z and X reports and cash receipts to
+                        the print service at URL (http://127.0.0.1:9120; this PC only). Without it
+                        nothing is printed
+  --printer-map FN=NAME answer only: 1C's register -> its printer's name at the print service
+                        (repeatable; a register without one is not printed)
+  --print-url-by-session PORT
+                        answer only: a terminal server where every Windows session runs its own
+                        print service: session N's listens on 127.0.0.1:PORT+N. A call without a
+                        known session goes to --print-url
+  --print-timeout-ms N  answer only: how long the print service may take (default 3000, at most
+                        10000). What becomes of the paper never changes the answer to 1C
 ";
 
 fn main() -> ExitCode {
@@ -145,6 +158,8 @@ struct Options {
     journal_dir: Option<PathBuf>,
     /// `answer --answer-wait`, in seconds.
     answer_wait: Option<u64>,
+    /// `answer`'s `--print-…` and `--printer-map`.
+    printing: printing::Settings,
     paths: Vec<String>,
 }
 
@@ -172,9 +187,19 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
             "--last" => options.last = true,
             "--no-reconcile" => options.no_reconcile = true,
-            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
-            | "--heartbeat-detail" | "--server-entrance" | "--listen" | "--journal-dir"
-            | "--answer-wait" => {
+            "--gateway"
+            | "--state"
+            | "--journal"
+            | "--heartbeat-dir"
+            | "--date"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--listen"
+            | "--journal-dir"
+            | "--answer-wait"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -189,6 +214,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
                                 format!(
                                     "--answer-wait {value}: expected 1..{} seconds",
                                     answer_service::MAX_WAIT_SECS
+                                )
+                            })?);
+                    }
+                    "--print-url" => options.printing.url = Some(printing::loopback_url(value)?),
+                    "--print-url-by-session" => {
+                        let port = value.parse::<u16>().ok().filter(|port| *port > 0);
+                        options.printing.session_base_port = Some(port.ok_or_else(|| {
+                            format!("--print-url-by-session {value}: expected a port number")
+                        })?);
+                    }
+                    "--print-timeout-ms" => {
+                        let within = 1..=printing::MAX_TIMEOUT_MS;
+                        let millis = value.parse::<u64>().ok().filter(|ms| within.contains(ms));
+                        options.printing.timeout =
+                            Duration::from_millis(millis.ok_or_else(|| {
+                                format!(
+                                    "--print-timeout-ms {value}: expected 1..{} milliseconds",
+                                    printing::MAX_TIMEOUT_MS
                                 )
                             })?);
                     }
@@ -210,7 +253,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
-            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form" => {
+            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form"
+            | "--printer-map" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -228,6 +272,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options
                             .config
                             .cashier_map
+                            .insert(left.to_owned(), right.to_owned());
+                    }
+                    "--printer-map" => {
+                        if left.is_empty() || right.is_empty() {
+                            return Err(format!("--printer-map {value}: expected FN=PRINTER"));
+                        }
+                        options
+                            .printing
+                            .printer_by_register
                             .insert(left.to_owned(), right.to_owned());
                     }
                     "--gateway-map" => {
@@ -319,6 +372,15 @@ fn answer_command(options: &Options, out: &mut dyn Write) -> Result<(), String> 
     if !options.paths.is_empty() {
         return Err(missing("no spool: it answers 1C itself"));
     }
+    let printers = &options.printing.printer_by_register;
+    if let Some(unknown) = printers
+        .keys()
+        .find(|register| !options.config.fn_map.contains_key(*register))
+    {
+        return Err(format!(
+            "--printer-map {unknown}: no --fn-map names this register (it is 1C's number, the left one)"
+        ));
+    }
     let mut timing = answer_service::Timing::default();
     if let Some(seconds) = options.answer_wait {
         timing.wait = Duration::from_secs(seconds);
@@ -332,9 +394,18 @@ fn answer_command(options: &Options, out: &mut dyn Write) -> Result<(), String> 
         state,
         journal_dir,
         timing,
+        printing: options.printing.clone(),
     })?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     writeln!(out, "ANSWERING on http://{address}").map_err(|e| e.to_string())?;
+    let prints = options.printing.url.is_some() || options.printing.session_base_port.is_some();
+    let paper = if prints && !printers.is_empty() {
+        let named: Vec<String> = printers.iter().map(|(r, p)| format!("{r}={p}")).collect();
+        format!("PRINTING {}", named.join(" "))
+    } else {
+        "PRINTING nothing (it takes --print-url and --printer-map)".to_owned()
+    };
+    writeln!(out, "{paper}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     answer_service::serve(&std::sync::Arc::new(engine), &listener);
     Ok(())
@@ -703,9 +774,21 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
                 }
             }
             // `parse`'s other options that take a value: the value as it is.
-            "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form"
-            | "--listen" | "--answer-wait" => {
+            "--gateway"
+            | "--date"
+            | "--fn-map"
+            | "--pay-map"
+            | "--cashier-map"
+            | "--gateway-map"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--advance-form"
+            | "--listen"
+            | "--answer-wait"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms"
+            | "--printer-map" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
