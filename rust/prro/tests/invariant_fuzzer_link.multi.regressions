@@ -11,3 +11,4 @@ cc 25ecf1430f41a4a714d204877367425ddbef53abb5b00abd4e48a5c1253cd26a # shrinks to
 cc dbf0646d7b89950d0ba4e216a3b497a0f945f28c6f0fcca1ca0a833454b6cc1a # night run 2026-12-22 on d870eb93, run 3: a shift open refused with the link down, asked again, 202
 cc 1eca948bd0cb9917a4977189a268ba285dc25c9a27cc6fb4df7e0ccad6d23c5f # night run 2026-12-22 on d870eb93, run 4: the same
 cc 7cc9bc6670c0107313e9e3c42f88696079f470a9303caca61d819e37bcbf7bf5 # REST-1: deliver the rest over a receipt the server holds
+cc 77e11bb984ff9baab9f98a5971211f9e9c776372867fc62fc039c74b33eeb4d8 # 2400 cases on 34f41565
