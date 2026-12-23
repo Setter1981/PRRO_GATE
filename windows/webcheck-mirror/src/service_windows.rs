@@ -25,7 +25,7 @@ use windows_service::service_control_handler::{
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::service::StopSignal;
+use crate::service::{Registration, StopSignal};
 
 // Windows error codes the operator can do something about.
 const ERROR_ACCESS_DENIED: i32 = 5;
@@ -33,8 +33,9 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 const ERROR_SERVICE_EXISTS: i32 = 1073;
 
-/// What the service manager is told a stop may take: the call in progress is finished first —
-/// normally well under a second; for a gateway that does not answer, its retries (about 10 s).
+/// What the service manager is told a stop of the mirror may take: the call in progress is
+/// finished first — normally well under a second; for a gateway that does not answer, its
+/// retries (about 10 s).
 pub const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
 
 fn translate(name: &str, error: windows_service::Error) -> String {
@@ -50,8 +51,8 @@ fn translate(name: &str, error: windows_service::Error) -> String {
         Some(ERROR_SERVICE_EXISTS) => format!("service {name:?} is already installed"),
         Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) => {
             "`service run` is started by the Windows service manager, not by hand - use \
-             `prro-webcheck-mirror run --follow` in a console, or `service install` and start \
-             the service"
+             `prro-webcheck-mirror run --follow` (or `answer`) in a console, or `service \
+             install` and start the service"
                 .to_owned()
         }
         _ => format!("Windows service manager: {error}"),
@@ -62,14 +63,16 @@ fn translate(name: &str, error: windows_service::Error) -> String {
 /// started again by the service manager after a crash (one minute after the first two, five
 /// minutes after any further one within a day) — the gateway's settings. A service that
 /// STOPPED by itself with an error (its arguments refused) stays stopped: starting it again
-/// would not help, and somebody has to look at its log.
+/// would not help, and somebody has to look at its log. With `again_after_an_error` it is
+/// started again then too: `answer` is what a till sells through, and what stopped it may have
+/// passed (its address taken by another program, a disk that was away).
 ///
 /// The service is registered, not started.
 pub fn install(
     name: &str,
     exe: &Path,
     arguments: Vec<OsString>,
-    description: &str,
+    registration: &Registration,
 ) -> Result<(), String> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -78,7 +81,7 @@ pub fn install(
     .map_err(|e| translate(name, e))?;
     let info = ServiceInfo {
         name: OsString::from(name),
-        display_name: OsString::from(format!("PRRO WebCheck mirror ({name})")),
+        display_name: OsString::from(&registration.display_name),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
@@ -95,7 +98,7 @@ pub fn install(
         )
         .map_err(|e| translate(name, e))?;
     service
-        .set_description(description)
+        .set_description(&registration.description)
         .map_err(|e| translate(name, e))?;
     let again = |delay_seconds| ServiceAction {
         action_type: ServiceActionType::Restart,
@@ -109,6 +112,16 @@ pub fn install(
             actions: Some(vec![again(60), again(60), again(300)]),
         })
         .map_err(|e| translate(name, e))?;
+    if registration.again_after_an_error {
+        service
+            .set_failure_actions_on_non_crash_failures(true)
+            .map_err(|e| translate(name, e))?;
+    }
+    if let Some(within) = registration.shutdown_within {
+        service
+            .set_preshutdown_timeout(within)
+            .map_err(|e| translate(name, e))?;
+    }
     Ok(())
 }
 
@@ -153,6 +166,7 @@ type Body = Box<dyn FnOnce(StopSignal) -> u32 + Send>;
 
 struct Pending {
     name: String,
+    stop_wait_hint: Duration,
     body: Body,
 }
 
@@ -162,12 +176,15 @@ define_windows_service!(ffi_service_main, service_main);
 
 /// Hand this process to the service manager and run `body` as the service `name`. Returns when
 /// the service has stopped. From a console it fails at once: no service manager is waiting.
+/// `stop_wait_hint`: how long the service manager is told a stop may take.
 pub fn run(
     name: &str,
+    stop_wait_hint: Duration,
     body: impl FnOnce(StopSignal) -> u32 + Send + 'static,
 ) -> Result<(), String> {
     *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(Pending {
         name: name.to_owned(),
+        stop_wait_hint,
         body: Box::new(body),
     });
     service_dispatcher::start(name, ffi_service_main).map_err(|e| translate(name, e))
@@ -202,13 +219,14 @@ fn service_main(_arguments: Vec<OsString>) {
     };
     let stop = StopSignal::new();
     let handler_stop = stop.clone();
+    let stop_wait_hint = pending.stop_wait_hint;
     let handle_cell: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
     let handler_cell = Arc::clone(&handle_cell);
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
             if let Some(handle) = handler_cell.get() {
                 let _ =
-                    handle.set_service_status(status(ServiceState::StopPending, 0, STOP_WAIT_HINT));
+                    handle.set_service_status(status(ServiceState::StopPending, 0, stop_wait_hint));
             }
             handler_stop.request();
             ServiceControlHandlerResult::NoError
