@@ -22,7 +22,7 @@ use sqlx::SqlitePool;
 const Z: &str = "Z_REPORT";
 const BEHIND: &str = "SENT_PROBE_LAST_CHK_BEHIND";
 const GUARD_BEHIND: &str = "TIP_GUARD_DEFERRED_ANSWER_BEHIND";
-const MISMATCH: &str ="BOOT_SENT_LAST_CHK_MISMATCH_RM";
+const MISMATCH: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
 const TICKS: usize = 7;
 
 /// Who asks about the document.
