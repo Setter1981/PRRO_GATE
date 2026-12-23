@@ -133,6 +133,53 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
     }
 }
 
+/// PRRO_GATE-dhll, the smallest case: a sale whose own confirmation is told the document before it.
+fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops: vec![
+            Op::ReadFault {
+                reg: 0,
+                kind: FaultKind::Lag(1),
+                calls: 1,
+            },
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+        ],
+    }
+}
+
+/// Red until PRRO_GATE-dhll is fixed: the tax service took the sale, the cashier is refused (500
+/// `REPLAY_LEDGER_DRIFT`, the key closed) and rings it again. P12 without its masks.
+#[test]
+#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told an older document of the \
+            register refuses a sale the tax service took"]
+fn dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind() {
+    reads::run_case_masked(&a_sale_confirmed_with_the_document_before_it(), false, false);
+}
+
+/// The same case as the lanes judge it: P12 sees it, and it is that known case and no other. (It
+/// keeps P12 honest while the test above is ignored; it goes with the fix.)
+#[test]
+fn p12_sees_the_sale_refused_over_a_confirmation_that_is_behind() {
+    let case = a_sale_confirmed_with_the_document_before_it();
+    let hits = reads::run_case_masked(&case, false, true);
+    let [hit] = hits.as_slice() else {
+        panic!("one request is refused though its document is taken: {hits:#?}");
+    };
+    let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
+        .filter(|k| (k.condition)(hit))
+        .map(|k| k.id)
+        .collect();
+    assert_eq!(known, ["PRRO_GATE-dhll"], "{}", hit.text());
+    assert_eq!(hit.given.len(), 2, "the answer and the final replay");
+    assert_eq!(hit.given[1].status, Some(422), "{}", hit.text());
+    assert_eq!(hit.given[1].code, "INBOX_REJECTED");
+}
+
 /// READ-14, red until it is fixed (`harness_reads_and_link`; made smaller by hand). An offline
 /// session's BEGIN was taken by the tax service and its confirmation lost; the start is told of the
 /// check before it (READ-3), and the BEGIN goes to manual reconciliation. The tax service holds the

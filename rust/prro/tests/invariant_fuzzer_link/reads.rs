@@ -343,6 +343,16 @@ pub fn reads_and_link() -> impl Strategy<Value = ReadsCase> {
 
 /// Run one case on a fresh gateway.
 pub fn run_case(case: &ReadsCase, link_too: bool) {
+    run_case_masked(case, link_too, true);
+}
+
+/// `p12_masked`: false — P12 is judged without its masks (the directed tests'). Gives P12's
+/// violations, the masked ones too.
+pub fn run_case_masked(
+    case: &ReadsCase,
+    link_too: bool,
+    p12_masked: bool,
+) -> Vec<lane::terminal::Hit> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -350,8 +360,10 @@ pub fn run_case(case: &ReadsCase, link_too: bool) {
     rt.block_on(async {
         let reads = Reads::new(case.bare, link_too);
         let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
+        run.p12_unmasked = !p12_masked;
         run.run().await;
-    });
+        run.p12_hits().await
+    })
 }
 
 // ─── the findings ─────────────────────────────────────────────────────────────────
@@ -595,6 +607,11 @@ impl Reads {
         if !self.taints.iter().any(|t| t.reg == reg && t.mark == mark) {
             self.taints.push(Taint { reg, finding, mark });
         }
+    }
+
+    /// The distorted questions of the last request (P12's record).
+    pub fn last_events(&self) -> &[ReadEvent] {
+        &self.last
     }
 
     fn mode_taint(&self, reg: usize) -> Option<&Taint> {
@@ -1428,6 +1445,7 @@ static RUN: Mutex<Option<Stats>> = Mutex::new(None);
 /// Print the run's numbers and R4's table; give what makes the run red at its end: a fault that
 /// was used and changed nothing (the lane's own defect), a finding under an ordinary fault.
 pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
+    lane::terminal::print_p12();
     let guard = RUN.lock().unwrap();
     let empty = Stats::default();
     let s = guard.as_ref().unwrap_or(&empty);

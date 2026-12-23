@@ -45,7 +45,9 @@
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
 //! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
-//!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`].
+//!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
+//! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
+//!   "read answers" lanes' too: [`terminal`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -88,6 +90,8 @@ use super::reads::Reads;
 pub mod codes;
 #[path = "person.rs"]
 pub mod person;
+#[path = "terminal.rs"]
+pub mod terminal;
 
 use codes::Codes;
 use person::{Person, Press};
@@ -688,6 +692,7 @@ pub const REACH: &[&str] = &[
 /// `fuzz_cases`; the committed regression seeds run besides them. Gives the reach counters at zero,
 /// each marked in its line; whether they fail the run is the harness's (`reach_is_demanded`).
 pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str> {
+    terminal::print_p12();
     let guard = STATS.lock().unwrap();
     let ran = guard.as_ref().map_or(0, |s| s.cases);
     eprintln!(
@@ -810,6 +815,10 @@ pub struct Case {
     codes: Codes,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
+    /// Every answer given, for P12 ([`terminal`]).
+    given: Vec<terminal::Given>,
+    /// P12 judged without its masks (the directed tests').
+    pub p12_unmasked: bool,
 }
 
 impl Case {
@@ -861,6 +870,8 @@ impl Case {
             person: Person::default(),
             codes: Codes::default(),
             asked: "",
+            given: Vec::new(),
+            p12_unmasked: false,
         };
         let elsewhere: BTreeSet<usize> = ops
             .iter()
@@ -988,7 +999,7 @@ impl Case {
         self.seq += 1;
         let idem = format!("r{reg}-{}", self.seq);
         let body = self.lane.body(reg, command, &idem, payload);
-        let ans = self.send(reg, command, &body).await;
+        let ans = self.send(reg, command, &idem, &body).await;
         self.died_before_its_document(&idem);
         self.w.takes += 1;
         self.w.reqs.push(Req {
@@ -1007,7 +1018,7 @@ impl Case {
 
     /// Send `body` and classify the answer (a refusal by a cash floor or a payment guard is the
     /// lane's own bug).
-    async fn send(&mut self, reg: usize, command: &'static str, body: &str) -> Ans {
+    async fn send(&mut self, reg: usize, command: &'static str, idem: &str, body: &str) -> Ans {
         let phase: &'static str = match command {
             "SHIFT_OPEN" => "pos:SHIFT_OPEN",
             "Z_REPORT" => "pos:Z_REPORT",
@@ -1016,11 +1027,15 @@ impl Case {
         self.asked = command;
         self.lane.link.set_phase(phase);
         let before = self.lane.link.events_so_far();
+        let taken_before = self.taken_by_the_server(reg).len();
+        let asked_with = format!("{:?}", self.lane.link.state());
         let answer = self.lane.submit(reg, body).await;
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
         self.reads_judge(Some((reg, answer.as_ref()))).await;
+        self.p12_write_down(reg, idem, answer.as_ref(), taken_before, asked_with)
+            .await;
         if let Some(a) = &answer {
             // The cash floor reads the OPEN shift's drawer: with no shift open (as the witness
             // knows it) it reads 0, and its refusal is the closed shift's, not the lane's bug.
@@ -1108,6 +1123,7 @@ impl Case {
         self.steps().await;
         self.p5_comes_back().await;
         self.final_replays().await;
+        self.p12_no_terminal_refusal_for_a_taken_document().await;
         self.p2_final().await;
         self.record_stats();
         self.reads_record().await;
@@ -1321,8 +1337,8 @@ impl Case {
             let r = &self.w.reqs[idx];
             (r.reg, r.command, r.body.clone(), r.reissued)
         };
-        let ans = self.send(reg, command, &body).await;
         let idem = self.w.reqs[idx].idem.clone();
+        let ans = self.send(reg, command, &idem, &body).await;
         self.p3_a_dead_request_is_refused_by_name(&idem, &ans);
         self.died_before_its_document(&idem);
         if reissued {
