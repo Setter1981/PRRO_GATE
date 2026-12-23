@@ -468,8 +468,7 @@ pub const REMEDIES: &[Remedy] = &[
         name: "remedy: sent offline by the person",
         when: When::AtTheStart,
         press: &[Press::GoOnline],
-        told: "the maintenance page over an OFFLINE register: «Повернутися онлайн»; the go-offline \
-               answer and `prro admin go-online`",
+        told: "the maintenance page: «Повернутися онлайн»; `prro admin go-online`",
     },
     Remedy {
         cause: Cause::DocumentHeld,
@@ -600,7 +599,10 @@ pub const PERSON_NOT_DEMANDED: &[(&str, &str)] = &[
         "resume-delivery: done",
         "a drain stopped by a REFUSAL, ruled, its post-step lost: the server refuses nothing here",
     ),
-    ("remedy: a document held", "only after B rounds of the link up"),
+    (
+        "remedy: a document held",
+        "only after B rounds of the link up",
+    ),
     ("remedy: STOP_MODE with nothing held", "as reset-stop-mode"),
     ("remedy: BLOCKED by the tip guard", "as recheck-tip"),
     (
@@ -779,12 +781,13 @@ impl Case {
         let fn_id = self.lane.registers[reg].fn_id.as_str();
         let mode = gateway::node_mode(self.lane.db(), fn_id).await;
         let hold = active_hold(self.lane.db(), fn_id).await;
-        let closed: bool =
-            sqlx::query_scalar("SELECT shift_state = 'CLOSED' FROM node_state WHERE fiscal_number = ?")
-                .bind(fn_id)
-                .fetch_one(self.lane.db())
-                .await
-                .unwrap();
+        let closed: bool = sqlx::query_scalar(
+            "SELECT shift_state = 'CLOSED' FROM node_state WHERE fiscal_number = ?",
+        )
+        .bind(fn_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
         let mut out = Vec::new();
         match (&hold, mode.as_str()) {
             (Some(_), _) => out.extend([
@@ -894,9 +897,7 @@ impl Case {
                 };
                 match (truthful, number) {
                     (true, Some(id)) => ruling_of(fiscal_number, &hold, Ruling::Accepted, id, true),
-                    (true, None) => {
-                        ruling_of(fiscal_number, &hold, refuse, String::new(), true)
-                    }
+                    (true, None) => ruling_of(fiscal_number, &hold, refuse, String::new(), true),
                     (false, Some(_)) => {
                         ruling_of(fiscal_number, &hold, refuse, String::new(), false)
                     }
@@ -1138,8 +1139,7 @@ impl Case {
         before: &Fingerprint,
         after: &Fingerprint,
     ) {
-        let read_only =
-            action.name == "check-before-deregistration" || said == Said::NothingHeld;
+        let read_only = action.name == "check-before-deregistration" || said == Said::NothingHeld;
         let unchanged = matches!(
             said,
             Said::Refused | Said::NothingToAdopt | Said::HoldKept | Said::NothingHeld
