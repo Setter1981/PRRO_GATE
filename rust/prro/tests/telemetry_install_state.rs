@@ -98,9 +98,11 @@ async fn stand(offline: &str) -> Stand {
         .await
         .unwrap();
     }
-    for (operator_id, fiscal_number) in
-        [("FIRST_A", PLAIN), ("SECOND_A", PLAIN), ("LOCKED_C", NO_KEY)]
-    {
+    for (operator_id, fiscal_number) in [
+        ("FIRST_A", PLAIN),
+        ("SECOND_A", PLAIN),
+        ("LOCKED_C", NO_KEY),
+    ] {
         operators::insert(
             &secure,
             &NewOperator {

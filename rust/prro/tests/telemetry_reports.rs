@@ -464,19 +464,13 @@ async fn the_page_names_every_setting_and_every_word_on_the_updates_a_report_sen
         last_install: Some(c::UpdateInstall::default()),
     };
     let named = HashMap::from([
-        (
-            "excise_allowed",
-            "чи дозволено продаж підакцизних товарів",
-        ),
+        ("excise_allowed", "чи дозволено продаж підакцизних товарів"),
         ("excise_whole_units_only", "чи продаж лише цілими пляшками"),
         (
             "cash_between_shifts",
             "чи переходить готівка до наступної зміни",
         ),
-        (
-            "offline_limits_lifted",
-            "чи знято обмеження часу офлайн",
-        ),
+        ("offline_limits_lifted", "чи знято обмеження часу офлайн"),
         ("auto_code_request", "чи шлюз сам запитує офлайн-коди"),
         ("enabled", "оновлення шлюзу — чи увімкнені"),
         ("channel", "з якого каналу"),
