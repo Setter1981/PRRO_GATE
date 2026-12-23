@@ -1,11 +1,12 @@
 //! The Windows print queue as the service sees it — compiled and tested on every platform.
 //!
 //! `windows_raw` hands the service's ready ESC/POS bytes to a Windows printer's print queue as
-//! they are (data type `RAW`), the printer named by its Windows name. The Windows calls
+//! they are (data type `RAW`), the printer named by its Windows name — or `@default`: the default
+//! printer Windows names at that very job ([`Chosen`]). The Windows calls
 //! themselves are in `winspool.rs` (Windows only, the service's only `unsafe` code); this module
 //! is everything else:
 //!
-//! * [`Spooler`] — the seam: the four things the service asks of a print system. On Windows it
+//! * [`Spooler`] — the seam: the five things the service asks of a print system. On Windows it
 //!   is the print spooler (`winspool::WinSpool`); tests give a fake.
 //! * the pure mappings — a printer's status flags → ready or not ([`printer_problems`]); what
 //!   the queue shows of a handed-over job → the answer of a `wait` request ([`Follow`]); the
@@ -26,12 +27,13 @@
 //! finished (never cut short, never deleted), so it may still print later.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use print_contract::{reason, Outcome, SystemPrinter};
 
-use crate::device::{Device, DeviceError, DeviceFuture, Handover};
+use crate::config::DEFAULT_PRINTER;
+use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
 
 /// The most reads (looks, job follow-ups, the system printer list) in flight at once for one
 /// printer (for the list: for the service), blocked ones included.
@@ -202,6 +204,10 @@ pub trait Spooler: Send + Sync + 'static {
 
     /// The printers the system knows.
     fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError>;
+
+    /// The default printer, now, of the account this program runs under; `Ok(None)` when it has
+    /// none.
+    fn default_printer(&self) -> Result<Option<String>, SpoolError>;
 }
 
 /// The print system of this build: the Windows print spooler.
@@ -461,13 +467,71 @@ pub async fn system_printers(
     }
 }
 
-/// A printer of the Windows print system, by its Windows name (method `windows_raw`).
+/// Which Windows printer ONE call (a job, a look) is about: the name of the settings, or — for
+/// [`DEFAULT_PRINTER`] — the default printer Windows names while the call runs. Made anew for
+/// every call and dropped with it, so a changed default printer is seen by the very next job.
+#[derive(Debug, Clone)]
+pub(crate) struct Chosen {
+    /// The name in the settings.
+    entry: String,
+    /// What Windows said the default printer is, once this call has asked.
+    default: Arc<OnceLock<Option<String>>>,
+}
+
+impl Chosen {
+    pub(crate) fn new(entry: &str) -> Chosen {
+        Chosen {
+            entry: entry.to_string(),
+            default: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// The printer's Windows name. May ask Windows, so it blocks: called inside the blocking
+    /// call the job or the look is.
+    pub(crate) fn name(&self, spooler: &dyn Spooler) -> Result<String, DeviceError> {
+        if self.entry != DEFAULT_PRINTER {
+            return Ok(self.entry.clone());
+        }
+        let found = spooler.default_printer().map_err(|e| {
+            DeviceError::new(
+                reason::DEVICE_CONNECT,
+                format!("Windows did not say which printer is the default one: {e}"),
+            )
+        })?;
+        let _ = self.default.set(found.clone());
+        found.ok_or_else(|| {
+            DeviceError::new(
+                reason::DEVICE_CONNECT,
+                "there is no default printer now for the Windows account this program runs under \
+                 (the settings say printer = \"@default\"): set one in Windows, or give the \
+                 printer's name in the settings",
+            )
+        })
+    }
+
+    /// The Windows printer `@default` was; `None` for a printer the settings name, and while
+    /// Windows has not said.
+    pub(crate) fn system_printer(&self) -> Option<String> {
+        self.default.get().cloned().flatten()
+    }
+
+    /// The printer's name for messages.
+    pub(crate) fn shown(&self) -> String {
+        self.system_printer().unwrap_or_else(|| self.entry.clone())
+    }
+}
+
+/// A printer of the Windows print system, by its Windows name or [`DEFAULT_PRINTER`] (method
+/// `windows_raw`).
 pub struct WindowsRaw {
     printer: String,
     spooler: Arc<dyn Spooler>,
     write_timeout: Duration,
     sending: Arc<InFlight>,
     reading: Arc<InFlight>,
+    /// What `@default` was at the last call Windows answered — only told in the printer's state,
+    /// never printed to.
+    last_default: Mutex<Option<String>>,
 }
 
 impl WindowsRaw {
@@ -482,6 +546,19 @@ impl WindowsRaw {
             write_timeout,
             sending: InFlight::new(1),
             reading: InFlight::new(READS_IN_FLIGHT),
+            last_default: Mutex::new(None),
+        }
+    }
+
+    /// The print system (`windows_driver` asks it for the default printer too).
+    pub(crate) fn spooler(&self) -> Arc<dyn Spooler> {
+        self.spooler.clone()
+    }
+
+    /// Keep what `chosen`'s call learned of the default printer, for the printer's state.
+    pub(crate) fn remember(&self, chosen: &Chosen) {
+        if let Some(found) = chosen.default.get() {
+            *self.last_default.lock().expect("the default printer") = found.clone();
         }
     }
 
@@ -497,25 +574,34 @@ impl WindowsRaw {
             ));
         };
         let abandoned = Arc::new(AtomicBool::new(false));
-        let (spooler, printer, document, data, gave_up) = (
+        let chosen = Chosen::new(&self.printer);
+        let (spooler, which, document, data, gave_up) = (
             self.spooler.clone(),
-            self.printer.clone(),
+            chosen.clone(),
             job_id.to_string(),
             bytes.to_vec(),
             abandoned.clone(),
         );
-        let call = move || {
-            spooler.print_raw(&printer, &document, &data, &|| {
+        let call = move || -> Result<_, DeviceError> {
+            let printer = which.name(&*spooler)?;
+            Ok(spooler.print_raw(&printer, &document, &data, &|| {
                 !gave_up.load(Ordering::SeqCst)
-            })
+            }))
         };
-        match off_runtime(token, self.write_timeout, call).await {
-            Ok(Ok(queue_job)) => Ok(Handover::Queued(queue_job)),
-            Ok(Err(HandOverError::Failed {
+        let handed = off_runtime(token, self.write_timeout, call).await;
+        self.remember(&chosen);
+        let (printer, system_printer) = (chosen.shown(), chosen.system_printer());
+        let result = match handed {
+            Ok(Err(no_printer)) => Err(no_printer),
+            Ok(Ok(Ok(number))) => Ok(Handover::Queued(QueueJob {
+                number,
+                system_printer: system_printer.clone(),
+            })),
+            Ok(Ok(Err(HandOverError::Failed {
                 step,
                 error,
                 written,
-            })) => {
+            }))) => {
                 let part = if written > 0 || reason_for_step(step) == reason::DEVICE_WRITE {
                     format!(
                         "; {written} of {} bytes had gone into the queue, which may still print them",
@@ -526,15 +612,14 @@ impl WindowsRaw {
                 };
                 Err(DeviceError::new(
                     reason_for_step(step),
-                    format!("Windows printer {:?}: {error}{part}", self.printer),
+                    format!("Windows printer {printer:?}: {error}{part}"),
                 ))
             }
-            Ok(Err(HandOverError::Abandoned)) => Err(DeviceError::new(
+            Ok(Ok(Err(HandOverError::Abandoned))) => Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
                 format!(
-                    "the job was not started in the Windows queue of {:?}: the service had \
-                     stopped waiting",
-                    self.printer
+                    "the job was not started in the Windows queue of {printer:?}: the service had \
+                     stopped waiting"
                 ),
             )),
             Err(Stopped::TimedOut) => {
@@ -542,25 +627,24 @@ impl WindowsRaw {
                 Err(DeviceError::new(
                     reason::DEVICE_TIMEOUT,
                     format!(
-                        "the Windows queue of {:?} did not take the job within {} ms; if it had \
-                         begun taking it, it may still print it later (look at the Windows queue \
-                         before printing again)",
-                        self.printer,
+                        "the Windows queue of {printer:?} did not take the job within {} ms; if it \
+                         had begun taking it, it may still print it later (look at the Windows \
+                         queue before printing again)",
                         self.write_timeout.as_millis()
                     ),
                 ))
             }
             Err(Stopped::Panicked(e)) => Err(DeviceError::new(
                 reason::DEVICE_WRITE,
-                format!(
-                    "handing the job to the Windows queue of {:?} failed: {e}",
-                    self.printer
-                ),
+                format!("handing the job to the Windows queue of {printer:?} failed: {e}"),
             )),
-        }
+        };
+        result.map_err(|e| e.of(system_printer))
     }
 
-    async fn look_now(&self) -> Result<(), DeviceError> {
+    /// Look at the printer; which one it was, for a look that goes on with its driver
+    /// (`windows_driver`).
+    pub(crate) async fn look_now(&self) -> Result<Chosen, DeviceError> {
         let Some(token) = self.reading.enter() else {
             return Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
@@ -570,21 +654,26 @@ impl WindowsRaw {
                 ),
             ));
         };
-        let (s, name) = (self.spooler.clone(), self.printer.clone());
-        let view = match off_runtime(token, self.write_timeout, move || s.printer(&name)).await {
-            Ok(Ok(view)) => view,
-            Ok(Err(e)) => {
+        let chosen = Chosen::new(&self.printer);
+        let (s, which) = (self.spooler.clone(), chosen.clone());
+        let call = move || -> Result<_, DeviceError> { Ok(s.printer(&which.name(&*s)?)) };
+        let looked = off_runtime(token, self.write_timeout, call).await;
+        self.remember(&chosen);
+        let printer = chosen.shown();
+        let view = match looked {
+            Ok(Ok(Ok(view))) => view,
+            Ok(Err(no_printer)) => return Err(no_printer),
+            Ok(Ok(Err(e))) => {
                 return Err(DeviceError::new(
                     reason::DEVICE_CONNECT,
-                    format!("Windows printer {:?}: {e}", self.printer),
+                    format!("Windows printer {printer:?}: {e}"),
                 ))
             }
             Err(Stopped::TimedOut) => {
                 return Err(DeviceError::new(
                     reason::DEVICE_TIMEOUT,
                     format!(
-                        "the print system did not tell the state of {:?} within {} ms",
-                        self.printer,
+                        "the print system did not tell the state of {printer:?} within {} ms",
                         self.write_timeout.as_millis()
                     ),
                 ))
@@ -592,22 +681,18 @@ impl WindowsRaw {
             Err(Stopped::Panicked(e)) => {
                 return Err(DeviceError::new(
                     reason::DEVICE_CONNECT,
-                    format!(
-                        "looking at the Windows printer {:?} failed: {e}",
-                        self.printer
-                    ),
+                    format!("looking at the Windows printer {printer:?} failed: {e}"),
                 ))
             }
         };
         let problems = printer_problems(view.status, view.attributes);
         if problems.is_empty() {
-            Ok(())
+            Ok(chosen)
         } else {
             Err(DeviceError::new(
                 reason::DEVICE_CONNECT,
                 format!(
-                    "Windows printer {:?} is not ready: {} (status 0x{:08X}, attributes 0x{:08X})",
-                    self.printer,
+                    "Windows printer {printer:?} is not ready: {} (status 0x{:08X}, attributes 0x{:08X})",
                     problems.join(", "),
                     view.status,
                     view.attributes
@@ -616,14 +701,20 @@ impl WindowsRaw {
         }
     }
 
-    async fn read_job(&self, queue_job: u32, bound: Duration) -> JobLook {
+    /// A look at a handed-over job, in the queue of the printer it went to: a default printer
+    /// that has changed since is not asked about it.
+    async fn read_job(&self, job: &QueueJob, bound: Duration) -> JobLook {
         let Some(token) = self.reading.enter() else {
             return JobLook::NotRead(
                 "earlier reads of the queue have not been answered yet".into(),
             );
         };
-        let (s, name) = (self.spooler.clone(), self.printer.clone());
-        match off_runtime(token, bound, move || s.job(&name, queue_job)).await {
+        let name = job
+            .system_printer
+            .clone()
+            .unwrap_or_else(|| self.printer.clone());
+        let (s, number) = (self.spooler.clone(), job.number);
+        match off_runtime(token, bound, move || s.job(&name, number)).await {
             Ok(Ok(None)) => JobLook::Gone,
             Ok(Ok(Some(job))) => JobLook::There(job),
             Ok(Err(e)) => JobLook::NotRead(e.to_string()),
@@ -634,7 +725,7 @@ impl WindowsRaw {
         }
     }
 
-    async fn follow_job(&self, queue_job: u32, wait: Duration) -> (Outcome, Option<String>) {
+    async fn follow_job(&self, job: &QueueJob, wait: Duration) -> (Outcome, Option<String>) {
         let deadline = tokio::time::Instant::now() + wait;
         let mut follow = Follow::new();
         loop {
@@ -642,7 +733,7 @@ impl WindowsRaw {
             if left.is_zero() {
                 break;
             }
-            if let Some(answer) = follow.see(self.read_job(queue_job, left).await) {
+            if let Some(answer) = follow.see(self.read_job(job, left).await) {
                 return answer;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -665,14 +756,21 @@ impl Device for WindowsRaw {
     }
 
     fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
-        Box::pin(self.look_now())
+        Box::pin(async move { self.look_now().await.map(drop) })
     }
 
-    fn follow(
-        &self,
-        queue_job: u32,
+    fn follow<'a>(
+        &'a self,
+        job: &'a QueueJob,
         wait: Duration,
-    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
-        Box::pin(self.follow_job(queue_job, wait))
+    ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
+        Box::pin(self.follow_job(job, wait))
+    }
+
+    fn system_printer(&self) -> Option<String> {
+        self.last_default
+            .lock()
+            .expect("the default printer")
+            .clone()
     }
 }

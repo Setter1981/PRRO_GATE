@@ -6,6 +6,7 @@ live-dps	print-service	print-service::settings	a_windows_raw_printer_is_named_by
 live-dps	print-service	print-service::settings	a_windows_raw_printer_needs_a_windows_name_that_is_not_empty	false
 live-dps	print-service	print-service::settings	an_unknown_method_is_refused_naming_the_entry	false
 live-dps	print-service	print-service::settings	incomplete_or_bad_entries_are_refused	false
+live-dps	print-service	print-service::settings	the_default_printer_is_for_the_windows_methods_and_not_for_a_service	false
 live-dps	print-service	print-service::settings	the_defaults	false
 live-dps	print-service	print-service::settings	the_documented_example_is_accepted	false
 live-dps	print-service	print-service::settings	the_keys_of_the_other_methods_are_refused_for_windows_driver_and_its_own_for_them	false

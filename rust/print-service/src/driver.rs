@@ -16,8 +16,9 @@
 //! * [`test_sheet`] — what the driver said of its page, on paper.
 //!
 //! What it never does: show a dialog (nothing that prompts is called; a printer whose port would
-//! ask for a file name is refused — [`prompting_port`]), read or change the system's default
-//! printer, cancel or remove a job ([`DrawError`]'s note on `AbortDoc`).
+//! ask for a file name is refused — [`prompting_port`]), change the system's default printer (it
+//! is read only for an entry that says `@default`, at every job), cancel or remove a job
+//! ([`DrawError`]'s note on `AbortDoc`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,12 +27,12 @@ use std::time::Duration;
 use print_contract::{reason, Align, Base, DriverPage, Item, Outcome, Size};
 
 use crate::caps::Capabilities;
-use crate::config::DriverSettings;
-use crate::device::{Device, DeviceError, DeviceFuture, Handover};
+use crate::config::{DriverSettings, DEFAULT_PRINTER};
+use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
 use crate::plan::{font_box, metrics, plan, px_to_mm, Grid, Metrics, PageInfo, Plan, PlanError};
 use crate::render::{ruler_tens, ruler_units, Layout, Refusal};
 use crate::spooler::{
-    off_runtime, InFlight, SpoolError, Spooler, Stopped, WindowsRaw, READS_IN_FLIGHT,
+    off_runtime, Chosen, InFlight, SpoolError, Spooler, Stopped, WindowsRaw, READS_IN_FLIGHT,
 };
 
 /// The monospace faces tried, in order, when the settings name none: Consolas (Windows Vista
@@ -324,6 +325,8 @@ fn draw_failure(printer: &str, e: DrawError) -> DeviceError {
 struct Known {
     measured: Measured,
     metrics: Metrics,
+    /// Whose page it is, for an `@default` entry (`None` for a printer the settings name).
+    system_printer: Option<String>,
 }
 
 /// A Windows printer whose driver draws the page (method `windows_driver`).
@@ -366,55 +369,67 @@ impl WindowsDriver {
         }
     }
 
-    fn remember(&self, measured: Measured, metrics: Metrics) {
-        *self.known.lock().expect("driver page") = Some(Known { measured, metrics });
+    fn remember(&self, measured: Measured, metrics: Metrics, system_printer: Option<String>) {
+        *self.known.lock().expect("driver page") = Some(Known {
+            measured,
+            metrics,
+            system_printer,
+        });
     }
 
     async fn hand_over(&self, job_id: &str, layout: &Layout) -> Result<Handover, DeviceError> {
-        let printer = self.settings.printer.clone();
         let Some(token) = self.sending.enter() else {
             return Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
                 format!(
-                    "the Windows printer {printer:?} has not answered for an earlier job yet (its \
-                     driver or print spooler hangs?); this job was not drawn"
+                    "the Windows printer {:?} has not answered for an earlier job yet (its \
+                     driver or print spooler hangs?); this job was not drawn",
+                    self.settings.printer
                 ),
             ));
         };
         let abandoned = Arc::new(AtomicBool::new(false));
-        let (drawer, name, document, layout, grid, font, gave_up) = (
+        let chosen = Chosen::new(&self.settings.printer);
+        let (spooler, which) = (self.queue.spooler(), chosen.clone());
+        let (drawer, document, layout, grid, font, gave_up) = (
             self.drawer.clone(),
-            printer.clone(),
             job_id.to_string(),
             layout.clone(),
             self.grid,
             self.settings.font.clone(),
             abandoned.clone(),
         );
-        let call = move || {
-            print_job(
+        let call = move || -> Result<_, DeviceError> {
+            let printer = which.name(&*spooler)?;
+            Ok(print_job(
                 &*drawer,
-                &name,
+                &printer,
                 &document,
                 &layout,
                 &grid,
                 font.as_deref(),
                 &|| !gave_up.load(Ordering::SeqCst),
-            )
+            ))
         };
-        match off_runtime(token, self.write_timeout, call).await {
-            Ok(Ok(done)) => {
-                let handover = Handover::Drawn {
-                    queue_job: done.queue_job,
+        let drawn = off_runtime(token, self.write_timeout, call).await;
+        self.queue.remember(&chosen);
+        let (printer, system_printer) = (chosen.shown(), chosen.system_printer());
+        let result = match drawn {
+            Ok(Err(no_printer)) => Err(no_printer),
+            Ok(Ok(Ok(done))) => {
+                self.remember(done.measured, done.metrics, system_printer.clone());
+                Ok(Handover::Drawn {
+                    job: QueueJob {
+                        number: done.queue_job,
+                        system_printer: system_printer.clone(),
+                    },
                     pages: done.pages,
-                };
-                self.remember(done.measured, done.metrics);
-                Ok(handover)
+                })
             }
-            Ok(Err(JobError::Draw(e))) => Err(draw_failure(&printer, e)),
-            Ok(Err(JobError::Plan { error, measured })) => {
+            Ok(Ok(Err(JobError::Draw(e)))) => Err(draw_failure(&printer, e)),
+            Ok(Ok(Err(JobError::Plan { error, measured }))) => {
                 if let Ok(grid) = metrics(&measured.page, &self.grid) {
-                    self.remember(measured, grid);
+                    self.remember(measured, grid, system_printer.clone());
                 }
                 Err(match error {
                     PlanError::Item(r) => {
@@ -444,13 +459,15 @@ impl WindowsDriver {
                 reason::DEVICE_WRITE,
                 format!("drawing the job for the Windows printer {printer:?} failed: {e}"),
             )),
-        }
+        };
+        result.map_err(|e| e.of(system_printer))
     }
 
-    /// The printer's status flags (as `windows_raw`), then its driver's page and font now.
+    /// The printer's status flags (as `windows_raw`), then its driver's page and font now — of
+    /// one and the same printer: `@default` is asked once for the whole look.
     async fn look_now(&self) -> Result<(), DeviceError> {
-        self.queue.look().await?;
-        let printer = self.settings.printer.clone();
+        let chosen = self.queue.look_now().await?;
+        let printer = chosen.shown();
         let Some(token) = self.measuring.enter() else {
             return Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
@@ -491,7 +508,7 @@ impl WindowsDriver {
                 format!("Windows printer {printer:?}: its driver's page cannot hold the grid: {t}"),
             )
         })?;
-        self.remember(measured, grid);
+        self.remember(measured, grid, chosen.system_printer());
         Ok(())
     }
 }
@@ -514,12 +531,12 @@ impl Device for WindowsDriver {
         Box::pin(self.look_now())
     }
 
-    fn follow(
-        &self,
-        queue_job: u32,
+    fn follow<'a>(
+        &'a self,
+        job: &'a QueueJob,
         wait: Duration,
-    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
-        self.queue.follow(queue_job, wait)
+    ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
+        self.queue.follow(job, wait)
     }
 
     fn draw<'a>(
@@ -531,14 +548,16 @@ impl Device for WindowsDriver {
     }
 
     /// The job's QR codes fit the page the driver last gave (or, before it was asked, the
-    /// base's usual page): one that cannot is refused now (`bad_item`), not failed later.
+    /// base's usual page): one that cannot is refused now (`bad_item`), not failed later. An
+    /// `@default` printer is always held to the usual page only: the page known may be another
+    /// printer's by the time the job prints.
     fn check(&self, layout: &Layout) -> Result<(), Refusal> {
         let page = match &*self.known.lock().expect("driver page") {
-            Some(k) => PageInfo {
+            Some(k) if self.settings.printer != DEFAULT_PRINTER => PageInfo {
                 custom_length: true,
                 ..k.measured.page
             },
-            None => nominal_page(self.base),
+            _ => nominal_page(self.base),
         };
         match plan(layout, &page, &self.grid) {
             Err(PlanError::Item(r)) => Err(r),
@@ -547,12 +566,20 @@ impl Device for WindowsDriver {
         }
     }
 
+    /// The page last measured — when it is still this printer's: the page of what `@default` was
+    /// before is not shown as the new default printer's.
     fn page(&self) -> Option<DriverPage> {
+        let now = self.system_printer();
         self.known
             .lock()
             .expect("driver page")
             .as_ref()
+            .filter(|k| k.system_printer == now)
             .map(|k| driver_page(&k.measured, &k.metrics))
+    }
+
+    fn system_printer(&self) -> Option<String> {
+        self.queue.system_printer()
     }
 }
 

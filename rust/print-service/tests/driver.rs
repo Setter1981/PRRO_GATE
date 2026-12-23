@@ -177,6 +177,8 @@ impl Drawer for FakeDrawer {
 /// The print system: a printer that is ready, a queue the job has left.
 struct FakeSpooler {
     job_reads: Mutex<usize>,
+    /// The account's default printer.
+    default: Mutex<Option<String>>,
 }
 
 impl Spooler for FakeSpooler {
@@ -204,6 +206,10 @@ impl Spooler for FakeSpooler {
 
     fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError> {
         Ok(Vec::new())
+    }
+
+    fn default_printer(&self) -> Result<Option<String>, SpoolError> {
+        Ok(self.default.lock().unwrap().clone())
     }
 }
 
@@ -240,6 +246,7 @@ fn start(toml: &str) -> Fixture {
     let drawer = FakeDrawer::new();
     let spooler = Arc::new(FakeSpooler {
         job_reads: Mutex::new(0),
+        default: Mutex::new(None),
     });
     let settings = Settings::from_toml_on(toml, Platform::Windows).expect("test settings");
     let s: Arc<dyn Spooler> = spooler.clone();
@@ -741,6 +748,63 @@ async fn a_qr_too_big_for_the_drivers_page_is_refused_at_once_or_fails_when_foun
     assert_eq!(a["reason_code"], "bad_item", "{a}");
     assert_eq!(a["item_index"], 0, "{a}");
     assert_eq!(f.drawer.get(|s| s.draws), 0);
+}
+
+/// `printer = "@default"`: the printer is asked of Windows at every job and every look, and
+/// nothing learned of one is held for the next.
+#[tokio::test]
+async fn a_default_printer_is_drawn_measured_and_shown_as_windows_names_it_each_time() {
+    let (first, then) = ("POS (redirected 3)", "POS (redirected 7)");
+    let entry = driver_entry("base = \"58mm\"").replace("Receipt printer", "@default");
+    let f = start(&entry);
+    let default = |name: Option<&str>| *f.spooler.default.lock().unwrap() = name.map(String::from);
+
+    default(Some(first));
+    f.drawer.set(|s| s.width = 300);
+    let (_, v) = get(&f.app, "/v1/printers/front/status?wait_ms=2000").await;
+    assert_eq!(v["state"], "ready", "{v}");
+    assert_eq!(v["system_printer"], first, "{v}");
+    assert_eq!(v["page"]["printable_width_px"], 300, "{v}");
+
+    // Another printer, with a wider page: a QR the first one's page cannot hold is not refused
+    // because of it.
+    default(Some(then));
+    f.drawer.set(|s| s.width = 384);
+    let longest = "x".repeat(print_contract::MAX_QR_DATA_BYTES);
+    let qr = json!([{"kind": "qr", "data": longest}]);
+    let (code, a) = print(&f.app, &job("wait", "j", qr)).await;
+    assert_eq!(code, 200, "{a}");
+    assert_eq!(a["system_printer"], then, "{a}");
+    assert_eq!(f.drawer.get(|s| s.drawn[0].printer.clone()), then);
+    let measured: Vec<String> = f
+        .drawer
+        .get(|s| s.measures.iter().map(|m| m.0.clone()).collect());
+    assert_eq!(measured[0], first);
+    assert!(measured[1..].iter().all(|m| m == then), "{measured:?}");
+    let (_, v) = get(&f.app, "/v1/printers").await;
+    assert_eq!(v["printers"][0]["system_printer"], then, "{v}");
+    assert_eq!(v["printers"][0]["page"]["printable_width_px"], 384, "{v}");
+
+    // The test page says which printer it is.
+    let (_, a) = post(&f.app, "/v1/printers/front/test?wait_ms=5000").await;
+    assert_eq!(a["system_printer"], then, "{a}");
+    let sheet = texts(&f.drawer.get(|s| s.drawn[1].plan.clone())).join(" ");
+    assert!(sheet.contains("printer: @default = POS"), "{sheet}");
+    assert!(sheet.contains("(redirected 7)"), "{sheet}");
+
+    // None at all: failed, and the page of the last one is not shown as anybody's.
+    default(None);
+    let draws = f.drawer.get(|s| s.draws);
+    let (code, a) = print(&f.app, &job("wait", "none", lines(1))).await;
+    assert_eq!(code, 502, "{a}");
+    assert_eq!(a["reason_code"], "device_connect", "{a}");
+    let t = a["reason_text"].as_str().unwrap();
+    assert!(t.contains("there is no default printer"), "{t}");
+    let (_, v) = get(&f.app, "/v1/printers/front/status?wait_ms=2000").await;
+    assert_eq!(v["state"], "unreachable", "{v}");
+    assert!(v.get("system_printer").is_none(), "{v}");
+    assert!(v.get("page").is_none(), "{v}");
+    assert_eq!(f.drawer.get(|s| s.draws), draws);
 }
 
 /// This build has no print system: a `windows_driver` printer (one only a Windows build
