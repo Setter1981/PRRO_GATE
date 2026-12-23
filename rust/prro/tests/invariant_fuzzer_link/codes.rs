@@ -300,7 +300,9 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                OFFLINE_CODES_REQUEST_AMBIGUOUS, but the held probe answers PeerHoldsOther and the \
                hold waits for a person; retry-delivery is refused \
                DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN, mac-reseed is for a -12 hold only. The way out \
-               is proven by a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted.",
+               is proven by a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted: \
+               the ruling moves no seed (the receipt was never SENT); the next receipt's \
+               settle_before_document moves it to the request's hash.",
     },
     CodesFinding {
         id: "REST-1",

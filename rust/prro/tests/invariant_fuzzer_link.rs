@@ -1173,7 +1173,7 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
         "\nTRACE   {story}"
     );
     assert!(
-        story.contains("the lost answer settled: [\"processed by service_tick\"]"),
+        story.contains("the lost answer settled: [\"processed by before_document\"]"),
         "\nTRACE   {story}"
     );
 }
