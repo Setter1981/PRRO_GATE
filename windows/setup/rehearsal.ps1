@@ -28,6 +28,11 @@
                    кладёт файл настроек, в котором надо указать принтер, и на этом
                    останавливается. Нужны права администратора (print-service-on.cmd просит сам).
     PrintServiceOff    снимает службу печати; настройки и журнал остаются.
+    PrintSessionOn     сервер терминалов: служба печати будет запускаться в сеансе КАЖДОГО
+                   пользователя при входе в Windows (общий для компьютера раздел реестра Run) и
+                   отвечать на порту -PrintBasePort + номер сеанса. Файл настроек - тот же, что у
+                   PrintServiceOn. Нужны права администратора (print-session-on.cmd просит сам).
+    PrintSessionOff    отменяет этот запуск; уже запущенные программы не останавливает.
     MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
                    вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
                    Какая касса, кассир и форма оплаты чему соответствуют — задаётся в окне
@@ -46,7 +51,8 @@
     rehearsal.settings.json           номера касс и кассиров
     print-service\print-service.toml, print-service\logs\   настройки и журнал службы печати
 
-  Ничего не меняет в 1С, WebCheck и реестре Windows.
+  Ничего не меняет в 1С и WebCheck. В реестре Windows меняет одно значение и только по
+  PrintSessionOn / PrintSessionOff: PrroPrintSession в HKLM\...\CurrentVersion\Run.
 
   Из папки WebCheck (%ProgramData%\WebCheck; PRRO_WEBCHECK_DIR — другая, только для проверки
   комплекта) скрипты комплекта открывают ТОЛЬКО settings.ini, ospus.ini и
@@ -58,7 +64,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'PrintSessionOn', 'PrintSessionOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -76,6 +82,10 @@ param(
     [switch]$DryRun,
     # GatewaySetup: не ждать подтверждения (для проверки комплекта).
     [switch]$Yes,
+
+    # PrintSessionOn: базовый порт; служба печати сеанса N отвечает на порту «базовый + N».
+    [ValidateRange(1, 65000)]
+    [int]$PrintBasePort = 9200,
 
     # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
     # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
@@ -109,6 +119,10 @@ $PrintServiceName = 'PrroPrintService'
 $PrintExe = Join-Path $Kit 'print-service.exe'
 $PrintDir = Join-Path $Data 'print-service'
 $PrintConfigFile = Join-Path $PrintDir 'print-service.toml'
+# Запуск службы печати в сеансе каждого пользователя: значение общего раздела Run - его Windows
+# выполняет при входе любого пользователя и показывает в автозагрузке диспетчера задач.
+$PrintRunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$PrintRunName = 'PrroPrintSession'
 
 . (Join-Path $Kit 'rig-mapping.ps1')
 . (Join-Path $Kit 'rig-webcheck.ps1')
@@ -402,6 +416,13 @@ function Write-StartupEntry {
     }
     $lines += "start `"PRRO mirror`" /min `"$(Join-Path $Kit 'mirror-start.cmd')`""
     [System.IO.File]::WriteAllText($StartupEntry, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::Default)
+}
+
+# Команда, которой служба печати запускается при входе пользователя; $null - запуск не включён.
+function Get-PrintSessionCommand {
+    $run = Get-ItemProperty -LiteralPath $PrintRunKey -ErrorAction SilentlyContinue
+    if ($run -and $run.PSObject.Properties.Name -contains $PrintRunName) { return [string]$run.$PrintRunName }
+    return $null
 }
 
 # Причина «касса требует внимания» по-русски (коды — из ответа шлюза на запрос состояния).
@@ -927,6 +948,66 @@ switch ($Action) {
         & $PrintExe service uninstall --name $PrintServiceName | Out-Host
         if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу печати (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
         Write-Host "Служба печати снята. Настройки и журнал на месте: $PrintDir"
+    }
+
+    'PrintSessionOn' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-session-on.cmd (он попросит их сам).' }
+        if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
+            New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
+        }
+        # Настройки без единого принтера: сеансы не запустились бы, а причину видел бы только их журнал.
+        if ([System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) -notmatch '(?m)^\s*\[\[printer\]\]') {
+            Step 'Запуск в сеансах ещё НЕ включён: укажите принтер'
+            Write-Host "Файл настроек: $PrintConfigFile"
+            Write-Host 'Откройте его в Блокноте, запущенном от администратора, и уберите # у примера 4 (принтер'
+            Write-Host 'сеанса, printer = "@default"), сохраните. Затем запустите print-session-on.cmd ещё раз.'
+            exit 1
+        }
+        # Программу будут запускать все пользователи: заменить её не должен мочь ни один из них.
+        if (-not $Kit.StartsWith("$env:ProgramFiles\", [StringComparison]::OrdinalIgnoreCase)) {
+            Fail "Программа лежит не в ${env:ProgramFiles}: $Kit. Она будет запускаться в сеансе каждого пользователя, поэтому сначала установите комплект (setup.cmd), затем запустите print-session-on.cmd из установленной папки."
+        }
+
+        Step 'Запуск при входе в Windows, в сеансе каждого пользователя'
+        $command = "`"$PrintExe`" session --config `"$PrintConfigFile`" --base-port $PrintBasePort"
+        # Более длинную команду Windows в этом разделе не выполняет.
+        if ($command.Length -gt 260) { Fail "Команда длиннее 260 знаков, Windows её не выполнит: $command" }
+        $before = Get-PrintSessionCommand
+        New-ItemProperty -LiteralPath $PrintRunKey -Name $PrintRunName -Value $command -PropertyType String -Force | Out-Null
+        if ($before -and $before -ne $command) { Write-Host "  Было:  $before" }
+        Write-Host "  Значение $PrintRunName в HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run:"
+        Write-Host "  $command"
+
+        Step 'Готово'
+        Write-Host 'При следующем входе любого пользователя в его сеансе запустится служба печати: без окна, до выхода.'
+        Write-Host "Порт сеанса N - $PrintBasePort + N (номера сеансов: query session). Программа, отвечающая 1С, должна"
+        Write-Host "быть запущена с ключом --print-url-by-session $PrintBasePort."
+        Write-Host 'В уже открытых сеансах - новый вход, или выполнить в самом сеансе (Win+R) одну команду:'
+        Write-Host "    $command"
+        Write-Host 'Где видно: диспетчер задач - «Автозагрузка» (print-service), или regedit - раздел выше.'
+        Write-Host "Настройки, одни на все сеансы: $PrintConfigFile (новые читаются при следующем входе)."
+        Write-Host 'Журнал - у каждого пользователя свой: %LOCALAPPDATA%\print-service\logs\print-service.<номер сеанса>.log (или log_file из настроек).'
+        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
+            Write-Host "Служба Windows $PrintServiceName тоже установлена и читает этот же файл настроек: с принтером @default в нём она не запустится." -ForegroundColor Yellow
+        }
+        Write-Host 'Отменить: print-session-off.cmd.'
+    }
+
+    'PrintSessionOff' {
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-session-off.cmd (он попросит их сам).' }
+        if ($null -eq (Get-PrintSessionCommand)) { Write-Host 'Запуск службы печати в сеансах и не был включён.' }
+        else {
+            Remove-ItemProperty -LiteralPath $PrintRunKey -Name $PrintRunName
+            Write-Host 'При входе в Windows служба печати больше не запускается. Настройки и журналы на месте.'
+        }
+        # В сеансе 0 работает служба Windows; её снимает print-service-off.cmd.
+        $running = @(Get-Process -Name 'print-service' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })
+        if ($running.Count -gt 0) {
+            Write-Host "Ещё работает в сеансах: $(@($running | ForEach-Object { $_.SessionId } | Sort-Object) -join ', '). Принудительно не остановлено: закончит работу с выходом пользователя"
+            Write-Host '(или снимите print-service.exe в диспетчере задач; его ещё не напечатанные задания пропадут).'
+        }
     }
 
     'MirrorStart' {
