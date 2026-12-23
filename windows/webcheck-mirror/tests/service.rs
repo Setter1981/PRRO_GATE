@@ -483,6 +483,7 @@ fn accepted() -> Result<Reply, String> {
     Ok(Reply {
         status: 200,
         body: json!({"ok": true, "document_state": "ACK", "fiscal_id": "F-1"}),
+        retry_after: None,
     })
 }
 

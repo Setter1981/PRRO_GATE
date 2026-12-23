@@ -9897,6 +9897,201 @@ fn regression_offline_z_drain_carries_the_closing_drawer() {
     );
 }
 
+/// The night's find of 2026-12-23 (`harness_carry_seeded`, seed `cc a032d458…1772`), as printed:
+/// a sale whose answer was lost and a Z whose hold the held resolver settles by itself
+/// (`HeldResolve`), then a shift open the tax service gives no usable answer to. See
+/// [`carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on`] for what production does.
+fn night_find_1223_ops() -> Vec<Op> {
+    let settled = || Op::HeldResolve(DpsScript(vec![WireResponse::Ack]));
+    vec![
+        Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::Took)),
+        settled(),
+        Op::AdvanceClock(3594),
+        Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+        Op::AdvanceClock(833),
+        settled(),
+        Op::AdvanceClock(2168),
+        Op::OnlineShiftOpen(DpsScript(vec![WireResponse::Superseded])),
+    ]
+}
+
+/// The night's find of 2026-12-23, through the harness: the minimal case and the variant its first
+/// panics named (3 000 = a 15 000 sale less a 12 000 return; the open answered `-4`), and the same
+/// Z followed by an open that is accepted, whose X report and card cash-out read the drawer.
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_the_closing_drawer() {
+    drive_in_mode(&night_find_1223_ops(), false, true);
+}
+
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_a_sale_less_a_return() {
+    drive_in_mode(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::PaidReturn(op::ReturnShape::Cash),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            Op::OnlineShiftOpen(DpsScript(vec![WireResponse::UnknownStatus(-4)])),
+        ],
+        false,
+        true,
+    );
+}
+
+#[test]
+fn regression_a_z_settled_by_the_held_resolver_carries_into_an_accepted_shift() {
+    drive_in_mode(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+            Op::OnlineEpz(DpsScript::ack_path()),
+        ],
+        false,
+        true,
+    );
+}
+
+/// The offline twin: the first drain leaves the sale sent with no receipt, so the second one is a
+/// drain the model does not predict (`drain_backlog`: a document mid-wire) — and it is the one
+/// that delivers the offline Z and closes the shift (edge 13).
+#[test]
+fn regression_an_offline_z_closed_by_an_unpredicted_drain_carries_the_closing_drawer() {
+    drive_in_mode(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::send_ack_then_last_not_found()),
+            Op::Drain(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        true,
+        true,
+    );
+}
+
+/// The night's find of 2026-12-23 without the model: what PRODUCTION's ledger holds after the
+/// printed case, on a CARRY register and on a RESET one. The sale and the Z belong to the first
+/// shift, which the resolver's acceptance of the Z closed (`CLOSING → CLOSED`) storing its closing
+/// drawer; the open the tax service did not answer left its own shift `OPENING` with no cash
+/// document of its own, opened on that drawer (CARRY) or on 0 (RESET).
+#[tokio::test]
+async fn carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on() {
+    for (carry, opening) in [(true, 15_000), (false, 0)] {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        if carry {
+            ctx.set_cash_carry().await;
+        }
+        for op in night_find_1223_ops() {
+            let real = interp::run_op(&mut ctx, &op).await;
+            eprintln!("TRACE carry={carry} after {op:?} -> {real:?}");
+            for row in cash_rows_of(&ctx).await {
+                eprintln!("TRACE     {row}");
+            }
+        }
+        let audit: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT audit_id, entity_type, event_type, severity FROM audit_log ORDER BY audit_id",
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        for (id, entity, event, severity) in &audit {
+            eprintln!("TRACE carry={carry} audit {id}: {event} [{severity}] on {entity}");
+        }
+
+        let shifts: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT state, opening_cash_mode, cash_balance_kop FROM shifts \
+             WHERE fiscal_number = ? ORDER BY rowid",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(shifts.len(), 2, "{shifts:?}");
+        assert_eq!(
+            (shifts[0].0.as_str(), shifts[0].2),
+            ("CLOSED", 15_000),
+            "the accepted Z closed the first shift on its own cash: {shifts:?}"
+        );
+        let mode = if carry { "CARRY" } else { "RESET" };
+        assert_eq!(
+            shifts[1],
+            ("OPENING".to_string(), mode.to_string(), opening),
+            "the unanswered open's shift: {shifts:?}"
+        );
+
+        let docs: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT d.doc_type, d.state, \
+                    (SELECT COUNT(*) FROM shifts e WHERE e.fiscal_number = s.fiscal_number \
+                       AND e.rowid <= s.rowid) \
+             FROM fiscal_documents d JOIN shifts s ON s.shift_id = d.shift_id \
+             WHERE d.fiscal_number = ? ORDER BY d.lnd",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        let docs: Vec<(&str, &str, i64)> = docs
+            .iter()
+            .map(|(t, s, n)| (t.as_str(), s.as_str(), *n))
+            .collect();
+        assert_eq!(
+            docs,
+            [
+                ("SELL", "ACK", 1),
+                ("Z_REPORT", "ACK", 1),
+                ("SHIFT_OPEN", "SENDING", 2),
+            ],
+            "(kind, state, the shift's ordinal)"
+        );
+        assert_eq!(
+            prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            opening,
+            "the drawer production reads"
+        );
+        assert_eq!(
+            prro::services::cash_ledger::reconcile_opening_anchor(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            Some((opening, opening)),
+            "the opening re-derived from the journal is the stored one"
+        );
+        oracle::assert_clean(&ctx.pool).await;
+    }
+}
+
+/// The rows the drawer is derived from, one line each: the register, its shifts, its documents.
+async fn cash_rows_of(ctx: &interp::FuzzCtx) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'node: ' || n.mode || ', shift ' || n.shift_state || ', current shift #' || \
+                COALESCE((SELECT s.rowid FROM shifts s WHERE s.shift_id = n.current_shift_id), '-') \
+         FROM node_state n WHERE n.fiscal_number = ?1 \
+         UNION ALL \
+         SELECT 'shift #' || s.rowid || ': ' || s.state || ', opened ' || s.opening_cash_mode || \
+                ', cash_balance_kop ' || s.cash_balance_kop \
+         FROM shifts s WHERE s.fiscal_number = ?1 \
+         UNION ALL \
+         SELECT 'lnd ' || d.lnd || ': ' || d.doc_type || ' ' || d.state || ', shift #' || \
+                COALESCE((SELECT s.rowid FROM shifts s WHERE s.shift_id = d.shift_id), '-') || \
+                ', fiscal id ' || COALESCE(d.server_fiscal_no, '-') \
+         FROM fiscal_documents d WHERE d.fiscal_number = ?1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let drawer = prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+        .await
+        .unwrap();
+    rows.push(format!("cash_on_hand: {drawer}"));
+    rows
+}
+
 /// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `cc e90495b2…` in
 /// `invariant_fuzzer.multi.regressions`; adjudicated: production right, a model gap). A sale whose
 /// confirmation is unclear (sent and numbered, the tax service's `lastChk` has nothing yet — it

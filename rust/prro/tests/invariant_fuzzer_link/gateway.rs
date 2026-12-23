@@ -165,6 +165,53 @@ impl Answer {
     }
 }
 
+/// How an operator action ended, as the person reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// Done (exit 0).
+    Done,
+    /// `adopt-register`: already in step, or nothing at the tax service — "nothing was changed"
+    /// (exit 0).
+    NothingToAdopt,
+    /// `check-held` with nothing held (exit 0).
+    NothingHeld,
+    /// `check-held`: the resolver's pass ran and the hold stays for the operator (exit 65).
+    HoldKept,
+    /// `check-before-deregistration`: "NOT yet", or the tax service could not be asked.
+    NotYet,
+    /// Refused (`recheck-tip`'s "stays BLOCKED" included).
+    Refused,
+}
+
+/// What a press answered.
+#[derive(Debug, Clone)]
+pub struct Pressed {
+    pub said: Said,
+    pub exit_code: i32,
+    /// The report, as printed.
+    pub report: String,
+}
+
+fn said(
+    result: &Result<prro::operator_actions::ActionOutcome, prro::admin::AdminError>,
+    exit_code: i32,
+) -> Said {
+    use prro::admin::{AdoptRegisterOutcome, CheckHeldOutcome};
+    use prro::operator_actions::ActionOutcome;
+    match result {
+        Err(_) => Said::Refused,
+        Ok(ActionOutcome::HeldChecked(CheckHeldOutcome::NothingHeld { .. })) => Said::NothingHeld,
+        Ok(ActionOutcome::HeldChecked(_)) if exit_code != 0 => Said::HoldKept,
+        Ok(ActionOutcome::DeregistrationChecked(_)) if exit_code != 0 => Said::NotYet,
+        Ok(ActionOutcome::RegisterAdopted(
+            AdoptRegisterOutcome::AlreadyInStep { z_raised: None, .. }
+            | AdoptRegisterOutcome::Genesis { z_raised: None, .. },
+        )) => Said::NothingToAdopt,
+        Ok(_) if exit_code != 0 => Said::Refused,
+        Ok(_) => Said::Done,
+    }
+}
+
 /// The world of one case.
 pub struct Lane {
     dir: tempfile::TempDir,
@@ -181,6 +228,8 @@ pub struct Lane {
     pub kills: usize,
     /// Starts made while the link was not up.
     pub boots_link_down: usize,
+    /// Kills that fired inside a start (its reconciliation or the held loop's first pass).
+    pub kills_in_a_start: usize,
 }
 
 /// Quiet the default panic message of a kill (a kill is the lane's own, expected panic).
@@ -261,6 +310,7 @@ impl Lane {
             start_errors: Vec::new(),
             kills: 0,
             boots_link_down: 0,
+            kills_in_a_start: 0,
         };
         lane.start(app).await;
         lane
@@ -335,6 +385,7 @@ impl Lane {
                 }
                 Err(Killed) => {
                     self.kills += 1;
+                    self.kills_in_a_start += 1;
                     drop((wp, registry, app));
                     app = App::boot(self.cfg.clone())
                         .await
@@ -421,62 +472,52 @@ impl Lane {
         true
     }
 
-    /// An operator action through the service's ONE action runner (as `prro admin …` and the
-    /// admin page run it): its report.
-    async fn act(
+    /// The person presses one button: the action through the service's ONE action runner (as
+    /// `prro admin …` and the admin page run it), judged
+    /// by the case's clock. `None` — the gateway's process died inside it (and was started again).
+    /// The runner runs an action in its own task, where the kill's panic ends only that task; the
+    /// lane's kill is the whole process's death, so a kill mark that fired inside the action is
+    /// raised again here. (One `OPERATOR_ACTION` Info row is written between the two, which a dead
+    /// process would not write; nothing in the lane reads it.)
+    pub async fn press(
         &mut self,
-        name: &'static str,
         action: prro::operator_actions::ActionRequest,
-    ) -> Option<String> {
+    ) -> Option<Pressed> {
         self.link.set_phase("operator");
+        let killable = self.link.kill_armed();
         self.run(move |lane| {
             async move {
                 let gw = lane.gw();
-                let runner = Arc::new(prro::operator_actions::ActionRunner::in_service(
-                    gw.app.clone(),
-                    prro::runtime::bindings::RegistryHandle::fixed(gw.registry.clone()),
-                ));
+                let runner = Arc::new(
+                    prro::operator_actions::ActionRunner::in_service(
+                        gw.app.clone(),
+                        prro::runtime::bindings::RegistryHandle::fixed(gw.registry.clone()),
+                    )
+                    .with_clock(lane.clock.clone()),
+                );
+                let name = action.command();
                 let parsed = action.parse().expect("a well-formed operator action");
                 let result = runner
                     .run_in_service(parsed, prro::operator_actions::Entry::ControlChannel)
                     .await;
-                format!("{:?}", prro::operator_actions::report(name, &result))
+                if killable && !lane.link.kill_armed() {
+                    std::panic::panic_any(Killed);
+                }
+                let report = prro::operator_actions::report(name, &result);
+                Pressed {
+                    said: said(&result, report.exit_code),
+                    exit_code: report.exit_code,
+                    report: format!(
+                        "exit {}: {}",
+                        report.exit_code,
+                        [report.stdout, report.stderr]
+                            .concat()
+                            .join("\nTRACE       ")
+                    ),
+                }
             }
             .boxed_local()
         })
-        .await
-    }
-
-    /// «Передати ще раз» for register `reg` (the operator's `retry-delivery`).
-    pub async fn press_retry(&mut self, reg: usize) -> Option<String> {
-        let fiscal_number = self.registers[reg].fn_id.clone();
-        self.act(
-            "retry-delivery",
-            prro::operator_actions::ActionRequest::RetryDelivery { fiscal_number },
-        )
-        .await
-    }
-
-    /// The operator's ruling on register `reg`'s pending reservation `reservation_hex`
-    /// (`accepted` with the tax service's number, or `not-accepted`).
-    pub async fn rule(
-        &mut self,
-        reg: usize,
-        reservation_hex: &str,
-        resolution: &str,
-        number: Option<String>,
-    ) -> Option<String> {
-        let fiscal_number = self.registers[reg].fn_id.clone();
-        self.act(
-            "resolve-operator-pending",
-            prro::operator_actions::ActionRequest::ResolveOperatorPending {
-                fiscal_number,
-                reservation_id: reservation_hex.to_string(),
-                resolution: resolution.to_string(),
-                accepted_fiscal_number: number,
-                mac_seed: None,
-            },
-        )
         .await
     }
 

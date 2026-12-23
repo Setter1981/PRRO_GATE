@@ -291,6 +291,9 @@ pub fn build_operator_resolution(
         }
         "not-accepted" => Ok(OperatorResolution::NotAccepted),
         "not-accepted-offline" => Ok(OperatorResolution::NotAcceptedOffline),
+        "not-accepted-offline-deliver-rest" => {
+            Ok(OperatorResolution::NotAcceptedOfflineDeliverRest)
+        }
         "mac-reseed" => {
             let hex = mac_seed
                 .ok_or("--resolution mac-reseed requires --mac-seed (64 hex characters)")?;
@@ -299,7 +302,7 @@ pub fn build_operator_resolution(
         }
         other => Err(format!(
             "unknown --resolution {other:?} (expected: accepted | not-accepted | \
-             not-accepted-offline | mac-reseed)"
+             not-accepted-offline | not-accepted-offline-deliver-rest | mac-reseed)"
         )),
     }
 }
@@ -551,6 +554,14 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 o.orphaned_shift_escalated,
                 o.document_state_after.as_deref().unwrap_or("-"),
             )]);
+            if o.kept_tail_count > 0 {
+                r.stdout.push(format!(
+                    "ADMIN_RESOLVE_OPERATOR_PENDING KEPT fiscal_number={} documents={} — the \
+                     offline documents behind it stay to be delivered; the service re-chains them \
+                     before it sends the first one",
+                    o.fiscal_number, o.kept_tail_count
+                ));
+            }
             if o.accepted_but_unconfirmed() {
                 r.stderr.push(
                     "prro admin resolve-operator-pending: the accepted document could \

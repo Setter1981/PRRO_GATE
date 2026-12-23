@@ -10,6 +10,7 @@ live-dps	prro	prro::delivery_retry	a_refused_z_is_sent_again_and_the_shift_close
 live-dps	prro	prro::delivery_retry	a_send_that_never_left_is_sent_again_and_the_drain_finishes	false
 live-dps	prro	prro::delivery_retry	a_shift_closed_offline_is_delivered_after_the_retry_of_its_sale	false
 live-dps	prro	prro::delivery_retry	a_shift_opened_offline_is_delivered_after_the_retry	false
+live-dps	prro	prro::delivery_retry	an_accepted_online_sale_not_confirmed_at_once_is_said_so	false
 live-dps	prro	prro::delivery_retry	an_online_sale_held_for_a_definite_answer_is_refused	false
 live-dps	prro	prro::delivery_retry	an_online_sale_inside_the_window_says_wait	false
 live-dps	prro	prro::delivery_retry	an_online_sale_over_a_foreign_tip_is_refused_and_nothing_is_sent	false

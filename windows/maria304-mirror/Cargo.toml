@@ -1,6 +1,6 @@
 [package]
 name = "maria304-mirror"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Parallel-run rig for a Maria-304: replays what 1C sent the real device (recorded by windows/maria304-tap) against the local PRRO gateway on a TEST fiscal number, and compares"
 publish = false
@@ -18,10 +18,18 @@ serde_json = "1"
 # Plain HTTP to the gateway on the same PC; no TLS (as windows/webcheck-mirror).
 ureq = { version = "2.10", default-features = false }
 
+# The mirror as a Windows service (`maria304-mirror service …`, src/service_windows.rs): the
+# service manager's API — the same crate and version as windows/webcheck-mirror,
+# windows/maria304-tap and the gateway's own service. Compiled on Windows only.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
 [dev-dependencies]
 tempfile = "3"
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`: the service module allows it for the one unsafe block that
+# `define_windows_service!` expands to. Nothing else in the crate may use it.
+unsafe_code = "deny"
 
 # Default clippy lints only, with `-D warnings` in CI (as windows/webcheck-mirror).

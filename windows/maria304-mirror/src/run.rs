@@ -21,7 +21,9 @@
 //!   other answer, or none, stops the run before anything is sent.
 //!
 //! The gateway's refusal of an operation the device accepted is not an error of the run — it is
-//! what the run exists to find, and goes to the journal as a divergence.
+//! what the run exists to find, and goes to the journal as a divergence. The gateway's "come
+//! back" ([`is_gateway_busy`]) is not a refusal: it is waited for, and the same request is sent
+//! again.
 //!
 //! With a heartbeat (`--heartbeat-dir`) the run also counts what it does there and records why
 //! it stopped and every divergence (`crate::heartbeat`); without one nothing of that is done.
@@ -33,11 +35,14 @@ use std::time::Duration;
 
 use maria304_driver::bridge::dto::{CanonicalCommand, CommandType};
 use maria304_driver::protocol::{Command, CompBuilder};
-use maria304_driver::session::canonical::{self, Envelope, Maps, Mirrored, Refusal, Translation};
+use maria304_driver::session::canonical::{
+    self, tax_key, Envelope, Maps, Mirrored, Refusal, RefusalReason, Translation,
+};
+use maria304_driver::session::receipt::{parse_receipt, TaxLetter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::frames::{self, WireFrame};
+use crate::frames::{self, Assembled, WireFrame};
 use crate::heartbeat::{clean_gateway_message, counter, kind, Heartbeat};
 use crate::ops::{self, Op, OpKind};
 use crate::spool::{self, Connection, Dir, SpoolError};
@@ -58,6 +63,9 @@ const CHECKS_KEPT: usize = 5000;
 pub struct Reply {
     pub status: u16,
     pub body: Value,
+    /// Its `Retry-After` header as sent, if it had one — read only when the gateway says "come
+    /// back" ([`is_gateway_busy`]).
+    pub retry_after: Option<String>,
 }
 
 /// The gateway, as the runner sees it. A register is the gateway's TEST fiscal number; each has
@@ -68,6 +76,94 @@ pub trait Gateway {
     fn post(&mut self, register: &str, command: &Value) -> Result<Reply, String>;
     /// `GET /v1/status/<register>`.
     fn status(&mut self, register: &str) -> Result<Reply, String>;
+    /// Wait `pause` after the gateway said "come back" ([`is_gateway_busy`]), before the same
+    /// request is sent again; `true` = a stop was asked for (`stop_requested`), and the wait
+    /// ended there. The real gateway sleeps; a stand-in may only note it.
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+        sleep_unless_stopped(pause, stop_requested)
+    }
+}
+
+/// Sleep `pause`, looking every 100 ms whether a stop was asked for; `true` when it was.
+pub fn sleep_unless_stopped(pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut left = pause;
+    loop {
+        if stop_requested() {
+            return true;
+        }
+        if left.is_zero() {
+            return false;
+        }
+        let step = left.min(STEP);
+        std::thread::sleep(step);
+        left -= step;
+    }
+}
+
+/// What `run` and the service (`crate::service`) are started with, checked by `main`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// TEST register → its gateway's address.
+    pub gateways: BTreeMap<String, String>,
+    pub config: Config,
+    /// The tap's spool folder.
+    pub folder: PathBuf,
+    pub state: PathBuf,
+    pub journal: PathBuf,
+    pub heartbeat_dir: Option<PathBuf>,
+    /// `--from-now`.
+    pub from_now: bool,
+}
+
+/// The line `run` prints (and the service logs) after a pass.
+pub fn pass_line(counts: &Counts) -> Value {
+    json!({"pass": counts.to_json()})
+}
+
+/// The line `run` prints (and the service logs) when `--from-now` left something recorded out.
+pub fn from_now_line(operations_left_out: u64) -> Value {
+    json!({"from_now": {"operations_left_out": operations_left_out}})
+}
+
+/// The two codes with which the gateway says "come back": answered `503` with a `Retry-After`
+/// on every route while it installs a new version of itself (`GATEWAY_UPDATING`) and while a
+/// new process of it starts (`GATEWAY_STARTING`). Nothing was recorded for such a request; the
+/// client sends the SAME request with the SAME key again. They are the ingress contract's
+/// constants (`rust/prro-ingress-contract`: `GATEWAY_UPDATING`, `GATEWAY_STARTING`), written
+/// out here: this rig does not depend on that crate.
+pub const GATEWAY_BUSY_CODES: [&str; 2] = ["GATEWAY_UPDATING", "GATEWAY_STARTING"];
+/// The wait after a "come back" without a `Retry-After` that is a whole number of seconds.
+pub const BUSY_WAIT_DEFAULT: Duration = Duration::from_secs(5);
+/// The shortest wait a `Retry-After` gives, in seconds: never a busy loop.
+pub const BUSY_WAIT_MIN_SECS: u64 = 1;
+/// The longest wait a `Retry-After` gives, in seconds: the gateway is asked again at least
+/// once a minute.
+pub const BUSY_WAIT_MAX_SECS: u64 = 60;
+/// How long ONE request waits, in all, for a gateway that keeps saying "come back". An install
+/// takes 10–40 s; a failed one with its rollback a few minutes. Past this the request is treated
+/// as unanswered: the run stops there, the operation is not done, the next run sends it again.
+pub const BUSY_WAIT_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// Whether `reply` is the gateway's "come back" — HTTP `503` with one of
+/// [`GATEWAY_BUSY_CODES`] — and so NOT its answer. Any other 503 and any other 5xx is an
+/// answer, journalled as before.
+pub fn is_gateway_busy(reply: &Reply) -> bool {
+    reply.status == 503
+        && reply.body["error_code"]
+            .as_str()
+            .is_some_and(|code| GATEWAY_BUSY_CODES.contains(&code))
+}
+
+/// The wait the gateway asked for: its `Retry-After` in whole seconds, within
+/// [`BUSY_WAIT_MIN_SECS`]..=[`BUSY_WAIT_MAX_SECS`]; [`BUSY_WAIT_DEFAULT`] without one, or with
+/// one that is not a number of seconds.
+pub fn busy_wait(retry_after: Option<&str>) -> Duration {
+    retry_after
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or(BUSY_WAIT_DEFAULT, |seconds| {
+            Duration::from_secs(seconds.clamp(BUSY_WAIT_MIN_SECS, BUSY_WAIT_MAX_SECS))
+        })
 }
 
 /// How often an unanswered or still-in-progress command is asked again (always the same command,
@@ -113,6 +209,19 @@ pub struct State {
     /// one (`<key>:open`) and the operation goes under `<key>:2`.
     #[serde(default)]
     pub second_attempt: BTreeSet<String>,
+    /// TEST registers whose shift is open as far as the mirror's own operations say: the gateway
+    /// accepted an opening, a receipt or a service operation (or said the shift was already
+    /// open), and no Z since. A register not here: closed, or the mirror saw no opening yet.
+    #[serde(default)]
+    pub open_shifts: BTreeSet<String>,
+    /// `<spool file>:<connection>` → client frames of it before the mirror's start
+    /// (`--from-now`): never sent, and not part of the shift compared before a Z.
+    #[serde(default)]
+    pub from_now: BTreeMap<String, u64>,
+    /// `<spool file>:<connection>` → the last missing number of the holes already reported (a
+    /// serial link's only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gaps_seen: BTreeMap<String, u64>,
     /// Unreadable spool lines already counted.
     #[serde(default)]
     pub unreadable_seen: u64,
@@ -130,12 +239,36 @@ pub enum Stop {
     NotTest {
         register: String,
         reason: String,
+        /// The gateway answered for certain: it named another mode, or said the address is not
+        /// this register's (`403`). `false`: it did not say (an old gateway, a register not set
+        /// up yet, an error of its own) — that can change without the mirror's settings.
+        certain: bool,
+    },
+    /// The state file is there and is not one this program can read as its own.
+    StateDamaged {
+        path: PathBuf,
+        reason: String,
     },
     Spool(SpoolError),
     Io {
         path: PathBuf,
         reason: String,
     },
+    /// A stop was asked for ([`Runner::stop_requested`]): what was in progress is not done, and
+    /// goes under the same key at the next start. [`Runner::pass`] never returns it.
+    Requested,
+}
+
+impl Stop {
+    /// Waiting and trying again cannot mend it: the settings or the state file must be changed.
+    /// Everything else may pass by itself (the gateway down, starting or being updated, a folder
+    /// not there yet, a file held by another program).
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotTest { certain: true, .. } | Self::StateDamaged { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for Stop {
@@ -145,12 +278,17 @@ impl std::fmt::Display for Stop {
                 f,
                 "the gateway did not answer for {what}: {reason} — stopped; nothing after it was sent"
             ),
-            Self::NotTest { register, reason } => write!(
+            Self::NotTest {
+                register, reason, ..
+            } => write!(
                 f,
                 "register {register} is not a test register as far as its gateway says: {reason} — nothing is sent to it"
             ),
             Self::Spool(error) => write!(f, "{error}"),
-            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+            Self::Io { path, reason } | Self::StateDamaged { path, reason } => {
+                write!(f, "{}: {reason}", path.display())
+            }
+            Self::Requested => write!(f, "a stop was asked for"),
         }
     }
 }
@@ -166,12 +304,15 @@ pub struct Counts {
     pub unverified: u64,
     /// Not sent, by code.
     pub not_mirrored: BTreeMap<String, u64>,
-    /// Client frames of no fiscal meaning.
+    /// Client frames of no fiscal meaning, and zero receipts on a shift already open.
     pub ignored: u64,
     /// Spool lines that are not spool lines.
     pub unreadable: u64,
     /// Shifts the mirror opened itself.
     pub shift_opened: u64,
+    /// Holes found in a serial link's recording: file, connection, the first and the last
+    /// missing number.
+    pub spool_gaps: Vec<Value>,
 }
 
 impl Counts {
@@ -180,7 +321,7 @@ impl Counts {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "match": self.matched,
             "diverged": self.diverged,
             "unverified": self.unverified,
@@ -188,15 +329,21 @@ impl Counts {
             "ignored": self.ignored,
             "unreadable_lines": self.unreadable,
             "shift_opened": self.shift_opened,
-        })
+        });
+        if !self.spool_gaps.is_empty() {
+            out["spool_gaps"] = json!(self.spool_gaps);
+        }
+        out
     }
 }
 
 // ── What is sent, decided without the gateway ───────────────────────────
 
-/// An operation: not to be sent (why), or the request to send.
+/// An operation: not to be sent (why), nothing lost by not sending it (why), or the request to
+/// send.
 pub enum Plan {
     Skip { code: String, detail: String },
+    Ignore { code: String, detail: String },
     Send(Box<Mirrored>),
 }
 
@@ -207,12 +354,42 @@ fn skip(code: &str, detail: impl Into<String>) -> Plan {
     }
 }
 
-/// Where a refusal points — no content of the receipt.
+/// A zero receipt (`NULL`) on a shift the mirror has open: the cash-register program sends two
+/// after every Z, and only the first opens a shift.
+const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
+/// A Z with no opening before it that the mirror saw (the recording began mid-shift). The name
+/// `windows/webcheck-mirror` uses.
+const NO_SHIFT_SEEN: &str = "NO_SHIFT_SEEN";
+const NO_SHIFT_SEEN_DETAIL: &str =
+    "no opening of this shift, and no operation mirrored in it, was seen before the Z";
+/// The cash differs from the total by an amount the device may have rounded it by. The
+/// translator refuses a receipt under the same name when the gateway could not even take it.
+const CASH_ROUNDED: &str = "CASH_ROUNDED";
+const CASH_ROUNDED_DETAIL: &str =
+    "the cash is above the total by no more than the device may round it: the gateway has it as change";
+
+/// Where a refusal points — no content of the receipt. Tax letters are not content: the key
+/// `--tax-map` lacks is named as the command line writes it.
 fn refusal_detail(refusal: &Refusal) -> String {
-    format!(
+    let place = format!(
         "frame {} ({}), field {}",
         refusal.frame_index, refusal.opcode, refusal.field
-    )
+    );
+    match &refusal.reason {
+        RefusalReason::TaxLettersNotMapped(key) => {
+            format!("{place}: {} is not in --tax-map", tax_key_text(key))
+        }
+        _ => place,
+    }
+}
+
+/// A tax key as `--tax-map` writes it: `-` for a line without tax letters.
+fn tax_key_text(key: &str) -> &str {
+    if key.is_empty() {
+        "-"
+    } else {
+        key
+    }
 }
 
 /// The key of an operation.
@@ -224,12 +401,16 @@ pub fn key_of(connection: &Connection, op: &Op) -> String {
 }
 
 /// What `op` becomes. `reference`: the gateway's reference of the receipt a return names.
+/// `shift_open`: the mirror has the register's shift open already. `rounding`: by how much the
+/// device was allowed to round the cash when the operation ended.
 pub fn plan(
     config: &Config,
     register: Option<&str>,
     op: &Op,
     key: &str,
     reference: Option<&str>,
+    shift_open: bool,
+    rounding: Option<u64>,
 ) -> Plan {
     let Some(register) = register else {
         return skip("DEVICE_NOT_MAPPED", "the device is not in --device-map");
@@ -240,13 +421,19 @@ pub fn plan(
         OpKind::Unclosed => {
             return skip(
                 "RECEIPT_NOT_CLOSED",
-                "the connection ended with the receipt open",
+                "the connection ended, or a shift command was accepted, with it open",
             )
         }
         OpKind::Refused { opcode, code } => {
             return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
         }
         OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
+        OpKind::Gap { what } => {
+            return skip(
+                "SPOOL_GAP",
+                format!("{what}: lines of the recording are missing inside it"),
+            )
+        }
         OpKind::Receipt { partial: true, .. } => {
             return skip(
                 "PARTIAL_RECEIPT",
@@ -289,7 +476,8 @@ pub fn plan(
     };
     let translated = match (frames, text) {
         (Some(frames), _) => {
-            canonical::receipt(frames, reference, &config.maps, envelope).map(Box::new)
+            canonical::receipt_rounded(frames, reference, &config.maps, envelope, rounding)
+                .map(Box::new)
         }
         (None, Some(text)) => match canonical::command(text, envelope) {
             Ok(Translation::Mirror(mirrored)) => Ok(mirrored),
@@ -300,6 +488,10 @@ pub fn plan(
         (None, None) => return skip("NOTHING", "nothing to send"),
     };
     match translated {
+        Ok(mirrored) if mirrored.zero_receipt && shift_open => Plan::Ignore {
+            code: SHIFT_ALREADY_OPEN.to_owned(),
+            detail: "a zero receipt on a shift already open: not a second opening".to_owned(),
+        },
         Ok(mut mirrored) => {
             notes.append(&mut mirrored.notes);
             mirrored.notes = notes;
@@ -316,19 +508,25 @@ fn op_name(op: &Op) -> String {
         OpKind::Cancelled => "cancelled receipt".to_owned(),
         OpKind::Unclosed => "unclosed receipt".to_owned(),
         OpKind::Command { text, .. } => text.chars().take(4).collect(),
-        OpKind::Refused { opcode, .. } | OpKind::Unanswered { opcode } => opcode.clone(),
+        OpKind::Refused { opcode, .. }
+        | OpKind::Unanswered { opcode }
+        | OpKind::Gap { what: opcode } => opcode.clone(),
     }
 }
 
 // ── The device's side ───────────────────────────────────────────────────
 
-/// What the device answered a close with: `COMP` + 90 digits, read as the emulator writes it
-/// (`protocol::comp_response`): segment 0 the check number, 1 the sale sum, 3 the return sum.
+/// What the device answered a close with: `COMP` + 90 digits (the layout:
+/// `protocol::comp_response`): segment 0 the check number, 1 the sale total, 5 the return total;
+/// 3 and 7 the taxes included in the one and in the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceClose {
     check: u64,
     sale: u64,
     returns: u64,
+    /// The taxes included in the receipt, all of them as one sum: segment 7 for a return,
+    /// segment 3 otherwise.
+    included_tax: u64,
     segments: Vec<u64>,
 }
 
@@ -342,6 +540,11 @@ fn device_close(answer: &[String]) -> Option<DeviceClose> {
         check: parsed.check_number,
         sale: parsed.sale_total_kopecks,
         returns: parsed.return_total_kopecks,
+        included_tax: if parsed.return_total_kopecks > 0 {
+            parsed.return_included_tax_kopecks
+        } else {
+            parsed.sale_included_tax_kopecks
+        },
         segments,
     })
 }
@@ -458,7 +661,7 @@ fn shift_compare(device: &ShiftSums, x: &Reply) -> (Value, Option<bool>) {
     (
         json!({
             "compared": true,
-            "device_since": if device.since_z { "the device's previous Z" } else { "the start of the recording" },
+            "device_since": if device.since_z { "the device's previous Z" } else { "the start of the recording, or of the mirror (--from-now)" },
             "device": as_map(&ours),
             "gateway": as_map(&theirs),
             "gateway_cash_on_hand_kop": x.body["cash_on_hand_kop"],
@@ -476,6 +679,7 @@ enum Verdict {
     Diverged,
     Unverified,
     NotMirrored(String),
+    Ignored,
 }
 
 /// How far the mirror is behind the tap, in complete spool lines (reads) not dealt with — the
@@ -533,13 +737,13 @@ impl ConnectionBacklog {
 
 impl Backlog {
     /// The backlog as `state` leaves it.
-    fn new(connections: &[Connection], assembled: &[Vec<WireFrame>], state: &State) -> Self {
+    fn new(connections: &[Connection], assembled: &[Assembled], state: &State) -> Self {
         let mut backlog = Self {
             connections: Vec::new(),
             pending: Vec::new(),
         };
-        for (connection, frames) in connections.iter().zip(assembled) {
-            let part = ConnectionBacklog::new(connection, frames);
+        for (connection, assembled) in connections.iter().zip(assembled) {
+            let part = ConnectionBacklog::new(connection, &assembled.frames);
             let done = state.done.get(&done_key(connection)).copied().unwrap_or(0);
             backlog.pending.push(part.pending(done));
             backlog.connections.push(part);
@@ -571,7 +775,9 @@ fn stop_kind(stop: &Stop) -> Option<&'static str> {
         Stop::Spool(SpoolError::NewerFormat { .. }) => Some(kind::SPOOL_NEWER_FORMAT),
         Stop::Spool(SpoolError::Io { .. }) => Some(kind::SPOOL_READ_FAILED),
         // The state file and the journal: recorded at the call, which knows which it was.
-        Stop::Io { .. } => None,
+        Stop::Io { .. } | Stop::StateDamaged { .. } => None,
+        // Asked for: not an error.
+        Stop::Requested => None,
     }
 }
 
@@ -709,9 +915,26 @@ pub struct Runner<'a, G: Gateway> {
     pub verified: &'a mut BTreeSet<String>,
     /// Where counters and errors are reported, if anywhere (`--heartbeat-dir`).
     pub heartbeat: Option<&'a Heartbeat>,
+    /// Whether a stop was asked for (the service; a console run never asks). Looked at before
+    /// each operation, before each request and during every wait.
+    pub stop_requested: &'a dyn Fn() -> bool,
+}
+
+/// [`Runner::stop_requested`] of a run nobody stops but by ending the process.
+pub fn never_stopped() -> bool {
+    false
 }
 
 impl<G: Gateway> Runner<'_, G> {
+    /// `Err(Stop::Requested)` once a stop was asked for.
+    fn go_on(&self) -> Result<(), Stop> {
+        if (self.stop_requested)() {
+            Err(Stop::Requested)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Report to the heartbeat, if there is one.
     fn beat(&self, report: impl FnOnce(&Heartbeat)) {
         if let Some(heartbeat) = self.heartbeat {
@@ -743,7 +966,46 @@ impl<G: Gateway> Runner<'_, G> {
         })
     }
 
-    /// Deal with every operation of `files` not yet done (files in the order given).
+    /// `--from-now`: with no state file yet, write one that has everything finished in `files`
+    /// dealt with, so the next pass sends only what comes after — a receipt still open now goes
+    /// when it closes. The number of operations left out, or `None`: a state file is there, and
+    /// the run goes on from it.
+    pub fn start_from_now(&mut self, files: &[PathBuf]) -> Result<Option<u64>, Stop> {
+        let there = self.state_path.try_exists().map_err(|e| Stop::Io {
+            path: self.state_path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        if there {
+            return Ok(None);
+        }
+        let spool = spool::read(files).map_err(|error| {
+            let stop = Stop::Spool(error);
+            if let Some(kind) = stop_kind(&stop) {
+                self.beat(|h| h.error(kind, &stop.to_string()));
+            }
+            stop
+        })?;
+        let mut state = State {
+            unreadable_seen: spool.unreadable,
+            ..State::default()
+        };
+        let mut left_out = 0;
+        for connection in &spool.connections {
+            let assembled = frames::assemble(connection);
+            let grouped = ops::group(&assembled, connection.closed);
+            left_out += grouped.ops.len() as u64;
+            state.from_now.insert(done_key(connection), grouped.settled);
+            if let Some(hole) = assembled.holes.last() {
+                state.gaps_seen.insert(done_key(connection), hole.to);
+            }
+        }
+        state.done.clone_from(&state.from_now);
+        self.save(&state)?;
+        Ok(Some(left_out))
+    }
+
+    /// Deal with every operation of `files` not yet done (files in the order given). A stop asked
+    /// for ends the pass early, the state file written, with what it did until then.
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
         self.beat(|h| h.add(counter::PASSES, 1));
         self.pass_over(files).inspect_err(|stop| {
@@ -762,11 +1024,7 @@ impl<G: Gateway> Runner<'_, G> {
         };
         state.unreadable_seen = spool.unreadable;
         self.beat(|h| h.add(counter::UNREADABLE_LINES, counts.unreadable));
-        let assembled: Vec<Vec<WireFrame>> = spool
-            .connections
-            .iter()
-            .map(|connection| frames::assemble(connection).frames)
-            .collect();
+        let assembled: Vec<Assembled> = spool.connections.iter().map(frames::assemble).collect();
         // How far behind the tap: only worth working out when someone is told.
         let mut backlog = self
             .heartbeat
@@ -777,14 +1035,17 @@ impl<G: Gateway> Runner<'_, G> {
         // The device's shift per register, rebuilt from the whole recording at every pass.
         let mut shifts: BTreeMap<String, ShiftSums> = BTreeMap::new();
         for (index, connection) in spool.connections.iter().enumerate() {
-            self.connection(
+            match self.connection(
                 connection,
                 &assembled[index],
                 &mut state,
                 &mut shifts,
                 &mut counts,
                 backlog.as_mut().map(|backlog| (backlog, index)),
-            )?;
+            ) {
+                Err(Stop::Requested) => break,
+                other => other?,
+            }
         }
         self.save(&state)?;
         Ok(counts)
@@ -798,10 +1059,48 @@ impl<G: Gateway> Runner<'_, G> {
         }
     }
 
+    /// The holes of `connection` not reported yet: counted, said in the heartbeat and in the
+    /// pass's line.
+    fn report_gaps(
+        &self,
+        connection: &Connection,
+        assembled: &Assembled,
+        state: &mut State,
+        counts: &mut Counts,
+    ) {
+        let done_key = done_key(connection);
+        for hole in &assembled.holes {
+            if state
+                .gaps_seen
+                .get(&done_key)
+                .is_some_and(|seen| hole.to <= *seen)
+            {
+                continue;
+            }
+            state.gaps_seen.insert(done_key.clone(), hole.to);
+            counts.spool_gaps.push(json!({
+                "file": connection.file,
+                "conn": connection.conn,
+                "from": hole.from,
+                "to": hole.to,
+            }));
+            self.beat(|h| {
+                h.add(counter::SPOOL_GAPS, 1);
+                h.error(
+                    kind::SPOOL_GAP,
+                    &format!(
+                        "{} connection {}: lines {}..={} are missing from the recording",
+                        connection.file, connection.conn, hole.from, hole.to
+                    ),
+                );
+            });
+        }
+    }
+
     fn connection(
         &mut self,
         connection: &Connection,
-        frames: &[WireFrame],
+        assembled: &Assembled,
         state: &mut State,
         shifts: &mut BTreeMap<String, ShiftSums>,
         counts: &mut Counts,
@@ -809,13 +1108,16 @@ impl<G: Gateway> Runner<'_, G> {
     ) -> Result<(), Stop> {
         let done_key = done_key(connection);
         let start = state.done.get(&done_key).copied().unwrap_or(0);
-        let grouped = ops::group(frames, connection.closed);
+        let grouped = ops::group(assembled, connection.closed);
+        self.report_gaps(connection, assembled, state, counts);
         let register = connection
             .device
             .as_deref()
             .and_then(|device| self.config.devices.get(device))
             .cloned();
-        for op in &grouped.ops {
+        let from_now = state.from_now.get(&done_key).copied().unwrap_or(0);
+        let rounding = ops::cash_rounding(&assembled.frames);
+        for op in grouped.ops.iter().filter(|op| op.frame >= from_now) {
             let before = register
                 .as_ref()
                 .map(|register| shifts.entry(register.clone()).or_default().clone());
@@ -825,11 +1127,13 @@ impl<G: Gateway> Runner<'_, G> {
             if op.frame < start {
                 continue;
             }
+            self.go_on()?;
             let record = self.one(
                 connection,
                 op,
                 register.as_deref(),
                 before.unwrap_or_default(),
+                ops::cash_rounding_at(&rounding, op.frame),
                 state,
                 counts,
             )?;
@@ -855,12 +1159,14 @@ impl<G: Gateway> Runner<'_, G> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn one(
         &mut self,
         connection: &Connection,
         op: &Op,
         register: Option<&str>,
         shift_before: ShiftSums,
+        rounding: Option<u64>,
         state: &mut State,
         counts: &mut Counts,
     ) -> Result<Value, Stop> {
@@ -888,11 +1194,26 @@ impl<G: Gateway> Runner<'_, G> {
             _ => None,
         };
         let mut known = Vec::new();
-        let verdict = match plan(self.config, register, op, &key, reference.as_deref()) {
+        let shift_open = register.is_some_and(|register| state.open_shifts.contains(register));
+        let planned = plan(
+            self.config,
+            register,
+            op,
+            &key,
+            reference.as_deref(),
+            shift_open,
+            rounding,
+        );
+        let verdict = match planned {
             Plan::Skip { code, detail } => {
                 record["code"] = json!(code);
                 record["detail"] = json!(detail);
                 Verdict::NotMirrored(code)
+            }
+            Plan::Ignore { code, detail } => {
+                record["code"] = json!(code);
+                record["detail"] = json!(detail);
+                Verdict::Ignored
             }
             Plan::Send(mirrored) => {
                 let register = register.expect("a plan to send has a register");
@@ -900,7 +1221,7 @@ impl<G: Gateway> Runner<'_, G> {
                 if self.heartbeat.is_some() {
                     known = known_values(self.config, op, &mirrored.command);
                 }
-                self.send_planned(
+                let verdict = self.send_planned(
                     &key,
                     register,
                     op,
@@ -908,7 +1229,9 @@ impl<G: Gateway> Runner<'_, G> {
                     shift_before,
                     state,
                     &mut record,
-                )?
+                )?;
+                note_shift(state, register, mirrored.command.command_type, &record);
+                verdict
             }
         };
         if record.get("actions").is_some() {
@@ -933,11 +1256,15 @@ impl<G: Gateway> Runner<'_, G> {
                 *counts.not_mirrored.entry(code).or_default() += 1;
                 "not_mirrored"
             }
+            Verdict::Ignored => {
+                counts.ignored += 1;
+                "ignored"
+            }
         };
         record["result"] = json!(result);
         self.beat(|h| {
             h.add(result, 1);
-            if result != counter::NOT_MIRRORED {
+            if result != counter::NOT_MIRRORED && result != counter::IGNORED {
                 h.add(counter::OPERATIONS_POSTED, 1);
             }
             if result == counter::DIVERGED {
@@ -1003,10 +1330,18 @@ impl<G: Gateway> Runner<'_, G> {
                     gateway["return_total_kopecks"].as_u64(),
                 );
                 let equal = theirs == (Some(device.sale), Some(device.returns));
+                // The device's included tax is written down only: the gateway's answer does not
+                // carry the document's tax sum, so there is nothing to hold it against.
                 record["compare"] = json!({
-                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns},
+                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns,
+                               "included_tax_kopecks": device.included_tax},
                     "gateway": {"sale_kopecks": theirs.0, "return_kopecks": theirs.1},
                 });
+                if equal && mirrored.cash_rounded {
+                    record["code"] = json!(CASH_ROUNDED);
+                    record["detail"] = json!(CASH_ROUNDED_DETAIL);
+                    return Ok(Verdict::Unverified);
+                }
                 Ok(if equal {
                     Verdict::Match
                 } else {
@@ -1014,7 +1349,16 @@ impl<G: Gateway> Runner<'_, G> {
                 })
             }
             CommandType::ZReport => {
-                self.z_report(register, key, &command, &cashier, &shift_before, record)
+                let shift_seen = state.open_shifts.contains(register);
+                self.z_report(
+                    register,
+                    key,
+                    &command,
+                    &cashier,
+                    &shift_before,
+                    shift_seen,
+                    record,
+                )
             }
             CommandType::XReport => {
                 let reply = self.send(register, &command)?;
@@ -1061,7 +1405,10 @@ impl<G: Gateway> Runner<'_, G> {
     }
 
     /// A Z report: the gateway's X report first (the shift compared with the device's from the
-    /// recording), then the Z. A Z never opens a shift.
+    /// recording), then the Z. A Z never opens a shift. When the mirror saw no opening
+    /// (`shift_seen` false) and the gateway says it has no shift open either, the Z is not sent:
+    /// `NO_SHIFT_SEEN`, not a divergence.
+    #[allow(clippy::too_many_arguments)]
     fn z_report(
         &mut self,
         register: &str,
@@ -1069,10 +1416,17 @@ impl<G: Gateway> Runner<'_, G> {
         command: &Value,
         cashier: &str,
         shift_before: &ShiftSums,
+        shift_seen: bool,
         record: &mut Value,
     ) -> Result<Verdict, Stop> {
         let x = companion(register, cashier, &format!("{key}:x"), "ZREP");
         let x_reply = self.send(register, &x)?;
+        if !shift_seen && x_reply.body["error_code"] == json!("NO_OPEN_SHIFT") {
+            record["steps"] = json!([step_record(&x, &x_reply)]);
+            record["code"] = json!(NO_SHIFT_SEEN);
+            record["detail"] = json!(NO_SHIFT_SEEN_DETAIL);
+            return Ok(Verdict::NotMirrored(NO_SHIFT_SEEN.to_owned()));
+        }
         let (shift, equal) = shift_compare(shift_before, &x_reply);
         let mut steps = vec![step_record(&x, &x_reply)];
         record["shift"] = shift;
@@ -1125,23 +1479,45 @@ impl<G: Gateway> Runner<'_, G> {
         Ok(steps)
     }
 
-    /// POST one command, asking again while the gateway is unreachable or still working.
+    /// POST one command, asking again while the gateway is unreachable or still working, and
+    /// after the wait it asked for while it says "come back" ([`is_gateway_busy`]) — always the
+    /// same command, the same key. A stop asked for is seen before each POST and in every wait,
+    /// never after an answer: an answer that came is always used.
     fn send(&mut self, register: &str, command: &Value) -> Result<Reply, Stop> {
         self.verify(register)?;
+        let unreachable = |reason: String| Stop::GatewayUnreachable {
+            what: command["idempotency_key"]
+                .as_str()
+                .unwrap_or("a command")
+                .to_owned(),
+            reason,
+        };
         let mut last = String::new();
-        for attempt in 0..self.retry.attempts.max(1) {
-            if attempt > 0 {
-                std::thread::sleep(self.retry.pause);
+        let mut unanswered: u32 = 0;
+        let mut waited = Duration::ZERO;
+        // This POST repeats one that got no answer, or a 202.
+        let mut repeat = false;
+        loop {
+            if repeat {
+                sleep_unless_stopped(self.retry.pause, self.stop_requested);
             }
+            self.go_on()?;
             self.beat(|h| {
                 h.add(counter::COMMANDS_POSTED, 1);
-                if attempt > 0 {
+                if repeat {
                     h.add(counter::RETRIES, 1);
                 }
             });
             match self.gateway.post(register, command) {
                 // 202 = accepted, not finished: the same request again returns the outcome.
                 Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
+                // "Come back": nothing was recorded — not an answer, not a retry; the same
+                // request again once the gateway's wait is over.
+                Ok(reply) if is_gateway_busy(&reply) => {
+                    self.wait_as_asked(&reply, &mut waited, &unreachable)?;
+                    repeat = false;
+                    continue;
+                }
                 Ok(reply) => {
                     if (500..=599).contains(&reply.status) {
                         self.beat(|h| h.add(counter::GATEWAY_5XX, 1));
@@ -1150,42 +1526,84 @@ impl<G: Gateway> Runner<'_, G> {
                 }
                 Err(reason) => last = reason,
             }
+            self.go_on()?;
+            unanswered += 1;
+            if unanswered >= self.retry.attempts.max(1) {
+                return Err(unreachable(last));
+            }
+            repeat = true;
         }
-        Err(Stop::GatewayUnreachable {
-            what: command["idempotency_key"]
-                .as_str()
-                .unwrap_or("a command")
-                .to_owned(),
-            reason: last,
-        })
+    }
+
+    /// The gateway said "come back": wait as it asked ([`busy_wait`]), counted — unless this
+    /// request's waits would then pass [`BUSY_WAIT_CAP`] in all: `unreachable` of why it is
+    /// unanswered. A stop asked for ends the wait.
+    fn wait_as_asked(
+        &mut self,
+        reply: &Reply,
+        waited: &mut Duration,
+        unreachable: &dyn Fn(String) -> Stop,
+    ) -> Result<(), Stop> {
+        let pause = busy_wait(reply.retry_after.as_deref());
+        if *waited + pause > BUSY_WAIT_CAP {
+            return Err(unreachable(format!(
+                "it still answers HTTP 503 {} after {} s of waiting",
+                reply.body["error_code"].as_str().unwrap_or("?"),
+                waited.as_secs()
+            )));
+        }
+        *waited += pause;
+        self.beat(|h| h.add(counter::GATEWAY_BUSY_WAITS, 1));
+        if self.gateway.wait_busy(pause, self.stop_requested) {
+            return Err(Stop::Requested);
+        }
+        Ok(())
     }
 
     /// The register is a TEST one, as its gateway says — asked once per process, before the
-    /// first POST to it. Fails closed: any answer but `"fiscal_mode": "test"` stops the run.
+    /// first POST to it. Fails closed: any answer but `"fiscal_mode": "test"` stops the run. A
+    /// "come back" ([`is_gateway_busy`]) is no answer: waited for and asked again.
     fn verify(&mut self, register: &str) -> Result<(), Stop> {
         if self.verified.contains(register) {
             return Ok(());
         }
-        let reply = self
-            .gateway
-            .status(register)
-            .map_err(|reason| Stop::GatewayUnreachable {
-                what: format!("GET /v1/status/{register}"),
-                reason,
-            })?;
-        let not_test = |reason: String| Stop::NotTest {
+        let unreachable = |reason: String| Stop::GatewayUnreachable {
+            what: format!("GET /v1/status/{register}"),
+            reason,
+        };
+        let mut waited = Duration::ZERO;
+        let reply = loop {
+            self.go_on()?;
+            let reply = match self.gateway.status(register) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    self.go_on()?;
+                    return Err(unreachable(reason));
+                }
+            };
+            if !is_gateway_busy(&reply) {
+                break reply;
+            }
+            self.wait_as_asked(&reply, &mut waited, &unreachable)?;
+        };
+        let not_test = |certain: bool, reason: String| Stop::NotTest {
             register: register.to_owned(),
             reason,
+            certain,
         };
         match (reply.status, reply.body.get("fiscal_mode").and_then(Value::as_str)) {
             (200, Some("test")) => {
                 self.verified.insert(register.to_owned());
                 Ok(())
             }
-            (status, Some(mode)) => Err(not_test(format!(
+            (status, Some(mode)) => Err(not_test(mode != "test", format!(
                 "its status answer (HTTP {status}) says fiscal_mode {mode:?}"
             ))),
-            (status, None) => Err(not_test(format!(
+            (403, None) => Err(not_test(true, format!(
+                "HTTP 403 {}: the address of --gateway-map is another register's",
+                reply.body["error_code"].as_str().unwrap_or("-")
+            ))),
+            (status, None) => Err(not_test(false, format!(
                 "its status answer (HTTP {status}) does not say the fiscal mode (a gateway too old to say it, or not that register's gateway)"
             ))),
         }
@@ -1235,6 +1653,29 @@ fn step_record(command: &Value, reply: &Reply) -> Value {
     record
 }
 
+/// Whether the register's shift is open after an operation of `command_type`, from the gateway's
+/// last answer in `record`. An X report changes nothing.
+fn note_shift(state: &mut State, register: &str, command_type: CommandType, record: &Value) {
+    if command_type == CommandType::XReport {
+        return;
+    }
+    let Some(last) = record["steps"].as_array().and_then(|steps| steps.last()) else {
+        return;
+    };
+    let open = match last["error_code"].as_str() {
+        Some("NO_OPEN_SHIFT") => false,
+        Some("SHIFT_ALREADY_OPEN") => true,
+        _ if last["ok"] == json!(true) => command_type != CommandType::ZReport,
+        // Any other refusal says nothing of the shift.
+        _ => return,
+    };
+    if open {
+        state.open_shifts.insert(register.to_owned());
+    } else {
+        state.open_shifts.remove(register);
+    }
+}
+
 fn remember(state: &mut State, register: &str, check: u64, reference: &str) {
     let list = state.checks.entry(register.to_owned()).or_default();
     list.retain(|(number, _)| *number != check);
@@ -1256,12 +1697,21 @@ fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
 }
 
 pub fn load_state(path: &Path) -> Result<State, Stop> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| Stop::Io {
+    let damaged = |why: String| {
+        let reason = format!(
+            "the state file is damaged ({why}); delete it to start the spool over — sent \
+             operations are replayed by the gateway, not issued twice"
+        );
+        Stop::StateDamaged {
             path: path.to_path_buf(),
-            reason: format!("the state file is damaged ({e}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
-        }),
+            reason,
+        }
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        // Not UTF-8.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(damaged(e.to_string())),
         Err(e) => Err(Stop::Io {
             path: path.to_path_buf(),
             reason: e.to_string(),
@@ -1304,24 +1754,102 @@ pub struct Translated {
     pub lines: Vec<Value>,
     pub summary: BTreeMap<String, u64>,
     pub unreadable: u64,
+    pub vocabulary: Vocabulary,
+}
+
+/// One word of the recording the operator maps on the command line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Word {
+    /// Operations it stands in (an operation with it twice counts once).
+    pub operations: u64,
+    /// The command line maps it.
+    pub mapped: bool,
+}
+
+/// What the recording needs mapped: the words of the receipts and the commands on their own the
+/// device accepted, each as the command line writes it. The cashier NAMES are here, so this goes
+/// to `translate`'s output only — never to the journal or the heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Vocabulary {
+    /// `--cashier-map`: the names logged in on the device.
+    pub cashiers: BTreeMap<String, Word>,
+    /// `--tax-map`: the lines' tax letters in calculation order, `-` for none.
+    pub tax_keys: BTreeMap<String, Word>,
+    /// `--pay-map`: the device's payment forms.
+    pub payment_forms: BTreeMap<u8, Word>,
+}
+
+impl Vocabulary {
+    fn add(&mut self, op: &Op, config: &Config) {
+        fn count<K: Ord>(words: &mut BTreeMap<K, Word>, word: K, mapped: bool) {
+            let entry = words.entry(word).or_default();
+            entry.operations += 1;
+            entry.mapped = mapped;
+        }
+        let frames = match &op.kind {
+            OpKind::Receipt {
+                frames,
+                partial: false,
+                ..
+            } => Some(frames),
+            OpKind::Command { .. } => None,
+            _ => return,
+        };
+        if let Some(name) = &op.cashier {
+            let mapped = config.cashiers.contains_key(name);
+            count(&mut self.cashiers, name.clone(), mapped);
+        }
+        let Some(receipt) = frames.and_then(|frames| parse_receipt(frames).ok()) else {
+            return;
+        };
+        // A character that is no tax letter cannot be mapped (`UNKNOWN_TAX_LETTER`).
+        let keys: BTreeSet<String> = receipt
+            .lines
+            .iter()
+            .filter(|line| {
+                line.taxes
+                    .iter()
+                    .all(|tax| matches!(tax, TaxLetter::Group(_)))
+            })
+            .filter_map(|line| tax_key(line).ok())
+            .collect();
+        for key in keys {
+            let mapped = config.maps.tax.contains_key(&key);
+            count(&mut self.tax_keys, tax_key_text(&key).to_owned(), mapped);
+        }
+        let forms: BTreeSet<u8> = receipt
+            .close
+            .iter()
+            .flat_map(|close| close.payments.iter().map(|payment| payment.form))
+            .collect();
+        for form in forms {
+            let mapped = config.maps.payment.contains_key(&form);
+            count(&mut self.payment_forms, form, mapped);
+        }
+    }
 }
 
 /// What every operation of `files` would send, without a gateway. A return goes without a
-/// reference here: the gateway's number of the receipt it names is known only when running.
+/// reference here: the gateway's number of the receipt it names is known only when running. Which
+/// shift is open is taken from the recording: open after an opening, a receipt or a service
+/// operation that would be sent (`run` opens the shift for those itself), closed after a Z.
 pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, SpoolError> {
     let spool = spool::read(files)?;
     let mut out = Translated {
         unreadable: spool.unreadable,
         ..Translated::default()
     };
+    let mut open_shifts: BTreeSet<&str> = BTreeSet::new();
     for connection in &spool.connections {
-        let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+        let assembled = frames::assemble(connection);
+        let grouped = ops::group(&assembled, connection.closed);
         let register = connection
             .device
             .as_deref()
             .and_then(|device| config.devices.get(device))
             .map(String::as_str);
         *out.summary.entry("ignored".to_owned()).or_default() += grouped.ignored.len() as u64;
+        let rounding = ops::cash_rounding(&assembled.frames);
         for op in &grouped.ops {
             let key = key_of(connection, op);
             let mut line = json!({
@@ -1331,12 +1859,37 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
                 "frame": op.frame,
                 "op": op_name(op),
             });
-            let bucket = match plan(config, register, op, &key, None) {
+            out.vocabulary.add(op, config);
+            let shift_open = register.is_some_and(|register| open_shifts.contains(register));
+            let rounding = ops::cash_rounding_at(&rounding, op.frame);
+            let mut planned = plan(config, register, op, &key, None, shift_open, rounding);
+            let sent = match &planned {
+                Plan::Send(mirrored) => Some(mirrored.command.command_type),
+                _ => None,
+            };
+            match (sent, register) {
+                (None | Some(CommandType::XReport), _) | (_, None) => {}
+                (Some(CommandType::ZReport), Some(register)) => {
+                    if !open_shifts.remove(register) {
+                        planned = skip(NO_SHIFT_SEEN, NO_SHIFT_SEEN_DETAIL);
+                    }
+                }
+                (Some(_), Some(register)) => {
+                    open_shifts.insert(register);
+                }
+            }
+            let bucket = match planned {
                 Plan::Skip { code, detail } => {
                     line["outcome"] = json!("not_mirrored");
                     line["code"] = json!(code);
                     line["detail"] = json!(detail);
                     format!("not_mirrored:{code}")
+                }
+                Plan::Ignore { code, detail } => {
+                    line["outcome"] = json!("ignored");
+                    line["code"] = json!(code);
+                    line["detail"] = json!(detail);
+                    format!("ignored:{code}")
                 }
                 Plan::Send(mirrored) => {
                     line["outcome"] = json!("mirror");
@@ -1359,6 +1912,7 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
 // ── The real gateway ─────────────────────────────────────────────────────
 
 /// The gateway over HTTP: each register at its own address (`--gateway-map`).
+#[derive(Clone)]
 pub struct HttpGateway {
     by_register: BTreeMap<String, String>,
     agent: ureq::Agent,
@@ -1398,16 +1952,28 @@ impl Gateway for HttpGateway {
 }
 
 fn reply_of(result: Result<ureq::Response, ureq::Error>) -> Result<Reply, String> {
-    let (status, text) = match result {
-        Ok(response) => (response.status(), response.into_string()),
+    // An answer's `Retry-After` header, as sent.
+    let retry_after = |response: &ureq::Response| response.header("Retry-After").map(str::to_owned);
+    let (status, retry_after, text) = match result {
+        Ok(response) => (
+            response.status(),
+            retry_after(&response),
+            response.into_string(),
+        ),
         // A refusal (4xx / 5xx) is an answer too — its body says why.
-        Err(ureq::Error::Status(status, response)) => (status, response.into_string()),
+        Err(ureq::Error::Status(status, response)) => {
+            (status, retry_after(&response), response.into_string())
+        }
         Err(e) => return Err(e.to_string()),
     };
     let text = text.map_err(|e| format!("reading the gateway's answer failed: {e}"))?;
     let body = serde_json::from_str(&text)
         .map_err(|_| format!("the gateway answered HTTP {status} without JSON"))?;
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 #[cfg(test)]
@@ -1415,11 +1981,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_device_close_is_read_as_the_emulator_writes_it() {
-        let body = CompBuilder::new(42, 11_000, 250).to_body();
-        let close = device_close(&[format!("COMP{body}")]).expect("reads");
-        assert_eq!((close.check, close.sale, close.returns), (42, 11_000, 250));
-        assert_eq!(close.segments, vec![42, 11_000, 0, 250, 0, 0, 0, 0, 0]);
+    fn the_device_close_is_read_by_the_devices_layout() {
+        let close = |body: CompBuilder| {
+            device_close(&[format!("COMP{}", body.to_body())]).expect("a close reads")
+        };
+        // A sale with tax in it: the tax is not a return.
+        let sale = close(CompBuilder::new(42, 11_000, 0).with_included_tax(1_833, 0));
+        assert_eq!((sale.check, sale.sale, sale.returns), (42, 11_000, 0));
+        assert_eq!(sale.included_tax, 1_833);
+        assert_eq!(sale.segments, vec![42, 11_000, 0, 1_833, 0, 0, 0, 0, 0]);
+        let ret = close(CompBuilder::new(43, 0, 600).with_included_tax(0, 100));
+        assert_eq!((ret.check, ret.sale, ret.returns), (43, 0, 600));
+        assert_eq!(ret.included_tax, 100);
+        assert_eq!(ret.segments, vec![43, 0, 0, 0, 0, 600, 0, 100, 0]);
         assert_eq!(device_close(&["COMP123".to_owned()]), None);
         assert_eq!(device_close(&["DONE".to_owned()]), None);
     }

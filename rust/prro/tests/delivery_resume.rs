@@ -1598,6 +1598,88 @@ async fn d6_a_shift_whose_opening_is_not_confirmed_is_not_resumed() {
     assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
 }
 
+/// D1 / D6: the register's projection and its current shift's row must BOTH say manual
+/// reconciliation. CRAFTED ledgers (the write path keeps the two in step): after the stop and the
+/// ruling's own transaction, (a) the row set `OPENED` by hand under a projection still in manual
+/// reconciliation, then (b) the projection set `OPENED` over a row in manual reconciliation. Either
+/// one alone is a shift in manual reconciliation (not `NOTHING_TO_RESUME`) that is not restored:
+/// refused `SHIFT_NOT_RESTORABLE`, naming both states; nothing changed but the Warning row.
+#[tokio::test]
+async fn d6_a_projection_that_disagrees_with_the_shifts_row_is_not_resumed() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+    assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
+
+    // (a) the row alone left manual reconciliation.
+    sqlx::query("UPDATE shifts SET state = 'OPENED' WHERE shift_id = ?")
+        .bind(shift.as_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(row_state(pool, shift).await, "OPENED", "fixture (a)");
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+    let refused = resume(&g).await;
+    match &refused {
+        Err(ResumeError::Refused(ResumeRefused::ShiftNotRestorable { shift_id, why, .. })) => {
+            assert_eq!(shift_id, &hex(shift));
+            assert!(
+                why.contains(RMR) && why.contains("its current shift row OPENED"),
+                "{why}"
+            );
+        }
+        other => panic!("(a) a projection in manual reconciliation over an open row: {other:?}"),
+    }
+    assert_refused_changing_nothing(
+        &g,
+        refused,
+        "DELIVERY_RESUME_SHIFT_NOT_RESTORABLE",
+        &before,
+        audits,
+    )
+    .await;
+
+    // (b) the projection alone left manual reconciliation.
+    sqlx::query("UPDATE shifts SET state = ? WHERE shift_id = ?")
+        .bind(RMR)
+        .bind(shift.as_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_state SET shift_state = 'OPENED' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (projection(pool).await.0, row_state(pool, shift).await),
+        ("OPENED".to_string(), RMR.to_string()),
+        "fixture (b)"
+    );
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+    let refused = resume(&g).await;
+    match &refused {
+        Err(ResumeError::Refused(ResumeRefused::ShiftNotRestorable { why, .. })) => {
+            assert!(
+                why.contains("the register's projection is OPENED") && why.contains(RMR),
+                "{why}"
+            );
+        }
+        other => panic!("(b) an open projection over a row in manual reconciliation: {other:?}"),
+    }
+    assert_refused_changing_nothing(
+        &g,
+        refused,
+        "DELIVERY_RESUME_SHIFT_NOT_RESTORABLE",
+        &before,
+        audits,
+    )
+    .await;
+}
+
 /// D7: the journal's record of the stop must agree. CRAFTED journal rows, written after the stop
 /// and before the ruling: (a) a newer drain-stop row for the shift recording another state; (b)
 /// the shift escalated since by another caller (a newer Critical row of another event). Each:
@@ -1928,6 +2010,37 @@ async fn a_second_call_has_nothing_to_resume() {
     )
     .await;
     assert_eq!(audit_rows(pool, RESUMED).await.len(), 1, "resumed once");
+}
+
+/// The `Accepted` ruling's post-step never ran (the service stopped before it). The drain repeats
+/// that step only for a document ruled OUT: here the tax service may still not show the document, so
+/// the return is a person's — tick after tick the shift stays in manual reconciliation, nothing is
+/// sent and nothing written, although every check of a resume passes. Asked by a person it is
+/// resumed, and the drain finishes.
+#[tokio::test]
+async fn the_drain_does_not_resume_by_itself_after_an_accepted_ruling() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let shift = stopped_online_shift(&g).await;
+    rule_accepted_without_the_post_step(&g).await;
+    let before = ledger(pool).await;
+    let audits = audit_total(pool).await;
+
+    for _ in 0..3 {
+        assert_eq!(tick(&g).await, (0, 0, false));
+        assert!(
+            audit_rows(pool, RESUMED).await.is_empty(),
+            "resumed by the drain, no person asked"
+        );
+        assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
+        assert_eq!(ledger(pool).await, before, "nothing changed");
+        assert_eq!(audit_total(pool).await, audits, "no row");
+    }
+
+    resume(&g).await.expect("a person's resume");
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(shift)));
+    assert!(tick(&g).await.2, "the drain finishes");
+    assert_eq!(node_mode(pool).await, "ONLINE");
 }
 
 /// The effects are ONE transaction: the current shift returns first, then each detached shift;

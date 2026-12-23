@@ -151,7 +151,11 @@
 //! is outstanding — and when the tip IS that request puts the whole undelivered tail onto it
 //! (`rechain::rechain_tail`: re-chained, re-signed, the ambiguity settled, one transaction, one
 //! Warning row `OFFLINE_TAIL_RECHAINED`), then goes on in the SAME run
-//! ([`look_before_the_first_send`]). It re-chains only onto a tip it can explain: every other
+//! ([`look_before_the_first_send`]). The same after a person ruled a held document "not accepted —
+//! deliver the rest" (`OperatorResolution::NotAcceptedOfflineDeliverRest`): the first undelivered
+//! document chains from one the tax service never took, so the drain asks, and when the tip is what
+//! stands before the ruled-out document the tail is put onto it.
+//! It re-chains only onto a tip it can explain: every other
 //! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
 //! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
 //! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason. With no answer to the
@@ -1009,8 +1013,10 @@ enum Look {
 /// Before the first UNDELIVERED document goes on the wire: is the tax service's chain tip what the
 /// document chains from? Looked at only where the answer can change something — a lost code-request
 /// answer of the register is outstanding (`offline_code_replenish::outstanding_ambiguity`), i.e. the
-/// tax service's tip may be OUR request; every other tip leaves the drain as it is, so an ordinary
-/// drain asks nothing more than before.
+/// tax service's tip may be OUR request, or the document chains from one that a person ruled out
+/// with the rest kept (`fiscal_documents::last_taken_before`), i.e. the tax service's tip should be
+/// what stands BEFORE it; every other tip leaves the drain as it is, so an ordinary drain asks
+/// nothing more than before.
 ///
 /// The question and a re-chain run under the register's write lease (taken here, under the App
 /// reconcile mutex the drain holds — the one lock order, `App::interrupt_drain`); the question is
@@ -1020,6 +1026,8 @@ enum Look {
 /// - its OWN hash (the tax service holds it already) → as it is: the evidence path, no re-chain;
 /// - the outstanding request → the tail is re-chained onto it, the ambiguity settled in the same
 ///   transaction (`rechain::rechain_tail`), and the drain goes on;
+/// - what the tax service last took before the ruled-out documents the first one chains from → the
+///   tail is re-chained onto it (`RechainCause::RulingNotAccepted`), and the drain goes on;
 /// - no answer, or a check whose content cannot be read → NOTHING is sent in this tick: whether the
 ///   tail must be re-chained is not known, and once the first document's bytes have left it never can
 ///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
@@ -1043,21 +1051,32 @@ async fn look_before_the_first_send(
     else {
         return Ok(Look::SendAsIs);
     };
-    if outstanding_ambiguity(pool, fiscal_number)
-        .await
-        .map_err(BootError::Database)?
-        .is_none()
+    // Nothing changes it before the lease: a ruling needs a held document (step 3b found none), and
+    // a sale is only added behind the first.
+    let before_the_first = fiscal_documents::last_taken_before(
+        pool,
+        fiscal_number,
+        first.previous_hash.map(|h| h.to_vec()),
+    )
+    .await
+    .map_err(BootError::Database)?;
+    let ruled_out = &before_the_first.passed;
+    if ruled_out.is_empty()
+        && outstanding_ambiguity(pool, fiscal_number)
+            .await
+            .map_err(BootError::Database)?
+            .is_none()
     {
         return Ok(Look::SendAsIs);
     }
     let _lease = signers.app.acquire_fn_gate(fiscal_number).await;
     // Read again under the lease: it is what the re-chain settles.
-    let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
+    let ambiguity = outstanding_ambiguity(pool, fiscal_number)
         .await
-        .map_err(BootError::Database)?
-    else {
+        .map_err(BootError::Database)?;
+    if ruled_out.is_empty() && ambiguity.is_none() {
         return Ok(Look::SendAsIs);
-    };
+    }
     let read = match ask_latest_check(deps.dps, deps.fn_sign).await {
         Ok(None) => return Ok(Look::SendAsIs),
         Ok(Some((last_chk_id, data_sign))) => {
@@ -1072,16 +1091,26 @@ async fn look_before_the_first_send(
     let (last_chk_id, tip) = match read {
         Ok(read) => read,
         Err(reason) => {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
                 "reason": reason,
-                "request_sha256": hex_lower(&ambiguity.request_sha256),
             });
+            if let Some(ambiguity) = &ambiguity {
+                payload["request_sha256"] = serde_json::json!(hex_lower(&ambiguity.request_sha256));
+            }
+            if !ruled_out.is_empty() {
+                payload["ruled_out_lnds"] = ruled_out
+                    .iter()
+                    .map(|(_, lnd)| *lnd)
+                    .collect::<Vec<_>>()
+                    .into();
+            }
             tracing::warn!(
                 fiscal_number,
                 %reason,
-                "drain: a lost code-request answer is outstanding and the tax service's tip could \
-                 not be read before the first document; nothing was sent"
+                "drain: the first document may not chain from the tax service's tip (a lost \
+                 code-request answer, or a ruled-out document before it) and the tip could not be \
+                 read; nothing was sent"
             );
             append_skip_row_as(
                 pool,
@@ -1098,35 +1127,42 @@ async fn look_before_the_first_send(
     if Some(tip) == first.previous_hash || Some(tip) == first.unsigned_xml_sha256 {
         return Ok(Look::SendAsIs);
     }
-    if tip != ambiguity.request_sha256 {
-        tracing::warn!(
-            fiscal_number,
-            %last_chk_id,
-            "drain: the tax service's latest check is neither what the first undelivered document \
-             chains from nor our lost code request; the drain goes on as it is"
-        );
-        return Ok(Look::SendAsIs);
-    }
-    let cause = RechainCause::CodesRequestConfirmedLate {
-        ambiguity: &ambiguity,
-        last_chk_id: &last_chk_id,
-    };
-    match rechain_tail(
-        pool,
-        signers.keys,
-        fiscal_number,
-        ambiguity.request_sha256,
-        cause,
-    )
-    .await
-    {
-        Ok(rechained) => {
-            signers.app.unsettled_codes().clear(fiscal_number);
+    let cause = match &ambiguity {
+        Some(ambiguity) if tip == ambiguity.request_sha256 => {
+            RechainCause::CodesRequestConfirmedLate {
+                ambiguity,
+                last_chk_id: &last_chk_id,
+            }
+        }
+        _ if !ruled_out.is_empty() && before_the_first.hash.as_deref() == Some(&tip[..]) => {
+            RechainCause::RulingNotAccepted {
+                ruled_out,
+                last_taken: tip,
+                last_chk_id: &last_chk_id,
+            }
+        }
+        _ => {
             tracing::warn!(
                 fiscal_number,
+                %last_chk_id,
+                "drain: the tax service's latest check is neither what the first undelivered \
+                 document chains from, nor our lost code request, nor what stands before a \
+                 ruled-out document; the drain goes on as it is"
+            );
+            return Ok(Look::SendAsIs);
+        }
+    };
+    match rechain_tail(pool, signers.keys, fiscal_number, tip, cause).await {
+        Ok(rechained) => {
+            if matches!(cause, RechainCause::CodesRequestConfirmedLate { .. }) {
+                signers.app.unsettled_codes().clear(fiscal_number);
+            }
+            tracing::warn!(
+                fiscal_number,
+                cause = cause.as_str(),
                 documents = rechained.documents.len(),
-                "drain: the tax service processed a code request whose answer was lost; the \
-                 undelivered offline documents were re-chained onto it and re-signed"
+                "drain: the undelivered offline documents were re-chained onto the tax service's \
+                 tip and re-signed"
             );
             Ok(Look::Rechained)
         }
@@ -1353,11 +1389,11 @@ async fn drain_recording<'a>(
             // END is an ONLINE document (`offline_session_id` NULL), outside both the cohort and
             // that predicate. Closing over an END the tax service does not have would leave its
             // offline session open there. So the normal tick's END step runs first (it decides
-            // whether the session gets an END — none without a current shift —, mints it if
-            // absent, adopts it by its request id if not: signs and sends it if PREPARED /
-            // SIGNED, any other state the stop), and the session is finalized only if there is
-            // then no END or it is ACK — else PARTIAL, as the normal tick's finalize, and the
-            // session stays DRAINING. It runs:
+            // whether the session gets an END — without a current shift only over a live BEGIN
+            // on a `CLOSED` projection —, mints it if absent, adopts it by its request id if
+            // not: signs and sends it if PREPARED / SIGNED, any other state the stop), and the
+            // session is finalized only if there is then no END or it is ACK — else PARTIAL, as
+            // the normal tick's finalize, and the session stays DRAINING. It runs:
             //   * for an END minted and not ISSUED (no server fiscal number: not signed, not
             //     sent, the process died during its call, …);
             //   * for a session with NO END row (case 7: the process died after the last
@@ -3582,7 +3618,8 @@ async fn escalate_drain_to_manual(
 ///     absent → mint (STEP A).
 ///   - **STEP A** — direct `insert_prepared_tx` (NOT `stage_acquire`, which
 ///     rejects under `GoingOnline`): `fs_mode='OFFLINE'`, `doc_type=END`,
-///     bound to the ClosingLocalPendingDrain/Opened shift, `lnd=next` (highest
+///     bound to the register's current shift (to none, when the session's BEGIN
+///     was issued on a register that has none), `lnd=next` (highest
 ///     ⇒ drains last).  D2: no `server_fiscal_no`, no online seed.
 ///   - **STEP B** — `stage_sign::run` (the boundary-END forced offline-code
 ///     path stamps the pool code + `<MAC ID>` even under GoingOnline/Draining).
@@ -3609,16 +3646,23 @@ async fn ensure_and_drain_session_end(
 ) -> Result<(), BootError> {
     // The END is bound to the register's CURRENT shift — the newest one — never to a detached
     // shift of the same session (design "a new shift during a long outage", slice 3; pinned by
-    // `tests/shift_detached_drain.rs`).
+    // `tests/shift_detached_drain.rs`); to no shift, when the register has none (below).
     let shift_id = match ns.current_shift_id {
-        Some(s) => s,
-        // No shift bound → this is NOT a B10-eligible offline session: the
-        // boundary docs are shift-scoped (a real offline session is always
-        // opened within a shift — boot→SHIFT_OPEN→go_offline→sells).  A
-        // shiftless session at finalize is a synthetic / pre-B10 drain shape;
-        // SKIP the END (do NOT wedge the finalize) — proceed to close normally.
-        // Fail-closing here would strand any such session forever with no
-        // operator remedy.
+        Some(s) => Some(s),
+        // No shift at all, and the session's BEGIN is live: it was issued between shifts, for a
+        // shift opening that was then refused (or the process died between the two) — on a new
+        // register, or after an online opening the tax service refused. The tax service knows
+        // the session by that BEGIN, so it is owed the END: bound to no shift, as the BEGIN is.
+        // It takes both with no shift open and nothing between them (E51,
+        // `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`).
+        None if ns.shift_state == ShiftState::Closed
+            && session_begin_is_live(pool, fiscal_number, session_id).await? =>
+        {
+            None
+        }
+        // Any other session without a shift gets no END: with no live BEGIN the tax service
+        // never learned of it, and a projection that names an active shift but not which one is
+        // no state the write path leaves.
         None => return Ok(()),
     };
 
@@ -3817,7 +3861,7 @@ async fn mint_session_end_prepared(
         pool,
         fiscal_number,
         session_id,
-        shift_id,
+        Some(shift_id),
         chrono::Utc::now(),
     )
     .await
@@ -3829,7 +3873,7 @@ async fn mint_session_end_prepared_at(
     pool: &SqlitePool,
     fiscal_number: &str,
     session_id: OfflineSessionId,
-    shift_id: ShiftId,
+    shift_id: Option<ShiftId>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<crate::db::models::ids::RequestId, BootError> {
     use crate::db::models::enums::DocType;
@@ -3917,7 +3961,7 @@ async fn mint_session_end_prepared_at(
                 document_id: DocumentId::new(),
                 request_id,
                 fiscal_number: fiscal_number_owned.clone(),
-                shift_id: Some(shift_id),
+                shift_id,
                 offline_session_id: None,
                 lnd,
                 doc_type: DocType::OfflineSessionEnd,
@@ -4489,9 +4533,15 @@ where
 ///     only when every drain doc returned Acked); W12 PR adds
 ///     explicit predicate verification post-lastChk.
 ///   - `Opened` (online finalize case) → no shift transition.
+///   - `Closed` → no shift transition, "nothing to confirm on the shift" is not
+///     an error: for [`FinalizeEntry::RuledOut`] the ruling closed the shift;
+///     for another entry the session holds its BEGIN and no document of a shift
+///     (issued between two shifts), and it completes only over an END the tax
+///     service took ([`SessionEndStatus::issued`]) — the completion row then
+///     carries `shift_to_confirm: "none"`. Without such an END →
+///     `BootError::Internal`, nothing written.
 ///   - Other states → BootError::Internal (structural drift; finalize
-///     should not run on shift states outside `{Opened,
-///     OpenedLocalPendingDrain, ClosingLocalPendingDrain}`).
+///     should not run on them).
 ///   - [`FinalizeEntry::EmptySession`]: no shift transition, whatever
 ///     the shift state (the caller gates it); the envelope additionally
 ///     re-checks that the session has no documents and takes its
@@ -4555,16 +4605,32 @@ async fn commit_finalize_envelope_at(
     //   - OpenedLocalPendingDrain → Opened (edge 5)
     //   - ClosingLocalPendingDrain → Closed (edge 13)
     //   - Opened → no-op (online finalize)
+    //   - Closed → no-op: ruled out, or no shift to confirm (its END taken)
     //   - Other → Internal (structural drift; finalize shouldn't
     //     run on other shift states pre-W12).
     //
     // The EMPTY-session close never touches the shift (no document of the
     // session can have moved it) and does not consult its state here.
     let empty_session = matches!(entry, FinalizeEntry::EmptySession);
+    let mut no_shift_to_confirm = false;
     let shift_finalize_target: Option<ShiftState> = match shift_state_from {
         _ if empty_session => None,
         // The ruling on the shift's own `SHIFT_OPEN` closed the shift itself.
         ShiftState::Closed if matches!(entry, FinalizeEntry::RuledOut) => None,
+        // The session's BEGIN was issued between two shifts and the document it was issued for
+        // never was (a `SHIFT_OPEN` refused after it, or the process died there): no shift of
+        // this session to confirm. Only over an END the tax service took: it takes one right
+        // after the BEGIN, with no shift open, and then an online shift opening (E51) — without
+        // one its offline session is still open there, and a register put ONLINE would be
+        // refused every document (E12; `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`).
+        ShiftState::Closed
+            if session_end_status(pool, fiscal_number, session_id)
+                .await?
+                .is_some_and(|end| end.issued) =>
+        {
+            no_shift_to_confirm = true;
+            None
+        }
         ShiftState::OpenedLocalPendingDrain => Some(ShiftState::Opened),
         ShiftState::ClosingLocalPendingDrain => Some(ShiftState::Closed),
         ShiftState::Opened => None,
@@ -4572,7 +4638,8 @@ async fn commit_finalize_envelope_at(
             return Err(BootError::Internal(format!(
                 "backlog_drain({fiscal_number}): finalize Eligible on unexpected \
                  shift_state {state} — drain orchestrator expected \
-                 {{Opened, OpenedLocalPendingDrain, ClosingLocalPendingDrain}}",
+                 {{Opened, OpenedLocalPendingDrain, ClosingLocalPendingDrain}}, or \
+                 Closed with the session's END taken by the tax service",
                 state = other.as_str(),
             )));
         }
@@ -4597,6 +4664,10 @@ async fn commit_finalize_envelope_at(
     // the post-crash recovery finalizes apart from per-tick finalizes
     // (both share the 5-write envelope; only audit shape differs).
     payload["entry_reason"] = serde_json::Value::String(entry.entry_reason_str().to_string());
+    // Present only when the session had no shift to confirm; otherwise the row is what it was.
+    if no_shift_to_confirm {
+        payload["shift_to_confirm"] = serde_json::Value::String("none".to_string());
+    }
     // Serialized inside the envelope: the detached shifts it closes are added to it there
     // (only when there are some — without them the row is exactly what it always was).
     let mut payload_owned = payload;
@@ -6270,6 +6341,71 @@ mod detached_shift_tests {
             vec!["OFFLINE_SESSION_CLOSED", "OFFLINE_DRAIN_COMPLETED"]
         );
         assert_eq!(shift_state(&pool, current).await, "OPENED");
+    }
+
+    /// The current shift `CLOSED`, nothing ruled out (a session of a BEGIN alone): completed over
+    /// an END the tax service took — its confirmation may be missing —, refused with nothing
+    /// written when the END was never made, or was made and not taken.
+    #[tokio::test]
+    async fn a_finalize_over_a_closed_shift_needs_an_end_the_tax_service_took() {
+        for (end, taken) in [
+            (None, false),
+            (Some(("PREPARED", None)), false),
+            (Some(("SENDING", None)), false),
+            (Some(("SENT", Some("DPS-1"))), true),
+            (Some(("ACK", Some("DPS-1"))), true),
+        ] {
+            for entry in [FinalizeEntry::NormalEligible, FinalizeEntry::CrashRecovery] {
+                let (_dir, pool) = fresh_pool().await;
+                let current = seed_shift(&pool, "CLOSED", 0).await;
+                let ns = seed_node(&pool, "GOING_ONLINE", "CLOSED", Some(current)).await;
+                let session = seed_session(&pool).await;
+                if let Some((state, number)) = end {
+                    sqlx::query(
+                        "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, \
+                            lnd, doc_type, state, backend_profile_id, transport_profile_id, \
+                            fs_mode, business_ts, payload_json, payload_sha256_canonical, \
+                            shift_id, server_fiscal_no) \
+                         VALUES (?, ?, ?, 20, 'OFFLINE_SESSION_END', ?, 'b1', 't1', 'ONLINE', \
+                            '2026-12-21T00:00:00Z', '{}', ?, ?, ?)",
+                    )
+                    .bind(DocumentId::new().as_bytes().to_vec())
+                    .bind(session_end_request_id(FN, session).as_bytes().to_vec())
+                    .bind(FN)
+                    .bind(state)
+                    .bind(vec![0u8; 32])
+                    .bind(DbShiftId(current))
+                    .bind(number)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                let mut summary = acked(if matches!(entry, FinalizeEntry::NormalEligible) {
+                    1
+                } else {
+                    0
+                });
+                let ran =
+                    commit_finalize_envelope(&pool, FN, session, &ns, &mut summary, entry).await;
+                assert_eq!(shift_state(&pool, current).await, "CLOSED");
+                if taken {
+                    ran.unwrap_or_else(|e| panic!("{end:?} {entry:?}: {e:?}"));
+                    assert_eq!(session_state(&pool, session).await, "CLOSED");
+                    assert_eq!(node(&pool).await.mode, NodeMode::Online);
+                    let row = payload_of(&pool, entry.audit_event_name()).await;
+                    assert_eq!(row["shift_to_confirm"], "none", "{row}");
+                } else {
+                    let err = ran.expect_err("the finalize must refuse");
+                    assert!(
+                        matches!(&err, BootError::Internal(m) if m.contains("shift_state CLOSED")),
+                        "{end:?} {entry:?}: {err:?}"
+                    );
+                    assert_eq!(session_state(&pool, session).await, "DRAINING");
+                    assert_eq!(node(&pool).await.mode, NodeMode::GoingOnline);
+                    assert!(audit(&pool).await.is_empty());
+                }
+            }
+        }
     }
 
     // ── the escalation ──

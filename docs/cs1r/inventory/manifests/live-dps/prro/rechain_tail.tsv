@@ -1,3 +1,4 @@
+live-dps	prro	prro::rechain_tail	a_begin_and_the_shift_open_alone_are_rechained	false
 live-dps	prro	prro::rechain_tail	a_concurrent_change_is_not_overwritten	false
 live-dps	prro	prro::rechain_tail	a_crash_before_the_commit_changes_nothing	false
 live-dps	prro	prro::rechain_tail	a_document_whose_bytes_have_left_is_never_rechained	false
@@ -18,6 +19,7 @@ live-dps	prro	prro::rechain_tail	case_5_no_answer_sends_nothing_until_the_tip_is
 live-dps	prro	prro::rechain_tail	case_6_no_check_at_all_drains_as_before	false
 live-dps	prro	prro::rechain_tail	refused_a_delivery_not_resolved	false
 live-dps	prro	prro::rechain_tail	refused_a_document_in_flight	false
+live-dps	prro	prro::rechain_tail	refused_a_document_of_another_session_behind_the_first	false
 live-dps	prro	prro::rechain_tail	refused_a_seed_that_is_not_the_tails_tip	false
 live-dps	prro	prro::rechain_tail	refused_a_signer_that_is_not_available	false
 live-dps	prro	prro::rechain_tail	refused_another_live_document_behind_the_first	false
@@ -25,6 +27,7 @@ live-dps	prro	prro::rechain_tail	refused_inputs_that_are_not_the_printed_ones	fa
 live-dps	prro	prro::rechain_tail	refused_no_tail	false
 live-dps	prro	prro::rechain_tail	refused_the_sessions_end_minted	false
 live-dps	prro	prro::rechain_tail	the_begin_before_an_offline_shift_open_is_resigned_by_the_opener	false
+live-dps	prro	prro::rechain_tail	the_begin_is_the_openers_though_another_cashier_closed_the_shift	false
 live-dps	prro	prro::rechain_tail	the_offline_limits_hold_while_the_tip_cannot_be_read	false
 live-dps	prro	prro::rechain_tail	the_operators_recheck_lifts_the_block_of_our_own_request_by_name	false
 live-dps	prro	prro::rechain_tail	the_oracle_reports_a_rechain_without_its_journal_row	false

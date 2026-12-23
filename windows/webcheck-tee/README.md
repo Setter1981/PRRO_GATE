@@ -86,10 +86,9 @@ it is after the call, in order (the `AddIn.Call` convention):
 ```
 
 When the call threw there is no `out`, and 1C's variable is left as 1C passed it. The server
-add-in's method **numbers** are its own and not known to us — they are recorded, not
-interpreted. The mirror does not translate any of these lines yet: it ignores them (pinned by
-`windows/webcheck-mirror/tests/translate.rs`,
-`calls_through_webchecks_server_entries_are_ignored_and_leave_the_session_as_it_was`).
+add-in's method **numbers** are recorded, not interpreted here. The mirror translates these
+lines as it does the first entrance's, or reports each with a code of its own
+([its README](../webcheck-mirror/README.md), "The second entrance").
 
 **The spool holds real receipts** (goods, sums, the fiscal number, cashier names). It stays on
 the register PC. Do not copy it into this repository, a ticket or a chat.
@@ -150,8 +149,8 @@ AnyCPU — the framework WebCheck itself targets), and the same sources for an o
 
 **Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
 in the assembly's informational version — the DLL's *product version* in Explorer's file
-properties, and the heartbeat's `version`: `0.2.2+16706dfe` (the first 8 hex digits of the
-commit), `.dirty` after it when the sources had uncommitted changes, `0.2.2+unknown` when built
+properties, and the heartbeat's `version`: `0.2.3+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.2.3+unknown` when built
 without git or outside a checkout (the build does not fail then). The format every site tool
 shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
 
@@ -242,7 +241,7 @@ Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Ol
 |---|---|---|
 | 1C cannot create the WebCheck object after install | The tee could not create the real WebCheck through COM (this step is **not verified** — see below) | `uninstall.ps1`; 1C works on WebCheck directly again. Send the error text. |
 | 1C works, but no spool file appears | 1C goes through none of the four ProgIDs — most likely an add-in loaded straight from its DLL file, or a ProgID that was not registered when `install.ps1` ran | `uninstall.ps1`. The tee does not cover a DLL loaded by path. Send what `status.ps1` prints. |
-| Lines with `Server.…` / `AddIn.Server.…` verbs, but the mirror sends nothing for them | 1C goes through the server variant; the mirror does not translate its lines yet (the server add-in's method numbers are not known) | Nothing is broken on the register; the recording is kept for when the mirror learns them. |
+| Lines with `Server.…` / `AddIn.Server.…` verbs, but the mirror sends nothing for them | 1C goes through the server variant; the mirror runs with `--server-entrance show`, is a version from before it translated these lines, or could not read them | Nothing is broken on the register. The mirror's journal has a code for each such call (`SERVER_…`, its README); none there: update the mirror. |
 | `status.ps1` shows `(WebCheck directly)` after it showed the tee | A WebCheck update re-registered its ProgID | Nothing is broken — recording stopped. Re-run `install.ps1` (after regenerating if the WebCheck version changed); the ProgIDs still pointing at the tee are left as they are. |
 | `install.ps1` refuses: registered per-user | One of the four ProgIDs also exists under `HKCU` and would shadow the tee | Not handled; send the output. |
 
@@ -342,8 +341,8 @@ The server variant's entries (2026-12-19):
 - **Not verified:** no real 1C has loaded the server classes, and no real
   `WebCheckServer.ClassFiscal` / `vk_WebCheckServer` has been called through them — the
   `ParameterModifier` that a COM proxy needs to hand a `ref` result back is written to the
-  documented API, untested against a COM object; the server add-in's method numbers are unknown;
-  the mirror does not translate these lines yet (it ignores them); `install.ps1`'s run over an
+  documented API, untested against a COM object; the mirror translates these lines, but from
+  composed ones only — it has seen no real recording of them; `install.ps1`'s run over an
   existing install and the two new entries in `install.ps1` / `uninstall.ps1` / `status.ps1` were
   checked by reading only — none of the three ran on this change.
 

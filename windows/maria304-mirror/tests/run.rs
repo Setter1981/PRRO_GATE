@@ -2,7 +2,7 @@
 //! (one line per read, the login's password and the two bytes after it hidden), frames encoded
 //! with the emulator's own codec, and a stand-in gateway that keeps a shift and a ledger,
 //! replays a key it has seen and answers a key it refused with `INBOX_REJECTED`, as the real
-//! one does. Nothing here is a real recording: none exists yet.
+//! one does. Nothing here is a real recording.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -249,7 +249,11 @@ struct Fake {
     answers: BTreeMap<String, Reply>,
     /// One-off answers to a key, before it is processed (202, a refusal …).
     queued: Vec<(String, Reply)>,
+    /// One-off answers to the status query, before the real one.
+    status_queued: Vec<Reply>,
     unreachable: bool,
+    /// Every wait the mirror asked for after a "come back" — noted, never slept.
+    waits: Vec<Duration>,
 }
 
 impl Fake {
@@ -262,7 +266,9 @@ impl Fake {
             ledger: Ledger::default(),
             answers: BTreeMap::new(),
             queued: Vec::new(),
+            status_queued: Vec::new(),
             unreachable: false,
+            waits: Vec::new(),
         }
     }
 
@@ -288,6 +294,7 @@ fn accepted(key: &str, sale: i64, returns: i64) -> Reply {
                      "fiscal_id": format!("F-{key}"), "fiscal_ts": null, "issued_offline": false,
                      "document_state": "ACK", "sale_total_kopecks": sale,
                      "return_total_kopecks": returns}),
+        retry_after: None,
     }
 }
 
@@ -296,6 +303,7 @@ fn refusal(status: u16, code: &str) -> Reply {
         status,
         body: json!({"ok": false, "request_id": "r", "schema_version": "1.0",
                      "error_code": code, "error_message": "refused by the stand-in"}),
+        retry_after: None,
     }
 }
 
@@ -324,6 +332,7 @@ impl Fake {
                         "service_sums": [{"name": "SERVICE_IN", "sum_in_kop": ledger.service_in, "sum_out_kop": 0},
                                          {"name": "SERVICE_OUT", "sum_in_kop": 0, "sum_out_kop": ledger.service_out}],
                         "sell_count": ledger.sell_count, "return_count": ledger.return_count}}),
+                retry_after: None,
             },
             "Z_REPORT" => {
                 self.shift_open = false;
@@ -388,12 +397,34 @@ impl Gateway for Fake {
         if self.unreachable {
             return Err("connection refused".to_owned());
         }
+        if !self.status_queued.is_empty() {
+            return Ok(self.status_queued.remove(0));
+        }
         let mut body = json!({"schema_version": "1.0", "fiscal_number": register,
                               "node_mode": "ONLINE", "shift_state": "OPENED"});
         if let Some(mode) = self.fiscal_mode {
             body["fiscal_mode"] = json!(mode);
         }
-        Ok(Reply { status: 200, body })
+        Ok(Reply {
+            status: 200,
+            body,
+            retry_after: None,
+        })
+    }
+
+    fn wait_busy(&mut self, pause: Duration, stop_requested: &dyn Fn() -> bool) -> bool {
+        self.waits.push(pause);
+        stop_requested()
+    }
+}
+
+/// The gateway's "come back", as its listener fronts answer it (every route).
+fn come_back(code: &str, retry_after: Option<&str>) -> Reply {
+    Reply {
+        status: 503,
+        body: json!({"ok": false, "error_code": code,
+                     "error_message": "the gateway is busy; repeat the same request"}),
+        retry_after: retry_after.map(str::to_owned),
     }
 }
 
@@ -459,6 +490,7 @@ impl Stand {
             journal_path: &self.journal_path(),
             verified: &mut verified,
             heartbeat,
+            stop_requested: &run::never_stopped,
         }
         .pass(files)
     }
@@ -977,6 +1009,726 @@ fn translate_shows_what_would_be_sent_and_why_not() {
     );
 }
 
+// ── Commands the site has not sent yet (frames from the format, no recording) ───────────
+
+impl Tap {
+    /// A one-line sale at 25.00 with `inside` sent between the line and the close; the receipt
+    /// comes to `sum`, paid `cash` in cash. Its close is client frame `4 + inside.len()` after a
+    /// fresh login.
+    fn sale_with(&mut self, check: u64, inside: &[&str], sum: u64, cash: u64) {
+        self.call("PREP1", &ok());
+        self.call(&format!("FICD{}", line("Хліб", 2500, 1)), &ok());
+        for text in inside {
+            self.call(text, &ok());
+        }
+        self.call(
+            &format!("COMP{}", comp(sum, 0, cash)),
+            &close_answer(check, sum, 0),
+        );
+    }
+}
+
+#[test]
+fn an_adjusted_receipt_matches_and_its_journal_names_the_kinds_only() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale_with(
+        17,
+        &["mSRT000000500А0Сертифікат 12", "BONS00000010000Подарунок"],
+        2100,
+        2100,
+    );
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(counts.matched, 1, "{counts:?}");
+    let payload = &gateway.posted[0]["payload"];
+    assert_eq!(
+        payload["goods"][0]["discount"],
+        json!({"direction": "DISCOUNT", "name": "Сертифікат 12", "amount_kopecks": 500})
+    );
+    assert_eq!(
+        payload["discount"],
+        json!({"direction": "MARKUP", "name": "Подарунок", "amount_kopecks": 100})
+    );
+    let journal = stand.journal();
+    assert_eq!(
+        journal[0]["notes"],
+        json!(["the receipt had adjustments on the device: \
+                mSRT (gift certificate, on tax letters А), BONS (bonuses)"])
+    );
+}
+
+/// What is printed, shown or asked neither opens a receipt nor becomes a part of one; what was
+/// printed inside one is named in its notes.
+#[test]
+fn non_fiscal_commands_inside_and_outside_a_receipt_change_nothing_of_it() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1); // 0, 1
+    for text in ["GRBGНапої", "PCOD0000", "GCSZ01", "PZKR", "ZSTA", "FEED3"] {
+        tap.call(text, &ok()); // 2..=7
+    }
+    tap.sale_with(17, &["PCOD0000", "TEXT110Дякуємо", "CFOP001"], 2500, 2500); // 8..=13
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.keys(), [key(1, 13)]);
+    assert_eq!((counts.matched, counts.ignored), (1, 11), "{counts:?}");
+    assert!(counts.not_mirrored.is_empty(), "{counts:?}");
+    assert_eq!(
+        stand.journal()[0]["notes"],
+        json!(["no part of what is sent (nothing fiscal in them): PCOD, TEXT"])
+    );
+}
+
+/// The gateway has no field for a cash rounding: equal totals are then not a match.
+#[test]
+fn cash_the_device_may_have_rounded_is_unverified_not_a_match() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale_with(1, &[], 2500, 2505); // before anything allowed it: change
+    tap.call("PZKR050", &ok());
+    tap.sale_with(2, &["SZKR1"], 2500, 2505); // allowed inside the receipt: at most 0.50
+    tap.sale_with(3, &[], 2500, 2551); // change
+    tap.sale_with(4, &[], 2500, 2500); // to the kopeck
+    tap.call("PZKR", &["PZKR005".to_owned(), "READY".to_owned()]); // asked: 0.05
+    tap.sale_with(5, &[], 2500, 2506); // change
+    tap.sale_with(6, &[], 2500, 2495); // short by a rounding: the gateway cannot take it
+    tap.call("SZKR0", &refused("SOFTCHECK")); // still allowed
+    tap.sale_with(7, &[], 2500, 2505);
+    tap.call("SZKR0", &ok());
+    tap.sale_with(8, &[], 2500, 2505); // change again
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    let journal = stand.journal();
+    let receipts: Vec<(&Value, &Value)> = journal
+        .iter()
+        .filter(|line| line["op"] == json!("receipt"))
+        .map(|line| (&line["result"], &line["code"]))
+        .collect();
+    let (matched, none) = (json!("match"), Value::Null);
+    let (unverified, not_mirrored) = (json!("unverified"), json!("not_mirrored"));
+    let rounded = json!("CASH_ROUNDED");
+    assert_eq!(
+        receipts,
+        [
+            (&matched, &none),
+            (&unverified, &rounded),
+            (&matched, &none),
+            (&matched, &none),
+            (&matched, &none),
+            (&not_mirrored, &rounded),
+            (&unverified, &rounded),
+            (&matched, &none),
+        ]
+    );
+    assert_eq!((counts.matched, counts.unverified), (5, 2), "{counts:?}");
+    // The setting itself is said to have no place on the gateway.
+    assert_eq!(counts.not_mirrored.get("CASH_ROUNDING"), Some(&2));
+    // `translate` follows the same settings.
+    let translated = run::translate(&files, &config()).expect("translates");
+    assert_eq!(
+        translated.summary.get("not_mirrored:CASH_ROUNDED"),
+        Some(&1)
+    );
+}
+
+// ── As the first real recording has it (frames invented, shapes real) ───────────────────
+
+impl Tap {
+    /// A one-line sale as the real program sends an excise line: `NLPR` `order` (if any) before
+    /// a line whose two tax characters are `letters`; paid on `form` (0 = cash).
+    fn taxed_sale(&mut self, check: u64, order: Option<&str>, letters: &str, form: usize) {
+        const PRICE: u64 = 2500;
+        self.call("PREP1", &ok());
+        if let Some(order) = order {
+            self.call(&format!("NLPR{order}"), &ok());
+        }
+        let body = line("Вино", PRICE, 1).replacen("А0", letters, 1);
+        self.call(&format!("FICD{body}"), &ok());
+        let mut forms = [0; 4];
+        forms[form] = PRICE;
+        let close = format!(
+            "COMP{}{}{}{}{}{}",
+            num(PRICE, 10),
+            num(0, 10),
+            num(forms[3], 10),
+            num(forms[2], 10),
+            num(forms[1], 10),
+            num(forms[0], 10)
+        );
+        self.call(&close, &close_answer(check, PRICE, 0));
+    }
+}
+
+/// [`config`] with `tax` instead of its tax map.
+fn config_with_tax(tax: &[(&str, u8)]) -> Config {
+    let mut config = config();
+    config.maps.tax = tax
+        .iter()
+        .map(|(letters, group)| ((*letters).to_owned(), *group))
+        .collect();
+    config
+}
+
+/// The device's close answer names the tax included in the receipt beside its total: that is no
+/// return, in the receipt's comparison or in the shift's before the Z.
+#[test]
+fn the_tax_in_a_receipt_is_written_down_and_is_not_taken_for_a_return() {
+    let answer = |close: CompBuilder| {
+        let mut frames = close_answer(0, 0, 0);
+        frames[1] = close.to_wire_payload();
+        frames
+    };
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("PREP1", &ok()); // 2
+    tap.call(&format!("FICD{}", line("Вино", 12_000, 1)), &ok()); // 3
+    tap.call(
+        &format!("COMP{}", comp(12_000, 0, 12_000)),
+        &answer(CompBuilder::new(17, 12_000, 0).with_included_tax(2_000, 0)),
+    ); // 4
+    tap.call("PREP1", &ok()); // 5
+    tap.call(&format!("BFCD{}", line("Вино", 6_000, 1)), &ok()); // 6
+    tap.call(
+        &format!("COMP{}", comp(0, 6_000, 6_000)),
+        &answer(CompBuilder::new(18, 0, 6_000).with_included_tax(0, 1_000)),
+    ); // 7
+    tap.call("NREP", &ok()); // 8
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    let journal = stand.journal();
+    assert_eq!(gateway.kinds(), ["SELL", "RETURN", "X_REPORT", "Z_REPORT"]);
+    assert_eq!(journal[0]["result"], json!("match"), "{}", journal[0]);
+    assert_eq!(
+        journal[0]["compare"]["device"],
+        json!({"sale_kopecks": 12_000, "return_kopecks": 0, "included_tax_kopecks": 2_000})
+    );
+    assert_eq!(journal[1]["result"], json!("match"), "{}", journal[1]);
+    assert_eq!(
+        journal[1]["compare"]["device"],
+        json!({"sale_kopecks": 0, "return_kopecks": 6_000, "included_tax_kopecks": 1_000})
+    );
+    assert_eq!(journal[2]["result"], json!("match"), "{}", journal[2]);
+    assert_eq!(journal[2]["shift"]["device"]["returns"], json!(6_000));
+    assert_eq!((counts.matched, counts.diverged), (3, 0));
+}
+
+/// The journal as (operation, frame, result, code).
+fn outcomes(journal: &[Value]) -> Vec<(String, u64, String, String)> {
+    journal
+        .iter()
+        .map(|line| {
+            let text = |field: &str| line[field].as_str().unwrap_or("-").to_owned();
+            (
+                text("op"),
+                line["frame"].as_u64().expect("a frame number"),
+                text("result"),
+                text("code"),
+            )
+        })
+        .collect()
+}
+
+fn outcome(op: &str, frame: u64, result: &str, code: &str) -> (String, u64, String, String) {
+    (op.to_owned(), frame, result.to_owned(), code.to_owned())
+}
+
+/// Receipt content with no receipt open is an operation of its own; nothing after it is taken
+/// for a part of a receipt that never began.
+#[test]
+fn receipt_content_on_its_own_never_begins_a_receipt() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("GCPR1", &ok()); // 2: a printed code, nothing fiscal
+    tap.call("PSDt", &ok()); // 3: the client's probe
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 4
+    tap.call("CAIOI0000010000", &ok()); // 5
+    tap.call("NREP", &ok()); // 6
+    tap.call("NULL", &ok()); // 7
+    tap.sale(17, 2500, 1, 2500); // 8..10
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [
+            outcome("FICD", 4, "not_mirrored", "RECEIPT_FRAME_ALONE"),
+            outcome("CAIO", 5, "match", "-"),
+            outcome("NREP", 6, "match", "-"),
+            outcome("NULL", 7, "match", "-"),
+            outcome("receipt", 10, "match", "-"),
+        ]
+    );
+    assert_eq!(
+        gateway.kinds(),
+        ["SERVICE_IN", "X_REPORT", "Z_REPORT", "SHIFT_OPEN", "SELL"]
+    );
+    assert_eq!(counts.ignored, 4, "CSIN1, UPAS, GCPR and the empty PSDt");
+
+    // A close with no receipt open is a receipt the recording does not hold whole.
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call(
+        &format!("COMP{}", comp(2500, 0, 2500)),
+        &close_answer(17, 2500, 0),
+    ); // 2
+    tap.close();
+    let files = stand.spool(&tap);
+    stand.pass(&mut Fake::new(), &files).expect("a pass");
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [outcome("receipt", 2, "not_mirrored", "PARTIAL_RECEIPT")]
+    );
+}
+
+/// A Z the device accepted while a receipt stands open in the recording: the receipt is written
+/// off as not closed, and the Z goes as any other. One the device refused waits for the receipt's
+/// end and has its line too.
+#[test]
+fn a_z_inside_a_receipt_never_closed_is_mirrored_and_the_receipt_written_off() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("PREP1", &ok()); // 2
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 3
+    tap.call("KASS", &ok()); // 4
+    tap.call("NREP", &refused("SOFTCHECK")); // 5
+    let mut gateway = Fake::new();
+    let files = stand.spool(&tap);
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert!(stand.journal().is_empty(), "the receipt is still open");
+
+    tap.call("NREP", &ok()); // 6
+    tap.call("NULL", &ok()); // 7
+    tap.sale(17, 2500, 1, 2500); // 8..10
+    let files = stand.spool(&tap);
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        outcomes(&stand.journal()),
+        [
+            outcome("unclosed receipt", 3, "not_mirrored", "RECEIPT_NOT_CLOSED"),
+            outcome("NREP", 5, "not_mirrored", "DEVICE_REFUSED"),
+            outcome("NREP", 6, "match", "-"),
+            outcome("NULL", 7, "match", "-"),
+            outcome("receipt", 10, "match", "-"),
+        ],
+        "the Z has a line of its own"
+    );
+    assert_eq!(
+        gateway.kinds(),
+        ["X_REPORT", "Z_REPORT", "SHIFT_OPEN", "SELL"]
+    );
+    assert_eq!(gateway.keys()[1], key(1, 6));
+    assert_eq!(counts.matched, 3);
+    assert!(stand.pass(&mut gateway, &files).expect("a pass").is_empty());
+}
+
+#[test]
+fn every_shift_command_ends_a_receipt_left_open_and_a_refused_one_leaves_it_open() {
+    for (command, kind) in [
+        ("ZREP", "X_REPORT"),
+        ("NULL", "SHIFT_OPEN"),
+        ("nrep", "SHIFT_OPEN"),
+        ("CAIOI0000010000", "SERVICE_IN"),
+        ("CAIOO0000010000", "SERVICE_OUT"),
+    ] {
+        let stand = Stand::new();
+        let mut tap = Tap::new();
+        tap.connect(1);
+        tap.call("PREP1", &ok()); // 2
+        tap.call(command, &ok()); // 3
+        let files = stand.spool(&tap);
+        let mut gateway = Fake::new();
+        gateway.shift_open = kind != "SHIFT_OPEN";
+        stand.pass(&mut gateway, &files).expect("a pass");
+        assert_eq!(gateway.kinds(), [kind], "{command}");
+        assert_eq!(
+            outcomes(&stand.journal()),
+            [
+                outcome("unclosed receipt", 2, "not_mirrored", "RECEIPT_NOT_CLOSED"),
+                outcome(&command[..4], 3, "match", "-"),
+            ],
+            "{command}"
+        );
+
+        // Refused by the device: the receipt goes on and closes.
+        let stand = Stand::new();
+        let mut tap = Tap::new();
+        tap.connect(1);
+        tap.call("PREP1", &ok()); // 2
+        tap.call(command, &refused("SOFTBLOCK")); // 3
+        tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 4
+        tap.call(
+            &format!("COMP{}", comp(700, 0, 700)),
+            &close_answer(17, 700, 0),
+        ); // 5
+        let files = stand.spool(&tap);
+        let mut gateway = Fake::new();
+        stand.pass(&mut gateway, &files).expect("a pass");
+        assert_eq!(gateway.kinds(), ["SELL"], "{command}");
+        assert_eq!(
+            outcomes(&stand.journal()),
+            [
+                outcome(&command[..4], 3, "not_mirrored", "DEVICE_REFUSED"),
+                outcome("receipt", 5, "match", "-"),
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_two_tax_line_goes_under_the_group_of_its_calculation_order_or_names_the_missing_key() {
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.taxed_sale(17, Some("БА"), "АБ", 0);
+    tap.close();
+
+    let stand = Stand::new();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    stand
+        .pass_with(&mut gateway, &files, &config_with_tax(&[("БА", 4)]), None)
+        .expect("a pass");
+    assert_eq!(gateway.kinds(), ["SELL"]);
+    let good = &gateway.posted[0]["payload"]["goods"][0];
+    assert_eq!(good["tax_group_1"], json!(4));
+    assert_eq!(stand.journal()[0]["result"], json!("match"));
+
+    // The map keyed by the line's own order does not hold it, and says what is missing — in the
+    // journal and in `translate`.
+    let stand = Stand::new();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    let other_order = config_with_tax(&[("АБ", 4), ("А", 1)]);
+    stand
+        .pass_with(&mut gateway, &files, &other_order, None)
+        .expect("a pass");
+    assert!(gateway.posted.is_empty());
+    let detail = "frame 2 (FICD), field tax_group: БА is not in --tax-map";
+    let journal = stand.journal();
+    assert_eq!(journal[0]["code"], json!("TAX_LETTERS_NOT_MAPPED"));
+    assert_eq!(journal[0]["detail"], json!(detail));
+    let translated = run::translate(&files, &other_order).expect("translates");
+    assert_eq!(translated.lines[0]["detail"], json!(detail));
+
+    // A line without tax letters is named as the command line writes it.
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.taxed_sale(17, None, "00", 0);
+    tap.close();
+    let stand = Stand::new();
+    let translated = run::translate(&stand.spool(&tap), &config()).expect("translates");
+    assert_eq!(
+        translated.lines[0]["detail"],
+        json!("frame 1 (FICD), field tax_group: - is not in --tax-map")
+    );
+}
+
+#[test]
+fn a_second_zero_receipt_is_ignored_and_a_z_before_any_opening_is_reported_once() {
+    let stand = Stand::new();
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    // The recording begins at the end of a shift; after every Z two zero receipts.
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("NREP", &ok()); // 2
+    tap.call("NULL", &ok()); // 3
+    let mut gateway = Fake::new();
+    gateway.shift_open = false;
+    // The connection is still open: the second NULL is a later pass's (a restart in between).
+    let files = stand.spool(&tap);
+    stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+    tap.call("NULL", &ok()); // 4
+    tap.sale(1, 2500, 1, 2500); // 5..7
+    tap.call("NREP", &ok()); // 8
+    tap.call("NULL", &ok()); // 9
+    tap.call("NULL", &ok()); // 10
+    tap.close();
+    let files = stand.spool(&tap);
+    stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+
+    assert_eq!(
+        gateway.keys(),
+        [
+            format!("{}:x", key(1, 2)),
+            key(1, 3),
+            key(1, 7),
+            format!("{}:x", key(1, 8)),
+            key(1, 8),
+            key(1, 9),
+        ],
+        "one opening per shift; the first Z is not sent"
+    );
+    let journal = stand.journal();
+    let outcomes: Vec<(&str, &str, &str)> = journal
+        .iter()
+        .map(|line| {
+            let text = |field: &str| line[field].as_str().unwrap_or("-");
+            (text("op"), text("result"), text("code"))
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("NREP", "not_mirrored", "NO_SHIFT_SEEN"),
+            ("NULL", "match", "-"),
+            ("NULL", "ignored", "SHIFT_ALREADY_OPEN"),
+            ("receipt", "match", "-"),
+            ("NREP", "match", "-"),
+            ("NULL", "match", "-"),
+            ("NULL", "ignored", "SHIFT_ALREADY_OPEN"),
+        ]
+    );
+    let counters = heartbeat.counters();
+    for (name, value) in [
+        ("ignored", 4), // CSIN1, UPAS and the two zero receipts
+        ("not_mirrored", 1),
+        ("not_mirrored.NO_SHIFT_SEEN", 1),
+        ("match", 4),
+        ("operations_posted", 4),
+        ("diverged", 0),
+        ("shift_opened", 0),
+    ] {
+        assert_eq!(counters.get(name), Some(&value), "{name}: {counters:?}");
+    }
+
+    // `translate` says the same without a gateway.
+    let translated = run::translate(&files, &config()).expect("translates");
+    let expected = [
+        ("not_mirrored:NO_SHIFT_SEEN", 1),
+        ("mirror:SHIFT_OPEN", 2),
+        ("ignored:SHIFT_ALREADY_OPEN", 2),
+        ("mirror:SELL", 1),
+        ("mirror:Z_REPORT", 1),
+        ("ignored", 2),
+    ];
+    assert_eq!(
+        translated.summary,
+        expected
+            .iter()
+            .map(|(name, count)| ((*name).to_owned(), *count))
+            .collect::<BTreeMap<String, u64>>()
+    );
+}
+
+/// The program itself, `run --from-now` on a spool that already holds a day: nothing of it is
+/// sent; what the device does next is, and the Z compares only that. A later start goes on from
+/// the state file, whatever the option says.
+#[test]
+fn from_now_leaves_out_what_is_recorded_and_sends_what_comes_next() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1); // 0, 1
+    tap.sale(1, 2500, 1, 2500); // 2..4: closed before the start
+    tap.close();
+    tap.connect(2); // 0, 1
+    tap.sale(2, 1000, 1, 1000); // 2..4: closed before the start
+    tap.call("PREP1", &ok()); // 5: open at the start
+    tap.call(&format!("FICD{}", line("Хліб", 700, 1)), &ok()); // 6
+    let files = stand.spool(&tap);
+    let start = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_maria304-mirror"))
+            .args(["run", "--from-now", "--state"])
+            .arg(stand.state())
+            .arg("--journal")
+            .arg(stand.journal_path())
+            .args([
+                "--device-map",
+                &format!("{DEVICE}={REGISTER}"),
+                // Nothing answers there: a POST would stop the run.
+                "--gateway-map",
+                &format!("{REGISTER}=http://127.0.0.1:1"),
+                "--cashier-map",
+                &format!("{CASHIER_ON_DEVICE}={CASHIER}"),
+                "--tax-map",
+                "А=1",
+            ])
+            .args(&files)
+            .output()
+            .expect("the binary runs")
+    };
+    let output = start();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        text.contains(r#"{"from_now":{"operations_left_out":2}}"#),
+        "{text}"
+    );
+    assert!(stand.journal().is_empty(), "nothing sent or journalled");
+
+    // The receipt open at the start closes; then the Z: the gateway holds that receipt only, and
+    // so does the device's side of the comparison.
+    tap.call(
+        &format!("COMP{}", comp(700, 0, 700)),
+        &close_answer(3, 700, 0),
+    ); // 7
+    tap.call("NREP", &ok()); // 8
+    stand.spool(&tap);
+    let output = start();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a second start has something to send, and nobody answers"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("from_now"));
+
+    let mut gateway = Fake::new();
+    gateway.shift_open = false;
+    stand.pass(&mut gateway, &files).expect("a pass");
+    let k = key(2, 7);
+    assert_eq!(
+        gateway.keys(),
+        [
+            k.clone(),
+            format!("{k}:open"),
+            format!("{k}:2"),
+            format!("{}:x", key(2, 8)),
+            key(2, 8),
+        ]
+    );
+    let journal = stand.journal();
+    assert_eq!(journal[1]["op"], json!("NREP"));
+    assert_eq!(journal[1]["result"], json!("match"), "{}", journal[1]);
+    assert_eq!(journal[1]["shift"]["device"]["sales"], json!(700));
+}
+
+/// `NO_SHIFT_SEEN` needs both: no opening seen by the mirror AND no shift open on the gateway.
+#[test]
+fn a_z_is_withheld_only_when_neither_the_mirror_nor_the_gateway_has_the_shift() {
+    // The gateway has a shift open the mirror does not remember: the Z closes it.
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.call("NREP", &ok()); // 2
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.kinds(), ["X_REPORT", "Z_REPORT"]);
+    assert_eq!(stand.journal()[0]["result"], json!("match"));
+
+    // The mirror had the shift open and the gateway has none: a divergence, as before — and the
+    // next zero receipt opens a shift again.
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(1, 2500, 1, 2500); // 2..4
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert!(load_state(&stand.state())
+        .expect("state")
+        .open_shifts
+        .contains(REGISTER));
+    gateway.shift_open = false;
+    tap.call("NREP", &ok()); // 5
+    tap.call("NULL", &ok()); // 6
+    let files = stand.spool(&tap);
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(
+        gateway.kinds(),
+        ["SELL", "X_REPORT", "Z_REPORT", "SHIFT_OPEN"]
+    );
+    let journal = stand.journal();
+    assert_eq!(journal[1]["result"], json!("diverged"));
+    assert_eq!(journal[1]["steps"][1]["error_code"], json!("NO_OPEN_SHIFT"));
+    assert_eq!(journal[2]["result"], json!("match"));
+}
+
+#[test]
+fn the_summary_lists_what_is_to_be_mapped_and_only_translate_names_the_cashiers() {
+    const OTHER: &str = "Іваненко Прихований";
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(1, 2500, 1, 2500); // А, cash
+    tap.taxed_sale(2, Some("БА"), "АБ", 2);
+    tap.taxed_sale(3, Some("БА"), "АБ", 0);
+    tap.taxed_sale(4, None, "00", 0);
+    tap.close();
+    let mut other = Tap::new();
+    other.cashier = OTHER.to_owned();
+    other.clock = 100;
+    other.connect(2);
+    other.call("NULL", &ok());
+    other.close();
+    tap.lines.extend(other.lines);
+
+    let stand = Stand::new();
+    let files = stand.spool(&tap);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_maria304-mirror"))
+        .args(["translate", "--summary", "--device-map"])
+        .arg(format!("{DEVICE}={REGISTER}"))
+        .arg("--cashier-map")
+        .arg(format!("{CASHIER_ON_DEVICE}={CASHIER}"))
+        .args(["--tax-map", "А=1"])
+        .args(&files)
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8(output.stdout).expect("utf-8");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let printed: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(
+        printed["to_map"],
+        json!({
+            "cashiers": {
+                CASHIER_ON_DEVICE: {"operations": 4, "mapped": true},
+                OTHER: {"operations": 1, "mapped": false},
+            },
+            "tax_keys": {
+                "-": {"operations": 1, "mapped": false},
+                "А": {"operations": 1, "mapped": true},
+                "БА": {"operations": 2, "mapped": false},
+            },
+            "payment_forms": {
+                "0": {"operations": 3, "mapped": true},
+                "2": {"operations": 1, "mapped": false},
+            },
+        }),
+        "{printed}"
+    );
+    assert!(!text.contains("Вино") && !text.contains("Хліб"), "{text}");
+
+    // The same recording run: no cashier name in the journal or the heartbeat.
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut gateway = Fake::new();
+    stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+    heartbeat.write().expect("written");
+    let journal = std::fs::read_to_string(stand.journal_path()).expect("the journal");
+    assert_eq!(journal.lines().count(), 5);
+    assert!(journal.contains("CASHIER_NOT_MAPPED"), "{journal}");
+    let beat = beat(companions.path()).to_string();
+    for name in [CASHIER_ON_DEVICE, OTHER, "Іваненко"] {
+        assert!(!journal.contains(name), "{name:?} in {journal}");
+        assert!(!beat.contains(name), "{name:?} in {beat}");
+    }
+}
+
 /// The real HTTP client against a one-shot local server: it asks the register's status at the
 /// register's own address, then posts to `/v1/ingress/webcheck` there.
 #[test]
@@ -1125,10 +1877,12 @@ fn the_heartbeat_counts_what_the_run_did_and_says_why_each_divergence_diverged()
         ("commands_posted", 3),
         ("retries", 0),
         ("gateway_5xx", 0),
+        ("gateway_busy_waits", 0),
         ("ignored", 3),
         ("unreadable_lines", 0),
         ("shift_opened", 0),
         ("spool_lines_pending", 0),
+        ("spool_gaps", 0),
         ("state_writes_failed", 0),
         ("journal_writes_failed", 0),
         ("heartbeat_writes_failed", 0),
@@ -1242,6 +1996,7 @@ fn no_tax_number_cashier_goods_card_or_password_reaches_the_heartbeat() {
                 "error_message": format!(
                     "cashier {NAME} ({TAX_NUMBER}) sold '{GOODS}' by card {CARD}: total 25.00 not allowed"
                 )}),
+            retry_after: None,
         },
     ));
     stand
@@ -1490,4 +2245,299 @@ fn the_program_keeps_a_heartbeat_and_its_last_beat_says_it_stopped_and_why() {
         .as_str()
         .is_some_and(|t| t.contains("\"prod\"")));
     assert!(stand.journal().is_empty());
+}
+
+// ── The gateway's "come back" (HTTP 503 GATEWAY_UPDATING / GATEWAY_STARTING) ────────────
+
+const UPDATING: &str = "GATEWAY_UPDATING";
+const STARTING: &str = "GATEWAY_STARTING";
+
+fn seconds(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// One sale (its key [`key`]`(1, 4)`), and with `second` another after it (`key(1, 7)`).
+fn one_sale(stand: &Stand, second: bool) -> Vec<PathBuf> {
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(17, 2500, 1, 2500);
+    if second {
+        tap.sale(18, 1000, 1, 1000);
+    }
+    tap.close();
+    stand.spool(&tap)
+}
+
+#[test]
+fn updating_twice_then_an_answer_is_one_operation_sent_three_times_under_the_same_key() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut gateway = Fake::new();
+    for _ in 0..2 {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some("30"))));
+    }
+
+    let counts = stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect("a pass");
+
+    assert_eq!(gateway.keys(), vec![key(1, 4); 3]);
+    assert_eq!(gateway.posted[0], gateway.posted[2]);
+    assert_eq!(gateway.waits, [seconds(30), seconds(30)]);
+    assert_eq!((counts.matched, counts.diverged), (1, 0), "{counts:?}");
+    let journal = stand.journal();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0]["result"], json!("match"));
+    assert_eq!(journal[0]["steps"].as_array().map(Vec::len), Some(1));
+    assert_eq!(journal[0]["steps"][0]["http"], json!(200));
+    let counters = heartbeat.counters();
+    for (name, value) in [
+        ("gateway_busy_waits", 2),
+        ("commands_posted", 3),
+        ("operations_posted", 1),
+        ("retries", 0),
+        ("gateway_5xx", 0),
+        ("diverged", 0),
+    ] {
+        assert_eq!(counters.get(name), Some(&value), "{name}: {counters:?}");
+    }
+    assert!(heartbeat.errors().is_empty(), "{:?}", heartbeat.errors());
+
+    // Done once: the next pass sends nothing.
+    gateway.posted.clear();
+    stand.pass(&mut gateway, &files).expect("a pass");
+    assert!(gateway.posted.is_empty());
+}
+
+#[test]
+fn starting_without_a_retry_after_or_with_one_that_is_not_seconds_waits_five_seconds() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.queued.push((key(1, 4), come_back(STARTING, None)));
+    gateway
+        .queued
+        .push((key(1, 4), come_back(STARTING, Some("soon"))));
+
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(gateway.waits, [seconds(5), seconds(5)]);
+    assert_eq!(gateway.keys(), vec![key(1, 4); 3]);
+    assert_eq!((counts.matched, counts.diverged), (1, 0));
+}
+
+#[test]
+fn a_retry_after_is_taken_within_one_and_sixty_seconds() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    for retry_after in ["0", "9999", "61", "7"] {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some(retry_after))));
+    }
+
+    stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(
+        gateway.waits,
+        [seconds(1), seconds(60), seconds(60), seconds(7)]
+    );
+}
+
+#[test]
+fn a_gateway_that_says_come_back_for_ten_minutes_stops_the_run_and_the_next_run_sends_it_again() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, true);
+    let companions = tempfile::tempdir().expect("a folder");
+    let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+    let mut gateway = Fake::new();
+    // Far longer than the cap; it would answer after that.
+    for _ in 0..100 {
+        gateway
+            .queued
+            .push((key(1, 4), come_back(UPDATING, Some("60"))));
+    }
+
+    let stop = stand
+        .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+        .expect_err("stopped");
+
+    match &stop {
+        Stop::GatewayUnreachable { what, reason } => {
+            assert_eq!(what, &key(1, 4));
+            assert_eq!(
+                reason,
+                "it still answers HTTP 503 GATEWAY_UPDATING after 600 s of waiting"
+            );
+        }
+        other => panic!("{other}"),
+    }
+    // Ten waits of a minute are the ten minutes; the eleventh "come back" stops the run.
+    assert_eq!(gateway.waits, vec![seconds(60); 10]);
+    assert_eq!(gateway.waits.iter().sum::<Duration>(), run::BUSY_WAIT_CAP);
+    assert_eq!(gateway.keys(), vec![key(1, 4); 11]);
+    // Not done, not journalled; the sale after it was not sent.
+    assert!(stand.journal().is_empty());
+    assert!(load_state(&stand.state()).expect("state").done.is_empty());
+    assert_eq!(heartbeat.counters()["gateway_busy_waits"], 10);
+    let kinds: Vec<String> = heartbeat.errors().into_iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, ["gateway_unreachable"]);
+
+    // The next run sends it again, under the same key, and goes on.
+    gateway.queued.clear();
+    gateway.posted.clear();
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.keys(), vec![key(1, 4), key(1, 7)]);
+    assert_eq!(counts.matched, 2);
+}
+
+#[test]
+fn another_503_or_a_busy_code_under_another_status_is_the_gateways_answer_as_before() {
+    let with_retry_after = |reply: Reply| Reply {
+        retry_after: Some("30".to_owned()),
+        ..reply
+    };
+    for answer in [
+        with_retry_after(refusal(503, "NODE_BLOCKED")),
+        refusal(503, "FN_NOT_PROVISIONED"),
+        refusal(503, "DPS_UNREACHABLE"),
+        with_retry_after(refusal(500, UPDATING)),
+        refusal(502, STARTING),
+    ] {
+        let stand = Stand::new();
+        let files = one_sale(&stand, false);
+        let companions = tempfile::tempdir().expect("a folder");
+        let heartbeat = Heartbeat::new(companions.path()).expect("a heartbeat");
+        let mut gateway = Fake::new();
+        gateway.queued.push((key(1, 4), answer.clone()));
+
+        let counts = stand
+            .pass_with(&mut gateway, &files, &config(), Some(&heartbeat))
+            .expect("a pass");
+
+        let case = format!("{} {}", answer.status, answer.body["error_code"]);
+        assert_eq!(gateway.keys(), [key(1, 4)], "{case}");
+        assert!(gateway.waits.is_empty(), "{case}");
+        assert_eq!(counts.diverged, 1, "{case}");
+        let journal = stand.journal();
+        assert_eq!(journal[0]["result"], json!("diverged"), "{case}");
+        assert_eq!(
+            journal[0]["steps"][0]["http"],
+            json!(answer.status),
+            "{case}"
+        );
+        assert_eq!(
+            journal[0]["steps"][0]["error_code"], answer.body["error_code"],
+            "{case}"
+        );
+        let counters = heartbeat.counters();
+        assert_eq!(counters["gateway_5xx"], 1, "{case}");
+        assert_eq!(counters["gateway_busy_waits"], 0, "{case}");
+    }
+}
+
+#[test]
+fn a_status_query_answered_come_back_is_asked_again_and_the_register_still_checked() {
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = vec![come_back(STARTING, Some("5")), come_back(UPDATING, None)];
+
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+
+    assert_eq!(gateway.status_calls, 3);
+    assert_eq!(gateway.waits, [seconds(5), seconds(5)]);
+    assert_eq!(gateway.keys(), [key(1, 4)]);
+    assert_eq!(counts.matched, 1);
+
+    // Past the cap: the run stops as for a gateway that does not answer, nothing posted.
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = (0..100).map(|_| come_back(UPDATING, Some("60"))).collect();
+    let stop = stand.pass(&mut gateway, &files).expect_err("stopped");
+    match &stop {
+        Stop::GatewayUnreachable { what, reason } => {
+            assert_eq!(what, &format!("GET /v1/status/{REGISTER}"));
+            assert!(reason.contains("600 s"), "{reason}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(gateway.status_calls, 11);
+    assert!(gateway.posted.is_empty());
+
+    // Any other 503 is the status answer it always was: it does not say the mode — no test
+    // register, nothing sent.
+    let stand = Stand::new();
+    let files = one_sale(&stand, false);
+    let mut gateway = Fake::new();
+    gateway.status_queued = vec![refusal(503, "FN_NOT_PROVISIONED")];
+    let stop = stand.pass(&mut gateway, &files).expect_err("stopped");
+    assert!(matches!(stop, Stop::NotTest { .. }), "{stop}");
+    assert!(gateway.waits.is_empty());
+    assert!(gateway.posted.is_empty());
+}
+
+/// The real HTTP client reads `Retry-After` from the status query's answer and from a POST's.
+#[test]
+fn the_http_gateway_reads_the_retry_after_of_an_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        for (code, retry_after) in [(STARTING, 5), (UPDATING, 30)] {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).expect("header");
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().expect("a length");
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("body");
+            let text =
+                json!({"ok": false, "error_code": code, "error_message": "busy"}).to_string();
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .expect("answer");
+        }
+    });
+    let mut gateway = HttpGateway::new(
+        BTreeMap::from([(REGISTER.to_owned(), base)]),
+        Duration::from_secs(10),
+    );
+
+    let status = gateway.status(REGISTER).expect("status");
+    let reply = gateway
+        .post(
+            REGISTER,
+            &json!({"command_type": "SELL", "idempotency_key": "k"}),
+        )
+        .expect("post");
+    server.join().expect("the server");
+
+    assert_eq!(
+        (status.status, status.retry_after.as_deref()),
+        (503, Some("5"))
+    );
+    assert!(run::is_gateway_busy(&status));
+    assert_eq!(
+        (reply.status, reply.retry_after.as_deref()),
+        (503, Some("30"))
+    );
+    assert!(run::is_gateway_busy(&reply));
 }

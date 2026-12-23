@@ -14,7 +14,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Print the exact build and the target it was built for, and exit:
-    /// `prro 0.2.2+16706dfe (x86_64-pc-windows-msvc)`.
+    /// `prro 0.2.3+16706dfe (x86_64-pc-windows-msvc)`.
     Version,
     /// Apply DB migrations (via App::boot) and exit.
     Migrate {
@@ -336,7 +336,9 @@ enum AdminCmd {
         /// Reservation id — 32 hex characters (16 bytes), from the forensic audit / logs.
         #[arg(long)]
         reservation_id: String,
-        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` | `mac-reseed`.
+        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` (the offline documents
+        /// behind it are cancelled) | `not-accepted-offline-deliver-rest` (they are delivered) |
+        /// `mac-reseed`.
         #[arg(long)]
         resolution: String,
         /// The DPS-observed fiscal number — REQUIRED when `--resolution accepted`.

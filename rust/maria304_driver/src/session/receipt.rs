@@ -16,7 +16,8 @@
 //!
 //! # What the next slice does with this
 //!
-//! Nothing calls this module yet.  The dispatcher still ships the frames as
+//! [`super::canonical`] translates what this module parses; the dispatcher
+//! does not call either yet.  It still ships the frames as
 //! `raw_frames` with empty goods and payments; it keeps `PREP` / `BCHN`
 //! outside that list and does not store `comp`, `FOPL` or the receipt-level
 //! adjustment commands at all.  The next slice stores those frames too, calls
@@ -1431,6 +1432,10 @@ const MODE0_TAX_SLOTS: usize = 37;
 const MODE0_TAX_SLOT_WIDTH: usize = 6;
 const MODE0_ARTICLE: usize = 85;
 
+/// The longest goods name a line carries, in characters: article mode 2, 24 in
+/// the head and at most 104 in the tail.
+pub const LINE_NAME_MAX: usize = 24 + 104;
+
 /// `GREN`: width of the padded discount-total name.
 const GREN_DISCOUNT_NAME: usize = 22;
 
@@ -1463,10 +1468,10 @@ fn parse_line(body: &Body<'_>) -> Result<Line, ReceiptParseError> {
     };
     let adjustment = line_adjustment(body, layout)?;
     let name = join_name(&head, &body.tail(layout.fixed));
-    // LAYOUT-OPEN: the documented prefix is exactly ten digits and `#`
-    // (the crate's existing splitter, reused).  Whether the device also
-    // strips a shorter code (4, 6 or 8 digits) is not known; such a name
-    // is kept whole, with no UKTZED.
+    // LAYOUT-OPEN: the documented prefix is exactly ten digits and `#`; the
+    // cash-register program also sends four (a real recording, 2026-12), so
+    // 4, 6, 8 and 10 digits are a code (the crate's splitter).  Whether the
+    // device itself strips a shorter code from the printed name is not known.
     let split = split_uktzed_prefix(&name);
     let uktzed = split.uktzed.map(str::to_string);
     let goods_name = split.name.to_string();

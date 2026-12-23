@@ -1,0 +1,3 @@
+live-dps	maria304_driver	maria304_driver	session::opcodes::tests::a_bare_pzkr_asks_and_one_with_a_number_sets	false
+live-dps	maria304_driver	maria304_driver	session::opcodes::tests::a_name_is_cut_by_characters_and_its_letter_case_counts	false
+live-dps	maria304_driver	maria304_driver	session::opcodes::tests::every_name_is_four_characters_and_stands_in_the_table_once	false

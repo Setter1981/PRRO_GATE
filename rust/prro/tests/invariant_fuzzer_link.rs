@@ -258,6 +258,243 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
+/// Night run 2026-12-22 (seeds dbf0646d…, 1eca948b…): with the shift closed and the link down a
+/// shift open is refused; the program asks the SAME request again, its answer is lost (202), and
+/// the gateway finishes the opening by itself. The witness must know the shift may have moved.
+#[test]
+fn witness_a_refused_shift_open_asked_again_may_complete() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::DropAt { n: 1, took: true },
+            Op::ReplayLast { reg: 0 },
+        ],
+    );
+}
+
+/// The same for a Z refused, asked again under the next shift.
+#[test]
+fn witness_a_refused_z_asked_again_may_complete() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ZReport { reg: 0 },
+            Op::LinkUp,
+            Op::ShiftOpen { reg: 0 },
+            Op::DropAt { n: 1, took: true },
+            Op::Replay { reg: 0, i: 3 },
+        ],
+    );
+}
+
+/// The same request done when it is asked again: it moves the shift past the shift documents asked
+/// after its refusal and before its second asking.
+#[test]
+fn witness_a_refused_shift_open_asked_again_is_the_newest() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::ShiftOpen { reg: 0 },
+            Op::ZReport { reg: 0 },
+            Op::Replay { reg: 0, i: 3 },
+        ],
+    );
+}
+
+/// The person's ruling by the truth on register 0's held document.
+const TRUTHFUL_RULING: lane::Op = lane::Op::Person {
+    reg: 0,
+    press: lane::person::Press::Rule { truthful: true },
+};
+const A_SALE: lane::Op = lane::Op::Doc {
+    reg: 0,
+    kind: lane::Kind::Sale,
+};
+
+/// A sale and the shift's Z issued offline; the link comes back and drops at the drain's `n`-th
+/// wire call (2: the send of the session's BEGIN; 4: the sale's), which never reaches the server;
+/// four rounds later — the drain interrupted, the register selling offline — the ruling.
+fn a_z_cancelled_by_a_ruling(n: usize) -> [lane::Op; 6] {
+    use lane::Op;
+    [
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::ZReport { reg: 0 },
+        Op::DropAt { n, took: false },
+        Op::Ticks(4),
+        TRUTHFUL_RULING,
+    ]
+}
+
+/// PERSON-1. A shop closes its shift offline; the link comes back and drops while the first sale
+/// is delivered, after the tax service took the session's BEGIN. Support looks into the cabinet,
+/// sees the sale is not there and answers the truth: "not accepted (offline)". The ruling cancels
+/// the shift's Z with everything behind the sale and puts the shift in manual reconciliation; from
+/// then on no button brings the register back (each remedy of the lane's table is pressed here,
+/// the senior cashier's Z included: `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`), it neither
+/// sells nor opens a shift, and support itself has only the database. The runbook knows it (§3.5:
+/// "none: escalate"), bd `PRRO_GATE-1m91`.
+#[test]
+#[ignore = "PERSON-1: a known finding, not fixed"]
+fn person_1_a_shift_whose_z_a_ruling_cancelled_has_no_way_out() {
+    let (working, trace) = lane::person::after_every_remedy(&a_z_cancelled_by_a_ruling(4));
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
+/// PERSON-2. The register is sent offline by a person after a Z, a shift is opened offline and a
+/// sale made; the link drops at the first document of the delivery, the session's BEGIN. The
+/// truthful "not accepted (offline)" cancels the shift's own opening with the sale and puts the
+/// shift in manual reconciliation; from then on nothing brings the register back (the senior
+/// cashier's Z: `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`): the shop cannot open a shift the tax
+/// service never heard of, nor get rid of it. The runbook knows it (§3.5: "none: escalate"), bd
+/// `PRRO_GATE-1m91`.
+#[test]
+#[ignore = "PERSON-2: a known finding, not fixed"]
+fn person_2_a_shift_whose_opening_a_ruling_cancelled_has_no_way_out() {
+    use lane::Op;
+    let (working, trace) = lane::person::after_every_remedy(&[
+        Op::ZReport { reg: 0 },
+        Op::Person {
+            reg: 0,
+            press: lane::person::Press::GoOffline,
+        },
+        Op::ShiftOpen { reg: 0 },
+        A_SALE,
+        Op::DropAt { n: 2, took: false },
+        Op::Ticks(4),
+        TRUTHFUL_RULING,
+    ]);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
+/// The way out the product names for a shift whose own Z a ruling cancelled with nothing of the
+/// session delivered: a senior cashier's Z releases the shift and closes it (admin-runbook §3.3).
+#[test]
+fn a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z() {
+    let (working, trace) = lane::person::after_every_remedy(&a_z_cancelled_by_a_ruling(2));
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    assert!(
+        trace.contains("orphaned_shift_escalated=true"),
+        "the shift was stopped by the ruling\nTRACE   {trace}"
+    );
+}
+
+/// The person's steps through the lane, every property judged: the shift above, brought back by
+/// the settle with the table's remedy.
+#[test]
+fn person_the_settle_brings_back_a_shift_whose_z_a_ruling_cancelled() {
+    lane::run_case(1, &a_z_cancelled_by_a_ruling(2));
+}
+
+/// The same, a register the person sent offline over a silent link and never brought back: the
+/// settle presses «Повернутися онлайн».
+#[test]
+fn person_the_settle_brings_back_a_register_sent_offline() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Person {
+                reg: 0,
+                press: lane::person::Press::GoOffline,
+            },
+            Op::LinkDown(lane::Down::Silent),
+            A_SALE,
+        ],
+    );
+}
+
+/// The same, a sale the tax service took and its answer lost: the truthful `accepted`, with the
+/// tax service's own number.
+#[test]
+fn person_a_truthful_accepted_carries_the_servers_number() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[Op::DropAt { n: 1, took: true }, A_SALE, TRUTHFUL_RULING],
+    );
+}
+
+/// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the
+/// ruling is given while the link is down and the drain interrupted (the offline session back in
+/// `OPEN`, the register selling). What the person is told then, by the ruling and by
+/// `resume-delivery` after it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by
+/// the offline drain … contact support" — wrong on both counts, where the runbook (§3.5) promises
+/// `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` and "a Z-report by a senior cashier releases the
+/// shift". The shop stands waiting for support over a thing its own senior cashier could do.
+#[test]
+#[ignore = "PERSON-3: a known finding, not fixed"]
+fn person_3_after_an_interrupted_drain_the_way_out_is_not_named() {
+    let (working, trace) = lane::person::after_every_remedy(&a_z_cancelled_by_a_ruling(2));
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    assert!(
+        trace.contains("a Z-report by a senior cashier releases the shift"),
+        "\nTRACE   the way out is not named:\nTRACE   {trace}"
+    );
+}
+
+/// PERSON-4. The day's shift is opened online, the PC goes down between the tax service's answer
+/// and its confirmation — the opening has its fiscal number, the ledger's row rests in `KVT1` —
+/// and comes back without the link: a sale and the Z offline, the delivery interrupted at the
+/// session's BEGIN, the truthful "not accepted (offline)". The senior cashier's Z, the way out of
+/// this very state, is refused `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`: "the shift's SHIFT_OPEN was
+/// not accepted by the tax service" — it was. The confirmation the release waits for never comes:
+/// the convergence passes by a register that is not `ONLINE` or whose shift is in manual
+/// reconciliation, and a restart (the last step here) does not make it either. The shop neither
+/// sells nor closes the shift, and no button brings it back. The same with any earlier document of
+/// the shift left so, the END of the session before included: `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT`,
+/// to which the runbook (§3.3) says "let the drain finish or rule first" — neither can be done.
+#[test]
+#[ignore = "PERSON-4: a known finding, not fixed"]
+fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
+    use lane::Op;
+    let mut ops = vec![
+        Op::ZReport { reg: 0 },
+        Op::Kill { n: 2, took: false },
+        Op::ShiftOpen { reg: 0 },
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(2));
+    ops.extend([Op::LinkUp, Op::Reboot]);
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
+/// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
+/// accepted", and the shop goes on selling (the shift is open). The link goes, a sale and the Z
+/// again, offline; the delivery stops at the sale; support answers the truth again, "not accepted
+/// (offline)": the sale is given up, the Z behind it cancelled. Where the shift would go to manual
+/// reconciliation (PERSON-1), here the first Z, given up long ago, passes for the shift's live
+/// closing document (`backlog_drain::dead_anchor_of` leaves out `ABORTED` / `REJECTED` /
+/// `CANCELLED`, not a document ruled out), the drain finishes, and the shift is `CLOSED`, the
+/// register `ONLINE`, nobody told — while the tax service has no Z of that shift and holds it open.
+/// A new Z is refused `NO_OPEN_SHIFT`.
+#[test]
+#[ignore = "PERSON-5: a known finding, not fixed"]
+fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
+    use lane::Op;
+    let mut ops = vec![
+        Op::DropAt { n: 1, took: false },
+        Op::ZReport { reg: 0 },
+        TRUTHFUL_RULING,
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(4));
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;

@@ -1,0 +1,8 @@
+test-support	prro	prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	true
+test-support	prro	prro::invariant_fuzzer_reads	harness_reads_and_link	false
+test-support	prro	prro::invariant_fuzzer_reads	harness_reads_only	false
+test-support	prro	prro::invariant_fuzzer_reads	how_long_a_finding_lasts	false
+test-support	prro	prro::invariant_fuzzer_reads	how_long_a_finding_over_a_drained_document_lasts	false
+test-support	prro	prro::invariant_fuzzer_reads	no_document_the_two_shapes_and_what_each_caller_does	false
+test-support	prro	prro::invariant_fuzzer_reads	read_findings_are_well_formed	false
+test-support	prro	prro::invariant_fuzzer_reads	the_held_resolver_never_accepts_on_an_answer_it_cannot_open	false
