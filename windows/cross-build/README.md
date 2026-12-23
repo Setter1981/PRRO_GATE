@@ -49,7 +49,10 @@ bash windows/cross-build/build-one.sh vista32 windows/cross-build/vista-shim/str
 ```
 
 Environment (all optional): `PRRO_TARGET_DIR` (build-one) / `PRRO_TARGET_ROOT` (build-kit) —
-cargo's target folders, default `$HOME/targets/cross-build/<platform>`; `PRRO_PROFILE`
+cargo's target folders, default `$HOME/targets/cross-build/<checkout>/<platform>`, one per
+checkout (two checkouts building into one target folder take each other's artifacts: cargo
+names a path package's artifacts by its place in the workspace and judges them fresh by file
+times — never point two checkouts at one folder); `PRRO_PROFILE`
 `release` (default) or `debug`; `PRRO_TOOLCHAIN` — default the channel of
 `rust/rust-toolchain.toml`; `PRRO_CARGO` — default `cargo` on `PATH`, else
 `$HOME/.cargo/bin/cargo`. `RUSTFLAGS` must not be set: the scripts set the target's flags
