@@ -127,24 +127,48 @@ pub const P12_KNOWN: &[Known] = &[
     },
     Known {
         id: "READ-2 / PRRO_GATE-3sjt",
-        what: "answered 202 (or done), then one late or empty answer to the convergence's tick \
-               sent the document to manual reconciliation (READ-2), and the replay answers \
-               \"terminally failed\" over it (PRRO_GATE-3sjt: 422 FISCAL_REJECTED; INBOX_REJECTED \
-               once the inbox reaper has closed the row)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-2"),
+        what: "answered 202 (or done), then one empty answer to the convergence's tick sent the \
+               document to manual reconciliation (READ-2), and the replay answers \"terminally \
+               failed\" over it (PRRO_GATE-3sjt: 422 FISCAL_REJECTED; INBOX_REJECTED once the \
+               inbox reaper has closed the row). An answer that names an older document of ours \
+               is waited out (PRRO_GATE-l78f)",
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-2", &REPLAY_422),
     },
     Known {
         id: "READ-3 / PRRO_GATE-3sjt",
-        what: "the same, the late or empty answer given to a start (READ-3)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-3"),
+        what: "the same, the empty answer given to a start (READ-3)",
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-3", &REPLAY_422),
     },
     Known {
         id: "READ-12 / PRRO_GATE-3sjt",
         what: "the same, the document followed the tax service's latest check, itself in manual \
                reconciliation, on a true answer (READ-12)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-12"),
+        condition: |hit| refused_over_manual_reconciliation(hit, "READ-12", &REPLAY_422),
+    },
+    Known {
+        id: "READ-5 / PRRO_GATE-3sjt item 5",
+        what: "an offline receipt, answered 200 OFFLINE_LOCAL_ACK and printed; the drain's replay \
+               confirm was told \"no document\" once and sent it to manual reconciliation \
+               (READ-5). The replay refuses it by how its inbox row stands: 422 FISCAL_REJECTED \
+               over a row in progress, where the offline acknowledgement leaves it; 422 \
+               INBOX_REJECTED once the reaper has closed the row over the failed document; 500 \
+               INBOX_LEDGER_DRIFT over a DONE row — not the acknowledgement's: the reaper wrote \
+               it while the document rested OFFLINE_LOCAL_ACK, or the re-issue of an online send \
+               that never left (inline.rs, close_reissued)",
+        condition: |hit| {
+            hit.given[0].status == Some(200)
+                && hit.given[0].code == "OFFLINE_LOCAL_ACK"
+                && refused_over_manual_reconciliation(
+                    hit,
+                    "READ-5",
+                    &[REPLAY_422[0], REPLAY_422[1], (500, "INBOX_LEDGER_DRIFT")],
+                )
+        },
     },
 ];
+
+/// The replay's refusals of a request whose document has failed.
+const REPLAY_422: [(u16, &str); 2] = [(422, "FISCAL_REJECTED"), (422, "INBOX_REJECTED")];
 
 /// PRRO_GATE-dhll: the first answer is the refusal, and in that request the inline confirm was
 /// given a broken answer that is `told`.
@@ -158,19 +182,15 @@ fn refused_by_the_inline_confirm(hit: &Hit, told: fn(&ReadEvent) -> bool) -> boo
 
 /// PRRO_GATE-3sjt over `finding`: the lane recorded that the finding sent THIS document to manual
 /// reconciliation, where it stands; the first answer was 202 or done, and every terminal one is a
-/// replay's own — `INBOX_REJECTED` only with the reaper's row for this request.
-fn refused_over_manual_reconciliation(hit: &Hit, finding: &str) -> bool {
+/// replay's own, one of `answers` — `INBOX_REJECTED` only with the reaper's row for this request.
+fn refused_over_manual_reconciliation(hit: &Hit, finding: &str, answers: &[(u16, &str)]) -> bool {
     hit.finding == Some(finding)
         && hit.state == "REQUIRES_MANUAL_RECONCILIATION"
         && hit.at > 0
         && matches!(hit.given[0].status, Some(200 | 202))
         && (hit.given.iter().filter(|g| g.terminal)).all(|g| {
-            g.status == Some(422)
-                && match g.code.as_str() {
-                    "FISCAL_REJECTED" => true,
-                    "INBOX_REJECTED" => hit.reaped,
-                    _ => false,
-                }
+            (answers.iter()).any(|(status, code)| g.status == Some(*status) && g.code == *code)
+                && (g.code != "INBOX_REJECTED" || hit.reaped)
         })
 }
 
