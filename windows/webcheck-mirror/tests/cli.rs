@@ -363,7 +363,15 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
         r#"{"v":1,"pending":{"4000000001":{"key":"wcanswer:a:1","register":"4000000001","kind":"SELL","at":"2026-12-23T10:00:00Z","sent":1,"command":{"secret":"SecretBread"}}}}"#,
     )
     .unwrap();
-    let mut child = Command::new(BIN)
+    /// Ended with the test, passed or failed.
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = Command::new(BIN)
         .args(
             [
                 &whole[..],
@@ -388,13 +396,24 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let mut child = Running(child);
     let (mut first, mut second) = (String::new(), String::new());
-    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut out = std::io::BufReader::new(child.0.stdout.take().unwrap());
     std::io::BufRead::read_line(&mut out, &mut first).unwrap();
     std::io::BufRead::read_line(&mut out, &mut second).unwrap();
     assert_eq!(second.trim(), "PRINTING 4000000001=front");
     let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
     let listen = base.strip_prefix("http://").unwrap();
+    // The program itself answers 1C (and prints its line from the thread that does).
+    let answered = ureq::post(&format!("{base}/v1/addin/call"))
+        .timeout(std::time::Duration::from_secs(20))
+        .set("Content-Type", "application/json")
+        .send_string(r#"{"v":1,"session":"a","n":1,"method":9,"params":[""]}"#)
+        .unwrap();
+    assert_eq!(answered.status(), 200);
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+    assert!(line.contains("\"method\":9"), "{line}");
     let asked = |args: &[&str]| {
         let output = run(&[&["answer-pending"], args, &["--listen", listen]].concat());
         assert!(output.status.success(), "{args:?}");
@@ -403,8 +422,6 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
     let listed = asked(&["list"]);
     let forgotten = asked(&["forget", "wcanswer:a:1"]);
     let nothing = asked(&["list"]);
-    child.kill().unwrap();
-    child.wait().unwrap();
     assert!(
         listed.starts_with("PENDING wcanswer:a:1 register 4000000001 SELL age "),
         "{listed}"
