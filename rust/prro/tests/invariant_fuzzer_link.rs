@@ -1035,6 +1035,15 @@ async fn after_a_kill_at_a_taken_codes_request(
             ));
         }
         mode = node_mode(lane.db(), &fn_id).await;
+        let settled: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.outcome') || ' by ' \
+                    || json_extract(event_payload_json, '$.trigger') \
+             FROM audit_log WHERE event_type = 'OFFLINE_CODES_REQUEST_CLEARED' ORDER BY audit_id",
+        )
+        .fetch_all(lane.db())
+        .await
+        .unwrap();
+        said.push(format!("the lost answer settled: {settled:?}"));
         said.push(codes_story(&lane).await);
     }
     let cut: Vec<String> = said
@@ -1135,7 +1144,7 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
 /// knows (`OFFLINE_CODES_REQUEST_AMBIGUOUS`) — and the held resolver takes it for somebody else's
 /// (`PeerHoldsOther`) and waits for a person.
 #[tokio::test]
-#[ignore = "CODES-4: a finding, not fixed"]
+#[ignore = "CODES-4 (bd PRRO_GATE-7xpb): a finding, not fixed"]
 async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
     let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
         AfterTheKill::AnswerLostThenHalfOpenSale,
@@ -1161,6 +1170,10 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
     assert_eq!(
         (sale.as_str(), mode.as_str()),
         ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+    assert!(
+        story.contains("the lost answer settled: [\"processed by service_tick\"]"),
         "\nTRACE   {story}"
     );
 }

@@ -553,6 +553,9 @@ pub enum Cause {
     SentOffline,
     /// An online receipt refused for the chain after a kill at a taken codes request (CODES-2).
     ChainRefused,
+    /// An online receipt that never arrived, held behind our own codes request whose answer was
+    /// lost (CODES-4).
+    HeldBehindOurRequest,
     /// Any other document held for a ruling.
     DocumentHeld,
     /// `STOP_MODE` with nothing held.
@@ -611,6 +614,13 @@ pub const REMEDIES: &[Remedy] = &[
         press: &[Press::MacReseed],
         told: "admin-runbook §3.5 (\"The refusal is the chain mismatch (`-12`): `mac-reseed`\"); \
                the maintenance page: \"mac-reseed — only by prro admin resolve-operator-pending\"",
+    },
+    Remedy {
+        cause: Cause::HeldBehindOurRequest,
+        name: "remedy: a receipt held behind our own codes request (CODES-4)",
+        when: When::Once(G4_WAIT),
+        press: &[Press::Rule { truthful: true }],
+        told: "the maintenance page over a held document: «Не прийнято ДПС…»",
     },
     Remedy {
         cause: Cause::SentOffline,
@@ -1552,6 +1562,9 @@ impl Case {
             self.early_remedy(reg, Cause::ShiftDocumentHeld, rounds, &gaps, ruled)
                 .await;
         }
+        if rounds >= G4_WAIT && self.held_behind_our_request(reg).await {
+            self.one_ruling_behind_our_request(reg, rounds, ruled).await;
+        }
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gaps.hold.is_none()
             && self.person.sent_offline.contains(&reg)
@@ -1560,6 +1573,41 @@ impl Case {
             self.early_remedy(reg, Cause::SentOffline, rounds, &gaps, ruled)
                 .await;
         }
+    }
+
+    /// CODES-4's one truthful "not accepted" (its condition holds: the caller asked). Refused — red.
+    async fn one_ruling_behind_our_request(
+        &mut self,
+        reg: usize,
+        rounds: usize,
+        ruled: &mut HashSet<String>,
+    ) {
+        let gaps = self.gaps(reg).await;
+        let before = gaps.hold.as_ref().map(|h| h.reservation_hex.clone());
+        if !before.as_ref().is_some_and(|h| !ruled.contains(h)) {
+            return;
+        }
+        self.findings.insert("CODES-4");
+        self.early_remedy(reg, Cause::HeldBehindOurRequest, rounds, &gaps, ruled)
+            .await;
+        let now = self.gaps(reg).await.hold.map(|h| h.reservation_hex);
+        if now == before {
+            // The process died inside the press (no answer at all): it was not refused, the person
+            // presses again.
+            if self.person.last_report.is_empty() {
+                before.map(|h| ruled.remove(&h));
+                return;
+            }
+            self.note_the_last_rows().await;
+            self.fail(
+                P9,
+                format!(
+                    "register {reg}: the truthful \"not accepted\" of CODES-4 left the hold: {}",
+                    self.person.last_report
+                ),
+            );
+        }
+        self.person.count("CODES-4: one receipt given up");
     }
 
     async fn early_remedy(

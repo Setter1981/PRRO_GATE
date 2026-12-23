@@ -21,12 +21,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proptest::prelude::*;
 use prro::db::invariant_scan::Violation;
+use prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
 use sha2::{Digest, Sha256};
 
 use super::person::Press;
 use super::{active_hold, is_shift_doc, not_issued, AuditRow, Case, Down, Kind, Op};
 use crate::gateway::{self, Pool};
-use crate::link::{CodesCall, CodesFault, Fate, LinkEvent};
+use crate::link::{content_hash, CodesCall, CodesFault, Fate, LinkEvent};
 
 // ─── the generator ────────────────────────────────────────────────────────────────
 
@@ -285,6 +286,23 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                it, a service cash-in too (a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in).",
     },
     CodesFinding {
+        id: "CODES-4",
+        condition: "the register's held document is online, not a shift document, and not at the \
+                    server; the server's latest check is a codes request of that register whose \
+                    answer the link dropped; no resend of the document is inside its window",
+        admitted: "P5 in the settle, for that register: after G4_WAIT rounds the person gives ONE \
+                   truthful `not accepted` over that hold (person::REMEDIES; the receipt given up is \
+                   counted). A ruling refused is red, not tried again",
+        still_demanded: "WORKING after the ruling, and every other property throughout",
+        reproduction: "codes_4_a_receipt_held_behind_our_own_lost_codes_request",
+        note: "The receipt was signed on the old seed over a half-open link (settle_before_document \
+               cannot ask and never refuses the document) and never arrived. The request's hash is in \
+               OFFLINE_CODES_REQUEST_AMBIGUOUS, but the held probe answers PeerHoldsOther and the \
+               hold waits for a person; retry-delivery is refused \
+               DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN, mac-reseed is for a -12 hold only. The way out \
+               is proven by a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted.",
+    },
+    CodesFinding {
         id: "REST-1",
         condition: "a person ruled `not accepted, deliver the rest` over a document the server \
                     holds, the gateway stored it, and the kept tail was delivered as it was signed",
@@ -319,6 +337,8 @@ pub struct Codes {
     unexplained: HashMap<usize, usize>,
     /// CODES-3: the registers the settle made its one sale on.
     one_sale: HashSet<usize>,
+    /// CODES-4: the hashes of the requests the server took whose answer the link dropped.
+    answer_lost: HashSet<[u8; 32]>,
     /// REST-1: the stored rulings "deliver the rest" over a document the server held.
     overruled: Vec<Overruled>,
 }
@@ -376,6 +396,9 @@ impl Case {
             self.person.count(format!("codes request: {fate}"));
             if c.taken_unanswered() {
                 self.reach.insert(ANSWER_LOST);
+                if c.fate == Fate::Unanswered {
+                    self.codes.answer_lost.extend(c.hash);
+                }
             }
             if c.refused == Some(-16) {
                 self.reach.insert(SESSION_OPEN_REFUSAL);
@@ -474,6 +497,43 @@ impl Case {
             self.p3_answer_is_the_truth(idx, None).await;
             self.after_step(&gaps_before).await;
         }
+    }
+
+    /// CODES-4 on register `reg` (see [`CODES_FINDINGS`]). What the server took and what its latest
+    /// check is: the simulated server's word, never the gateway's; the lost answer: the link's.
+    pub(super) async fn held_behind_our_request(&self, reg: usize) -> bool {
+        let fn_id = &self.lane.registers[reg].fn_id;
+        let Some(hold) = active_hold(self.lane.db(), fn_id).await else {
+            return false;
+        };
+        let peer = self.lane.link.peer(fn_id);
+        let taken = (peer.wire_issues().iter())
+            .any(|w| w.document_id.as_ref() == Some(&hold.document_id));
+        let ours_is_the_latest = peer
+            .latest_check()
+            .and_then(|c| content_hash(&c.data_sign))
+            .is_some_and(|h| self.codes.answer_lost.contains(&h));
+        hold.online
+            && !is_shift_doc(&hold.doc_type)
+            && !hold.doc_type.starts_with("OFFLINE_SESSION")
+            && !taken
+            && ours_is_the_latest
+            && !self.a_resend_may_be_on_its_way(&hold.document_id).await
+    }
+
+    /// The document was sent again less than the resend's gap ago: the product refuses "not
+    /// accepted" until the gap is over (`operator_completion`, `ResendInFlight`).
+    async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
+        let (sends, age): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(MIN((julianday('now') \
+                      - julianday(COALESCE(wire_call_started_at, started_at))) * 86400) AS INTEGER) \
+             FROM transport_trace WHERE lower(hex(document_id)) = ? AND is_probe = 0",
+        )
+        .bind(document_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
+        sends >= 2 && age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
     }
 
     /// The gateway stored an untruthful "deliver the rest" over `document_id`: REST-1's register.

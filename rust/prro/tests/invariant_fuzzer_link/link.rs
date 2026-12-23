@@ -147,6 +147,8 @@ pub struct CodesCall {
     pub refused: Option<i32>,
     /// How many codes the server gave.
     pub given: usize,
+    /// The hash of the request's signed content.
+    pub hash: Option<[u8; 32]>,
     /// `node_state.shift_state` of the register when it was asked.
     pub shift_state: String,
 }
@@ -836,6 +838,7 @@ impl DpsChannel for LinkChannel {
                 Some(Ok(answer)) => answer.codes.len(),
                 _ => 0,
             },
+            hash,
             shift_state,
         });
         match (verdict, answered) {
