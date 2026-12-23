@@ -117,14 +117,12 @@ async fn the_page_says_who_ordered_the_offline() {
         ("cli", "Команду дано: командою prro admin."),
     ] {
         if by != "admin_ui" {
-            sqlx::query(
-                "UPDATE gateway_meta SET value = json_set(value, '$.by', ?) WHERE key = ?",
-            )
-            .bind(by)
-            .bind(offline_hold::key(FN))
-            .execute(&stand.pool)
-            .await
-            .unwrap();
+            sqlx::query("UPDATE gateway_meta SET value = json_set(value, '$.by', ?) WHERE key = ?")
+                .bind(by)
+                .bind(offline_hold::key(FN))
+                .execute(&stand.pool)
+                .await
+                .unwrap();
         }
         assert_eq!(term(&stand.pool).await, (by.to_string(), 7_200));
         let path = format!("/kasa/{FN}/obsluhovuvannia");
