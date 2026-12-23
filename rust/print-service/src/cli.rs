@@ -1,0 +1,68 @@
+//! The command line: `--config <file>` serves in the console; `service …` is the Windows service.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::service::{check_name, DEFAULT_NAME};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "print-service",
+    version,
+    about = "Local print service: many printers, one queue each, neutral print elements over local HTTP + JSON",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
+pub struct Cli {
+    /// The settings file (TOML): serve in this console until Ctrl-C.
+    #[arg(long, required = true)]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// The print service as a Windows service: it runs without anybody logged on, starts with
+    /// Windows, and is stopped gracefully by the service manager.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub enum ServiceCommand {
+    /// Register the service (needs an administrator's command prompt). The settings are checked
+    /// first. The service is registered, not started: start it with `sc start <name>` or from
+    /// the Services list.
+    Install {
+        /// The settings file (TOML).
+        #[arg(long)]
+        config: PathBuf,
+        /// The service's name.
+        #[arg(long, default_value = DEFAULT_NAME, value_parser = check_name)]
+        name: String,
+    },
+    /// Stop the service gracefully and take it off the list of services (needs an
+    /// administrator's command prompt). It is never killed. The settings and the log stay.
+    Uninstall {
+        /// The service's name.
+        #[arg(long, default_value = DEFAULT_NAME, value_parser = check_name)]
+        name: String,
+        /// How long to wait for the graceful stop, seconds.
+        #[arg(long, default_value_t = 90)]
+        wait_seconds: u64,
+    },
+    /// What the service manager starts. Not for a console: use `print-service --config` there.
+    Run {
+        /// The settings file (TOML).
+        #[arg(long)]
+        config: PathBuf,
+        /// The service's name.
+        #[arg(long, default_value = DEFAULT_NAME, value_parser = check_name)]
+        name: String,
+    },
+}
