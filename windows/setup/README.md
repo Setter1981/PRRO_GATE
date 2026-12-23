@@ -25,6 +25,10 @@ GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build
 | `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
 | `print-service-on.cmd`, `print-service-off.cmd` | the print service (`rust/print-service`, `docs/operations/print-service.md`) as the Windows service `PrroPrintService`: `rehearsal.ps1 -Action PrintServiceOn / PrintServiceOff`. The first "on" puts the starter settings `print-service.toml` into `%ProgramData%\PrroWebCheckRig\print-service` and stops: a printer must be named there; the next one installs and starts. "off" leaves the settings and the log. Nothing else in the kit turns it on; the gateway is not involved. Ask for Administrator rights themselves. |
 | `print-service-trial.cmd` | `print-service-trial.ps1`: a trial of the print service under a service name, folder and port of its own (install → failed start → start → `GET /v1/printers` → test page into a folder → stop → uninstall), one line per step, nothing left behind when it passes. Run from the unpacked kit; `setup.cmd` does not copy it. **Not run yet** (2026-12-23) |
+| `webcheck-answer-service-on.cmd`, `webcheck-answer-service-off.cmd` | the answering service (`prro-webcheck-mirror answer`) as the Windows service `PrroWebCheckAnswer` on `127.0.0.1:18090`: `rehearsal.ps1 -Action AnswerServiceOn / AnswerServiceOff`. Its registers, cashiers and payment forms are the mapping's; its printers are asked of the print service (one: every register's; several: one question per register). It switches nothing by itself. "off" is refused while the gateway answers 1C |
+| `webcheck-answer-on.cmd`, `webcheck-answer-off.cmd`, `webcheck-answer-status.cmd` | `rehearsal.ps1 -Action WebCheckAnswerOn / WebCheckAnswerOff / WebCheckAnswerStatus`: 1C's add-in `AddIn.vk_WebCheck` is answered by the gateway, or as before; which of the three conditions the PC is in. See **The gateway instead of WebCheck** below and `docs/operations/webcheck-replacement.md` |
+| `webcheck-answer-trial.cmd URL REGISTER CASHIER` | `webcheck-answer-trial.ps1`: the whole chain once, without 1C, on ports (18098, 9128) and in a `%TEMP%` folder of its own. **Issues real documents of the register it is given**, after the word `yes`; never closes the shift; registry and installed services untouched. **Not run yet** (2026-12-23) |
+| `setup-files-only.cmd` | `setup.ps1 -FilesOnly`: everything `setup.cmd` does but the tee: WebCheck's entry points stay as they are. For a PC without WebCheck, or one going straight to `webcheck-answer-on.cmd` |
 | `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
 | `reconcile.cmd [--date YYYY-MM-DD \| --last] [WEBCHECK=TEST]` | `rehearsal.ps1 -Action Reconcile`: `prro-webcheck-mirror reconcile` for the pair (or every pair of the mapping) with the mapping's ports, the comparison journal and the spool — each shift's Z, WebCheck's beside the gateway's, `EQUAL` / `DIFFERS (n lines)`; numbers only. Checked by `tests/reconcile-tests.ps1` (Windows PowerShell 5.1, a stub mirror) |
 | `maria-tap-on.cmd` | `maria-tap.ps1 -Action On`: asks the Maria-304's address, copies the tap (`windows/maria304-tap`) to `%ProgramFiles%\PrroMaria304Tap`, closes its spool folder to all but SYSTEM and Administrators, installs and starts it as the Windows service `PrroMaria304Tap` on `127.0.0.1:9104`; over an installed one: stop, replace the program, start |
@@ -35,6 +39,34 @@ GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build
 The kit's `.ps1` files and `README.txt` are written with a UTF-8 byte-order mark and CRLF by
 `build.sh`: Windows PowerShell 5.1 reads a script without the mark as ANSI and would garble the
 Russian messages. The sources here have neither.
+
+## The gateway instead of WebCheck
+
+What the three actions decide is in `rig-answer.ps1`, pure functions over what was read
+(`tests/answer-mode-tests.ps1`); `rehearsal.ps1` reads, asks and calls the tee's own scripts.
+
+| Condition | Registry | "off" does |
+|---|---|---|
+| WebCheck alone | none of the four ProgIDs is ours | nothing |
+| `tee` | ours, `AddInMode` = `tee` or none | nothing |
+| `answer`, the tee was in use before | ours, `answer` | `mode.ps1 -Mode tee` |
+| `answer`, it was not | ours, `answer`, `InstalledFor` = `answer` | `uninstall.ps1`: WebCheck's class is given its ProgID back |
+| `answer`, no WebCheck on the PC | ours, `answer`, `AddInNothingBehind` = `1` | `uninstall.ps1`: the ProgID is removed |
+
+"on" refuses, changing nothing, unless the gateway answers `GET /v1/status/<fn>` for **every** register
+of the mapping, and the answering service is installed, answers `GET /v1/addin/state` and was
+installed with the same registers at the same addresses. It names every running `1cv8*` process and
+asks for the word `yes` (which of them holds the add-in cannot be told simply: a 64-bit PowerShell
+does not see a 32-bit 1C's modules); then `install.ps1 -Mode answer`, with `-WithoutWebCheck` where
+no WebCheck is registered. `-DryRun` shows, for "on", "off" and the service's "on". The kit's
+registers are TEST ones, and "on" says so.
+
+The service runs as LocalSystem; its state and journal are in `%ProgramData%\PRRO\answer`, readable by
+every user of the PC by default (mirror's README, **The state file**). Its heartbeat goes to the
+companions folder, as the mirror's does.
+
+**Not verified:** nothing of this has run on a PC — not the service, not "on" / "off", not the trial.
+The decisions and the tee's scripts are tested on stand-ins only.
 
 ## Gateway setup: what it reads, from where
 
@@ -142,6 +174,8 @@ self-contained, ASCII, Windows PowerShell 5.1 and pwsh, a fake WebCheck folder (
 `settings.ini` with three registers), a `.cmd` stub for `prro.exe`, injected SAC / Defender
 readings and fake Defender operations; never the real `%ProgramData%\WebCheck`, registry or
 Defender. CI runs both in `windows-smoke` before the gateway build.
+`windows/setup/tests/answer-mode-tests.ps1` (the decisions of **The gateway instead of WebCheck**;
+pure functions, invented data) runs in `webcheck-tee` with the tee's own script tests.
 
 The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
 `--fiscal-mode test` and the demo DPS endpoint. It also always writes, with no question,

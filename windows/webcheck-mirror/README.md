@@ -299,7 +299,27 @@ prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
 | `--repeat-window-seconds N` | How long after an outcome became unknown the same document asked again is the cashier repeating it: 600 by default, 1..3600. |
 | `--print-url URL`, `--printer-map FN=NAME`, `--print-timeout-ms N`, `--print-url-by-session PORT` | The paper: see **What is printed** below. Without them nothing is printed. |
 
-It runs in a console until stopped. `service install` does not take it yet.
+It runs in a console until stopped, or as a Windows service — next.
+
+**As a Windows service** — the same machinery as `run`'s (**As a Windows service** above), a name
+of its own:
+
+```
+prro-webcheck-mirror service install --answer --name PrroWebCheckAnswer ^
+    -- --gateway http://127.0.0.1:8080 --fn-map 4000000001=4000000001 ^
+    --print-url http://127.0.0.1:9120 --printer-map 4000000001=front ^
+    --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions"
+sc start PrroWebCheckAnswer
+```
+
+On a site PC the kit does this (`webcheck-answer-service-on.cmd`). What differs from `run`'s:
+
+| | |
+|---|---|
+| Install | After `--` stand `answer`'s arguments, checked as `answer` checks them. `--state` and `--journal-dir` may be left out: `%ProgramData%\PRRO\answer\state.json` and `…\journal`; the folder is made at the install, **with the rights `%ProgramData%` gives it** — see **The state file** below. The log is `…\logs\webcheck-answer-service-YYYY-MM-DD.log` unless `--log-dir` says otherwise. |
+| Started again | Also after it ended with an error (exit 1: the address is taken, the state file cannot be read), not only after a crash: a till must not stand still because something held the port for a minute. Arguments it was installed with that are now refused (exit 2) are tried again too, to no avail: the log says why. |
+| Stop | Nobody new is let in: 1C gets error 4, and nothing was sent. The calls in hand get their answers, however long the gateway takes, up to `--answer-budget-seconds` and 30 s; then the state file is written once more and the service stops. So `service uninstall` wants `--wait-seconds 180` with the default budget. Windows is told that a shutdown needs that long. A call still not answered by then is left as a power cut would leave it: its document is in the state file as pending, since that is written before a document is sent. |
+| Account | LocalSystem. |
 
 **The call** — one call of 1C, one request; the parameters are strings, numbers, booleans or null:
 
@@ -309,8 +329,9 @@ POST /v1/addin/call
  "method":14,"name":"ProcessCheck","params":["4000000001",false,"<CheckPackage>…",0,0,"",""]}
 200 {"v":1,"ret":true,"params":[… as many …],"error":null}      or  "error":{"code":8,"text":"…"}
 
-GET /v1/addin/state     sessions, documents without a known outcome, orphans, documents that were
-                        not printed — no receipt, no cashier
+GET /v1/addin/state     the registers it was started with (their gateway registers, addresses and
+                        printers), sessions, documents without a known outcome, orphans, documents
+                        that were not printed — no receipt, no cashier
 POST /v1/addin/pending  {"v":1,"action":"list" | "forget" | "resend","key":"wcanswer:…"}
 ```
 
@@ -404,6 +425,9 @@ command leaves the file with its outcome, or with `forget`.
   icacls "%ProgramData%\PRRO\answer" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "PC\account:(OI)(CI)F"
   ```
 
+  As a Windows service it runs as SYSTEM: the last grant is then not needed. For a folder that
+  already holds files, add `/T`.
+
 **Refused instead of sold.** What the table below (**What is not translated**) names as a code
 is here a refusal the cashier sees, with the code — the reuse is literal, so what this entrance
 cannot sell is that list. Of its own: `CASHIER_UNKNOWN` (neither the call nor an `OpenShift` seen by
@@ -476,6 +500,13 @@ are UTC. **Do not give it to `run`**: these calls already are documents of the g
 holds receipts, like the spool, and is masked by the same rule, except that of a `SetParameter` only
 the register's value is kept. Beyond the spool's fields: `answer_error`, `session`, `ts_session`.
 Nothing of a receipt, no cashier and no key is printed to the console.
+
+**The heartbeat.** With `--heartbeat-dir` it keeps `webcheck-answer.heartbeat.json` there, as the
+mirror keeps its own (**Heartbeat** above: shape, timing, `stopped`), for the gateway's telemetry.
+Counters: `calls_answered`, `calls_refused`, `documents_issued`, `outcomes_unknown`, `orphaned`,
+`prints_failed`, `state_writes_failed`, `journal_writes_failed`; current values:
+`documents_pending`, `orphans_kept`, `not_printed_kept`. Meanings:
+[`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-heartbeat.md).
 
 **Several Windows sessions (a terminal server).** One service serves the whole PC, whichever
 session it runs in: the loopback address, the state file, the journal and the list of what was not

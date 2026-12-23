@@ -86,9 +86,11 @@ function Show-Register([string]$when) {
 Step 'Касса'
 try { $status = Get-RegisterStatus }
 catch { Fail "шлюз $Gateway не отвечает о кассе ${Register}: $($_.Exception.Message) Ничего не выпущено." }
+$mode = [string](@(Get-Field $status 'fiscal_mode') -join '')
+$server = switch ($mode) { 'test' { 'ТЕСТОВАЯ (тестовый сервер налоговой)' } 'prod' { 'БОЕВАЯ - документы уйдут в НАСТОЯЩУЮ налоговую' } default { 'режим неизвестен - считайте боевой' } }
 $before = (Get-MachineCondition (Read-WebCheckFacts)).line
 Write-Host "  Шлюз: $Gateway"
-Write-Host "  Касса: $Register - режим $($status.node_mode), смена $($status.shift_state)"
+Write-Host "  Касса: $Register - $server; режим $($status.node_mode), смена $($status.shift_state)"
 Write-Host "  1С на этом компьютере сейчас: $before"
 Write-Host ''
 Write-Host "Проба выпустит НАСТОЯЩИЕ документы кассы ${Register} в той налоговой, на которую настроена эта касса: чек продажи на $Amount грн, внесение $Amount грн и, если смена закрыта, открытие смены; смена останется открытой." -ForegroundColor Yellow
@@ -158,7 +160,7 @@ try {
     $printing = Test-Path -LiteralPath $printExe
     if ($printing) {
         $config = Join-Path $work 'print-service.toml'
-        $toml = "listen = `"127.0.0.1:$PrintPort`"`r`n`r`n[[printer]]`r`nname = `"trial`"`r`nmethod = `"file`"`r`ndir = `"printed`"`r`nbase = `"80mm`"`r`ncode_page = `"cp1251`"`r`n"
+        $toml = "listen = `"127.0.0.1:$PrintPort`"`r`n`r`n[[printer]]`r`nname = `"trial`"`r`nmethod = `"file`"`r`ndir = `"$($out.Replace('\', '/'))`"`r`nbase = `"80mm`"`r`ncode_page = `"cp1251`"`r`n"
         [IO.File]::WriteAllText($config, $toml, $utf8)
         Start-Trial $printExe @('--config', $config) 'print-service' "http://127.0.0.1:$PrintPort/v1/printers"
         Write-Host "  служба печати: порт $PrintPort, принтер - файлы в $out"
