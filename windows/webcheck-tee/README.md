@@ -134,8 +134,9 @@ on the PC ([its README](../webcheck-mirror/README.md), **Answering in WebCheck's
 with their numbers, both names and parameter counts, that each returns a value, the property
 `vkFN` / `вкФН`, and `GetLastError` — the number and text of the last call's error, which the
 service names in every answer. Everything else is one request to the service, whose answer becomes
-the return value and the parameters. What each method answers, how a document whose outcome is not
-known is dealt with, and what cannot be sold this way is in the service's README.
+the return value and the parameters. A document whose outcome is not known is false with «Результат
+невідомий. Повторіть цей самий чек без змін.»: the same receipt repeated is one receipt. How that
+works, what each method answers and what cannot be sold this way is in the service's README.
 
 **When the service does not answer** — not running, silent, an answer that is none: the call is
 false, its parameters as 1C passed them, and `GetLastError` is 4, «Шлюз не відповідає». Nothing is

@@ -132,8 +132,7 @@ pub mod error {
 }
 
 /// The outcome of the document this call sent is not known.
-pub const UNKNOWN_OUTCOME: &str =
-    "Результат невідомий: документ ще обробляється. Не повторюйте чек, зачекайте";
+pub const UNKNOWN_OUTCOME: &str = "Результат невідомий. Повторіть цей самий чек без змін.";
 /// An earlier document of the register is still without an outcome; nothing was sent.
 pub const PREVIOUS_IN_PROGRESS: &str = "Попередній документ ще обробляється";
 pub const NO_ANSWER: &str = "Шлюз не відповідає";

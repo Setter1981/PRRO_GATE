@@ -329,7 +329,7 @@ gateway's message with its code in brackets, the number 8 (no open shift), 1006 
 |---|---|---|
 | issued | true and the figures | nothing |
 | not issued for certain: refused, the gateway not reached, or still being updated / started when the budget ends | false and the reason | nothing |
-| **not known**: still in progress when the budget ends, or no answer after sending | false, «Результат невідомий: документ ще обробляється. Не повторюйте чек, зачекайте» | the command with its key, as PENDING |
+| **not known**: still in progress when the budget ends, or no answer after sending | false, «Результат невідомий. Повторіть цей самий чек без змін.» — the same text for both kinds below; the journal and the state say which | the command with its key, as PENDING |
 
 **The service never makes a document the cashier did not ask for at that moment.** The gateway has
 no question "what became of this key": asking is sending the same command again under the same key.
