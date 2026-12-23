@@ -420,7 +420,87 @@ async fn the_page_offers_both_rulings_only_with_documents_behind() {
     }
 }
 
+/// "Deliver the rest" pressed on the page: the question it asks first says how many receipts will be
+/// delivered and that they stay valid, and changes nothing; confirmed, the answer names them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_says_how_many_receipts_deliver_the_rest_delivers() {
+    use admin_ui_common::{post, send, visible_text};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, CASHIER_A, 4).await;
+    held(&g, 2, true).await;
+    let_the_window_pass(pool).await;
+    let reservation = pending_reservation_hex(pool).await;
+    let router = admin_router(&g, runner(&g));
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia/resolve-operator-pending");
+    let mut form = vec![
+        ("reservation_id", reservation.as_str()),
+        ("resolution", DELIVER_REST),
+        ("csrf", csrf.as_str()),
+    ];
+
+    let before = (ledger(pool).await, docs(pool).await);
+    let asked = send(&router, post(&path, Some(&cookie), &form)).await;
+    assert_eq!(asked.status.as_u16(), 200, "{}", asked.body);
+    let question = visible_text(&asked.body);
+    assert!(
+        question.contains(
+            "наступні офлайн-документи цієї офлайн-сесії (їх 2) — передано: чеки, видані \
+             покупцям, лишаються чинними."
+        ),
+        "{question}"
+    );
+    assert_eq!((ledger(pool).await, docs(pool).await), before, "only asked");
+
+    form.push(("confirm", "1"));
+    let done = send(&router, post(&path, Some(&cookie), &form)).await;
+    assert_eq!(done.status.as_u16(), 200, "{}", done.body);
+    let answer = visible_text(&done.body);
+    assert!(
+        answer.contains("Наступних офлайн-документів: 2 — служба передасть їх сама."),
+        "{answer}"
+    );
+    assert!(!answer.contains("Скасовано наступних"), "{answer}");
+    assert_eq!(states(&docs(pool).await)[3..], [RMR, OLA, OLA]);
+    clean(pool).await;
+}
+
 // ─── c4: the re-chain refused ───────────────────────────────────────────────────────────────────
+
+/// The tax service cannot be asked for its latest check after the ruling: nothing is sent, and the
+/// Warning row names the ruled-out document the kept receipts stand behind. Asked again, it answers,
+/// and they are delivered.
+#[tokio::test]
+async fn c4_a_tip_not_read_sends_nothing_and_names_the_ruled_out_document() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    backlog(&g, CASHIER_A, 4).await;
+    held(&g, 2, true).await;
+    ruled(&g, DELIVER_REST).await;
+    let before = docs(pool).await;
+    let sends = g.tax.sends();
+    g.tax.last_chk_down(true);
+
+    next_drain(&g).await;
+
+    let row = the_row(pool, "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ").await;
+    assert_eq!(row["ruled_out_lnds"], json!([before[3].lnd]), "{row}");
+    assert!(row.get("request_sha256").is_none(), "no code request lost");
+    assert_eq!(docs(pool).await, before, "nothing changed");
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    clean(pool).await;
+
+    g.tax.last_chk_down(false);
+    let minute = Duration::from_secs(60);
+    g.app.advance_drain_backoff_for_testing(FN, minute).await;
+    probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    if node_mode(pool).await != "ONLINE" {
+        next_drain(&g).await;
+    }
+    delivered_onto(&g, &before, 4, &before[2].own).await;
+    works(&g, CASHIER_A).await;
+}
 
 /// The register's keys, one cashier's missing while named.
 struct Keys(Arc<Mutex<Option<String>>>);

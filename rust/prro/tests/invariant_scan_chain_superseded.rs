@@ -679,6 +679,85 @@ async fn two_chained_superseded_documents_rewind_to_what_stands_before_the_first
     assert_eq!(scan(&pool).await.unwrap(), vec![]);
 }
 
+// ── an ABORTED document signed before a re-chain: its link followed to the hash of today ──
+
+const OLA: &str = "OFFLINE_LOCAL_ACK";
+
+/// The journal row of a re-chain that gave each document `(id, printed hash, new hash)` its new hash.
+async fn rechain_row(pool: &SqlitePool, documents: &[(DocumentId, [u8; 32], [u8; 32])]) {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let documents: Vec<serde_json::Value> = documents
+        .iter()
+        .map(|(id, printed, new)| {
+            serde_json::json!({
+                "document_id": hex(id.as_bytes()),
+                "printed_sha256": hex(printed),
+                "new_sha256": hex(new),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({ "documents": documents });
+    prro::db::repositories::audit_log::append(
+        pool,
+        "node_state",
+        FN,
+        "OFFLINE_TAIL_RECHAINED",
+        prro::db::models::enums::Severity::Warning,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    .unwrap();
+}
+
+/// A re-chain excuses the link to the document the aborted one was signed onto — not to any
+/// re-chained document: linked to one that is not the live tip, it is a fork.
+#[tokio::test]
+async fn an_aborted_document_on_a_rechained_document_that_is_not_the_tip_is_flagged() {
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    seed_node_state(&pool, shift, Some(h(10))).await;
+    let first = seed_off(&pool, shift, 9, OLA, None, h(9), false).await;
+    let second = seed_off(&pool, shift, 10, OLA, Some(h(9)), h(10), false).await;
+    rechain_row(&pool, &[(first, h(0xA9), h(9)), (second, h(0xAA), h(10))]).await;
+    let aborted = seed_off(&pool, shift, 11, "ABORTED", Some(h(0xAA)), h(11), false).await;
+    assert_eq!(breaks(&pool).await, [], "signed onto the tip as printed");
+    sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE document_id = ?")
+        .bind(&h(0xA9)[..])
+        .bind(DbDocumentId(aborted))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(breaks(&pool).await, [11], "signed onto the one before it");
+}
+
+/// The re-chained document the aborted one was signed onto is ruled out afterwards: the live tip has
+/// gone back past it, the link still leads to it, no break. A link that leads to ANOTHER re-chained
+/// document — neither the ruled-out one nor the live tip — is a fork.
+#[tokio::test]
+async fn an_aborted_document_on_a_rechained_document_ruled_out_since_is_judged_by_that_document() {
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    seed_node_state(&pool, shift, Some(h(9))).await;
+    let first = seed_off(&pool, shift, 8, OLA, None, h(8), false).await;
+    seed_off(&pool, shift, 9, OLA, Some(h(8)), h(9), false).await;
+    let ruled_out = seed_off(&pool, shift, 10, RMR, Some(h(9)), h(10), true).await;
+    rechain_row(
+        &pool,
+        &[(first, h(0xA8), h(8)), (ruled_out, h(0xAA), h(10))],
+    )
+    .await;
+    let aborted = seed_off(&pool, shift, 11, "ABORTED", Some(h(0xAA)), h(11), false).await;
+    assert_eq!(scan(&pool).await.unwrap(), vec![]);
+    sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE document_id = ?")
+        .bind(&h(0xA8)[..])
+        .bind(DbDocumentId(aborted))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(breaks(&pool).await, [11]);
+}
+
 /// `last_taken_before`: the hash and the documents passed over, the nearest first; nothing passed —
 /// the document's own link; superseded documents whose links go round — its own link too, no loop.
 #[tokio::test]

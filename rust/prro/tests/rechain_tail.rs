@@ -767,6 +767,40 @@ async fn refused_another_live_document_behind_the_first() {
     }
 }
 
+/// An undelivered offline document of ANOTHER offline session behind the first is not of the tail.
+/// CRAFTED: a document of the tail bound to a session closed before.
+#[tokio::test]
+async fn refused_a_document_of_another_session_behind_the_first() {
+    let (g, _) = recorded_gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let ambiguity = tail_of_four(&g).await;
+    let third = tail(pool).await[2].lnd;
+    let other = "11".repeat(16);
+    execute(
+        pool,
+        &format!(
+            "INSERT INTO offline_sessions(offline_session_id, fiscal_number, state, opened_at, \
+                closed_at) \
+             VALUES (X'{other}', '{FN}', 'CLOSED', '2026-12-01T08:00:00Z', '2026-12-01T09:00:00Z')"
+        ),
+    )
+    .await;
+    execute(
+        pool,
+        &format!(
+            "UPDATE fiscal_documents SET offline_session_id = X'{other}' WHERE lnd = {third}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        refused_unchanged(&g, &ambiguity).await,
+        RechainRefusal::UnexpectedDocument {
+            lnd: third,
+            state: "OFFLINE_LOCAL_ACK".to_string()
+        }
+    );
+}
+
 /// A delivery reservation of the document at `lnd`, its call not started.
 async fn reserve(pool: &SqlitePool, lnd: i64) {
     execute(
