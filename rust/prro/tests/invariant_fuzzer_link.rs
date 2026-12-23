@@ -893,6 +893,8 @@ enum AfterTheKill {
     OfflineSale,
     /// The link down at the start, then back; a sale online.
     OnlineSale,
+    /// No death: only the request's answer lost; a sale online over a half-open link; the link back.
+    AnswerLostThenHalfOpenSale,
 }
 
 /// The process dies at the automatic codes request, the server took it; six rounds of the link up
@@ -913,12 +915,18 @@ async fn after_a_kill_at_a_taken_codes_request(
     {
         let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
         let fn_id = lane.fns()[0].clone();
-        if down {
-            lane.link.down_after_a_codes_kill(true);
+        if after == AfterTheKill::AnswerLostThenHalfOpenSale {
+            a_codes_request_under(&mut lane, Some(link::CodesFault::Drop { took: true })).await;
+            lane.link.set(LinkState::HalfOpen);
+        } else {
+            lane.link.down_after_a_codes_kill(down);
+            a_codes_request_under(&mut lane, Some(link::CodesFault::Kill { took: true })).await;
+            assert_eq!(lane.kills, 1);
         }
-        a_codes_request_under(&mut lane, Some(link::CodesFault::Kill { took: true })).await;
-        assert_eq!(lane.kills, 1);
-        said.push(format!("after the kill: {}", describe(&lane, &fn_id).await));
+        said.push(format!(
+            "after the request: {}",
+            describe(&lane, &fn_id).await
+        ));
         if up_before_the_sale {
             lane.link.set(LinkState::Up);
         }
@@ -1114,6 +1122,42 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
     let acts = ["retry-delivery", "mac-reseed", "sale", "sale"];
     let (sale, mode, story) =
         after_a_kill_at_a_taken_codes_request(AfterTheKill::OnlineSale, &acts).await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+}
+
+/// CODES-4. The answer of a taken codes request is lost; before anything can ask the tax service
+/// again, a receipt is sold over a half-open link: it is signed on the old seed, never arrives, and
+/// is held. When the link is back the tax service's latest check is OUR request, which the ledger
+/// knows (`OFFLINE_CODES_REQUEST_AMBIGUOUS`) — and the held resolver takes it for somebody else's
+/// (`PeerHoldsOther`) and waits for a person.
+#[tokio::test]
+#[ignore = "CODES-4: a finding, not fixed"]
+async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
+    let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
+        AfterTheKill::AnswerLostThenHalfOpenSale,
+        &["check-held", "retry-delivery", "mac-reseed", "sale"],
+    )
+    .await;
+    assert_eq!(
+        (sale.as_str(), mode.as_str()),
+        ("ACK", "ONLINE"),
+        "\nTRACE   {story}"
+    );
+}
+
+/// CODES-4's way out: the truthful "not accepted" gives the receipt up, and the next one is
+/// chained on the request.
+#[tokio::test]
+async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted() {
+    let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
+        AfterTheKill::AnswerLostThenHalfOpenSale,
+        &["not-accepted", "sale", "sale"],
+    )
+    .await;
     assert_eq!(
         (sale.as_str(), mode.as_str()),
         ("ACK", "ONLINE"),

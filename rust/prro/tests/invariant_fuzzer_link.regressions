@@ -14,3 +14,4 @@ cc 6759b6aa6022fd29f30f596fd96e7ff722fec06b7d83c8914f99a0e64c06cbce # shrinks to
 cc 7decaef462d14eae47f9dda779f33f7b19586551eaabc63b4ef2eea7a76fa6c1 # shrinks to (1, [Kill { n: 2, took: false }, ZReport { reg: 0 }, ShiftOpen { reg: 0 }, Doc { reg: 0, kind: Sale }, Doc { reg: 0, kind: Sale }, LinkUp, Ticks(1), Replay { reg: 0, i: 0 }, LinkUp, LinkDown(Refused), RefuseAt { n: 1 }, Doc { reg: 0, kind: Sale }, ReplayLast { reg: 0 }, Replay { reg: 0, i: 44 }, Doc { reg: 0, kind: Sale }, Doc { reg: 0, kind: Sale }])
 cc 26fb5e5340888a7565e50d38cf6b6820d27aa11607c671aa8c409318cd450e45 # CODES-3: a shift open in KVT1 behind our own codes request
 cc b35967c1ab2dd7a3aed52a1c6a8d377fe9da3cf22444a3b4dd9b48fef949c2b2 # 2400 cases on 7a8e2928: the lane's own bug, a codes kill's "link down" left for a later kill
+cc 6c2c6e557c270aca35c7343deda20ae93e9b7c0af38e89379da70082fbe153cf # 2400 cases on 7583ca41: CODES-4, an online receipt held behind our own lost codes request
