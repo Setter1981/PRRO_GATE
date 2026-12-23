@@ -1,3 +1,5 @@
+live-dps	prro	prro::forced_offline_entrances	a_command_without_a_term_says_nothing_of_a_hold	false
 live-dps	prro	prro::forced_offline_entrances	the_command_line_holds_for_its_term	false
 live-dps	prro	prro::forced_offline_entrances	the_commands_option	false
 live-dps	prro	prro::forced_offline_entrances	the_page_asks_for_the_term_and_says_until_when	false
+live-dps	prro	prro::forced_offline_entrances	the_page_says_who_ordered_the_offline	false

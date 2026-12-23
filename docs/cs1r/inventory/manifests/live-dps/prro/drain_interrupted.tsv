@@ -6,6 +6,7 @@ live-dps	prro	prro::drain_interrupted	a4_the_tax_service_says_not_online_while_i
 live-dps	prro	prro::drain_interrupted	a_held_document_keeps_the_register_selling_offline_in_either_order_of_the_ticks	false
 live-dps	prro	prro::drain_interrupted	a_normal_return_delivers_the_backlog_in_the_probes_own_pass	false
 live-dps	prro	prro::drain_interrupted	a_shutdown_during_the_probe_begins_no_drain	false
+live-dps	prro	prro::drain_interrupted	an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline	false
 live-dps	prro	prro::drain_interrupted	b10_the_hold_on_the_session_begin	false
 live-dps	prro	prro::drain_interrupted	b11_the_detached_shifts_document_held_interrupted_and_healed	false
 live-dps	prro	prro::drain_interrupted	b12_nothing_else_passes_the_fence	false
