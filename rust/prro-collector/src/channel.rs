@@ -11,7 +11,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::state::AppState;
 use crate::util::ts;
-use crate::web::{esc, seg};
+use crate::web::{esc, seg, when};
 
 /// After so many reports without the wished channel the page says it was not done. Three: the
 /// first one's answer may be what brings the wish, the gateway reports what came of it within a
@@ -136,8 +136,74 @@ fn refused_words(code: &str) -> &str {
     }
 }
 
-/// The installation page's block: the channel in force, what was wished and what came of it, and
-/// the form.
+fn outcome_words(outcome: &str) -> &str {
+    match outcome {
+        "confirmed" => "встановлено, працює",
+        "rolled_back" => "не запрацювала, повернуто попередню",
+        "not_installed" => "не встановлено",
+        other => other,
+    }
+}
+
+/// Are the updates on (HTML).
+pub(crate) fn switch_cell(u: &Updates) -> &'static str {
+    if u.enabled {
+        "увімкнені"
+    } else {
+        "<span class=\"b n\">вимкнені</span>"
+    }
+}
+
+/// The release that waits to be installed and since when (HTML); `—` — none, or not said.
+pub(crate) fn waiting_cell(st: &AppState, u: &Updates) -> String {
+    match &u.waiting {
+        Some(w) => format!(
+            "{}{}",
+            esc(&w.version),
+            if w.since.is_some() {
+                format!(" (з {})", when(st, &w.since))
+            } else {
+                String::new()
+            }
+        ),
+        None => "—".into(),
+    }
+}
+
+/// The last installation: the version, how it ended, when (HTML); `—` — none, or not said.
+pub(crate) fn last_install_cell(st: &AppState, u: &Updates) -> String {
+    match &u.last_install {
+        Some(i) => format!(
+            "{}: {}, {}",
+            esc(&i.version),
+            esc(outcome_words(&i.outcome)),
+            when(st, &Some(i.at.clone()))
+        ),
+        None => "—".into(),
+    }
+}
+
+/// How the updates are installed there: on or off, by whom, what waits, how the last one ended
+/// (HTML).
+fn installing(st: &AppState, says: Option<&Updates>) -> String {
+    let Some(u) = says else {
+        return "Оновлення: —".into();
+    };
+    format!(
+        "Оновлення: {}; встановлюються: {}; чекає на встановлення: {}; останнє встановлення: {}",
+        switch_cell(u),
+        match u.only_by_button {
+            Some(true) => "лише за кнопкою на ПК",
+            Some(false) => "самі",
+            None => "—",
+        },
+        waiting_cell(st, u),
+        last_install_cell(st, u)
+    )
+}
+
+/// The installation page's block: the channel in force, what was wished and what came of it, how
+/// the updates are installed there, and the form.
 pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::Result<String> {
     let mut conn = st.pool.acquire().await?;
     let (json, reported): (Option<String>, Option<String>) = sqlx::query_as(
@@ -183,18 +249,14 @@ pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::
         None if reported.is_none() => "звітів не було".to_string(),
         None => "шлюз не повідомляє (старша версія)".to_string(),
         Some(u) => {
-            let mut parts = Vec::new();
-            if !u.enabled {
-                parts.push("оновлення вимкнені".to_string());
-            }
-            parts.push(match (&u.channel_set_by, &u.channel_set_at) {
+            let mut parts = vec![match (&u.channel_set_by, &u.channel_set_at) {
                 (Some(by), at) => format!(
                     "канал вибрано {}{}",
                     chosen_by(by),
                     at.as_deref().map(|a| format!(", {a}")).unwrap_or_default()
                 ),
                 _ => "канал із файлу налаштувань".to_string(),
-            });
+            }];
             if let Some(what) = &u.last_check {
                 parts.push(format!(
                     "остання перевірка: {}{}",
@@ -209,8 +271,10 @@ pub(crate) async fn block(st: &AppState, install_id: &str, csrf: &str) -> sqlx::
         }
     };
     b.push_str(&format!(
-        "<p id=\"channel-reported\" class=\"m\">За останнім звітом: {}</p>",
-        esc(&detail)
+        "<p id=\"channel-reported\" class=\"m\">За останнім звітом: {}</p>\
+         <p id=\"updates-installed\">{}</p>",
+        esc(&detail),
+        installing(st, says.as_ref())
     ));
     b.push_str(&format!(
         "<form method=\"post\" action=\"{}/install/{}/channel\">\

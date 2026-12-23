@@ -7,7 +7,9 @@
 //!   registers' fiscal numbers and a problem document's numbers, per register what its receipt
 //!   header prints (the business's name and tax number — ЄДРПОУ or a sole proprietor's taxpayer
 //!   number —, the shop's name and address), the moments of every offline session's stages
-//!   ([`offline_sessions`]), process / host figures, crash locations, log call sites; NO receipt content, XML, cashier data, hostname or free text;
+//!   ([`offline_sessions`]), its settings and the NUMBER of its cashiers, the gateway's own
+//!   updates, process / host figures, crash locations, log call sites; NO receipt content, XML,
+//!   cashier names or tax numbers, hostname or free text;
 //! * level 2 — "Розширена діагностика" (needs level 1): adds the PROBLEM documents in full
 //!   (`cases`), crash / log messages, companions' error texts, the hostname.
 //!
@@ -84,8 +86,14 @@ pub struct TelemetryHandle {
     pub companions_dir: PathBuf,
     /// Where crash records are written and read.
     pub crashes_dir: PathBuf,
-    /// The registry in force — the cashiers' key end dates (`key_expires_in_days`).
+    /// The registry in force — the cashiers' key end dates (`key_expires_in_days`) and how many
+    /// cashiers a register has (`cashiers`).
     pub registry: Option<crate::runtime::bindings::RegistryHandle>,
+    /// `[offline] emergency_regime` (`settings.offline_limits_lifted`).
+    pub offline_limits_lifted: bool,
+    /// The gateway asks for offline codes by itself (`[offline] auto_replenish_codes`;
+    /// `settings.auto_code_request`).
+    pub auto_code_request: bool,
 }
 
 impl TelemetryHandle {
@@ -108,13 +116,15 @@ impl TelemetryHandle {
             started_at,
             secure_db_path: cfg.database.secure_db_path.clone(),
             registry: None,
+            offline_limits_lifted: cfg.offline.emergency_regime,
+            auto_code_request: cfg.offline.auto_replenish().enabled,
             db_path,
         }
     }
 }
 
 impl TelemetryHandle {
-    /// Read the cashiers' key end dates from the registry in force.
+    /// Read the cashiers' key end dates and their number from the registry in force.
     pub fn with_registry(mut self, registry: crate::runtime::bindings::RegistryHandle) -> Self {
         self.registry = Some(registry);
         self

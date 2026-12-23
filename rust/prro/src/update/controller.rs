@@ -763,12 +763,35 @@ impl UpdateController {
         Ok(true)
     }
 
-    /// What a report says of the updates: words of ours and the channels' names only — no
-    /// address, no path.
+    /// What a report says of the updates: words of ours, versions and the channels' names only —
+    /// no address, no path. It reads what is kept already and changes nothing; what cannot be
+    /// read is left out.
     pub async fn for_report(&self, pool: &sqlx::SqlitePool) -> prro_telemetry_contract::Updates {
         let now = self.channel(pool).await.unwrap_or_default();
         let (by, at) = now.set.unzip();
         let look = self.last_look();
+        let waiting = match self.staged() {
+            Some(staged) => Some(prro_telemetry_contract::UpdateWaiting {
+                version: staged.release.version.to_string(),
+                since: pending::recorded_since(pool, chrono::Utc::now())
+                    .await
+                    .map(crate::telemetry::rfc3339),
+            }),
+            None => None,
+        };
+        // The last install that ENDED: one under way has no outcome yet.
+        let last_install = state::load(&self.layout.state_file())
+            .ok()
+            .flatten()
+            .filter(|st| st.phase.is_terminal())
+            .and_then(|st| {
+                let at = chrono::DateTime::parse_from_rfc3339(&st.updated_at).ok()?;
+                Some(prro_telemetry_contract::UpdateInstall {
+                    version: st.to_version,
+                    at: crate::telemetry::rfc3339(at.with_timezone(&chrono::Utc)),
+                    outcome: st.phase.as_str().to_string(),
+                })
+            });
         prro_telemetry_contract::Updates {
             enabled: self.cfg.enabled,
             channel: now.name.filter(|n| channel::valid_name(n)),
@@ -786,6 +809,12 @@ impl UpdateController {
                     at: r.at,
                 }
             }),
+            only_by_button: auto_install::mode(pool)
+                .await
+                .ok()
+                .map(|mode| mode == AutoInstall::OnRequest),
+            waiting,
+            last_install,
         }
     }
 

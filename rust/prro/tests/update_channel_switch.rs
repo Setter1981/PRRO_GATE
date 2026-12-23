@@ -31,6 +31,7 @@ use prro::update::decision::Snapshot;
 use prro::update::manifest::{
     generate_key_pair, manifest_for_package, sign_manifest, ReleaseFacts, TrustRoot,
 };
+use prro::update::state::{self, Phase, UpdateState, STATE_SCHEMA_VERSION};
 use prro::update::{pending, Trust, Urgency};
 use prro_telemetry_contract as c;
 use sqlx::SqlitePool;
@@ -336,9 +337,10 @@ async fn the_collectors_wish_switches_the_channel_once_and_the_reports_say_it() 
         c::Updates {
             enabled: true,
             channel: Some("demo".into()),
+            only_by_button: Some(false),
             ..c::Updates::default()
         },
-        "the config file's own channel, nothing looked at yet"
+        "the config file's own channel, nothing looked at yet, nothing waits or was installed"
     );
     assert_eq!(r.channel().await, ("pilot".into(), by("collector")));
     assert_eq!(
@@ -540,6 +542,104 @@ async fn what_the_old_channel_staged_is_not_installed_after_the_switch() {
         r.report_at(30).await.last_check.as_deref(),
         Some("up_to_date")
     );
+}
+
+/// The reports say who installs a release that is ready, which one waits and since when, and how
+/// the last installation that ENDED came out — each from what the gateway keeps anyway, which a
+/// report only reads; what cannot be believed or read is left out and the report still goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reports_say_who_installs_what_waits_and_how_the_last_install_ended() {
+    let mut r = Rig::new(|_| {}).await;
+    r.updates.check().await.unwrap();
+    auto_install::set(&r.main, AutoInstall::OnRequest, "test")
+        .await
+        .unwrap();
+    let kept = "2026-12-20T07:08:09.123456+00:00";
+    let meta = |key: &'static str| prro::problems::store::meta_get(&r.main, key);
+    assert!(meta(pending::SINCE_KEY).await.unwrap().is_some());
+    prro::problems::store::meta_set(&r.main, pending::SINCE_KEY, kept)
+        .await
+        .unwrap();
+    let said = r.updates.for_report(&r.main).await;
+    assert_eq!(said.only_by_button, Some(true));
+    assert_eq!(
+        said.waiting,
+        Some(c::UpdateWaiting {
+            version: "0.2.0".into(),
+            since: Some("2026-12-20T07:08:09Z".into()),
+        })
+    );
+    assert_eq!(said.last_install, None);
+
+    // A time that cannot be believed is no time — and stays as it is: the updater's own to mend.
+    let ahead = (Utc::now() + Duration::days(2)).to_rfc3339();
+    for stored in [ahead.as_str(), "yesterday"] {
+        prro::problems::store::meta_set(&r.main, pending::SINCE_KEY, stored)
+            .await
+            .unwrap();
+        let waiting = r.updates.for_report(&r.main).await.waiting.unwrap();
+        assert_eq!((waiting.version.as_str(), waiting.since), ("0.2.0", None));
+        assert_eq!(
+            meta(pending::SINCE_KEY).await.unwrap().as_deref(),
+            Some(stored),
+            "a report changes nothing"
+        );
+    }
+
+    let file = r.updates.layout().state_file();
+    for (phase, outcome) in [
+        (Phase::Quiescing, None),
+        (Phase::Swapping, None),
+        (Phase::AwaitingConfirmation, None),
+        (Phase::RollingBack, None),
+        (Phase::Confirmed, Some("confirmed")),
+        (Phase::RolledBack, Some("rolled_back")),
+        (Phase::NotInstalled, Some("not_installed")),
+    ] {
+        let state = UpdateState {
+            schema_version: STATE_SCHEMA_VERSION,
+            phase,
+            from_version: "0.0.1".into(),
+            to_version: "0.1.9".into(),
+            urgency: "urgent".into(),
+            package: None,
+            package_sha256: None,
+            issued_at: None,
+            backup_main: None,
+            backup_secure: None,
+            db_path: "m.db".into(),
+            secure_db_path: "s.db".into(),
+            attempts: 1,
+            db_restored: false,
+            last_result: Some("words of a person's PC".into()),
+            updated_at: String::new(),
+            failed_package: None,
+            rollback_retries: None,
+        };
+        state::store(&file, &state).unwrap();
+        let ended = state::load(&file).unwrap().unwrap().updated_at;
+        let ended = DateTime::parse_from_rfc3339(&ended)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            r.updates.for_report(&r.main).await.last_install,
+            outcome.map(|outcome| c::UpdateInstall {
+                version: "0.1.9".into(),
+                at: prro::telemetry::rfc3339(ended),
+                outcome: outcome.into(),
+            }),
+            "{phase:?}"
+        );
+    }
+
+    // The same words in the report that leaves; a state file nobody can read costs them alone.
+    let said = r.report_at(0).await;
+    assert_eq!(said.last_install.unwrap().outcome, "not_installed");
+    assert_eq!(said.only_by_button, Some(true));
+    std::fs::write(&file, b"{ half a fi").unwrap();
+    let said = r.report_at(930).await;
+    assert_eq!((said.enabled, said.last_install), (true, None));
+    assert_eq!(said.waiting.unwrap().version, "0.2.0");
 }
 
 /// The switch holds over a restart, and until the address in the config file is another one: then

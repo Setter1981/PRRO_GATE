@@ -456,8 +456,8 @@ pub async fn apply_arrived_report(
                  held_documents, oldest_non_terminal_age_s, key_expires_in_days, health, \
                  health_reasons, stopped_since, updated_at, shift_ever_opened, tax_number, \
                  org_name, point_name, address, shift_opened_at, shift_open_s, \
-                 not_final_documents) \
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 not_final_documents, settings_json, cashiers) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, register_key) DO UPDATE SET \
                  ordinal = excluded.ordinal, \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
@@ -476,7 +476,8 @@ pub async fn apply_arrived_report(
                  point_name = excluded.point_name, address = excluded.address, \
                  shift_opened_at = excluded.shift_opened_at, \
                  shift_open_s = excluded.shift_open_s, \
-                 not_final_documents = excluded.not_final_documents",
+                 not_final_documents = excluded.not_final_documents, \
+                 settings_json = excluded.settings_json, cashiers = excluded.cashiers",
             )
             .bind(id)
             .bind(register_key(&reg.fiscal_number, reg.ordinal))
@@ -505,6 +506,12 @@ pub async fn apply_arrived_report(
                 reg.not_final_documents
                     .map(|n| n.min(i64::MAX as u64) as i64),
             )
+            .bind(
+                reg.settings
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok()),
+            )
+            .bind(reg.cashiers.map(i64::from))
             .execute(&mut *conn)
             .await?;
         }

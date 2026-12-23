@@ -289,6 +289,9 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         point_name: None,
         address: None,
         detached_shifts: None,
+        // A gateway from before the settings and the number of cashiers.
+        settings: None,
+        cashiers: None,
     }
 }
 

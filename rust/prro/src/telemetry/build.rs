@@ -123,6 +123,25 @@ pub async fn ordinals(pool: &SqlitePool) -> sqlx::Result<Vec<(String, String)>> 
     .await
 }
 
+/// A register's settings in force, each through the function the product itself asks (no row: its
+/// default). One that could not be read is left out; the report goes without it.
+async fn register_settings(
+    pool: &SqlitePool,
+    h: &TelemetryHandle,
+    fiscal_number: &str,
+) -> c::RegisterSettings {
+    use crate::db::repositories::{cash_carry_settings, excise_sale_settings};
+    let excise = excise_sale_settings::get(pool, fiscal_number).await.ok();
+    let cash = cash_carry_settings::get(pool, fiscal_number).await.ok();
+    c::RegisterSettings {
+        excise_allowed: excise.map(|e| e.allowed),
+        excise_whole_units_only: excise.map(|e| e.whole_units_only),
+        cash_between_shifts: cash.map(|mode| mode.as_db_str().to_string()),
+        offline_limits_lifted: Some(h.offline_limits_lifted),
+        auto_code_request: Some(h.auto_code_request),
+    }
+}
+
 /// [`build_in_loop`] of a report that says neither its pace nor the updates' channel.
 pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     build_in_loop(pool, i, None, None).await
@@ -323,6 +342,13 @@ pub async fn build_in_loop(
             point_name: point_name.as_deref().and_then(header_text),
             address: address.as_deref().and_then(header_text),
             detached_shifts: (detached > 0).then(|| u64::try_from(detached).unwrap_or(u64::MAX)),
+            settings: Some(register_settings(pool, h, fiscal_number).await),
+            // The cashiers whose keys are loaded; a register without one has no binding.
+            cashiers: h.registry.as_ref().map(|r| {
+                r.current().get(fiscal_number).map_or(0, |b| {
+                    u32::try_from(b.loaded_operator_count()).unwrap_or(u32::MAX)
+                })
+            }),
         });
         // Its offline sessions with the moments of their stages (read only).
         offline_sessions.extend(

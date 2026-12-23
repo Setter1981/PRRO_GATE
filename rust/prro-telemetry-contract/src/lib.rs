@@ -22,7 +22,9 @@
 //! what its receipt header prints — the business's name and tax number (ЄДРПОУ, or a sole
 //! proprietor's taxpayer number), the shop's name and address, the register's fiscal number;
 //! counts, codes, states (the current shift's opening time and duration included), the moments
-//! of every offline session's stages ([`Report::offline_sessions`]), the problem journal (with the local and fiscal number of a problem's document), process / host
+//! of every offline session's stages ([`Report::offline_sessions`]), its settings and HOW MANY
+//! cashiers it has ([`Register::settings`], [`Register::cashiers`]); the gateway's own updates
+//! ([`Report::updates`]), the problem journal (with the local and fiscal number of a problem's document), process / host
 //! figures, crash locations, log call sites. Level 1 NEVER carries receipt content (goods,
 //! prices, sums, payments), XML, cashier names or tax ids, the hostname, or free text from the
 //! gateway's logs and journals. Level 2 —
@@ -147,6 +149,43 @@ pub struct Updates {
     /// collector takes its refused wish back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_refused: Option<ChannelRefused>,
+    /// "Only by the button": a release that is ready is installed by a person's command alone.
+    /// Absent when it could not be read, and from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_by_button: Option<bool>,
+    /// The release downloaded, verified and not installed yet. Absent when there is none, and
+    /// from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<UpdateWaiting>,
+    /// The last installation this gateway tried and finished, however it ended. Absent when there
+    /// was none, while one goes on, and from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_install: Option<UpdateInstall>,
+}
+
+/// A release of the gateway that waits to be installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateWaiting {
+    pub version: String,
+    /// Since when a release has been waiting here (RFC 3339, UTC): a newer release that took the
+    /// place of the one that waited keeps its time. Absent when not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+
+/// One finished attempt to install a release of the gateway.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateInstall {
+    /// The version it was to bring.
+    pub version: String,
+    /// When it ended (RFC 3339, UTC).
+    pub at: String,
+    /// How it ended, in the gateway's own words: `confirmed` (it works), `rolled_back` (it did
+    /// not start or was not healthy: the previous version is back), `not_installed` (given up
+    /// before the program was replaced).
+    pub outcome: String,
 }
 
 /// A refused request to change the update channel: nothing was changed.
@@ -490,6 +529,37 @@ pub struct Register {
     /// outage). Absent when there are none, and from older senders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_shifts: Option<u64>,
+    /// How the register is set up. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RegisterSettings>,
+    /// How many cashiers with a key that is ready to sign the register has — the number only;
+    /// 0: nobody can work on it. Absent when not known, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashiers: Option<u32>,
+}
+
+/// A register's settings that decide what it may do. One that could not be read is absent — never
+/// shown as its default; one never set is sent as the default in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisterSettings {
+    /// "Sale of excisable goods is allowed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excise_allowed: Option<bool>,
+    /// "Sale by whole bottles only": the strict check of excise stamps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excise_whole_units_only: Option<bool>,
+    /// The cash of a closed shift: `CARRY` — carried to the next one, `RESET` — not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_between_shifts: Option<String>,
+    /// The emergency regime: the offline time limits (36 h, 168 h a month) do not stop the
+    /// register. The gateway's own setting, repeated for each of its registers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_limits_lifted: Option<bool>,
+    /// The gateway asks the tax service for offline codes by itself. Its own setting, repeated
+    /// for each of its registers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_code_request: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1298,6 +1368,132 @@ mod tests {
         let partial: Updates = serde_json::from_str(r#"{"channel":"demo"}"#).unwrap();
         assert_eq!(partial.channel.as_deref(), Some("demo"));
         assert!(!partial.enabled && partial.channel_refused.is_none());
+    }
+
+    /// What a report says of the installation of updates — "only by the button", the release that
+    /// waits, how the last installation ended — is additive both ways: an updates block without
+    /// them reads (they are ABSENT, not "off"), sends no key for them, travels as sent with them,
+    /// and the reader of before reads the newer block.
+    #[test]
+    fn the_installation_of_updates_is_additive_both_ways() {
+        let old: Updates = serde_json::from_str(r#"{"enabled":true,"channel":"demo"}"#).unwrap();
+        assert_eq!(
+            (old.only_by_button, &old.waiting, &old.last_install),
+            (None, &None, &None)
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"enabled":true,"channel":"demo"}"#
+        );
+        let new = Updates {
+            only_by_button: Some(false),
+            waiting: Some(UpdateWaiting {
+                version: "0.3.0".into(),
+                since: Some("2026-12-21T09:00:00Z".into()),
+            }),
+            last_install: Some(UpdateInstall {
+                version: "0.2.2".into(),
+                at: "2026-12-20T03:10:00Z".into(),
+                outcome: "confirmed".into(),
+            }),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        for part in [
+            r#""only_by_button":false"#,
+            r#""waiting":{"version":"0.3.0","since":"2026-12-21T09:00:00Z"}"#,
+            r#""last_install":{"version":"0.2.2","at":"2026-12-20T03:10:00Z","outcome":"confirmed"}"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(serde_json::from_str::<Updates>(&text).unwrap(), new);
+
+        // A release that waits since nobody knows when.
+        let waiting: UpdateWaiting = serde_json::from_str(r#"{"version":"0.3.0"}"#).unwrap();
+        assert_eq!(waiting.since, None);
+        assert_eq!(
+            serde_json::to_string(&waiting).unwrap(),
+            r#"{"version":"0.3.0"}"#
+        );
+
+        /// `Updates` before them, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct UpdatesBefore {
+            enabled: bool,
+            channel: Option<String>,
+            last_check: Option<String>,
+            channel_refused: Option<ChannelRefused>,
+        }
+        let read: UpdatesBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.enabled, read.channel.as_deref(), read.last_check),
+            (true, Some("demo"), None)
+        );
+        assert!(read.channel_refused.is_none());
+    }
+
+    /// A register's settings and the number of its cashiers are additive both ways: an older
+    /// sender's register reads without them and sends no key for them; each setting may be absent
+    /// alone; the reader of before reads the newer register.
+    #[test]
+    fn a_registers_settings_and_cashiers_are_additive_both_ways() {
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!((&old.settings, old.cashiers), (&None, None));
+        let text = serde_json::to_string(&old).unwrap();
+        for absent in ["settings", "cashiers"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+        let new = Register {
+            settings: Some(RegisterSettings {
+                excise_allowed: Some(true),
+                excise_whole_units_only: Some(false),
+                cash_between_shifts: Some("CARRY".into()),
+                offline_limits_lifted: Some(false),
+                auto_code_request: Some(true),
+            }),
+            cashiers: Some(0),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        for part in [
+            r#""settings":{"excise_allowed":true,"excise_whole_units_only":false,"cash_between_shifts":"CARRY","offline_limits_lifted":false,"auto_code_request":true}"#,
+            r#""cashiers":0"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(serde_json::from_str::<Register>(&text).unwrap(), new);
+
+        // One that could not be read is absent alone.
+        let some: RegisterSettings =
+            serde_json::from_str(r#"{"cash_between_shifts":"RESET"}"#).unwrap();
+        assert_eq!(some.cash_between_shifts.as_deref(), Some("RESET"));
+        assert_eq!((some.excise_allowed, some.auto_code_request), (None, None));
+        assert_eq!(
+            serde_json::to_string(&some).unwrap(),
+            r#"{"cash_between_shifts":"RESET"}"#
+        );
+
+        /// `Register` before them (the fields a reader cannot do without, and the last one added).
+        #[derive(Deserialize)]
+        struct RegisterBefore {
+            ordinal: u32,
+            fiscal_number: String,
+            #[serde(default)]
+            detached_shifts: Option<u64>,
+        }
+        let read: RegisterBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (
+                read.ordinal,
+                read.fiscal_number.as_str(),
+                read.detached_shifts
+            ),
+            (1, "4000000001", None)
+        );
     }
 
     /// The collector's offline wishes, what came of them, and a session's hold are additive both

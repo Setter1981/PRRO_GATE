@@ -437,6 +437,85 @@ async fn level_1_carries_numbers_never_content_or_cashier_data_and_the_page_show
     assert!(!page.contains(&secret), "the secret never is");
 }
 
+/// "Що надсилається" names every setting of a register and every word on the updates that a report
+/// can carry: a field added to either without its words here fails.
+#[tokio::test]
+async fn the_page_names_every_setting_and_every_word_on_the_updates_a_report_sends() {
+    use prro_telemetry_contract as c;
+    let some = || Some("x".to_string());
+    // Every field given: one added to the contract does not compile here until it is.
+    let settings = c::RegisterSettings {
+        excise_allowed: Some(true),
+        excise_whole_units_only: Some(true),
+        cash_between_shifts: some(),
+        offline_limits_lifted: Some(true),
+        auto_code_request: Some(true),
+    };
+    let updates = c::Updates {
+        enabled: true,
+        channel: some(),
+        channel_set_by: some(),
+        channel_set_at: some(),
+        last_check_at: some(),
+        last_check: some(),
+        channel_refused: Some(c::ChannelRefused::default()),
+        only_by_button: Some(true),
+        waiting: Some(c::UpdateWaiting::default()),
+        last_install: Some(c::UpdateInstall::default()),
+    };
+    let named = HashMap::from([
+        (
+            "excise_allowed",
+            "чи дозволено продаж підакцизних товарів",
+        ),
+        ("excise_whole_units_only", "чи продаж лише цілими пляшками"),
+        (
+            "cash_between_shifts",
+            "чи переходить готівка до наступної зміни",
+        ),
+        (
+            "offline_limits_lifted",
+            "чи знято обмеження часу офлайн",
+        ),
+        ("auto_code_request", "чи шлюз сам запитує офлайн-коди"),
+        ("enabled", "оновлення шлюзу — чи увімкнені"),
+        ("channel", "з якого каналу"),
+        ("channel_set_by", "хто його вибрав"),
+        ("channel_set_at", "хто його вибрав"),
+        ("last_check_at", "що показала остання перевірка"),
+        ("last_check", "що показала остання перевірка"),
+        ("channel_refused", "хто його вибрав"),
+        ("only_by_button", "чи встановлюються лише за кнопкою"),
+        ("waiting", "який випуск чекає на встановлення і відколи"),
+        (
+            "last_install",
+            "яку версію встановлювали востаннє, коли і чим це скінчилося",
+        ),
+    ]);
+    let g = gateway("http://127.0.0.1:9", "").await;
+    let router = admin(&g).await;
+    let (session, _) = sign_in(&router).await;
+    let page = body_of(
+        router
+            .oneshot(get("/shliuz/shcho-nadsylaietsia", &session))
+            .await
+            .unwrap(),
+    )
+    .await;
+    for sent in [
+        serde_json::to_value(settings).unwrap(),
+        serde_json::to_value(updates).unwrap(),
+    ] {
+        for key in sent.as_object().unwrap().keys() {
+            let words = named
+                .get(key.as_str())
+                .unwrap_or_else(|| panic!("{key} is sent and the page does not name it"));
+            assert!(page.contains(words), "{key}: {words:?} is not on the page");
+        }
+    }
+    assert!(page.contains("скільки в неї касирів із ключем — лише кількість"));
+}
+
 #[tokio::test]
 async fn level_2_adds_the_problem_document_but_never_a_key_or_a_secret() {
     let s = stub().await;

@@ -595,6 +595,8 @@ pub(crate) struct Pc {
     /// Reports its gateway set aside since installed (refused for themselves three times), as
     /// its newest report says; 0 from a gateway that does not count them.
     pub reports_set_aside: u64,
+    /// What its newest report says of the gateway's own updates; `None` — an older gateway.
+    pub updates: Option<prro_telemetry_contract::Updates>,
 }
 
 impl Pc {
@@ -627,7 +629,7 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
         "SELECT i.install_id, i.label, i.current_version, i.current_build, i.build_target, \
          i.host_json, i.last_seen_at, i.health, i.health_reasons, i.clock_skew_ms, \
          i.pulse_clock_skew_ms, p.received_at, p.event, i.first_seen_at, i.last_report_at, \
-         i.latest_report_at, i.process_json \
+         i.latest_report_at, i.process_json, i.updates_json \
          FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id",
     )
     .fetch_all(&mut *conn)
@@ -665,6 +667,9 @@ pub(crate) async fn pcs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Pc>> {
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
                     .and_then(|p| p.get("telemetry_set_aside").and_then(|v| v.as_u64()))
                     .unwrap_or(0),
+                updates: r
+                    .get::<Option<String>, _>(17)
+                    .and_then(|t| serde_json::from_str(&t).ok()),
                 id,
             }
         })

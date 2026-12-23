@@ -597,7 +597,7 @@ async fn installation_body(
          r.oldest_non_terminal_age_s, r.key_expires_in_days, r.health, r.health_reasons, \
          r.stopped_since, r.updated_at, r.shift_ever_opened, r.tax_number, r.org_name, \
          r.point_name, r.address, c.name, r.shift_opened_at, r.shift_open_s, \
-         r.not_final_documents, r.register_key \
+         r.not_final_documents, r.register_key, r.settings_json, r.cashiers \
          FROM registers r LEFT JOIN chains c ON c.tax_number = r.tax_number \
          WHERE r.install_id = ? \
          ORDER BY c.name IS NULL, c.name, r.org_name, r.tax_number, r.point_name, r.address, \
@@ -707,6 +707,62 @@ async fn installation_body(
             "Стан",
             "Зупинена з",
             "Оновлено",
+        ],
+        &rows,
+    ));
+
+    // How each register is set up, as the newest report says: `—` — not said (an older gateway,
+    // or a register no longer in the report), which is not "off".
+    let rows: Vec<Vec<String>> = regs
+        .iter()
+        .map(|r| {
+            let current = latest
+                .as_deref()
+                .is_none_or(|l| s(r, 13).unwrap_or_default().as_str() >= l);
+            let set: prro_telemetry_contract::RegisterSettings = s(r, 24)
+                .filter(|_| current)
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default();
+            let cashiers = r.try_get::<Option<i64>, _>(25).ok().flatten();
+            let either = |on: Option<bool>, yes: &str, no: &str| match on {
+                Some(true) => yes.to_string(),
+                Some(false) => no.to_string(),
+                None => "—".to_string(),
+            };
+            vec![
+                esc(&crate::names::register_title(
+                    s(r, 17).as_deref(),
+                    s(r, 18).as_deref(),
+                    s(r, 1).as_deref(),
+                    n(r, 0),
+                )),
+                match cashiers.filter(|_| current) {
+                    Some(0) => "<span class=\"b y\">немає касира</span>".into(),
+                    Some(many) => many.to_string(),
+                    None => "—".into(),
+                },
+                either(set.excise_allowed, "дозволено", "не дозволено"),
+                either(set.excise_whole_units_only, "так", "ні"),
+                match set.cash_between_shifts.as_deref() {
+                    Some("CARRY") => "переходить до наступної".into(),
+                    Some("RESET") => "обнуляється".into(),
+                    other => opt(&other.map(str::to_string)),
+                },
+                either(set.offline_limits_lifted, "знято", "діє"),
+                either(set.auto_code_request, "так", "ні"),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Налаштування кас</h2>");
+    b.push_str(&table(
+        &[
+            "Каса",
+            "Касирів із ключем",
+            "Продаж підакцизних товарів",
+            "Лише цілими пляшками",
+            "Готівка після закриття зміни",
+            "Обмеження часу офлайн",
+            "Сам запитує офлайн-коди",
         ],
         &rows,
     ));
