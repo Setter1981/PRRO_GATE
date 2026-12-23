@@ -464,10 +464,7 @@ fn default_printer() -> Result<Option<String>, SpoolError> {
 
 pub(crate) fn system_printers() -> Result<Vec<SystemPrinter>, SpoolError> {
     // Without an answer about the default printer the list is still the list: none is marked.
-    let default = default_printer()
-        .ok()
-        .flatten()
-        .map(|d| d.to_lowercase());
+    let default = default_printer().ok().flatten().map(|d| d.to_lowercase());
     let mut returned = 0u32;
     let buf = filled("EnumPrintersW", |at, size, needed| {
         // SAFETY: no server name (null: this computer); level 2 asks for PRINTER_INFO_2W

@@ -604,7 +604,10 @@ async fn a_default_printer_is_asked_of_windows_at_every_job_and_every_look() {
     let _release = ReleaseAtEnd(fake.clone());
     let (_reg, app) = start(&fake, &windows("front", "@default", ""));
     let st = printer_state(&app).await;
-    assert!(st.get("system_printer").is_none(), "nothing asked yet: {st}");
+    assert!(
+        st.get("system_printer").is_none(),
+        "nothing asked yet: {st}"
+    );
 
     for (i, name) in [FIRST, THEN, FIRST].into_iter().enumerate() {
         fake.set(|s| s.default = Ok(Some(name.into())));
@@ -680,7 +683,10 @@ async fn without_a_default_printer_a_job_fails_saying_so_and_the_next_one_asks_a
     let (_, a) = print(&app, &job("wait", "error", text("x"))).await;
     assert_eq!(a["reason_code"], "device_connect", "{a}");
     let t = a["reason_text"].as_str().unwrap();
-    assert!(t.contains("GetDefaultPrinterW failed (Windows error 1722)"), "{t}");
+    assert!(
+        t.contains("GetDefaultPrinterW failed (Windows error 1722)"),
+        "{t}"
+    );
     assert_eq!(fake.get(|s| s.calls), 0, "nothing was handed over");
 
     fake.set(|s| s.default = Ok(Some(FIRST.into())));
@@ -697,7 +703,10 @@ async fn without_a_default_printer_a_job_fails_saying_so_and_the_next_one_asks_a
 async fn a_failed_job_of_a_default_printer_names_the_printer_it_was() {
     let fake = Fake::new();
     let _release = ReleaseAtEnd(fake.clone());
-    let toml = format!("write_timeout_ms = 300\n{}", windows("front", "@default", ""));
+    let toml = format!(
+        "write_timeout_ms = 300\n{}",
+        windows("front", "@default", "")
+    );
     let (_reg, app) = start(&fake, &toml);
     fake.set(|s| {
         s.default = Ok(Some(FIRST.into()));
@@ -711,7 +720,10 @@ async fn a_failed_job_of_a_default_printer_names_the_printer_it_was() {
     assert_eq!(a["outcome"], "failed", "{a}");
     assert_eq!(a["system_printer"], FIRST, "{a}");
     let t = a["reason_text"].as_str().unwrap();
-    assert!(t.starts_with(&format!("Windows printer \"{FIRST}\": ")), "{t}");
+    assert!(
+        t.starts_with(&format!("Windows printer \"{FIRST}\": ")),
+        "{t}"
+    );
     // A hand-over that hangs: the printer was known by then.
     fake.set(|s| {
         s.default = Ok(Some(THEN.into()));

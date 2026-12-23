@@ -2,8 +2,8 @@
 
 use print_contract::{
     reason, Align, Base, DriverPage, Item, JobAnswer, Method, Mode, Outcome, PrintRequest,
-    PrinterList, PrinterRef, PrinterStatus, Size, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
-    SCHEMA_VERSION,
+    PrinterList, PrinterRef, PrinterStatus, Size, SkippedItem, SystemPrinter, SystemPrinterList,
+    ITEM_KINDS, SCHEMA_VERSION,
 };
 use serde_json::json;
 

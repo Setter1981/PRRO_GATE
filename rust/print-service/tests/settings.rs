@@ -154,7 +154,10 @@ fn the_default_printer_is_for_the_windows_methods_and_not_for_a_service() {
         Target::WindowsPrinter(DEFAULT_PRINTER.into())
     );
     let t = s.for_a_service().unwrap_err().0;
-    assert!(t.starts_with("printer #1 (\"front\"): printer = \"@default\""), "{t}");
+    assert!(
+        t.starts_with("printer #1 (\"front\"): printer = \"@default\""),
+        "{t}"
+    );
     let driver = DRIVER_PRINTER.replace("Receipt printer", "@default");
     let s = Settings::from_toml_on(&driver, Platform::Windows).unwrap();
     let Target::WindowsDriver(d) = &s.printers[0].target else {
@@ -162,7 +165,10 @@ fn the_default_printer_is_for_the_windows_methods_and_not_for_a_service() {
     };
     assert_eq!(d.printer, "@default");
     let t = s.for_a_service().unwrap_err().0;
-    assert!(t.starts_with("printer #1 (\"front\"): printer = \"@default\""), "{t}");
+    assert!(
+        t.starts_with("printer #1 (\"front\"): printer = \"@default\""),
+        "{t}"
+    );
 
     // Printers the settings name are a service's, unchanged.
     for toml in [WINDOWS_PRINTER, DRIVER_PRINTER, ONE_PRINTER] {

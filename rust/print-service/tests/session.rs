@@ -65,7 +65,13 @@ fn the_port_is_the_base_port_and_the_sessions_number() {
     ] {
         assert_eq!(session::port(base, number), Ok(port), "{base} + {number}");
     }
-    for (base, number) in [(65535, 1), (9200, 60_000), (9200, 65_536), (9200, u32::MAX), (0, 0)] {
+    for (base, number) in [
+        (65535, 1),
+        (9200, 60_000),
+        (9200, 65_536),
+        (9200, u32::MAX),
+        (0, 0),
+    ] {
         let e = session::port(base, number).unwrap_err();
         let said = format!("base port {base} and Windows session {number} give no port");
         assert!(e.contains(&said), "{e}");
@@ -94,7 +100,9 @@ fn every_session_has_a_log_file_of_its_own() {
     let folder = |v: Option<&str>| session::own_folder(v.map(OsString::from));
     assert_eq!(
         folder(Some("/home/till/data")),
-        Path::new("/home/till/data").join("print-service").join("logs")
+        Path::new("/home/till/data")
+            .join("print-service")
+            .join("logs")
     );
     let temporary = std::env::temp_dir().join("print-service").join("logs");
     assert_eq!(folder(None), temporary);
@@ -195,7 +203,10 @@ fn a_session_listens_on_its_own_port_and_not_on_the_settings_and_logs_in_the_per
     till.start();
     let log = till.log();
     assert!(log.contains("the settings' listen is not used"), "{log}");
-    assert!(log.contains(&format!("listen=127.0.0.1:{}", till.port)), "{log}");
+    assert!(
+        log.contains(&format!("listen=127.0.0.1:{}", till.port)),
+        "{log}"
+    );
     assert!(!till.dir.path().join("logs").exists());
 
     // Told to stop, it stops as in a console.
@@ -227,7 +238,10 @@ fn a_session_that_cannot_start_says_why_in_its_log_and_ends() {
     till.fails();
     let name = format!("p.{}.log", session::id().unwrap());
     let log = std::fs::read_to_string(till.dir.path().join(name)).unwrap();
-    assert!(log.contains("the settings are refused: queue_len = 0"), "{log}");
+    assert!(
+        log.contains("the settings are refused: queue_len = 0"),
+        "{log}"
+    );
     assert_eq!(till.log(), "");
 }
 
