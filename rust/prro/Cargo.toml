@@ -1,6 +1,6 @@
 [package]
 name = "prro"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "PRRO Gateway — single Rust binary for Ukrainian fiscal endpoint"
 # CS-1R R4.2 — there is NO *supported* external Rust API. CS-1 deliberately
