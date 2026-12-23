@@ -17,6 +17,11 @@
 // The server variant's add-in `AddIn.vk_WebCheckServer` is served by this same code:
 // VkWebCheckServerTee (VkWebCheckServerTee.cs) derives from this class and differs only in its
 // CLSID, its ProgID, the registry value it finds the real add-in by and the verbs it records.
+//
+// This class alone has a second mode (AnsweringAddIn.cs, AddInMode = `answer`): what stands
+// behind it is then not WebCheck's add-in but one that answers from the gateway. Everything here
+// goes on as it is — the calls are passed to it and recorded — but the settings 1С sets are
+// recorded without their values, the register's number excepted.
 
 using System;
 using System.Collections.Generic;
@@ -93,7 +98,7 @@ namespace PrroWebCheckTee
         private readonly Dictionary<int, string> _names = new Dictionary<int, string>();
 
         public VkWebCheckTee()
-            : this(RealWebCheck.Create(RealWebCheck.AddInValue, typeof(VkWebCheckTee).GUID))
+            : this(AddInMode.Behind(TeeSettings.Read(AddInMode.ModeValue), TeeSettings.Read(AddInMode.UrlValue)))
         {
         }
 
@@ -114,6 +119,12 @@ namespace PrroWebCheckTee
             _setPropVerb = setPropVerb;
             _initDone = InterfaceOf(real, typeof(IInitDone));
             _extender = InterfaceOf(real, typeof(ILanguageExtender));
+        }
+
+        /// <summary>Is it the gateway that answers, and no WebCheck behind?</summary>
+        private bool Answering
+        {
+            get { return _real is AnsweringAddIn; }
         }
 
         private static Type InterfaceOf(object real, Type ours)
@@ -283,7 +294,7 @@ namespace PrroWebCheckTee
                 thrown = e;
             }
             watch.Stop();
-            Recorder.Record(startedAt, _setPropVerb, before, null, null, thrown, watch.ElapsedMilliseconds);
+            Recorder.Record(startedAt, _setPropVerb, before, null, null, thrown, watch.ElapsedMilliseconds, Answering);
             if (thrown != null)
             {
                 ExceptionDispatchInfo.Capture(thrown).Throw();
@@ -347,7 +358,7 @@ namespace PrroWebCheckTee
             {
                 // Recording only.
             }
-            Recorder.Record(startedAt, _callVerb, before, outText, result, thrown, watch.ElapsedMilliseconds);
+            Recorder.Record(startedAt, _callVerb, before, outText, result, thrown, watch.ElapsedMilliseconds, Answering);
 
             if (thrown != null)
             {
@@ -383,7 +394,9 @@ namespace PrroWebCheckTee
                 {
                     for (int i = parameters.GetLowerBound(0); i <= parameters.GetUpperBound(0); i++)
                     {
-                        text.Add(Recorder.Text(parameters.GetValue(i)));
+                        text.Add(Answering && AnsweringAddIn.IsSecret(method, parameters, i - parameters.GetLowerBound(0))
+                            ? SpoolLine.Redacted
+                            : Recorder.Text(parameters.GetValue(i)));
                     }
                 }
                 return text.ToArray();

@@ -5,16 +5,24 @@ name: webcheck-tee
 # tee, or the decompiled WebCheck class its forwarders are generated from, changes.
 #
 # Runs on Linux: the tests compile the same source files as the Windows DLL (see the README).
-# What needs Windows — the registry scripts and COM activation — is not covered here.
+# The registry scripts, and the site kit's decisions about them, run on Windows against a registry in
+# memory. A real registry and COM activation are not covered here.
 on:
   push:
     branches: [main]
     paths:
       - "windows/webcheck-tee/**"
+      # The table of the add-in's methods, which the class is compared with.
+      - "windows/webcheck-mirror/tests/fixtures/addin_methods.tsv"
+      - "windows/setup/*.ps1"
+      - "windows/setup/tests/answer-mode-tests.ps1"
       - ".github/workflows/webcheck-tee.yml"
   pull_request:
     paths:
       - "windows/webcheck-tee/**"
+      - "windows/webcheck-mirror/tests/fixtures/addin_methods.tsv"
+      - "windows/setup/*.ps1"
+      - "windows/setup/tests/answer-mode-tests.ps1"
       - ".github/workflows/webcheck-tee.yml"
 
 permissions:
@@ -44,3 +52,16 @@ jobs:
         run: dotnet test windows/webcheck-tee/tests
       - name: Tests, sources as the net40 DLL has them (src/Net40Compat.cs)
         run: dotnet test windows/webcheck-tee/tests -p:TeeNet40=true
+
+  scripts:
+    name: webcheck tee and kit scripts (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: install / uninstall / mode / status on a registry in memory
+        shell: powershell
+        run: ./windows/webcheck-tee/tests/scripts-tests.ps1; exit $LASTEXITCODE
+      - name: The kit's "the gateway instead of WebCheck"
+        shell: powershell
+        run: ./windows/setup/tests/answer-mode-tests.ps1; exit $LASTEXITCODE

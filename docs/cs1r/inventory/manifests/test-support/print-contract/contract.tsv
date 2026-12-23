@@ -1,4 +1,6 @@
 test-support	print-contract	print-contract::contract	a_windows_driver_answer_says_its_pages_and_its_state_the_drivers_page	false
+test-support	print-contract	print-contract::contract	an_answer_of_a_default_printer_names_the_windows_printer	false
+test-support	print-contract	print-contract::contract	an_answer_without_a_system_printer_is_byte_for_byte_what_it_was	false
 test-support	print-contract	print-contract::contract	an_inline_printer_is_an_object_and_a_name_is_a_string	false
 test-support	print-contract	print-contract::contract	answers_leave_out_what_is_not_there	false
 test-support	print-contract	print-contract::contract	item_kinds_list_matches_the_enum	false

@@ -35,7 +35,8 @@ qrcode = { version = "0.14", default-features = false }
 # `windows_driver`, src/wingdi.rs). Already in the lockfile (prro_hostinfo, tokio's mio and
 # socket2 use it): no new crate. Security because winspool's OpenPrinterW / PRINTER_INFO_2W
 # mention its types; Storage_Xps is where windows-sys keeps GDI's StartDocW / StartPage /
-# EndPage / EndDoc.
+# EndPage / EndDoc. Console and RemoteDesktop for a run in a person's session
+# (src/winsession.rs): three kernel32 calls.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -43,7 +44,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_Xps",
+    "Win32_System_Console",
+    "Win32_System_RemoteDesktop",
 ] }
+# The program as a Windows service (src/service/windows.rs): the gateway's own crate and version,
+# already in the lockfile.
+windows-service = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

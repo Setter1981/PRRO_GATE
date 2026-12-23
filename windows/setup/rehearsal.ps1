@@ -24,6 +24,27 @@
                    окна, запускается вместе с Windows, останавливается корректно. Нужны права
                    администратора (gateway-service-on.cmd просит их сам).
     GatewayServiceOff  снимает службу; базы, настройки и журналы остаются.
+    PrintServiceOn     ставит службу печати (print-service.exe) СЛУЖБОЙ Windows. В первый раз
+                   кладёт файл настроек, в котором надо указать принтер, и на этом
+                   останавливается. Нужны права администратора (print-service-on.cmd просит сам).
+    PrintServiceOff    снимает службу печати; настройки и журнал остаются.
+    AnswerServiceOn    ставит службу ответов (prro-webcheck-mirror.exe answer) СЛУЖБОЙ Windows:
+                   она отвечает 1С вместо WebCheck по данным шлюза. Кассы, кассиры и формы оплаты —
+                   из соответствий комплекта, принтеры — у службы печати. Сама по себе ничего не
+                   переключает. Нужны права администратора.
+    AnswerServiceOff   снимает службу ответов; её данные и журнал остаются. Отказывает, пока 1С
+                   отвечает шлюз.
+    WebCheckAnswerOn   1С отвечает ШЛЮЗ вместо WebCheck. Отказывает, если шлюз не отвечает хоть об
+                   одной кассе соответствий или служба ответов не отвечает. Просит закрыть 1С и
+                   слово yes. Нужны права администратора.
+    WebCheckAnswerOff  возвращает как было: прослойку, где она стояла раньше, иначе сам WebCheck.
+    WebCheckAnswerStatus  кто отвечает 1С: WebCheck сам, WebCheck с прослойкой или шлюз; служба
+                   ответов; кассы; сколько документов без известного результата и не напечатано.
+    PrintSessionOn    сервер терминалов: служба печати будет запускаться в сеансе КАЖДОГО
+                   пользователя при входе в Windows (общий для компьютера раздел реестра Run) и
+                   отвечать на порту -PrintBasePort + номер сеанса. Файл настроек - тот же, что у
+                   PrintServiceOn. Нужны права администратора (print-session-on.cmd просит сам).
+    PrintSessionOff    отменяет этот запуск; уже запущенные программы не останавливает.
     MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
                    вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
                    Какая касса, кассир и форма оплаты чему соответствуют — задаётся в окне
@@ -40,8 +61,13 @@
     gateway\prro.toml, gateway\var\   настройки и базы шлюза
     mirror\state.json, journal.jsonl  где остановилось зеркало и журнал сравнения
     rehearsal.settings.json           номера касс и кассиров
+    print-service\print-service.toml, print-service\logs\   настройки и журнал службы печати
 
-  Ничего не меняет в 1С, WebCheck и реестре Windows.
+  Файлов и настроек WebCheck и 1С не меняет ни одно действие. Реестр меняют только две пары
+  действий: WebCheckAnswerOn / WebCheckAnswerOff — какой класс отвечает 1С под именем
+  AddIn.vk_WebCheck и в каком режиме (скриптами прослойки install.ps1, uninstall.ps1, mode.ps1;
+  решения этих действий — в rig-answer.ps1), и PrintSessionOn / PrintSessionOff — одно значение,
+  PrroPrintSession в HKLM\...\CurrentVersion\Run.
 
   Из папки WebCheck (%ProgramData%\WebCheck; PRRO_WEBCHECK_DIR — другая, только для проверки
   комплекта) скрипты комплекта открывают ТОЛЬКО settings.ini, ospus.ini и
@@ -53,7 +79,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'PrintSessionOn', 'PrintSessionOff', 'AnswerServiceOn', 'AnswerServiceOff', 'WebCheckAnswerOn', 'WebCheckAnswerOff', 'WebCheckAnswerStatus', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -67,10 +93,15 @@ param(
     [int]$Port = 18080,
     # Не заводить кассира (ключ) — только касса и база.
     [switch]$SkipOperator,
-    # GatewaySetup: только показать сводку, ничего не записывать.
+    # Только показать, что было бы сделано, ничего не записывать (GatewaySetup, GatewayServiceOn,
+    # AnswerServiceOn, WebCheckAnswerOn, WebCheckAnswerOff).
     [switch]$DryRun,
-    # GatewaySetup: не ждать подтверждения (для проверки комплекта).
+    # Не ждать подтверждения (для проверки комплекта; при запущенной 1С — спросит всё равно).
     [switch]$Yes,
+
+    # PrintSessionOn: базовый порт; служба печати сеанса N отвечает на порту «базовый + N».
+    [ValidateRange(1, 65000)]
+    [int]$PrintBasePort = 9200,
 
     # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
     # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
@@ -99,10 +130,25 @@ $ImportExe = if ($env:PRRO_RIG_IMPORT_EXE) { $env:PRRO_RIG_IMPORT_EXE } else { J
 $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
 # Имя службы Windows для шлюза репетиции. PRRO_RIG_SERVICE_NAME — только для проверки комплекта.
 $ServiceName = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
+# Служба печати: отдельная программа, со шлюзом не связана.
+$PrintServiceName = 'PrroPrintService'
+$PrintExe = Join-Path $Kit 'print-service.exe'
+$PrintDir = Join-Path $Data 'print-service'
+$PrintConfigFile = Join-Path $PrintDir 'print-service.toml'
+# Служба ответов: 1С отвечает шлюз вместо WebCheck. Своя служба, не зеркало.
+$AnswerServiceName = 'PrroWebCheckAnswer'
+$AnswerUrl = 'http://127.0.0.1:18090'
+$AnswerDir = Join-Path $env:ProgramData 'PRRO\answer'
+$CompanionsDir = Join-Path $env:ProgramData 'PrroWebCheckTee\companions'
+# Запуск службы печати в сеансе каждого пользователя: значение общего раздела Run - его Windows
+# выполняет при входе любого пользователя и показывает в автозагрузке диспетчера задач.
+$PrintRunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$PrintRunName = 'PrroPrintSession'
 
 . (Join-Path $Kit 'rig-mapping.ps1')
 . (Join-Path $Kit 'rig-webcheck.ps1')
 . (Join-Path $Kit 'rig-trust.ps1')
+if ($Action -like '*Answer*') { . (Join-Path $Kit 'rig-answer.ps1') }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # Файл ответов разработчика: тестовые кассы шлюза и какие кассы WebCheck на них повторять.
 $AnswersFile = Join-Path $Kit 'gateway-answers.json'
@@ -394,6 +440,13 @@ function Write-StartupEntry {
     [System.IO.File]::WriteAllText($StartupEntry, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::Default)
 }
 
+# Команда, которой служба печати запускается при входе пользователя; $null - запуск не включён.
+function Get-PrintSessionCommand {
+    $run = Get-ItemProperty -LiteralPath $PrintRunKey -ErrorAction SilentlyContinue
+    if ($run -and $run.PSObject.Properties.Name -contains $PrintRunName) { return [string]$run.$PrintRunName }
+    return $null
+}
+
 # Причина «касса требует внимания» по-русски (коды — из ответа шлюза на запрос состояния).
 function Get-AttentionText([string]$code) {
     switch ($code) {
@@ -443,6 +496,43 @@ function Get-GatewayNotYet($settings) {
 # Работает ли наш шлюз на порту: обслуживает или ещё не обслуживает (выше).
 function Test-GatewayRunning($settings) {
     return [bool]((Get-GatewayStatus $settings) -or (Get-GatewayNotYet $settings))
+}
+
+# Служба ответов: установлена ли, работает ли, что отвечает на запрос состояния ($null — ничего).
+function Get-AnswerServiceState {
+    $service = Get-Service -Name $AnswerServiceName -ErrorAction SilentlyContinue
+    $state = $null
+    if ($service) {
+        try { $state = Invoke-RestMethod -Uri "$AnswerUrl/v1/addin/state" -TimeoutSec 5 } catch { $state = $null }
+    }
+    return [pscustomobject]@{ installed = [bool]$service; running = ($null -ne $service -and $service.Status -eq 'Running'); state = $state }
+}
+
+# Перед переключением: 1С закрыта, смена закрыта — и слово yes. Загружена ли компонента именно в
+# эту 1С, просто не узнать (32-битная 1С, чужие сеансы), поэтому называется любая запущенная.
+function Confirm-Switch {
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like '1cv8*' })
+    if ($running.Count -gt 0) {
+        Write-Host "СНАЧАЛА ЗАКРОЙТЕ 1С. Сейчас запущено: $(@($running | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', ')." -ForegroundColor Yellow
+        Write-Host 'Открытая 1С до перезапуска продолжит работать по-старому.' -ForegroundColor Yellow
+    }
+    Write-Host 'Смена должна быть закрыта: WebCheck и шлюз - две разные кассы, о смене друг друга они не знают.'
+    if ($Yes -and $running.Count -eq 0) { return }
+    $raw = Read-Host 'Продолжить? Введите yes'
+    if ($null -eq $raw -or $raw.Trim() -ne 'yes') { Fail 'Отменено, ничего не изменено.' }
+}
+
+# Скрипт прослойки (install / uninstall / mode) в этом же окне; его отказ — отказ действия.
+function Invoke-TeeScript([string]$name, [hashtable]$arguments) {
+    try { & (Join-Path $Kit $name) @arguments }
+    catch { Fail "$($_.Exception.Message)" }
+}
+
+# Процессы зеркала: та же программа, но не служба ответов.
+function Get-MirrorProcesses {
+    $answer = Get-CimInstance -ClassName Win32_Service -Filter "Name='$AnswerServiceName'" -ErrorAction SilentlyContinue
+    $answerPid = if ($answer) { [int]$answer.ProcessId } else { 0 }
+    return @(Get-Process -Name 'prro-webcheck-mirror' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $answerPid })
 }
 
 switch ($Action) {
@@ -875,6 +965,278 @@ switch ($Action) {
         Write-Host 'Запускать шлюз теперь снова gateway-start.cmd - от администратора: шлюз встановлено службою; консольний запуск — лише від адміністратора.'
     }
 
+    'PrintServiceOn' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-on.cmd (он попросит их сам).' }
+        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
+            Fail "Служба $PrintServiceName уже установлена. Новые настройки ($PrintConfigFile) она читает при запуске: net stop $PrintServiceName, затем net start $PrintServiceName. Снять службу - print-service-off.cmd."
+        }
+        if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
+            New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
+            Step 'Служба печати ещё НЕ установлена: укажите принтер'
+            Write-Host "Создан файл настроек: $PrintConfigFile"
+            Write-Host 'Откройте его в Блокноте, запущенном от администратора, уберите # у одного из примеров,'
+            Write-Host 'впишите свой принтер и сохраните. Затем запустите print-service-on.cmd ещё раз.'
+            exit 1
+        }
+
+        Step 'Служба Windows'
+        & $PrintExe service install --config $PrintConfigFile --name $PrintServiceName | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось установить службу печати (код $LASTEXITCODE; причина выше). Настройки: $PrintConfigFile" }
+
+        Step 'Запуск'
+        # «Запущена» служба сообщает, когда уже слушает свой адрес; не смогла - причина в журнале.
+        try { Start-Service -Name $PrintServiceName }
+        catch { Fail "Служба печати установлена, но не запустилась: $($_.Exception.Message) Причина - в конце журнала: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)." }
+
+        Step 'Готово'
+        Write-Host "Служба печати работает службой Windows ($PrintServiceName): без окна, запускается вместе с Windows."
+        Write-Host "Настройки: $PrintConfigFile"
+        Write-Host "Журнал: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)"
+        Write-Host 'Проверочная страница (адрес - listen из настроек, front - имя вашего принтера в них):'
+        Write-Host '    powershell -Command "Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test"'
+        Write-Host 'Снять службу: print-service-off.cmd.'
+    }
+
+    'PrintServiceOff' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-off.cmd (он попросит их сам).' }
+        if (-not (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue)) { Write-Host 'Служба печати и не была установлена.'; break }
+        Step 'Остановка и снятие службы печати'
+        & $PrintExe service uninstall --name $PrintServiceName | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу печати (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
+        Write-Host "Служба печати снята. Настройки и журнал на месте: $PrintDir"
+    }
+
+    'AnswerServiceOn' {
+        if (-not (Test-Path -LiteralPath $MirrorExe)) { Fail "Нет $MirrorExe — комплект неполный." }
+        if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите webcheck-answer-service-on.cmd (он попросит их сам).' }
+        $mapping = Get-RigMapping (Read-Settings)
+        $problems = @(Test-RigMapping $mapping)
+        if ($problems.Count -gt 0) { Fail ("Соответствия касс заданы с ошибками — исправьте в окне mapping.cmd:`n  " + ($problems -join "`n  ")) }
+        if (Get-Service -Name $AnswerServiceName -ErrorAction SilentlyContinue) {
+            Fail "Служба $AnswerServiceName уже установлена. Состояние - webcheck-answer-status.cmd; поставить с новыми соответствиями - сначала webcheck-answer-service-off.cmd."
+        }
+
+        Step 'Принтеры'
+        $printUrl = Get-PrintServiceUrl $(if (Test-Path -LiteralPath $PrintConfigFile) { [System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) } else { '' })
+        $names = @()
+        try { $names = @((Invoke-RestMethod -Uri "$printUrl/v1/printers" -TimeoutSec 5).printers | ForEach-Object { [string]$_.name }) } catch { $names = @() }
+        $printers = @{}
+        if ($names.Count -eq 0) {
+            Write-Host "Служба печати на $printUrl не отвечает: чеки печататься НЕ БУДУТ. Чтобы печатались, сначала print-service-on.cmd." -ForegroundColor Yellow
+            if (-not $Yes -and -not $DryRun) {
+                $raw = Read-Host 'Ставить службу ответов без печати? Введите yes'
+                if ($null -eq $raw -or $raw.Trim() -ne 'yes') { Fail 'Отменено, ничего не изменено.' }
+            }
+        }
+        foreach ($r in @($mapping.registers)) {
+            if ($names.Count -eq 0) { break }
+            $name = $names[0]
+            if ($names.Count -gt 1) {
+                $name = Ask "Принтер кассы $($r.webcheck) (есть: $($names -join ', '); Enter - не печатать)" ('^(' + (@($names | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')?$') 'имя из списка, как написано'
+            }
+            if ($name) { $printers[$r.webcheck] = $name; Write-Host "  касса $($r.webcheck): принтер «$name»" }
+            else { Write-Host "  касса $($r.webcheck): не печатается" }
+        }
+        $arguments = @(Get-AnswerServiceArguments $AnswerServiceName $mapping $printUrl $printers $CompanionsDir)
+        if ($DryRun) {
+            Step 'Что было бы сделано (-DryRun, ничего не меняется)'
+            Write-Host "  $MirrorExe $($arguments -join ' ')"
+            exit 0
+        }
+
+        Step 'Служба Windows'
+        & $MirrorExe @arguments | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось установить службу ответов (код $LASTEXITCODE; причина выше)." }
+
+        Step 'Запуск'
+        try { Start-Service -Name $AnswerServiceName }
+        catch { Fail "Служба ответов установлена, но не запустилась: $($_.Exception.Message) Причина - в журнале: $(Join-Path $AnswerDir 'logs')" }
+        $service = $null
+        for ($i = 0; $i -lt 20; $i++) {
+            $service = Get-AnswerServiceState
+            if ($service.state) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $service.state) { Fail "Служба ответов запущена, но не отвечает на $AnswerUrl. Журнал: $(Join-Path $AnswerDir 'logs')" }
+
+        Step 'Готово'
+        foreach ($line in @(Get-AnswerServiceLines $service $AnswerServiceName)) { Write-Host $line }
+        Write-Host "Данные и журнал: $AnswerDir. В state.json - чеки, результат которых ещё не известен: пока такие есть, файл не удалять."
+        Write-Host 'Читать эту папку может каждый пользователь компьютера (права %ProgramData% по умолчанию). На'
+        Write-Host 'компьютере с несколькими пользователями закройте её один раз, от администратора:'
+        Write-Host "    icacls `"$AnswerDir`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" `"*S-1-5-32-544:(OI)(CI)F`" /T"
+        Write-Host '1С пока работает по-прежнему. Включить ответы шлюза: webcheck-answer-on.cmd.'
+        Write-Host 'Снять службу: webcheck-answer-service-off.cmd.'
+    }
+
+    'AnswerServiceOff' {
+        if (-not (Test-Path -LiteralPath $MirrorExe)) { Fail "Нет $MirrorExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите webcheck-answer-service-off.cmd (он попросит их сам).' }
+        if (-not (Get-Service -Name $AnswerServiceName -ErrorAction SilentlyContinue)) { Write-Host 'Служба ответов и не была установлена.'; break }
+        if ((Get-MachineCondition (Read-WebCheckFacts)).name -eq 'answer') {
+            Fail 'Сейчас 1С отвечает шлюз, через эту службу: без неё 1С не ответит никто. Сначала webcheck-answer-off.cmd.'
+        }
+        foreach ($line in @(Get-AnswerServiceLines (Get-AnswerServiceState) $AnswerServiceName)) { Write-Host $line }
+        Step 'Остановка и снятие службы ответов (вызов в работе заканчивается - до 3 минут)'
+        & $MirrorExe service uninstall --name $AnswerServiceName --wait-seconds 180 | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу ответов (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
+        Write-Host "Служба ответов снята. Её данные и журнал на месте: $AnswerDir"
+    }
+
+    'WebCheckAnswerOn' {
+        if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите webcheck-answer-on.cmd (он попросит их сам).' }
+        $mapping = Get-RigMapping (Read-Settings)
+        $problems = @(Test-RigMapping $mapping)
+        if ($problems.Count -gt 0) { Fail ("Соответствия касс заданы с ошибками — исправьте в окне mapping.cmd:`n  " + ($problems -join "`n  ")) }
+        $facts = Read-WebCheckFacts
+        Write-Host "Сейчас: $((Get-MachineCondition $facts).line)"
+
+        Step 'Можно ли включать'
+        $registers = @()
+        foreach ($r in @($mapping.registers)) {
+            $status = Get-GatewayStatus ([pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway })
+            $registers += [pscustomobject]@{ webcheck = $r.webcheck; gateway = $r.gateway; port = $r.port; answers = [bool]$status }
+            Write-Host "  касса 1С $($r.webcheck) -> касса шлюза $($r.gateway): $(if ($status) { "шлюз отвечает, смена $($status.shift_state)" } else { 'шлюз НЕ отвечает' })"
+        }
+        $plan = Get-AnswerOnPlan $facts
+        $refusals = @(Get-AnswerOnRefusals $registers (Get-AnswerServiceState))
+        if ($plan.action -eq 'refuse') { $refusals += $plan.why }
+        if ($refusals.Count -gt 0) { Fail ("Включать нельзя, ничего не изменено:`n  " + ($refusals -join "`n  ")) }
+
+        Step 'Что будет'
+        Write-Host 'Со следующего запуска 1С на вызовы компоненты AddIn.vk_WebCheck отвечает шлюз, не WebCheck.'
+        Write-Host 'Каждый чек 1С становится документом кассы шлюза из списка выше. Кассы этого комплекта -' -ForegroundColor Yellow
+        Write-Host 'ТЕСТОВЫЕ: пока это включено, продажи 1С в боевую налоговую НЕ попадают.' -ForegroundColor Yellow
+        Write-Host 'Файлы и настройки самого WebCheck не трогаются.'
+        if ($plan.action -eq 'install_without_webcheck') {
+            Write-Host 'WebCheck на этом компьютере не зарегистрирован: наш класс регистрируется под его именем, за ним ничего нет.' -ForegroundColor Yellow
+        }
+        if ((Test-Path -LiteralPath $StartupEntry) -or @(Get-MirrorProcesses).Count -gt 0) {
+            Write-Host 'Зеркало в этом режиме не нужно: закройте его окно; автозапуск - autostart-off.cmd.' -ForegroundColor Yellow
+        }
+        $arguments = @{ Mode = 'answer'; Url = $AnswerUrl }
+        if ($plan.action -eq 'install_without_webcheck') { $arguments['WithoutWebCheck'] = $true }
+        if ($DryRun) { $arguments['DryRun'] = $true } else { Confirm-Switch }
+
+        Step 'Переключение'
+        Invoke-TeeScript 'install.ps1' $arguments
+        if ($DryRun) { exit 0 }
+        $condition = Get-MachineCondition (Read-WebCheckFacts)
+        if ($condition.name -ne 'answer') { Fail "Переключение не удалось. Сейчас: $($condition.line)" }
+
+        Step 'Готово'
+        Write-Host "Теперь: $($condition.line)" -ForegroundColor Green
+        Write-Host 'Откройте 1С. Вернуть как было: webcheck-answer-off.cmd. Состояние: webcheck-answer-status.cmd.'
+    }
+
+    'WebCheckAnswerOff' {
+        if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите webcheck-answer-off.cmd (он попросит их сам).' }
+        $facts = Read-WebCheckFacts
+        Write-Host "Сейчас: $((Get-MachineCondition $facts).line)"
+        $plan = Get-AnswerOffPlan $facts
+        if ($plan.action -eq 'nothing') { Write-Host 'Выключать нечего, ничего не изменено.'; break }
+
+        Step 'Что будет'
+        if ($plan.action -eq 'mode_tee') { Write-Host 'Отвечать 1С снова будет WebCheck, вызовы записывает прослойка - как было до включения.' }
+        elseif ($facts.nothing_behind) { Write-Host 'WebCheck на этом компьютере нет: наш класс просто снимается, компоненту 1С больше не создаст.' -ForegroundColor Yellow }
+        else { Write-Host 'Наш класс снимается, вход AddIn.vk_WebCheck возвращается WebCheck - как было до включения.' }
+        Write-Host 'Файлы и настройки самого WebCheck не трогаются.'
+        if ($DryRun) { Write-Host '-DryRun: ничего не изменено.'; exit 0 }
+        Confirm-Switch
+
+        Step 'Переключение'
+        if ($plan.action -eq 'mode_tee') { Invoke-TeeScript 'mode.ps1' @{ Mode = 'tee' } } else { Invoke-TeeScript 'uninstall.ps1' @{} }
+        $condition = Get-MachineCondition (Read-WebCheckFacts)
+        if ($condition.name -eq 'answer') { Fail "Переключение не удалось. Сейчас: $($condition.line)" }
+
+        Step 'Готово'
+        Write-Host "Теперь: $($condition.line)" -ForegroundColor Green
+        $service = Get-AnswerServiceState
+        if ($service.installed) {
+            foreach ($line in @(Get-AnswerServiceLines $service $AnswerServiceName)) { Write-Host $line }
+            Write-Host 'Служба ответов оставлена установленной, 1С её больше не зовёт. Снять её: webcheck-answer-service-off.cmd.'
+        }
+    }
+
+    'WebCheckAnswerStatus' {
+        Write-Host "1С на этом компьютере: $((Get-MachineCondition (Read-WebCheckFacts)).line)"
+        $service = Get-AnswerServiceState
+        foreach ($line in @(Get-AnswerServiceLines $service $AnswerServiceName)) { Write-Host $line }
+        if (-not (Test-Path -LiteralPath $SettingsFile)) { Write-Host 'Соответствий касс ещё нет (gateway-setup.cmd).'; break }
+        $registers = @((Get-RigMapping (Read-Settings)).registers)
+        Write-Host 'Кассы соответствий и ответ шлюза о каждой:'
+        foreach ($r in $registers) {
+            $probe = [pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway }
+            $status = Get-GatewayStatus $probe
+            $said = if ($status) { "режим $($status.node_mode), смена $($status.shift_state)" } elseif (Get-GatewayNotYet $probe) { 'шлюз запускается или обновляется' } else { 'НЕ ОТВЕЧАЕТ' }
+            Write-Host "  касса 1С $($r.webcheck) -> касса шлюза $($r.gateway) (порт $($r.port)): $said"
+        }
+        if ($service.state) { foreach ($line in @(Get-AnswerServiceMismatch $registers $service.state)) { Write-Host $line -ForegroundColor Yellow } }
+    }
+
+    'PrintSessionOn' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-session-on.cmd (он попросит их сам).' }
+        if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
+            New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
+        }
+        # Настройки без единого принтера: сеансы не запустились бы, а причину видел бы только их журнал.
+        if ([System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) -notmatch '(?m)^\s*\[\[printer\]\]') {
+            Step 'Запуск в сеансах ещё НЕ включён: укажите принтер'
+            Write-Host "Файл настроек: $PrintConfigFile"
+            Write-Host 'Откройте его в Блокноте, запущенном от администратора, и уберите # у примера 4 (принтер'
+            Write-Host 'сеанса, printer = "@default"), сохраните. Затем запустите print-session-on.cmd ещё раз.'
+            exit 1
+        }
+        # Программу будут запускать все пользователи: заменить её не должен мочь ни один из них.
+        if (-not $Kit.StartsWith("$env:ProgramFiles\", [StringComparison]::OrdinalIgnoreCase)) {
+            Fail "Программа лежит не в ${env:ProgramFiles}: $Kit. Она будет запускаться в сеансе каждого пользователя, поэтому сначала установите комплект (setup.cmd), затем запустите print-session-on.cmd из установленной папки."
+        }
+
+        Step 'Запуск при входе в Windows, в сеансе каждого пользователя'
+        $command = "`"$PrintExe`" session --config `"$PrintConfigFile`" --base-port $PrintBasePort"
+        # Более длинную команду Windows в этом разделе не выполняет.
+        if ($command.Length -gt 260) { Fail "Команда длиннее 260 знаков, Windows её не выполнит: $command" }
+        $before = Get-PrintSessionCommand
+        New-ItemProperty -LiteralPath $PrintRunKey -Name $PrintRunName -Value $command -PropertyType String -Force | Out-Null
+        if ($before -and $before -ne $command) { Write-Host "  Было:  $before" }
+        Write-Host "  Значение $PrintRunName в HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run:"
+        Write-Host "  $command"
+
+        Step 'Готово'
+        Write-Host 'При следующем входе любого пользователя в его сеансе запустится служба печати: без окна, до выхода.'
+        Write-Host "Порт сеанса N - $PrintBasePort + N (номера сеансов: query session). Программа, отвечающая 1С, должна"
+        Write-Host "быть запущена с ключом --print-url-by-session $PrintBasePort."
+        Write-Host 'В уже открытых сеансах - новый вход, или выполнить в самом сеансе (Win+R) одну команду:'
+        Write-Host "    $command"
+        Write-Host 'Где видно: диспетчер задач - «Автозагрузка» (print-service), или regedit - раздел выше.'
+        Write-Host "Настройки, одни на все сеансы: $PrintConfigFile (новые читаются при следующем входе)."
+        Write-Host 'Журнал - у каждого пользователя свой: %LOCALAPPDATA%\print-service\logs\print-service.<номер сеанса>.log (или log_file из настроек).'
+        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
+            Write-Host "Служба Windows $PrintServiceName тоже установлена и читает этот же файл настроек: с принтером @default в нём она не запустится." -ForegroundColor Yellow
+        }
+        Write-Host 'Отменить: print-session-off.cmd.'
+    }
+
+    'PrintSessionOff' {
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-session-off.cmd (он попросит их сам).' }
+        if ($null -eq (Get-PrintSessionCommand)) { Write-Host 'Запуск службы печати в сеансах и не был включён.' }
+        else {
+            Remove-ItemProperty -LiteralPath $PrintRunKey -Name $PrintRunName
+            Write-Host 'При входе в Windows служба печати больше не запускается. Настройки и журналы на месте.'
+        }
+        # В сеансе 0 работает служба Windows; её снимает print-service-off.cmd.
+        $running = @(Get-Process -Name 'print-service' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })
+        if ($running.Count -gt 0) {
+            Write-Host "Ещё работает в сеансах: $(@($running | ForEach-Object { $_.SessionId } | Sort-Object) -join ', '). Принудительно не остановлено: закончит работу с выходом пользователя"
+            Write-Host '(или снимите print-service.exe в диспетчере задач; его ещё не напечатанные задания пропадут).'
+        }
+    }
+
     'MirrorStart' {
         $settings = Read-Settings
         if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
@@ -992,7 +1354,7 @@ switch ($Action) {
                 }
             }
         }
-        $mirror = @(Get-Process -Name 'prro-webcheck-mirror' -ErrorAction SilentlyContinue)
+        $mirror = @(Get-MirrorProcesses)
         Write-Host ("Зеркало: " + $(if ($mirror.Count) { 'работает' } else { 'не запущено (mirror-start.cmd)' }))
         Write-Host ("Автозапуск: " + $(if (Test-Path -LiteralPath $StartupEntry) { 'включён' } else { 'выключен' }))
         if (Test-Path -LiteralPath $JournalFile) {

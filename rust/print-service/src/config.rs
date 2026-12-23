@@ -20,6 +20,12 @@ use crate::caps::{Capabilities, Overrides};
 /// The default listen address: the local computer only, port 9120.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9120";
 
+/// `printer = "@default"` of a Windows method: the default printer of the Windows account the
+/// program runs under, asked of Windows at every job and every look, never remembered. In a
+/// person's session on a terminal server it is the printer redirected into that session, whose
+/// name changes at every logon.
+pub const DEFAULT_PRINTER: &str = "@default";
+
 /// Where a printer's bytes go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -27,7 +33,7 @@ pub enum Target {
     Tcp(String),
     /// A folder (method `file`).
     Dir(PathBuf),
-    /// The name of a Windows printer (method `windows_raw`).
+    /// The name of a Windows printer, or [`DEFAULT_PRINTER`] (method `windows_raw`).
     WindowsPrinter(String),
     /// A Windows printer whose driver draws the page (method `windows_driver`).
     WindowsDriver(DriverSettings),
@@ -36,7 +42,7 @@ pub enum Target {
 /// A `windows_driver` printer's own settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverSettings {
-    /// The Windows printer's name.
+    /// The Windows printer's name, or [`DEFAULT_PRINTER`].
     pub printer: String,
     /// The font face to draw with; `None`: the first of [`crate::driver::FACES`] that exists.
     pub font: Option<String>,
@@ -87,6 +93,8 @@ pub struct PrinterSettings {
 /// The settings, checked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    /// Where the program listens (a run in a person's session has a port of its own instead:
+    /// [`crate::session`]).
     pub listen: SocketAddr,
     /// The longest a request may wait (`max_wait_ms`).
     pub max_wait: Duration,
@@ -98,6 +106,9 @@ pub struct Settings {
     pub stop_grace: Duration,
     pub allow_inline_printer: bool,
     pub log_level: tracing::Level,
+    /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
+    /// ([`crate::service`]).
+    pub log_file: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
 }
 
@@ -134,6 +145,8 @@ struct RawSettings {
     allow_inline_printer: bool,
     #[serde(default = "default_log_level")]
     log_level: String,
+    #[serde(default)]
+    log_file: Option<PathBuf>,
     #[serde(default)]
     printer: Vec<toml::Value>,
 }
@@ -196,9 +209,35 @@ const NAME_MAX: usize = 64;
 
 impl Settings {
     pub fn load(path: &Path) -> Result<Settings, SettingsError> {
+        Settings::load_on(path, Platform::THIS)
+    }
+
+    /// [`Settings::load`] as a build for `platform` checks them.
+    pub fn load_on(path: &Path, platform: Platform) -> Result<Settings, SettingsError> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| err(format!("cannot read settings {}: {e}", path.display())))?;
-        Settings::from_toml(&text)
+        Settings::from_toml_on(&text, platform)
+    }
+
+    /// These settings, if a Windows service may run with them. It runs under its own account
+    /// (LocalSystem), outside every person's session: it does not see their printers, so
+    /// [`DEFAULT_PRINTER`] would be nobody's.
+    pub fn for_a_service(self) -> Result<Settings, SettingsError> {
+        let default = |t: &Target| match t {
+            Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
+            Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
+            Target::Tcp(_) | Target::Dir(_) => false,
+        };
+        match self.printers.iter().position(|p| default(&p.target)) {
+            None => Ok(self),
+            Some(i) => Err(err(format!(
+                "printer #{} ({:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
+                 person's own session, which a Windows service cannot see: give the Windows \
+                 printer's name, or run the program in the session (print-service session)",
+                i + 1,
+                self.printers[i].name
+            ))),
+        }
     }
 
     /// The settings for this build ([`Platform::THIS`]).
@@ -250,6 +289,15 @@ impl Settings {
                 raw.log_level
             ))
         })?;
+        if raw
+            .log_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(err(
+                "log_file is empty: give a file's path, or leave the key out",
+            ));
+        }
 
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
@@ -282,9 +330,18 @@ impl Settings {
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
             log_level,
+            log_file: raw.log_file,
             printers,
         })
     }
+}
+
+/// `log_file` of settings that are refused for something else: a service says why in the file
+/// the person will look at.
+pub fn log_file_of(text: &str) -> Option<PathBuf> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let path = table.get("log_file")?.as_str()?;
+    (!path.is_empty()).then(|| path.into())
 }
 
 /// `printer #2 ("kitchen")` — how messages name an entry.
@@ -395,7 +452,8 @@ fn method_names(methods: &[Method]) -> String {
 }
 
 /// A Windows printer's name as the settings give it: not empty, no control characters (a NUL
-/// would cut the name short on its way to Windows).
+/// would cut the name short on its way to Windows); [`DEFAULT_PRINTER`] only as it is written
+/// (another spelling would be looked for as a printer's name).
 pub fn valid_windows_printer(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!(
@@ -406,6 +464,11 @@ pub fn valid_windows_printer(name: &str) -> Result<(), String> {
     if name.chars().any(char::is_control) {
         return Err(format!(
             "printer = {name:?} has a control character: give the Windows printer's name"
+        ));
+    }
+    if name != DEFAULT_PRINTER && name.trim().eq_ignore_ascii_case(DEFAULT_PRINTER) {
+        return Err(format!(
+            "printer = {name:?}: the default printer is written exactly \"{DEFAULT_PRINTER}\""
         ));
     }
     Ok(())

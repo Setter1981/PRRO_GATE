@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use prro_webcheck_mirror::run::{pass_line, Counts, Gateway, Reply, Retry, Settings};
-use prro_webcheck_mirror::service::{self, Command, DailyLog, Follow, StopSignal, Timing};
+use prro_webcheck_mirror::service::{self, Command, DailyLog, Follow, Runs, StopSignal, Timing};
 use prro_webcheck_mirror::translate::Config;
 use serde_json::{json, Value};
 
@@ -44,6 +44,7 @@ fn the_service_options_come_before_the_separator_and_everything_after_it_is_runs
     assert_eq!(
         command,
         Command::Install {
+            runs: Runs::Follow,
             name: "PrroWebCheckMirror".to_owned(),
             log_dir: Some(PathBuf::from(r"C:\PRRO Rig\logs")),
             run_args: strings(&[
@@ -59,6 +60,7 @@ fn the_service_options_come_before_the_separator_and_everything_after_it_is_runs
     assert_eq!(
         service::parse(&strings(&["run", "--name", "M", "--", "--follow"])).unwrap(),
         Command::Run {
+            runs: Runs::Follow,
             name: "M".to_owned(),
             log_dir: None,
             run_args: strings(&["--follow"]),
@@ -71,6 +73,21 @@ fn the_service_options_come_before_the_separator_and_everything_after_it_is_runs
             wait: Duration::from_secs(90),
         }
     );
+    // `--answer` before the separator: the other command. After it, it is that command's.
+    for (own, runs) in [(&["--answer"][..], Runs::Answer), (&[], Runs::Follow)] {
+        let mut args = vec!["install", "--name", "A"];
+        args.extend(own);
+        args.extend(["--", "--answer"]);
+        assert_eq!(
+            service::parse(&strings(&args)).unwrap(),
+            Command::Install {
+                runs,
+                name: "A".to_owned(),
+                log_dir: None,
+                run_args: strings(&["--answer"]),
+            }
+        );
+    }
     assert_eq!(
         service::parse(&strings(&[
             "uninstall",
@@ -90,7 +107,15 @@ fn the_service_options_come_before_the_separator_and_everything_after_it_is_runs
 #[test]
 fn a_service_command_that_is_incomplete_or_wrong_is_refused_saying_what_is_wrong() {
     let too_long = "x".repeat(81);
-    let cases: [(&[&str], &str); 14] = [
+    let cases: [(&[&str], &str); 16] = [
+        (
+            &["install", "--answer", "--name", "M"],
+            "service install: put `--` between --name NAME and the arguments of `answer`",
+        ),
+        (
+            &["uninstall", "--answer", "--name", "M"],
+            "service uninstall: unexpected argument --answer",
+        ),
         (&[], "service needs install | uninstall | run"),
         (
             &["start", "--name", "M"],
@@ -297,7 +322,7 @@ fn paths_with_spaces_come_back_from_the_service_command_line_exactly_as_install_
         "--journal",
         r"C:\PRRO Rig\журнал каси.jsonl",
         "--fn-map",
-        "4001252340=4001601370",
+        "4000000011=4000000012",
         "--heartbeat-dir",
         r"C:\ProgramData\PrroWebCheckTee\companions",
         "--follow",
@@ -308,11 +333,15 @@ fn paths_with_spaces_come_back_from_the_service_command_line_exactly_as_install_
         "--name",
         "--",
     ]);
-    let arguments = service::launch_arguments("PrroWebCheckMirror", &log_dir, &run_args);
-    let line = std::iter::once(escape(exe))
-        .chain(arguments.iter().map(|a| escape(a.to_str().unwrap())))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let line = |runs| {
+        let arguments = service::launch_arguments(runs, "PrroWebCheckMirror", &log_dir, &run_args);
+        std::iter::once(escape(exe))
+            .chain(arguments.iter().map(|a| escape(a.to_str().unwrap())))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let answering = split(&line(Runs::Answer));
+    let line = line(Runs::Follow);
     // The spaces really are in the line, inside quotes.
     assert!(
         line.starts_with(
@@ -332,6 +361,16 @@ fn paths_with_spaces_come_back_from_the_service_command_line_exactly_as_install_
     assert_eq!(
         service::parse(&started_with[2..]).unwrap(),
         Command::Run {
+            runs: Runs::Follow,
+            name: "PrroWebCheckMirror".to_owned(),
+            log_dir: Some(log_dir.clone()),
+            run_args: run_args.clone(),
+        }
+    );
+    assert_eq!(
+        service::parse(&answering[2..]).unwrap(),
+        Command::Run {
+            runs: Runs::Answer,
             name: "PrroWebCheckMirror".to_owned(),
             log_dir: Some(log_dir),
             run_args,

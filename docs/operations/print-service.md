@@ -51,9 +51,9 @@ print-service --config /etc/print-service/settings.toml
 
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
-exits. The log goes to the standard error output, one line per job (printer, job id, outcome,
-bytes, milliseconds; for a Windows printer also the Windows queue's job number — never the
-job's text).
+exits. The log goes to the standard error output, or to a file (`log_file`, below): one line per
+job (printer, job id, outcome, bytes, milliseconds; for a Windows printer also the Windows
+queue's job number — never the job's text).
 
 A call into Windows that never returns (a print spooler that hangs) cannot be cancelled: it
 keeps one thread until Windows returns. The exit does not wait for such a call longer than a
@@ -68,21 +68,200 @@ Caused by:
     printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw, windows_driver)
 ```
 
-### As a Windows service — not in this version
+### As a Windows service
 
-The program runs as a console program on Windows too. Running it under the Windows service
-manager comes later; what is known now:
+It then runs without a window and without anybody signed in, and starts with Windows. From an
+administrator's command prompt:
 
-- A service runs as `LocalSystem` (or another service account), not as the person at the
-  computer. It sees the computer's **local** printers only — a printer the person connected for
-  themselves (`\\server\printer`, a per-user network connection) is not visible to it. Add such
-  a printer as a local printer of the computer (for example a local printer on a Standard
-  TCP/IP port), and `GET /v1/system/printers` of the running service shows what it can see.
-- The default printer of the service account is not the person's default printer.
-- The stop: the service's control handler, on "stop", completes the `shutdown` future that
-  `print_service::serve(settings, listener, shutdown)` already takes (for example by sending on a
-  one-shot channel), reports "stop pending" with a wait hint of at least `stop_grace_ms` +
-  `max_wait_ms`, and reports "stopped" when `serve` returns. Nothing else of the service changes.
+```
+print-service service install --config C:\ProgramData\print-service\settings.toml
+sc start PrroPrintService
+print-service service uninstall
+```
+
+- **`install`** checks the settings first (refused settings are not registered), then registers
+  the service `PrroPrintService` — `--name <name>` gives another name (letters, digits, `-`, `_`,
+  `.`; then `uninstall` needs the same `--name`). It does not start it. The service runs as
+  `LocalSystem`, starts with Windows, and Windows starts it again after a crash: after 1 minute,
+  1 minute, then 5 minutes, counted afresh after a day. The program must stay where it is: the
+  service runs that very file.
+- **`uninstall`** stops the service and removes it. It waits for the stop up to 90 seconds
+  (`--wait-seconds`); a service that has not stopped by then is left as it is — it is never
+  killed. The settings and the log stay.
+- **Changed settings** are read at the next start: `sc stop PrroPrintService`, then `sc start`.
+- **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
+- **The log** is `logs\print-service.log` beside the settings, or `log_file`.
+- **A start that fails** — refused settings, the address taken by another program, a log file
+  that cannot be written — is reported to Windows at once ("service-specific error 1"), and the
+  last lines of the log say why. Such a service stays stopped until somebody starts it. (When
+  the settings name a `log_file` that cannot be written, the reason is in
+  `logs\print-service.log`.)
+- **The stop** (also when the computer shuts down) is the same as Ctrl-C in a console. Windows is
+  told it may take `stop_grace_ms` + `max_wait_ms` and a few seconds more. At a shutdown Windows
+  may give a service less than that (10 seconds by default on newer versions).
+
+`service run` is what Windows starts; in a console use `print-service --config`. The third way to
+run it, in each person's session, is **On a terminal server** below.
+
+The parallel-run kit (`windows/setup`) does this with two files: `print-service-on.cmd` (the
+first run puts the settings file in place to be filled in, the second installs and starts the
+service) and `print-service-off.cmd`. The kit does not turn it on by itself.
+
+**What a service sees.** `LocalSystem` is not the person at the computer:
+
+- It sees the computer's **local** printers only. A printer the person connected for themselves
+  (`\\server\printer`, a per-user network connection) is not visible to it. Add such a printer
+  as a local printer of the computer (for example a local printer on a Standard TCP/IP port).
+- The person's default printer is not its default printer. That is why the service refuses a
+  printer that says `printer = "@default"`, at `install` and at its start. (A `windows_raw` or
+  `windows_driver` printer without `printer = "…"` is refused in every form.)
+- It does not see a printer redirected into a person's session of a terminal server: see
+  **On a terminal server** below.
+
+**Checking a printer under the service** — with the service running (what a console program can
+print on proves nothing about the service), in PowerShell:
+
+```powershell
+# What the service itself sees; the name goes into `printer = "…"` as it is here.
+(Invoke-RestMethod http://127.0.0.1:9120/v1/system/printers).printers
+# The test sheet on the printer `front` of the settings: "printed", and look at the paper.
+Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test
+```
+
+## On a terminal server
+
+On a terminal server many people work in Windows sessions of one computer, and a cashier's receipt
+printer, standing at the workplace, is **redirected** into the cashier's session. It exists only
+there: a Windows service does not see it, another cashier does not see it, and its name changes
+at every logon ("… (redirected 7)"). For it the program runs **in each session**, with a printer
+that says `printer = "@default"`.
+
+### Which way to run it
+
+| way | sees | use it for |
+|---|---|---|
+| `print-service --config F` (a console) | what the person at the console sees | trying settings out |
+| `print-service service …` (a Windows service) | the computer's own printers, network addresses | a network printer; a printer of the computer itself — one service for everybody, also on a terminal server |
+| `print-service session --config F --base-port P` (one in every session) | also what is redirected into this session | a printer redirected into a session, with `printer = "@default"` |
+
+The service and the session form may work side by side, on different ports — with **different
+settings files** when one of the printers is `@default`: the service does not start with such an
+entry. A session's settings may also name network printers, but then every session has its own
+queue for them.
+
+### The session form
+
+```
+print-service session --config C:\ProgramData\print-service\settings.toml --base-port 9200
+```
+
+- **The port** is the base port plus the number of the Windows session the program runs in
+  (`query session` shows the numbers): session 7 listens on `127.0.0.1:9207`. The settings'
+  `listen` is not used, and the log says so. A number that makes no valid port (above 65535) or a
+  port that is already taken ends the program, with the reason in the log.
+- **No window.** Started at logon (or with Win+R) the program leaves the console Windows made for
+  it, so there is no window to close by accident; it may flash for a moment. Started from a
+  person's command prompt it stays in that console, and Ctrl-C stops it.
+- **The log** is one file per session, because the settings are one file for all of them.
+  Without `log_file`: `%LOCALAPPDATA%\print-service\logs\print-service.<session>.log`, the
+  person's own folder — the one place every cashier may write to, and where session numbers,
+  which another person gets the next day, do not collide. With `log_file` the session's number goes
+  before the extension (`D:\logs\print.log` → `D:\logs\print.7.log`); that folder must be writable
+  for every cashier. If the file cannot be written, the program still runs: it logs to the
+  person's own folder and says so there.
+- **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
+  The cashiers need to read the settings, and to write where `dir` points.
+- **The end.** It runs until the session ends. Windows ends it at logoff without a notice: a job
+  the Windows queue already has stays there, a job still waiting in the program is lost. A
+  disconnected session goes on, and so does its program. To stop it by hand: Task Manager,
+  `print-service.exe` of that session.
+- **Changed settings** are read at the next logon (or after stopping it by hand and starting it
+  again).
+
+### `printer = "@default"`
+
+The default printer of the account the program runs under, in that session. Windows is asked for
+it **at every job, every status and every test sheet**, and the answer is not kept: a printer that
+came back under another name after a new logon, or that the person made the default one a minute
+ago, is used at once. A job already handed over is watched in the queue it went to.
+
+- Only for `windows_raw` and `windows_driver`, written exactly `"@default"`; the Windows service
+  refuses it.
+- **No default printer at that moment**: the job is `failed`, `device_connect`, and `reason_text`
+  says that there is no default printer; a status says `unreachable` with the same text. The next
+  job asks again.
+- **Which printer it was** is in the answers: `"system_printer": "POS-80 (redirected 7)"` in
+  `GET /v1/printers/{name}/status`, in `GET /v1/printers` (as of the last job or look) and in the
+  answer to a job or a test sheet that waited for its end. Every other printer's answers are as
+  before, without this key.
+- Turn off Windows' "Let Windows manage my default printer": with it the default printer is the
+  one last printed on, which may be an office printer.
+
+**One kit for the service and its callers.** A program built before `system_printer` existed
+refuses an answer with a key it does not know, so it **cannot read the answer of an `@default`
+printer** — neither a job's answer nor a status, and not the list `GET /v1/printers` when one of
+its printers is `@default`. The job may have been printed all the same. Update the print service
+and the programs that call it on one computer together, from one kit. Answers of ordinary printers
+are byte for byte what they were, and an older caller reads them.
+
+### The answering program
+
+The program that answers 1C knows which session a call came from and picks that session's print
+service itself. Start it with
+
+```
+--print-url-by-session 9200
+```
+
+— the **same number** as `--base-port`: a call of session N then goes to `127.0.0.1:9200+N`. The
+printer's name it is given (`--printer-map <register>=<name>`) is the `name` of the `[[printer]]`
+entry (`session` in the kit's example), not the Windows printer's.
+
+### Starting it at every logon
+
+The parallel-run kit (`windows/setup`) does it with `print-session-on.cmd`: it writes one value,
+`PrroPrintSession`, into the registry's machine-wide list of programs Windows starts at **every**
+user's logon:
+
+```
+HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run
+"C:\Program Files\PrroWebCheckRig\print-service.exe" session --config "C:\ProgramData\PrroWebCheckRig\print-service\print-service.toml" --base-port 9200
+```
+
+It is plain to see and to turn off: Task Manager → Startup, `regedit`, or
+`reg query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`. There is no scheduled task and no
+extra service. The base port is 9200; another one:
+`rehearsal.ps1 -Action PrintSessionOn -PrintBasePort <port>`.
+
+- The first run puts the settings file in place and stops: uncomment example 4 (the session's
+  printer) and run it again. It refuses to work from a kit that is not installed under
+  `%ProgramFiles%`: a program that starts for everybody must not lie where anybody can replace it.
+- **Sessions already open** need a new logon, or the one command `print-session-on.cmd` prints,
+  run inside that session (Win+R).
+- `print-session-off.cmd` removes the value. It stops nothing: the programs already running end
+  with their sessions, and it lists those sessions.
+- It starts for everybody who logs on, administrators included. A person without a default printer
+  gets a running program whose jobs fail with that reason, nothing worse.
+- A program that ended in the middle of a session is started again only by the next logon or by
+  that command (a Windows service would be restarted by Windows).
+
+`print-session-trial.cmd` of the unpacked kit tries the session form in the current session: a
+start, a second start that must be refused, the status of `@default`, a test page into a folder;
+with `-RealPrinter` also a test page on the default printer. It installs nothing.
+
+### Limits
+
+- **Any user of the server can reach another session's port.** A loopback port belongs to the
+  computer, not to the session, and the service asks nobody who they are: a program in one session
+  can print on another session's printer and read its state. Give the server only to people who
+  may do that.
+- For the same reason a user's program can take a session's port first; that session's print
+  service then ends, with the reason in its log.
+- Session numbers grow with every logon until the computer restarts. Keep the ports from the base
+  port up free for a few thousand numbers; a port another program listens on is one session
+  without printing.
+- *Not tried yet* on a terminal server: the start at logon, a redirected printer behind
+  `@default`, a session opened as a single published program (RemoteApp) instead of a desktop.
 
 ## Settings
 
@@ -104,6 +283,13 @@ stop_grace_ms = 5000
 allow_inline_printer = false
 # error, warn, info, debug or trace.
 log_level = "info"
+# Write the log to this file instead of the console. At 10 MB it is renamed to <file>.1
+# (replacing the previous one) and begun anew: never more than two files. A relative path starts
+# from the current folder; as a Windows service or in a session, from the settings' folder. In a
+# session its number goes before the extension.
+# Left out: the console (a Windows service: logs\print-service.log beside the settings; in a
+# session: print-service\logs in the person's %LOCALAPPDATA%).
+#log_file = "/var/log/print-service.log"
 
 [[printer]]
 name = "front"
@@ -163,7 +349,7 @@ margin_left_mm = 2.5
 | `name` | how requests name it: letters, digits, `-`, `_`, `.` | required, unique |
 | `method` | `escpos_tcp` (a network printer), `windows_raw` (a Windows printer, the service's own commands; Windows only), `windows_driver` (a Windows printer, its driver draws the page; Windows only) or `file` (a folder) | required |
 | `address` | `host:port` of the printer (`escpos_tcp` only) | required for `escpos_tcp` |
-| `printer` | the Windows printer's name (`windows_raw`, `windows_driver`); not empty | required for them |
+| `printer` | the Windows printer's name (`windows_raw`, `windows_driver`); not empty. `"@default"`: the default printer of the account the program runs under, asked at every job (**On a terminal server**; not in a Windows service) | required for them |
 | `dir` | the folder (`file` only): each job becomes one `.prn` file with exactly the printer's bytes | required for `file` |
 | `base` | `58mm` or `80mm` paper | required |
 | `chars_per_line` | characters on a line (16–128) | from the base |
@@ -211,8 +397,8 @@ the work): the service draws the job on the driver's page.
   "open the drawer") decide. Such items are reported in `skipped`.
 - **No dialogs, ever.** Nothing that shows a window is called; a printer whose port asks for a
   file name (`FILE:`, and the `PORTPROMPT:` of "print to PDF / XPS" printers) is refused
-  `device_connect` with that said. The system's default printer is never used or changed —
-  the printer is always the one named.
+  `device_connect` with that said. The system's default printer is never changed, and used only
+  by an entry that says `printer = "@default"`.
 - **The font**: `font = "…"` names it; without it the service takes Consolas, else Lucida
   Console, else Courier New (Windows has had the last two since the 1990s). The face Windows
   actually gives is shown in the printer's state and on the test sheet.
@@ -351,6 +537,14 @@ version does not ask the printer itself about paper-out or an open cover. By met
   too narrow for at print time (the page was not known yet when the job was accepted) fails the
   job `bad_item`; the next such job is refused at once.
 
+The answer about a job on an `@default` printer also names the Windows printer it was handed to
+(`"system_printer"`), when that is known by the time of the answer:
+
+```json
+{"schema_version": 1, "outcome": "printed", "job_id": "order-1042",
+ "system_printer": "POS-80 (redirected 7)"}
+```
+
 The reason codes (`reason_code`): `bad_request`, `bad_schema_version`, `unknown_printer`,
 `inline_printer_off`, `bad_printer`, `unknown_item`, `bad_item`, `char_not_in_code_page`,
 `qr_not_supported`, `queue_full`, `stopping` (all `refused`); `device_connect`,
@@ -393,7 +587,8 @@ Looks at the printer now — for a network printer: can a connection be made wit
 a folder: can it be written; for a Windows printer: what Windows says of it (for `windows_driver`
 also: its driver is asked for its page and the font) — and answers the same object as one entry
 of the list. `ready`, `unreachable`, or `unknown` when the look did not
-finish in time. Some printers take only one connection at a time: a look while such a printer
+finish in time. For an `@default` printer it is the default printer of this moment, named in
+`system_printer`. Some printers take only one connection at a time: a look while such a printer
 is printing may say `unknown` or `unreachable`.
 
 A Windows printer is `unreachable` when Windows has no printer of that name, the print spooler
@@ -435,10 +630,12 @@ ruler, every Ukrainian letter, every text size, bold, a pair and a QR code: one 
 whether the printer is set up right (the ruler's last digit at the right edge, nothing cut off,
 the QR sharp). The driver is asked first, within the wait; if it cannot be, the sheet says why.
 
+For an `@default` printer the answer names the Windows printer the sheet went to
+(`system_printer`); a `windows_driver` sheet also has the name on it.
+
 ## What it does not do (yet)
 
-- No Linux device files or CUPS, no COM ports, no OPOS, and it does not run as a Windows
-  service yet.
+- No Linux device files or CUPS, no COM ports, no OPOS.
 - Listens on this computer only.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.

@@ -12,22 +12,30 @@
 //! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`printers`] (queues
-//! and workers), [`api`] (the routes). Operator's guide: `docs/operations/print-service.md`.
+//! and workers), [`api`] (the routes), [`cli`] (the command line), [`log`] (the console or a
+//! file), [`service`] (the program as a Windows service), [`session`] (the program in a person's
+//! Windows session, on a terminal server; its Windows calls: `winsession`). Operator's guide:
+//! `docs/operations/print-service.md`.
 //!
 //! The output methods differ by operating system and are compiled per platform; the core
-//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool` and `wingdi`.
+//! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool`, `wingdi` and
+//! `winsession`, and in the entry point a macro makes in `service::windows`.
 
 #![deny(unsafe_code)]
 
 pub mod api;
 pub mod caps;
+pub mod cli;
 pub mod codepage;
 pub mod config;
 pub mod device;
 pub mod driver;
+pub mod log;
 pub mod plan;
 pub mod printers;
 pub mod render;
+pub mod service;
+pub mod session;
 pub mod spooler;
 pub mod time;
 #[cfg(windows)]
@@ -35,11 +43,65 @@ pub mod time;
 mod wingdi;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod winsession;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod winspool;
 
 use std::future::Future;
+use std::time::Duration;
+
+use anyhow::Context;
 
 pub use config::{Settings, SettingsError};
+
+/// After the stop: how long a device call still blocked in a thread (a hung print spooler) may
+/// delay the exit. Such a call cannot be cancelled, and the runtime would otherwise wait for it
+/// for ever.
+const BLOCKED_CALLS_AT_EXIT: Duration = Duration::from_secs(1);
+
+/// The program, started: it listens, and nothing is left that could refuse the start.
+pub struct Program {
+    settings: Settings,
+    runtime: tokio::runtime::Runtime,
+    listener: tokio::net::TcpListener,
+}
+
+impl Program {
+    pub fn start(settings: Settings) -> anyhow::Result<Program> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("cannot start the async runtime")?;
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind(settings.listen))
+            .with_context(|| format!("cannot listen on {}", settings.listen))?;
+        Ok(Program {
+            settings,
+            runtime,
+            listener,
+        })
+    }
+
+    /// [`serve`] until `shutdown` completes; returns when the program may exit.
+    pub fn run<F>(self, shutdown: F) -> std::io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        tracing::info!(
+            listen = %self.settings.listen,
+            printers = self.settings.printers.len(),
+            inline = self.settings.allow_inline_printer,
+            version = env!("CARGO_PKG_VERSION"),
+            "print-service serving"
+        );
+        let served = self
+            .runtime
+            .block_on(serve(self.settings, self.listener, shutdown));
+        self.runtime.shutdown_timeout(BLOCKED_CALLS_AT_EXIT);
+        served
+    }
+}
 
 /// Serve on `listener` until `shutdown` completes, then stop gracefully: accept nothing new,
 /// let the requests in flight end (each is bounded by the service's maximum wait), give the

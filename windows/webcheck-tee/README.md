@@ -27,6 +27,10 @@ is what the gateway-side mirror reads to replay the same day on the test fiscal 
 
 The tee does not talk to the gateway, to DPS or to the network. It only writes that file.
 
+**One of the four, `VkWebCheckTee`, has a second mode**, `answer`: the calls are then answered from
+the gateway and WebCheck is not there at all — **Answering instead of WebCheck** below. Without
+that setting nothing of it runs, and everything else on this page is about the tee.
+
 ## What it guarantees
 
 | | |
@@ -44,11 +48,15 @@ One JSON object per line, UTF-8, one file per day:
 
 ```json
 {"v":1,"ts":"2026-12-07T10:30:15.1230000+02:00","pid":4242,"n":7,"verb":"FiscalReceipt",
- "args":["<check fn=\"4000000001\" …>"],"ret":"true","error":null,"elapsed_ms":412}
+ "args":["<check fn=\"4000000001\" …>"],"ret":"true","error":null,"elapsed_ms":412,"ts_session":1}
 ```
 
 `n` increases by one per call within one 1C process; `ret` is `"true"` / `"false"` / the returned
-string, or `null` when the method threw (then `error` is `Type: message`).
+string, or `null` when the method threw (then `error` is `Type: message`). `ts_session` is the
+Windows session of the 1C process: on a terminal server the cashiers' 1C processes write into one
+file, and a `pid` says which process a line is from but, later on, not whose session that was (and
+Windows gives the number out again). A reader that does not know the field skips it; lines written
+before it was added have none.
 
 Calls through the add-in are recorded as `AddIn.Call` (and `AddIn.SetProp` for a property
 write). `args` is the method number, the name 1C looked it up by (if it did), then the
@@ -93,6 +101,106 @@ lines as it does the first entrance's, or reports each with a code of its own
 **The spool holds real receipts** (goods, sums, the fiscal number, cashier names). It stays on
 the register PC. Do not copy it into this repository, a ticket or a chat.
 
+## Answering instead of WebCheck (`AddInMode` = `answer`)
+
+```
+1C ──► VkWebCheckTee ──► prro-webcheck-mirror answer (this PC) ──► the gateway ──► DPS
+              └─► the spool line, as ever: the record of what 1C was answered
+```
+
+For a register that no longer uses WebCheck. 1C goes on calling the equipment add-in
+`AddIn.vk_WebCheck`; the real one is neither created nor looked for. **Only this entry point**: the
+COM object and the server variant's two go to WebCheck in either mode.
+
+On a site PC the kit does all of this (`webcheck-answer-on.cmd`, `-off`, `-status`;
+[`docs/operations/webcheck-replacement.md`](../../docs/operations/webcheck-replacement.md)). By hand,
+where the tee is installed already: one command, as Administrator, 1C closed, **the shift closed** (WebCheck and the
+gateway are two registers; neither knows of a shift opened in the other):
+
+```
+powershell -ExecutionPolicy Bypass -File mode.ps1 -Mode answer [-Url http://127.0.0.1:18090]
+powershell -ExecutionPolicy Bypass -File mode.ps1 -Mode tee
+```
+
+Where it is not, `install.ps1` installs for this mode straight away. Of the four entry points it then
+takes over the add-in's only, and writes the mode before it switches the ProgID:
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1 -Mode answer [-Url http://127.0.0.1:18090]
+powershell -ExecutionPolicy Bypass -File install.ps1 -Mode answer -WithoutWebCheck
+```
+
+| | Going back |
+|---|---|
+| The tee was in use before | `mode.ps1 -Mode tee` |
+| It was not (`InstalledFor` = `answer`) | `uninstall.ps1`: the ProgID is WebCheck's own class again |
+| `-WithoutWebCheck` (`AddInNothingBehind` = `1`) | `uninstall.ps1`: the ProgID is removed |
+
+**A PC where WebCheck was never installed** — `-WithoutWebCheck` registers our class under WebCheck's
+name with nothing behind it. It goes with `-Mode answer` only: for the tee there is nothing to pass a
+call on to, so `install.ps1` refuses it there, and `mode.ps1 -Mode tee` refuses such a PC. It is
+refused where any of the four ProgIDs belongs to a WebCheck. A WebCheck installed later takes its
+ProgID back; `install.ps1 -Mode answer` run again then records its class and takes the mark away.
+
+What 1C's equipment form is told there (`GetDescription`, `GetVersion`, `GetParameters`): the name
+«ПРРО-шлюз», the description «Каса ПРРО: чеки фіскалізує локальний шлюз» and the version, no
+company site, our version number instead of WebCheck's, the type `ККТ`, and ONE setting, «ФН» — no
+fields for the key's file and password. The device test shows the register, its mode and its shift. The driver to
+choose in the form is still the one 1C has for WebCheck. *What a real form makes of it has not been
+seen*; one that asks for a driver's file or its site has nothing to be given.
+
+`-DryRun` looks only. `status.ps1` shows the mode and the address. `install.ps1` run again keeps
+the mode; `uninstall.ps1` removes it with the other settings and gives the ProgID back to
+WebCheck, whichever mode it was in. The service itself, `prro-webcheck-mirror answer`, must run
+on the PC ([its README](../webcheck-mirror/README.md), **Answering in WebCheck's place**).
+
+| `HKLM\SOFTWARE\PrroWebCheckTee` | |
+|---|---|
+| `AddInMode` | `tee` or none: the tee. `answer`. Anything else: 1C cannot create the add-in — a misspelt mode must not sell through the wrong register. |
+| `InstalledFor` | `answer`: installed by `-Mode answer` where the tee was not in use. A later `install.ps1` without `-Mode` removes it. |
+| `AddInNothingBehind` | `1`: installed by `-WithoutWebCheck`. |
+| `AnswerUrl` | `http://127.0.0.1:18090` when there is none. Plain HTTP to this PC only; another address is not called, and every call is false with the reason. |
+
+**What the class answers itself** (`src/AnsweringAddIn.cs`): the extension's name, the 19 methods
+with their numbers, both names and parameter counts, that each returns a value, the property
+`vkFN` / `вкФН`, and `GetLastError` — the number and text of the last call's error, which the
+service names in every answer. Everything else is one request to the service, whose answer becomes
+the return value and the parameters. A document whose outcome is not known is false with «Результат
+невідомий. Повторіть цей самий чек без змін.»: the same receipt repeated is one receipt. How that
+works, what each method answers and what cannot be sold this way is in the service's README.
+
+**When the service does not answer** — not running, silent, an answer that is none: the call is
+false, its parameters as 1C passed them, and `GetLastError` is 4, «Шлюз не відповідає». Nothing is
+ever thrown into 1C. The register's number set meanwhile is kept and sent before the next call. The
+service answers every call within its `--answer-budget-seconds` (120 by default, 300 at most), and
+1C's window can stand still that long while a document is being worked on. The class itself gives a
+call up after 330 s, the longest budget and 30 s more: only when the service hangs.
+
+**The cashier key's file and password** 1C still sets (`SetParameter` with a name containing
+`pass`, `path` or `парол`): answered true, never sent, never written down. Of any other setting
+but the register's number only the name is sent and recorded.
+
+**Different from WebCheck, on purpose:** no key is ever asked for or opened by this class;
+`Init` keeps nothing of 1C's; the differences in what the methods answer (the check number is the
+register's document number, our name and version, no copies of receipts) are the service's.
+
+**The spool in this mode is a record, not work to do.** The documents in it already are the
+gateway's. The mirror's `run` finds none of them translatable (the parameters stay as 1C passed
+them, without the XML WebCheck used to write back), but do not leave a `run` watching such a PC.
+
+**Several Windows sessions (a terminal server)**
+
+| One for the PC | One per session |
+|---|---|
+| The COM registration, the mode and the address (HKLM) — every cashier is in the same mode | The 1C process, its add-in objects |
+| The spool folder and its day's file (a machine-wide lock keeps lines whole; `ts_session` and `pid` say whose they are) | — |
+| The heartbeat file: the last writer's | — |
+| The answering service, its state and journal | The print service, when the answering service is given `--print-url-by-session` (else one for the PC) |
+
+A Windows user who may not write into `%ProgramData%\PrroWebCheckTee`, or not into a file another
+user created there, is still answered; his lines are lost and counted (`spool_write_failed`). *Not
+tried on a terminal server.*
+
 ## Heartbeat
 
 Beside the spool the tee keeps `%ProgramData%\PrroWebCheckTee\companions\webcheck-tee.heartbeat.json`
@@ -118,6 +226,8 @@ outside working hours. With several 1C processes on one PC the file shows whiche
 | Counter | |
 |---|---|
 | `calls_forwarded`, `calls_forwarded.<verb>` | Calls passed to the real WebCheck, in total and by method (by the spool's verb: `calls_forwarded.Server.FiscalReceipt`, `calls_forwarded.AddIn.Server.Call` for the server entries). |
+| `calls_answered`, `calls_answered.<verb>` | Calls answered without WebCheck (`AddInMode` = `answer`); these are not in `calls_forwarded`. |
+| `answer_failures` | Of those: times the answering service gave no answer. |
 | `webcheck_threw` | Calls the real WebCheck threw on. |
 | `webcheck_not_found` | Times the real WebCheck could not be created. |
 | `objects_created` | Tee objects 1C created. |
@@ -130,6 +240,7 @@ outside working hours. With several 1C processes on one PC the file shows whiche
 | `webcheck_threw` | The real WebCheck threw on a call (method, type, message). |
 | `spool_write_failed` | A call could not be appended to the spool. |
 | `heartbeat_write_failed` | The heartbeat file could not be written (recorded once per run of failures). |
+| `answer_failed` | The answering service gave no answer and 1C was told false (the exception's type; for a network failure its message). |
 
 An error's text can carry what WebCheck said and file paths; the gateway forwards it only under
 the operator's extended-diagnostics consent. `status.ps1` prints a summary of every heartbeat in
@@ -149,8 +260,8 @@ AnyCPU — the framework WebCheck itself targets), and the same sources for an o
 
 **Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
 in the assembly's informational version — the DLL's *product version* in Explorer's file
-properties, and the heartbeat's `version`: `0.2.3+16706dfe` (the first 8 hex digits of the
-commit), `.dirty` after it when the sources had uncommitted changes, `0.2.3+unknown` when built
+properties, and the heartbeat's `version`: `0.2.4+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.2.4+unknown` when built
 without git or outside a checkout (the build does not fail then). The format every site tool
 shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
 
@@ -162,7 +273,14 @@ dotnet test windows/webcheck-tee/tests -p:TeeNet40=true
 python3 windows/webcheck-tee/tools/generate_forwarders.py --check
 ```
 
-The second run compiles the sources as the net40 DLL has them (`src/Net40Compat.cs` in place of
+The scripts, on a registry in memory (Windows PowerShell 5.1; nothing on the PC is changed) — each of
+the four keeps all it does to the PC in one block, `#region Machine`, which the tests replace:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\webcheck-tee\tests\scripts-tests.ps1
+```
+
+The second `dotnet test` compiles the sources as the net40 DLL has them (`src/Net40Compat.cs` in place of
 two .NET 4.5 APIs) — still on .NET 8.
 
 The forwarding methods and the tests' stand-in WebCheck are generated from
@@ -174,7 +292,7 @@ the new version's methods, run the generator without `--check`, rebuild.
 ## On the register PC
 
 Copy into one folder: `PrroWebCheckTee.dll`, `smoke.ps1`, `install.ps1`, `status.ps1`,
-`uninstall.ps1`. Keep the folder — the registration points at the DLL where it lies. On Windows
+`uninstall.ps1`, and `mode.ps1` where the gateway is to answer. Keep the folder — the registration points at the DLL where it lies. On Windows
 Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Old Windows**).
 
 1. **Check without installing** (no Administrator, changes nothing):
@@ -287,6 +405,10 @@ Framework (built and inspected only); nothing ran under .NET 4.0 or PowerShell 2
 /reg:32` (install's backup) on Vista — if it fails, install stops before any ProgID changes. That
 1C does not see the stack-trace difference is inferred from what COM passes on, not tested.
 
+The `answer` mode (2026-12-23) uses more of .NET 4.0's own assemblies: `System.Runtime.Serialization`,
+`System.Xml`, `System.Xml.Linq`, `System.Core` — loaded when that mode makes its first call, never
+by the tee. Not checked on a PC with the Client Profile only.
+
 ## Verified / not verified
 
 Verified (2026-12-06):
@@ -345,6 +467,28 @@ The server variant's entries (2026-12-19):
   composed ones only — it has seen no real recording of them; `install.ps1`'s run over an
   existing install and the two new entries in `install.ps1` / `uninstall.ps1` / `status.ps1` were
   checked by reading only — none of the three ran on this change.
+
+The `answer` mode (2026-12-23):
+
+- Verified: 113 tests on Linux (46 new), with and without `-p:TeeNet40=true`, against a stand-in
+  service on the loopback: the methods equal the fixture the service's tests read; a call's JSON and
+  the answer's way back into 1C's parameters, types and odd characters included; no service, a
+  silent one, 15 kinds of nonsense, other HTTP statuses → false and error 4; the register set
+  while the service was away; the key's file and password neither sent nor recorded; only an address
+  of this PC; the mode's spellings; the heartbeat's counters. Both DLLs build, warnings as errors.
+- `smoke.ps1` on Windows, .NET Framework 4.8: the net461 DLL in a 64-bit process and the net40
+  one in a 32-bit process, 54 checks each, 9 of them this mode's. `mode.ps1 -DryRun` on a PC with
+  the tee installed; `status.ps1`'s mode line there (`tee`).
+- Teeth seen (each broken, its tests RED, restored, GREEN): a setting's value recorded; the
+  register set while the service was away not sent again; an answer with another number of
+  parameters accepted; the last error not cleared; the tee hiding a setting it recorded before;
+  another PC's address accepted.
+- `install.ps1` (as the tee, `-Mode answer`, `-WithoutWebCheck`), `uninstall.ps1`, `mode.ps1` and
+  `status.ps1` on a stand-in registry, Windows PowerShell 5.1, 45 checks: the marks, the order (mode
+  before ProgID), every refusal with nothing written, uninstall giving back exactly what stood
+  before. Teeth seen: the refusal of the tee without WebCheck, in `install.ps1` and in `mode.ps1`.
+- **Not verified:** a real 1C in this mode; the scripts on a real registry without `-DryRun`; a terminal server; the class against the real service (each has been tested
+  against a stand-in of the other, with the contract's JSON in both).
 
 **Not verified** — has never been run:
 

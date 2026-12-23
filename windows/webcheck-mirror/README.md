@@ -10,9 +10,10 @@ command our gateway would receive for the same operation — on a **test** fisca
        └─► spool\calls-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST fiscal number) ─► DPS
 ```
 
-Three commands: `translate` shows what would be sent and why some calls would not be;
+Four commands: `translate` shows what would be sent and why some calls would not be;
 `run` sends it to the gateway and journals what the gateway answered; `reconcile` puts each
-shift's Z report of the gateway beside WebCheck's, line by line.
+shift's Z report of the gateway beside WebCheck's, line by line. The fourth, `answer`, is not part
+of the parallel run: it answers 1C in WebCheck's place (**Answering in WebCheck's place** below).
 
 ## Use
 
@@ -44,7 +45,7 @@ A summary looks like this:
 ```
 prro-webcheck-mirror run --gateway http://127.0.0.1:8080 ^
     --state mirror.state.json --journal mirror.journal.jsonl ^
-    --fn-map 4001252340=4001601370 --cashier-map 3098304973=3685909053 ^
+    --fn-map 4000000011=4000000012 --cashier-map 3123456789=3987654321 ^
     --follow  "%ProgramData%\PrroWebCheckTee\spool"
 ```
 
@@ -90,7 +91,7 @@ answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the 
 
 ```
 prro-webcheck-mirror reconcile --gateway http://127.0.0.1:18080 --journal mirror.journal.jsonl ^
-    [--date 2026-12-17 | --last] 4001252340=4001601370 "%ProgramData%\PrroWebCheckTee\spool"
+    [--date 2026-12-17 | --last] 4000000011=4000000012 "%ProgramData%\PrroWebCheckTee\spool"
 ```
 
 `run` answers "did the gateway accept each call"; `reconcile` answers what the decision rests
@@ -256,7 +257,7 @@ administrator's command prompt:
 prro-webcheck-mirror service install --name PrroWebCheckMirror ^
     -- --gateway http://127.0.0.1:18080 ^
     --state "C:\PRRO Rig\mirror.state.json" --journal "C:\PRRO Rig\mirror.journal.jsonl" ^
-    --fn-map 4001252340=4001601370 --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions" ^
+    --fn-map 4000000011=4000000012 --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions" ^
     "%ProgramData%\PrroWebCheckTee\spool"
 sc start PrroWebCheckMirror
 ```
@@ -270,6 +271,251 @@ sc start PrroWebCheckMirror
 | Refused at start | If the arguments it was installed with are refused when it starts (another version of the program, a hand-edited command line) or the heartbeat folder cannot be made, the reason goes to the log and the service stops with exit code 2. It is not started again by itself: somebody has to look. |
 | Uninstall | `prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]`: a graceful stop (waiting up to N s, default 90), then the service is removed. A service that does not stop in time is left installed and running — never killed. Not installed: `service "NAME" is not installed`. The state file, the journal, the heartbeat and the logs stay. |
 | By hand | `service run` is for the service manager only: typed in a console it is refused with an explanation. Use `run --follow` in a console. On a system other than Windows a complete `service` command (its arguments accepted) answers one line and exits 2. |
+
+## Answering in WebCheck's place: `answer`
+
+```
+1C ─► the add-in class (windows/webcheck-tee, AddInMode = answer) ─► prro-webcheck-mirror answer ─► gateway ─► DPS
+```
+
+For a register that no longer uses WebCheck: 1C keeps calling the equipment add-in
+`AddIn.vk_WebCheck`, each call comes here over HTTP, and is answered from the gateway. WebCheck
+is not created and need not be installed. **Every receipt sent this way is a real one** of the
+register the gateway serves.
+
+```
+prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
+    --state "%ProgramData%\PRRO\answer\state.json" --journal-dir "%ProgramData%\PRRO\answer\journal" ^
+    --fn-map 4000000001=4000000001
+```
+
+| | |
+|---|---|
+| `--gateway`, `--gateway-map`, `--fn-map`, `--cashier-map`, `--pay-map`, `--advance-form`, `--drop-acquirer-slip` | As for `run`. `--fn-map` maps the number 1C names onto the gateway's register — the same number on both sides when 1C already works under it; a register not listed is refused. |
+| `--listen ADDR` | `127.0.0.1:18090` by default. Only a loopback address, written as numbers; anything else is refused at the start. |
+| `--state FILE` | What must outlive a restart; **it holds whole receipts** — see **The state file** below. Written before a document is sent. A damaged file refuses the start: look at it before removing it. |
+| `--journal-dir DIR` | `calls-YYYYMMDD.jsonl`, one line per answered call. |
+| `--answer-budget-seconds N` | How long one call may keep 1C waiting, everything in it together: 120 by default, 10..300. |
+| `--repeat-window-seconds N` | How long after an outcome became unknown the same document asked again is the cashier repeating it: 600 by default, 1..3600. |
+| `--print-url URL`, `--printer-map FN=NAME`, `--print-timeout-ms N`, `--print-url-by-session PORT` | The paper: see **What is printed** below. Without them nothing is printed. |
+
+It runs in a console until stopped, or as a Windows service — next.
+
+**As a Windows service** — the same machinery as `run`'s (**As a Windows service** above), a name
+of its own:
+
+```
+prro-webcheck-mirror service install --answer --name PrroWebCheckAnswer ^
+    -- --gateway http://127.0.0.1:8080 --fn-map 4000000001=4000000001 ^
+    --print-url http://127.0.0.1:9120 --printer-map 4000000001=front ^
+    --heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions"
+sc start PrroWebCheckAnswer
+```
+
+On a site PC the kit does this (`webcheck-answer-service-on.cmd`). What differs from `run`'s:
+
+| | |
+|---|---|
+| Install | After `--` stand `answer`'s arguments, checked as `answer` checks them. `--state` and `--journal-dir` may be left out: `%ProgramData%\PRRO\answer\state.json` and `…\journal`; the folder is made at the install, **with the rights `%ProgramData%` gives it** — see **The state file** below. The log is `…\logs\webcheck-answer-service-YYYY-MM-DD.log` unless `--log-dir` says otherwise. |
+| Started again | Also after it ended with an error (exit 1: the address is taken, the state file cannot be read), not only after a crash: a till must not stand still because something held the port for a minute. Arguments it was installed with that are now refused (exit 2) are tried again too, to no avail: the log says why. |
+| Stop | Nobody new is let in: 1C gets error 4, and nothing was sent. The calls in hand get their answers, however long the gateway takes, up to `--answer-budget-seconds` and 30 s; then the state file is written once more and the service stops. So `service uninstall` wants `--wait-seconds 180` with the default budget. Windows is told that a shutdown needs that long. A call still not answered by then is left as a power cut would leave it: its document is in the state file as pending, since that is written before a document is sent. |
+| Account | LocalSystem. |
+
+**The call** — one call of 1C, one request; the parameters are strings, numbers, booleans or null:
+
+```
+POST /v1/addin/call
+{"v":1,"session":"<guid of the add-in object>","pid":1234,"ts_session":2,"n":17,
+ "method":14,"name":"ProcessCheck","params":["4000000001",false,"<CheckPackage>…",0,0,"",""]}
+200 {"v":1,"ret":true,"params":[… as many …],"error":null}      or  "error":{"code":8,"text":"…"}
+
+GET /v1/addin/state     the registers it was started with (their gateway registers, addresses and
+                        printers), sessions, documents without a known outcome, orphans, documents
+                        that were not printed — no receipt, no cashier
+POST /v1/addin/pending  {"v":1,"action":"list" | "forget" | "resend","key":"wcanswer:…"}
+```
+
+`ts_session`, the Windows session of the 1C process, may be absent. `/v1/addin/state` shows it.
+
+**What each method answers** is a pure function (`src/answer.rs`, `reply`) of the call, the
+session, the gateway's answer and its status; the methods, their numbers and names are in
+`tests/fixtures/addin_methods.tsv`, which the C# class is tested against too. On `false` the
+parameters are left as 1C passed them and `GetLastError` has the number and the text: the
+gateway's message with its code in brackets, the number 8 (no open shift), 1006 (already open),
+2 (another register), 4 (no connection), else 1.
+
+**A document ends in one of three ways**
+
+| | 1C gets | Remembered |
+|---|---|---|
+| issued | true and the figures | nothing |
+| not issued for certain: refused, the gateway not reached, or still being updated / started when the budget ends | false and the reason | nothing |
+| **not known**: still in progress when the budget ends, or no answer after sending | false, «Результат невідомий. Повторіть цей самий чек без змін.» — the same text for both kinds below; the journal and the state say which | the command with its key, as PENDING |
+
+**The service never makes a document the cashier did not ask for at that moment.** The gateway has
+no question "what became of this key": asking is sending the same command again under the same key.
+A command the gateway knows is replayed; one that had never reached it is **issued then**. So a
+pending document is one of two kinds, and the state file says which:
+
+| | Held by the gateway (`"held":true`) | It may never have arrived (`"held":false`) |
+|---|---|---|
+| When | The gateway answered 202 `IN_PROGRESS`, no answer under this key having been lost before. | No answer came at all, or 202 came only after a lost answer. |
+| Status, width, X | Ask about it first. | Leave it as it is: not sent, the repeat window goes on. |
+| The same document asked again within the window | Asked about. Issued → answered with that document: **one sale, one receipt**. Refused → forgotten, the call goes on. Still in progress → «Попередній документ ще обробляється», nothing is made. | **Sent again**, and the call waits for it as for its own: one receipt, whether it had arrived the first time or arrives now. No answer again: pending as before, the window begins again. |
+| Another document, or the same one after the window | Asked about. Issued → an **orphan**, and the new document goes on. Refused → forgotten, it goes on. Still in progress → «Попередній документ ще обробляється», nothing is made. | **Not sent.** An orphan with the outcome `unknown` at once; the new document goes on under its own key. |
+
+*Why a 202 after a lost answer proves nothing:* the gateway says `IN_PROGRESS` also of a request it
+has only noted (its inbox row still `NEW`, no document yet); if it then refuses that request, it
+deletes the row and the key is free, so the next question would be a first request, and issue it.
+The answer names neither a document nor a state, so the two cannot be told apart by it.
+
+Within the window two customers buying exactly the same one after another cannot be told from a
+repeat, while the first one's outcome is unknown.
+
+An **orphan** is a document 1C does not know of, or cannot say about. It is kept in the state file
+and `/v1/addin/state` and written to the journal (`Answer.Orphan`). `issued`: somebody has to
+enter or return it in 1C. `unknown`: it was left behind as above, or the gateway itself cannot say
+(an HTTP 500 three times over, its own records in disagreement, a document it holds for a person):
+look at the gateway's documents, then use `answer-pending`. An answer that could not be handed to
+1C (it had gone) leaves its document pending too. A shift opening left behind keeps its cashier: the
+next receipt goes under him, and the gateway says whether the shift is open.
+
+**A person's way out** — in a console on the same PC, while the service runs:
+
+```
+prro-webcheck-mirror answer-pending list
+prro-webcheck-mirror answer-pending forget wcanswer:<…>
+prro-webcheck-mirror answer-pending resend wcanswer:<…>
+```
+
+| | |
+|---|---|
+| `list` | Register, kind, age, command type, outcome. No receipt contents and no total. |
+| `forget KEY` | Drops a pending document or an orphan. Sends nothing. A register blocked by one still in progress goes on. |
+| `resend KEY` | Asks the gateway under that key now: **if it had never arrived, it is issued now**. The only way it is sent outside the repeat above. Issued: 1C still does not know of it; the same receipt repeated in 1C is answered with it only while it was pending and within the window. Not issued: dropped. |
+
+It works only **through the running service** (`--listen`, the same default; `POST
+/v1/addin/pending`): the state file has one writer, and `resend` needs the service's gateway
+addresses. When the service is stopped, start it first: a start sends nothing. Each action is a
+line of the journal, `Answer.Pending`: `operator`, action, register, command type, key, outcome.
+Who it was is not known; whoever can run a program on this PC can do it, as he can send a receipt.
+
+**The budget.** Every wait and every question of a call ends by its `--answer-budget-seconds`:
+another call's document on the same register (at most 10 s), the question about a held document (at
+most 30 s and half of what is left), the document itself with all its 202 and 503 in between, and
+from the last 15 s of the budget (a quarter of a short one) the status and the paper. The add-in
+class gives a call up after 330 s — the longest budget and 30 s — so it never leaves before the
+service has answered.
+
+**The state file.** Sessions and their registers, the cashier (his tax number) of each register's
+open shift, what was not printed — and **the whole command of every document without a known
+outcome**: goods, sums, payments, card requisites, the cashier. They are needed to ask again. A
+command leaves the file with its outcome, or with `forget`.
+
+- On Linux the file is made readable by its owner only.
+- On Windows the program changes no rights: the file has those of its folder. A folder made under
+  `%ProgramData%` gives by default everything to SYSTEM, the administrators and whoever made it,
+  and **reading to every user of the PC** (`BUILTIN\Users`: read, and create files). On a till with
+  one user that is as it was; on a terminal server every cashier can read them, and the journal.
+  An administrator makes the folder and closes it once, before the first start, with the service's
+  account beside SYSTEM (`S-1-5-18`) and the administrators (`S-1-5-32-544`); the files made in it later
+  inherit it:
+
+  ```
+  icacls "%ProgramData%\PRRO\answer" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "PC\account:(OI)(CI)F"
+  ```
+
+  As a Windows service it runs as SYSTEM: the last grant is then not needed. For a folder that
+  already holds files, add `/T`.
+
+**Refused instead of sold.** What the table below (**What is not translated**) names as a code
+is here a refusal the cashier sees, with the code — the reuse is literal, so what this entrance
+cannot sell is that list. Of its own: `CASHIER_UNKNOWN` (neither the call nor an `OpenShift` seen by
+this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
+
+**What is printed.** With an address and a printer, an issued document is handed to the
+[print service](../../docs/operations/print-service.md), a program of its own on this PC:
+
+```
+    --print-url http://127.0.0.1:9120 --printer-map 4000000001=front
+```
+
+| | |
+|---|---|
+| `--print-url URL` | The print service: `http://127.0.0.1:PORT`, a loopback address as numbers; anything else is refused at the start. Not given: nothing is printed. |
+| `--printer-map FN=NAME` | **1C's** register number (the left one of `--fn-map`) and the printer's name in the print service's settings. Repeatable. A register without one is not printed. |
+| `--print-timeout-ms N` | How long the print service may take to answer: 3000 by default, at most 10000. |
+| `--print-url-by-session PORT` | For a terminal server: the call of Windows session N goes to `http://127.0.0.1:PORT+N`. A call whose session is not known goes to `--print-url`. |
+
+- Printed: the receipt of `ProcessCheck` (sale, return, cash advance), unless its parameter 1
+  says it is electronic; the Z of `CloseShift`; the X of `PrintXReport`; the service receipt of
+  `CashInOutcome`. Not the shift's opening. The text is the gateway's own print block.
+- A document whose outcome was not known is printed when it is found issued: by the same receipt
+  repeated, before another document (the orphan's receipt comes out first), by a status read, or
+  by `answer-pending resend`.
+- The job's id is the gateway's document id, and the print service does not print the same id
+  twice. It remembers ids until it is restarted, the last 200 of a printer: a document handed
+  over again after that comes out a second time.
+- **What becomes of the paper never changes the answer to 1C**: an issued document stays issued.
+  What was not printed is a line of the journal (`Answer.NotPrinted`: register, document, code)
+  and stands in `/v1/addin/state` under `not_printed` until something of that register is printed
+  (at most the last 100 of a register). The service takes a job into its queue; what the printer
+  does later (no paper, switched off) is seen in the print service, not here.
+- `PrintByCheckFn` prints one more copy: its parameter is the receipt's fiscal number, or an XML
+  with exactly one attribute or text that could be one. Anything else, a receipt the gateway does
+  not have, or a copy that was not printed is `false` with the reason. **What a real 1C sends in
+  this parameter is not known.**
+
+| code | why it was not printed |
+|---|---|
+| `PRINT_SERVICE_UNREACHABLE` | Nobody listens at the address. |
+| `PRINT_SERVICE_NO_ANSWER` | It took the job and did not answer in time; it may still print it. |
+| `PRINT_SERVICE_BAD_ANSWER` | What answered is not the print service. |
+| `NO_PRINT_ADDRESS` | The call's session is not known (or gives no port) and there is no address for it. |
+| `NO_TIME_LEFT` | The call's budget had gone; nothing was handed over. |
+| `NO_PRINT_BLOCK`, `UNKNOWN_PRINT_BLOCK` | The gateway gave nothing to print, or an element this version does not know. |
+| any other | The gateway's `print_error`, or the print service's `reason_code` (`unknown_printer`, `queue_full`, `char_not_in_code_page`, …). |
+
+The paper's width, the code page, the cut and the driver are the **print service's settings**, not
+this program's. Its default code page `cp866` has no Ukrainian `і` and `ґ`: every receipt is then
+refused with `char_not_in_code_page`. Set `cp1251` or `cp1125` for the printer, or the
+`windows_driver` method, which has no code page. The width of the text is the register's setting at the
+gateway; the lines are laid out again for the printer.
+
+**Different from WebCheck, on purpose**
+
+- The *check number* (`ProcessCheck`, `GetCurrentStatus`) is the register's **local document
+  number**, not the number of the receipt in the shift: every fiscal document counts, and it does
+  not start over with a shift. `NumberOfDocuments` in the Z is always 0.
+- The name, description and version are ours; the site address is empty.
+- `shiftCashInOut` of `CloseShift` is ignored: what the drawer keeps over the night is the
+  gateway's setting. A return names no original receipt (the package carries no number of it).
+- `DoAdditionalAction` answers false, and so does `PrintByCheckFn` without a printer. The key's
+  file and password are accepted by the class and go nowhere: the gateway holds the keys.
+- `GetLineLength` is the paper width of the register's last printable document at the gateway, 32
+  when it has none.
+
+**The journal** has the shape of a spool line, so `translate` reads it; `ts` and the file's day
+are UTC. **Do not give it to `run`**: these calls already are documents of the gateway. It
+holds receipts, like the spool, and is masked by the same rule, except that of a `SetParameter` only
+the register's value is kept. Beyond the spool's fields: `answer_error`, `session`, `ts_session`.
+Nothing of a receipt, no cashier and no key is printed to the console.
+
+**The heartbeat.** With `--heartbeat-dir` it keeps `webcheck-answer.heartbeat.json` there, as the
+mirror keeps its own (**Heartbeat** above: shape, timing, `stopped`), for the gateway's telemetry.
+Counters: `calls_answered`, `calls_refused`, `documents_issued`, `outcomes_unknown`, `orphaned`,
+`prints_failed`, `state_writes_failed`, `journal_writes_failed`; current values:
+`documents_pending`, `orphans_kept`, `not_printed_kept`. Meanings:
+[`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-heartbeat.md).
+
+**Several Windows sessions (a terminal server).** One service serves the whole PC, whichever
+session it runs in: the loopback address, the state file, the journal and the list of what was not
+printed are the PC's. Per session are 1C and its add-in object (`session`, `ts_session`) and, with
+`--print-url-by-session`, the print service: a printer redirected into a session is seen only
+there, so each session runs its own on the port `PORT` + the session's number. That number is
+Windows' (`query session`) and may be another one at the next logon, and the port with it:
+whatever starts a session's print service must give it the port. A document is printed in the
+session that made it, whichever one's call finds it issued.
 
 ## What is translated
 
@@ -393,7 +639,9 @@ Known simplifications of what IS sent:
 
 ## Build and test
 
-A standalone package — not a member of the gateway workspace under `rust/`.
+A standalone package — not a member of the gateway workspace under `rust/`. It takes one crate
+from there by its path, `rust/print-contract` (the print service's JSON, serde types only), so it
+is built from a whole checkout.
 
 ```
 cd windows/webcheck-mirror
@@ -403,12 +651,12 @@ cargo build --release      # target\release\prro-webcheck-mirror.exe on Windows
 ```
 
 **Which build is running.** `prro-webcheck-mirror --version` prints
-`prro-webcheck-mirror 0.2.3+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
+`prro-webcheck-mirror 0.2.4+9ae4cc5e x86_64-pc-windows-gnu`: the package's version, `+` the
 short hash of the git commit it was built from (`.dirty` appended when the package's files
 differed from that commit; `+unknown` when built without git or outside a checkout), and the
-target triple. The heartbeat's `version` carries the same `0.2.3+9ae4cc5e` — the field the
+target triple. The heartbeat's `version` carries the same `0.2.4+9ae4cc5e` — the field the
 gateway forwards to the collector as it is (cut at 64 characters) — and `host.target` the triple;
-the service's first log line ends with `; build 0.2.3+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
+the service's first log line ends with `; build 0.2.4+9ae4cc5e x86_64-pc-windows-gnu`. Taken at
 build time by `build.rs` (plain std, no network; it asks `git` if there is one).
 
 ## Verified / not verified
@@ -630,3 +878,30 @@ The second entrance (2026-12-22, Linux, on the build server):
   `CheckID` (without it a return goes without its reference); whether a package of a return names
   its original anywhere (none is known: such a return is sent without a reference). Nor a run
   against a gateway, nor Windows.
+
+`answer` (2026-12-23, Linux, on the build server):
+
+- The paper: `src/printing.rs` (9 tests: each kind of item converted, the addresses) and 10 tests
+  in `tests/answer_service.rs` against a stub print service — what is printed and what is not,
+  the same reply to 1C with the print service down, silent or refusing, the list of what was not
+  printed, the same document under the same job id, the session's own print service, the copy.
+  The request is read by the print service's own types. **Not verified:** a real print service, a
+  real printer, a terminal server, what a real 1C sends to `PrintByCheckFn`.
+- 11 tests of `tests/answer_reply.rs`: every method's reply, both outcomes, as a pure function; the
+  fixture of names and numbers.
+- 45 tests of `tests/answer_service.rs` (the 10 above among them) drive the **engine inside the
+  test's own process**, over HTTP against a stub gateway: the three outcomes; both kinds of a
+  pending document — by the stub's log of requests, one that may never have arrived is not sent by
+  another document, by a status read or by a restart, and is sent by the same receipt within the
+  window and by `resend`; the window's end; 202 after a lost answer; the budget; a person's
+  orders; restarts; the state file's mode; what the journal, the state view and the refusals hold.
+- 4 tests of `tests/answer_program.rs` drive the **built program**: three tills on two registers
+  in a row and at once, every answer and every console line read; 2000 calls while nobody reads its
+  console; `answer-pending`; that a program started by a test ends with it and inherits nothing.
+  `tests/cli.rs` has the refused starts. An earlier version, tested only through its engine, held
+  the console's lock and never answered a call.
+- Seven deliberate faults, each seen red by the test meant for it: a document sent by another
+  one, `held` after a lost answer, no end to the window, a status read that makes an orphan, 10 s
+  beyond the budget, the console's lock held, an answer that waits for the console.
+- **Not verified:** a real 1C, a real gateway behind it; on Windows it is built, not run; what a
+  real 1C / BAS reads of each reply and which `Tax` values its packages carry.

@@ -83,6 +83,7 @@ fn answer(outcome: Outcome, job_id: String) -> JobAnswer {
         skipped: Vec::new(),
         duplicate: false,
         pages: None,
+        system_printer: None,
     }
 }
 
@@ -250,10 +251,10 @@ async fn follow(
             let deadline = tokio::time::Instant::now() + wait;
             match wait_final(&mut status, wait).await {
                 Some(JobStatus::Printed(h)) => match h.queue_job() {
-                    Some(queue_job) => {
+                    Some(job) => {
                         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        let (outcome, text) = printer.follow(queue_job, left).await;
-                        tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job, outcome = ?outcome, "followed in the print queue");
+                        let (outcome, text) = printer.follow(job, left).await;
+                        tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job = job.number, outcome = ?outcome, "followed in the print queue");
                         queue_text = text;
                         (outcome, None, h.pages())
                     }
@@ -263,6 +264,14 @@ async fn follow(
                 None => (Outcome::AcceptedNotFinished, None, None),
             }
         }
+    };
+    // Where a job of an `@default` printer went; a new job in queue mode is answered before that
+    // is known.
+    let system_printer = match (mode, &*status.borrow()) {
+        (Mode::Queue, _) if !duplicate => None,
+        (_, JobStatus::Printed(h)) => h.system_printer().map(String::from),
+        (_, JobStatus::Failed(e)) => e.system_printer.clone(),
+        (_, JobStatus::Pending) => None,
     };
     if duplicate {
         tracing::info!(
@@ -285,6 +294,7 @@ async fn follow(
     a.skipped = skipped;
     a.duplicate = duplicate;
     a.pages = pages;
+    a.system_printer = system_printer;
     job_response(a)
 }
 
@@ -481,7 +491,12 @@ async fn test_sheet(
                 (print_contract::State::Ready, Some(p)) => Ok(p),
                 _ => Err(why.as_str()),
             };
-            crate::driver::test_sheet(&printer.name, &printer.caps, d, page)
+            // An `@default` printer's sheet says which Windows printer it is now.
+            let mut d = d.clone();
+            if let Some(name) = &st.system_printer {
+                d.printer = format!("{} = {name}", d.printer);
+            }
+            crate::driver::test_sheet(&printer.name, &printer.caps, &d, page)
         }
         _ => render::test_sheet(&printer.name, printer.method, &printer.caps),
     };

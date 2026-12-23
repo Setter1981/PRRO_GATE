@@ -1,23 +1,28 @@
 //! `prro-webcheck-mirror translate …` — show what a recorded day would send to the gateway.
 //! `prro-webcheck-mirror run …`       — send it, and journal what the gateway answered.
 //! `prro-webcheck-mirror reconcile …` — a day's Z reports, WebCheck's beside the gateway's.
-//! `prro-webcheck-mirror service …`   — `run --follow` as a Windows service (install / uninstall / run).
+//! `prro-webcheck-mirror service …`   — `run --follow`, or `answer`, as a Windows service.
+//! `prro-webcheck-mirror answer …`    — answer 1C's add-in calls from the gateway, WebCheck not called.
+//! `prro-webcheck-mirror answer-pending …` — a person's look at the documents `answer` has no outcome for.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
+use prro_webcheck_mirror::answer_service;
 use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
 use prro_webcheck_mirror::build_info;
 use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
+use prro_webcheck_mirror::printing;
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{
     pass_line, spool_files, Counts, FollowOptions, HttpGateway, Retry, Runner, Settings,
 };
-use prro_webcheck_mirror::service;
+use prro_webcheck_mirror::service::{self, Runs};
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
     label, translate, Config, Outcome, ServerEntrance, Session, Step,
@@ -30,7 +35,13 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
        prro-webcheck-mirror reconcile --gateway URL --journal FILE [--date YYYY-MM-DD | --last]
                             <webcheck register>=<gateway register> <spool folder>
        prro-webcheck-mirror service install --name NAME [--log-dir DIR] -- <the arguments of run>
+       prro-webcheck-mirror service install --answer --name NAME [--log-dir DIR] -- <the arguments of answer>
        prro-webcheck-mirror service uninstall --name NAME [--wait-seconds N]
+       prro-webcheck-mirror answer --gateway URL --state FILE --journal-dir DIR --fn-map FN=FN
+                            [--listen 127.0.0.1:PORT] [--answer-budget-seconds N]
+                            [--repeat-window-seconds N]
+                            [--print-url URL --printer-map FN=NAME] [options]
+       prro-webcheck-mirror answer-pending list | forget KEY | resend KEY [--listen 127.0.0.1:PORT]
        prro-webcheck-mirror --version
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
@@ -52,6 +63,21 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
              (default DIR: `logs` beside the journal; 30 days kept). uninstall stops it
              gracefully (waiting up to N s, default 90) and removes it; the state file, the
              journal and the logs stay.
+             With --answer it is `answer` that runs, not `run`: --state, --journal-dir and
+             --log-dir are by default state.json, journal and logs in %ProgramData%\\PRRO\\answer;
+             a stop lets the calls in hand end first (uninstall: give it --wait-seconds 180);
+             started again also after it stopped with an error. The logs are
+             webcheck-answer-service-YYYY-MM-DD.log.
+  answer     WebCheck is NOT there: the add-in class (windows/webcheck-tee, AddInMode = answer)
+             asks this service, and 1C is answered from the gateway. Every accepted receipt is
+             a fiscal document of the gateway's register. Listens on this PC's loopback only
+             (default 127.0.0.1:18090). A document whose outcome is not known is kept in the
+             state file - never delete it while the service has one (answer-pending list).
+  answer-pending
+             Asks the RUNNING answer service (at --listen, the same default). list: the documents
+             without a known outcome and those 1C does not know of - no receipt contents. forget:
+             drops one. resend: asks the gateway about it now, under its own key - IF IT HAD
+             NEVER ARRIVED, IT IS ISSUED NOW. Each is written to the service's journal.
 
 options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
@@ -80,8 +106,9 @@ options:
                         that would go. Switch it with the shift closed: what was shown is not
                         sent later
   --summary             translate only: print only the counts - no receipt content, safe to share
-  --heartbeat-dir DIR   run only: keep DIR\\webcheck-mirror.heartbeat.json up to date (alive,
-                        counters, last errors) for the gateway's telemetry; nothing without it
+  --heartbeat-dir DIR   run, answer: keep DIR\\webcheck-mirror.heartbeat.json (answer:
+                        webcheck-answer.heartbeat.json) up to date (alive, counters, last errors)
+                        for the gateway's telemetry; nothing without it
   --no-reconcile        run --follow and the service: do not compare each shift the mirror
                         closes (WebCheck's Z beside the gateway's, as reconcile does) by itself;
                         on by default, verdicts in reconcile.jsonl beside the journal
@@ -91,11 +118,35 @@ options:
                         lines with both sides' sums, the gateway's message on a diverged call;
                         names: line names and codes only, no sums, no message; off: shifts as
                         counters only, a diverged call's codes. Never people, tax numbers, goods
+  --listen HOST:PORT    answer, answer-pending: the loopback address the service listens on
+  --journal-dir DIR     answer only: every answered call, a file a day (calls-YYYYMMDD.jsonl, the
+                        tee's format)
+  --answer-budget-seconds N
+                        answer only: how long one call may keep 1C waiting, all in all (default 120,
+                        10..300). What is not decided by then is told as not known, or as not
+                        issued when the gateway took nothing
+  --repeat-window-seconds N
+                        answer only: the same document asked again within N seconds after its outcome
+                        became unknown is the cashier repeating it: one receipt. Later it is a new
+                        sale (default 600, 1..3600)
+  --print-url URL       answer only: hand issued receipts, Z and X reports and cash receipts to
+                        the print service at URL (http://127.0.0.1:9120; this PC only). Without it
+                        nothing is printed
+  --printer-map FN=NAME answer only: 1C's register -> its printer's name at the print service
+                        (repeatable; a register without one is not printed)
+  --print-url-by-session PORT
+                        answer only: a terminal server where every Windows session runs its own
+                        print service: session N's listens on 127.0.0.1:PORT+N. A call without a
+                        known session goes to --print-url
+  --print-timeout-ms N  answer only: how long the print service may take (default 3000, at most
+                        10000). What becomes of the paper never changes the answer to 1C
 ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(&args, &mut std::io::stdout().lock()) {
+    // Not locked: `answer` prints from another thread, which would wait for ever for a lock held
+    // here.
+    match dispatch(&args, &mut std::io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -125,6 +176,16 @@ struct Options {
     no_reconcile: bool,
     /// `--heartbeat-detail`.
     detail: Option<Detail>,
+    /// `answer --listen`.
+    listen: Option<String>,
+    /// `answer --journal-dir`.
+    journal_dir: Option<PathBuf>,
+    /// `answer --answer-budget-seconds`.
+    answer_budget: Option<u64>,
+    /// `answer --repeat-window-seconds`.
+    repeat_window: Option<u64>,
+    /// `answer`'s `--print-…` and `--printer-map`.
+    printing: printing::Settings,
     paths: Vec<String>,
 }
 
@@ -135,6 +196,18 @@ impl Options {
             detail: self.detail.unwrap_or(DEFAULT_DETAIL),
         }
     }
+}
+
+fn seconds(
+    option: &str,
+    value: &str,
+    within: &std::ops::RangeInclusive<u64>,
+) -> Result<u64, String> {
+    let seconds = value.parse::<u64>().ok().filter(|s| within.contains(s));
+    seconds.ok_or_else(|| {
+        let (least, most) = (within.start(), within.end());
+        format!("{option} {value}: expected {least}..{most} seconds")
+    })
 }
 
 /// An option that takes a value must also be named in `absolute_run_arguments`.
@@ -152,12 +225,53 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
             "--last" => options.last = true,
             "--no-reconcile" => options.no_reconcile = true,
-            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
-            | "--heartbeat-detail" | "--server-entrance" => {
+            "--gateway"
+            | "--state"
+            | "--journal"
+            | "--heartbeat-dir"
+            | "--date"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--listen"
+            | "--journal-dir"
+            | "--answer-budget-seconds"
+            | "--repeat-window-seconds"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
                 match arg.as_str() {
+                    "--listen" => options.listen = Some(value.clone()),
+                    "--journal-dir" => options.journal_dir = Some(PathBuf::from(value)),
+                    "--answer-budget-seconds" => {
+                        let within =
+                            answer_service::MIN_BUDGET_SECS..=answer_service::MAX_BUDGET_SECS;
+                        options.answer_budget = Some(seconds(arg, value, &within)?);
+                    }
+                    "--repeat-window-seconds" => {
+                        let within = 1..=answer_service::MAX_REPEAT_WINDOW_SECS;
+                        options.repeat_window = Some(seconds(arg, value, &within)?);
+                    }
+                    "--print-url" => options.printing.url = Some(printing::loopback_url(value)?),
+                    "--print-url-by-session" => {
+                        let port = value.parse::<u16>().ok().filter(|port| *port > 0);
+                        options.printing.session_base_port = Some(port.ok_or_else(|| {
+                            format!("--print-url-by-session {value}: expected a port number")
+                        })?);
+                    }
+                    "--print-timeout-ms" => {
+                        let within = 1..=printing::MAX_TIMEOUT_MS;
+                        let millis = value.parse::<u64>().ok().filter(|ms| within.contains(ms));
+                        options.printing.timeout =
+                            Duration::from_millis(millis.ok_or_else(|| {
+                                format!(
+                                    "--print-timeout-ms {value}: expected 1..{} milliseconds",
+                                    printing::MAX_TIMEOUT_MS
+                                )
+                            })?);
+                    }
                     "--gateway" => options.gateway = Some(value.clone()),
                     "--state" => options.state = Some(PathBuf::from(value)),
                     "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
@@ -176,7 +290,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
-            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form" => {
+            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" | "--advance-form"
+            | "--printer-map" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -194,6 +309,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options
                             .config
                             .cashier_map
+                            .insert(left.to_owned(), right.to_owned());
+                    }
+                    "--printer-map" => {
+                        if left.is_empty() || right.is_empty() {
+                            return Err(format!("--printer-map {value}: expected FN=PRINTER"));
+                        }
+                        options
+                            .printing
+                            .printer_by_register
                             .insert(left.to_owned(), right.to_owned());
                     }
                     "--gateway-map" => {
@@ -246,6 +370,8 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         Some("run") => run_command(&parse(&args[1..])?, out),
         Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
         Some("service") => service_command(&args[1..], out),
+        Some("answer") => answer_command(&parse(&args[1..])?),
+        Some("answer-pending") => answer_pending_command(&parse(&args[1..])?, out),
         Some("--version" | "-V") if args.len() == 1 => writeln!(
             out,
             "prro-webcheck-mirror {} {}",
@@ -255,6 +381,158 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .map_err(|e| e.to_string()),
         _ => Err(USAGE.to_owned()),
     }
+}
+
+/// `answer`'s settings, checked: what `answer` refuses to start without. `service install
+/// --answer` checks the same before it registers anything.
+fn answer_settings(options: &Options) -> Result<answer_service::Settings, String> {
+    let missing = |what: &str| format!("answer needs {what}\n\n{USAGE}");
+    let listen = options
+        .listen
+        .as_deref()
+        .unwrap_or(answer_service::DEFAULT_LISTEN);
+    let listen = answer_service::loopback(listen)?;
+    let gateway = options
+        .gateway
+        .clone()
+        .ok_or_else(|| missing("--gateway URL"))?;
+    let state = options
+        .state
+        .clone()
+        .ok_or_else(|| missing("--state FILE"))?;
+    let journal_dir = options
+        .journal_dir
+        .clone()
+        .ok_or_else(|| missing("--journal-dir DIR"))?;
+    if options.config.fn_map.is_empty() {
+        return Err(missing(
+            "at least one --fn-map FN=FN (1C's register = the gateway's)",
+        ));
+    }
+    if !options.paths.is_empty() {
+        return Err(missing("no spool: it answers 1C itself"));
+    }
+    let printers = &options.printing.printer_by_register;
+    if let Some(unknown) = printers
+        .keys()
+        .find(|register| !options.config.fn_map.contains_key(*register))
+    {
+        return Err(format!(
+            "--printer-map {unknown}: no --fn-map names this register (it is 1C's number, the left one)"
+        ));
+    }
+    let budget = options
+        .answer_budget
+        .unwrap_or(answer_service::DEFAULT_BUDGET_SECS);
+    let repeat_window = options
+        .repeat_window
+        .unwrap_or(answer_service::DEFAULT_REPEAT_WINDOW_SECS);
+    Ok(answer_service::Settings {
+        listen,
+        gateway,
+        gateway_by_register: options.gateway_by_register.clone(),
+        config: options.config.clone(),
+        state,
+        journal_dir,
+        timing: answer_service::Timing::of(Duration::from_secs(budget)),
+        repeat_window: Duration::from_secs(repeat_window),
+        printing: options.printing.clone(),
+        heartbeat_dir: options.heartbeat_dir.clone(),
+    })
+}
+
+/// In a console nobody asks for a stop: the program is ended.
+fn answer_command(options: &Options) -> Result<(), String> {
+    let say: answer_service::Say = Arc::new(answer_service::say_on_the_console);
+    let never = service::StopSignal::new();
+    answer_service::answer_until(&answer_settings(options)?, &never, &say)
+}
+
+/// Always through the running service: the state file has one writer, and `resend` needs the
+/// service's gateway addresses.
+fn answer_pending_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let listen = options
+        .listen
+        .as_deref()
+        .unwrap_or(answer_service::DEFAULT_LISTEN);
+    let address = answer_service::loopback(listen)?;
+    let paths: Vec<&str> = options.paths.iter().map(String::as_str).collect();
+    let (action, key) = match paths[..] {
+        ["list"] => ("list", ""),
+        [action @ ("forget" | "resend"), key] => (action, key),
+        _ => {
+            return Err(format!(
+                "answer-pending needs list, forget KEY or resend KEY\n\n{USAGE}"
+            ))
+        }
+    };
+    let order = json!({"v": 1, "action": action, "key": key});
+    // `resend` takes as long as a call may, and the wait for the register before it.
+    let within = Duration::from_secs(answer_service::MAX_BUDGET_SECS + 30);
+    let answered = ureq::post(&format!("http://{address}/v1/addin/pending"))
+        .timeout(within)
+        .set("Content-Type", "application/json")
+        .send_string(&order.to_string());
+    let answer = match answered {
+        Ok(response) => response.into_string().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            let body: Value = serde_json::from_str(&body).unwrap_or_default();
+            let why = body["error"].as_str().unwrap_or("refused");
+            return Err(format!("answer-pending {action}: {why}"));
+        }
+        Err(ureq::Error::Transport(e)) => {
+            return Err(format!(
+                "http://{address}: the answer service does not answer ({}). Start it first: \
+                 starting it sends nothing to the gateway",
+                e.kind()
+            ))
+        }
+    };
+    let answer: Value =
+        serde_json::from_str(&answer).map_err(|_| format!("http://{address}: not our service"))?;
+    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+    let mut lines = Vec::new();
+    if action == "list" {
+        for (list, what) in [("pending", "PENDING"), ("orphans", "ORPHAN")] {
+            for entry in answer[list].as_array().into_iter().flatten() {
+                let state = match (entry["outcome"].as_str(), entry["held"].as_bool()) {
+                    (Some("issued"), _) => format!("issued {}", text(&entry["fiscal_id"])),
+                    (_, Some(true)) => "unknown, held by the gateway".to_owned(),
+                    (_, Some(false)) => "unknown, may never have arrived".to_owned(),
+                    _ => "unknown".to_owned(),
+                };
+                let age = entry["age_seconds"]
+                    .as_u64()
+                    .map_or_else(|| "?".to_owned(), |s| format!("{} min", s / 60));
+                lines.push(format!(
+                    "{what} {} register {} {} age {age}: {state}",
+                    text(&entry["key"]),
+                    text(&entry["register"]),
+                    text(&entry["kind"]),
+                ));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("NOTHING PENDING, no orphans".to_owned());
+        }
+    } else {
+        let outcome = text(&answer["outcome"]).to_uppercase();
+        let details = [text(&answer["fiscal_id"]), text(&answer["text"])];
+        let details: Vec<&str> = details
+            .iter()
+            .map(String::as_str)
+            .filter(|detail| !detail.is_empty())
+            .collect();
+        lines.push(format!("{outcome} {key} {}", details.join(" ")));
+        if outcome == "ISSUED" {
+            lines.push("1C has not been told of it.".to_owned());
+        }
+    }
+    for line in lines {
+        writeln!(out, "{}", line.trim_end()).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
 }
 
 fn reconcile_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
@@ -524,44 +802,55 @@ fn render(call: &spool::SpoolCall, outcome: &Outcome) -> Value {
 
 // ── service ──────────────────────────────────────────────────────────────────────────────────
 
-/// `service install | uninstall | run` — `run --follow` as a Windows service (src/service.rs).
+/// `service install | uninstall | run` — `run --follow`, or `answer` (`--answer`), as a Windows
+/// service (src/service.rs).
 fn service_command(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let command = service::parse(args).map_err(|e| format!("{e}\n\n{USAGE}"))?;
     match command {
         service::Command::Install {
+            runs,
             name,
             log_dir,
             run_args,
         } => {
-            // Refused before anything is registered, exactly as `run` refuses them.
-            run_settings(&parse(&run_args)?)?;
-            // The service starts in the Windows system folder: its paths must not depend on
-            // the folder this command was typed in.
-            let run_args = absolute_run_arguments(&run_args)?;
-            let settings = run_settings(&parse(&run_args)?)?;
+            let to_install = match runs {
+                Runs::Follow => mirror_to_install(&run_args)?,
+                Runs::Answer => {
+                    let data = std::env::var_os("ProgramData").map(PathBuf::from);
+                    answer_to_install(&run_args, data.as_deref())?
+                }
+            };
             let log_dir = match log_dir {
                 Some(dir) => std::path::absolute(&dir)
                     .map_err(|e| format!("--log-dir {}: {e}", dir.display()))?,
-                None => service::default_log_dir(&settings.journal),
+                None => to_install.default_log_dir,
             };
-            let description = format!(
-                "Sends the calls the tee recorded in {} to the PRRO gateway at {} (a test fiscal \
-                 number); journal {}. Log: {}",
-                settings.folder.display(),
-                settings.gateway,
-                settings.journal.display(),
-                log_dir.display()
-            );
+            let registration = service::Registration {
+                display_name: runs.display_name(&name),
+                description: format!("{} Log: {}", to_install.description, log_dir.display()),
+                shutdown_within: to_install.shutdown_within,
+                again_after_an_error: runs == Runs::Answer,
+            };
             service_install(
+                runs,
                 &name,
-                service::launch_arguments(&name, &log_dir, &run_args),
-                &description,
+                service::launch_arguments(runs, &name, &log_dir, &to_install.arguments),
+                &registration,
             )?;
+            if let Some(folder) = &to_install.folder {
+                std::fs::create_dir_all(folder).map_err(|e| {
+                    format!(
+                        "service {name} is installed, but {}: {e} - make the folder before starting it",
+                        folder.display()
+                    )
+                })?;
+            }
             writeln!(
                 out,
-                "SERVICE_INSTALLED OK name={name} log={}\n\
+                "SERVICE_INSTALLED OK name={name} log={}\n{}\
                  It starts with Windows. Start it now: sc start {name}",
-                log_dir.display()
+                log_dir.display(),
+                to_install.note
             )
             .map_err(|e| e.to_string())
         }
@@ -574,27 +863,136 @@ fn service_command(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())
         }
+        // Checked here, refused inside the service, where its log can say why: a service has no
+        // console. (`service install` checked the same arguments.)
         service::Command::Run {
+            runs: Runs::Follow,
             name,
             log_dir,
             run_args,
         } => {
-            // Checked here, refused inside the service, where its log can say why: a service
-            // has no console. (`service install` checked the same arguments.)
             let options = parse(&run_args);
             let follow_options = options
                 .as_ref()
                 .map_or_else(|_| FollowOptions::default(), Options::follow_options);
             let settings = options.and_then(|options| run_settings(&options));
-            let log_dir = log_dir.or_else(|| {
-                settings
-                    .as_ref()
-                    .ok()
-                    .map(|settings| service::default_log_dir(&settings.journal))
-            });
-            service_run(&name, log_dir, settings, follow_options)
+            let beside = settings.as_ref().ok().map(|s| s.journal.clone());
+            let log_dir = log_dir.or(beside.map(|journal| service::default_log_dir(&journal)));
+            let service_name = name.clone();
+            service_run(Runs::Follow, &name, None, log_dir, move |stop, log| {
+                service::serve_with(
+                    &service_name,
+                    settings,
+                    follow_options,
+                    &service::Timing::default(),
+                    stop,
+                    log.as_ref(),
+                )
+            })
+        }
+        service::Command::Run {
+            runs: Runs::Answer,
+            name,
+            log_dir,
+            run_args,
+        } => {
+            let settings = parse(&run_args).and_then(|options| answer_settings(&options));
+            let kept = settings.as_ref().ok();
+            let log_dir = log_dir.or(kept.map(|s| service::default_log_dir(&s.state)));
+            let stops_within = kept.map(|s| answer_service::stops_within(s.timing.budget));
+            let service_name = name.clone();
+            service_run(
+                Runs::Answer,
+                &name,
+                stops_within,
+                log_dir,
+                move |stop, log| {
+                    answer_service::serve_as_service(&service_name, settings, stop, log)
+                },
+            )
         }
     }
+}
+
+/// What `service install` is about to register.
+struct ToInstall {
+    /// Its command's arguments, every path in them full: the service starts in the Windows system
+    /// folder, so none may depend on the folder this command was typed in.
+    arguments: Vec<String>,
+    description: String,
+    default_log_dir: PathBuf,
+    shutdown_within: Option<Duration>,
+    /// A folder to make, that must be there when it starts.
+    folder: Option<PathBuf>,
+    /// Lines for whoever installs it.
+    note: String,
+}
+
+/// Refused before anything is registered, exactly as `run` refuses them.
+fn mirror_to_install(run_args: &[String]) -> Result<ToInstall, String> {
+    run_settings(&parse(run_args)?)?;
+    let arguments = absolute_run_arguments(run_args)?;
+    let settings = run_settings(&parse(&arguments)?)?;
+    Ok(ToInstall {
+        arguments,
+        description: format!(
+            "Sends the calls the tee recorded in {} to the PRRO gateway at {} (a test fiscal \
+             number); journal {}.",
+            settings.folder.display(),
+            settings.gateway,
+            settings.journal.display(),
+        ),
+        default_log_dir: service::default_log_dir(&settings.journal),
+        shutdown_within: None,
+        folder: None,
+        note: String::new(),
+    })
+}
+
+/// The same for `answer`. What `--state` and `--journal-dir` do not say is under
+/// `<program_data>\PRRO\answer`, and written into the service's own command line.
+fn answer_to_install(args: &[String], program_data: Option<&Path>) -> Result<ToInstall, String> {
+    let given = parse(args)?;
+    let mut arguments = args.to_vec();
+    if let Some(data) = program_data {
+        let folder = data.join("PRRO").join("answer");
+        for (option, there, name) in [
+            ("--state", given.state.is_some(), "state.json"),
+            ("--journal-dir", given.journal_dir.is_some(), "journal"),
+        ] {
+            if !there {
+                let path = folder.join(name);
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| format!("{option} {}: not valid Unicode", path.display()))?;
+                arguments.extend([option.to_owned(), path.to_owned()]);
+            }
+        }
+    }
+    answer_settings(&parse(&arguments)?)?;
+    let arguments = absolute_run_arguments(&arguments)?;
+    let settings = answer_settings(&parse(&arguments)?)?;
+    Ok(ToInstall {
+        arguments,
+        description: format!(
+            "Answers the cash program in WebCheck's place on http://{} from the PRRO gateway at {}: \
+             every receipt is a real one of the gateway's register. State {}, journal {}.",
+            settings.listen,
+            settings.gateway,
+            settings.state.display(),
+            settings.journal_dir.display(),
+        ),
+        default_log_dir: service::default_log_dir(&settings.state),
+        shutdown_within: Some(answer_service::stops_within(settings.timing.budget)),
+        folder: settings.state.parent().map(Path::to_path_buf),
+        note: format!(
+            "It answers on http://{}\nstate   {}\njournal {}\n\
+             Both hold whole receipts and have the rights of their folder: README, \"The state file\".\n",
+            settings.listen,
+            settings.state.display(),
+            settings.journal_dir.display()
+        ),
+    })
 }
 
 /// `run`'s arguments with every path in them made full (`--state`, `--journal`,
@@ -613,15 +1011,29 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--state" | "--journal" | "--heartbeat-dir" => {
+            "--state" | "--journal" | "--heartbeat-dir" | "--journal-dir" => {
                 made.push(arg.clone());
                 if let Some(path) = rest.next() {
                     made.push(absolute(path)?);
                 }
             }
             // `parse`'s other options that take a value: the value as it is.
-            "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" | "--heartbeat-detail" | "--server-entrance" | "--advance-form" => {
+            "--gateway"
+            | "--date"
+            | "--fn-map"
+            | "--pay-map"
+            | "--cashier-map"
+            | "--gateway-map"
+            | "--heartbeat-detail"
+            | "--server-entrance"
+            | "--advance-form"
+            | "--listen"
+            | "--answer-budget-seconds"
+            | "--repeat-window-seconds"
+            | "--print-url"
+            | "--print-url-by-session"
+            | "--print-timeout-ms"
+            | "--printer-map" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
@@ -633,9 +1045,14 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
 }
 
 #[cfg(windows)]
-fn service_install(name: &str, arguments: Vec<OsString>, description: &str) -> Result<(), String> {
+fn service_install(
+    _: Runs,
+    name: &str,
+    arguments: Vec<OsString>,
+    registration: &service::Registration,
+) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("where is this program? {e}"))?;
-    prro_webcheck_mirror::service_windows::install(name, &exe, arguments, description)
+    prro_webcheck_mirror::service_windows::install(name, &exe, arguments, registration)
 }
 
 #[cfg(windows)]
@@ -643,56 +1060,62 @@ fn service_uninstall(name: &str, wait: Duration) -> Result<(), String> {
     prro_webcheck_mirror::service_windows::uninstall(name, wait)
 }
 
+/// Run `body` as the service, its lines in the day's log. `stops_within`: how long a stop may
+/// take, when it is not the mirror's.
 #[cfg(windows)]
 fn service_run(
+    runs: Runs,
     name: &str,
+    stops_within: Option<Duration>,
     log_dir: Option<PathBuf>,
-    settings: Result<Settings, String>,
-    follow_options: FollowOptions,
+    body: impl FnOnce(&service::StopSignal, &answer_service::Say) -> u32 + Send + 'static,
 ) -> Result<(), String> {
-    let service_name = name.to_owned();
-    prro_webcheck_mirror::service_windows::run(name, move |stop| {
+    use prro_webcheck_mirror::service_windows::{run, STOP_WAIT_HINT};
+    run(name, stops_within.unwrap_or(STOP_WAIT_HINT), move |stop| {
         let log = log_dir
-            .map(|dir| service::DailyLog::new(dir, service::LOG_PREFIX, service::LOG_KEEP_DAYS));
-        let write = |line: &str| {
+            .map(|dir| service::DailyLog::new(dir, runs.log_prefix(), service::LOG_KEEP_DAYS));
+        let write: answer_service::Say = Arc::new(move |line: &str| {
             if let Some(log) = &log {
                 log.line(line);
             }
-        };
-        service::serve_with(
-            &service_name,
-            settings,
-            follow_options,
-            &service::Timing::default(),
-            &stop,
-            &write,
-        )
+        });
+        body(&stop, &write)
     })
 }
 
 /// What every `service` command answers where there is no Windows service manager.
 #[cfg(not(windows))]
-const NOT_WINDOWS: &str =
-    "Windows services exist only on Windows; use `prro-webcheck-mirror run --follow` here";
+fn not_windows(runs: Runs) -> String {
+    format!(
+        "Windows services exist only on Windows; use `prro-webcheck-mirror {}` here",
+        runs.in_a_console()
+    )
+}
 
 #[cfg(not(windows))]
-fn service_install(_: &str, _: Vec<OsString>, _: &str) -> Result<(), String> {
-    Err(NOT_WINDOWS.to_owned())
+fn service_install(
+    runs: Runs,
+    _: &str,
+    _: Vec<OsString>,
+    _: &service::Registration,
+) -> Result<(), String> {
+    Err(not_windows(runs))
 }
 
 #[cfg(not(windows))]
 fn service_uninstall(_: &str, _: Duration) -> Result<(), String> {
-    Err(NOT_WINDOWS.to_owned())
+    Err(not_windows(Runs::Follow))
 }
 
 #[cfg(not(windows))]
 fn service_run(
+    runs: Runs,
     _: &str,
+    _: Option<Duration>,
     _: Option<PathBuf>,
-    _: Result<Settings, String>,
-    _: FollowOptions,
+    _: impl FnOnce(&service::StopSignal, &answer_service::Say) -> u32 + Send + 'static,
 ) -> Result<(), String> {
-    Err(NOT_WINDOWS.to_owned())
+    Err(not_windows(runs))
 }
 
 #[cfg(test)]
@@ -725,7 +1148,7 @@ mod tests {
             "--advance-form",
             "4000000001=5",
             "--cashier-map",
-            "3123456789=3685909053",
+            "3123456789=3987654321",
             "--gateway-map",
             "4000162281=http://127.0.0.1:18081",
             "--date",
@@ -760,10 +1183,75 @@ mod tests {
             "http://127.0.0.1:18081"
         );
         assert_eq!(settings.config.fn_map["4000000001"], "4000162280");
-        assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
+        assert_eq!(settings.config.cashier_map["3123456789"], "3987654321");
         assert_eq!(settings.config.pay_map[&5], "FORM:5");
         assert_eq!(settings.config.advance_forms["4000000001"], 5);
         assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
         assert_eq!(settings.config.server_entrance, ServerEntrance::Show);
+    }
+
+    #[test]
+    fn an_answering_service_is_installed_with_its_folder_named_and_what_answer_refuses_is_refused()
+    {
+        let data = std::env::current_dir().unwrap().join("Program Data");
+        let folder = data.join("PRRO").join("answer");
+        let given = strings(&[
+            "--gateway",
+            "http://127.0.0.1:8080",
+            "--fn-map",
+            "4000000001=4000000001",
+            "--answer-budget-seconds",
+            "60",
+        ]);
+        let made = answer_to_install(&given, Some(&data)).unwrap();
+        let mut expected = given.clone();
+        expected.extend(strings(&[
+            "--state",
+            folder.join("state.json").to_str().unwrap(),
+            "--journal-dir",
+            folder.join("journal").to_str().unwrap(),
+        ]));
+        assert_eq!(made.arguments, expected);
+        assert_eq!(made.default_log_dir, folder.join("logs"));
+        assert_eq!(made.folder, Some(folder));
+        // The machine going down waits for the longest call, and a little more.
+        assert_eq!(made.shutdown_within, Some(Duration::from_secs(90)));
+
+        // Named ones stay, made full.
+        let mut named = given.clone();
+        named.extend(strings(&["--state", "mine.json", "--journal-dir", "calls"]));
+        let made = answer_to_install(&named, Some(&data)).unwrap();
+        let settings = answer_settings(&parse(&made.arguments).unwrap()).unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(settings.state, here.join("mine.json"));
+        assert_eq!(settings.journal_dir, here.join("calls"));
+        assert_eq!(made.folder, Some(here));
+
+        // Without %ProgramData% nothing is guessed.
+        let refused = answer_to_install(&given, None).err().unwrap();
+        assert!(
+            refused.starts_with("answer needs --state FILE"),
+            "{refused}"
+        );
+        for (extra, why) in [
+            (
+                ["--listen", "0.0.0.0:18090"],
+                "--listen 0.0.0.0:18090: only this PC's loopback",
+            ),
+            (["--print-url", "http://10.0.0.1:9120"], "--print-url"),
+            (
+                ["--printer-map", "4000000009=front"],
+                "--printer-map 4000000009: no --fn-map",
+            ),
+            (["--state", "x"], ""),
+            (["spool", "folder"], "answer needs no spool"),
+        ] {
+            let mut args = given.clone();
+            args.extend(strings(&extra));
+            match answer_to_install(&args, Some(&data)) {
+                Ok(_) => assert_eq!(why, "", "{extra:?}"),
+                Err(e) => assert!(!why.is_empty() && e.starts_with(why), "{extra:?}: {e}"),
+            }
+        }
     }
 }

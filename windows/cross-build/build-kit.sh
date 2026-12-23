@@ -18,13 +18,15 @@
 # built, the failures are listed in <commit>.partial/FAILED.txt, there is no VERSION.txt, exit 1.
 #
 # Environment (all optional): PRRO_TARGET_ROOT — cargo's target folders, one per platform
-# under it (default $HOME/targets/cross-build); PRRO_TOOLCHAIN, PRRO_CARGO as in build-one.sh.
+# under it (default $HOME/targets/cross-build/<checkout>: one per checkout, common.sh says
+# why); PRRO_TOOLCHAIN, PRRO_CARGO as in build-one.sh.
 set -euo pipefail
 
 # The programs of the kit, each built for both platforms:
 #   <package folder, from the checkout's root>  <cargo package>  <binary>
 PROGRAMS=(
     "rust prro prro"
+    "rust print-service print-service"
     "windows/webcheck-mirror prro-webcheck-mirror prro-webcheck-mirror"
     "windows/webcheck-import prro-webcheck-import prro-webcheck-import"
     "windows/maria304-tap maria304-tap maria304-tap"
@@ -37,7 +39,7 @@ PLATFORMS=(vista32 win64)
 
 [ $# -le 1 ] || die "usage: build-kit.sh [<output root>]"
 out_root="${1:-$HOME/kit-out}"
-target_root="${PRRO_TARGET_ROOT:-$HOME/targets/cross-build}"
+target_root="${PRRO_TARGET_ROOT:-$default_target_root}"
 
 git -C "$root" rev-parse --verify -q HEAD >/dev/null || die "$root is not a git checkout"
 if [ -n "$(git -C "$root" status --porcelain)" ]; then

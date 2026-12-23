@@ -65,6 +65,47 @@ public class PrroTeeSmokeServerStandIn
     public bool OpenShift(string strFN) { throw new System.InvalidOperationException("server boom"); }
 }
 
+// A stand-in for the answering service (`prro-webcheck-mirror answer`): one connection, one
+// ready answer, the request kept.
+public class PrroTeeSmokeService
+{
+    private readonly System.Net.Sockets.TcpListener _listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    private readonly byte[] _answer;
+    public volatile string Request = "";
+    public PrroTeeSmokeService(string answer)
+    {
+        byte[] body = System.Text.Encoding.UTF8.GetBytes(answer);
+        byte[] head = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+        _answer = new byte[head.Length + body.Length];
+        head.CopyTo(_answer, 0);
+        body.CopyTo(_answer, head.Length);
+        _listener.Start();
+        System.Threading.Thread thread = new System.Threading.Thread(Serve);
+        thread.IsBackground = true;
+        thread.Start();
+    }
+    public int Port { get { return ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port; } }
+    private void Serve()
+    {
+        using (System.Net.Sockets.TcpClient client = _listener.AcceptTcpClient())
+        using (System.Net.Sockets.NetworkStream stream = client.GetStream())
+        {
+            _listener.Stop();
+            string text = "";
+            byte[] buffer = new byte[8192];
+            // The request's JSON ends with "]}".
+            while (!text.EndsWith("]}"))
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read == 0) { break; }
+                text += System.Text.Encoding.UTF8.GetString(buffer, 0, read);
+            }
+            Request = text;
+            stream.Write(_answer, 0, _answer.Length);
+        }
+    }
+}
+
 // A stand-in for the equipment-driver add-in (vk_WebCheck): its OWN declarations of the two
 // 1C add-in interfaces (same IIDs), IInitDone implemented explicitly, results handed back
 // through the parameters.
@@ -270,6 +311,36 @@ try {
         Check 'server add-in: recorded with the method number and the name 1C used' (($server[5].args[0] -eq '5') -and ($server[5].args[1] -eq 'OpenShift'))
         Check 'server: the key password is NOT in the spool' (-not $text.Contains($secret))
     }
+
+    # --- the equipment add-in answered from the gateway (AddInMode = answer) ---------------
+    $static = [Reflection.BindingFlags]'Public, Static'
+    $behind = $assembly.GetType('PrroWebCheckTee.AddInMode', $true).GetMethod('Behind', $static)
+    # ProcessCheck's answer: a number, a boolean and a Cyrillic text among the parameters.
+    $service = New-Object PrroTeeSmokeService ('{"v":1,"ret":true,"params":["4000000001",false,"<CheckPackage/>",17,3,"AbCd",' + '"\u0427\u0435\u043a"' + '],"error":null}')
+    $answering = $vkCtor.Invoke([object[]]@(, $behind.Invoke($null, [object[]]@('answer', "http://127.0.0.1:$($service.Port)"))))
+    [int]$number = 0
+    $answering.FindMethod('processcheck', [ref]$number)
+    Check 'answer mode: the class knows the methods itself' ($number -eq 14)
+    [object]$ok = $null
+    [Array]$setting = [object[]]@('keypass', $secret)
+    $answering.CallAsFunc(0, [ref]$ok, [ref]$setting)
+    Check 'answer mode: the key password is accepted' ($ok -eq $true)
+    [object]$returned = $null
+    [Array]$parameters = [object[]]@('dev-1', $false, '<CheckPackage/>', 0, 0, '', '')
+    $answering.CallAsFunc(14, [ref]$returned, [ref]$parameters)
+    Check 'answer mode: a call returns what the service answered' ($returned -eq $true)
+    Check 'answer mode: the parameters are the service''s' (($parameters.GetValue(3) -eq 17) -and ($parameters.GetValue(5) -eq 'AbCd') -and ([string]$parameters.GetValue(6) -eq ([string][char]0x427 + [char]0x435 + [char]0x43a)))
+    Check 'answer mode: the call was sent whole, with its Windows session' ($service.Request.Contains('"method":14,"name":"ProcessCheck","params":["dev-1",false,"<CheckPackage/>",0,0,"",""]') -and $service.Request.Contains('"ts_session":'))
+    Check 'answer mode: the key password was not sent' (-not $service.Request.Contains($secret))
+    # The stand-in is gone now: nobody answers.
+    $answering.CallAsFunc(14, [ref]$returned, [ref]$parameters)
+    Check 'answer mode: without the service a call is false' ($returned -eq $false)
+    [Array]$reason = [object[]]@('')
+    $answering.CallAsFunc(3, [ref]$returned, [ref]$reason)
+    Check 'answer mode: and the last error is 4, in words' (($returned -eq 4) -and ([string]$reason.GetValue(0)).Length -gt 0)
+    $text = [IO.File]::ReadAllText($files[0].FullName, [Text.Encoding]::UTF8)
+    Check 'answer mode: recorded as before, without the password' ((@($text -split "`n" | Where-Object { $_ -ne '' }).Count -eq 18) -and (-not $text.Contains($secret)))
+
     Check 'no heartbeat was written' (-not (Test-Path -LiteralPath $companions))
 } finally {
     Remove-Item Env:\PRRO_WEBCHECK_TEE_SPOOL -ErrorAction SilentlyContinue

@@ -1,79 +1,118 @@
 //! `print-service --config <settings.toml>` — serve until Ctrl-C / SIGTERM, then stop
-//! gracefully.
+//! gracefully. `print-service service install | uninstall | run` — the same as a Windows service.
+//! `print-service session --config <settings.toml> --base-port <port>` — the same in a person's
+//! Windows session (a terminal server).
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::Path;
 
 use anyhow::Context;
 use clap::Parser;
-use print_service::Settings;
+use print_service::cli::{Cli, Command, ServiceCommand};
+use print_service::log::{self, LogFile};
+use print_service::{session, Program, Settings};
 
-/// After the stop: how long a device call still blocked in a thread (a hung print spooler) may
-/// delay the exit. Such a call cannot be cancelled, and the runtime would otherwise wait for it
-/// for ever.
-const BLOCKED_CALLS_AT_EXIT: Duration = Duration::from_secs(1);
-
-#[derive(Parser)]
-#[command(
-    name = "print-service",
-    version,
-    about = "Local print service: many printers, one queue each, neutral print elements over local HTTP + JSON"
-)]
-struct Cli {
-    /// The settings file (TOML).
-    #[arg(long)]
-    config: PathBuf,
+/// SIGTERM; never on a system without it.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        s.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
     tokio::select! {
-        _ = ctrl_c => {}
-        _ = term => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminated() => {}
     }
 }
 
-async fn run(settings: Settings) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(settings.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", settings.listen))?;
-    tracing::info!(
-        listen = %settings.listen,
-        printers = settings.printers.len(),
-        inline = settings.allow_inline_printer,
-        version = env!("CARGO_PKG_VERSION"),
-        "print-service serving"
-    );
-    print_service::serve(settings, listener, shutdown_signal()).await?;
+/// The stop of a run in a session, which may have no console to press Ctrl-C in: then only the
+/// session's end stops it.
+async fn session_stopped() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminated() => {}
+    }
+}
+
+fn in_session(config: &Path, base_port: u16) -> anyhow::Result<()> {
+    session::leave_own_console();
+    // Without a console a panic's message has nowhere to go but the log.
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!("{panic}");
+        usual(panic);
+    }));
+    let config = std::path::absolute(config).context("the settings file's path")?;
+    // The settings' relative paths start from the settings' folder: at logon Windows starts the
+    // program in a folder of its own choice. A folder that cannot be entered: the settings in it
+    // cannot be read either, and that is said in the log.
+    if let Some(home) = config.parent() {
+        let _ = std::env::set_current_dir(home);
+    }
+    let own = session::own_folder(std::env::var_os("LOCALAPPDATA"));
+    session::run(&config, base_port, session::id(), &own, session_stopped())
+}
+
+fn console(config: &Path) -> anyhow::Result<()> {
+    let settings = Settings::load(config).context("the settings are refused")?;
+    let file = match &settings.log_file {
+        Some(path) => Some(
+            LogFile::open(path.clone())
+                .with_context(|| format!("cannot write the log file {}", path.display()))?,
+        ),
+        None => None,
+    };
+    log::init(settings.log_level, file);
+    Program::start(settings)?.run(shutdown_signal())?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn service(command: ServiceCommand) -> anyhow::Result<()> {
+    use print_service::service::{installation, windows};
+    match command {
+        ServiceCommand::Install { config, name } => {
+            let installation = installation(&config)?;
+            windows::install(&name, &std::env::current_exe()?, &installation)?;
+            println!(
+                "SERVICE_INSTALLED OK name={name} config={} log={}\n\
+                 It starts with Windows. Start it now: sc start {name}",
+                installation.config.display(),
+                installation.log.display()
+            );
+            Ok(())
+        }
+        ServiceCommand::Uninstall { name, wait_seconds } => {
+            windows::uninstall(&name, std::time::Duration::from_secs(wait_seconds))?;
+            println!(
+                "SERVICE_UNINSTALLED OK name={name}\nThe settings and the log were not touched."
+            );
+            Ok(())
+        }
+        ServiceCommand::Run { config, name } => windows::run(name, config),
+    }
+}
+
+#[cfg(not(windows))]
+fn service(_command: ServiceCommand) -> anyhow::Result<()> {
+    anyhow::bail!("Windows services exist only on Windows; use `print-service --config` here")
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let settings = Settings::load(&cli.config).context("the settings are refused")?;
-    tracing_subscriber::fmt()
-        .with_max_level(settings.log_level)
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("cannot start the async runtime")?;
-    let result = runtime.block_on(run(settings));
-    runtime.shutdown_timeout(BLOCKED_CALLS_AT_EXIT);
-    result
+    match (cli.command, cli.config) {
+        (Some(Command::Service { command }), _) => service(command),
+        (Some(Command::Session { config, base_port }), _) => in_session(&config, base_port),
+        (None, Some(config)) => console(&config),
+        // The parser has already asked for one of the two.
+        (None, None) => anyhow::bail!("--config <file> is required"),
+    }
 }
