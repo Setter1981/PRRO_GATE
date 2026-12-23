@@ -314,6 +314,8 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT | "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
                 C::TaxService
             }
+            // Asked about a document it had just taken, the tax service held none.
+            "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
             "SUPERVISOR_ENVIRONMENT_MISMATCH"
             | "HOT_ADD_ENVIRONMENT_MISMATCH"
             | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"

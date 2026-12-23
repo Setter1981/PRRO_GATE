@@ -173,6 +173,7 @@ fn each_known_code_gets_its_class() {
     let table: &[(Source, &str, &str, ProblemClass)] = &[
         (Source::Audit, "KVT2_CONFIRM_HOLD", "", Tax),
         (Source::Audit, "KVT2_CONFIRM_PROLONGED_HOLD", "", Tax),
+        (Source::Audit, "INLINE_CONFIRM_EMPTY_ANSWER", "", Tax),
         (Source::Audit, "SUPERVISOR_ENVIRONMENT_MISMATCH", "", Op),
         (Source::Audit, "REGISTRY_RELOAD_KEPT_OLD_BINDING", "", Op),
         (Source::Audit, "ADMIN_UI_LOGIN_FAILED", "", Op),

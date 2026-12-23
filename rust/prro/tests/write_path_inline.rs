@@ -1515,12 +1515,8 @@ async fn blocked_node_is_offline_refused_and_inbox_terminal() {
     assert_eq!(docs, 0);
 }
 
-/// **Review TA-1 — confirm-Drift arm + the #8 audited divergence.** The send
-/// succeeds (doc at `Sent`), but the inline lastChk says NotFound (empty id) —
-/// the server does not recognise the id it just issued. `online_confirm` →
-/// Drift → terminalise + `Internal{REPLAY_LEDGER_DRIFT}` (500). The doc STAYS
-/// at `Sent` while the inbox is REJECTED — the intentional, AUDITED divergence
-/// surface for B1/recon (invariant #8, not silent).
+/// The name is historical (it pinned the 500 and the REJECTED request until PRRO_GATE-dhll). Now: an
+/// empty lastChk after the number is stamped is 202 in progress, one Warning row, nothing terminal.
 #[tokio::test]
 async fn lastchk_drift_terminalises_inbox_and_leaves_doc_sent() {
     let pool = fresh_pool().await;
@@ -1540,7 +1536,7 @@ async fn lastchk_drift_terminalises_inbox_and_leaves_doc_sent() {
     let gate = Arc::new(tokio::sync::Mutex::new(()));
     let guard = gate.lock_owned().await;
 
-    let err = inline::run(
+    let outcome = inline::run(
         &pool,
         &pool_secure,
         &dps,
@@ -1551,16 +1547,28 @@ async fn lastchk_drift_terminalises_inbox_and_leaves_doc_sent() {
         prro::services::time_budget::system_gate(),
     )
     .await
-    .expect_err("a Sent-fresh NotFound is structural drift (500)");
-    match err {
-        FiscalError::Internal { code, .. } => assert_eq!(code, "REPLAY_LEDGER_DRIFT"),
-        other => panic!("expected Internal{{REPLAY_LEDGER_DRIFT}}, got {other:?}"),
-    }
-    // The audited divergence: inbox REJECTED, doc still SENT (NOT rolled back,
-    // NOT fake-ACKed) — B1/recon owns the convergence.
-    assert_eq!(read_inbox_status(&pool, &row.request_id).await, "REJECTED");
-    assert_eq!(audit_count(&pool, "INLINE_CONFIRM_DRIFT").await, 1);
+    .expect("an empty answer after the number is stamped is 202, never a terminal Err");
+    assert_eq!(
+        outcome.document_state,
+        prro::db::models::enums::DocState::Sent
+    );
+    assert_eq!(outcome.fiscal_id.as_deref(), Some(SERVER_FISCAL_NO));
+    // The request stays open and the document SENT (NOT rolled back, NOT fake-ACKed): the
+    // convergence settles it. The Warning is the only `INLINE_` row — nothing was terminalised.
+    assert_eq!(
+        read_inbox_status(&pool, &row.request_id).await,
+        "PROCESSING"
+    );
     assert_eq!(read_doc_state(&pool, FN).await, "SENT");
+    let severity: Vec<String> = sqlx::query_scalar(
+        "SELECT severity FROM audit_log WHERE event_type = 'INLINE_CONFIRM_EMPTY_ANSWER'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(severity, ["WARNING"]);
+    assert_eq!(audit_count(&pool, "INLINE_CONFIRM_DRIFT").await, 0);
+    assert_eq!(inline_audit_count(&pool).await, 1);
 }
 
 /// **Review TA-2 — the Noop arm resolves from the ledger (decision e),
