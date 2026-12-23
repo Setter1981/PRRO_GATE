@@ -409,7 +409,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         condition: |e, what| e.caller.starts_with("tick: SENT probe") && to_manual(what),
     },
     ReadFinding {
-        id: START_SENT_PROBE,
+        id: "READ-3",
         ordinary: false,
         what: "Lag / EmptyAnswer at the start's SENT probe: the document to manual reconciliation \
                (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
@@ -500,18 +500,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                 services/offline_sync/backlog_drain.rs, OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
         condition: |_, _| false,
     },
-    // Hides a register `OFFLINE` for good after READ-3; the return-online probe's fix removes it.
-    // Its condition is over the ledger too ([`Case::offline_over_a_lost_begin`]).
-    ReadFinding {
-        id: LOST_BEGIN,
-        ordinary: false,
-        what: "after READ-3 over the BEGIN of the live offline session: the tax service holds the \
-               session and answers \"not online\", the return-online probe does not take a session \
-               whose BEGIN is in manual reconciliation for the register's own: OFFLINE for good",
-        place: "services/offline_sync/return_online_probe.rs, own_session_at_tax_service / \
-                tax_service_took",
-        condition: |_, _| false,
-    },
 ];
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
@@ -519,9 +507,6 @@ const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
 const RESTS_AT_KVT2: &str = "READ-11";
 const MANUAL_TIP: &str = "READ-12";
 const DEAD_SESSION: &str = "READ-13";
-const LOST_BEGIN: &str = "READ-14";
-/// The one finding READ-14 follows from.
-const START_SENT_PROBE: &str = "READ-3";
 
 fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
@@ -919,31 +904,6 @@ impl Case {
         }
     }
 
-    /// READ-14: the node is `OFFLINE` over a live offline session whose BEGIN is in manual
-    /// reconciliation because READ-3, and no other finding, sent it there.
-    async fn offline_over_a_lost_begin(&self, reg: usize) -> bool {
-        let Some(reads) = &self.reads else {
-            return false;
-        };
-        let begins: Vec<String> = sqlx::query_scalar(
-            "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
-               JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
-               JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
-             WHERE s.fiscal_number = ? AND ns.mode = 'OFFLINE' \
-               AND s.state IN ('OPENING', 'OPEN', 'DRAINING') \
-               AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
-               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        reads.taints.iter().any(|t| {
-            t.finding == START_SENT_PROBE
-                && matches!(&t.mark, Mark::Document(d) if begins.contains(d))
-        })
-    }
-
     /// P4: is this refusal, with the link down, READ-13's?
     pub async fn reads_admits_refusal(&mut self, reg: usize, ans: &Ans) -> bool {
         let Ans::Refused(code) = ans else {
@@ -959,16 +919,12 @@ impl Case {
     /// READ-11 / READ-12 / READ-13 at the settle: the register works and every document of it still
     /// resting is one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
     /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or it is
-    /// `GOING_ONLINE` over a [`Case::dead_session`]; or READ-14
-    /// ([`Case::offline_over_a_lost_begin`]).
+    /// `GOING_ONLINE` over a [`Case::dead_session`].
     pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
         let reads = self.reads.as_ref()?;
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gateway::node_mode(self.lane.db(), &fn_id).await != "ONLINE" {
             let dead = self.dead_session(reg).await == Some("NODE_GOING_ONLINE");
-            if !dead && self.offline_over_a_lost_begin(reg).await {
-                return Some(LOST_BEGIN);
-            }
             return dead.then_some(DEAD_SESSION);
         }
         let mut refused: HashSet<String> = HashSet::new();
@@ -1000,7 +956,7 @@ impl Case {
 
     /// The settle stopped for `finding`: the ones that rest until then are counted here.
     pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION, LOST_BEGIN].contains(&finding) {
+        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION].contains(&finding) {
             self.r().stats.finding(finding);
         }
     }
