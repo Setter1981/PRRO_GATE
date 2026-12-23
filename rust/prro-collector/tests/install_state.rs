@@ -180,7 +180,8 @@ async fn the_overviews_row_says_what_the_installation_is_like() {
         );
     }
 
-    // A register gone from the newest report is not counted.
+    // A register gone from the newest, later report is not counted.
+    h.clock.set(t("2026-12-14T09:00:00Z"));
     r.registers.pop();
     r.registers.pop();
     assert_eq!(h.report(&r).await.status, 200);
