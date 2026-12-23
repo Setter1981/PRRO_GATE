@@ -317,11 +317,11 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
         let args = [&whole[..], &["--listen", address]].concat();
         refused(&args, &format!("--listen {address}:"));
     }
-    refused(
-        &[&whole[..], &["--answer-wait", "181"]].concat(),
-        "--answer-wait 181:",
-    );
     for (option, wrong) in [
+        ("--answer-budget-seconds", "9"),
+        ("--answer-budget-seconds", "301"),
+        ("--repeat-window-seconds", "0"),
+        ("--repeat-window-seconds", "3601"),
         ("--print-url", "http://192.168.0.7:9120"),
         ("--print-url", "http://localhost:9120"),
         ("--print-url-by-session", "0"),
@@ -341,13 +341,34 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
     refused(&whole[..5], "answer needs --journal-dir DIR");
     refused(&whole[..3], "answer needs --state FILE");
     refused(&whole[..1], "answer needs --gateway URL");
+    for args in [
+        &["answer-pending"][..],
+        &["answer-pending", "forget"],
+        &["answer-pending", "list", "key"],
+        &["answer-pending", "send", "key"],
+    ] {
+        refused(args, "answer-pending needs list, forget KEY or resend KEY");
+    }
+    // The service is not there, and its state file is not touched behind its back.
+    refused(
+        &["answer-pending", "list", "--listen", "127.0.0.1:1"],
+        "http://127.0.0.1:1: the answer service does not answer",
+    );
     // Nothing was touched by a start that was refused.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
+    // A document left by an earlier run: `answer-pending` finds it through the service.
+    std::fs::write(
+        &state,
+        r#"{"v":1,"pending":{"4000000001":{"key":"wcanswer:a:1","register":"4000000001","kind":"SELL","at":"2026-12-23T10:00:00Z","sent":1,"command":{"secret":"SecretBread"}}}}"#,
+    )
+    .unwrap();
     let mut child = Command::new(BIN)
         .args(
             [
                 &whole[..],
+                &["--answer-budget-seconds", "300"],
+                &["--repeat-window-seconds", "3600"],
                 &[
                     "--listen",
                     "127.0.0.1:0",
@@ -373,14 +394,29 @@ fn answer_listens_on_the_loopback_only_and_says_what_is_missing() {
     std::io::BufRead::read_line(&mut out, &mut second).unwrap();
     assert_eq!(second.trim(), "PRINTING 4000000001=front");
     let base = first.trim().strip_prefix("ANSWERING on ").unwrap();
-    let state = ureq::get(&format!("{base}/v1/addin/state"))
-        .call()
-        .unwrap()
-        .into_string()
-        .unwrap();
+    let listen = base.strip_prefix("http://").unwrap();
+    let asked = |args: &[&str]| {
+        let output = run(&[&["answer-pending"], args, &["--listen", listen]].concat());
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = asked(&["list"]);
+    let forgotten = asked(&["forget", "wcanswer:a:1"]);
+    let nothing = asked(&["list"]);
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(state.contains("\"pending\":[]"), "{state}");
+    assert!(
+        listed.starts_with("PENDING wcanswer:a:1 register 4000000001 SELL age "),
+        "{listed}"
+    );
+    assert!(
+        listed
+            .trim_end()
+            .ends_with("unknown, may never have arrived"),
+        "{listed}"
+    );
+    assert_eq!(forgotten, "FORGOTTEN wcanswer:a:1\n");
+    assert_eq!(nothing, "NOTHING PENDING, no orphans\n");
 }
 
 // ── run ──────────────────────────────────────────────────────────────────────────────────────

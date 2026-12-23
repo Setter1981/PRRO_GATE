@@ -15,8 +15,7 @@ use serde_json::Value;
 
 /// `--print-timeout-ms`: how long the print service may take to answer.
 pub const DEFAULT_TIMEOUT_MS: u64 = 3000;
-/// The longest one: a call prints twice at most (an earlier document and its own), and the
-/// add-in class gives a call up after `AnswerClient.TimeoutMilliseconds`.
+/// The longest one. Never longer than what is left of the call's `--answer-budget-seconds`.
 pub const MAX_TIMEOUT_MS: u64 = 10_000;
 
 /// Reason codes of our own; the others are the gateway's `print_error` and the print service's
@@ -34,6 +33,8 @@ pub mod reason {
     pub const NO_ANSWER: &str = "PRINT_SERVICE_NO_ANSWER";
     /// Its answer is none of the contract's.
     pub const BAD_ANSWER: &str = "PRINT_SERVICE_BAD_ANSWER";
+    /// The call's whole time (`--answer-budget-seconds`) had gone: nothing was sent.
+    pub const NO_TIME_LEFT: &str = "NO_TIME_LEFT";
 }
 
 // ── the gateway's block → the contract's items ──────────────────────────────
@@ -219,15 +220,19 @@ impl Printer {
         }
     }
 
-    /// Put a job in the printer's queue. `Err`: the reason code. The same `job_id` is printed
-    /// once, however often it is handed off.
+    /// Put a job in the printer's queue, within `left` and the timeout. `Err`: the reason code.
+    /// The same `job_id` is printed once, however often it is handed off.
     pub fn hand_off(
         &self,
         printer: &str,
         ts_session: Option<u32>,
         job_id: &str,
         items: Vec<Item>,
+        left: Duration,
     ) -> Result<(), String> {
+        if left.is_zero() {
+            return Err(reason::NO_TIME_LEFT.to_owned());
+        }
         let address = self.address(ts_session).ok_or(reason::NO_PRINT_ADDRESS)?;
         let request = PrintRequest {
             schema_version: SCHEMA_VERSION,
@@ -241,7 +246,7 @@ impl Printer {
         let answered = self
             .agent
             .post(&format!("{address}/v1/print"))
-            .timeout(self.settings.timeout)
+            .timeout(self.settings.timeout.min(left))
             .set("Content-Type", "application/json")
             .send_string(&request);
         let response = match answered {

@@ -139,9 +139,10 @@ known is dealt with, and what cannot be sold this way is in the service's README
 
 **When the service does not answer** — not running, silent, an answer that is none: the call is
 false, its parameters as 1C passed them, and `GetLastError` is 4, «Шлюз не відповідає». Nothing is
-ever thrown into 1C. The register's number set meanwhile is kept and sent before the next call. A
-call is given up after 330 s: later than the service's own longest wait, so 1C's window can stand
-still that long while a document is being worked on.
+ever thrown into 1C. The register's number set meanwhile is kept and sent before the next call. The
+service answers every call within its `--answer-budget-seconds` (120 by default, 300 at most), and
+1C's window can stand still that long while a document is being worked on. The class itself gives a
+call up after 330 s, the longest budget and 30 s more: only when the service hangs.
 
 **The cashier key's file and password** 1C still sets (`SetParameter` with a name containing
 `pass`, `path` or `парол`): answered true, never sent, never written down. Of any other setting

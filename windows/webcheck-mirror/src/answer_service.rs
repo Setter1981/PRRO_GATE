@@ -2,17 +2,21 @@
 //! (`windows/webcheck-tee`, `AddInMode` = `answer`). One call of 1C is one
 //! `POST /v1/addin/call`; the reply itself is built by [`crate::answer`].
 //!
-//! What this half is for is a document whose outcome is not known. Three rules:
+//! What this half is for is a document whose outcome is not known. The principle: **the service
+//! never makes a document the cashier did not ask for at that moment.** The gateway has no
+//! question "what became of key K"; asking is sending the command again, and one that had never
+//! reached it is issued then. Hence:
 //!
 //! * **Remembered before it is sent.** The command, whole and with its key, is in the state file
-//!   before the gateway sees it, and leaves the file only when the gateway has said what became
-//!   of it. A service killed at any moment asks about it after its start.
-//! * **Asked about under its own key, never made anew.** While a register has such a document,
-//!   every later call for it asks the gateway with the SAME command and key first. (The gateway
-//!   has no question "what became of key K": the command is sent again and the gateway replays
-//!   its answer. A command that had never reached it is then a first one.)
+//!   before the gateway sees it, and is kept until its outcome is known or a person drops it.
+//! * **Held by the gateway** ([`Pending::held`]): it has the document, so asking makes nothing.
+//!   Every later call for the register asks with the same command and key first, and no new
+//!   document is made while it is in progress.
+//! * **Arrival unknown** (any other): sent again only when the cashier repeats the same document
+//!   within the repeat window — either way it is one receipt — or on a person's word
+//!   (`answer-pending resend`). Another document leaves it behind as an orphan and goes on.
 //! * **An issued document 1C was not told of is not lost.** It answers the same document asked
-//!   again; or, when another one is asked, it becomes an orphan: kept, listed, journalled.
+//!   again within the repeat window; else it becomes an orphan: kept, listed, journalled.
 //!
 //! With `--print-url` an issued document is also handed to the print service
 //! ([`crate::printing`]). Nothing that becomes of the paper changes the answer to 1C: a failure
@@ -41,17 +45,21 @@ use crate::translate::{Config, ADD_IN_CALL};
 
 /// Where the add-in class looks for the service unless it is told another address.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:18090";
-/// `--answer-wait`: how long a document that is still in progress is asked about.
-pub const DEFAULT_WAIT_SECS: u64 = 120;
-/// The longest `--answer-wait`: the add-in class gives a call up after
-/// `AnswerClient.TimeoutMilliseconds`, and must not before the service has answered. The longest
-/// call: the register's lock 10 s, the question about an earlier document 40, this wait and
-/// a last question 185, the status 10, two hand-offs to the print service and a reprint asked
-/// of the gateway 30.
-pub const MAX_WAIT_SECS: u64 = 180;
+/// `--answer-budget-seconds`: how long one call may keep 1C waiting, everything in it together.
+pub const DEFAULT_BUDGET_SECS: u64 = 120;
+/// The shortest and the longest budget. The add-in class gives a call up after
+/// `AnswerClient.TimeoutMilliseconds` (330 s), and must not before the service has answered.
+pub const MIN_BUDGET_SECS: u64 = 10;
+pub const MAX_BUDGET_SECS: u64 = 300;
+/// `--repeat-window-seconds`: how long after an outcome became unknown the same document asked
+/// again is the cashier repeating it, and not a new sale.
+pub const DEFAULT_REPEAT_WINDOW_SECS: u64 = 600;
+pub const MAX_REPEAT_WINDOW_SECS: u64 = 3600;
 
 /// The verb an orphan document is journalled under (no call of 1C's).
 pub const ORPHAN_VERB: &str = "Answer.Orphan";
+/// The verb of what a person did with `answer-pending`.
+pub const PENDING_VERB: &str = "Answer.Pending";
 /// The verb a document that did not get to the printer is journalled under.
 pub const NOT_PRINTED_VERB: &str = "Answer.NotPrinted";
 
@@ -75,37 +83,58 @@ pub struct Settings {
     /// The folder of the journal's daily files.
     pub journal_dir: PathBuf,
     pub timing: Timing,
+    pub repeat_window: Duration,
     pub printing: printing::Settings,
 }
 
-/// How long things are waited for.
+/// How long things are waited for: one budget, and what is taken out of it. Every wait and every
+/// request of a call ends at the call's own deadline; the others only divide the time before it.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// A document still in progress (202), all in all.
-    pub wait: Duration,
-    /// Between two questions about it.
-    pub poll: Duration,
-    /// A gateway that says "come back" (it is being updated or started).
-    pub busy: Duration,
-    /// The one question about an earlier document.
-    pub ask: Duration,
-    /// A status or a width.
-    pub read: Duration,
+    /// The whole call.
+    pub budget: Duration,
+    /// Kept for what follows an issued document: the status and the paper.
+    pub tail: Duration,
     /// Another call's document on the same register.
     pub lock: Duration,
+    /// The one question about an earlier document (and never more than half of what is left).
+    pub ask: Duration,
+    /// A status, a width or a print block.
+    pub read: Duration,
+    /// Between two questions about a document in progress.
+    pub poll: Duration,
+    /// With less than this left a document is not asked about once more: an answer cut off
+    /// would tell less than the one before it.
+    pub least: Duration,
+}
+
+impl Timing {
+    pub fn of(budget: Duration) -> Self {
+        Self {
+            budget,
+            tail: Duration::from_secs(15).min(budget / 4),
+            lock: Duration::from_secs(10).min(budget / 4),
+            ask: Duration::from_secs(30),
+            read: Duration::from_secs(10),
+            poll: Duration::from_secs(1),
+            least: Duration::from_secs(5).min(budget / 10),
+        }
+    }
+
+    /// When the questions about a document end in a call that ends at `until`.
+    fn questions_until(&self, until: Instant) -> Instant {
+        until.checked_sub(self.tail).unwrap_or(until)
+    }
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self {
-            wait: Duration::from_secs(DEFAULT_WAIT_SECS),
-            poll: Duration::from_secs(1),
-            busy: Duration::from_secs(15),
-            ask: Duration::from_secs(30),
-            read: Duration::from_secs(10),
-            lock: Duration::from_secs(10),
-        }
+        Self::of(Duration::from_secs(DEFAULT_BUDGET_SECS))
     }
+}
+
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
 }
 
 /// `--listen`: an address of this PC's loopback, as numbers. Anything else is refused: whoever
@@ -141,10 +170,22 @@ struct Pending {
     key: String,
     /// The register as 1C names it.
     register: String,
+    /// The gateway's command type.
     kind: String,
+    /// When it was sent; `sent` is the same, in seconds since 1970.
     at: String,
+    #[serde(default)]
+    sent: u64,
     /// The gateway's command, whole: asking about it is sending it again.
     command: Value,
+    /// Held by the gateway: asking again makes nothing ([`Engine::settle`] says when that is
+    /// known). `false`: whether it ever arrived is not known.
+    #[serde(default)]
+    held: bool,
+    /// When its outcome became unknown (seconds since 1970): the repeat window's beginning. The
+    /// sending, until a call has ended without the outcome.
+    #[serde(default)]
+    unknown_since: u64,
     /// The gateway has said it was issued, 1C has not heard of it yet.
     #[serde(default)]
     issued: Option<Document>,
@@ -165,19 +206,31 @@ struct NotPrinted {
     at: String,
 }
 
+const ISSUED: &str = "issued";
+const UNKNOWN: &str = "unknown";
+
 /// A document the cash program does not know of.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Orphan {
     key: String,
     register: String,
     kind: String,
     /// When it was sent, and when it was found.
     at: String,
+    #[serde(default)]
+    sent: u64,
     found_at: String,
-    /// `issued`; or `unknown`: the gateway cannot say (it needs a person's look).
+    /// [`ISSUED`] or [`UNKNOWN`] (it needs a person's look).
     outcome: String,
     #[serde(default)]
     fiscal_id: String,
+    /// What `resend` needs, while the outcome is unknown: the command, and where its paper goes.
+    #[serde(default)]
+    command: Option<Value>,
+    #[serde(default)]
+    paper: bool,
+    #[serde(default)]
+    ts_session: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -225,12 +278,18 @@ impl State {
         }
     }
 
-    /// Written beside and renamed over: a reader sees the old file or the new one.
+    /// Written beside and renamed over: a reader sees the old file or the new one. It holds
+    /// receipts: only this account reads it where a file says so itself; on Windows its folder
+    /// does (README).
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
         drop(file);
@@ -243,16 +302,88 @@ impl State {
             register: entry.register.clone(),
             kind: entry.kind.clone(),
             at: entry.at.clone(),
+            sent: entry.sent,
             found_at: now(),
             outcome: outcome.to_owned(),
             fiscal_id: fiscal_id.to_owned(),
+            command: (outcome == UNKNOWN).then(|| entry.command.clone()),
+            paper: entry.paper,
+            ts_session: entry.ts_session,
         };
+        if outcome == UNKNOWN {
+            self.may_have_opened(entry);
+        }
         self.orphans.push(orphan.clone());
         if self.orphans.len() > ORPHANS_KEPT {
             self.orphans.remove(0);
         }
         orphan
     }
+
+    /// A shift opening left behind without an outcome: the shift may be open. Without its
+    /// cashier every later receipt would be refused here; with him the gateway says whether it is.
+    fn may_have_opened(&mut self, entry: &Pending) {
+        if let ("SHIFT_OPEN", Some(cashier)) =
+            (entry.kind.as_str(), entry.command["cashier_id"].as_str())
+        {
+            self.cashier_by_register
+                .entry(entry.register.clone())
+                .or_insert_with(|| cashier.to_owned());
+        }
+    }
+
+    /// The register of the pending document or the orphan with this key.
+    fn register_of_key(&self, key: &str) -> Option<String> {
+        let pending = self.pending.values().find(|p| p.key == key);
+        let orphan = self.orphans.iter().find(|o| o.key == key);
+        pending
+            .map(|p| p.register.clone())
+            .or_else(|| orphan.map(|o| o.register.clone()))
+    }
+
+    /// Take the pending document or the orphan with this key out.
+    fn drop_key(&mut self, key: &str) {
+        self.pending.retain(|_, p| p.key != key);
+        self.orphans.retain(|o| o.key != key);
+    }
+
+    /// The documents without a known outcome and those 1C does not know of, as they are shown:
+    /// no receipt, no cashier.
+    fn shown(&self) -> (Vec<Value>, Vec<Value>) {
+        let age = |sent: u64| (sent > 0).then(|| unix_now().saturating_sub(sent));
+        let pending = self
+            .pending
+            .values()
+            .map(|p| {
+                let issued = p.issued.as_ref();
+                json!({
+                    "key": p.key, "register": p.register, "kind": p.kind, "at": p.at,
+                    "age_seconds": age(p.sent),
+                    "outcome": if issued.is_some() { ISSUED } else { UNKNOWN },
+                    "held": p.held,
+                    "fiscal_id": issued.map(|d| &d.fiscal_id),
+                })
+            })
+            .collect();
+        let orphans = self
+            .orphans
+            .iter()
+            .map(|o| {
+                json!({
+                    "key": o.key, "register": o.register, "kind": o.kind, "at": o.at,
+                    "age_seconds": age(o.sent),
+                    "found_at": o.found_at, "outcome": o.outcome, "fiscal_id": o.fiscal_id,
+                })
+            })
+            .collect();
+        (pending, orphans)
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// A line for whoever watches the console. One that cannot be printed is lost: `println!` would
@@ -428,15 +559,29 @@ pub struct Answered {
     told: Option<Pending>,
 }
 
-/// What the call before a new document found out about the register's earlier one.
+/// What became of the register's earlier document before a new one. `Same…`: it is the very
+/// document asked now, repeated.
 enum Earlier {
     /// Nothing stands in the way.
     None,
-    /// It is the very document asked now, and it was issued.
-    Same(Document, Option<Paper>),
-    /// It is the very document asked now, and the gateway cannot say what became of it.
+    SameIssued(Document, Option<Paper>),
+    /// It was not issued: this call makes it, if there is time left for that.
+    SameNotIssued(Fault),
+    /// The gateway cannot say.
     SameUnclear(Fault),
-    StillUnknown,
+    /// Sent again, and again without an answer.
+    SameUnknown,
+    /// The gateway holds it, still in progress.
+    StillHeld,
+}
+
+/// What a person asks for with `answer-pending`: `list`, `forget` or `resend`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Order {
+    pub v: u32,
+    pub action: String,
+    #[serde(default)]
+    pub key: String,
 }
 
 /// A document call dealt with.
@@ -463,6 +608,7 @@ pub struct Engine {
     /// `None`: nothing is printed.
     printer: Option<Printer>,
     timing: Timing,
+    repeat_window: Duration,
     state_path: PathBuf,
     journal_dir: PathBuf,
     state: Mutex<State>,
@@ -501,6 +647,7 @@ impl Engine {
             link: Link::new(settings),
             printer: Printer::new(&settings.printing),
             timing: settings.timing,
+            repeat_window: settings.repeat_window,
             state_path: settings.state.clone(),
             journal_dir: settings.journal_dir.clone(),
             state: Mutex::new(state),
@@ -516,7 +663,7 @@ impl Engine {
         call.check()?;
         let started = Instant::now();
         let started_at = SystemTime::now();
-        let (reply, told) = self.reply(call);
+        let (reply, told) = self.reply(call, started + self.timing.budget);
         if let Some(fault) = &reply.error {
             let mut errors = locked(&self.errors);
             if errors.len() >= SESSIONS_KEPT {
@@ -541,7 +688,8 @@ impl Engine {
         })
     }
 
-    fn reply(&self, call: &Call) -> (Reply, Option<Pending>) {
+    /// `until`: the end of the call's budget, here and below.
+    fn reply(&self, call: &Call, until: Instant) -> (Reply, Option<Pending>) {
         let last_error = if call.method == number::GET_LAST_ERROR {
             locked(&self.errors).get(&call.session).cloned()
         } else {
@@ -562,19 +710,19 @@ impl Engine {
             number::OPEN
             | number::DEVICE_TEST
             | number::GET_CURRENT_STATUS
-            | number::GET_LINE_LENGTH => self.read(call.method, &session),
+            | number::GET_LINE_LENGTH => self.read(call.method, &session, until),
             number::OPEN_SHIFT
             | number::CLOSE_SHIFT
             | number::CASH_IN_OUT
             | number::PROCESS_CHECK => match self.registers_of(&session) {
                 Err(fault) => refused(fault),
                 Ok((register, gateway_register)) => {
-                    let dealt = self.document(call, &register);
+                    let dealt = self.document(call, &register, until);
                     let status = matches!(dealt.answer, GatewayAnswer::Issued(_))
-                        .then(|| self.status(&gateway_register).ok())
+                        .then(|| self.status(&gateway_register, until).ok())
                         .flatten();
                     if let Some(entry) = &dealt.told {
-                        self.print_document(entry, dealt.paper);
+                        self.print_document(entry, dealt.paper, until);
                     }
                     told = dealt.told;
                     Seen {
@@ -584,8 +732,8 @@ impl Engine {
                     }
                 }
             },
-            number::PRINT_X_REPORT => self.x_report(call, &session),
-            number::PRINT_BY_CHECK_FN => self.print_again(call, &session),
+            number::PRINT_X_REPORT => self.x_report(call, &session, until),
+            number::PRINT_BY_CHECK_FN => self.print_again(call, &session, until),
             _ => Seen::default(),
         };
         (
@@ -659,19 +807,19 @@ impl Engine {
 
     // ── reads ───────────────────────────────────────────────────────────────
 
-    fn read(&self, method: u32, session: &SessionView) -> Seen {
+    fn read(&self, method: u32, session: &SessionView, until: Instant) -> Seen {
         let (register, gateway_register) = match self.registers_of(session) {
             Ok(registers) => registers,
             Err(fault) => return refused(fault),
         };
-        self.ask_earlier_if_free(&register);
+        self.ask_earlier_if_free(&register, until);
         if method == number::GET_LINE_LENGTH {
             return Seen {
-                width: self.width(&gateway_register),
+                width: self.width(&gateway_register, until),
                 ..Seen::default()
             };
         }
-        match self.status(&gateway_register) {
+        match self.status(&gateway_register, until) {
             Ok(status) => Seen {
                 status: Some(status),
                 ..Seen::default()
@@ -680,9 +828,15 @@ impl Engine {
         }
     }
 
-    fn status(&self, gateway_register: &str) -> Result<Status, Fault> {
+    /// Ask one of the gateway's read-only routes.
+    fn get(&self, gateway_register: &str, path: &str, until: Instant) -> Result<(u16, Value), ()> {
+        let within = self.timing.read.min(left(until));
+        self.link.get(gateway_register, path, within)
+    }
+
+    fn status(&self, gateway_register: &str, until: Instant) -> Result<Status, Fault> {
         let path = format!("/v1/status/{}", in_a_path(gateway_register));
-        match self.link.get(gateway_register, &path, self.timing.read) {
+        match self.get(gateway_register, &path, until) {
             Ok((200, body)) => Status::of_answer(&body).ok_or_else(Fault::no_answer),
             Ok((_, body)) => Err(gateway_fault(&body).unwrap_or_else(Fault::no_answer)),
             Err(()) => Err(Fault::no_answer()),
@@ -691,13 +845,10 @@ impl Engine {
 
     /// The register's paper width. The gateway tells it only with something to print: the last
     /// document, else the last Z (a register's last document may have no printed form).
-    fn width(&self, gateway_register: &str) -> Option<u32> {
+    fn width(&self, gateway_register: &str, until: Instant) -> Option<u32> {
         ["last=1", "last_z=1"].iter().find_map(|what| {
             let path = format!("/v1/print/{}?{what}", in_a_path(gateway_register));
-            let (_, body) = self
-                .link
-                .get(gateway_register, &path, self.timing.read)
-                .ok()?;
+            let (_, body) = self.get(gateway_register, &path, until).ok()?;
             body["print"]["width_chars"]
                 .as_u64()
                 .and_then(|width| u32::try_from(width).ok())
@@ -705,7 +856,7 @@ impl Engine {
         })
     }
 
-    fn x_report(&self, call: &Call, session: &SessionView) -> Seen {
+    fn x_report(&self, call: &Call, session: &SessionView, until: Instant) -> Seen {
         let (register, _) = match self.registers_of(session) {
             Ok(registers) => registers,
             Err(fault) => return refused(fault),
@@ -716,20 +867,21 @@ impl Engine {
                 "Під'єднано інший фіскальний номер",
             ));
         }
-        self.ask_earlier_if_free(&register);
+        self.ask_earlier_if_free(&register, until);
         let command = match self.plan(call, &register) {
             Ok(command) => command,
             Err(fault) => return refused(fault),
         };
         // Not a document: a lost X leaves nothing to ask about.
-        let wait = self.timing.busy;
-        let answer = match self.settle(&command, false, wait, self.timing.ask) {
+        let asked_until = self.timing.questions_until(until);
+        let answer = match self.settle(&command, false, asked_until, false) {
             Outcome::Issued(report, paper) => {
                 if let Some(paper) = paper {
                     // It has no id of the gateway's: it is this call's, as its key is.
                     let id = command["idempotency_key"].as_str().unwrap_or("");
+                    let session = self.ts_session_of(call);
                     // What became of the paper is journalled there.
-                    let _ = self.put_on_paper(&register, self.ts_session_of(call), id, id, paper);
+                    let _ = self.put_on_paper(&register, session, id, id, paper, until);
                 }
                 GatewayAnswer::Issued(report)
             }
@@ -746,7 +898,7 @@ impl Engine {
 
     /// Print an issued document 1C wants on paper. `paper`: as the gateway's answer brought it;
     /// `None`: the gateway is asked for it.
-    fn print_document(&self, entry: &Pending, paper: Option<Paper>) {
+    fn print_document(&self, entry: &Pending, paper: Option<Paper>, until: Instant) {
         let has_printer = self
             .printer
             .as_ref()
@@ -761,7 +913,7 @@ impl Engine {
             .find(|id| !id.is_empty())
             .map_or("", String::as_str);
         let paper = paper.unwrap_or_else(|| {
-            self.print_block(gateway_register, "doc", id)
+            self.print_block(gateway_register, "doc", id, until)
                 .map_err(|refusal| {
                     refusal.map_or_else(
                         || printing::reason::NO_PRINT_BLOCK.to_owned(),
@@ -770,7 +922,7 @@ impl Engine {
                 })
                 .and_then(|body| printing::paper(&body))
         });
-        let _ = self.put_on_paper(&entry.register, entry.ts_session, id, id, paper);
+        let _ = self.put_on_paper(&entry.register, entry.ts_session, id, id, paper, until);
     }
 
     /// Hand a job to the register's print service, and remember what became of it. A register
@@ -782,6 +934,7 @@ impl Engine {
         document_id: &str,
         job_id: &str,
         paper: Paper,
+        until: Instant,
     ) -> Result<(), String> {
         let Some(printer) = &self.printer else {
             return Ok(());
@@ -789,7 +942,8 @@ impl Engine {
         let Some(name) = printer.name_of(register) else {
             return Ok(());
         };
-        let printed = paper.and_then(|items| printer.hand_off(name, ts_session, job_id, items));
+        let printed =
+            paper.and_then(|items| printer.hand_off(name, ts_session, job_id, items, left(until)));
         let mut state = locked(&self.state);
         let Err(code) = &printed else {
             if state.not_printed.remove(register).is_some() {
@@ -829,6 +983,7 @@ impl Engine {
         gateway_register: &str,
         selector: &str,
         value: &str,
+        until: Instant,
     ) -> Result<Value, Option<(String, String)>> {
         let value: String = value
             .bytes()
@@ -844,7 +999,7 @@ impl Engine {
             "/v1/print/{}?{selector}={value}",
             in_a_path(gateway_register)
         );
-        match self.link.get(gateway_register, &path, self.timing.read) {
+        match self.get(gateway_register, &path, until) {
             Ok((200, body)) => Ok(body),
             Ok((_, body)) => Err(body["error_code"].as_str().map(|code| {
                 let message = body["error_message"].as_str().unwrap_or("");
@@ -855,7 +1010,7 @@ impl Engine {
     }
 
     /// `PrintByCheckFn`: one more copy of a receipt, by the fiscal number the call names.
-    fn print_again(&self, call: &Call, session: &SessionView) -> Seen {
+    fn print_again(&self, call: &Call, session: &SessionView, until: Instant) -> Seen {
         let Some(printer) = &self.printer else {
             return Seen::default();
         };
@@ -870,7 +1025,7 @@ impl Engine {
         let Some(number) = answer::receipt_number(&call.params) else {
             return other("Фіскальний номер чека не розпізнано (NO_RECEIPT_NUMBER)");
         };
-        let body = match self.print_block(&gateway_register, "number", &number) {
+        let body = match self.print_block(&gateway_register, "number", &number, until) {
             Ok(body) => body,
             Err(Some((code, _))) if code == "DOCUMENT_NOT_FOUND" => {
                 return other("Чека з таким номером немає (DOCUMENT_NOT_FOUND)");
@@ -880,13 +1035,10 @@ impl Engine {
         };
         // The gateway does not name the document's id here; its fiscal number names it as well.
         let document = body["print"]["fiscal_id"].as_str().unwrap_or(&number);
-        let seconds = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        let job = format!("{document}-r{seconds}");
+        let job = format!("{document}-r{}", unix_now());
         let ts_session = self.ts_session_of(call);
         let paper = printing::paper(&body);
-        match self.put_on_paper(&register, ts_session, document, &job, paper) {
+        match self.put_on_paper(&register, ts_session, document, &job, paper, until) {
             Ok(()) => Seen {
                 answer: GatewayAnswer::Issued(Document::default()),
                 ..Seen::default()
@@ -935,24 +1087,17 @@ impl Engine {
 
     /// A document call: what 1C is to be told, and the document to take back should the answer
     /// not reach it.
-    fn document(&self, call: &Call, register: &str) -> Dealt {
+    fn document(&self, call: &Call, register: &str, until: Instant) -> Dealt {
         let refuse = Dealt::refused;
         let lock = self.register_lock(register);
-        let until = Instant::now() + self.timing.lock;
-        let _taken = loop {
-            if let Some(guard) = try_locked(&lock) {
-                break guard;
-            }
-            if Instant::now() >= until {
-                return refuse(Fault::new(error::OTHER, PREVIOUS_IN_PROGRESS));
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let Some(_taken) = self.take(&lock) else {
+            return refuse(Fault::new(error::OTHER, PREVIOUS_IN_PROGRESS));
         };
 
         let command = match self.plan(call, register) {
             Ok(command) => command,
             Err(fault) => {
-                self.ask_earlier(register, None);
+                self.ask_earlier(register, None, until);
                 return refuse(fault);
             }
         };
@@ -960,15 +1105,24 @@ impl Engine {
             key: command["idempotency_key"].as_str().unwrap_or("").to_owned(),
             register: register.to_owned(),
             kind: command["command_type"].as_str().unwrap_or("").to_owned(),
-            at: now(),
+            at: String::new(),
+            sent: 0,
             command,
+            held: false,
+            unknown_since: 0,
             issued: None,
             paper: wants_paper(call.method, &call.params),
             ts_session: self.ts_session_of(call),
         };
-        match self.ask_earlier(register, Some(&entry.command)) {
+        let asked_until = self.timing.questions_until(until);
+        match self.ask_earlier(register, Some(&entry.command), until) {
             Earlier::None => {}
-            Earlier::Same(document, paper) => {
+            // With the time nearly gone the new one could only be cut off.
+            Earlier::SameNotIssued(fault) if left(asked_until) < self.timing.tail => {
+                return refuse(fault);
+            }
+            Earlier::SameNotIssued(_) => {}
+            Earlier::SameIssued(document, paper) => {
                 entry.issued = Some(document.clone());
                 return Dealt {
                     answer: GatewayAnswer::Issued(document),
@@ -977,11 +1131,15 @@ impl Engine {
                 };
             }
             Earlier::SameUnclear(fault) => return refuse(fault),
-            Earlier::StillUnknown => {
+            Earlier::SameUnknown => return refuse(Fault::new(error::OTHER, UNKNOWN_OUTCOME)),
+            Earlier::StillHeld => {
                 return refuse(Fault::new(error::OTHER, PREVIOUS_IN_PROGRESS));
             }
         }
 
+        entry.at = now();
+        entry.sent = unix_now();
+        entry.unknown_since = entry.sent;
         {
             let mut state = locked(&self.state);
             state.pending.insert(register.to_owned(), entry.clone());
@@ -993,7 +1151,7 @@ impl Engine {
                 ));
             }
         }
-        match self.settle(&entry.command, false, self.timing.wait, self.timing.wait) {
+        match self.settle(&entry.command, false, asked_until, false) {
             Outcome::Issued(document, paper) => {
                 {
                     let mut state = locked(&self.state);
@@ -1014,49 +1172,100 @@ impl Engine {
                 self.save(&state);
                 refuse(fault)
             }
-            Outcome::Unknown => refuse(Fault::new(error::OTHER, UNKNOWN_OUTCOME)),
+            Outcome::Unknown => {
+                self.unknown_from_now(register);
+                refuse(Fault::new(error::OTHER, UNKNOWN_OUTCOME))
+            }
             Outcome::Unclear(fault) => {
-                self.orphan(&entry, "unknown", "");
+                self.orphan(&entry, UNKNOWN, "");
                 refuse(fault)
             }
         }
     }
 
-    /// Before a read: ask about the register's earlier document, unless a document of it is
-    /// being dealt with right now.
-    fn ask_earlier_if_free(&self, register: &str) {
-        let lock = self.register_lock(register);
-        let taken = try_locked(&lock);
-        if taken.is_some() {
-            self.ask_earlier(register, None);
+    /// Wait for the register to be free, not long. `None`: a document of it is being dealt with.
+    fn take<'a>(&self, lock: &'a Mutex<()>) -> Option<MutexGuard<'a, ()>> {
+        let until = Instant::now() + self.timing.lock;
+        loop {
+            if let Some(guard) = try_locked(lock) {
+                return Some(guard);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    /// Ask what became of the register's document without a known outcome, if there is one.
-    /// `new`: the document asked now; `None` for a call that makes none — an issued document
-    /// then waits for the next one, which decides whether it is the same.
+    /// 1C is being told that the outcome is not known: the repeat window begins.
+    fn unknown_from_now(&self, register: &str) {
+        let mut state = locked(&self.state);
+        if let Some(kept) = state.pending.get_mut(register) {
+            kept.unknown_since = unix_now();
+            self.save(&state);
+        }
+    }
+
+    /// Before a read: ask about the register's earlier document, unless a document of it is
+    /// being dealt with right now.
+    fn ask_earlier_if_free(&self, register: &str, until: Instant) {
+        let lock = self.register_lock(register);
+        let taken = try_locked(&lock);
+        if taken.is_some() {
+            self.ask_earlier(register, None, until);
+        }
+    }
+
+    /// Deal with the register's document without a known outcome, if there is one. `new`: the
+    /// document asked now; `None` for a call that makes none. Such a call asks about a document
+    /// the gateway holds and leaves everything else as it is: 1C reads the status between two
+    /// attempts at one receipt.
     ///
     /// One found issued here is printed here, unless it is the one asked now: that call prints
     /// its document itself.
-    fn ask_earlier(&self, register: &str, new: Option<&Value>) -> Earlier {
+    fn ask_earlier(&self, register: &str, new: Option<&Value>, until: Instant) -> Earlier {
         let Some(entry) = locked(&self.state).pending.get(register).cloned() else {
             return Earlier::None;
         };
+        let since = unix_now().saturating_sub(entry.unknown_since);
+        let same = since <= self.repeat_window.as_secs()
+            && new.is_some_and(|new| same_document(new, &entry.command));
+        let asked_until = self.timing.questions_until(until);
         let outcome = match &entry.issued {
             Some(document) => Outcome::Issued(document.clone(), None),
-            None => self.settle(&entry.command, true, Duration::ZERO, self.timing.ask),
+            None if entry.held => {
+                let one_question = self.timing.ask.min(left(asked_until) / 2);
+                self.settle(&entry.command, true, Instant::now() + one_question, true)
+            }
+            // The cashier asks for this very document now: one receipt, whether it had arrived
+            // the first time or arrives now.
+            None if same => self.settle(&entry.command, true, asked_until, false),
+            None => {
+                // Asking would be sending it, and nobody asks for it now.
+                if new.is_some() {
+                    self.orphan(&entry, UNKNOWN, "");
+                }
+                return Earlier::None;
+            }
         };
-        let same = new.is_some_and(|new| same_document(new, &entry.command));
         match outcome {
-            Outcome::Unknown => Earlier::StillUnknown,
-            Outcome::NotIssued(_) => {
+            Outcome::Unknown if entry.held => Earlier::StillHeld,
+            Outcome::Unknown => {
+                self.unknown_from_now(register);
+                Earlier::SameUnknown
+            }
+            Outcome::NotIssued(fault) => {
                 let mut state = locked(&self.state);
                 state.pending.remove(register);
                 self.save(&state);
-                Earlier::None
+                if same {
+                    Earlier::SameNotIssued(fault)
+                } else {
+                    Earlier::None
+                }
             }
             Outcome::Unclear(fault) => {
-                self.orphan(&entry, "unknown", "");
+                self.orphan(&entry, UNKNOWN, "");
                 if same {
                     Earlier::SameUnclear(fault)
                 } else {
@@ -1065,7 +1274,7 @@ impl Engine {
             }
             Outcome::Issued(document, paper) => {
                 if new.is_some() && !same {
-                    self.orphan(&entry, "issued", &document.fiscal_id);
+                    self.orphan(&entry, ISSUED, &document.fiscal_id);
                     keep_cashier_saved(self, &entry);
                 } else {
                     let mut state = locked(&self.state);
@@ -1080,7 +1289,7 @@ impl Engine {
                     self.save(&state);
                 }
                 if same {
-                    return Earlier::Same(document, paper);
+                    return Earlier::SameIssued(document, paper);
                 }
                 // Without its paper it had been found issued, and printed, before.
                 if paper.is_some() {
@@ -1088,7 +1297,9 @@ impl Engine {
                         issued: Some(document),
                         ..entry
                     };
-                    self.print_document(&found, paper);
+                    // The new document's time is not spent on this one's paper.
+                    let by = Instant::now() + left(asked_until) / 2;
+                    self.print_document(&found, paper, by);
                 }
                 Earlier::None
             }
@@ -1125,7 +1336,10 @@ impl Engine {
     /// The answer that told 1C of an issued document did not reach it (it had gone): the
     /// document is back among those 1C has not been told of.
     pub fn not_delivered(&self, answered: Answered) {
-        let Some(entry) = answered.told else { return };
+        let Some(mut entry) = answered.told else {
+            return;
+        };
+        entry.unknown_since = unix_now();
         let lock = self.register_lock(&entry.register);
         let _taken = locked(&lock);
         let free = {
@@ -1139,63 +1353,215 @@ impl Engine {
         };
         if !free {
             let fiscal_id = entry.issued.as_ref().map_or("", |d| d.fiscal_id.as_str());
-            self.orphan(&entry, "issued", fiscal_id);
+            self.orphan(&entry, ISSUED, fiscal_id);
         }
     }
 
-    /// Send `command` and find out what became of it, within `wait`. `sent_before`: the gateway
-    /// may have it already, so "not reached now" and some refusals prove nothing.
-    fn settle(
+    // ── a person's way out ──────────────────────────────────────────────────
+
+    /// `answer-pending`: list what has no known outcome, forget one of it, or ask the gateway
+    /// about it now. Each is a line of the journal. `Err`: HTTP status and why.
+    pub fn order(&self, order: &Order) -> Result<Value, (u16, &'static str)> {
+        if order.v != VERSION {
+            return Err((400, "unsupported version"));
+        }
+        if order.action == "list" {
+            let (pending, orphans) = locked(&self.state).shown();
+            self.journal_order("list", ["", "", ""], "", "");
+            return Ok(json!({"v": VERSION, "pending": pending, "orphans": orphans}));
+        }
+        if !matches!(order.action.as_str(), "forget" | "resend") {
+            return Err((400, "expected list, forget or resend"));
+        }
+        const NO_SUCH_KEY: (u16, &str) = (404, "no pending document and no orphan has this key");
+        let register = locked(&self.state)
+            .register_of_key(&order.key)
+            .ok_or(NO_SUCH_KEY)?;
+        let lock = self.register_lock(&register);
+        let _taken = self.take(&lock).ok_or((
+            409,
+            "a document of this register is being dealt with right now",
+        ))?;
+        let (pending, orphan) = {
+            let state = locked(&self.state);
+            (
+                state.pending.get(&register).cloned(),
+                state.orphans.iter().find(|o| o.key == order.key).cloned(),
+            )
+        };
+        let pending = pending.filter(|p| p.key == order.key);
+        let kind = match (&pending, &orphan) {
+            (Some(p), _) => p.kind.clone(),
+            (None, Some(o)) => o.kind.clone(),
+            (None, None) => return Err(NO_SUCH_KEY),
+        };
+        let about = [order.key.as_str(), register.as_str(), kind.as_str()];
+        if order.action == "forget" {
+            let mut state = locked(&self.state);
+            state.drop_key(&order.key);
+            if let Some(entry) = pending.filter(|p| p.issued.is_none()) {
+                state.may_have_opened(&entry);
+            }
+            self.save(&state);
+            drop(state);
+            self.journal_order("forget", about, "forgotten", "");
+            return Ok(json!({"v": VERSION, "key": order.key, "outcome": "forgotten"}));
+        }
+        let (outcome, text, fiscal_id) = self.resend(pending, orphan)?;
+        self.journal_order("resend", about, outcome, &fiscal_id);
+        Ok(json!({
+            "v": VERSION, "key": order.key, "outcome": outcome, "text": text,
+            "fiscal_id": fiscal_id,
+        }))
+    }
+
+    /// Ask the gateway with an entry's own key, whether or not it had ever arrived: a person has
+    /// said so. The outcome, the gateway's words and the fiscal number.
+    fn resend(
         &self,
-        command: &Value,
-        sent_before: bool,
-        wait: Duration,
-        answer_within: Duration,
-    ) -> Outcome {
-        let started = Instant::now();
+        pending: Option<Pending>,
+        orphan: Option<Orphan>,
+    ) -> Result<(&'static str, String, String), (u16, &'static str)> {
+        let is_pending = pending.is_some();
+        let known = match (&pending, &orphan) {
+            (Some(p), _) => p.issued.as_ref().map(|d| d.fiscal_id.clone()),
+            (None, Some(o)) => (o.outcome == ISSUED).then(|| o.fiscal_id.clone()),
+            (None, None) => None,
+        };
+        if let Some(fiscal_id) = known {
+            return Ok((ISSUED, String::new(), fiscal_id));
+        }
+        let entry = pending.or_else(|| {
+            let o = orphan?;
+            Some(Pending {
+                command: o.command?,
+                key: o.key,
+                register: o.register,
+                kind: o.kind,
+                at: o.at,
+                sent: o.sent,
+                held: false,
+                unknown_since: 0,
+                issued: None,
+                paper: o.paper,
+                ts_session: o.ts_session,
+            })
+        });
+        let Some(entry) = entry else {
+            return Err((409, "its command was not kept: it cannot be asked about"));
+        };
+        let until = Instant::now() + self.timing.budget;
+        let asked_until = self.timing.questions_until(until);
+        Ok(
+            match self.settle(&entry.command, true, asked_until, false) {
+                Outcome::Issued(document, paper) => {
+                    let fiscal_id = document.fiscal_id.clone();
+                    {
+                        let mut state = locked(&self.state);
+                        if is_pending {
+                            keep_cashier(&mut state, &entry);
+                            if let Some(kept) = state.pending.get_mut(&entry.register) {
+                                kept.issued = Some(document.clone());
+                            }
+                        } else if let Some(kept) =
+                            state.orphans.iter_mut().find(|o| o.key == entry.key)
+                        {
+                            // The register's cashier stays as he is: a shift may have been opened
+                            // since.
+                            kept.outcome = ISSUED.to_owned();
+                            kept.fiscal_id.clone_from(&fiscal_id);
+                            kept.command = None;
+                        }
+                        self.save(&state);
+                    }
+                    let found = Pending {
+                        issued: Some(document),
+                        ..entry
+                    };
+                    self.print_document(&found, paper, until);
+                    (ISSUED, String::new(), fiscal_id)
+                }
+                Outcome::NotIssued(fault) => {
+                    let mut state = locked(&self.state);
+                    state.drop_key(&entry.key);
+                    self.save(&state);
+                    ("not issued", fault.text, String::new())
+                }
+                Outcome::Unknown => (UNKNOWN, String::new(), String::new()),
+                Outcome::Unclear(fault) => {
+                    if is_pending {
+                        self.orphan(&entry, UNKNOWN, "");
+                    }
+                    (UNKNOWN, fault.text, String::new())
+                }
+            },
+        )
+    }
+
+    /// `about`: the key, the register and the command type. Who it was is not known: whoever
+    /// works on this PC.
+    fn journal_order(&self, action: &str, about: [&str; 3], outcome: &str, fiscal_id: &str) {
+        let [key, register, kind] = about;
+        self.append(&json!({
+            "v": crate::spool::FORMAT_VERSION, "ts": now(), "pid": std::process::id(), "n": 0,
+            "verb": PENDING_VERB,
+            "args": ["operator", action, register, kind, key, outcome],
+            "ret": fiscal_id, "error": null, "elapsed_ms": 0,
+        }));
+        say(&format!("OPERATOR {action} {key} {outcome}"));
+    }
+
+    // ── the gateway asked ───────────────────────────────────────────────────
+
+    /// Send `command` and find out what became of it by `until`; `once`: of a document still in
+    /// progress, or of a gateway that says "come back", one question. `sent_before`: an answer
+    /// under this key was lost, or the gateway holds it, so "not reached now" and some refusals
+    /// prove nothing.
+    fn settle(&self, command: &Value, sent_before: bool, until: Instant, once: bool) -> Outcome {
         let mut in_doubt = sent_before;
-        let mut busy_since: Option<Instant> = None;
+        let mut held = sent_before;
         // The gateway's first HTTP 500: the reason, should asking again only say "rejected".
         let mut broke: Option<Fault> = None;
         let mut broke_times = 0;
         loop {
-            let left = wait.saturating_sub(started.elapsed());
-            let timeout = if started.elapsed() < self.timing.poll {
-                answer_within
-            } else {
-                left.max(Duration::from_secs(5))
-            };
-            let reply = match self.link.post(command, timeout) {
+            let reply = match self.link.post(command, left(until)) {
                 Posted::Answer(reply) => reply,
                 Posted::NotSent if in_doubt => return Outcome::Unknown,
                 Posted::NotSent => return Outcome::NotIssued(Fault::no_answer()),
                 Posted::Lost => return Outcome::Unknown,
             };
-            let waited = started.elapsed();
+            // How long may be slept so that one more question still gets its answer.
+            let room = left(until).saturating_sub(self.timing.least);
+            let ask_again = !once && !room.is_zero();
             if reply.status == 202 {
                 in_doubt = true;
-                if waited + self.timing.poll >= wait {
+                // With no answer lost under this key before, this one is about the request just
+                // made or one answered before: the gateway has its document, and asking again
+                // makes nothing. After a LOST answer it proves less. The gateway says 202 too of
+                // a request it has only noted (its inbox row still NEW, no document yet); if it
+                // then refuses that one it frees the key (`release_refused_request`), and the
+                // next question would be a first one, and issue it. The body does not tell the
+                // two apart: it names neither a document nor a state.
+                if !held {
+                    held = true;
+                    self.held_by_gateway(command);
+                }
+                if !ask_again {
                     return Outcome::Unknown;
                 }
-                std::thread::sleep(self.timing.poll);
+                std::thread::sleep(self.timing.poll.min(room));
                 continue;
             }
             if is_gateway_busy(&reply) {
-                let since = *busy_since.get_or_insert_with(Instant::now);
-                let allowed = self.timing.busy.min(wait);
-                if since.elapsed() >= allowed {
-                    return if in_doubt {
-                        Outcome::Unknown
-                    } else {
-                        Outcome::NotIssued(
-                            gateway_fault(&reply.body).unwrap_or_else(Fault::no_answer),
-                        )
-                    };
+                if ask_again {
+                    std::thread::sleep(busy_wait(reply.retry_after.as_deref()).min(room));
+                    continue;
                 }
-                let pause = busy_wait(reply.retry_after.as_deref())
-                    .min(allowed.saturating_sub(since.elapsed()));
-                std::thread::sleep(pause);
-                continue;
+                return if in_doubt {
+                    Outcome::Unknown
+                } else {
+                    Outcome::NotIssued(gateway_fault(&reply.body).unwrap_or_else(Fault::no_answer))
+                };
             }
             if (200..300).contains(&reply.status) && reply.body["ok"] == json!(true) {
                 let paper = printing::paper(&reply.body);
@@ -1211,8 +1577,8 @@ impl Engine {
                 in_doubt = true;
                 broke_times += 1;
                 broke.get_or_insert(fault);
-                if broke_times < 3 {
-                    std::thread::sleep(self.timing.poll);
+                if broke_times < 3 && !room.is_zero() {
+                    std::thread::sleep(self.timing.poll.min(room));
                     continue;
                 }
                 return Outcome::Unclear(broke.unwrap_or_else(Fault::no_answer));
@@ -1225,6 +1591,17 @@ impl Engine {
             } else {
                 Outcome::NotIssued(broke.unwrap_or(fault))
             };
+        }
+    }
+
+    /// Remember it at once: this process may be stopped while it waits. (An X report has no
+    /// entry.)
+    fn held_by_gateway(&self, command: &Value) {
+        let mut state = locked(&self.state);
+        let mut entries = state.pending.values_mut();
+        if let Some(kept) = entries.find(|p| command["idempotency_key"] == p.key.as_str()) {
+            kept.held = true;
+            self.save(&state);
         }
     }
 
@@ -1279,21 +1656,11 @@ impl Engine {
                 })
             })
             .collect();
-        let pending: Vec<Value> = state
-            .pending
-            .values()
-            .map(|p| {
-                json!({
-                    "key": p.key, "register": p.register, "kind": p.kind, "at": p.at,
-                    "outcome": if p.issued.is_some() { "issued" } else { "unknown" },
-                    "fiscal_id": p.issued.as_ref().map(|d| &d.fiscal_id),
-                })
-            })
-            .collect();
+        let (pending, orphans) = state.shown();
         let not_printed: Vec<&NotPrinted> = state.not_printed.values().flatten().collect();
         json!({
             "v": VERSION, "version": crate::build_info::VERSION,
-            "sessions": sessions, "pending": pending, "orphans": state.orphans,
+            "sessions": sessions, "pending": pending, "orphans": orphans,
             "not_printed": not_printed,
         })
     }
@@ -1391,13 +1758,21 @@ fn one_request(engine: &Engine, stream: &mut TcpStream) {
         ("GET", "/v1/addin/state") => {
             let _ = respond(stream, 200, &engine.state_view());
         }
+        // A web page open on this PC can send a form or a text here, not JSON.
+        ("POST", "/v1/addin/call" | "/v1/addin/pending") if !request.json => {
+            let why = json!({"error": "Content-Type must be application/json"});
+            let _ = respond(stream, 415, &why);
+        }
+        ("POST", "/v1/addin/pending") => {
+            let done = serde_json::from_slice::<Order>(&request.body)
+                .map_err(|_| (400, "not an order"))
+                .and_then(|order| engine.order(&order));
+            let _ = match done {
+                Ok(body) => respond(stream, 200, &body),
+                Err((status, why)) => respond(stream, status, &json!({"error": why})),
+            };
+        }
         ("POST", "/v1/addin/call") => {
-            // A web page open on this PC can send a form or a text here, not this.
-            if !request.json {
-                let why = json!({"error": "Content-Type must be application/json"});
-                let _ = respond(stream, 415, &why);
-                return;
-            }
             let answered = serde_json::from_slice::<Call>(&request.body)
                 .map_err(|_| "not a call")
                 .and_then(|call| engine.call(&call));
@@ -1519,6 +1894,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
@@ -1539,6 +1915,18 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_document_has_its_time_even_after_an_earlier_one_was_asked_about() {
+        for seconds in [MIN_BUDGET_SECS, DEFAULT_BUDGET_SECS, MAX_BUDGET_SECS] {
+            let timing = Timing::of(Duration::from_secs(seconds));
+            let questions = timing.budget - timing.lock - timing.tail;
+            // Half for the earlier one, half of the rest for its paper.
+            assert!(questions / 4 > timing.least, "{seconds}");
+        }
+        // The add-in class waits 330 s.
+        const { assert!(MAX_BUDGET_SECS + 30 <= 330) };
+    }
 
     #[test]
     fn only_a_loopback_address_is_listened_on() {

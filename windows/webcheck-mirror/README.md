@@ -285,7 +285,7 @@ register the gateway serves.
 
 ```
 prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
-    --state answer.state.json --journal-dir "%ProgramData%\PRRO\answer-journal" ^
+    --state "%ProgramData%\PRRO\answer\state.json" --journal-dir "%ProgramData%\PRRO\answer\journal" ^
     --fn-map 4000000001=4000000001
 ```
 
@@ -293,9 +293,10 @@ prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
 |---|---|
 | `--gateway`, `--gateway-map`, `--fn-map`, `--cashier-map`, `--pay-map`, `--advance-form`, `--drop-acquirer-slip` | As for `run`. `--fn-map` maps the number 1C names onto the gateway's register — the same number on both sides when 1C already works under it; a register not listed is refused. |
 | `--listen ADDR` | `127.0.0.1:18090` by default. Only a loopback address, written as numbers; anything else is refused at the start. |
-| `--state FILE` | Sessions, the cashier of each register's open shift, documents without a known outcome (**with their whole command** — receipts), orphans. Written before a document is sent. A damaged file refuses the start: look at it before removing it. |
+| `--state FILE` | What must outlive a restart; **it holds whole receipts** — see **The state file** below. Written before a document is sent. A damaged file refuses the start: look at it before removing it. |
 | `--journal-dir DIR` | `calls-YYYYMMDD.jsonl`, one line per answered call. |
-| `--answer-wait SECONDS` | How long a document still in progress is waited for: 120 by default, at most 180. |
+| `--answer-budget-seconds N` | How long one call may keep 1C waiting, everything in it together: 120 by default, 10..300. |
+| `--repeat-window-seconds N` | How long after an outcome became unknown the same document asked again is the cashier repeating it: 600 by default, 1..3600. |
 | `--print-url URL`, `--printer-map FN=NAME`, `--print-timeout-ms N`, `--print-url-by-session PORT` | The paper: see **What is printed** below. Without them nothing is printed. |
 
 It runs in a console until stopped. `service install` does not take it yet.
@@ -310,6 +311,7 @@ POST /v1/addin/call
 
 GET /v1/addin/state     sessions, documents without a known outcome, orphans, documents that were
                         not printed — no receipt, no cashier
+POST /v1/addin/pending  {"v":1,"action":"list" | "forget" | "resend","key":"wcanswer:…"}
 ```
 
 `ts_session`, the Windows session of the 1C process, may be absent. `/v1/addin/state` shows it.
@@ -326,27 +328,81 @@ gateway's message with its code in brackets, the number 8 (no open shift), 1006 
 | | 1C gets | Remembered |
 |---|---|---|
 | issued | true and the figures | nothing |
-| not issued for certain: refused, the gateway not reached, or still being updated / started after 15 s | false and the reason | nothing |
-| **not known**: still in progress after `--answer-wait`, or the connection lost after sending | false, «Результат невідомий: документ ще обробляється. Не повторюйте чек, зачекайте» | the command with its key, as PENDING |
+| not issued for certain: refused, the gateway not reached, or still being updated / started when the budget ends | false and the reason | nothing |
+| **not known**: still in progress when the budget ends, or no answer after sending | false, «Результат невідомий: документ ще обробляється. Не повторюйте чек, зачекайте» | the command with its key, as PENDING |
 
-While a register has a pending document, every later call for it first asks the gateway about it.
-The gateway has no question "what became of this key", so the same command is sent again under the
-same key and the gateway replays its answer — and if the command had never reached it, issues it
-now. Then:
+**The service never makes a document the cashier did not ask for at that moment.** The gateway has
+no question "what became of this key": asking is sending the same command again under the same key.
+A command the gateway knows is replayed; one that had never reached it is **issued then**. So a
+pending document is one of two kinds, and the state file says which:
 
-- refused → forgotten, the new call goes on;
-- still in progress → a new document is answered «Попередній документ ще обробляється» and
-  nothing is made; status and X go on;
-- issued, and the new call is the same document → answered with that document: **one sale, one
-  receipt**. (Two customers buying exactly the same one after another cannot be told from a
-  repeat in this one case.)
-- issued, and the new call is another document → it becomes an **orphan**: a fiscal document 1C
-  does not know of. Kept in the state file and `/v1/addin/state`, written to the journal
-  (`Answer.Orphan`); the new document goes on. Somebody has to enter or return it in 1C.
+| | Held by the gateway (`"held":true`) | It may never have arrived (`"held":false`) |
+|---|---|---|
+| When | The gateway answered 202 `IN_PROGRESS`, no answer under this key having been lost before. | No answer came at all, or 202 came only after a lost answer. |
+| Status, width, X | Ask about it first. | Leave it as it is: not sent, the repeat window goes on. |
+| The same document asked again within the window | Asked about. Issued → answered with that document: **one sale, one receipt**. Refused → forgotten, the call goes on. Still in progress → «Попередній документ ще обробляється», nothing is made. | **Sent again**, and the call waits for it as for its own: one receipt, whether it had arrived the first time or arrives now. No answer again: pending as before, the window begins again. |
+| Another document, or the same one after the window | Asked about. Issued → an **orphan**, and the new document goes on. Refused → forgotten, it goes on. Still in progress → «Попередній документ ще обробляється», nothing is made. | **Not sent.** An orphan with the outcome `unknown` at once; the new document goes on under its own key. |
 
-An orphan with `"outcome":"unknown"` is one the gateway itself cannot say about (an HTTP 500 three
-times over, its own records in disagreement, a document it holds for a person): look at the
-gateway. An answer that could not be handed to 1C (it had gone) leaves its document pending too.
+*Why a 202 after a lost answer proves nothing:* the gateway says `IN_PROGRESS` also of a request it
+has only noted (its inbox row still `NEW`, no document yet); if it then refuses that request, it
+deletes the row and the key is free, so the next question would be a first request, and issue it.
+The answer names neither a document nor a state, so the two cannot be told apart by it.
+
+Within the window two customers buying exactly the same one after another cannot be told from a
+repeat, while the first one's outcome is unknown.
+
+An **orphan** is a document 1C does not know of, or cannot say about. It is kept in the state file
+and `/v1/addin/state` and written to the journal (`Answer.Orphan`). `issued`: somebody has to
+enter or return it in 1C. `unknown`: it was left behind as above, or the gateway itself cannot say
+(an HTTP 500 three times over, its own records in disagreement, a document it holds for a person):
+look at the gateway's documents, then use `answer-pending`. An answer that could not be handed to
+1C (it had gone) leaves its document pending too. A shift opening left behind keeps its cashier: the
+next receipt goes under him, and the gateway says whether the shift is open.
+
+**A person's way out** — in a console on the same PC, while the service runs:
+
+```
+prro-webcheck-mirror answer-pending list
+prro-webcheck-mirror answer-pending forget wcanswer:<…>
+prro-webcheck-mirror answer-pending resend wcanswer:<…>
+```
+
+| | |
+|---|---|
+| `list` | Register, kind, age, command type, outcome. No receipt contents and no total. |
+| `forget KEY` | Drops a pending document or an orphan. Sends nothing. A register blocked by one still in progress goes on. |
+| `resend KEY` | Asks the gateway under that key now: **if it had never arrived, it is issued now**. The only way it is sent outside the repeat above. Issued: 1C still does not know of it; the same receipt repeated in 1C is answered with it only while it was pending and within the window. Not issued: dropped. |
+
+It works only **through the running service** (`--listen`, the same default; `POST
+/v1/addin/pending`): the state file has one writer, and `resend` needs the service's gateway
+addresses. When the service is stopped, start it first: a start sends nothing. Each action is a
+line of the journal, `Answer.Pending`: `operator`, action, register, command type, key, outcome.
+Who it was is not known; whoever can run a program on this PC can do it, as he can send a receipt.
+
+**The budget.** Every wait and every question of a call ends by its `--answer-budget-seconds`:
+another call's document on the same register (at most 10 s), the question about a held document (at
+most 30 s and half of what is left), the document itself with all its 202 and 503 in between, and
+from the last 15 s of the budget (a quarter of a short one) the status and the paper. The add-in
+class gives a call up after 330 s — the longest budget and 30 s — so it never leaves before the
+service has answered.
+
+**The state file.** Sessions and their registers, the cashier (his tax number) of each register's
+open shift, what was not printed — and **the whole command of every document without a known
+outcome**: goods, sums, payments, card requisites, the cashier. They are needed to ask again. A
+command leaves the file with its outcome, or with `forget`.
+
+- On Linux the file is made readable by its owner only.
+- On Windows the program changes no rights: the file has those of its folder. A folder made under
+  `%ProgramData%` gives by default everything to SYSTEM, the administrators and whoever made it,
+  and **reading to every user of the PC** (`BUILTIN\Users`: read, and create files). On a till with
+  one user that is as it was; on a terminal server every cashier can read them, and the journal.
+  An administrator makes the folder and closes it once, before the first start, with the service's
+  account beside SYSTEM (`S-1-5-18`) and the administrators (`S-1-5-32-544`); the files made in it later
+  inherit it:
+
+  ```
+  icacls "%ProgramData%\PRRO\answer" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "PC\account:(OI)(CI)F"
+  ```
 
 **Refused instead of sold.** What the table below (**What is not translated**) names as a code
 is here a refusal the cashier sees, with the code — the reuse is literal, so what this entrance
@@ -371,7 +427,8 @@ this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
   says it is electronic; the Z of `CloseShift`; the X of `PrintXReport`; the service receipt of
   `CashInOutcome`. Not the shift's opening. The text is the gateway's own print block.
 - A document whose outcome was not known is printed when it is found issued: by the same receipt
-  repeated, before another document (the orphan's receipt comes out first), or by a status read.
+  repeated, before another document (the orphan's receipt comes out first), by a status read, or
+  by `answer-pending resend`.
 - The job's id is the gateway's document id, and the print service does not print the same id
   twice. It remembers ids until it is restarted, the last 200 of a printer: a document handed
   over again after that comes out a second time.
@@ -391,6 +448,7 @@ this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
 | `PRINT_SERVICE_NO_ANSWER` | It took the job and did not answer in time; it may still print it. |
 | `PRINT_SERVICE_BAD_ANSWER` | What answered is not the print service. |
 | `NO_PRINT_ADDRESS` | The call's session is not known (or gives no port) and there is no address for it. |
+| `NO_TIME_LEFT` | The call's budget had gone; nothing was handed over. |
 | `NO_PRINT_BLOCK`, `UNKNOWN_PRINT_BLOCK` | The gateway gave nothing to print, or an element this version does not know. |
 | any other | The gateway's `print_error`, or the print service's `reason_code` (`unknown_printer`, `queue_full`, `char_not_in_code_page`, …). |
 

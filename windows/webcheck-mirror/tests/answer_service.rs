@@ -227,14 +227,17 @@ fn read_message(stream: &mut TcpStream) -> Option<(String, String)> {
 /// Short waits; the rules are the same.
 fn quick() -> Timing {
     Timing {
-        wait: Duration::from_millis(400),
-        poll: Duration::from_millis(50),
-        busy: Duration::from_millis(300),
+        budget: Duration::from_millis(2000),
+        tail: Duration::from_millis(300),
+        lock: Duration::from_millis(200),
         ask: Duration::from_secs(5),
         read: Duration::from_secs(5),
-        lock: Duration::from_millis(200),
+        poll: Duration::from_millis(50),
+        least: Duration::from_millis(300),
     }
 }
+
+const REPEAT_WINDOW: Duration = Duration::from_secs(600);
 
 struct Service {
     base: String,
@@ -257,6 +260,7 @@ fn start_printing(folder: &Path, gateway: &str, printing: &printing::Settings) -
         state: folder.join("state.json"),
         journal_dir: folder.join("journal"),
         timing: quick(),
+        repeat_window: REPEAT_WINDOW,
         printing: printing.clone(),
     })
     .unwrap();
@@ -324,6 +328,37 @@ impl Service {
             .unwrap();
         serde_json::from_str(&response.into_string().unwrap()).unwrap()
     }
+
+    /// `answer-pending`, as its HTTP request.
+    fn order(&self, action: &str, key: &str) -> (u16, Value) {
+        let order = json!({"v": 1, "action": action, "key": key}).to_string();
+        let answered = ureq::post(&format!("{}/v1/addin/pending", self.base))
+            .set("Content-Type", "application/json")
+            .send_string(&order);
+        let (Ok(response) | Err(ureq::Error::Status(_, response))) = answered else {
+            panic!("no answer")
+        };
+        let status = response.status();
+        let body = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+        (status, body)
+    }
+}
+
+/// A service started again on the same state.
+fn restarted(folder: &Path, gateway: &str, from: &Service) -> Service {
+    let mut again = start(folder, gateway);
+    again.n = from.n;
+    again
+}
+
+/// The same, after the outcome has been unknown for `seconds` more.
+fn restarted_after(folder: &Path, gateway: &str, from: &Service, seconds: u64) -> Service {
+    let path = folder.join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let since = &mut state["pending"][FN]["unknown_since"];
+    *since = json!(since.as_u64().unwrap() - seconds);
+    std::fs::write(&path, state.to_string()).unwrap();
+    restarted(folder, gateway, from)
 }
 
 /// A gateway and a connected service with its shift open; the stub's log is empty.
@@ -507,7 +542,11 @@ fn a_document_in_progress_is_asked_about_under_its_own_key_until_it_is_issued() 
 
 #[test]
 fn an_outcome_not_known_is_said_so_and_remembered() {
-    for lost in [Say::InProgress, Say::HangUp, Say::Garbage] {
+    for (lost, held) in [
+        (Say::InProgress, true),
+        (Say::HangUp, false),
+        (Say::Garbage, false),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let (gateway, mut service) = ready(folder.path());
         gateway.says(&[lost]);
@@ -520,6 +559,7 @@ fn an_outcome_not_known_is_said_so_and_remembered() {
         assert_eq!(pending["register"], FN);
         assert_eq!(pending["kind"], "SELL");
         assert_eq!(pending["outcome"], "unknown");
+        assert_eq!(pending["held"], held);
         // No receipt, no cashier.
         for private in ["Хліб", CASHIER, CASHIER_NAME, "Петренко"] {
             assert!(!state.to_string().contains(private), "{private}");
@@ -560,14 +600,24 @@ fn a_gateway_that_keeps_breaking_leaves_an_orphan_and_blocks_nothing() {
 
 // ── the call after an outcome not known ─────────────────────────────────────
 
-/// A receipt of 1.00 whose outcome 1C was told is not known; the stub's log is empty.
-fn with_pending(folder: &Path) -> (Gateway, Service, String) {
-    pending_printing(folder, &printing::Settings::default())
+/// A receipt of 1.00 whose outcome 1C was told is not known, no answer having come at all: it
+/// may never have arrived. The stub's log is empty.
+fn with_unarrived(folder: &Path) -> (Gateway, Service, String) {
+    pending_printing(folder, &printing::Settings::default(), Say::HangUp)
 }
 
-fn pending_printing(folder: &Path, printing: &printing::Settings) -> (Gateway, Service, String) {
+/// The same, the gateway having said that it is in progress.
+fn with_held(folder: &Path) -> (Gateway, Service, String) {
+    pending_printing(folder, &printing::Settings::default(), Say::InProgress)
+}
+
+fn pending_printing(
+    folder: &Path,
+    printing: &printing::Settings,
+    lost: Say,
+) -> (Gateway, Service, String) {
     let (gateway, mut service) = ready_printing(folder, printing);
-    gateway.says(&[Say::HangUp]);
+    gateway.says(&[lost]);
     assert_eq!(service.sell("1.00")["error"]["text"], UNKNOWN);
     let key = gateway.keys()[0].clone();
     gateway.forget();
@@ -577,7 +627,7 @@ fn pending_printing(folder: &Path, printing: &printing::Settings) -> (Gateway, S
 #[test]
 fn the_same_receipt_repeated_is_one_document() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
+    let (gateway, mut service, key) = with_unarrived(folder.path());
     gateway.says(&[Say::Issued]);
     let repeated = service.sell("1.00");
     assert_eq!(repeated["ret"], true);
@@ -596,9 +646,162 @@ fn the_same_receipt_repeated_is_one_document() {
 }
 
 #[test]
+fn another_receipt_never_sends_one_that_may_not_have_arrived() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Issued]);
+    // Nothing is blocked: the other receipt is made, under its own key.
+    let other = service.sell("2.00");
+    assert_eq!(other["ret"], true);
+    let keys = gateway.keys();
+    assert_eq!(keys.len(), 1);
+    assert_ne!(keys[0], key);
+    let state = service.state();
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(state["orphans"][0]["key"], key);
+    assert_eq!(state["orphans"][0]["outcome"], "unknown");
+    assert!(!state.to_string().contains("Хліб"));
+    let orphan = journal(folder.path())
+        .into_iter()
+        .find(|l| l["verb"] == "Answer.Orphan")
+        .unwrap();
+    assert_eq!(
+        orphan["args"],
+        json!([FN, "SELL", key, orphan["args"][3], "unknown"])
+    );
+    // The first receipt asked for now is a new one: the repeat ended with the other.
+    assert_eq!(service.sell("1.00")["ret"], true);
+    assert!(!gateway.keys().contains(&key));
+}
+
+#[test]
+fn a_read_neither_sends_it_nor_ends_the_repeat() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.call(2, json!([""]))["ret"], true);
+    assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
+    assert_eq!(service.call(17, json!(["", 0]))["ret"], true);
+    assert_eq!(service.call(18, json!([FN, ""]))["ret"], true);
+    // A document call that is refused before anything is sent asks for no document either.
+    assert_eq!(
+        service.call(14, json!(["id", false, "", 0, 0, "", ""]))["ret"],
+        false
+    );
+    assert!(!gateway.keys().contains(&key));
+    let state = service.state();
+    assert_eq!(state["pending"][0]["key"], key);
+    assert_eq!(state["orphans"], json!([]));
+    gateway.forget();
+    assert_eq!(service.sell("1.00")["ret"], true);
+    assert_eq!(gateway.keys(), [key]);
+}
+
+#[test]
+fn in_progress_after_a_lost_answer_does_not_prove_that_the_gateway_holds_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_unarrived(folder.path());
+    // The gateway says 202 of a request it has only noted too; refused, its key is free again.
+    gateway.says(&[Say::InProgress]);
+    assert_eq!(service.sell("1.00")["error"]["text"], UNKNOWN);
+    assert!(gateway.keys().iter().all(|k| *k == key));
+    assert_eq!(service.state()["pending"][0]["held"], false);
+    gateway.forget();
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.sell("2.00")["ret"], true);
+    assert!(!gateway.keys().contains(&key));
+    assert_eq!(service.state()["orphans"][0]["outcome"], "unknown");
+}
+
+#[test]
+fn once_held_it_stays_held_when_an_answer_is_lost() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service) = ready(folder.path());
+    gateway.says(&[Say::InProgress, Say::HangUp]);
+    assert_eq!(service.sell("1.00")["error"]["text"], UNKNOWN);
+    let key = gateway.keys()[0].clone();
+    assert_eq!(service.state()["pending"][0]["held"], true);
+    let mut again = restarted(folder.path(), &gateway.base, &service);
+    assert_eq!(
+        again.sell("2.00")["error"]["text"],
+        "Попередній документ ще обробляється"
+    );
+    assert!(gateway.keys().iter().all(|k| *k == key));
+}
+
+#[test]
+fn after_the_repeat_window_the_same_receipt_is_a_new_sale() {
+    // Never arrived, for all that is known.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Issued]);
+    let mut later = restarted_after(folder.path(), &gateway.base, &service, 610);
+    assert_eq!(later.sell("1.00")["ret"], true);
+    assert_eq!(gateway.keys().len(), 1);
+    assert_ne!(gateway.keys()[0], key);
+    assert_eq!(later.state()["orphans"][0]["key"], key);
+    assert_eq!(later.state()["orphans"][0]["outcome"], "unknown");
+
+    // Inside it, the same sale.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Issued]);
+    let mut later = restarted_after(folder.path(), &gateway.base, &service, 580);
+    assert_eq!(later.sell("1.00")["ret"], true);
+    assert_eq!(gateway.keys(), [key]);
+
+    // Held: found issued, and still the earlier customer's.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_held(folder.path());
+    gateway.says(&[Say::Issued]);
+    let mut later = restarted_after(folder.path(), &gateway.base, &service, 610);
+    assert_eq!(later.sell("1.00")["params"][5], "F-1");
+    let keys = gateway.keys();
+    assert_eq!((keys.len(), &keys[0]), (2, &key));
+    assert_eq!(later.state()["orphans"][0]["fiscal_id"], "F-0");
+
+    // Held and still in progress: no new document, whatever its content.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_held(folder.path());
+    let mut later = restarted_after(folder.path(), &gateway.base, &service, 610);
+    assert_eq!(
+        later.sell("1.00")["error"]["text"],
+        "Попередній документ ще обробляється"
+    );
+    assert_eq!(gateway.keys(), [key]);
+}
+
+#[test]
+fn a_repeat_without_an_answer_again_begins_the_window_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_unarrived(folder.path());
+    let mut later = restarted_after(folder.path(), &gateway.base, &service, 580);
+    assert_eq!(later.sell("1.00")["error"]["text"], UNKNOWN);
+    let mut later = restarted_after(folder.path(), &gateway.base, &later, 580);
+    gateway.says(&[Say::Issued]);
+    assert_eq!(later.sell("1.00")["ret"], true);
+    assert!(gateway.keys().iter().all(|k| *k == key));
+}
+
+#[test]
+fn a_shift_whose_opening_is_not_known_sells_under_its_cashier() {
+    let folder = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start();
+    let mut service = start(folder.path(), &gateway.base);
+    service.connect();
+    gateway.says(&[Say::HangUp, Say::Issued]);
+    assert_eq!(service.open_shift()["ret"], false);
+    for sum in ["1.00", "2.00"] {
+        assert_eq!(service.sell(sum)["ret"], true);
+    }
+    assert_eq!(gateway.posted()[2]["cashier_id"], CASHIER);
+    assert_eq!(service.state()["orphans"][0]["kind"], "SHIFT_OPEN");
+}
+
+#[test]
 fn a_status_read_in_between_does_not_lose_the_repeated_receipt() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
+    let (gateway, mut service, key) = with_held(folder.path());
     gateway.says(&[Say::Issued]);
     assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
     assert_eq!(service.state()["pending"][0]["outcome"], "issued");
@@ -610,7 +813,7 @@ fn a_status_read_in_between_does_not_lose_the_repeated_receipt() {
 #[test]
 fn another_receipt_after_an_issued_one_makes_it_an_orphan() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
+    let (gateway, mut service, key) = with_held(folder.path());
     gateway.says(&[Say::Issued]);
     let other = service.sell("2.00");
     assert_eq!(other["ret"], true);
@@ -634,7 +837,7 @@ fn another_receipt_after_an_issued_one_makes_it_an_orphan() {
 #[test]
 fn a_refused_one_is_forgotten_and_the_new_call_goes_on() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
+    let (gateway, mut service, key) = with_unarrived(folder.path());
     gateway.says(&[Say::Refuse(422, "FISCAL_REJECTED"), Say::Issued]);
     // The very same receipt: the first one was not made, so this one is.
     assert_eq!(service.sell("1.00")["ret"], true);
@@ -652,8 +855,7 @@ fn a_refused_one_is_forgotten_and_the_new_call_goes_on() {
 #[test]
 fn while_it_is_in_progress_no_new_document_is_made_and_reads_go_on() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
-    gateway.says(&[Say::InProgress]);
+    let (gateway, mut service, key) = with_held(folder.path());
     for sum in ["1.00", "2.00"] {
         let refused = service.sell(sum);
         assert_eq!(refused["ret"], false);
@@ -672,7 +874,7 @@ fn while_it_is_in_progress_no_new_document_is_made_and_reads_go_on() {
 #[test]
 fn a_refusal_that_does_not_prove_it_was_not_issued_is_kept_for_a_person() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, mut service, key) = with_pending(folder.path());
+    let (gateway, mut service, key) = with_unarrived(folder.path());
     gateway.says(&[Say::Refuse(422, "CASH_INSUFFICIENT"), Say::Issued]);
     // The same receipt is answered `false` this once: the cashier is to look.
     assert_eq!(
@@ -685,15 +887,195 @@ fn a_refusal_that_does_not_prove_it_was_not_issued_is_kept_for_a_person() {
     assert_eq!(service.sell("1.00")["ret"], true);
 }
 
+// ── a person's way out ──────────────────────────────────────────────────────
+
+#[test]
+fn a_person_lists_what_has_no_outcome_and_no_receipt_is_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, first) = with_unarrived(folder.path());
+    let (status, list) = service.order("list", "");
+    assert_eq!(status, 200);
+    let entry = &list["pending"][0];
+    assert_eq!(entry["key"], first);
+    assert_eq!(
+        (&entry["register"], &entry["kind"]),
+        (&json!(FN), &json!("SELL"))
+    );
+    assert_eq!(entry["held"], false);
+    assert!(entry["age_seconds"].as_u64().unwrap() < 60);
+    gateway.says(&[Say::InProgress]);
+    assert_eq!(service.sell("2.00")["ret"], false);
+    let list = service.order("list", "").1;
+    assert_eq!(list["pending"][0]["held"], true);
+    assert_eq!(list["orphans"][0]["key"], first);
+    for private in ["Хліб", CASHIER, "Петренко"] {
+        assert!(!list.to_string().contains(private), "{private}");
+    }
+    // Listing sends nothing.
+    assert!(!gateway.keys().contains(&first));
+}
+
+#[test]
+fn a_person_forgets_a_document_and_it_is_never_sent() {
+    let folder = tempfile::tempdir().unwrap();
+    // A held one blocks the register until it is forgotten.
+    let (gateway, mut service, key) = with_held(folder.path());
+    assert_eq!(service.sell("1.00")["ret"], false);
+    gateway.forget();
+    let (status, answer) = service.order("forget", &key);
+    assert_eq!((status, &answer["outcome"]), (200, &json!("forgotten")));
+    assert!(gateway.posted().is_empty());
+    assert_eq!(service.state()["pending"], json!([]));
+    gateway.says(&[Say::HangUp]);
+    assert_eq!(service.sell("1.00")["error"]["text"], UNKNOWN);
+    assert_ne!(gateway.keys()[0], key);
+
+    // An orphan.
+    let orphan = gateway.keys()[0].clone();
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.sell("2.00")["ret"], true);
+    assert_eq!(service.state()["orphans"][0]["key"], orphan);
+    assert_eq!(service.order("forget", &orphan).0, 200);
+    assert_eq!(service.state()["orphans"], json!([]));
+    assert_eq!(service.order("forget", &orphan).0, 404);
+
+    let args: Vec<Value> = journal(folder.path())
+        .into_iter()
+        .filter(|line| line["verb"] == "Answer.Pending")
+        .map(|line| line["args"].clone())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            json!(["operator", "forget", FN, "SELL", key, "forgotten"]),
+            json!(["operator", "forget", FN, "SELL", orphan, "forgotten"]),
+        ]
+    );
+}
+
+#[test]
+fn a_person_sends_a_document_again_under_its_own_key() {
+    // Pending: it then answers the same receipt, asked again in 1C.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_unarrived(folder.path());
+    let (status, answer) = service.order("resend", &key);
+    assert_eq!((status, &answer["outcome"]), (200, &json!("unknown")));
+    assert_eq!(service.state()["pending"][0]["key"], key);
+    gateway.says(&[Say::Issued]);
+    let answer = service.order("resend", &key).1;
+    assert_eq!(answer["outcome"], "issued");
+    assert_eq!(answer["fiscal_id"], "F-0");
+    assert_eq!(gateway.keys(), [key.clone(), key.clone()]);
+    assert_eq!(service.sell("1.00")["params"][5], "F-0");
+    assert_eq!(gateway.keys().len(), 2);
+    let line = journal(folder.path())
+        .into_iter()
+        .rfind(|line| line["verb"] == "Answer.Pending")
+        .unwrap();
+    assert_eq!(
+        line["args"],
+        json!(["operator", "resend", FN, "SELL", key, "issued"])
+    );
+    assert_eq!(line["ret"], "F-0");
+
+    // An orphan: issued now, and it stays one; its receipt is not kept any longer.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Issued]);
+    assert_eq!(service.sell("2.00")["ret"], true);
+    let file = || std::fs::read_to_string(folder.path().join("state.json")).unwrap();
+    assert!(file().contains("Хліб"));
+    assert_eq!(service.order("resend", &key).1["fiscal_id"], "F-1");
+    assert_eq!(gateway.keys()[1], key);
+    assert_eq!(service.state()["orphans"][0]["outcome"], "issued");
+    assert_eq!(service.state()["orphans"][0]["fiscal_id"], "F-1");
+    assert!(!file().contains("Хліб"));
+    // Asked once more, nothing is sent.
+    assert_eq!(service.order("resend", &key).1["outcome"], "issued");
+    assert_eq!(gateway.keys().len(), 2);
+
+    // Refused: there is nothing left to keep.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_unarrived(folder.path());
+    gateway.says(&[Say::Refuse(422, "NO_OPEN_SHIFT")]);
+    let answer = service.order("resend", &key).1;
+    assert_eq!(answer["outcome"], "not issued");
+    assert_eq!(answer["text"], "відмова (NO_OPEN_SHIFT)");
+    assert_eq!(service.state()["pending"], json!([]));
+}
+
+#[test]
+fn an_order_that_is_none_changes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, service, key) = with_unarrived(folder.path());
+    assert_eq!(service.order("resend", "wcanswer:none:1").0, 404);
+    assert_eq!(service.order("send", &key).0, 400);
+    let body = json!({"v": 1, "action": "forget", "key": key}).to_string();
+    let as_a_form = raw(
+        &service,
+        &format!(
+            "POST /v1/addin/pending HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(as_a_form.contains(" 415 "), "{as_a_form}");
+    assert_eq!(service.state()["pending"][0]["key"], key);
+    assert!(gateway.posted().is_empty());
+}
+
+// ── the budget ──────────────────────────────────────────────────────────────
+
+#[test]
+fn a_call_ends_within_its_budget_whatever_the_gateway_does() {
+    let within = |service: &mut Service| {
+        let started = std::time::Instant::now();
+        let answer = service.sell("1.00");
+        let took = started.elapsed();
+        // The questions end 0.3 s before the budget's 2 s.
+        assert!(took > Duration::from_millis(1000), "{took:?}");
+        assert!(took < Duration::from_millis(2300), "{took:?}");
+        answer
+    };
+    // In progress all the time; "come back" all the time: nothing was taken, for certain.
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service) = ready(folder.path());
+    gateway.says(&[Say::InProgress]);
+    assert_eq!(within(&mut service)["error"]["text"], UNKNOWN);
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service) = ready(folder.path());
+    gateway.says(&[Say::Refuse(503, "GATEWAY_UPDATING")]);
+    assert_eq!(
+        within(&mut service)["error"]["text"],
+        "відмова (GATEWAY_UPDATING)"
+    );
+    assert_eq!(service.state()["pending"], json!([]));
+
+    // The connection taken and not a byte answered.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = (format!("http://{}", silent.local_addr().unwrap()), silent);
+    let mut service = restarted(folder.path(), &silent.0, &service);
+    assert_eq!(within(&mut service)["error"]["text"], UNKNOWN);
+    assert_eq!(service.state()["pending"][0]["held"], false);
+}
+
 // ── restarts ────────────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+#[test]
+fn the_state_file_is_read_by_its_own_account_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let (_gateway, _service) = ready(folder.path());
+    let file = std::fs::metadata(folder.path().join("state.json")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+}
 
 #[test]
 fn a_restart_keeps_the_document_without_a_known_outcome() {
     let folder = tempfile::tempdir().unwrap();
-    let (gateway, service, key) = with_pending(folder.path());
+    let (gateway, service, key) = with_unarrived(folder.path());
     gateway.says(&[Say::Issued]);
-    let mut again = start(folder.path(), &gateway.base);
-    again.n = service.n;
+    let mut again = restarted(folder.path(), &gateway.base, &service);
     // The add-in object lives on in 1C: it does not set its register anew.
     assert_eq!(again.sell("1.00")["params"][5], "F-0");
     assert_eq!(gateway.keys(), [key]);
@@ -721,6 +1103,7 @@ fn a_damaged_state_file_stops_the_start() {
         state: folder.path().join("state.json"),
         journal_dir: folder.path().join("journal"),
         timing: quick(),
+        repeat_window: REPEAT_WINDOW,
         printing: printing::Settings::default(),
     });
     assert!(refused.err().unwrap().contains("damaged"));
@@ -1015,7 +1398,7 @@ fn a_document_found_issued_is_printed_then_and_repeated_under_the_same_job() {
     // The very receipt repeated: one job.
     let folder = tempfile::tempdir().unwrap();
     let paper = Paper::start();
-    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing(), Say::HangUp);
     assert!(paper.jobs().is_empty());
     gateway.says(&[Say::Issued]);
     assert_eq!(service.sell("1.00")["params"][5], "F-0");
@@ -1024,7 +1407,8 @@ fn a_document_found_issued_is_printed_then_and_repeated_under_the_same_job() {
     // Another receipt: the orphan is printed too, before it.
     let folder = tempfile::tempdir().unwrap();
     let paper = Paper::start();
-    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    let (gateway, mut service, _) =
+        pending_printing(folder.path(), &paper.printing(), Say::InProgress);
     gateway.says(&[Say::Issued]);
     assert_eq!(service.sell("2.00")["params"][5], "F-1");
     assert_eq!(paper.job_ids(), [document_id(0), document_id(1)]);
@@ -1033,7 +1417,8 @@ fn a_document_found_issued_is_printed_then_and_repeated_under_the_same_job() {
     // over whole again, and it is the same job.
     let folder = tempfile::tempdir().unwrap();
     let paper = Paper::start();
-    let (gateway, mut service, _) = pending_printing(folder.path(), &paper.printing());
+    let (gateway, mut service, _) =
+        pending_printing(folder.path(), &paper.printing(), Say::InProgress);
     gateway.says(&[Say::Issued]);
     for _ in 0..2 {
         assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
@@ -1051,8 +1436,9 @@ fn a_document_found_issued_is_printed_only_if_1c_wanted_paper_and_a_refused_one_
     let folder = tempfile::tempdir().unwrap();
     let paper = Paper::start();
     let (gateway, mut service) = ready_printing(folder.path(), &paper.printing());
-    gateway.says(&[Say::HangUp, Say::Issued]);
+    gateway.says(&[Say::InProgress]);
     assert_eq!(service.sell_as("1.00", json!(true))["ret"], false);
+    gateway.says(&[Say::Issued]);
     // Found by the status, then left behind by another electronic one.
     assert_eq!(service.call(13, json!(["", 0, 0, 0, ""]))["ret"], true);
     assert_eq!(service.sell_as("2.00", json!(true))["ret"], true);
@@ -1083,8 +1469,9 @@ fn each_windows_session_is_printed_by_its_own_print_service() {
     assert_eq!((common.jobs().len(), third.jobs().len()), (1, 2));
 
     // A document found issued by another session's call is printed where it was sold.
-    gateway.says(&[Say::HangUp, Say::Issued]);
+    gateway.says(&[Say::InProgress]);
     assert_eq!(service.sell("4.00")["ret"], false);
+    gateway.says(&[Say::Issued]);
     service.session = "22222222-aaaa-bbbb-cccc-000000000002".to_owned();
     service.ts_session = Some(5);
     service.connect();

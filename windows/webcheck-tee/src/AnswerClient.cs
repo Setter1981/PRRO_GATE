@@ -22,9 +22,9 @@ namespace PrroWebCheckTee
         public const string DefaultUrl = "http://127.0.0.1:18090";
 
         /// <summary>
-        /// When a call is given up: later than the service can answer at the latest (it waits up to
-        /// 180 s for a document in progress, and has the earlier document and the status to ask
-        /// about). A document given up on earlier would be one 1С was not told of.
+        /// When a call is given up: the longest the service may be told to take over one
+        /// (--answer-budget-seconds, 120 s by default, 300 at most) and 30 s to spare. A document
+        /// given up on earlier would be one 1С was not told of.
         /// </summary>
         public const int TimeoutMilliseconds = 330000;
 
