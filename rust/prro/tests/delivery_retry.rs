@@ -1446,6 +1446,75 @@ async fn the_page_offers_the_button_on_a_held_online_sale() {
     the_register_sells_again(&g, shift, "DPS-SFN-2").await;
 }
 
+/// Case 10h. The link drops right after the acceptance of an online sale: it stands (`SENT`), and the
+/// operator is told, by the command line and by the page alike, that the document is not confirmed
+/// yet and who will do it. The service's convergence does; the register sells again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_online_sale_not_confirmed_at_once_is_said_so() {
+    use admin_ui_common::{post, send};
+    for by_the_page in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        let shift = held_online_sale(&g, true).await;
+        // The question before the acceptance is answered, the confirmation after it is not.
+        g.tax.last_chk_down_after(Some(1));
+        if by_the_page {
+            let router = admin_router(&g, runner(&g));
+            let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+            let done = send(
+                &router,
+                post(
+                    &format!("/kasa/{FN}/obsluhovuvannia/retry-delivery"),
+                    Some(&cookie),
+                    &[("csrf", csrf.as_str()), ("confirm", "1")],
+                ),
+            )
+            .await;
+            assert_eq!(done.status.as_u16(), 200, "{}", done.body);
+            assert!(
+                done.body.contains(
+                    "Підтвердити документ у ДПС зараз не вдалося — служба зробить це сама."
+                ),
+                "the page says it is not confirmed yet: {}",
+                done.body
+            );
+        } else {
+            let report = press(&g).await;
+            assert_accepted(&report, None);
+            assert!(
+                report.stdout[0].contains(" document_state=SENT"),
+                "{report:?}"
+            );
+            assert_eq!(
+                report.stderr,
+                vec![
+                    "prro admin retry-delivery: the accepted document could not be confirmed with \
+                     the tax service now; the service confirms it once it runs"
+                        .to_string()
+                ],
+                "the command line says it is not confirmed yet"
+            );
+        }
+        assert_eq!(doc_state(pool, "online-sell").await, "SENT", "accepted");
+
+        g.tax.last_chk_down_after(None);
+        let ctx = signing_ctx_for(CASHIER_A);
+        let sign = fn_sign();
+        let view = prro::services::reconciliation::RuntimeView {
+            dps: &*g.tax,
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        };
+        for _ in 0..7 {
+            g.app
+                .converge_online_for_fn(FN, &view)
+                .await
+                .expect("a convergence tick");
+        }
+        the_register_sells_again(&g, shift, "DPS-SFN-1").await;
+    }
+}
+
 /// The page says a refusal again in plain words, with the tax service's text (409).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_page_says_refused_again_in_plain_words() {

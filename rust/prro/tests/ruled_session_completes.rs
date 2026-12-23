@@ -358,6 +358,29 @@ async fn r6_a_ruled_out_shift_opening_the_register_comes_back_without_a_shift() 
     clean(pool).await;
 }
 
+/// R6. …and its completion row says whose decision closed the shift: a ruled-out document — not a
+/// session with no shift to confirm (`shift_to_confirm`, R12–R17), though it too has its END taken.
+#[tokio::test]
+async fn r6_the_completion_row_of_a_ruled_out_opening_does_not_say_there_was_no_shift() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+    link_back(&g).await;
+    lost_send(&g, 1).await;
+    rule_not_accepted(&g).await;
+    ten_minutes(&g, false).await;
+    back_online(&g, "offline-open").await;
+    let row = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE")
+        .await
+        .remove(0)
+        .1;
+    assert!(row.get("shift_to_confirm").is_none(), "{row}");
+}
+
 /// The session was closed here and nothing of it was sent: no END, no send at all; `CLOSED` with
 /// its own end mark (`closed_at`, no `aborted_at`), so the month counts its own length and not the
 /// time since; the register `ONLINE`, a sale and the shift's Z accepted.
@@ -548,6 +571,426 @@ async fn r11_the_crash_window_over_an_aborted_sale_is_recovered() {
     let finalized = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE").await;
     assert_eq!(finalized.len(), 1, "{finalized:?}");
     assert_eq!(finalized[0].1["entry_reason"], "crash_recovery");
+}
+
+// ─── a session of a BEGIN alone, between two shifts ─────────────────────────
+
+/// The shift opening of request `idem` through the ingress and the write path `wp`; the HTTP
+/// status of its answer.
+async fn ask_to_open(
+    g: &Gateway,
+    wp: &dyn prro::runtime::ingress::seam::WritePathEntry,
+    cashier: Option<&str>,
+    idem: &str,
+) -> u16 {
+    use prro::db::models::enums::Protocol;
+    use prro::db::models::ids::DriverId;
+    use prro::runtime::ingress::dto::CanonicalCommand;
+    use prro::runtime::ingress::handler::handle_command;
+    let cashier = cashier.map_or("null".to_string(), |c| format!("\"{c}\""));
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SHIFT_OPEN","idempotency_key":"{idem}","cashier_id":{cashier},"department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
+    );
+    let command: CanonicalCommand = serde_json::from_str(&body).unwrap();
+    handle_command(
+        &command,
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        wp,
+    )
+    .await
+    .http_status
+}
+
+/// `(doc_type, state)` of every document of the register's offline session(s), oldest first.
+async fn of_the_session(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT doc_type, state FROM fiscal_documents WHERE offline_session_id IS NOT NULL \
+         ORDER BY lnd",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn begin_alone(state: &str) -> Vec<(String, String)> {
+    vec![("OFFLINE_SESSION_BEGIN".into(), state.into())]
+}
+
+/// Between two shifts — or with none yet (`earlier_shift` false) —, the link lost: a shift opening
+/// that names no cashier. The session's BEGIN is issued for it first, the opening is then refused:
+/// the shift stays `CLOSED` and the session holds its BEGIN alone.
+async fn a_begin_alone(g: &Gateway, earlier_shift: bool) {
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    if earlier_shift {
+        issue_online(g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+        issue_online(g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    }
+    go_offline(g, 10).await;
+    assert_ne!(
+        ask_to_open(g, &*g.wp, None, "open-no-cashier").await,
+        200,
+        "fixture: the opening is refused"
+    );
+    assert_eq!(
+        of_the_session(pool).await,
+        begin_alone("OFFLINE_LOCAL_ACK"),
+        "fixture: the BEGIN alone, issued"
+    );
+    assert_eq!(projection(pool).await.0, "CLOSED", "fixture");
+    clean(pool).await;
+}
+
+/// The register came back by itself: the BEGIN `ACK`, an END the tax service took (in
+/// `end_state`), the session `CLOSED`, the register `ONLINE`, the register's `shifts` where they
+/// were; nobody was called since `mark`. The one completion row, of `event`, says that no shift was
+/// confirmed.
+async fn completed_without_a_shift(
+    g: &Gateway,
+    mark: i64,
+    shifts: &[&str],
+    end_state: &str,
+    event: &str,
+    entry_reason: &str,
+) {
+    let pool = g.app.db();
+    describe(g, "after ten minutes").await;
+    assert_eq!(node_mode(pool).await, "ONLINE", "the register is back");
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    assert_eq!(of_the_session(pool).await, begin_alone("ACK"));
+    let ends = ends(pool).await;
+    assert_eq!(ends.len(), 1, "one END: {ends:?}");
+    assert_eq!(ends[0].0, end_state);
+    assert_eq!(ends[0].2.as_ref(), g.tax.accepted().last(), "taken");
+    assert_eq!(projection(pool).await.0, "CLOSED");
+    let rows: Vec<String> = shift_rows(pool).await.into_iter().map(|s| s.1).collect();
+    assert_eq!(rows, shifts, "no shift moved, none made");
+
+    let mut completions = Vec::new();
+    for name in [
+        "OFFLINE_DRAIN_COMPLETED",
+        "OFFLINE_DRAIN_RECOVERED_FINALIZE",
+        "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED",
+    ] {
+        for (_, row) in audit_rows(pool, name).await {
+            completions.push((name, row));
+        }
+    }
+    assert_eq!(completions.len(), 1, "one completion: {completions:?}");
+    assert_eq!(completions[0].0, event);
+    assert_eq!(completions[0].1["entry_reason"], entry_reason);
+    assert_eq!(completions[0].1["shift_to_confirm"], "none");
+
+    let critical: Vec<String> = audit_since(pool, mark)
+        .await
+        .into_iter()
+        .filter(|(_, severity)| severity == "CRITICAL")
+        .map(|(event, _)| event)
+        .collect();
+    assert!(critical.is_empty(), "nobody is called: {critical:?}");
+    clean(pool).await;
+}
+
+/// …and it works: the next shift is opened online, sells and is closed.
+async fn the_next_shift_works(g: &Gateway) {
+    let pool = g.app.db();
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, "OPENED");
+    issue_online(g, CASHIER_A, "SELL", "online-after", CASH_SALE).await;
+    issue_online(g, CASHIER_A, "Z_REPORT", "online-z", NO_GOODS).await;
+    assert_eq!(projection(pool).await.0, "CLOSED");
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
+/// R12. Between two shifts, offline, a shift opening refused after the session's BEGIN was issued
+/// for it. The link back, the BEGIN and the END are taken and there is no shift to confirm: the
+/// register comes back by itself. Before the fix the finalize took the closed shift for an error
+/// on every tick: `GOING_ONLINE` for good, every sale refused.
+#[tokio::test]
+async fn r12_an_opening_refused_after_the_begin_the_register_comes_back() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        a_begin_alone(&g, true).await;
+        let mark = audit_mark(g.app.db()).await;
+        link_back(&g).await;
+        ten_minutes(&g, probe_first).await;
+        completed_without_a_shift(
+            &g,
+            mark,
+            &["CLOSED"],
+            "ACK",
+            "OFFLINE_DRAIN_COMPLETED",
+            "normal_eligible",
+        )
+        .await;
+        the_next_shift_works(&g).await;
+    }
+}
+
+/// R13. The same session, and the END's answer is lost: the END held, then found at the tax
+/// service (`SENT`, not confirmed yet). The next tick has no backlog and an END the tax service
+/// took: the session is completed over it, no shift confirmed. The same on a register that has no
+/// shift yet, whose END is bound to none.
+#[tokio::test]
+async fn r13_the_same_session_whose_end_lost_its_answer_comes_back() {
+    for earlier_shift in [true, false] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        a_begin_alone(&g, earlier_shift).await;
+        let mark = audit_mark(pool).await;
+        link_back(&g).await;
+        g.tax.lose_answer_in(1); // the BEGIN, the END ← taken, its answer lost
+        stop(&g).await;
+        assert_eq!(ends(pool).await[0].0, "SENDING", "fixture: the END held");
+        HeldProbeLoopForTesting::default()
+            .tick(&g.app, &g.registry, &[FN.to_string()])
+            .await;
+        assert_eq!(ends(pool).await[0].0, "SENT", "fixture: found there");
+        ten_minutes(&g, false).await;
+        let shifts: &[&str] = if earlier_shift { &["CLOSED"] } else { &[] };
+        completed_without_a_shift(
+            &g,
+            mark,
+            shifts,
+            "SENT",
+            "OFFLINE_DRAIN_RECOVERED_FINALIZE",
+            "crash_recovery",
+        )
+        .await;
+    }
+}
+
+/// The write path as the service's binding runs it, in the caller's own task: dropped with it.
+struct InThisTask<'g>(&'g Gateway);
+#[async_trait::async_trait]
+impl prro::runtime::ingress::seam::WritePathEntry for InThisTask<'_> {
+    async fn fiscalize(
+        &self,
+        row: &prro::db::repositories::ingress_inbox::InboxRow,
+    ) -> Result<
+        prro::runtime::ingress::seam::FiscalOutcome,
+        prro::runtime::ingress::seam::FiscalError,
+    > {
+        use prro::services::time_budget::{SystemClock, TimeBudgetGate};
+        let app = &self.0.app;
+        let binding = self.0.registry.get(FN).expect("the register's binding");
+        let sign_ctx = binding
+            .signer_for(row.signed_by_cashier_id.as_deref())
+            .expect("the cashier's key");
+        let gate = app.acquire_fn_gate(FN).await;
+        let toggles = app.config().offline.enforcement_toggles();
+        prro::services::write_path::inline::run(
+            app.db(),
+            app.db_secure(),
+            binding.dps.as_ref(),
+            sign_ctx,
+            &fn_sign(),
+            &gate,
+            row,
+            TimeBudgetGate::new(&SystemClock, toggles).with_register_keys(binding),
+        )
+        .await
+    }
+}
+
+/// R14. The process dies between the BEGIN and the opening it was issued for: the request is
+/// advanced one step at a time and dropped the moment the BEGIN is issued, nothing of the opening
+/// made. The service starts again, the link comes back — and so does the register.
+#[tokio::test]
+async fn r14_the_process_dead_between_the_begin_and_the_opening_the_register_comes_back() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    {
+        let wp = InThisTask(&g);
+        let mut asking = Box::pin(ask_to_open(&g, &wp, Some(CASHIER_A), "killed-open"));
+        while of_the_session(pool).await != begin_alone("OFFLINE_LOCAL_ACK") {
+            let step = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(asking.as_mut(), cx))
+            })
+            .await;
+            assert!(step.is_pending(), "fixture: died too late, {step:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+    let g = g.restart().await;
+    let pool = g.app.db();
+    describe(&g, "after the restart").await;
+    assert_eq!(
+        of_the_session(pool).await,
+        begin_alone("OFFLINE_LOCAL_ACK"),
+        "fixture: the BEGIN alone"
+    );
+    assert_eq!(projection(pool).await.0, "CLOSED", "fixture");
+    assert_eq!(shift_rows(pool).await.len(), 1, "fixture: no second shift");
+    clean(pool).await;
+    let mark = audit_mark(pool).await;
+    link_back(&g).await;
+    ten_minutes(&g, false).await;
+    completed_without_a_shift(
+        &g,
+        mark,
+        &["CLOSED"],
+        "ACK",
+        "OFFLINE_DRAIN_COMPLETED",
+        "normal_eligible",
+    )
+    .await;
+    the_next_shift_works(&g).await;
+}
+
+/// The shift the BEGIN and the END of the register's one offline session are bound to: none.
+async fn boundary_bound_to_no_shift(pool: &SqlitePool) {
+    let bound: Vec<(String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT doc_type, shift_id FROM fiscal_documents \
+         WHERE doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END') ORDER BY lnd",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bound,
+        vec![
+            ("OFFLINE_SESSION_BEGIN".into(), None),
+            ("OFFLINE_SESSION_END".into(), None)
+        ]
+    );
+}
+
+/// R15. The same session on a register with no shift at all (a new one). The tax service knows the
+/// session by its BEGIN, so it gets the END, bound to no shift as the BEGIN is; the register comes
+/// back and opens its first shift. Before the fix no END was made: the offline session stayed open
+/// at the tax service, the register `GOING_ONLINE` for good.
+#[tokio::test]
+async fn r15_the_same_session_on_a_register_without_a_shift() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        a_begin_alone(&g, false).await;
+        assert_eq!(projection(pool).await.1, None, "fixture: no shift");
+        let mark = audit_mark(pool).await;
+        link_back(&g).await;
+        ten_minutes(&g, probe_first).await;
+        completed_without_a_shift(
+            &g,
+            mark,
+            &[],
+            "ACK",
+            "OFFLINE_DRAIN_COMPLETED",
+            "normal_eligible",
+        )
+        .await;
+        boundary_bound_to_no_shift(pool).await;
+        assert!(!g.tax.holds_an_offline_session());
+        the_next_shift_works(&g).await;
+    }
+}
+
+/// R16. The same on a register that has worked: the tax service refused the next shift's online
+/// opening, so the register was left with no current shift; then the link was lost, and the
+/// opening asked for offline refused after the BEGIN.
+#[tokio::test]
+async fn r16_the_same_session_after_a_refused_online_opening() {
+    for probe_first in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.check_the_chain();
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+        issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+        g.tax.reject_send_with(0, -5);
+        let refused = drive(&g, CASHIER_A, "SHIFT_OPEN", "refused-open", NO_GOODS).await;
+        assert_ne!(refused.status, 200, "fixture: {refused:?}");
+        assert_eq!(doc_state(pool, "refused-open").await, "REJECTED");
+        assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+        assert_eq!(projection(pool).await, ("CLOSED".into(), None), "fixture");
+
+        go_offline(&g, 10).await;
+        assert_ne!(ask_to_open(&g, &*g.wp, None, "open-no-cashier").await, 200);
+        assert_eq!(
+            of_the_session(pool).await,
+            begin_alone("OFFLINE_LOCAL_ACK"),
+            "fixture: the BEGIN alone, issued"
+        );
+        assert_eq!(projection(pool).await, ("CLOSED".into(), None), "fixture");
+        clean(pool).await;
+
+        let mark = audit_mark(pool).await;
+        link_back(&g).await;
+        ten_minutes(&g, probe_first).await;
+        completed_without_a_shift(
+            &g,
+            mark,
+            &["CLOSED", "ERROR"],
+            "ACK",
+            "OFFLINE_DRAIN_COMPLETED",
+            "normal_eligible",
+        )
+        .await;
+        boundary_bound_to_no_shift(pool).await;
+        the_next_shift_works(&g).await;
+    }
+}
+
+/// R17. A register without a current shift gets an END in that one case only (CRAFTED on R15's
+/// session, one tick). No BEGIN is found by the session's identity (the shape of a ledger from
+/// before boundary documents, and of the drain's old fixtures): no END, and the finalize refuses
+/// to put the register `ONLINE` without one. The projection names an open shift, but not which:
+/// no END, completed as it always was.
+#[tokio::test]
+async fn r17_without_a_shift_no_other_session_gets_an_end() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    a_begin_alone(&g, false).await;
+    link_back(&g).await;
+    let begin: Vec<u8> = sqlx::query_scalar(
+        "SELECT request_id FROM fiscal_documents WHERE offline_session_id IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for table in ["ingress_inbox", "fiscal_documents"] {
+        let sql = format!("UPDATE {table} SET request_id = ? WHERE request_id = ?");
+        let done = sqlx::query(&sql)
+            .bind(&[0x5Au8; 16][..])
+            .bind(&begin)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "fixture: {table}");
+    }
+    let ran = drain_tick(&g).await;
+    assert_eq!(of_the_session(pool).await, begin_alone("ACK"), "delivered");
+    assert!(ends(pool).await.is_empty(), "no BEGIN: no END");
+    let refused = ran.expect_err("the finalize refuses");
+    assert!(
+        refused.contains("unexpected shift_state CLOSED"),
+        "{refused}"
+    );
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(session_states(pool).await, vec!["DRAINING"]);
+
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    a_begin_alone(&g, false).await;
+    link_back(&g).await;
+    sqlx::query("UPDATE node_state SET shift_state = 'OPENED'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let ran = drain_tick(&g).await.expect("the drain tick");
+    assert_eq!(of_the_session(pool).await, begin_alone("ACK"), "delivered");
+    assert!(ends(pool).await.is_empty(), "no such state: no END");
+    assert!(ran.finalized());
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
 }
 
 /// Whether the document of request `idem` is bound to an offline session.

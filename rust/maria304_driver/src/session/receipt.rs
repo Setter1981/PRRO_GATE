@@ -1463,10 +1463,10 @@ fn parse_line(body: &Body<'_>) -> Result<Line, ReceiptParseError> {
     };
     let adjustment = line_adjustment(body, layout)?;
     let name = join_name(&head, &body.tail(layout.fixed));
-    // LAYOUT-OPEN: the documented prefix is exactly ten digits and `#`
-    // (the crate's existing splitter, reused).  Whether the device also
-    // strips a shorter code (4, 6 or 8 digits) is not known; such a name
-    // is kept whole, with no UKTZED.
+    // LAYOUT-OPEN: the documented prefix is exactly ten digits and `#`; the
+    // cash-register program also sends four (a real recording, 2026-12), so
+    // 4, 6, 8 and 10 digits are a code (the crate's splitter).  Whether the
+    // device itself strips a shorter code from the printed name is not known.
     let split = split_uktzed_prefix(&name);
     let uktzed = split.uktzed.map(str::to_string);
     let goods_name = split.name.to_string();

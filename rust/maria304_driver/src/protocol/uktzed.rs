@@ -9,42 +9,44 @@
 //! > "Є можливість задати код УКТЗЕД в команді: для цього назва
 //! > товару повинна починатись з префіксу вигляду 'NNNNNNNNNN#'"
 //!
-//! Our pilot 1C sample uses exactly this format.  Python adapter
-//! (M7) splits on first `#` — this Rust helper exposes the same
-//! semantics for in-Rust consumers (M10 admin / capture dumps) and
-//! gives us a clean unit-testable surface.
+//! Our pilot 1C sample uses exactly this format.  A real recording
+//! (2026-12) also holds the 4-digit heading (`"NNNN#"`), so every
+//! length a tariff code is written in is taken: 4, 6, 8 or 10
+//! digits.  Python adapter (M7) splits on first `#` — this Rust
+//! helper exposes the same semantics for in-Rust consumers (M10
+//! admin / capture dumps) and gives us a clean unit-testable
+//! surface.
+
+/// Lengths of a tariff code, in digits: heading, subheading, and the
+/// two national breakdowns.
+const CODE_LENGTHS: [usize; 4] = [4, 6, 8, 10];
 
 /// Extracted UKTZED + clean item name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UktzedSplit<'a> {
-    /// Tariff code — always exactly 10 ASCII digits if present.
+    /// Tariff code — 4, 6, 8 or 10 ASCII digits if present.
     pub uktzed: Option<&'a str>,
-    /// Item name with the `"NNNNNNNNNN#"` prefix stripped.
+    /// Item name with the `"digits#"` prefix stripped.
     pub name: &'a str,
 }
 
-/// Parse `"NNNNNNNNNN#name"` into `(uktzed, name)`, falling back to
-/// `(None, whole)` for unprefixed inputs.  Cheap — O(20) bytes at
-/// most, zero allocations.
+/// Parse `"digits#name"` (4, 6, 8 or 10 digits) into
+/// `(uktzed, name)`, falling back to `(None, whole)` for unprefixed
+/// inputs and for a prefix of any other length.  Cheap — O(20) bytes
+/// at most, zero allocations.
 #[must_use]
 pub fn split_uktzed_prefix(raw: &str) -> UktzedSplit<'_> {
-    // Fast path: first 11 bytes must be ASCII digits followed by '#'.
-    let bytes = raw.as_bytes();
-    if bytes.len() < 11 || bytes[10] != b'#' {
+    let digits = raw.bytes().take(11).take_while(u8::is_ascii_digit).count();
+    if CODE_LENGTHS.contains(&digits) && raw.as_bytes().get(digits) == Some(&b'#') {
+        // ASCII up to and including the `#`: both cuts are char boundaries.
         return UktzedSplit {
-            uktzed: None,
-            name: raw,
-        };
-    }
-    if !bytes[..10].iter().all(u8::is_ascii_digit) {
-        return UktzedSplit {
-            uktzed: None,
-            name: raw,
+            uktzed: Some(&raw[..digits]),
+            name: &raw[digits + 1..],
         };
     }
     UktzedSplit {
-        uktzed: Some(&raw[..10]),
-        name: &raw[11..],
+        uktzed: None,
+        name: raw,
     }
 }
 
@@ -67,8 +69,27 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_of_4_6_8_or_10_digits_is_a_code_and_no_other_length_is() {
+        for length in 1..=14 {
+            let code = &"12345678901234"[..length];
+            let raw = format!("{code}#Вино");
+            let s = split_uktzed_prefix(&raw);
+            if [4, 6, 8, 10].contains(&length) {
+                assert_eq!((s.uktzed, s.name), (Some(code), "Вино"), "{raw:?}");
+            } else {
+                assert_eq!((s.uktzed, s.name), (None, raw.as_str()), "{raw:?}");
+            }
+        }
+        // Digits not closed by the `#` are a name, whatever their number.
+        for raw in ["2204 Вино", "2204", "22a4#Вино", "#Вино", "2204№Вино"] {
+            let s = split_uktzed_prefix(raw);
+            assert_eq!((s.uktzed, s.name), (None, raw), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn nine_digits_plus_hash_is_not_a_match() {
-        // Must be exactly 10 digits.
+        // Must be 4, 6, 8 or 10 digits.
         let s = split_uktzed_prefix("123456789#Name");
         assert_eq!(s.uktzed, None);
         assert_eq!(s.name, "123456789#Name");

@@ -58,13 +58,18 @@ fn accepts_everything(command: &Value) -> Result<Reply, String> {
     } else {
         json!({"ok": true, "document_state": "ACK", "fiscal_id": format!("F-{}", command["command_type"].as_str().unwrap())})
     };
-    Ok(Reply { status: 200, body })
+    Ok(Reply {
+        status: 200,
+        body,
+        retry_after: None,
+    })
 }
 
 fn refusal(status: u16, code: &str) -> Result<Reply, String> {
     Ok(Reply {
         status,
         body: json!({"ok": false, "error_code": code, "error_message": "refused"}),
+        retry_after: None,
     })
 }
 
@@ -353,6 +358,7 @@ fn a_command_still_in_progress_is_asked_again_with_the_same_key_until_it_finishe
             Ok(Reply {
                 status: 202,
                 body: json!({"ok": false, "error_code": "IN_PROGRESS"}),
+                retry_after: None,
             })
         } else {
             accepts_everything(command)
@@ -374,6 +380,7 @@ fn a_command_still_in_progress_is_asked_again_with_the_same_key_until_it_finishe
             Ok(Reply {
                 status: 202,
                 body: json!({"ok": false}),
+                retry_after: None,
             })
         }))
         .expect_err("must stop");
@@ -463,6 +470,7 @@ fn an_empty_drawer_or_a_refused_x_report_sends_no_cash_out_but_still_closes_the_
             Ok(Reply {
                 status: 200,
                 body: json!({"ok": true, "cash_on_hand_kop": 0}),
+                retry_after: None,
             })
         } else {
             accepts_everything(command)
@@ -678,7 +686,8 @@ fn the_http_gateway_posts_json_to_the_webcheck_ingress_and_reads_a_refusal_as_an
         reply,
         Reply {
             status: 200,
-            body: json!({"ok": true, "fiscal_id": "F-1"})
+            body: json!({"ok": true, "fiscal_id": "F-1"}),
+            retry_after: None,
         }
     );
     let request = server.join().unwrap();
@@ -1073,6 +1082,7 @@ fn the_heartbeat_counts_what_the_journal_says_what_was_posted_and_each_error_by_
                 Ok(Reply {
                     status: 202,
                     body: json!({"ok": false}),
+                    retry_after: None,
                 })
             } else {
                 accepts_everything(command)

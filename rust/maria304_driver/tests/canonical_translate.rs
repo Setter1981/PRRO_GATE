@@ -503,10 +503,83 @@ fn a_tax_added_on_top_of_the_price_is_refused() {
     expect(&frames, (4, "FISC", "tax_kind", "TAX_NOT_INCLUDED"));
 }
 
+/// An `NLPR` that orders the line's own two taxes is no refusal, whichever way round (see
+/// `a_line_is_mapped_by_its_letters_in_calculation_order`); one that does not order exactly
+/// them is.
 #[test]
 fn a_calc_order_other_than_the_lines_is_refused() {
-    let frames = inserted(sale_frames(), 3, raw("NLPR", "ГА"));
-    expect(&frames, (3, "NLPR", "tax_order", "CALC_ORDER"));
+    // The line is АГ: a letter it does not carry, first or second, and one of its two twice.
+    for order in ["БА", "АБ", "БВ", "АА", "ГГ"] {
+        let frames = inserted(sale_frames(), 3, raw("NLPR", order));
+        expect(&frames, (3, "NLPR", "tax_order", "CALC_ORDER"));
+    }
+    // A line with one tax, or none, has nothing to order.
+    for letters in ["А0", "0А", "00"] {
+        let frames = vec![
+            raw("PREP", "1"),
+            raw("NLPR", "ГА"),
+            raw("FICD", mode2(&RYE, letters)),
+            raw("COMP", comp(2500, 0, [2500, 0, 0, 0], "")),
+        ];
+        expect(&frames, (1, "NLPR", "tax_order", "CALC_ORDER"));
+    }
+    // A letter outside А…З is refused as such, before the order is looked at.
+    let frames = inserted(sale_frames(), 3, raw("NLPR", "А0"));
+    expect(&frames, (3, "NLPR", "tax_group", "UNKNOWN_TAX_LETTER"));
+}
+
+/// The real device's excise line: letters `АБ`, and before it an `NLPR` `БА` — Б (excise) is
+/// calculated first.
+fn excise_frames(order: Option<&str>) -> Vec<RawFrame> {
+    let mut frames = vec![
+        raw("PREP", "1"),
+        raw("FICD", mode2(&RYE, "АБ")),
+        raw("COMP", comp(2500, 0, [2500, 0, 0, 0], "")),
+    ];
+    if let Some(order) = order {
+        frames.insert(1, raw("NLPR", order));
+    }
+    frames
+}
+
+#[test]
+fn a_line_is_mapped_by_its_letters_in_calculation_order() {
+    let maps = |keys: &[(&str, u8)]| Maps {
+        tax: keys
+            .iter()
+            .map(|(key, group)| ((*key).to_string(), *group))
+            .collect(),
+        ..maps()
+    };
+    let key = key(3);
+    let group = |order: Option<&str>, maps: &Maps| {
+        receipt(&excise_frames(order), None, maps, envelope(&key)).map(|mirrored| {
+            let line = &mirrored.command.payload.goods[0];
+            assert_eq!(line.tax_group_2, 0);
+            line.tax_group_1
+        })
+    };
+    // Both orders mapped: each line takes its own.
+    let both = maps(&[("БА", 4), ("АБ", 5)]);
+    assert_eq!(group(Some("БА"), &both), Ok(4));
+    assert_eq!(group(Some("АБ"), &both), Ok(5));
+    assert_eq!(group(None, &both), Ok(5), "no NLPR: as the line gives them");
+    // One order mapped: the other is not guessed from it, and the refusal names what is missing.
+    for (order, mapped, missing) in [
+        (Some("БА"), "АБ", "БА"),
+        (Some("АБ"), "БА", "АБ"),
+        (None, "БА", "АБ"),
+    ] {
+        let refusal = group(order, &maps(&[(mapped, 4), ("А", 1), ("Б", 2)])).expect_err("refused");
+        assert_eq!(refusal.opcode, "FICD", "{order:?}");
+        assert_eq!(refusal.field, "tax_group", "{order:?}");
+        assert_eq!(refusal.reason.code(), "TAX_LETTERS_NOT_MAPPED");
+        assert_eq!(
+            refusal.reason,
+            RefusalReason::TaxLettersNotMapped(missing.to_string()),
+            "{order:?}"
+        );
+    }
 }
 
 #[test]

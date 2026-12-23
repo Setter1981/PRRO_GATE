@@ -25,7 +25,11 @@
 //!   2. it runs the repository core [`complete_operator_pending`] (document `Sending -> Sent`/`RMR`,
 //!      SFN, origin-split seed, `APPLIED`, pointer clear, verified mode target);
 //!   3. a not-accepted ruling on an OFFLINE document gives back the Z numbers of the Z reports it
-//!      took out of the chain (no gap in the register's Z numbering — migration 057);
+//!      took out of the chain (no gap in the register's Z numbering — migration 057). It is one of
+//!      two: `NotAcceptedOffline` cancels the offline documents behind it,
+//!      `NotAcceptedOfflineDeliverRest` keeps them for the drain ([`DeliverRestRefused`] — where it
+//!      may not), names them in the row, and names a kept Z that still counts the ruled-out
+//!      document;
 //!   4. it appends an audit row with the resolution + result: Critical for a person's ruling,
 //!      Warning for the held resolver's automatic one.
 //!
@@ -49,6 +53,7 @@ use crate::db::repositories::shifts::TransitionOutcome;
 use crate::db::repositories::{audit_log, delivery_reservation, node_state, shifts};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbDocType, DbDocumentId, DbShiftId};
+use crate::services::cash_ledger;
 use crate::services::reconciliation::delivery_resume;
 use crate::services::shift::transition::apply_shift_transition;
 
@@ -116,12 +121,55 @@ pub enum OperatorCompletionError {
          ruled not accepted — send it again (retry-delivery, «Передати ще раз»)"
     )]
     NotAcceptedOverSessionEnd,
+    /// A `NotAcceptedOfflineDeliverRest` ruling on a document whose rest cannot be delivered.
+    /// Refused before anything is written; nothing changed.
+    #[error("{0}")]
+    DeliverRest(#[from] DeliverRestRefused),
     /// The repository core refused (stale authority / hold / offline gap-4b boundary / …).
     #[error(transparent)]
     Completion(#[from] delivery_reservation::CompletionError),
     /// A lower-level SQLite error (incl. a shift transition / mirror structural failure).
     #[error("db: {0}")]
     Db(String),
+}
+
+/// Why the documents behind a held one cannot be delivered without it (operator's decision
+/// 2026-12-22): the ruling "not accepted — deliver the rest" is refused, "cancel the rest"
+/// (`NotAcceptedOffline`) is the one offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeliverRestRefused {
+    /// The held document is the offline session's BEGIN.
+    #[error(
+        "DELIVER_REST_OVER_SESSION_BEGIN: the held document is the BEGIN of the offline session — \
+         without it the tax service does not know the session, and no document of it can be \
+         delivered; rule not-accepted-offline"
+    )]
+    SessionBegin,
+    /// The held document is the opening of a shift opened offline.
+    #[error(
+        "DELIVER_REST_OVER_SHIFT_OPEN: the held document is the opening of a shift opened offline \
+         — without it the tax service does not know the shift, and no document of it can be \
+         delivered; rule not-accepted-offline"
+    )]
+    OfflineShiftOpen,
+    /// The held document was issued online: nothing waits behind it.
+    #[error(
+        "DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT: the held document is not an offline one — nothing \
+         waits to be delivered behind it; rule not-accepted"
+    )]
+    NotAnOfflineDocument,
+}
+
+impl DeliverRestRefused {
+    /// `None` — the rest behind a held document of this type and origin can be delivered.
+    pub fn of(doc_type: DocType, offline: bool) -> Option<Self> {
+        match doc_type {
+            _ if !offline => Some(Self::NotAnOfflineDocument),
+            DocType::OfflineSessionBegin => Some(Self::SessionBegin),
+            DocType::ShiftOpen => Some(Self::OfflineShiftOpen),
+            _ => None,
+        }
+    }
 }
 
 /// Complete a PENDING operator resolution (CS-3 gap 4a, design §3.4). See the module docs.
@@ -166,9 +214,9 @@ pub async fn complete_operator_resolution_as(
     // 1a. Design "a new shift during a long outage", slice 3 (operator's decision 3): no
     //     `NotAcceptedOffline` while the register has a detached shift — its rollback (the whole
     //     session's later documents cancelled, the chain rewound, edge 17 / 18 on the document's
-    //     shift as the current one) is not built across a shift boundary. `Accepted` is not
-    //     restricted.
-    if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+    //     shift as the current one) is not built across a shift boundary; nor is the ruling that
+    //     keeps those documents. `Accepted` is not restricted.
+    if resolution.rules_out_offline() {
         let detached = shifts::detached_for_fn_tx(tx, &fiscal_number)
             .await
             .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
@@ -196,10 +244,8 @@ pub async fn complete_operator_resolution_as(
     //     `OPERATOR_DELIVERY_RETRY` row cannot: it is written only with the result, and a process
     //     that died between the send and that row leaves none. A hold with a single (first)
     //     attempt is ruled at once. `Accepted` is not restricted.
-    let not_accepted = matches!(
-        resolution,
-        OperatorResolution::NotAccepted | OperatorResolution::NotAcceptedOffline
-    );
+    let not_accepted =
+        matches!(resolution, OperatorResolution::NotAccepted) || resolution.rules_out_offline();
     if not_accepted {
         let newest = crate::db::repositories::transport_trace::newest_send_tx(tx, doc_id)
             .await
@@ -235,6 +281,17 @@ pub async fn complete_operator_resolution_as(
     let doc_type = doc_type.0;
     let online = offline_fiscal_no.is_none();
 
+    // 2a. «Deliver the rest» only where the rest can be delivered without the held document.
+    let deliver_rest = matches!(
+        resolution,
+        OperatorResolution::NotAcceptedOfflineDeliverRest
+    );
+    if deliver_rest {
+        if let Some(refusal) = DeliverRestRefused::of(doc_type, !online) {
+            return Err(refusal.into());
+        }
+    }
+
     // 3. Shift-state projection (design §3.4): for a shift-family document, apply the shift edge
     //    FIRST in the same tx. The operator-only rollback edges 16/17/18 are reachable ONLY here
     //    (pinned by the sole-caller test). ONLINE not-accepted rolls Opening->Closed / Closing->
@@ -248,7 +305,7 @@ pub async fn complete_operator_resolution_as(
     let mut shift_before_stop = None;
     if let Some((from, to)) = shift_projection(doc_type, &resolution, online)? {
         let shift_id = shift_id.ok_or(OperatorCompletionError::ShiftMissing)?.0;
-        if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+        if resolution.rules_out_offline() {
             shift_before_stop =
                 delivery_resume::return_held_documents_shift(tx, &fiscal_number, shift_id, from)
                     .await
@@ -267,7 +324,7 @@ pub async fn complete_operator_resolution_as(
 
     // 4a. The Z numbers of the Z reports this ruling took out of the chain — the held document's
     //     own and every cancelled one's — go back to the counter.
-    let z_numbers_given_back = if matches!(resolution, OperatorResolution::NotAcceptedOffline) {
+    let z_numbers_given_back = if resolution.rules_out_offline() {
         let mut ruled_out: Vec<DocumentId> =
             result.cancelled_cohort.iter().map(|(id, _)| *id).collect();
         ruled_out.push(doc_id);
@@ -299,9 +356,16 @@ pub async fn complete_operator_resolution_as(
         Some(None) => "\"genesis\"".to_string(),
         Some(Some(h)) => format!("\"{}\"", hex_lower(h)),
     };
+    let kept_tail_fields = if deliver_rest {
+        kept_tail_fields(tx, doc_id, doc_type, shift_id, &result.kept_tail)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+    } else {
+        String::new()
+    };
     let payload = format!(
         "{{\"resolution\":\"{}\",\"applied\":{},\"seed_advanced\":{},\"mode_target\":\"{:?}\",\
-         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}{}}}",
+         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}{}{}}}",
         resolution_tag(&resolution),
         result.applied,
         result.seed_advanced,
@@ -331,6 +395,7 @@ pub async fn complete_operator_resolution_as(
                 serde_json::Value::Array(named)
             )
         },
+        kept_tail_fields,
     );
     audit_log::append_tx(
         tx,
@@ -345,6 +410,59 @@ pub async fn complete_operator_resolution_as(
     .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
 
     Ok(result)
+}
+
+/// The fields only a `NotAcceptedOfflineDeliverRest` ruling's row carries: `kept_tail` — every
+/// document left to be delivered; `z_carries_ruled_out` — every Z among them that closes the
+/// ruled-out document's shift. Such a Z is delivered as it was printed: its sums still count the
+/// ruled-out document (operator's decision 2026-12-22), so the difference is NAMED here, never
+/// recomputed. `ruled_out_total_kop` is what the document added to that Z
+/// (`cash_ledger::z_contribution_kop`; `null` — a document a Z sums nothing of).
+async fn kept_tail_fields(
+    tx: &mut WriteTxConn<'_>,
+    ruled_out: DocumentId,
+    ruled_out_type: DocType,
+    ruled_out_shift: Option<DbShiftId>,
+    kept_tail: &[(DocumentId, i64)],
+) -> sqlx::Result<String> {
+    let (ruled_out_lnd, payload_json): (i64, String) =
+        sqlx::query_as("SELECT lnd, payload_json FROM fiscal_documents WHERE document_id = ?")
+            .bind(DbDocumentId(ruled_out))
+            .fetch_one(&mut **tx)
+            .await?;
+    let mut kept = Vec::with_capacity(kept_tail.len());
+    let mut z_carries = Vec::new();
+    for (id, lnd) in kept_tail {
+        let (doc_type, shift_id, z_report_number): (DbDocType, Option<DbShiftId>, Option<i64>) =
+            sqlx::query_as(
+                "SELECT doc_type, shift_id, z_report_number FROM fiscal_documents \
+                 WHERE document_id = ?",
+            )
+            .bind(DbDocumentId(*id))
+            .fetch_one(&mut **tx)
+            .await?;
+        let doc = hex_lower(id.as_bytes());
+        kept.push(serde_json::json!({
+            "doc": doc,
+            "lnd": lnd,
+            "doc_type": doc_type.0.as_str(),
+        }));
+        if doc_type.0 == DocType::ZReport && shift_id.is_some() && shift_id == ruled_out_shift {
+            z_carries.push(serde_json::json!({
+                "z_document_id": doc,
+                "z_report_number": z_report_number,
+                "ruled_out_document_id": hex_lower(ruled_out.as_bytes()),
+                "ruled_out_lnd": ruled_out_lnd,
+                "ruled_out_doc_type": ruled_out_type.as_str(),
+                "ruled_out_total_kop": cash_ledger::z_contribution_kop(ruled_out_type, &payload_json),
+            }));
+        }
+    }
+    Ok(format!(
+        ",\"kept_tail\":{},\"z_carries_ruled_out\":{}",
+        serde_json::Value::Array(kept),
+        serde_json::Value::Array(z_carries),
+    ))
 }
 
 /// Give the Z numbers of the `ruled_out` documents back to the register's counter, so that the next
@@ -419,7 +537,9 @@ fn shift_projection(
         (ShiftClose | ZReport, true, R::NotAccepted) => (Closing, Opened),
         // ── offline shift-family NOT-accepted rollback (gap 4b) ──
         (ShiftOpen, false, R::NotAcceptedOffline) => (OpenedLocalPendingDrain, Closed),
-        (ShiftClose | ZReport, false, R::NotAcceptedOffline) => {
+        // («Deliver the rest» of a held Z is the same edge: nothing of its shift is behind it. Of a
+        // held SHIFT_OPEN it was refused before — `DeliverRestRefused`.)
+        (ShiftClose | ZReport, false, R::NotAcceptedOffline | R::NotAcceptedOfflineDeliverRest) => {
             (ClosingLocalPendingDrain, OpenedLocalPendingDrain)
         }
         // offline shift-family Accepted: NO operator shift edge (drain finalize owns edge 5/13).
@@ -440,6 +560,7 @@ fn resolution_tag(r: &OperatorResolution) -> &'static str {
         OperatorResolution::Accepted { .. } => "Accepted",
         OperatorResolution::NotAccepted => "NotAccepted",
         OperatorResolution::NotAcceptedOffline => "NotAcceptedOffline",
+        OperatorResolution::NotAcceptedOfflineDeliverRest => "NotAcceptedOfflineDeliverRest",
         OperatorResolution::MacReseed { .. } => "MacReseed",
     }
 }

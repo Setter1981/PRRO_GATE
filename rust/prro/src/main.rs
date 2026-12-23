@@ -336,7 +336,9 @@ enum AdminCmd {
         /// Reservation id — 32 hex characters (16 bytes), from the forensic audit / logs.
         #[arg(long)]
         reservation_id: String,
-        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` | `mac-reseed`.
+        /// One of: `accepted` | `not-accepted` | `not-accepted-offline` (the offline documents
+        /// behind it are cancelled) | `not-accepted-offline-deliver-rest` (they are delivered) |
+        /// `mac-reseed`.
         #[arg(long)]
         resolution: String,
         /// The DPS-observed fiscal number — REQUIRED when `--resolution accepted`.

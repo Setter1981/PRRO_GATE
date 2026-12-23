@@ -429,6 +429,23 @@ fn resale_details(payload: &str) -> Option<String> {
     Some(lines.join("; "))
 }
 
+/// Why the undelivered offline documents could not be signed again, by the `code` of the
+/// `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row, and what a person can do about it.
+pub fn rechain_refusal(code: &str) -> String {
+    match code {
+        "SIGNER_UNAVAILABLE" => "ключ касира, який їх підписав, не завантажено. Завантажте ключ — \
+                                 служба спробує ще раз сама."
+            .to_string(),
+        "INPUTS_DIFFER" => "дані каси змінено після того, як їх видано. Поверніть податковий \
+                            номер, під яким каса їх видала, — служба спробує ще раз сама."
+            .to_string(),
+        "CONCURRENT_CHANGE" | "SIGNING_FAILED" => {
+            "підписати не вдалося; служба спробує ще раз сама.".to_string()
+        }
+        other => format!("{other}. Зверніться до підтримки: документи збережено, їх не скасовано."),
+    }
+}
+
 /// The action that takes a register back after the tip guard's block (rehearsal 2, F7).
 pub const READOPT_ACTION: &str = "Прийняти касу заново";
 
@@ -496,6 +513,20 @@ mod tests {
         ] {
             assert!(attention(a).is_some(), "{a}");
         }
+    }
+
+    /// Why the kept receipts wait: the reason a person can remove names what to do, one that passes
+    /// by itself says so, any other carries its code and sends to support.
+    #[test]
+    fn a_refused_rechain_says_what_to_do() {
+        assert!(rechain_refusal("SIGNER_UNAVAILABLE").contains("Завантажте ключ"));
+        assert!(rechain_refusal("INPUTS_DIFFER").contains("податковий номер"));
+        for retried in ["CONCURRENT_CHANGE", "SIGNING_FAILED"] {
+            let said = rechain_refusal(retried);
+            assert!(said.contains("спробує ще раз сама") && !said.contains("підтримки"));
+        }
+        let said = rechain_refusal("BYTES_HAVE_LEFT");
+        assert!(said.starts_with("BYTES_HAVE_LEFT") && said.contains("підтримки"));
     }
 
     /// F7 — the confirmation `kvt2_confirm` writes reads «…офлайн-документ» only for a document

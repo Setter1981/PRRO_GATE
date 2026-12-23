@@ -1719,6 +1719,123 @@ where
         .any(|(state, ofn, sfn)| is_issued(state, *ofn, sfn.as_deref())))
 }
 
+/// A document a "not accepted" ruling took out of the chain (`chain_superseded_at`), as an element
+/// other documents may have been signed onto. See [`last_taken_before`].
+#[derive(Debug, Clone)]
+pub struct SupersededDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub own_hash: Vec<u8>,
+    pub previous_hash: Option<Vec<u8>>,
+}
+
+/// The answer of [`last_taken_before`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastTaken {
+    /// The hash the tax service last took before the document (`None` — genesis).
+    pub hash: Option<Vec<u8>>,
+    /// The superseded documents passed over on the way back, `(document_id, lnd)`, the nearest one
+    /// first. Empty — the document chains from something the tax service has: `hash` is its own
+    /// `previous_hash`.
+    pub passed: Vec<(DocumentId, i64)>,
+}
+
+/// SQL over a `fiscal_documents` row: the tax service does not hold this document. A "not accepted"
+/// ruling said so (whichever of the two), and the tax service has not contradicted it since — no
+/// `chain_seed_transitions` witness written after the document names the document's OWN hash as the
+/// chain tip. Such a witness is a `MAC_RESEED` onto the hash a `-12` named, or an `ADOPTED` latest
+/// document: what the tax service says beats what a person ruled. The code requests' witnesses carry
+/// a request's hash, never a document's, so they cannot match; the rewind of the ruling itself
+/// writes no witness. "After" is the ordinal (`lnd_at_write`), not the clock, as everywhere in that
+/// table.
+const NOT_HELD_BY_THE_TAX_SERVICE: &str = "(chain_superseded_at IS NOT NULL AND NOT EXISTS ( \
+     SELECT 1 FROM chain_seed_transitions w \
+      WHERE w.fiscal_number = fiscal_documents.fiscal_number \
+        AND w.new_seed = fiscal_documents.unsigned_xml_sha256 \
+        AND w.lnd_at_write > fiscal_documents.lnd))";
+
+/// The register's superseded documents ([`NOT_HELD_BY_THE_TAX_SERVICE`]).
+pub async fn superseded_documents<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<SupersededDocument>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    type Link = (DbDocumentId, i64, Vec<u8>, Option<Vec<u8>>);
+    let rows: Vec<Link> = sqlx::query_as(&format!(
+        "SELECT document_id, lnd, unsigned_xml_sha256, previous_hash FROM fiscal_documents \
+          WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL \
+            AND {NOT_HELD_BY_THE_TAX_SERVICE}"
+    ))
+    .bind(fiscal_number)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, lnd, own_hash, previous_hash)| SupersededDocument {
+                document_id: document_id.0,
+                lnd,
+                own_hash,
+                previous_hash,
+            },
+        )
+        .collect())
+}
+
+/// **The hash the tax service last took before a document**: the document's `previous_hash`, passed
+/// back through superseded documents to the first one's `previous_hash` — the tax service does not hold
+/// a superseded document, so its own hash is not the answer; one whose hash the tax service later named
+/// as its tip it does hold, and the walk ends there ([`NOT_HELD_BY_THE_TAX_SERVICE`]).
+///
+/// A `NotAcceptedOfflineDeliverRest` ruling keeps the offline documents behind the held one, and
+/// until the drain re-chains them the first of them carries the held document's OWN hash as its
+/// `previous_hash` — a hash the tax service never took. On every other ledger nothing alive chains
+/// from a superseded document (the `NotAcceptedOffline` ruling cancels what did and rewinds the
+/// seed), so this is the document's own `previous_hash`.
+///
+/// The one place that asks it: [`delivered_chain_tip_unsigned_xml_sha256`], the drain's look before
+/// its first send (`backlog_drain::look_before_the_first_send`) and the rewind of a "not accepted"
+/// ruling (`delivery_reservation::complete_operator_pending`). The two readers that follow a rewind
+/// — [`active_chain_tip_unsigned_xml_sha256`] and `invariant_scan` — take the same walk over rows
+/// they hold ([`pass_back_over_superseded`]).
+pub async fn last_taken_before<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+    previous_hash: Option<Vec<u8>>,
+) -> sqlx::Result<LastTaken>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let superseded = superseded_documents(executor, fiscal_number).await?;
+    Ok(pass_back_over_superseded(previous_hash, &superseded))
+}
+
+/// [`last_taken_before`] over rows already read.
+///
+/// Bounded: a chain passes each superseded document once, so more steps than there are of them is a
+/// ledger whose links go round. Then the answer is what it was before this walk existed — the
+/// document's own `previous_hash`, nothing passed.
+pub fn pass_back_over_superseded(
+    previous_hash: Option<Vec<u8>>,
+    superseded: &[SupersededDocument],
+) -> LastTaken {
+    let mut passed = Vec::new();
+    let mut at = previous_hash.clone();
+    while let Some(d) = superseded.iter().find(|d| at.as_ref() == Some(&d.own_hash)) {
+        if passed.len() == superseded.len() {
+            return LastTaken {
+                hash: previous_hash,
+                passed: Vec::new(),
+            };
+        }
+        passed.push((d.document_id, d.lnd));
+        at = d.previous_hash.clone();
+    }
+    LastTaken { hash: at, passed }
+}
+
 /// **Active MAC-chain tip** — the seed the live chain currently rests at, which is NOT always the
 /// last issued document's hash (bd PRRO_GATE-2nk). This is the projection **recovery + the MacReseed
 /// guard-B** must use; [`last_issued_unsigned_xml_sha256`] keeps its honest "last issued doc"
@@ -1735,7 +1852,8 @@ where
 /// Walk newest-first (`lnd DESC`), skipping dead cohort docs (`CANCELLED`/`ABORTED` — their
 /// back-pointers are voided-sub-chain artifacts):
 ///   - first `chain_superseded_at` doc → its `previous_hash` (the exact rewind target, incl. genesis
-///     `NULL` and non-doc seeds);
+///     `NULL` and non-doc seeds), passed back through the superseded documents it itself chained from
+///     ([`pass_back_over_superseded`], the ruling's own rewind);
 ///   - else first `is_issued` doc → its `unsigned_xml_sha256` (a normal issuance AFTER any rewind
 ///     overrides the older marker, since it re-advanced the seed);
 ///   - else genesis (`None`).
@@ -1772,6 +1890,9 @@ where
         server_fiscal_no: Option<String>,
         chain_superseded_at: Option<String>,
         new_seed: Option<Vec<u8>>,
+        document_id: Option<DbDocumentId>,
+        /// [`NOT_HELD_BY_THE_TAX_SERVICE`].
+        not_held: Option<bool>,
     }
     // ordering-justified: the newest witness is the highest ordinal and, within one ordinal,
     // the row WRITTEN LAST - `rowid`, which only grows in this append-only table (no UPDATE, no
@@ -1782,23 +1903,25 @@ where
     // Doc rows carry (src='DOC', ord=lnd, the raw columns the walk needs).  The witness row carries
     // (src='WIT', ord=lnd_at_write, new_seed).  A `sort` key ('DOC'/'WIT') is only cosmetic — the
     // Rust fold picks the doc-tip and the single witness independently.
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT 'DOC' AS src, lnd AS ord, state, previous_hash, unsigned_xml_sha256, \
-                offline_fiscal_no, server_fiscal_no, chain_superseded_at, NULL AS new_seed \
+                offline_fiscal_no, server_fiscal_no, chain_superseded_at, NULL AS new_seed, \
+                document_id, {NOT_HELD_BY_THE_TAX_SERVICE} AS not_held \
            FROM fiscal_documents \
           WHERE fiscal_number = ?1 AND unsigned_xml_sha256 IS NOT NULL \
          UNION ALL \
          SELECT src, ord, state, previous_hash, unsigned_xml_sha256, offline_fiscal_no, \
-                server_fiscal_no, chain_superseded_at, new_seed FROM ( \
+                server_fiscal_no, chain_superseded_at, new_seed, document_id, not_held FROM ( \
              SELECT 'WIT' AS src, lnd_at_write AS ord, NULL AS state, NULL AS previous_hash, \
                     NULL AS unsigned_xml_sha256, NULL AS offline_fiscal_no, \
-                    NULL AS server_fiscal_no, NULL AS chain_superseded_at, new_seed \
+                    NULL AS server_fiscal_no, NULL AS chain_superseded_at, new_seed, \
+                    NULL AS document_id, NULL AS not_held \
                FROM chain_seed_transitions \
               WHERE fiscal_number = ?1 \
               ORDER BY lnd_at_write DESC, rowid DESC \
               LIMIT 1) \
-         ORDER BY ord DESC",
-    )
+         ORDER BY ord DESC"
+    ))
     .bind(fiscal_number)
     .fetch_all(executor)
     .await?;
@@ -1807,6 +1930,18 @@ where
     // rewind marker, else lnd of the first issued doc).  Walk newest-first over the DOC rows only.
     let mut doc_tip: Option<(Option<Vec<u8>>, i64)> = None;
     let mut witness: Option<(Vec<u8>, i64)> = None;
+    let superseded: Vec<SupersededDocument> = rows
+        .iter()
+        .filter(|r| r.not_held == Some(true))
+        .filter_map(|r| {
+            Some(SupersededDocument {
+                document_id: r.document_id?.0,
+                lnd: r.ord,
+                own_hash: r.unsigned_xml_sha256.clone()?,
+                previous_hash: r.previous_hash.clone(),
+            })
+        })
+        .collect();
     for r in rows {
         if r.src == "WIT" {
             // Only ever one witness row (LIMIT 1 in the sub-select).  Newest T=112 seed.
@@ -1823,8 +1958,10 @@ where
             continue; // dead cohort — not a chain link
         }
         if r.chain_superseded_at.is_some() {
-            // The last seed-changing event was this rewind → its previous_hash IS the durable tip.
-            doc_tip = Some((r.previous_hash, r.ord));
+            // The last seed-changing event was this rewind → its previous_hash IS the durable tip
+            // (what the tax service last took before it, as the ruling itself rewound the seed).
+            let taken = pass_back_over_superseded(r.previous_hash, &superseded);
+            doc_tip = Some((taken.hash, r.ord));
             continue;
         }
         if is_issued(&state, r.offline_fiscal_no, r.server_fiscal_no.as_deref()) {
@@ -1869,10 +2006,12 @@ where
 ///   `server_fiscal_no`); "in the active chain" is exactly what [`active_chain_tip_unsigned_xml_sha256`]
 ///   walks: `unsigned_xml_sha256` present, not a dead cohort doc (`CANCELLED` / `ABORTED`), not
 ///   rewound away (`chain_superseded_at`), and [`is_issued`] (it moved the seed).
-/// - Tail present → the immutable `previous_hash` of its OLDEST document: the element the tail
-///   chains from, i.e. the last thing the tax service took (a document of ours, or a T=112 code
-///   request — a non-document seed).  The backlog drain delivers the tail oldest first, so the
-///   tax service holds everything below it and nothing of it.
+/// - Tail present → what the tax service last took before its OLDEST document ([`last_taken_before`]):
+///   that document's `previous_hash`, the element the tail chains from (a document of ours, or a
+///   T=112 code request — a non-document seed); between a "not accepted — deliver the rest" ruling
+///   and the re-chain that follows it, the element the ruled-out document chained from.  The backlog
+///   drain delivers the tail oldest first, so the tax service holds everything below it and nothing
+///   of it.
 /// - No tail → the active chain tip ([`active_chain_tip_unsigned_xml_sha256`], unchanged).
 ///
 /// The tail starts above the newest chain element the tax service has ACCEPTED — a submitted
@@ -1898,7 +2037,7 @@ where
 /// document a second time.  The legitimate lost-answer case holds the document and puts the node
 /// in `STOP_MODE`, where the tip guard does not run.
 ///
-/// Pool-bound reads, no transaction (three reads when there is no tail).
+/// Pool-bound reads, no transaction (three reads, with a tail or without).
 pub async fn delivered_chain_tip_unsigned_xml_sha256(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1945,7 +2084,9 @@ pub async fn delivered_chain_tip_unsigned_xml_sha256(
             && is_issued(&r.state, r.offline_fiscal_no, r.server_fiscal_no.as_deref())
     });
     match oldest_undelivered {
-        Some(r) => Ok(r.previous_hash),
+        Some(r) => Ok(last_taken_before(pool, fiscal_number, r.previous_hash)
+            .await?
+            .hash),
         None => active_chain_tip_unsigned_xml_sha256(pool, fiscal_number).await,
     }
 }

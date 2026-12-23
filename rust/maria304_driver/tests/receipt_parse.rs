@@ -1024,6 +1024,32 @@ fn uktzed_prefix_is_exactly_ten_digits_and_a_hash_at_the_start() {
 }
 
 #[test]
+fn a_shorter_uktzed_prefix_of_a_line_is_4_6_or_8_digits() {
+    for (name, uktzed, goods) in [
+        ("2204#Вино", Some("2204"), "Вино"),
+        ("220421#Вино", Some("220421"), "Вино"),
+        ("22042106#Вино", Some("22042106"), "Вино"),
+        // The name runs past the 24-character head.
+        (
+            "2204#Вино червоне сухе Одеса 0.75",
+            Some("2204"),
+            "Вино червоне сухе Одеса 0.75",
+        ),
+        ("220#Вино", None, "220#Вино"),
+        ("22042#Вино", None, "22042#Вино"),
+        ("2204210#Вино", None, "2204210#Вино"),
+        ("220421060#Вино", None, "220421060#Вино"),
+        ("22042106000#Вино", None, "22042106000#Вино"),
+        ("2204 #Вино", None, "2204 #Вино"),
+    ] {
+        let line = parsed_name(name);
+        assert_eq!(line.name, name, "{name:?}");
+        assert_eq!(line.uktzed.as_deref(), uktzed, "{name:?}");
+        assert_eq!(line.goods_name, goods, "{name:?}");
+    }
+}
+
+#[test]
 fn tax_letters_are_the_cp866_bytes_0x80_to_0x87() {
     let decoded: Vec<Option<TaxGroup>> =
         cp866::decode(&[0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87])

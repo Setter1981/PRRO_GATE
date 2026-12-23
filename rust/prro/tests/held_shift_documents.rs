@@ -758,6 +758,67 @@ async fn a_resend_refused_over_the_shifts_state_and_not_shown_keeps_the_hold() {
     }
 }
 
+/// Only a refusal over the shift's state, and only of a document that moves the shift, earns the
+/// second question: a shift open / Z refused for another reason (`-5`), and a sale refused `-2` /
+/// `-15`, is a definite refusal at once, whatever `lastChk` would show if asked again (here: the
+/// document itself, a lag being over). The hold stays with the refusal recorded; the next pass asks
+/// first, as always, and accepts the document from that answer.
+#[tokio::test]
+async fn any_other_refusal_of_a_resend_is_definite_without_a_second_question() {
+    const SELL: &str = "SELL";
+    for (command, code) in [(OPEN, -5), (Z, -5), (SELL, -2), (SELL, -15)] {
+        let g = gateway(Seam::Closed).await;
+        a_day(&g).await;
+        let g = if command == SELL {
+            issue_online(&g, CASHIER_A, OPEN, "open", NO_GOODS).await;
+            g.tax.lose_answer_in(0);
+            let answer = drive(&g, CASHIER_A, SELL, "held", CASH_SALE).await;
+            assert_eq!(answer.status, 202, "in progress: {answer:?}");
+            g
+        } else {
+            if command == Z {
+                a_shift_to_close(&g).await;
+            }
+            issue_and_lose(g, command, "held", Fate::Taken, Restart::Never).await
+        };
+        let pool = g.app.db();
+        assert_eq!(doc_state(pool, "held").await, "SENDING", "fixture");
+        let_the_window_pass(pool).await;
+        g.tax.lag_once();
+        g.tax.reject_send_with(0, code);
+        let (sends, asked, before) = (g.tax.sends(), g.tax.last_chks(), ledger(pool).await);
+        let r = resolver_pass(&g).await;
+        assert!(
+            matches!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::ResendRefused { code: Some(c), .. }) if c == code
+            ),
+            "{command} {code}: a definite refusal keeps the hold: {r:?}"
+        );
+        assert_eq!(g.tax.sends(), sends + 1, "{command} {code}: one resend");
+        assert_eq!(
+            g.tax.last_chks(),
+            asked + 1,
+            "{command} {code}: asked before the resend only"
+        );
+        assert_eq!(ledger(pool).await, before, "{command} {code}: unchanged");
+
+        let r = resolver_pass(&g).await;
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Accepted {
+                server_fiscal_no: format!("DPS-SFN-{}", sends - 1),
+                document_state: "ACK".into(),
+            },
+            "{command} {code}"
+        );
+        assert_eq!(g.tax.sends(), sends + 1, "{command} {code}: no more sends");
+        let auto = rows(pool, HELD_AUTO_RESOLVED_EVENT).await;
+        assert_eq!(auto[0].2["proof"], "last_chk", "{auto:?}");
+        all_clean(&g).await;
+    }
+}
+
 // ─── the automatic Z, and the convergence after an acceptance ──────────────────
 
 /// The automatic Z of a shift: due, issued, its answer lost. While it is held, the next ticks
