@@ -1333,15 +1333,20 @@ impl AnswerBehindDocument {
     /// Whether the register refuses the Z report of the shift while this document rests `SENT`: it
     /// is of the types [`list_shift_pending_receipts_for_z_quiescence`] waits for.
     pub fn blocks_z_report(&self) -> bool {
-        matches!(
-            self.doc_type,
-            DocType::Sell
-                | DocType::Return
-                | DocType::ServiceIn
-                | DocType::ServiceOut
-                | DocType::CashAdvanceEpz
-        )
+        is_z_quiescence_receipt(self.doc_type)
     }
+}
+
+/// The document types [`list_shift_pending_receipts_for_z_quiescence`] waits for.
+fn is_z_quiescence_receipt(doc_type: DocType) -> bool {
+    matches!(
+        doc_type,
+        DocType::Sell
+            | DocType::Return
+            | DocType::ServiceIn
+            | DocType::ServiceOut
+            | DocType::CashAdvanceEpz
+    )
 }
 
 /// The documents of `fiscal_number` that rest `SENT` now and about which the tax service has named
@@ -1391,6 +1396,182 @@ where
             },
         )
         .collect())
+}
+
+/// The audit `event_type` of the `SENT` probe's mismatch escalation: `lastChk` named a check that is
+/// not this document (`boot_phase::cas_sent_to_manual_reconciliation_from_probe`).
+pub const PROBE_MISMATCH_ESCALATION_EVENT: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
+
+/// The audit `event_type` of the `SENT` probe's not-found escalation: `lastChk` found no document
+/// (`sent_not_found::sent_not_found_to_manual`, the start's, the tick's and the drain's).
+pub const PROBE_NOT_FOUND_ESCALATION_EVENT: &str = "SENT_NOT_FOUND_ESCALATED_MANUAL";
+
+/// What the `SENT` probe was told when it sent a document to manual reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeEscalation {
+    /// Another check than this document ([`PROBE_MISMATCH_ESCALATION_EVENT`]). `named` is its id;
+    /// `None` — the answer's id was empty: the tax service named no document at all.
+    Mismatch { named: Option<String> },
+    /// No document ([`PROBE_NOT_FOUND_ESCALATION_EVENT`]).
+    NotFound,
+}
+
+impl ProbeEscalation {
+    /// The audit `event_type` this is read from.
+    pub fn event(&self) -> &'static str {
+        match self {
+            Self::Mismatch { .. } => PROBE_MISMATCH_ESCALATION_EVENT,
+            Self::NotFound => PROBE_NOT_FOUND_ESCALATION_EVENT,
+        }
+    }
+}
+
+/// A document the `SENT` probe sent to manual reconciliation ([`probe_escalated_documents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeEscalatedDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub doc_type: DocType,
+    /// The number its send was answered with.
+    pub server_fiscal_no: Option<String>,
+    /// The offline number it was issued under, for a document issued offline.
+    pub offline_fiscal_no: Option<i64>,
+    pub offline_session_id: Option<OfflineSessionId>,
+    pub escalated_by: ProbeEscalation,
+    /// `created_at` of the escalation's audit row.
+    pub escalated_at: String,
+}
+
+impl ProbeEscalatedDocument {
+    /// Whether the register refuses the Z report of the shift while this document rests in manual
+    /// reconciliation — [`list_shift_pending_receipts_for_z_quiescence`]'s own condition for that
+    /// state: a receipt issued ONLINE that has its server number.
+    pub fn blocks_z_report(&self) -> bool {
+        is_z_quiescence_receipt(self.doc_type)
+            && self.offline_fiscal_no.is_none()
+            && self.server_fiscal_no.is_some()
+    }
+}
+
+type ProbeEscalatedRow = (
+    DbDocumentId,
+    i64,
+    DbDocType,
+    Option<String>,
+    Option<i64>,
+    Option<DbOfflineSessionId>,
+    String,
+    Option<String>,
+    String,
+);
+
+/// The documents of `fiscal_number` that rest in `REQUIRES_MANUAL_RECONCILIATION` now because the
+/// `SENT` probe sent them there, by `lnd`; not one a ruling took out of the chain
+/// (`chain_superseded_at`).
+///
+/// THE one read of "the tax service did not confirm this document, and nobody has ruled on it": the
+/// action `recheck-document`, the maintenance page's line and the status's `DOCUMENT_NOT_CONFIRMED`
+/// all take it. "Because of the probe" = the document's NEWEST audit row, by `audit_id`, among ALL
+/// the events that move a document into that state is one of the probe's two. The events, one per
+/// production edge into the state:
+///
+/// - [`PROBE_MISMATCH_ESCALATION_EVENT`], [`PROBE_NOT_FOUND_ESCALATION_EVENT`] — the probe's;
+/// - `BOOT_ER_ESCALATED_TO_MANUAL`, `BOOT_ER_BUDGET_EXHAUSTED`,
+///   `OFFLINE_DRAIN_ER_ESCALATED_TO_MANUAL` — a re-drive that is not allowed;
+/// - `OPERATOR_COMPLETION` — a person's ruling, written against the RESERVATION (joined through
+///   `delivery_reservation`), any `resolution` but `Accepted`, the one that leaves the document
+///   `SENT`.
+///
+/// A new edge into the state must add its event here, or an old probe row would answer for it.
+pub async fn probe_escalated_documents<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<ProbeEscalatedDocument>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let rows: Vec<ProbeEscalatedRow> = sqlx::query_as(
+        "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.server_fiscal_no, fd.offline_fiscal_no, \
+                fd.offline_session_id, a.event_type, \
+                json_extract(a.event_payload_json, '$.actual_id_from_dps'), a.created_at \
+         FROM fiscal_documents fd \
+         JOIN audit_log a ON a.audit_id = MAX( \
+                COALESCE((SELECT MAX(e.audit_id) FROM audit_log e \
+                           WHERE e.entity_type = 'fiscal_document' \
+                             AND e.entity_id = lower(hex(fd.document_id)) \
+                             AND e.event_type IN (?2, ?3, 'BOOT_ER_ESCALATED_TO_MANUAL', \
+                                                  'BOOT_ER_BUDGET_EXHAUSTED', \
+                                                  'OFFLINE_DRAIN_ER_ESCALATED_TO_MANUAL')), 0), \
+                COALESCE((SELECT MAX(r.audit_id) FROM audit_log r \
+                           WHERE r.entity_type = 'delivery_reservation' \
+                             AND r.entity_id IN (SELECT lower(hex(dr.reservation_id)) \
+                                                   FROM delivery_reservation dr \
+                                                  WHERE dr.document_id = fd.document_id) \
+                             AND r.event_type = 'OPERATOR_COMPLETION' \
+                             AND json_extract(r.event_payload_json, '$.resolution') \
+                                 IS NOT 'Accepted'), 0)) \
+         WHERE fd.fiscal_number = ?1 AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND fd.chain_superseded_at IS NULL AND a.event_type IN (?2, ?3) \
+         ORDER BY fd.lnd",
+    )
+    .bind(fiscal_number)
+    .bind(PROBE_MISMATCH_ESCALATION_EVENT)
+    .bind(PROBE_NOT_FOUND_ESCALATION_EVENT)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ProbeEscalatedDocument {
+            document_id: r.0 .0,
+            lnd: r.1,
+            doc_type: r.2 .0,
+            server_fiscal_no: r.3.filter(|n| !n.is_empty()),
+            offline_fiscal_no: r.4,
+            offline_session_id: r.5.map(|s| s.0),
+            escalated_by: if r.6 == PROBE_NOT_FOUND_ESCALATION_EVENT {
+                ProbeEscalation::NotFound
+            } else {
+                ProbeEscalation::Mismatch {
+                    named: r.7.filter(|id| !id.is_empty()),
+                }
+            },
+            escalated_at: r.8,
+        })
+        .collect())
+}
+
+/// Operator-only seam (operator decision 2026-12-23, "recheck a document"): return a document the
+/// `SENT` probe sent to manual reconciliation to `SENT`, for the SAME probe to ask about it again.
+///
+/// Contract — NOT routed through the [`allowed_transition`] whitelist (no whitelist edge leaves
+/// `REQUIRES_MANUAL_RECONCILIATION`, and none is added; as the shifts' operator-only seams, this one
+/// has its own contract):
+/// - the ONLY source is `REQUIRES_MANUAL_RECONCILIATION` of a document no ruling took out of the
+///   chain (`chain_superseded_at IS NULL`), and the ONLY target is `SENT`; the UPDATE is guarded on
+///   both. Nothing but the state is written: the document's number, bytes, hashes and the chain seed
+///   are what its send left (`SENT` ⇐ the send was answered with its number);
+/// - transaction-bound (`WriteTxConn`): the caller owns the envelope, the audit row and the
+///   precondition that it was the PROBE that sent it there ([`probe_escalated_documents`]) — a
+///   refused re-drive's or a ruling's document must not come back this way;
+/// - its ONE caller (pinned by `tests/s7_p2_2_sole_seam.rs`) is
+///   `services::reconciliation::document_recheck`, which runs it only where the question is then put
+///   or a pass of the gateway is going to put it.
+///
+/// Returns `true` — exactly this row moved; `false` — nothing was written (no such row, another
+/// state, or superseded).
+pub async fn return_probe_escalated_to_sent_tx(
+    tx: &mut WriteTxConn<'_>,
+    document_id: DocumentId,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE fiscal_documents SET state = 'SENT' \
+         WHERE document_id = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND chain_superseded_at IS NULL",
+    )
+    .bind(DbDocumentId(document_id))
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// NC-04 (external-critic finding, adjudicated 2026-06-11) — the FN's NEWEST

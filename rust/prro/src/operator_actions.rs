@@ -1,6 +1,6 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
-//! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
+//! The actions: `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`, `resolve-operator-pending`,
 //! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
 //! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
@@ -43,6 +43,7 @@ use crate::admin::{
     self, AdminError, AdoptRegisterOutcome, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome,
     RecheckTipOutcome, ReplenishOutcome, ResetOutcome, ResolveOutcome,
 };
+use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
 use crate::transports::dps::dto::CheckSignBlob;
@@ -71,6 +72,14 @@ pub enum ActionRequest {
     },
     RecheckTip {
         fiscal_number: String,
+    },
+    /// «Перевірити в ДПС ще раз»: a document the `SENT` probe sent to manual reconciliation goes
+    /// back to `SENT` and the same probe asks once more; nothing is sent
+    /// (`services::reconciliation::document_recheck`).
+    RecheckDocument {
+        fiscal_number: String,
+        /// The document's id, 32 hex characters.
+        document_id: String,
     },
     CheckHeld {
         fiscal_number: String,
@@ -136,6 +145,7 @@ impl ActionRequest {
         match self {
             Self::ResetStopMode { .. } => "reset-stop-mode",
             Self::RecheckTip { .. } => "recheck-tip",
+            Self::RecheckDocument { .. } => "recheck-document",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
             Self::ResumeDelivery { .. } => "resume-delivery",
@@ -152,6 +162,7 @@ impl ActionRequest {
         match self {
             Self::ResetStopMode { fiscal_number, .. }
             | Self::RecheckTip { fiscal_number }
+            | Self::RecheckDocument { fiscal_number, .. }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::ResumeDelivery { fiscal_number }
@@ -176,6 +187,16 @@ impl ActionRequest {
                 reason,
             },
             Self::RecheckTip { fiscal_number } => OperatorAction::RecheckTip { fiscal_number },
+            Self::RecheckDocument {
+                fiscal_number,
+                document_id,
+            } => OperatorAction::RecheckDocument {
+                fiscal_number,
+                document_id: DocumentId::from_bytes(parse_hex_fixed::<16>(
+                    &document_id,
+                    "--document",
+                )?),
+            },
             Self::CheckHeld { fiscal_number } => OperatorAction::CheckHeld { fiscal_number },
             Self::ResolveOperatorPending {
                 fiscal_number,
@@ -317,6 +338,10 @@ pub enum OperatorAction {
     RecheckTip {
         fiscal_number: String,
     },
+    RecheckDocument {
+        fiscal_number: String,
+        document_id: DocumentId,
+    },
     CheckHeld {
         fiscal_number: String,
     },
@@ -372,6 +397,7 @@ impl OperatorAction {
         match self {
             Self::ResetStopMode { .. } => "reset-stop-mode",
             Self::RecheckTip { .. } => "recheck-tip",
+            Self::RecheckDocument { .. } => "recheck-document",
             Self::CheckHeld { .. } => "check-held",
             Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
             Self::ResumeDelivery { .. } => "resume-delivery",
@@ -388,6 +414,7 @@ impl OperatorAction {
         match self {
             Self::ResetStopMode { fiscal_number, .. }
             | Self::RecheckTip { fiscal_number }
+            | Self::RecheckDocument { fiscal_number, .. }
             | Self::CheckHeld { fiscal_number }
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::ResumeDelivery { fiscal_number }
@@ -408,6 +435,9 @@ impl OperatorAction {
 pub enum ActionOutcome {
     StopModeReset(ResetOutcome),
     TipRechecked(RecheckTipOutcome),
+    /// `recheck-document`: the question was put once more, or left to the offline delivery; what it
+    /// came to.
+    DocumentRechecked(crate::services::reconciliation::document_recheck::Rechecked),
     HeldChecked(CheckHeldOutcome),
     PendingResolved(ResolveOutcome),
     /// `resume-delivery`: the register's shifts back to their states before the drain's stop.
@@ -457,6 +487,8 @@ impl ActionReport {
 /// What `prro admin <command>` prints for `result` — byte for byte what each command printed
 /// before the actions moved here.
 pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> ActionReport {
+    use crate::db::repositories::fiscal_documents::ProbeEscalation;
+    use crate::services::reconciliation::document_recheck::{NotYet, RecheckVerdict};
     use crate::services::reconciliation::held_resolution::HeldOutcome;
     let ok = |lines: Vec<String>| ActionReport {
         exit_code: 0,
@@ -505,6 +537,60 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             )],
             stderr: Vec::new(),
         },
+        ActionOutcome::DocumentRechecked(o) => {
+            let line = |word: &str, tail: String| {
+                format!(
+                    "ADMIN_RECHECK_DOCUMENT {word} fiscal_number={} lnd={} server_fiscal_no={} {tail}",
+                    o.fiscal_number,
+                    o.lnd,
+                    o.server_fiscal_no.as_deref().unwrap_or("-")
+                )
+            };
+            match &o.verdict {
+                RecheckVerdict::Confirmed { state } => ok(vec![line(
+                    "CONFIRMED",
+                    format!("document_state={}", state.as_str()),
+                )]),
+                RecheckVerdict::NotYet(why) => ok(vec![line(
+                    "NOT_YET",
+                    format!(
+                        "document_state=SENT reason={} — {}; the gateway asks again by itself",
+                        why.as_str(),
+                        match why {
+                            NotYet::AnswerBehind =>
+                                "the tax service named an older document of ours, its answer is late",
+                            NotYet::Superseded =>
+                                "the tax service named a newer document of ours, which does not \
+                                 prove this one held",
+                            NotYet::NoAnswer => "the tax service gave no answer",
+                            NotYet::LeftToDelivery =>
+                                "a document of an offline session is asked about when the session \
+                                 is delivered",
+                        }
+                    ),
+                )]),
+                RecheckVerdict::NotConfirmed(why) => ActionReport {
+                    // EX_DATAERR: the tax service does not show the document.
+                    exit_code: 65,
+                    stdout: vec![line(
+                        "NOT_CONFIRMED",
+                        match why {
+                            ProbeEscalation::Mismatch { named: Some(id) } => format!(
+                                "dps_last_chk_id={id} — the tax service's latest check is not this \
+                                 document"
+                            ),
+                            ProbeEscalation::Mismatch { named: None } => {
+                                "dps_last_chk_id=- — the tax service named no document".to_string()
+                            }
+                            ProbeEscalation::NotFound => "dps_last_chk_id=- — the tax service did \
+                                 not find the document; the register is stopped"
+                                .to_string(),
+                        } + "; the document stays in manual reconciliation",
+                    )],
+                    stderr: Vec::new(),
+                },
+            }
+        }
         ActionOutcome::HeldChecked(CheckHeldOutcome::NothingHeld { fiscal_number }) => {
             ok(vec![format!(
                 "ADMIN_CHECK_HELD NOTHING_HELD fiscal_number={fiscal_number}"
@@ -1072,6 +1158,25 @@ impl ActionRunner {
                 )
                 .await;
                 rechecked.map(ActionOutcome::TipRechecked)
+            }
+            OperatorAction::RecheckDocument {
+                fiscal_number,
+                document_id,
+            } => {
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let view = crate::services::reconciliation::RuntimeView {
+                    dps: binding.dps.as_ref(),
+                    signing_ctx: &binding.sign_ctx,
+                    fn_sign: &fn_sign,
+                };
+                // Its `lastChk` runs under the lease, outside every write transaction.
+                let _lease = self.lease(fiscal_number).await?;
+                admin::recheck_document_by(pool, &view, fiscal_number, *document_id, actor)
+                    .await
+                    .map(ActionOutcome::DocumentRechecked)
             }
             OperatorAction::AdoptRegister {
                 fiscal_number,

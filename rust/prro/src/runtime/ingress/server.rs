@@ -909,7 +909,11 @@ pub async fn build_status_at(
         crate::services::register_health::tax_answer_behind(main_pool, fiscal_number)
             .await
             .map_err(read("tax_answer_behind"))?;
-    let attention = crate::services::register_health::attention_with_answer_behind(
+    let document_not_confirmed =
+        crate::services::register_health::document_not_confirmed(main_pool, fiscal_number)
+            .await
+            .map_err(read("document_not_confirmed"))?;
+    let attention = crate::services::register_health::attention_with_document_not_confirmed(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -919,6 +923,7 @@ pub async fn build_status_at(
         held_selling_offline,
         codes_request_pending_check,
         tax_answer_behind,
+        document_not_confirmed,
     );
 
     Ok(StatusResponse {

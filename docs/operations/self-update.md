@@ -496,7 +496,7 @@ before the service's loop ends; one download at a time per package file (`<packa
 While the update state is `swapping`, `awaiting_confirmation`, `rolling_back` or
 `rollback_refused`, **every command that takes the database to change it is refused** —
 `migrate`, the admin ledger commands (`go-online` / `go-offline`, `request-offline-codes`,
-`check-held`, `resolve-operator-pending`, `recheck-tip`, `reset-stop-mode`, …), the settings
+`check-held`, `resolve-operator-pending`, `recheck-tip`, `recheck-document`, `reset-stop-mode`, …), the settings
 commands (`add-fn`, `add-operator`, …), `restore-backup`: a rollback would put the pre-update
 databases back and silently undo what the command changed (a chain seed moved by an
 offline-code request, a register taken online, …). The check is made in ONE place, where these

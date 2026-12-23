@@ -19,6 +19,7 @@
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
+| The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -393,6 +394,52 @@ the code then go away by themselves. Longer than an hour — support: compare th
 with the taxpayer's cabinet. The problem journal has one entry of the tax service's class,
 `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 
+### 3.7 The tax service did not confirm a document (`DOCUMENT_NOT_CONFIRMED`)
+
+**Symptom**: the register's status carries `DOCUMENT_NOT_CONFIRMED`, and the maintenance page says
+«Документ № … (…) шлюз не зміг підтвердити в ДПС (…): …».
+
+**What it means**: the tax service answered the document's send with a fiscal number, and then, asked
+for its latest document, it did not show this one: it named no document at all («ДПС відповіла, що
+документів каси немає»), named one that is not ours («ДПС назвала останнім інший документ (№ …)»), or
+did not find any («ДПС не знайшла документ» — the register is stopped as well). The document is in
+manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
+service cash or a cash advance issued online the shift's Z report is refused until the document is
+confirmed; the page says so for such a document only.
+
+**What to do**: «Перевірити в ДПС ще раз» on the maintenance page, or
+
+```bash
+prro admin recheck-document --config <path> --fn <FN> --document <document id>
+```
+
+(the id is the `document_id` of the journal's `BOOT_SENT_LAST_CHK_MISMATCH_RM` /
+`SENT_NOT_FOUND_ESCALATED_MANUAL` row). The document goes back to `SENT` and the gateway puts its own
+question again. Nothing is sent, the document is not re-signed or renumbered. The answers:
+
+| Page | Command | What now |
+|---|---|---|
+| «ДПС підтвердила документ.» | `CONFIRMED`, exit 0 | the line and the code are gone, the Z report is no longer held by it. A confirmed document never lifts a stop: «Зняти стоп» does, and it comes before the recheck (below) |
+| «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
+| «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
+
+After `NOT_CONFIRMED` the document is in the state it was in before the press — the same number, bytes
+and place in the chain; the audit rows of the attempt stay. If the tax service's answer was "not found"
+again, the register is STOPPED again, as the first time. A second ruling — "the tax service does not
+hold this document" — does not exist yet: do not edit the database, go to support.
+
+Refused, exit 64, nothing changed (the page shows the reason in the button's place):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `RECHECK_REGISTER_STOPPED` | the register is `STOP_MODE`, `BLOCKED` or `CRYPTO_DEGRADED`: nothing asks the tax service there | return the register to work first («Зняти стоп» / `reset-stop-mode`; `BLOCKED`: `recheck-tip`), then recheck |
+| `RECHECK_REGISTER_NOT_ONLINE` | a document issued online, and the register is not `ONLINE` | repeat when the register is back online |
+| `RECHECK_SHIFT_IN_MANUAL_RECONCILIATION` | the register's current shift is in manual reconciliation | the shift first (§3.4) |
+| `RECHECK_NOT_A_PROBE_ESCALATION` | not such a document: another state, or a person's ruling put it there | — |
+
+Every press leaves an Info row `OPERATOR_DOCUMENT_RECHECK_REQUESTED` against the document, before the
+question is put.
+
 ---
 
 ## 4. Audit event glossary
@@ -432,6 +479,9 @@ with the taxpayer's cabinet. The problem journal has one entry of the tax servic
 | `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
 | `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run). No action |
 | `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
+| `BOOT_SENT_LAST_CHK_MISMATCH_RM` | Error | Asked about a document already sent, the tax service named one that is not ours (`actual_id_from_dps`), or none (empty): the document is in manual reconciliation (§3.7) |
+| `SENT_NOT_FOUND_ESCALATED_MANUAL` | Critical | The same question answered "not found": the document is in manual reconciliation and the register is stopped (§3.7) |
+| `OPERATOR_DOCUMENT_RECHECK_REQUESTED` | Info | «Перевірити в ДПС ще раз» / `recheck-document`: such a document went back to `SENT` to be asked about again; `escalated_by` — the row above it came from, `entrance` — `page` or `cli` (§3.7) |
 
 ---
 

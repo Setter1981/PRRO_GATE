@@ -471,6 +471,20 @@ pub enum AdminError {
         refusal: Box<crate::services::reconciliation::delivery_retry::RetryRefused>,
     },
 
+    /// `recheck-document` («Перевірити в ДПС ще раз»): a precondition failed
+    /// (`services::reconciliation::document_recheck::RecheckRefused`, its stable code and
+    /// sentence). Nothing was changed, the tax service was not asked.
+    #[error(
+        "admin: fiscal_number {:?}: recheck-document refused ({}): {} (nothing was changed)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DocumentRecheckRefused {
+        fiscal_number: String,
+        refusal: crate::services::reconciliation::document_recheck::RecheckRefused,
+    },
+
     /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
     #[error(
         "admin: fiscal_number {fiscal_number:?} current mode is {observed_mode:?}, expected BLOCKED \
@@ -594,6 +608,7 @@ impl AdminError {
             | AdminError::NoOperatorKey(_)
             | AdminError::CashierChangeRefused(_)
             | AdminError::AdoptRefused { .. }
+            | AdminError::DocumentRecheckRefused { .. }
             | AdminError::DeliveryResumeRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. }
@@ -1472,6 +1487,32 @@ pub async fn retry_delivery_by(
                 refusal: Box::new(refusal),
             },
             RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
+        })
+}
+
+/// `prro admin recheck-document --fn <FN> --document <ID>` (and the maintenance page's «Перевірити в
+/// ДПС ще раз»): a document the `SENT` probe sent to manual reconciliation goes back to `SENT` and
+/// the same probe asks about it again
+/// ([`crate::services::reconciliation::document_recheck::recheck`]). The caller holds the register's
+/// write lease; `view` is the register's own key and tax-service address.
+pub async fn recheck_document_by(
+    pool: &SqlitePool,
+    view: &crate::services::reconciliation::RuntimeView<'_>,
+    fiscal_number: &str,
+    document_id: crate::db::models::ids::DocumentId,
+    actor: Option<&str>,
+) -> Result<crate::services::reconciliation::document_recheck::Rechecked, AdminError> {
+    use crate::services::reconciliation::document_recheck::{recheck, RecheckError};
+    recheck(pool, view, fiscal_number, document_id, actor)
+        .await
+        .map_err(|e| match e {
+            RecheckError::Refused(refusal) => AdminError::DocumentRecheckRefused {
+                fiscal_number: fiscal_number.to_string(),
+                refusal,
+            },
+            RecheckError::Internal(e) => {
+                AdminError::Infrastructure(format!("recheck-document: {e:#}"))
+            }
         })
 }
 

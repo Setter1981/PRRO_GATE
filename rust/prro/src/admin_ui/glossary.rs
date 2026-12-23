@@ -107,6 +107,7 @@ pub fn attention(code: &str) -> Option<&'static str> {
              наступним запитом кодів служба запитає в ДПС її останній чек."
         }
         "TAX_ANSWER_BEHIND" => "ДПС відповідає із запізненням: документ чекає підтвердження.",
+        "DOCUMENT_NOT_CONFIRMED" => "ДПС не підтвердила документ: потрібна перевірка.",
         _ => return None,
     })
 }
@@ -254,6 +255,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         }
         "WRITE_PATH_DISPATCH_REFUSED" => "запит відхилено",
         "SENT_NOT_FOUND_ESCALATED_MANUAL" => "ДПС не знайшла надісланий документ — потрібна людина",
+        "OPERATOR_DOCUMENT_RECHECK_REQUESTED" => {
+            "документ перевіряється в ДПС ще раз (рішення оператора)"
+        }
         "MAC_RECOVERY_RESIGNED" => "документ перепідписано після відновлення ланцюжка",
         // Shift.
         "SHIFT_CLOSED_BY_SENIOR_CASHIER" => "зміну закрив старший касир",
@@ -518,6 +522,7 @@ mod tests {
             "AUTO_REPLENISH_STOPPED",
             "CODES_REQUEST_PENDING_CHECK",
             "TAX_ANSWER_BEHIND",
+            "DOCUMENT_NOT_CONFIRMED",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }

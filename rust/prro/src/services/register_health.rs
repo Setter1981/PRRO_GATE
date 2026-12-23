@@ -261,6 +261,51 @@ pub fn attention_with_answer_behind(
     reasons
 }
 
+/// Whether a document of the register rests in manual reconciliation because the tax service did
+/// not confirm it (`fiscal_documents::probe_escalated_documents`, the one read). In every mode; also
+/// while it cannot be asked about again. Reads only.
+pub async fn document_not_confirmed(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    Ok(
+        !crate::db::repositories::fiscal_documents::probe_escalated_documents(pool, fiscal_number)
+            .await?
+            .is_empty(),
+    )
+}
+
+/// [`attention_with_answer_behind`] for a register that may have a document the tax service did not
+/// confirm ([`document_not_confirmed`]): `DOCUMENT_NOT_CONFIRMED`, last. Nothing asks about it by
+/// itself: the operator's `recheck-document` does. With no such document the answer is
+/// [`attention_with_answer_behind`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with_document_not_confirmed(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+    detached: DetachedShifts,
+    held_selling_offline: bool,
+    codes_request_pending_check: bool,
+    tax_answer_behind: bool,
+    document_not_confirmed: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention_with_answer_behind(
+        mode,
+        shift_state,
+        has_signing_key,
+        key_expiring,
+        counters,
+        detached,
+        held_selling_offline,
+        codes_request_pending_check,
+        tax_answer_behind,
+    );
+    if document_not_confirmed {
+        reasons.push("DOCUMENT_NOT_CONFIRMED");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs

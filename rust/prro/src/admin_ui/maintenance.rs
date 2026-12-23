@@ -1,5 +1,6 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
-//! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
+//! change the ledger: зняти стоп, перевірити блокування, перевірити в ДПС ще раз (документ, якого
+//! ДПС не підтвердила), перевірити утриманий документ,
 //! рішення щодо утриманого документа, продовжити передачу (після рішення «прийнято» щодо
 //! документа, на якому зупинилась передача офлайн-документів), передати ще раз (офлайн-документ,
 //! на якому зупинилась передача, або онлайн-чек, відповідь на який загубилась, — якого податкова
@@ -31,11 +32,17 @@ use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::DocType;
-use crate::db::repositories::fiscal_documents::{self, AnswerBehindDocument};
+use crate::db::repositories::fiscal_documents::{
+    self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation,
+};
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
+use crate::services::reconciliation::document_recheck::{self, RecheckRefused, RecheckVerdict};
 use crate::services::reconciliation::operator_completion::DeliverRestRefused;
+
+/// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
+const RECHECK_ACTION: &str = "Перевірити в ДПС ще раз";
 
 /// The button «Продовжити передачу» and its confirmation's title.
 const RESUME_ACTION: &str = "Продовжити передачу";
@@ -233,6 +240,94 @@ fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
         );
     }
     out
+}
+
+/// The documents the `SENT` probe sent to manual reconciliation, a line each — in every mode — and
+/// under it «Перевірити в ДПС ще раз», or, where the action would refuse, why it cannot be asked now
+/// (the action's own check, `document_recheck::check`).
+async fn not_confirmed_lines(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    base: &str,
+    csrf: &str,
+    actions_on: bool,
+) -> sqlx::Result<String> {
+    let mut conn = pool.acquire().await?;
+    let mut out = String::new();
+    for d in fiscal_documents::probe_escalated_documents(&mut *conn, fiscal_number).await? {
+        out.push_str(&not_confirmed_line(&d));
+        match document_recheck::check(&mut conn, fiscal_number, d.document_id).await? {
+            Err(refusal) => out.push_str(&format!(
+                "<p class=\"small\">{}</p>",
+                esc(recheck_refusal_text(&refusal))
+            )),
+            Ok(_) if actions_on => {
+                let id: String = d
+                    .document_id
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                out.push_str(&format!(
+                    "<form method=\"post\" action=\"{base}/recheck-document\" class=\"row-form\">\
+                     {csrf}{}<div><button class=\"secondary\" type=\"submit\">{RECHECK_ACTION}\
+                     </button></div></form>",
+                    hidden("document_id", &id)
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// One such document: its number, when the tax service did not confirm it, what it answered, and
+/// whether the shift's Z waits for it.
+fn not_confirmed_line(d: &ProbeEscalatedDocument) -> String {
+    let reason = match &d.escalated_by {
+        ProbeEscalation::Mismatch { named: None } => {
+            "ДПС відповіла, що документів каси немає".to_string()
+        }
+        ProbeEscalation::Mismatch { named: Some(id) } => {
+            format!("ДПС назвала останнім інший документ (№ {id})")
+        }
+        ProbeEscalation::NotFound => "ДПС не знайшла документ".to_string(),
+    };
+    let z_waits = if d.blocks_z_report() {
+        " Z-звіт каса не прийме, доки документ не підтверджено."
+    } else {
+        ""
+    };
+    format!(
+        "<p>Документ № {} ({}) шлюз не зміг підтвердити в ДПС ({}): {}.{z_waits}</p>",
+        esc(&d
+            .server_fiscal_no
+            .clone()
+            .unwrap_or_else(|| d.lnd.to_string())),
+        esc(&doc_word(d.doc_type.as_str())),
+        esc(&kyiv_str(&d.escalated_at)),
+        esc(&reason)
+    )
+}
+
+/// Why a document cannot be rechecked now, in plain words.
+fn recheck_refusal_text(refusal: &RecheckRefused) -> &'static str {
+    match refusal {
+        RecheckRefused::NotAProbeEscalation => {
+            "Документ не чекає на таку перевірку — оновіть сторінку."
+        }
+        RecheckRefused::RegisterStopped { .. } => {
+            "Касу зупинено. Спершу поверніть касу до роботи, потім перевірте документ ще раз."
+        }
+        RecheckRefused::ShiftInManualReconciliation => {
+            "Зміна каси чекає ручної звірки. Спершу завершіть звірку зміни, потім перевірте документ \
+             ще раз."
+        }
+        RecheckRefused::RegisterNotOnline { .. } => {
+            "Каса не онлайн: шлюз не може запитати ДПС про цей документ. Повторіть, коли каса \
+             повернеться онлайн."
+        }
+    }
 }
 
 async fn mode(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<String>> {
@@ -503,6 +598,10 @@ async fn render(
     match fiscal_documents::waiting_answer_behind(pool, fiscal_number).await {
         Ok(waiting) => body.push_str(&answer_behind_lines(&waiting)),
         Err(e) => return internal_error("waiting_answer_behind", &e),
+    }
+    match not_confirmed_lines(pool, fiscal_number, &base, &csrf, actions_on).await {
+        Ok(lines) => body.push_str(&lines),
+        Err(e) => return internal_error("probe_escalated_documents", &e),
     }
     body.push_str("</div>");
 
@@ -807,6 +906,10 @@ fn request_from_form(
             reason: text("reason"),
         },
         "recheck-tip" => ActionRequest::RecheckTip { fiscal_number },
+        "recheck-document" => ActionRequest::RecheckDocument {
+            fiscal_number,
+            document_id: text("document_id"),
+        },
         "check-held" => ActionRequest::CheckHeld { fiscal_number },
         "resolve-operator-pending" => ActionRequest::ResolveOperatorPending {
             fiscal_number,
@@ -972,6 +1075,14 @@ async fn confirm_page(
              лише запит."
                 .to_string(),
             Vec::new(),
+        ),
+        ActionRequest::RecheckDocument { document_id, .. } => (
+            RECHECK_ACTION,
+            "Служба ще раз запитає в ДПС про цей документ. Якщо ДПС підтвердить — документ буде \
+             записано як прийнятий. Якщо ні — він лишиться на ручній звірці. Нічого не \
+             відправляється в ДПС, лише запит."
+                .to_string(),
+            vec![("document_id", document_id.clone())],
         ),
         ActionRequest::CheckHeld { .. } => (
             "Перевірити утриманий документ",
@@ -1192,6 +1303,20 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                  ({expected_server_fiscal_no}). Каса лишається заблокованою — потрібна перевірка."
             ),
         ),
+        // Which "not yet" it was is in the command's own line, shown under the banner.
+        ActionOutcome::DocumentRechecked(o) => match &o.verdict {
+            RecheckVerdict::Confirmed { .. } => {
+                (Tone::Ok, "ДПС підтвердила документ.".to_string())
+            }
+            RecheckVerdict::NotYet(_) => (
+                Tone::Warn,
+                "ДПС ще не підтвердила документ. Шлюз питатиме сам.".to_string(),
+            ),
+            RecheckVerdict::NotConfirmed(_) => (
+                Tone::Bad,
+                "ДПС не підтверджує документ. Зверніться до підтримки.".to_string(),
+            ),
+        },
         ActionOutcome::HeldChecked(CheckHeldOutcome::NothingHeld { .. }) => (
             Tone::Info,
             "Утриманих документів, які можна перевірити, немає — у ДПС нічого не питали."
@@ -1657,6 +1782,9 @@ fn refusal_text(e: &AdminError) -> String {
              немає — без нього передача однаково не продовжиться. Спробуйте пізніше. Нічого не \
              змінено."
             .to_string(),
+        AdminError::DocumentRecheckRefused { refusal, .. } => {
+            format!("{} Нічого не змінено.", recheck_refusal_text(refusal))
+        }
         AdminError::NotBlocked { observed_mode, .. } => {
             format!("Каса не заблокована (зараз: {}).", mode_word(observed_mode))
         }

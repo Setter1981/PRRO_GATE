@@ -176,7 +176,7 @@ enum UpdateCmd {
     },
 }
 
-/// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
+/// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
 /// `adopt-register` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
@@ -229,6 +229,25 @@ enum AdminCmd {
         /// The blocked register's fiscal number.
         #[arg(long = "fn")]
         fiscal_number: String,
+    },
+
+    /// Ask the tax service once more about a document it did not confirm (in manual reconciliation
+    /// after "no such document" or another document's number; the maintenance page: "Перевірити в
+    /// ДПС ще раз"). The document goes back to SENT and the gateway's own check runs again: nothing
+    /// is sent. Answers CONFIRMED or NOT_YET (exit 0 — the gateway asks again by itself), or
+    /// NOT_CONFIRMED (exit 65 — it stays in manual reconciliation). Refused (nothing changed) for any
+    /// other document, on a stopped register, over a shift in manual reconciliation, and for an
+    /// online document while the register is not ONLINE. Runs while the service runs (the service
+    /// does it).
+    RecheckDocument {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// The document's id — 32 hex characters (16 bytes), from the journal (`document_id`).
+        #[arg(long = "document")]
+        document_id: String,
     },
 
     /// Take over a register that already has documents on the tax service (it worked under
@@ -1386,6 +1405,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
             } => ledger_action(&config, ActionRequest::RecheckTip { fiscal_number }, None).await,
+            AdminCmd::RecheckDocument {
+                config,
+                fiscal_number,
+                document_id,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::RecheckDocument {
+                        fiscal_number,
+                        document_id,
+                    },
+                    None,
+                )
+                .await
+            }
             AdminCmd::AdoptRegister {
                 config,
                 fiscal_number,

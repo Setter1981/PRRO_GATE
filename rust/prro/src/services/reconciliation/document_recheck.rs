@@ -1,0 +1,332 @@
+//! «Перевірити в ДПС ще раз» — the operator's action on a document the `SENT` probe sent to manual
+//! reconciliation (`prro admin recheck-document`, the maintenance page; operator decision
+//! 2026-12-23, bd `PRRO_GATE-r2vs`).
+//!
+//! The document was answered with its fiscal number when it was sent, and then `lastChk` did not
+//! show it: an empty answer, a check that is not ours, "not found". Nothing asks about it again, and
+//! while it rests there a receipt of the shift holds the shift's Z. The action asks the SAME
+//! question again, through the SAME probe — it decides nothing itself, and sends nothing:
+//!
+//! 1. one `with_immediate`: the operator-only move back to `SENT`
+//!    ([`fiscal_documents::return_probe_escalated_to_sent_tx`]) and its audit row
+//!    [`DOCUMENT_RECHECK_REQUESTED_EVENT`];
+//! 2. outside any transaction: `online_convergence::converge_document` — the convergence tick's own
+//!    arms. A document of an OFFLINE SESSION is not taken that way: the drain owns it (with the
+//!    return-online probe), under another lock, and it asks while it delivers the session;
+//! 3. the answer, read from the ledger as the probe left it ([`Rechecked`]).
+//!
+//! **A document never leaves manual reconciliation without the question being put, or a pass of the
+//! gateway that is going to put it** — so [`check`] refuses where neither is true: a stopped
+//! register (nothing asks there), and an online document of a register that is not `ONLINE`
+//! (`converge_document` asks only there). It is asked twice: under the register's lease, and again
+//! in the transaction of step 1.
+//!
+//! **A crash between step 1 and step 2** leaves the document `SENT` with the request's audit row.
+//! For an online document the node was `ONLINE` when it was moved: the convergence tick asks about it
+//! while the node is `ONLINE`, and the start's reconciliation asks in `ONLINE`, `OFFLINE` and
+//! `GOING_OFFLINE`; in `STOP_MODE`, `BLOCKED` and `CRYPTO_DEGRADED` nothing asks until the register
+//! is returned to work. A document of an offline session is asked about by the drain.
+//!
+//! The action never touches the node's mode. The probe does, on its not-found road
+//! (`sent_not_found`): a repeated "not found" stops the register again, as the first did.
+
+use sqlx::{SqliteConnection, SqlitePool};
+
+use super::RuntimeView;
+use crate::db::models::enums::{DocState, NodeMode, Severity, ShiftState};
+use crate::db::models::ids::DocumentId;
+use crate::db::repositories::fiscal_documents::{self, ProbeEscalatedDocument, ProbeEscalation};
+use crate::db::repositories::{audit_log, transport_trace};
+use crate::db::tx::with_immediate;
+
+/// The audit `event_type` of step 1 (Info, entity `fiscal_document`): the document went back to
+/// `SENT` on the operator's request.
+pub const DOCUMENT_RECHECK_REQUESTED_EVENT: &str = "OPERATOR_DOCUMENT_RECHECK_REQUESTED";
+
+/// Why a document may not be rechecked now. Nothing is changed by a refusal, and no row of its own
+/// is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckRefused {
+    /// The document is not in manual reconciliation because of the `SENT` probe
+    /// ([`fiscal_documents::probe_escalated_documents`]): another state, a person's ruling, a
+    /// refused re-drive, another register's document, or none.
+    NotAProbeEscalation,
+    /// The register is stopped: nothing asks the tax service there.
+    RegisterStopped { mode: String },
+    /// The register's CURRENT shift is in manual reconciliation: the register is halted, and the
+    /// convergence does not ask about its documents.
+    ShiftInManualReconciliation,
+    /// An online document of a register that is not `ONLINE`: the online road asks only there.
+    RegisterNotOnline { mode: String },
+}
+
+impl RecheckRefused {
+    /// The stable name.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotAProbeEscalation => "RECHECK_NOT_A_PROBE_ESCALATION",
+            Self::RegisterStopped { .. } => "RECHECK_REGISTER_STOPPED",
+            Self::ShiftInManualReconciliation => "RECHECK_SHIFT_IN_MANUAL_RECONCILIATION",
+            Self::RegisterNotOnline { .. } => "RECHECK_REGISTER_NOT_ONLINE",
+        }
+    }
+
+    /// What the operator reads: one sentence, and what to do.
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotAProbeEscalation => "this register has no such document in manual \
+                 reconciliation after the tax service did not confirm it — there is nothing to ask \
+                 again"
+                .to_string(),
+            Self::RegisterStopped { mode } => format!(
+                "the register is {mode} — return it to work first (reset-stop-mode / recheck-tip), \
+                 then recheck the document"
+            ),
+            Self::ShiftInManualReconciliation => "the register's current shift is in manual \
+                 reconciliation — resolve the shift first"
+                .to_string(),
+            Self::RegisterNotOnline { mode } => format!(
+                "the register is {mode}, not ONLINE — the gateway cannot ask the tax service about \
+                 this document now; repeat when the register is back online"
+            ),
+        }
+    }
+}
+
+/// May `document_id` be rechecked now, and if not — why. Reads only.
+///
+/// THE one check of the action and of the maintenance page's button (shown only when this says yes;
+/// the refusal's sentence stands in its place otherwise).
+pub async fn check(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    document_id: DocumentId,
+) -> sqlx::Result<Result<ProbeEscalatedDocument, RecheckRefused>> {
+    let Some(document) = fiscal_documents::probe_escalated_documents(&mut *conn, fiscal_number)
+        .await?
+        .into_iter()
+        .find(|d| d.document_id == document_id)
+    else {
+        return Ok(Err(RecheckRefused::NotAProbeEscalation));
+    };
+    let (mode, shift_state) = sqlx::query_as::<_, (String, String)>(
+        "SELECT mode, shift_state FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?
+    // A register that lost its state row works again only after a start: nothing asks until then.
+    .unwrap_or_else(|| ("UNKNOWN".to_string(), String::new()));
+    let online = match NodeMode::from_sql_str(&mode) {
+        Some(NodeMode::Online) => true,
+        Some(NodeMode::Offline | NodeMode::GoingOffline | NodeMode::GoingOnline) => false,
+        Some(NodeMode::StopMode | NodeMode::Blocked | NodeMode::CryptoDegraded) | None => {
+            return Ok(Err(RecheckRefused::RegisterStopped { mode }));
+        }
+    };
+    if shift_state == ShiftState::RequiresManualReconciliation.as_str() {
+        return Ok(Err(RecheckRefused::ShiftInManualReconciliation));
+    }
+    if !online && document.offline_session_id.is_none() {
+        return Ok(Err(RecheckRefused::RegisterNotOnline { mode }));
+    }
+    Ok(Ok(document))
+}
+
+/// Why a rechecked document is still not confirmed — and not refused either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotYet {
+    /// The tax service named an OLDER document of ours it had taken before: its answer is late.
+    AnswerBehind,
+    /// The tax service named a NEWER document of ours, and its check does not prove this one held.
+    Superseded,
+    /// The tax service could not be asked, or its answer said nothing.
+    NoAnswer,
+    /// A document of an offline session: not asked here, the session's delivery asks.
+    LeftToDelivery,
+}
+
+impl NotYet {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AnswerBehind => "ANSWER_BEHIND",
+            Self::Superseded => "SUPERSEDED",
+            Self::NoAnswer => "NO_ANSWER",
+            Self::LeftToDelivery => "LEFT_TO_OFFLINE_DELIVERY",
+        }
+    }
+}
+
+/// What the recheck came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckVerdict {
+    /// The tax service holds the document; its state now.
+    Confirmed { state: DocState },
+    /// The document rests `SENT`: the gateway asks again by itself.
+    NotYet(NotYet),
+    /// The probe sent it to manual reconciliation again, and why.
+    NotConfirmed(ProbeEscalation),
+}
+
+/// A recheck carried out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rechecked {
+    pub fiscal_number: String,
+    pub lnd: i64,
+    pub server_fiscal_no: Option<String>,
+    pub verdict: RecheckVerdict,
+}
+
+/// A recheck that was not carried out.
+#[derive(Debug, thiserror::Error)]
+pub enum RecheckError {
+    #[error("recheck refused ({}): {}", .0.code(), .0.message())]
+    Refused(RecheckRefused),
+    #[error("recheck: {0:#}")]
+    Internal(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for RecheckError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+/// Recheck one document (module docs). The caller holds the register's write lease; `view` is the
+/// register's own key and tax-service address. `actor` — the admin page's, `None` for the command
+/// line.
+pub async fn recheck(
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    fiscal_number: &str,
+    document_id: DocumentId,
+    actor: Option<&str>,
+) -> Result<Rechecked, RecheckError> {
+    {
+        let mut conn = pool.acquire().await?;
+        if let Err(refusal) = check(&mut conn, fiscal_number, document_id).await? {
+            return Err(RecheckError::Refused(refusal));
+        }
+    }
+    let document = request(pool, fiscal_number, document_id, actor)
+        .await?
+        .map_err(RecheckError::Refused)?;
+
+    let offline_session = document.offline_session_id.is_some();
+    if !offline_session {
+        // The request is committed: a failure here is a question without an answer, and the
+        // convergence tick puts it again. What the ledger holds is read below either way.
+        if let Err(e) = super::online_convergence::converge_document(
+            pool,
+            view,
+            fiscal_number,
+            document_id,
+        )
+        .await
+        {
+            tracing::warn!(
+                fiscal_number,
+                lnd = document.lnd,
+                error = %format!("{e:#}"),
+                "recheck-document: the probe did not finish; the document is read as it was left"
+            );
+        }
+    }
+
+    Ok(Rechecked {
+        fiscal_number: fiscal_number.to_string(),
+        lnd: document.lnd,
+        server_fiscal_no: document.server_fiscal_no,
+        verdict: verdict(pool, fiscal_number, document_id, offline_session).await?,
+    })
+}
+
+/// Step 1: the preconditions once more, the move and its audit row — one transaction.
+async fn request(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: DocumentId,
+    actor: Option<&str>,
+) -> anyhow::Result<Result<ProbeEscalatedDocument, RecheckRefused>> {
+    let fiscal_number = fiscal_number.to_string();
+    let actor = actor.map(str::to_string);
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let document = match check(&mut *tx, &fiscal_number, document_id).await? {
+                Ok(document) => document,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if !fiscal_documents::return_probe_escalated_to_sent_tx(tx, document_id).await? {
+                // The check above read this row in this transaction.
+                anyhow::bail!("the document (lnd {}) did not move to SENT", document.lnd);
+            }
+            let id = document_id
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let payload = serde_json::json!({
+                "document_id": id,
+                "lnd": document.lnd,
+                "doc_type": document.doc_type.as_str(),
+                "escalated_by": document.escalated_by.event(),
+                "entrance": if actor.is_some() { "page" } else { "cli" },
+            });
+            audit_log::append_tx(
+                tx,
+                "fiscal_document",
+                &id,
+                DOCUMENT_RECHECK_REQUESTED_EVENT,
+                Severity::Info,
+                actor.as_deref(),
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok(Ok(document))
+        })
+    })
+    .await
+}
+
+/// Step 3: what the ledger says now — never what the probe was expected to do.
+async fn verdict(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: DocumentId,
+    offline_session: bool,
+) -> anyhow::Result<RecheckVerdict> {
+    let state = fiscal_documents::state_by_document_id(pool, document_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the rechecked document is gone from the ledger"))?;
+    Ok(match state {
+        DocState::Kvt1 | DocState::Kvt2 | DocState::Ack => RecheckVerdict::Confirmed { state },
+        DocState::Sent if offline_session => RecheckVerdict::NotYet(NotYet::LeftToDelivery),
+        DocState::Sent => {
+            // The probe's own trace of this question. None of its two "not yet" labels can be an
+            // older question's: the newest one before the move is the escalation's.
+            let label = transport_trace::list_for_document(pool, document_id)
+                .await?
+                .pop()
+                .and_then(|t| t.error_kind);
+            RecheckVerdict::NotYet(match label.as_deref() {
+                Some("LAST_CHK_BEHIND") => NotYet::AnswerBehind,
+                Some("LAST_CHK_TIP_SUPERSEDED") => NotYet::Superseded,
+                _ => NotYet::NoAnswer,
+            })
+        }
+        DocState::RequiresManualReconciliation => {
+            let escalated_by = fiscal_documents::probe_escalated_documents(pool, fiscal_number)
+                .await?
+                .into_iter()
+                .find(|d| d.document_id == document_id)
+                .map(|d| d.escalated_by)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the rechecked document is in manual reconciliation, not by the probe"
+                    )
+                })?;
+            RecheckVerdict::NotConfirmed(escalated_by)
+        }
+        other => anyhow::bail!("the rechecked document is {}", other.as_str()),
+    })
+}
