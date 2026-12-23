@@ -1142,10 +1142,7 @@ impl Case {
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
-            (_, false) => self
-                .unconfirmed_document(reg)
-                .await
-                .then_some("PERSON-4"),
+            (_, false) => self.unconfirmed_document(reg).await.then_some("PERSON-4"),
         }
     }
 
