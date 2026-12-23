@@ -1,29 +1,13 @@
 //! `print-service --config <settings.toml>` — serve until Ctrl-C / SIGTERM, then stop
-//! gracefully.
+//! gracefully. `print-service service install | uninstall | run` — the same as a Windows service.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::Path;
 
 use anyhow::Context;
 use clap::Parser;
-use print_service::Settings;
-
-/// After the stop: how long a device call still blocked in a thread (a hung print spooler) may
-/// delay the exit. Such a call cannot be cancelled, and the runtime would otherwise wait for it
-/// for ever.
-const BLOCKED_CALLS_AT_EXIT: Duration = Duration::from_secs(1);
-
-#[derive(Parser)]
-#[command(
-    name = "print-service",
-    version,
-    about = "Local print service: many printers, one queue each, neutral print elements over local HTTP + JSON"
-)]
-struct Cli {
-    /// The settings file (TOML).
-    #[arg(long)]
-    config: PathBuf,
-}
+use print_service::cli::{Cli, Command, ServiceCommand};
+use print_service::log::{self, LogFile};
+use print_service::{Program, Settings};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -46,34 +30,57 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(settings: Settings) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(settings.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", settings.listen))?;
-    tracing::info!(
-        listen = %settings.listen,
-        printers = settings.printers.len(),
-        inline = settings.allow_inline_printer,
-        version = env!("CARGO_PKG_VERSION"),
-        "print-service serving"
-    );
-    print_service::serve(settings, listener, shutdown_signal()).await?;
+fn console(config: &Path) -> anyhow::Result<()> {
+    let settings = Settings::load(config).context("the settings are refused")?;
+    let file = match &settings.log_file {
+        Some(path) => Some(
+            LogFile::open(path.clone())
+                .with_context(|| format!("cannot write the log file {}", path.display()))?,
+        ),
+        None => None,
+    };
+    log::init(settings.log_level, file);
+    Program::start(settings)?.run(shutdown_signal())?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn service(command: ServiceCommand) -> anyhow::Result<()> {
+    use print_service::service::{installation, windows};
+    match command {
+        ServiceCommand::Install { config, name } => {
+            let installation = installation(&config)?;
+            windows::install(&name, &std::env::current_exe()?, &installation)?;
+            println!(
+                "SERVICE_INSTALLED OK name={name} config={} log={}\n\
+                 It starts with Windows. Start it now: sc start {name}",
+                installation.config.display(),
+                installation.log.display()
+            );
+            Ok(())
+        }
+        ServiceCommand::Uninstall { name, wait_seconds } => {
+            windows::uninstall(&name, std::time::Duration::from_secs(wait_seconds))?;
+            println!(
+                "SERVICE_UNINSTALLED OK name={name}\nThe settings and the log were not touched."
+            );
+            Ok(())
+        }
+        ServiceCommand::Run { config, name } => windows::run(name, config),
+    }
+}
+
+#[cfg(not(windows))]
+fn service(_command: ServiceCommand) -> anyhow::Result<()> {
+    anyhow::bail!("Windows services exist only on Windows; use `print-service --config` here")
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let settings = Settings::load(&cli.config).context("the settings are refused")?;
-    tracing_subscriber::fmt()
-        .with_max_level(settings.log_level)
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("cannot start the async runtime")?;
-    let result = runtime.block_on(run(settings));
-    runtime.shutdown_timeout(BLOCKED_CALLS_AT_EXIT);
-    result
+    match (cli.command, cli.config) {
+        (Some(Command::Service { command }), _) => service(command),
+        (None, Some(config)) => console(&config),
+        // The parser has already asked for one of the two.
+        (None, None) => anyhow::bail!("--config <file> is required"),
+    }
 }

@@ -10,6 +10,7 @@ touching anything, and can be undone.
 GATEWAY_EXE=/path/to/prro.exe windows/setup/build.sh     # → dist/PrroWebCheckRig/ and .zip
 GATEWAY_EXE=… MIRROR_EXE=/path/to/prro-webcheck-mirror.exe windows/setup/build.sh   # prebuilt mirror
 GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # prebuilt Maria-304 tap
+GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build.sh   # prebuilt print service
 ```
 
 | In the kit | |
@@ -22,6 +23,8 @@ GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # pre
 | `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
 | `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
+| `print-service-on.cmd`, `print-service-off.cmd` | the print service (`rust/print-service`, `docs/operations/print-service.md`) as the Windows service `PrroPrintService`: `rehearsal.ps1 -Action PrintServiceOn / PrintServiceOff`. The first "on" puts the starter settings `print-service.toml` into `%ProgramData%\PrroWebCheckRig\print-service` and stops: a printer must be named there; the next one installs and starts. "off" leaves the settings and the log. Nothing else in the kit turns it on; the gateway is not involved. Ask for Administrator rights themselves. |
+| `print-service-trial.cmd` | `print-service-trial.ps1`: a trial of the print service under a service name, folder and port of its own (install → failed start → start → `GET /v1/printers` → test page into a folder → stop → uninstall), one line per step, nothing left behind when it passes. Run from the unpacked kit; `setup.cmd` does not copy it. **Not run yet** (2026-12-23) |
 | `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
 | `reconcile.cmd [--date YYYY-MM-DD \| --last] [WEBCHECK=TEST]` | `rehearsal.ps1 -Action Reconcile`: `prro-webcheck-mirror reconcile` for the pair (or every pair of the mapping) with the mapping's ports, the comparison journal and the spool — each shift's Z, WebCheck's beside the gateway's, `EQUAL` / `DIFFERS (n lines)`; numbers only. Checked by `tests/reconcile-tests.ps1` (Windows PowerShell 5.1, a stub mirror) |
 | `maria-tap-on.cmd` | `maria-tap.ps1 -Action On`: asks the Maria-304's address, copies the tap (`windows/maria304-tap`) to `%ProgramFiles%\PrroMaria304Tap`, closes its spool folder to all but SYSTEM and Administrators, installs and starts it as the Windows service `PrroMaria304Tap` on `127.0.0.1:9104`; over an installed one: stop, replace the program, start |

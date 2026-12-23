@@ -2036,6 +2036,7 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
+ "windows-service",
  "windows-sys 0.59.0",
 ]
 
