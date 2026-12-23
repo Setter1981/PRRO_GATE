@@ -258,6 +258,62 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
+/// Night run 2026-12-22 (seeds dbf0646d…, 1eca948b…): with the shift closed and the link down a
+/// shift open is refused; the program asks the SAME request again, its answer is lost (202), and
+/// the gateway finishes the opening by itself. The witness must know the shift may have moved.
+#[test]
+fn witness_a_refused_shift_open_asked_again_may_complete() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::DropAt { n: 1, took: true },
+            Op::ReplayLast { reg: 0 },
+        ],
+    );
+}
+
+/// The same for a Z refused, asked again under the next shift.
+#[test]
+fn witness_a_refused_z_asked_again_may_complete() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ZReport { reg: 0 },
+            Op::LinkUp,
+            Op::ShiftOpen { reg: 0 },
+            Op::DropAt { n: 1, took: true },
+            Op::Replay { reg: 0, i: 3 },
+        ],
+    );
+}
+
+/// The same request done when it is asked again: it moves the shift past the shift documents asked
+/// after its refusal and before its second asking.
+#[test]
+fn witness_a_refused_shift_open_asked_again_is_the_newest() {
+    use lane::{Down, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::ZReport { reg: 0 },
+            Op::LinkDown(Down::Refused),
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::ShiftOpen { reg: 0 },
+            Op::ZReport { reg: 0 },
+            Op::Replay { reg: 0, i: 3 },
+        ],
+    );
+}
+
 /// The person's ruling by the truth on register 0's held document.
 const TRUTHFUL_RULING: lane::Op = lane::Op::Person {
     reg: 0,
