@@ -129,13 +129,9 @@ async fn online_confirm_on_ledger(
     let Some(observed) = observed else {
         return confirm;
     };
-    let below = fiscal_documents::submitted_below_lnd_with_number(
-        pool,
-        fiscal_number,
-        doc_lnd,
-        &observed,
-    )
-    .await;
+    let below =
+        fiscal_documents::submitted_below_lnd_with_number(pool, fiscal_number, doc_lnd, &observed)
+            .await;
     let recorded = match below {
         Ok(None) => return confirm,
         Ok(Some(returned_lnd)) => commit_answer_behind_envelope(
