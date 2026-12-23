@@ -39,7 +39,7 @@
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::RuntimeView;
-use crate::db::models::enums::{DocState, NodeMode, Severity, ShiftState};
+use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::fiscal_documents::{self, ProbeEscalatedDocument, ProbeEscalation};
 use crate::db::repositories::ingress_inbox::{self, RecheckRequest};
@@ -50,8 +50,8 @@ use crate::db::tx::with_immediate;
 /// `SENT` on the operator's request.
 pub const DOCUMENT_RECHECK_REQUESTED_EVENT: &str = "OPERATOR_DOCUMENT_RECHECK_REQUESTED";
 
-/// Said with "confirmed" when the document's request had been closed and was reopened: its client had
-/// been told "rejected". The page's banner and the command line print the same sentence.
+/// Said with "confirmed" of a receipt whose request had been closed and was reopened: its client had
+/// been told "rejected" ([`Rechecked::may_be_a_second_receipt`]). The page's banner and the command line print the same sentence.
 pub const SECOND_RECEIPT_WARNING: &str =
     "Якщо цей чек після відмови пробивали повторно, у ДПС два \
      чеки: за потреби оформіть повернення.";
@@ -217,7 +217,17 @@ pub struct Rechecked {
     pub server_fiscal_no: Option<String>,
     /// The document's request had been closed by the inbox reaper and was reopened.
     pub request_reopened: bool,
+    pub doc_type: DocType,
     pub verdict: RecheckVerdict,
+}
+
+impl Rechecked {
+    /// Whether "confirmed" comes with [`SECOND_RECEIPT_WARNING`]: the client had been told
+    /// "rejected", and the document is a receipt — a Z, a shift opening or an offline session's
+    /// BEGIN / END is not rung again.
+    pub fn may_be_a_second_receipt(&self) -> bool {
+        self.request_reopened && fiscal_documents::is_z_quiescence_receipt(self.doc_type)
+    }
 }
 
 /// A recheck that was not carried out.
@@ -277,6 +287,7 @@ pub async fn recheck(
         lnd: document.lnd,
         server_fiscal_no: document.server_fiscal_no,
         request_reopened,
+        doc_type: document.doc_type,
         verdict: verdict(pool, fiscal_number, document_id, offline_session).await?,
     })
 }

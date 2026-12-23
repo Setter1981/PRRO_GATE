@@ -1114,6 +1114,76 @@ async fn the_command_line_rechecks_through_the_running_service_with_its_exit_cod
     assert_eq!(actors, vec![None, None], "the command line's");
 }
 
+/// Not a receipt — nobody rings a Z again as a sale: "confirmed" says nothing more, on the page and
+/// on the command line, though the request was reopened.
+#[tokio::test]
+async fn a_z_confirmed_with_its_request_reopened_warns_of_no_second_receipt() {
+    for by_the_page in [false, true] {
+        let g = an_unconfirmed(Z, Says::Empty).await;
+        let pool = g.app.db();
+        let own = server_number(pool, "probed").await.expect("its number");
+        reap(pool).await;
+        g.tax.show_as_latest(&own);
+        if by_the_page {
+            let id = id_of(pool, "probed").await;
+            let (status, text) = page(&g).await.press(id, true).await;
+            assert_eq!(status, 200);
+            assert!(text.contains("ДПС підтвердила документ."), "{text}");
+            assert!(!text.contains(SECOND_RECEIPT), "{text}");
+        } else {
+            assert_said(&recheck(&g).await, 0, "CONFIRMED", "document_state=");
+        }
+        let (_, payload) = &audit_rows(pool, REQUESTED).await[0];
+        assert_eq!(payload["request_reopened"], true);
+        assert_eq!(doc_state(pool, "probed").await, "ACK");
+        assert_eq!(request_status(pool).await, "DONE");
+    }
+}
+
+// ─── the inbox reaper beside the action ─────────────────────────────────────────
+
+/// The recheck puts the document back to `SENT` between the reaper's read (the document in manual
+/// reconciliation, its request open) and its write: the reaper leaves the request alone and writes
+/// nothing, and the document is confirmed with it.
+///
+/// No hook: the move's transaction holds the write lock while the reaper reads what is committed;
+/// the reaper's own transaction waits for the lock. `raced == 1` is the proof that it had read
+/// before the move was committed.
+#[tokio::test]
+async fn the_reaper_leaves_the_request_of_a_document_put_back_under_it() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    let id = id_of(pool, "probed").await;
+    let mark = audit_mark(pool).await;
+    let was = request_row(pool, "probed").await;
+    let (holds, held) = tokio::sync::oneshot::channel();
+    let moving = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let moved = return_probe_escalated_to_sent_tx(tx, id).await?;
+            holds.send(()).expect("the reaper waits");
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            Ok(moved)
+        })
+    });
+    let reaping = async {
+        held.await.expect("the lock is held");
+        inbox_reaper::sweep(pool, None).await
+    };
+    let (moved, swept) = tokio::join!(moving, reaping);
+    assert!(moved.expect("the move"));
+    let swept = swept.expect("a sweep");
+    assert_eq!((swept.raced, swept.failed_terminalised), (1, 0), "{swept:?}");
+    assert_eq!(request_row(pool, "probed").await, was);
+    assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
+
+    g.tax.show_as_latest(&own);
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    assert_eq!(request_status(pool).await, "DONE");
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 // ─── 10. the one move ───────────────────────────────────────────────────────────
 
 /// The move itself, without the action's check in front of it: `true` and `SENT` for a document in

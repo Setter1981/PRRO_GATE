@@ -31,7 +31,9 @@
 //! — only rows whose lease/arrival is older than the threshold are touched, so a
 //! live in-flight fiscalize (leased seconds ago, doc not yet minted) is never
 //! reaped mid-flight. The per-row CAS guard (`WHERE status = <prior>`) makes a
-//! lost race a clean no-op.
+//! lost race a clean no-op, and so does the document's state read again in the
+//! same transaction: a document the operator's recheck has just put back to
+//! `SENT` (`document_recheck`) keeps its request open.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -68,8 +70,8 @@ pub struct ReaperSummary {
     pub failed_terminalised: usize,
     /// row + IN-FLIGHT doc → UNTOUCHED (recon owns the doc; zero writes).
     pub in_flight_skipped: usize,
-    /// The CAS affected zero rows — the row's status changed under us (a live
-    /// worker won the race).  No-op, not an error.
+    /// Nothing was written — the row's status, or its document's state, changed
+    /// under us (a live worker won the race).  No-op, not an error.
     pub raced: usize,
 }
 
@@ -119,7 +121,8 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
 
         // Doc-join + SSOT classification (D-R3 — the SAME truth `resolve_replay`
         // answers with).  The read is pool-bound (outside any write-tx, INV #1);
-        // a between-read-and-CAS change is caught by the CAS guard below.
+        // a between-read-and-CAS change, of the row or of the document, is caught
+        // inside `apply_reap`'s transaction.
         let doc = fiscal_documents::terminal_outcome_by_request_id(pool, &request_id).await?;
 
         let action = match &doc {
@@ -157,8 +160,8 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
 
         let marked = apply_reap(pool, request_id, &prior_status, action).await?;
         if !marked {
-            // The CAS matched zero rows — the status changed under us (a live
-            // worker won the race, or a concurrent sweep already reaped it).
+            // The status or the document changed under us (a live worker won the
+            // race, or a concurrent sweep already reaped it).
             summary.raced += 1;
             continue;
         }
@@ -174,6 +177,8 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
 
 /// Apply one reap under a CAS guard, atomically with its audit row (D-R2: the
 /// ONLY writes are `ingress_inbox.status` + `audit_log`; INV #1 short tx).
+/// The document is read again here: no longer in the state `action` was decided by
+/// → the row is left alone and nothing is written.
 /// Returns whether the guarded CAS actually marked a row.
 async fn apply_reap(
     pool: &SqlitePool,
@@ -196,11 +201,15 @@ async fn apply_reap(
         to_done,
         event,
         severity,
-        ..
+        doc_state: judged_by,
     } = action;
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
+            let now = fiscal_documents::terminal_outcome_by_request_id_on(tx, &request_id).await?;
+            if now.map(|o| o.state) != judged_by {
+                return Ok(false);
+            }
             let marked = if to_done {
                 ingress_inbox::mark_done_tx(tx, &request_id).await?
             } else if from_new {

@@ -554,7 +554,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                         "CONFIRMED",
                         format!("document_state={}", state.as_str()),
                     )];
-                    if o.request_reopened {
+                    if o.may_be_a_second_receipt() {
                         lines.push(SECOND_RECEIPT_WARNING.to_string());
                     }
                     ok(lines)

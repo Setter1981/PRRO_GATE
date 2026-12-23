@@ -997,13 +997,23 @@ pub async fn terminal_outcome_by_request_id(
     pool: &SqlitePool,
     request_id: &[u8; 16],
 ) -> sqlx::Result<Option<TerminalOutcome>> {
-    let own = terminal_outcome_of_request(pool, request_id).await?;
+    let mut conn = pool.acquire().await?;
+    terminal_outcome_by_request_id_on(&mut conn, request_id).await
+}
+
+/// [`terminal_outcome_by_request_id`] on the caller's connection — inside its write transaction,
+/// where what is read cannot change before what is written.
+pub async fn terminal_outcome_by_request_id_on(
+    conn: &mut sqlx::SqliteConnection,
+    request_id: &[u8; 16],
+) -> sqlx::Result<Option<TerminalOutcome>> {
+    let own = terminal_outcome_of_request(&mut *conn, request_id).await?;
     // The replay redirect of a request whose send never left: its own document rests
     // `ABORTED` and the request was served again, offline, under the derived request id —
     // that document is the request's answer (to the first pass, to every replay, to the reaper).
     match &own {
         Some(o) if o.state == DocState::Aborted => {
-            match terminal_outcome_of_request(pool, &reissue_request_id(request_id)).await? {
+            match terminal_outcome_of_request(conn, &reissue_request_id(request_id)).await? {
                 Some(reissued) => Ok(Some(reissued)),
                 None => Ok(own),
             }
@@ -1038,10 +1048,13 @@ pub fn reissue_idempotency_key(original: &[u8; 16]) -> String {
 }
 
 /// The request's OWN document, without the re-issue redirect.
-pub(crate) async fn terminal_outcome_of_request(
-    pool: &SqlitePool,
+pub(crate) async fn terminal_outcome_of_request<'e, E>(
+    executor: E,
     request_id: &[u8; 16],
-) -> sqlx::Result<Option<TerminalOutcome>> {
+) -> sqlx::Result<Option<TerminalOutcome>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_as::<_, TerminalOutcome>(
         "SELECT lower(hex(document_id)) AS document_id, \
                 state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop, \
@@ -1052,7 +1065,7 @@ pub(crate) async fn terminal_outcome_of_request(
          LIMIT 1",
     )
     .bind(&request_id[..])
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
 }
 
@@ -1337,8 +1350,8 @@ impl AnswerBehindDocument {
     }
 }
 
-/// The document types [`list_shift_pending_receipts_for_z_quiescence`] waits for.
-fn is_z_quiescence_receipt(doc_type: DocType) -> bool {
+/// The document types [`list_shift_pending_receipts_for_z_quiescence`] waits for: the receipts.
+pub(crate) fn is_z_quiescence_receipt(doc_type: DocType) -> bool {
     matches!(
         doc_type,
         DocType::Sell

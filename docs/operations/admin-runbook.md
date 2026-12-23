@@ -428,8 +428,10 @@ closed "rejected" — at every start of the service, or once the request is fift
 the client (1C, the till) had been answered "rejected" for that request. The recheck reopens it: once
 the document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in
 the shift's totals. **A sale rung again in the meantime is a second real receipt**: the tax service
-holds both. The page then adds to «ДПС підтвердила документ.», and the command prints on a second line:
-«Якщо цей чек після відмови пробивали повторно, у ДПС два чеки: за потреби оформіть повернення.» Not
+holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
+підтвердила документ.», and the command prints on a second line: «Якщо цей чек після відмови пробивали
+повторно, у ДПС два чеки: за потреби оформіть повернення.» A Z report, a shift opening or an offline
+session's start / end gets the first sentence only. Not
 confirmed again, the request is closed "rejected" as before. The sentence comes with "confirmed" only:
 after `NOT_YET` look yourself whether the sale was rung again (`request_reopened` in the audit row
 below).

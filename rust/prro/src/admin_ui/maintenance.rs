@@ -1318,7 +1318,7 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         ),
         // Which "not yet" it was is in the command's own line, shown under the banner.
         ActionOutcome::DocumentRechecked(o) => match &o.verdict {
-            RecheckVerdict::Confirmed { .. } if o.request_reopened => (
+            RecheckVerdict::Confirmed { .. } if o.may_be_a_second_receipt() => (
                 Tone::Ok,
                 format!(
                     "ДПС підтвердила документ. {}",
