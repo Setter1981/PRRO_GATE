@@ -1735,7 +1735,7 @@ impl Case {
     ) {
         let gaps = self.gaps(reg).await;
         let before = gaps.hold.as_ref().map(|h| h.reservation_hex.clone());
-        if !before.as_ref().is_some_and(|h| !ruled.contains(h)) {
+        if before.as_ref().is_none_or(|h| ruled.contains(h)) {
             return;
         }
         self.findings.insert("CODES-4");
