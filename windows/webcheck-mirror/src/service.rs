@@ -11,6 +11,9 @@
 //! * `prro-webcheck-mirror service uninstall --name NAME` stops it gracefully and takes it off
 //!   the list of services; the state file, the journal and the logs are not touched.
 //!
+//! With `--answer` before `--` the service is `answer` instead ([`Runs`]): the same install,
+//! uninstall, log and stop; what it does while it runs is `answer_service::serve_as_service`.
+//!
 //! What is here does not depend on Windows (the service's command line, its log, the loop it
 //! runs, the stop signal); what talks to the service manager is `service_windows`, compiled on
 //! Windows only — the same split as the gateway's (`rust/prro/src/runtime/service/`).
@@ -30,7 +33,7 @@ use crate::run::{
 };
 use crate::translate::Config;
 
-/// Log files are `<LOG_PREFIX>-YYYY-MM-DD.log`.
+/// The mirror's log files are `<LOG_PREFIX>-YYYY-MM-DD.log`.
 pub const LOG_PREFIX: &str = "webcheck-mirror-service";
 /// How many days of log files are kept.
 pub const LOG_KEEP_DAYS: usize = 30;
@@ -45,20 +48,73 @@ pub const NAME_MAX_CHARS: usize = 80;
 /// code `run` exits with in a console).
 pub const EXIT_REFUSED: u32 = 2;
 
+/// The exit code of a service that could not begin: its address is taken, its state file cannot
+/// be read, its heartbeat folder cannot be made.
+pub const EXIT_NOT_STARTED: u32 = 1;
+
+/// Which of the program's commands a service runs. An installed service's command line without
+/// `--answer` is the mirror's, as it was before there was a choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// `run --follow`.
+    Follow,
+    /// `answer`.
+    Answer,
+}
+
+impl Runs {
+    /// The command as it is typed in a console.
+    pub fn in_a_console(self) -> &'static str {
+        match self {
+            Self::Follow => "run --follow",
+            Self::Answer => "answer",
+        }
+    }
+
+    /// The name of its log files.
+    pub fn log_prefix(self) -> &'static str {
+        match self {
+            Self::Follow => LOG_PREFIX,
+            Self::Answer => "webcheck-answer-service",
+        }
+    }
+
+    /// The name in the Services list.
+    pub fn display_name(self, name: &str) -> String {
+        match self {
+            Self::Follow => format!("PRRO WebCheck mirror ({name})"),
+            Self::Answer => format!("PRRO WebCheck answer ({name})"),
+        }
+    }
+}
+
+/// What the service manager is told of a service beside its command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub display_name: String,
+    pub description: String,
+    /// How long a stop may take when the machine goes down; `None`: Windows' own limit.
+    pub shutdown_within: Option<Duration>,
+    /// Start it again also after it stopped by itself with an error, not only after a crash.
+    pub again_after_an_error: bool,
+}
+
 /// A `service` command, read from the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `service install --name NAME [--log-dir DIR] -- <run's arguments>`.
+    /// `service install [--answer] --name NAME [--log-dir DIR] -- <its command's arguments>`.
     Install {
+        runs: Runs,
         name: String,
         log_dir: Option<PathBuf>,
         run_args: Vec<String>,
     },
     /// `service uninstall --name NAME [--wait-seconds N]`.
     Uninstall { name: String, wait: Duration },
-    /// `service run --name NAME [--log-dir DIR] -- <run's arguments>`: what the service manager
-    /// starts.
+    /// `service run [--answer] --name NAME [--log-dir DIR] -- <its command's arguments>`: what
+    /// the service manager starts.
     Run {
+        runs: Runs,
         name: String,
         log_dir: Option<PathBuf>,
         run_args: Vec<String>,
@@ -82,8 +138,8 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// Read the arguments after `service`. The service's own options come before `--`; everything
-/// after the first `--` is `run`'s, passed on untouched (checked by the caller, as `run` checks
-/// them).
+/// after the first `--` is `run`'s (`answer`'s with `--answer`), passed on untouched (checked by
+/// the caller, as that command checks them).
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let Some((action, rest)) = args.split_first() else {
         return Err("service needs install | uninstall | run".to_owned());
@@ -101,6 +157,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut name = None;
     let mut log_dir = None;
     let mut wait_seconds = None;
+    let mut runs = Runs::Follow;
     let mut own = own.iter();
     while let Some(arg) = own.next() {
         let mut value = || {
@@ -110,6 +167,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         match (action, arg.as_str()) {
             (_, "--name") => name = Some(value()?.clone()),
             ("install" | "run", "--log-dir") => log_dir = Some(PathBuf::from(value()?)),
+            ("install" | "run", "--answer") => runs = Runs::Answer,
             ("uninstall", "--wait-seconds") => {
                 let text = value()?;
                 let seconds = text
@@ -128,11 +186,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     check_name(&name)?;
     match (action, run_args) {
         ("install", Some(run_args)) => Ok(Command::Install {
+            runs,
             name,
             log_dir,
             run_args,
         }),
         ("run", Some(run_args)) => Ok(Command::Run {
+            runs,
             name,
             log_dir,
             run_args,
@@ -145,28 +205,41 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Err("service uninstall takes no `--` and no run arguments".to_owned())
         }
         _ => Err(format!(
-            "service {action}: put `--` between --name NAME and the arguments of `run`"
+            "service {action}: put `--` between --name NAME and the arguments of `{}`",
+            if runs == Runs::Answer {
+                "answer"
+            } else {
+                "run"
+            }
         )),
     }
 }
 
 /// The arguments the service manager starts the program with: `service run`, the name, the
-/// log folder, `--`, then `run`'s arguments one by one — each its own argument, so a path with
-/// spaces stays one (the service manager's library quotes each when it writes the command line).
-pub fn launch_arguments(name: &str, log_dir: &Path, run_args: &[String]) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["service", "run", "--name", name, "--log-dir"]
-        .iter()
-        .map(OsString::from)
-        .collect();
+/// log folder, `--`, then its command's arguments one by one — each its own argument, so a path
+/// with spaces stays one (the service manager's library quotes each when it writes the command
+/// line).
+pub fn launch_arguments(
+    runs: Runs,
+    name: &str,
+    log_dir: &Path,
+    run_args: &[String],
+) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["service", "run"].iter().map(OsString::from).collect();
+    if runs == Runs::Answer {
+        arguments.push(OsString::from("--answer"));
+    }
+    arguments.extend(["--name", name, "--log-dir"].iter().map(OsString::from));
     arguments.push(log_dir.as_os_str().to_os_string());
     arguments.push(OsString::from("--"));
     arguments.extend(run_args.iter().map(OsString::from));
     arguments
 }
 
-/// The log folder when none is given: `logs` beside the journal.
-pub fn default_log_dir(journal: &Path) -> PathBuf {
-    journal
+/// The log folder when none is given: `logs` beside the mirror's journal, or `answer`'s state
+/// file.
+pub fn default_log_dir(beside: &Path) -> PathBuf {
+    beside
         .parent()
         .map_or_else(|| PathBuf::from("logs"), |folder| folder.join("logs"))
 }
@@ -196,6 +269,18 @@ impl StopSignal {
 
     pub fn is_requested(&self) -> bool {
         *self.flag()
+    }
+
+    /// Wait until a stop is asked for, however long that takes.
+    pub fn wait(&self) {
+        let mut flag = self.flag();
+        while !*flag {
+            flag = self
+                .inner
+                .1
+                .wait(flag)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Wait until a stop is asked for or `timeout` passes; `true` when a stop was asked for.
@@ -426,6 +511,13 @@ impl<G: Gateway> Follow<'_, G> {
     }
 }
 
+/// The log's line about a service whose arguments are refused.
+pub(crate) fn refused(name: &str, command: &str, message: &str) -> String {
+    // The usage text a console shows after a refusal is of no use in the log.
+    let reason = message.split("\n\n").next().unwrap_or_default();
+    format!("service {name}: its {command} arguments are refused, it stops: {reason}")
+}
+
 /// What the service does while it runs: follow the spool with `settings` until `stop`, writing
 /// to `log` what `run` would print, each closed shift compared by itself (see [`serve_with`]).
 /// Returns the exit code the service manager records: 0 — stopped as asked; [`EXIT_REFUSED`] —
@@ -455,11 +547,7 @@ pub fn serve_with(
     let settings = match settings {
         Ok(settings) => settings,
         Err(message) => {
-            // The usage text a console shows after a refusal is of no use in the log.
-            let reason = message.split("\n\n").next().unwrap_or_default();
-            log(&format!(
-                "service {name}: its run arguments are refused, it stops: {reason}"
-            ));
+            log(&refused(name, "run", &message));
             return EXIT_REFUSED;
         }
     };
