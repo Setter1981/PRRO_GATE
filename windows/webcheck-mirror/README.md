@@ -296,6 +296,7 @@ prro-webcheck-mirror answer --gateway http://127.0.0.1:8080 ^
 | `--state FILE` | Sessions, the cashier of each register's open shift, documents without a known outcome (**with their whole command** — receipts), orphans. Written before a document is sent. A damaged file refuses the start: look at it before removing it. |
 | `--journal-dir DIR` | `calls-YYYYMMDD.jsonl`, one line per answered call. |
 | `--answer-wait SECONDS` | How long a document still in progress is waited for: 120 by default, at most 180. |
+| `--print-url URL`, `--printer-map FN=NAME`, `--print-timeout-ms N`, `--print-url-by-session PORT` | The paper: see **What is printed** below. Without them nothing is printed. |
 
 It runs in a console until stopped. `service install` does not take it yet.
 
@@ -307,7 +308,8 @@ POST /v1/addin/call
  "method":14,"name":"ProcessCheck","params":["4000000001",false,"<CheckPackage>…",0,0,"",""]}
 200 {"v":1,"ret":true,"params":[… as many …],"error":null}      or  "error":{"code":8,"text":"…"}
 
-GET /v1/addin/state     sessions, documents without a known outcome, orphans — no receipt, no cashier
+GET /v1/addin/state     sessions, documents without a known outcome, orphans, documents that were
+                        not printed — no receipt, no cashier
 ```
 
 `ts_session`, the Windows session of the 1C process, may be absent. `/v1/addin/state` shows it.
@@ -351,6 +353,53 @@ is here a refusal the cashier sees, with the code — the reuse is literal, so w
 cannot sell is that list. Of its own: `CASHIER_UNKNOWN` (neither the call nor an `OpenShift` seen by
 this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
 
+**What is printed.** With an address and a printer, an issued document is handed to the
+[print service](../../docs/operations/print-service.md), a program of its own on this PC:
+
+```
+    --print-url http://127.0.0.1:9120 --printer-map 4000000001=front
+```
+
+| | |
+|---|---|
+| `--print-url URL` | The print service: `http://127.0.0.1:PORT`, a loopback address as numbers; anything else is refused at the start. Not given: nothing is printed. |
+| `--printer-map FN=NAME` | **1C's** register number (the left one of `--fn-map`) and the printer's name in the print service's settings. Repeatable. A register without one is not printed. |
+| `--print-timeout-ms N` | How long the print service may take to answer: 3000 by default, at most 10000. |
+| `--print-url-by-session PORT` | For a terminal server: the call of Windows session N goes to `http://127.0.0.1:PORT+N`. A call whose session is not known goes to `--print-url`. |
+
+- Printed: the receipt of `ProcessCheck` (sale, return, cash advance), unless its parameter 1
+  says it is electronic; the Z of `CloseShift`; the X of `PrintXReport`; the service receipt of
+  `CashInOutcome`. Not the shift's opening. The text is the gateway's own print block.
+- A document whose outcome was not known is printed when it is found issued: by the same receipt
+  repeated, before another document (the orphan's receipt comes out first), or by a status read.
+- The job's id is the gateway's document id, and the print service does not print the same id
+  twice. It remembers ids until it is restarted, the last 200 of a printer: a document handed
+  over again after that comes out a second time.
+- **What becomes of the paper never changes the answer to 1C**: an issued document stays issued.
+  What was not printed is a line of the journal (`Answer.NotPrinted`: register, document, code)
+  and stands in `/v1/addin/state` under `not_printed` until something of that register is printed
+  (at most the last 100 of a register). The service takes a job into its queue; what the printer
+  does later (no paper, switched off) is seen in the print service, not here.
+- `PrintByCheckFn` prints one more copy: its parameter is the receipt's fiscal number, or an XML
+  with exactly one attribute or text that could be one. Anything else, a receipt the gateway does
+  not have, or a copy that was not printed is `false` with the reason. **What a real 1C sends in
+  this parameter is not known.**
+
+| code | why it was not printed |
+|---|---|
+| `PRINT_SERVICE_UNREACHABLE` | Nobody listens at the address. |
+| `PRINT_SERVICE_NO_ANSWER` | It took the job and did not answer in time; it may still print it. |
+| `PRINT_SERVICE_BAD_ANSWER` | What answered is not the print service. |
+| `NO_PRINT_ADDRESS` | The call's session is not known (or gives no port) and there is no address for it. |
+| `NO_PRINT_BLOCK`, `UNKNOWN_PRINT_BLOCK` | The gateway gave nothing to print, or an element this version does not know. |
+| any other | The gateway's `print_error`, or the print service's `reason_code` (`unknown_printer`, `queue_full`, `char_not_in_code_page`, …). |
+
+The paper's width, the code page, the cut and the driver are the **print service's settings**, not
+this program's. Its default code page `cp866` has no Ukrainian `і` and `ґ`: every receipt is then
+refused with `char_not_in_code_page`. Set `cp1251` or `cp1125` for the printer, or the
+`windows_driver` method, which has no code page. The width of the text is the register's setting at the
+gateway; the lines are laid out again for the printer.
+
 **Different from WebCheck, on purpose**
 
 - The *check number* (`ProcessCheck`, `GetCurrentStatus`) is the register's **local document
@@ -359,8 +408,8 @@ this service names a cashier — open the shift through it), `STATE_NOT_SAVED`.
 - The name, description and version are ours; the site address is empty.
 - `shiftCashInOut` of `CloseShift` is ignored: what the drawer keeps over the night is the
   gateway's setting. A return names no original receipt (the package carries no number of it).
-- `PrintByCheckFn` and `DoAdditionalAction` answer false. The key's file and password are
-  accepted by the class and go nowhere: the gateway holds the keys.
+- `DoAdditionalAction` answers false, and so does `PrintByCheckFn` without a printer. The key's
+  file and password are accepted by the class and go nowhere: the gateway holds the keys.
 - `GetLineLength` is the paper width of the register's last printable document at the gateway, 32
   when it has none.
 
@@ -371,8 +420,13 @@ the register's value is kept. Beyond the spool's fields: `answer_error`, `sessio
 Nothing of a receipt, no cashier and no key is printed to the console.
 
 **Several Windows sessions (a terminal server).** One service serves the whole PC, whichever
-session it runs in: the loopback address, the state file and the journal are the PC's. Per session
-is only 1C and its add-in object (`session`, `ts_session`).
+session it runs in: the loopback address, the state file, the journal and the list of what was not
+printed are the PC's. Per session are 1C and its add-in object (`session`, `ts_session`) and, with
+`--print-url-by-session`, the print service: a printer redirected into a session is seen only
+there, so each session runs its own on the port `PORT` + the session's number. That number is
+Windows' (`query session`) and may be another one at the next logon, and the port with it:
+whatever starts a session's print service must give it the port. A document is printed in the
+session that made it, whichever one's call finds it issued.
 
 ## What is translated
 
@@ -496,7 +550,9 @@ Known simplifications of what IS sent:
 
 ## Build and test
 
-A standalone package — not a member of the gateway workspace under `rust/`.
+A standalone package — not a member of the gateway workspace under `rust/`. It takes one crate
+from there by its path, `rust/print-contract` (the print service's JSON, serde types only), so it
+is built from a whole checkout.
 
 ```
 cd windows/webcheck-mirror
@@ -736,6 +792,12 @@ The second entrance (2026-12-22, Linux, on the build server):
 
 `answer` (2026-12-23, Linux, on the build server):
 
+- The paper: `src/printing.rs` (9 tests: each kind of item converted, the addresses) and 10 tests
+  in `tests/answer_service.rs` against a stub print service — what is printed and what is not,
+  the same reply to 1C with the print service down, silent or refusing, the list of what was not
+  printed, the same document under the same job id, the session's own print service, the copy.
+  The request is read by the print service's own types. **Not verified:** a real print service, a
+  real printer, a terminal server, what a real 1C sends to `PrintByCheckFn`.
 - 33 tests: `tests/answer_reply.rs` (every method's reply, both outcomes, as a pure function; the
   fixture of names and numbers), `tests/answer_service.rs` (the program's engine over HTTP against
   a stub gateway: the three outcomes; each branch of "ask about the earlier one", with the number

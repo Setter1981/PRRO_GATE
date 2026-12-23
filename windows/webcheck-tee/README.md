@@ -162,7 +162,7 @@ them, without the XML WebCheck used to write back), but do not leave a `run` wat
 | The COM registration, the mode and the address (HKLM) — every cashier is in the same mode | The 1C process, its add-in objects |
 | The spool folder and its day's file (a machine-wide lock keeps lines whole; `ts_session` and `pid` say whose they are) | — |
 | The heartbeat file: the last writer's | — |
-| The answering service, its state and journal | — |
+| The answering service, its state and journal | The print service, when the answering service is given `--print-url-by-session` (else one for the PC) |
 
 A Windows user who may not write into `%ProgramData%\PrroWebCheckTee`, or not into a file another
 user created there, is still answered; his lines are lost and counted (`spool_write_failed`). *Not
