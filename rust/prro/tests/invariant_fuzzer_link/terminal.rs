@@ -67,6 +67,8 @@ pub struct Hit {
     pub command: &'static str,
     pub document: String,
     pub state: String,
+    /// The "read answers" finding that sent the document to manual reconciliation, if one did.
+    pub finding: Option<&'static str>,
     /// The answers in their order; `at` — the first terminal one.
     pub given: Vec<Given>,
     pub at: usize,
@@ -78,14 +80,15 @@ impl Hit {
         let replay = (self.given.iter().skip(1).last())
             .map_or("never replayed".to_string(), Given::text);
         format!(
-            "{} {} on r{}: the tax service took its document {} (now {} in the ledger); its first \
-             answer: {}\nTRACE   the terminal answer (number {} of {}): {}\nTRACE   its last \
+            "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
+             {:?}); its first answer: {}\nTRACE   the terminal answer (number {} of {}): {}\nTRACE   its last \
              replay: {replay}",
             self.idem,
             self.command,
             self.reg,
             self.document,
             self.state,
+            self.finding,
             self.given[0].text(),
             self.at + 1,
             self.given.len(),
@@ -200,6 +203,7 @@ impl Case {
                 reg: q.reg,
                 idem: q.idem.clone(),
                 command: q.command,
+                finding: (self.reads.as_ref()).and_then(|r| r.finding_over(&document)),
                 document,
                 state: state.unwrap_or_else(|| "NOT A ROW".into()),
                 given,

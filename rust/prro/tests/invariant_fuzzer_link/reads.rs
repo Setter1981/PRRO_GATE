@@ -626,6 +626,14 @@ impl Reads {
             .find(|t| t.reg == reg && t.mark == Mark::Shift)
     }
 
+    /// The finding that left document `id` where it is (P12's record).
+    pub fn finding_over(&self, id: &str) -> Option<&'static str> {
+        self.taints
+            .iter()
+            .find(|t| matches!(&t.mark, Mark::Document(d) if d == id))
+            .map(|t| t.finding)
+    }
+
     fn document_taint(&self, id: &str) -> bool {
         self.taints
             .iter()

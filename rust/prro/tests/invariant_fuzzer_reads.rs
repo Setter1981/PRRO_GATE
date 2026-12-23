@@ -135,21 +135,7 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
 
 /// PRRO_GATE-dhll, the smallest case: a sale whose own confirmation is told the document before it.
 fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
-    ReadsCase {
-        regs: 1,
-        bare: false,
-        ops: vec![
-            Op::ReadFault {
-                reg: 0,
-                kind: FaultKind::Lag(1),
-                calls: 1,
-            },
-            Op::Doc {
-                reg: 0,
-                kind: Kind::Sale,
-            },
-        ],
-    }
+    a_sale_between((FaultKind::Lag(1), 1), Vec::new())
 }
 
 /// Red until PRRO_GATE-dhll is fixed: the tax service took the sale, the cashier is refused (500
@@ -159,6 +145,67 @@ fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
             register refuses a sale the tax service took"]
 fn dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind() {
     reads::run_case_masked(&a_sale_confirmed_with_the_document_before_it(), false, false);
+}
+
+/// One register: `before`, a sale, `after`.
+fn a_sale_between(before: (FaultKind, usize), after: Vec<Op>) -> ReadsCase {
+    let mut ops = vec![
+        Op::ReadFault {
+            reg: 0,
+            kind: before.0,
+            calls: before.1,
+        },
+        Op::Doc {
+            reg: 0,
+            kind: Kind::Sale,
+        },
+    ];
+    ops.extend(after);
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops,
+    }
+}
+
+/// P12, READ-1's other half: the inline confirm is told "no document of this register" (OK, an
+/// empty id) about the sale it has just sent. The same answer as dhll's.
+#[test]
+#[ignore = "P12 over READ-1: a finding, not fixed: the inline confirm told \"no document\" refuses a \
+            sale the tax service took"]
+fn p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document() {
+    let case = a_sale_between((FaultKind::EmptyAnswer, 1), Vec::new());
+    reads::run_case_masked(&case, false, false);
+}
+
+/// P12 over READ-2: the sale is answered 202 (its confirmation silent, an ordinary fault); the
+/// convergence's tick is told the document before it, once, and sends the sale to manual
+/// reconciliation; from then on the key is refused.
+#[test]
+#[ignore = "P12 over READ-2: a finding, not fixed: a sale answered 202 and taken is refused for good \
+            after one late answer to the tick"]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_the_tick() {
+    let late = Op::ReadFault {
+        reg: 0,
+        kind: FaultKind::Lag(1),
+        calls: 1,
+    };
+    let case = a_sale_between((FaultKind::Silent, 1), vec![late, Op::Ticks(1)]);
+    reads::run_case_masked(&case, false, false);
+}
+
+/// P12 over READ-3: the same, the late answer given to a start.
+#[test]
+#[ignore = "P12 over READ-3: a finding, not fixed: a sale answered 202 and taken is refused for good \
+            after one late answer to a start"]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start() {
+    let late = Op::ReadFault {
+        reg: 0,
+        kind: FaultKind::Lag(1),
+        calls: 1,
+    };
+    let case = a_sale_between((FaultKind::Silent, 1), vec![late, Op::Reboot]);
+    reads::run_case_masked(&case, false, false);
 }
 
 /// The same case as the lanes judge it: P12 sees it, and it is that known case and no other. (It
