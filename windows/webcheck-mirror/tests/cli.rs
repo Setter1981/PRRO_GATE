@@ -610,7 +610,7 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
         "--fn-map",
         "4000000001=4000162280",
         "--cashier-map",
-        "3123456789=3685909053",
+        "3123456789=3987654321",
         spool_dir.to_str().unwrap(),
     ];
 
@@ -634,7 +634,7 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
     // --cashier-map reached the commands, the test register's number too.
     assert!(
         sent.iter()
-            .all(|c| c["cashier_id"] == "3685909053" && c["fiscal_number"] == "4000162280"),
+            .all(|c| c["cashier_id"] == "3987654321" && c["fiscal_number"] == "4000162280"),
         "{sent:?}"
     );
     assert_eq!(

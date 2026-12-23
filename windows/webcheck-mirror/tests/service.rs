@@ -322,7 +322,7 @@ fn paths_with_spaces_come_back_from_the_service_command_line_exactly_as_install_
         "--journal",
         r"C:\PRRO Rig\журнал каси.jsonl",
         "--fn-map",
-        "4001252340=4001601370",
+        "4000000011=4000000012",
         "--heartbeat-dir",
         r"C:\ProgramData\PrroWebCheckTee\companions",
         "--follow",

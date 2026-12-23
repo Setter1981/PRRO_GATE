@@ -1148,7 +1148,7 @@ mod tests {
             "--advance-form",
             "4000000001=5",
             "--cashier-map",
-            "3123456789=3685909053",
+            "3123456789=3987654321",
             "--gateway-map",
             "4000162281=http://127.0.0.1:18081",
             "--date",
@@ -1183,7 +1183,7 @@ mod tests {
             "http://127.0.0.1:18081"
         );
         assert_eq!(settings.config.fn_map["4000000001"], "4000162280");
-        assert_eq!(settings.config.cashier_map["3123456789"], "3685909053");
+        assert_eq!(settings.config.cashier_map["3123456789"], "3987654321");
         assert_eq!(settings.config.pay_map[&5], "FORM:5");
         assert_eq!(settings.config.advance_forms["4000000001"], 5);
         assert!(settings.config.include_refused && settings.config.drop_acquirer_slip);
