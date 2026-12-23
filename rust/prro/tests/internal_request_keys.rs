@@ -231,7 +231,9 @@ async fn back_online(g: &Gateway) {
 }
 
 /// `asking` advanced one step at a time and dropped — the process dying in the middle of it — the
-/// moment the requests under `like` look as `at` says.
+/// moment the requests under `like` look as `at` says. The step dropped may have a write
+/// transaction open on a connection of the pool: the caller restarts the gateway before anything
+/// else is written.
 async fn dies_when<T: std::fmt::Debug>(
     pool: &SqlitePool,
     asking: impl Future<Output = T>,
@@ -637,22 +639,13 @@ async fn a_crash_in_the_middle_of_the_second_begin() {
     }
 }
 
-/// The BEGIN's own document is still in the middle of being made (the process dead over it, no
-/// start yet): the sale is refused, and no second BEGIN is made.
-#[tokio::test]
-async fn a_begin_in_flight_gets_no_second() {
-    let mut g = offline_with_nothing_sold().await;
-    dies_over_the_begin(&mut g, "sell-1", &[("", "PROCESSING", Some("PREPARED"))]).await;
-    refused(&g, "sell-2").await;
-    assert_eq!(attempts(g.app.db(), BEGIN).await, are(&[("", "PREPARED")]));
-}
-
 /// The table's rows for a BEGIN whose document exists. CRAFTED: an issued BEGIN with nothing
 /// behind it, its document put in the state. One that may still be the real one: the sale refused,
 /// no second BEGIN. One that never can be: attempt 2, the sale sold.
 #[tokio::test]
 async fn a_begin_whose_document_may_still_be_the_real_one_gets_no_second() {
     let live = [
+        "state = 'PREPARED'", // its request row `PROCESSING`: still being made
         "state = 'SIGNED'",
         "state = 'SENDING'",
         "state = 'ERROR_RETRYABLE'",
