@@ -4,14 +4,16 @@
 //!
 //! **The presses** ([`Press`]) — `reset-stop-mode`, `recheck-tip`, `check-held`,
 //! `retry-delivery`, `resume-delivery`, `go-offline`, `go-online`, `adopt-register`,
-//! `check-before-deregistration` and the three rulings of `resolve-operator-pending`, at any point
-//! of a case, always through the service's ONE action runner ([`gateway::Lane::press`]). Not here:
-//! `request-offline-codes` and the `mac-reseed` ruling. Most presses are "sensible"
+//! `check-before-deregistration` and four rulings of `resolve-operator-pending` (the fourth, "not
+//! accepted — deliver the rest", in blocks of its own: [`rest_block`]), at any point of a case,
+//! always through the service's ONE action runner ([`gateway::Lane::press`]). Not generated:
+//! `request-offline-codes`, and the `mac-reseed` ruling — pressed only as the remedy of
+//! [`Cause::ChainRefused`]. Most presses are "sensible"
 //! ([`Case::sensible`]: the buttons whose precondition the lane sees met), a smaller share out of
 //! place, a small share ([`UNTRUTHFUL_WEIGHT`]) rulings that say the opposite of the truth. A
 //! ruling is truthful when it says what the simulated server holds: `accepted` with the server's
 //! own id when it holds the document, else `not-accepted` (an online document) /
-//! `not-accepted-offline` (an offline one).
+//! `not-accepted-offline` or `not-accepted-offline-deliver-rest` (an offline one).
 //!
 //! **Untruthful rulings** (`PRRO_GATE-tidi`: decided, not built) fail nothing by themselves: a
 //! register whose untruthful ruling the gateway STORED leaves P2–P6 and P9 from that step on (P3,

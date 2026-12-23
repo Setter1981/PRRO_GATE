@@ -43,7 +43,9 @@
 //! - P6 [`Case::p6_no_critical_row`] after every step (a person's action writes its own);
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
-//!   [`person`].
+//!   [`person`];
+//! - P10 (offline codes) and P11 (printed hashes), and the two findings of the codes request,
+//!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -64,7 +66,7 @@
 //! |---|---|---|
 //! | R1: no interrupt over a hold the tax service answered about for a person | needs a foreign or unreadable latest check, or a definite refusal of the resend; the server holds only this gateway's documents, and a resend goes out only when its latest check is the predecessor, where no rule refuses it | foreign documents and scripted refusals |
 //! | R2: the drain tick's interrupt waits for the register's write lease | a race; the lane runs one step at a time, never a sale beside a tick | concurrency |
-//! | R4: the close's code reserve over a held BEGIN | needs 0–3 free codes; [`gateway::CODES`] = 300, a case has at most 30 steps | limits × link |
+//! | R4: the close's code reserve over a held BEGIN | the pool runs short here since step 5 ([`Op::Codes`]), but nothing demands that it does so with the BEGIN held | limits × link |
 //! | R5: the oracle's arm for a hold under an interrupted drain, exact | a property of `invariant_scan`, not of the gateway: only a deliberately wrong ledger shows it, the lane reads the ledgers production writes | none: a directed test (B13) |
 //! | R6: a crash in the middle of a sale issued during an interruption | an offline sale makes no wire call, and [`Op::Kill`] kills only at one | kill points (a death after any commit) |
 //! | #608: a session finalized over an END never minted, or minted and not sent | needs a death between the last receipt's `ACK` and the END's send — commits with no wire call between them; killed AT the END's send, the END is held and the resolver settles it before the drain runs | kill points |
