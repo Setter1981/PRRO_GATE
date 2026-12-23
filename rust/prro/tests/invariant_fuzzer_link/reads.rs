@@ -362,7 +362,7 @@ pub fn run_case_masked(
         let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
         run.p12_unmasked = !p12_masked;
         run.run().await;
-        run.p12_hits().await
+        run.p12_seen
     })
 }
 

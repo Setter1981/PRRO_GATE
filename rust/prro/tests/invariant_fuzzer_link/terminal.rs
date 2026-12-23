@@ -224,7 +224,7 @@ impl Case {
     }
 
     /// Every violation of P12 in the case so far.
-    pub async fn p12_hits(&self) -> Vec<Hit> {
+    async fn p12_hits(&self) -> Vec<Hit> {
         let mut hits = Vec::new();
         for q in &self.w.reqs {
             let given: Vec<Given> = (self.given.iter())
@@ -285,8 +285,9 @@ impl Case {
             "documents the server took in the judged cases".into(),
             judged,
         );
-        for hit in self.p12_hits().await {
-            let known = P12_KNOWN.iter().find(|k| (k.condition)(&hit));
+        self.p12_seen = self.p12_hits().await;
+        for hit in &self.p12_seen {
+            let known = P12_KNOWN.iter().find(|k| (k.condition)(hit));
             match known {
                 // By the code of the first terminal answer.
                 Some(k) if !self.p12_unmasked => {

@@ -819,6 +819,8 @@ pub struct Case {
     given: Vec<terminal::Given>,
     /// P12 judged without its masks (the directed tests').
     pub p12_unmasked: bool,
+    /// The violations P12 judged at the end of the case.
+    pub p12_seen: Vec<terminal::Hit>,
 }
 
 impl Case {
@@ -872,6 +874,7 @@ impl Case {
             asked: "",
             given: Vec::new(),
             p12_unmasked: false,
+            p12_seen: Vec::new(),
         };
         let elsewhere: BTreeSet<usize> = ops
             .iter()
