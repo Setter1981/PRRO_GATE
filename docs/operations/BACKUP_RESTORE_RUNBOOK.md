@@ -80,6 +80,9 @@ The manual procedure, for reference:
    FN whose boot already exchanged with the DPS this pass — a fresh re-send or a
    recovery probe — since that contact already verified the tip.)
    - **OK** → `TIP_GUARD_OK` (INFO) → the node trades normally.
+   - **OUR OWN CODE REQUEST** (its answer was lost, offline documents were issued
+     after it) → `TIP_GUARD_DEFERRED_OWN_REQUEST` (INFO) → no block, the drain
+     settles it (admin-runbook §6e).
    - **STALE** (`TIP_GUARD_STALE_LEDGER`, CRITICAL) → `node_state.mode` is set to
      `BLOCKED` and the node **refuses fiscal commands** — see §3. This is the
      expected outcome if you restored a snapshot that is *behind* the DPS.
@@ -110,7 +113,10 @@ double-fiscalisation. **Do not** force it online or hand-edit the ledger.
   once, and when it is our tip — by number, or by content (our chain tip, e.g. the
   code request) — the block is lifted by itself (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`)
   and the register goes `ONLINE` (or `GOING_ONLINE` when an offline session is
-  still to be drained). Still not our tip → it stays `BLOCKED`
+  still to be drained). It is lifted the same way when the latest check is our own
+  code request whose answer was lost, with offline documents issued after it
+  (`matched_by` = `OWN_OUTSTANDING_REQUEST`; the drain settles it — admin-runbook
+  §6e). Still not our tip → it stays `BLOCKED`
   (`TIP_GUARD_BLOCK_KEPT_AT_BOOT`). DPS unreachable → it stays `BLOCKED` and is
   re-checked at the next start; the start itself goes on.
 - **The same check without a start — `prro admin recheck-tip`.** With the service

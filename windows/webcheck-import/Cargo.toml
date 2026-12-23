@@ -1,6 +1,6 @@
 [package]
 name = "prro-webcheck-import"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Migration from WebCheck: the cashiers of ONE WebCheck register, with the key files and key passwords WebCheck holds, registered on a gateway register through the gateway's own `prro admin add-operator`"
 publish = false

@@ -2190,9 +2190,10 @@ fn hex32(bytes: &[u8]) -> String {
 /// Callers, each with its own [`ResendAuthority`] (a structural pin holds the door to them): the
 /// held resolver (`held_resolution`, by itself, an online document or — slice E2 — a transient
 /// hold of the drain) and the operator's «Передати ще раз» (`delivery_retry`, an offline document
-/// the drain holds, bd `PRRO_GATE-frt` part 3) — both
+/// the drain holds, bd `PRRO_GATE-frt` part 3, or an online one the resolver's arm may take) — both
 /// under the register's write lease, and only when the tax service's latest check is the held
-/// document's predecessor. It never signs and never touches the document or the reservation:
+/// document's predecessor (for the register's first document: no check at all). It never signs and
+/// never touches the document or the reservation:
 ///   * **tx A** (`BEGIN IMMEDIATE`): the document's send inputs and its stored `SignedXml`, the
 ///     envelope built from them exactly as the first send built it, the sealed permit
 ///     (`delivery_reservation::authorize_resend` under `authority`: the resting hold, envelope hash

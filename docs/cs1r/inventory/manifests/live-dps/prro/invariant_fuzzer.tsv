@@ -104,6 +104,8 @@ live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_sell_converts_and_issues	fal
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_then_ordinary_sell_composes	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_and_paid_receipts_meet_their_paths	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_not_taken_is_sent_again_byte_identical_and_accepted	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_of_a_z_and_of_a_shift_open_is_settled	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_of_the_session_end_is_settled_and_the_session_closes	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_resend_taken_then_accepted	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_resends_stop_at_three_wire_attempts	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_taken_is_accepted_from_last_chk_without_a_resend	false
@@ -206,6 +208,7 @@ live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_admits_epz	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_carries_through_z	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_counts_its_cash_leg	false
+live-dps	prro	prro::invariant_fuzzer	regression_held_z_of_a_force_closed_shift_stays_held_whole	false
 live-dps	prro	prro::invariant_fuzzer	regression_multi_crash_held_send_accepted_counts_its_cash_leg	false
 live-dps	prro	prro::invariant_fuzzer	regression_offline_shiftopen_resets_cash_on_hand	false
 live-dps	prro	prro::invariant_fuzzer	regression_offline_z_drain_carries_the_closing_drawer	false

@@ -301,16 +301,17 @@ fn drain_carriers(n_docs: usize) -> DrainCarriers {
     }
 }
 
-/// Like `drain_carriers` but the LAST send (the session-END) FAILS with a transport error.
+/// Like `drain_carriers` but the LAST send (the session-END) FAILS with a definite refusal.
 /// Exercises the B2 re-audit escalation: a stuck session-END → RequiresManualReconciliation,
 /// NOT the old silent `_ => Ok(false)` that spun the drain forever (session Draining, no RMR/STOP).
 fn drain_carriers_end_send_fails(n_docs: usize) -> DrainCarriers {
     let mut sends: Vec<Result<CheckAck, DpsError>> = (0..n_docs.saturating_sub(1))
         .map(|i| Ok(ack(&format!("DPS-DRAIN-{i}"))))
         .collect();
-    sends.push(Err(DpsError::Transport(
-        "net drop on session-END send".into(),
-    )));
+    sends.push(Err(DpsError::Server {
+        code: -5,
+        message: "stub: refused".into(),
+    }));
     let lasts: Vec<_> = (0..n_docs)
         .map(|i| {
             Ok(CheckAck {
@@ -578,7 +579,7 @@ async fn b2_drain_session_end_send_fails_escalates_manual_not_spin() {
     .expect("offline SELL");
     assert_eq!(sell.document_state, DocState::OfflineLocalAck);
 
-    // GO_ONLINE + DRAIN, but the END (LAST) send FAILS with a transport error.
+    // GO_ONLINE + DRAIN, but the END (LAST) send FAILS with a definite refusal.
     prro::admin::go_online(app.db(), FN, "restored")
         .await
         .expect("go_online");

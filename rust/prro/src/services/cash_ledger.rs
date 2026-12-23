@@ -155,6 +155,35 @@ struct StoredEpzPayload {
     sum_kop: i64,
 }
 
+/// What ONE document adds to its shift's Z, in kopecks, read from its stored payload where the Z
+/// aggregation reads it: a sale / return — its payments of every form, net of the change given
+/// (`convert::aggregate_z_payload_for_shift`); service cash and an EPZ — their amount. `None` for a
+/// document a Z sums nothing of, and for a payload that cannot be read.
+pub fn z_contribution_kop(
+    doc_type: crate::db::models::enums::DocType,
+    payload_json: &str,
+) -> Option<i64> {
+    use crate::db::models::enums::DocType;
+    match doc_type {
+        DocType::Sell | DocType::Return => {
+            let parsed: StoredCheckPayments = serde_json::from_str(payload_json).ok()?;
+            parsed
+                .payments
+                .iter()
+                .try_fold(0i64, |sum, p| sum.checked_add(p.settled_kop()))
+        }
+        DocType::ServiceIn | DocType::ServiceOut => {
+            serde_json::from_str::<StoredServiceIoPayload>(payload_json)
+                .ok()
+                .map(|p| p.amount_kop)
+        }
+        DocType::CashAdvanceEpz => serde_json::from_str::<StoredEpzPayload>(payload_json)
+            .ok()
+            .map(|p| p.sum_kop),
+        _ => None,
+    }
+}
+
 /// Aggregate SELL/RETURN issued receipts + SERVICE_IN/OUT + EPZ docs for one
 /// shift into `(cash_sell_kop, cash_return_kop, service_in_kop, service_out_kop,
 /// epz_out_kop)`.
