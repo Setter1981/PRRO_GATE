@@ -372,8 +372,8 @@ fn person_a_truthful_accepted_carries_the_servers_number() {
     );
 }
 
-/// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the ruling is
-/// given while the link is down and the drain interrupted (the offline session back in `OPEN`, the
+/// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the
+/// ruling is given while the link is down and the drain interrupted (the offline session back in `OPEN`, the
 /// register selling). What the person is told then, by the ruling and by `resume-delivery` after
 /// it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by the offline drain …
 /// contact support" — wrong on both counts, where the runbook (§3.5) promises
