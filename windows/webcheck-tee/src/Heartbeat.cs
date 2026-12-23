@@ -71,13 +71,25 @@ namespace PrroWebCheckTee
         /// <summary>The heartbeat file could not be written (recorded once per run of failures).</summary>
         public const string HeartbeatWriteFailed = "heartbeat_write_failed";
 
+        /// <summary>The answering service gave no answer (AddInMode = answer): 1С was told false.</summary>
+        public const string AnswerFailed = "answer_failed";
+
         /// <summary>Every kind above.</summary>
-        public static readonly string[] Kinds = { WebCheckNotFound, WebCheckThrew, SpoolWriteFailed, HeartbeatWriteFailed };
+        public static readonly string[] Kinds = { WebCheckNotFound, WebCheckThrew, SpoolWriteFailed, HeartbeatWriteFailed, AnswerFailed };
 
         // ---- counters -----------------------------------------------------------------------
 
         /// <summary>Calls passed to the real WebCheck; `calls_forwarded.&lt;verb&gt;` by verb.</summary>
         public const string CallsForwarded = "calls_forwarded";
+
+        /// <summary>
+        /// Calls answered without WebCheck (AddInMode = answer); `calls_answered.&lt;verb&gt;` by
+        /// verb. Never counted as forwarded.
+        /// </summary>
+        public const string CallsAnswered = "calls_answered";
+
+        /// <summary>Calls the answering service gave no answer to.</summary>
+        public const string AnswerFailures = "answer_failures";
 
         /// <summary>Calls the real WebCheck threw on.</summary>
         public const string WebCheckThrewCounter = "webcheck_threw";
@@ -144,6 +156,13 @@ namespace PrroWebCheckTee
             {
                 // The heartbeat never changes what 1С sees.
             }
+        }
+
+        /// <summary>A call was answered without WebCheck.</summary>
+        public static void Answered(string verb)
+        {
+            Count(CallsAnswered);
+            Count(CallsAnswered + "." + verb);
         }
 
         /// <summary>Add one to a counter.</summary>

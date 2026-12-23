@@ -53,11 +53,8 @@ namespace PrroWebCheckTee
 
     internal static class RealWebCheck
     {
-        /// <summary>
-        /// The registry value the installer writes: the CLSID that `WebCheck.ClassFiscal`
-        /// pointed at BEFORE the tee took the ProgID over.
-        /// </summary>
-        private const string SettingsKey = @"SOFTWARE\PrroWebCheckTee";
+        // The registry values the installer writes: the CLSIDs that WebCheck's ProgIDs pointed at
+        // BEFORE the tee took them over.
 
         /// <summary>Registry value holding the real class behind `WebCheck.ClassFiscal`.</summary>
         public const string ClassFiscalValue = "RealClsid";
@@ -138,7 +135,7 @@ namespace PrroWebCheckTee
             {
                 throw new InvalidOperationException(
                     "PrroWebCheckTee: the CLSID of the real WebCheck class is not recorded "
-                    + @"(HKLM\" + SettingsKey + @"\" + valueName + "). Run install.ps1, or uninstall.ps1 to "
+                    + @"(HKLM\" + TeeSettings.Key + @"\" + valueName + "). Run install.ps1, or uninstall.ps1 to "
                     + "give the ProgID back to WebCheck.");
             }
             Guid real = new Guid(clsid);
@@ -155,13 +152,26 @@ namespace PrroWebCheckTee
 
         private static string ReadRealClsid(string valueName)
         {
-            // 1С may be a 32-bit or a 64-bit process; the installer writes both registry views.
+            return TeeSettings.Read(valueName);
+        }
+    }
+
+    /// <summary>The tee's settings: the text values the scripts keep under its registry key.</summary>
+    internal static class TeeSettings
+    {
+        /// <summary>The key, under HKLM.</summary>
+        public const string Key = @"SOFTWARE\PrroWebCheckTee";
+
+        /// <summary>A setting, or null when there is none (or it cannot be read).</summary>
+        public static string Read(string valueName)
+        {
+            // 1С may be a 32-bit or a 64-bit process; the scripts write both registry views.
             foreach (RegistryView view in new[] { RegistryView.Default, RegistryView.Registry32, RegistryView.Registry64 })
             {
                 try
                 {
                     using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
-                    using (RegistryKey key = hklm.OpenSubKey(SettingsKey))
+                    using (RegistryKey key = hklm.OpenSubKey(Key))
                     {
                         string value = key == null ? null : key.GetValue(valueName) as string;
                         if (!string.IsNullOrEmpty(value))
@@ -191,14 +201,22 @@ namespace PrroWebCheckTee
             string[] outArguments,
             object result,
             Exception thrown,
-            long elapsedMilliseconds)
+            long elapsedMilliseconds,
+            bool answered = false)
         {
             // The heartbeat is counted in memory here; its file is written by its own timer,
             // never on this (1С's) thread. Heartbeat methods swallow everything themselves; the
             // try is for a heartbeat that could not even be initialised.
             try
             {
-                Heartbeat.Forwarded(verb, thrown);
+                if (answered)
+                {
+                    Heartbeat.Answered(verb);
+                }
+                else
+                {
+                    Heartbeat.Forwarded(verb, thrown);
+                }
             }
             catch
             {
@@ -206,16 +224,18 @@ namespace PrroWebCheckTee
             }
             try
             {
+                System.Diagnostics.Process process = System.Diagnostics.Process.GetCurrentProcess();
                 string line = SpoolLine.Build(
                     startedAt,
-                    System.Diagnostics.Process.GetCurrentProcess().Id,
+                    process.Id,
                     Interlocked.Increment(ref _callNumber),
                     verb,
                     arguments,
                     outArguments,
                     thrown == null ? Text(result) : null,
                     thrown == null ? null : thrown.GetType().FullName + ": " + thrown.Message,
-                    elapsedMilliseconds);
+                    elapsedMilliseconds,
+                    process.SessionId);
                 SpoolFile.Append(line, startedAt);
                 Heartbeat.Count(Heartbeat.SpoolLinesWritten);
             }

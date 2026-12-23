@@ -193,6 +193,38 @@ public class HeartbeatTests : IDisposable
     }
 
     [Fact]
+    public void Calls_answered_without_WebCheck_are_not_counted_as_forwarded_and_a_silent_service_is_an_error()
+    {
+        using (var service = new StubService())
+        {
+            var tee = new VkWebCheckTee(AddInMode.Behind("answer", service.Url));
+            object value = "4000000001";
+            tee.SetPropVal(0, ref value);
+            service.Answers.Enqueue("нісенітниця <CheckPackage/>");
+            Array parameters = new object[] { "4000000001" };
+            object returned = null;
+            tee.CallAsFunc(2, ref returned, ref parameters);
+            Assert.Equal(false, returned);
+        }
+
+        JsonElement beat = Beat();
+        Assert.Equal(
+            new Dictionary<string, long>
+            {
+                ["answer_failures"] = 1,
+                ["calls_answered"] = 2,
+                ["calls_answered.AddIn.Call"] = 1,
+                ["calls_answered.AddIn.SetProp"] = 1,
+                ["objects_created"] = 1,
+                ["spool_lines_written"] = 2,
+            },
+            Counters(beat));
+        Assert.Equal(new[] { "answer_failed" }, Kinds(beat));
+        // The kind of the failure, nothing of the answer.
+        Assert.Equal("System.Xml.XmlException", beat.GetProperty("last_errors")[0].GetProperty("text").GetString());
+    }
+
+    [Fact]
     public void A_spool_that_cannot_be_written_shows_up_as_an_error_and_the_call_is_answered_as_ever()
     {
         string blocker = Path.Combine(Path.GetTempPath(), "prro-tee-hb-blocker-" + Guid.NewGuid().ToString("N"));

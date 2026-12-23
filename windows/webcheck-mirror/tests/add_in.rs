@@ -305,6 +305,51 @@ fn an_add_in_line_written_by_the_tee_is_read_back_with_its_out_parameters() {
     assert!(add_in_equivalent(&plain).is_none());
 }
 
+/// The add-in class records what it answered from the GATEWAY too (`AddInMode` = `answer`): the
+/// same line, the parameters 1C passed left as they came. Those documents exist already - a
+/// mirror pointed at such a spool must not make them again.
+#[test]
+fn a_document_the_gateway_answered_itself_is_not_mirrored_a_second_time() {
+    let mut session = Session::default();
+    open(&mut session);
+    let cashier = "<InputParameters><Parameters CashierName=\"Іван\" CashierVATIN=\"3123456789\"/></InputParameters>";
+    let package = "<CheckPackage><Parameters PaymentType=\"1\"/><Positions><FiscalString Name=\"Хліб\" Quantity=\"1\" Price=\"12.50\" Sum=\"12.50\" Tax=\"20\"/></Positions><Payments Cash=\"12.50\"/></CheckPackage>";
+    let answered = [
+        add_in(
+            2,
+            5,
+            &["d", cashier, "", "0", "0"],
+            &[PROD_FN, cashier, "<OutputParameters/>", "7", "Ab"],
+        ),
+        add_in(3, 7, &["d", cashier, "100"], &["d", cashier, "100"]),
+        add_in(
+            4,
+            14,
+            &["d", "false", package, "0", "0", "", ""],
+            &[PROD_FN, "false", package, "12", "7", "Cd", ""],
+        ),
+        add_in(
+            5,
+            6,
+            &["d", cashier, "", "0", "0"],
+            &[PROD_FN, cashier, "<OutputParameters/>", "7", "Ef"],
+        ),
+    ];
+    for call in answered {
+        match translate(&call, &config(), &mut session) {
+            Outcome::Mirror { .. } => panic!("call {} would be sent again", call.n),
+            Outcome::NotMirrored { .. } | Outcome::Ignored => {}
+        }
+    }
+}
+
+#[test]
+fn a_line_with_the_windows_session_of_1c_is_read_as_the_one_without_it() {
+    let line = r#"{"v":1,"ts":"t","pid":1,"n":1,"verb":"OpenShift","args":["<x/>"],"ret":"true","error":null,"elapsed_ms":0"#;
+    let with = parse_line(&format!("{line},\"ts_session\":3}}")).unwrap();
+    assert_eq!(with, parse_line(&format!("{line}}}")).unwrap());
+}
+
 // ── a return through the add-in names its original by the gateway's number ───────────────────
 
 /// A receipt through the add-in, as recorded: WebCheck's fiscal number of it in parameter 5.
