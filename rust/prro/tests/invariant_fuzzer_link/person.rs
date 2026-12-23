@@ -550,7 +550,8 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
                     truthful not-accepted-offline, the tax service accepted nothing of that \
                     session, and a document of the shift sent online rests in SENT / KVT1 / KVT2 \
                     with the tax service's number",
-        admitted: "as PERSON-1",
+        admitted: "as PERSON-1; P2's end: that document, whose request is answered 202 for good \
+                   (in PERSON-1 too)",
         reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
     },
 ];

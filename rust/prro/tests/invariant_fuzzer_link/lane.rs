@@ -1916,12 +1916,15 @@ impl Case {
                 if done.iter().any(|d| **d == id) {
                     continue;
                 }
-                let doc_type = docs
-                    .iter()
-                    .find(|d| d.document_id == id)
-                    .map(|d| d.doc_type.as_str())
-                    .unwrap_or("?");
+                let row = docs.iter().find(|d| d.document_id == id);
+                let doc_type = row.map_or("?", |d| d.doc_type.as_str());
                 if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
+                    continue;
+                }
+                // PERSON-4: never confirmed, its request is answered 202 for good.
+                if row.is_some_and(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
+                    && self.dead_end(reg).await.is_some()
+                {
                     continue;
                 }
                 if self.reads_admits_at_server(reg, &id).await {
