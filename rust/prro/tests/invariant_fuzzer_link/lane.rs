@@ -1,7 +1,8 @@
-//! The link lane itself: its operations and generator, its witness, the six properties, the gaps.
+//! The link lane itself: its operations and generator, its witness, the properties, the gaps.
 //!
-//! The ONLY trouble the lane generates is the link and restarts: no scripted refusal, no foreign
-//! document, no operator action as a step, no `AdvanceClock` (the clock moves only inside rounds).
+//! The ONLY trouble the lane generates is the link, restarts and the support person ([`person`]):
+//! no scripted refusal, no foreign document but another program's before the first shift
+//! ([`Op::OtherProgramBefore`]), no `AdvanceClock` (the clock moves only inside rounds).
 //! So every stopped register, every shift in manual reconciliation, every lost or doubled receipt
 //! is a finding — except the gaps of [`KNOWN_GAPS`], each under its exact condition.
 //!
@@ -15,7 +16,9 @@
 //! at the n-th call with a connection that cannot be opened — the only way to a never-left send
 //! while the gateway believes the tax service reachable) and `ReplayLast` (the register's latest
 //! request again). Now and then a block of steps is one of §6's short sequences ([`block`]). A
-//! case is 12–30 steps after a prefix that opens every register's
+//! case is 12–30 steps, and up to four blocks of the person's among them ([`person::additions`];
+//! drawn AFTER the lane's own steps, so a committed regression seed still draws those), after a
+//! prefix that opens every register's
 //! shift online and puts a large float in its drawer (the register keeps its cash across shifts,
 //! so no cash floor can refuse); every case has at least one link fault; a case runs at most
 //! [`MAX_CASE_ROUNDS`] rounds (the time limits are the next lane's).
@@ -32,11 +35,15 @@
 //!
 //! **The properties** — each its own function with its own failure text:
 //! - P1 [`Case::p1_ledger`]: `invariant_scan` clean after every step (a start included);
-//! - P2 [`Case::p2_server_holds_what_was_issued`] after every step, [`Case::p2_final`] at the end;
+//! - P2 [`Case::p2_server_holds_what_was_issued`] after every step, [`Case::p2_final`] at the end —
+//!   the server's id of a document is the ledger's number of it too;
 //! - P3 [`Case::p3_answer_is_the_truth`] after every answer, and the final replay of every request;
 //! - P4 [`Case::p4_sells_while_down`] on every document asked while the link is not up;
 //! - P5 [`Case::p5_comes_back`]: the settle, at most [`B`] rounds, until every register WORKING;
-//! - P6 [`Case::p6_no_critical_row`] after every step.
+//! - P6 [`Case::p6_no_critical_row`] after every step (a person's action writes its own);
+//! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
+//!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
+//!   [`person`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -74,6 +81,11 @@ use super::gateway::{self, Answer, Lane};
 use super::link::{CallKind, Fate, LinkState};
 use super::read_fault::FaultKind;
 use super::reads::Reads;
+
+#[path = "person.rs"]
+pub mod person;
+
+use person::{Person, Press};
 
 /// P4's bound: whole rounds after the link last changed by which a register that had something in
 /// delivery must sell again (the planner's: the held probe's longest back-off, 5 min, plus a drain
@@ -194,6 +206,17 @@ pub enum Op {
         kind: FaultKind,
         calls: usize,
     },
+    /// The support person presses one button on the register (see [`person`]).
+    Person {
+        reg: usize,
+        press: Press,
+    },
+    /// The start variant: the register worked under another program before — the server holds its
+    /// documents, the ledger none — and the person adopts it before its first shift. Taken by
+    /// [`Case::new`], wherever it stands; as a step it does nothing.
+    OtherProgramBefore {
+        reg: usize,
+    },
 }
 
 impl Op {
@@ -309,15 +332,21 @@ pub fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     .boxed()
 }
 
-/// A case: 12–30 steps, at least one link fault, at most [`MAX_CASE_ROUNDS`] rounds.
+/// A case: 12–30 steps, at least one link fault, the person's blocks among them, at most
+/// [`MAX_CASE_ROUNDS`] rounds.
 pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
-    proptest::collection::vec(block(regs), 12..=24).prop_map(|blocks| {
+    let own = proptest::collection::vec(block(regs), 12..=24).prop_map(|blocks| {
         let mut ops: Vec<Op> = blocks.into_iter().flatten().collect();
         ops.truncate(30);
         if !ops.iter().any(Op::is_link_fault) {
             let at = ops.len() / 3;
             ops[at] = Op::LinkDown(Down::Silent);
         }
+        ops
+    });
+    // The lane's own steps are drawn first: a committed seed keeps drawing the same ones.
+    (own, person::additions(regs)).prop_map(|(own, additions)| {
+        let mut ops = person::with_the_person(own, additions);
         let mut total = 0usize;
         for op in ops.iter_mut() {
             if let Op::Ticks(n) = op {
@@ -562,6 +591,10 @@ pub struct RegW {
     answered_hold: Option<String>,
     halfopen_rounds: usize,
     halfopen_backlog: bool,
+    /// Whole rounds since a person's press took the register's mode where it does not sell
+    /// (`GOING_ONLINE`, the classic stop put back): P4 gives it [`K`] of them, as after the link
+    /// changed.
+    rounds_since_press: Option<usize>,
 }
 
 /// The lane's witness (see the module docs).
@@ -580,6 +613,8 @@ struct Stats {
     settle: Vec<usize>,
     provisional: BTreeMap<String, usize>,
     findings: BTreeMap<&'static str, usize>,
+    /// The person's presses and the faults counted only (see [`person`]).
+    person: BTreeMap<String, usize>,
 }
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
@@ -625,7 +660,7 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
          {fuzz_cases}; the rest: the regression seeds)"
     );
     let Some(s) = guard.as_ref() else {
-        return REACH.to_vec();
+        return [REACH, person::PERSON_REACH].concat();
     };
     let mut not_reached = Vec::new();
     for name in REACH {
@@ -637,6 +672,33 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
             ""
         };
         eprintln!("TRACE   reach {n:>5}  {name}{mark}");
+    }
+    let count = |name: &str| s.person.get(name).copied().unwrap_or(0);
+    for name in person::PERSON_REACH {
+        let mark = if count(name) == 0 {
+            not_reached.push(*name);
+            "   <-- ZERO: not reached in this run"
+        } else {
+            ""
+        };
+        eprintln!("TRACE   person {:>5}  {name}{mark}", count(name));
+    }
+    for (name, why) in person::PERSON_NOT_DEMANDED {
+        eprintln!(
+            "TRACE   person {:>5}  {name}   (not demanded: {why})",
+            count(name)
+        );
+    }
+    for name in person::FAULT_COUNTERS {
+        eprintln!("TRACE   fault {:>5}  {name}", count(name));
+    }
+    for (name, n) in &s.person {
+        let printed = person::PERSON_REACH.contains(&name.as_str())
+            || person::FAULT_COUNTERS.contains(&name.as_str())
+            || person::PERSON_NOT_DEMANDED.iter().any(|(p, _)| p == name);
+        if !printed {
+            eprintln!("TRACE   other {n:>5}  {name}");
+        }
     }
     let max = s.settle.iter().copied().max().unwrap_or(0);
     let bucket = |lo: usize, hi: usize| s.settle.iter().filter(|r| **r > lo && **r <= hi).count();
@@ -707,6 +769,10 @@ pub struct Case {
     masked_regs: HashSet<usize>,
     /// The "read answers" lane's part of the case (`None`: this lane's own case).
     pub reads: Option<Reads>,
+    /// The support person's part.
+    person: Person,
+    /// The command of the step's last request (the fault counters').
+    asked: &'static str,
 }
 
 impl Case {
@@ -729,6 +795,7 @@ impl Case {
                         answered_hold: None,
                         halfopen_rounds: 0,
                         halfopen_backlog: false,
+                        rounds_since_press: None,
                     };
                     n
                 ],
@@ -746,7 +813,19 @@ impl Case {
             settle_rounds: 0,
             masked_regs: HashSet::new(),
             reads,
+            person: Person::default(),
+            asked: "",
         };
+        let elsewhere: BTreeSet<usize> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::OtherProgramBefore { reg } => Some(*reg),
+                _ => None,
+            })
+            .collect();
+        for reg in elsewhere {
+            case.after_another_program(reg).await;
+        }
         // The prefix: every shift open online, a float in every drawer (a "read answers" case may
         // go without it: the server then holds no document of the register).
         for reg in 0..if bare { 0 } else { n } {
@@ -869,6 +948,7 @@ impl Case {
             "Z_REPORT" => "pos:Z_REPORT",
             _ => "pos:doc",
         };
+        self.asked = command;
         self.lane.link.set_phase(phase);
         let answer = self.lane.submit(reg, body).await;
         self.lane.link.set_phase("idle");
@@ -1072,6 +1152,10 @@ impl Case {
             }
             Op::Ticks(n) => self.rounds(*n).await,
             Op::ReadFault { reg, kind, calls } => self.reads_fault(*reg, *kind, *calls),
+            Op::Person { reg, press } => {
+                self.person_presses(*reg, *press).await;
+            }
+            Op::OtherProgramBefore { .. } => {}
         }
     }
 
@@ -1112,11 +1196,20 @@ impl Case {
                     }
                 }
             }
+            for reg in self.person.sent_offline.clone() {
+                let fn_id = self.lane.registers[reg].fn_id.clone();
+                if gateway::node_mode(self.lane.db(), &fn_id).await == "ONLINE" {
+                    self.person.sent_offline.remove(&reg);
+                }
+            }
             if !alive {
                 self.w.rounds_since_change = 0;
                 return;
             }
             self.w.rounds_since_change += 1;
+            for r in &mut self.w.regs {
+                r.rounds_since_press = r.rounds_since_press.map(|n| n + 1);
+            }
         }
     }
 
@@ -1200,6 +1293,15 @@ impl Case {
     /// The reach counters fed by the link's events.
     async fn look_at_events(&mut self, events: &[super::link::LinkEvent]) {
         for e in events {
+            if e.phase.starts_with("pos:") {
+                match (e.fate, e.kind) {
+                    (Fate::Killed, _) => self.person.count(format!("kill on {}", self.asked)),
+                    (Fate::NeverLeft, CallKind::Send) => self
+                        .person
+                        .count(format!("never-left send of {}", self.asked)),
+                    _ => {}
+                }
+            }
             match (e.fate, e.kind) {
                 (Fate::Killed, _) => match e.phase {
                     "drain" => {
@@ -1228,6 +1330,8 @@ impl Case {
                     if e.fate == Fate::NeverLeft {
                         if offline {
                             self.reach.insert("a drain send that never left");
+                            self.person
+                                .count(format!("never-left drain send of {doc_type}"));
                         }
                         continue;
                     }
@@ -1252,6 +1356,8 @@ impl Case {
         if self.lane.boots_link_down > 0 {
             self.reach.insert("a boot with the link down");
         }
+        self.person
+            .count_kills_in_a_start(self.lane.kills_in_a_start);
         let rows: Vec<AuditRow> = sqlx::query_as(
             "SELECT audit_id, event_type, severity, COALESCE(event_payload_json, ''), actor \
              FROM audit_log WHERE audit_id > ? ORDER BY audit_id",
@@ -1337,7 +1443,10 @@ impl Case {
     /// P2 (every step) — every document the server accepted is a row of the ledger in an issued
     /// state, once, in the ledger's `lnd` order per register.
     async fn p2_server_holds_what_was_issued(&self) {
-        for r in &self.lane.registers {
+        for (reg, r) in self.lane.registers.iter().enumerate() {
+            if self.person.misled.contains(&reg) {
+                continue;
+            }
             let docs = gateway::ledger(self.lane.db(), &r.fn_id).await;
             let mut seen = HashSet::new();
             let mut last = 0;
@@ -1366,6 +1475,19 @@ impl Case {
                         format!("{}: the server holds {} but the ledger has it {} — a lost receipt: {doc:?}", r.fn_id, issue.id, doc.state),
                     );
                 }
+                // (The "read answers" lanes break the ids an answer carries; they judge that.)
+                if let (Some(number), None) = (&doc.server_fiscal_no, &self.reads) {
+                    if number != &issue.id {
+                        self.fail(
+                            "P2 (the server holds what was issued, once)",
+                            format!(
+                                "{}: the server gave {} to a document the ledger numbers {number}: \
+                                 {doc:?}",
+                                r.fn_id, issue.id
+                            ),
+                        );
+                    }
+                }
                 if !seen.insert(doc_id.clone()) {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
@@ -1390,6 +1512,9 @@ impl Case {
     /// its first answer, already recorded).
     async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) {
         let req = &self.w.reqs[idx];
+        if self.person.misled.contains(&req.reg) {
+            return;
+        }
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
         let issued: Vec<&(String, String, bool)> = docs.iter().filter(|d| d.2).collect();
@@ -1431,6 +1556,8 @@ impl Case {
             match new {
                 Ans::Done { doc: again, .. } if again == doc => {}
                 Ans::NoAnswer => {}
+                // The person gave the receipt up: refused is the truth now.
+                Ans::Refused(_) if self.person.given_up.contains(doc) => {}
                 other => self.fail(
                     "P3 (an answer is the truth)",
                     format!(
@@ -1462,7 +1589,7 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. }) {
+        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
             return;
         }
         let now = self.gaps(reg).await;
@@ -1505,7 +1632,8 @@ impl Case {
             return;
         }
         let r = &self.w.regs[reg];
-        let demanded = self.w.rounds_since_change >= K || !r.in_delivery_at_change;
+        let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
+            && r.rounds_since_press.is_none_or(|n| n >= K);
         if demanded {
             // What production recorded about the register's holds, newest first.
             let recent: Vec<String> = sqlx::query_scalar(
@@ -1537,7 +1665,8 @@ impl Case {
     }
 
     /// P5 — it comes back by itself: `LinkUp`, then rounds until every register is WORKING, at
-    /// most [`B`]; G3 and G4 as the table says.
+    /// most [`B`]; the remedies as the table [`person::REMEDIES`] says (G3 and G4 for any
+    /// register, the rest only where a person pressed something: P9).
     async fn p5_comes_back(&mut self) {
         let was = self.lane.link.state();
         let gaps_before = self.all_gaps().await;
@@ -1552,6 +1681,9 @@ impl Case {
         loop {
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
+                if self.person.misled.contains(&reg) {
+                    continue;
+                }
                 if let Err(why) = self.working(reg).await {
                     not_working.push((reg, why));
                 }
@@ -1581,8 +1713,12 @@ impl Case {
                     break;
                 }
             }
-            if rounds == B {
-                let (reg, why) = &not_working[0];
+            // The gaps open as this round starts (the operator's action below is taken under them).
+            let gaps_round = self.all_gaps().await;
+            for (reg, why) in &not_working {
+                if rounds < B || self.p9_late_remedies(*reg, rounds, why).await {
+                    continue;
+                }
                 let gaps = self.gaps(*reg).await;
                 self.fail(
                     if self.reads.is_some() {
@@ -1596,20 +1732,8 @@ impl Case {
                     ),
                 );
             }
-            // The gaps open as this round starts (the operator's action below is taken under them).
-            let gaps_round = self.all_gaps().await;
             for reg in 0..self.lane.registers.len() {
-                let gaps = self.gaps(reg).await;
-                if gaps.g3 {
-                    let report = self.lane.press_retry(reg).await;
-                    self.note(format!("G3: «Передати ще раз» r{reg}: {report:?}"));
-                }
-                if let (true, Some(h)) = (gaps.g4, &gaps.hold) {
-                    if rounds >= G4_WAIT && !ruled.contains(&h.reservation_hex) {
-                        ruled.insert(h.reservation_hex.clone());
-                        self.rule_truthfully(reg, h.clone()).await;
-                    }
-                }
+                self.early_remedies(reg, rounds, &mut ruled).await;
             }
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
@@ -1637,43 +1761,6 @@ impl Case {
             }
         }
         refused
-    }
-
-    /// G4's settle action: the operator's ruling that matches the truth the link knows.
-    async fn rule_truthfully(&mut self, reg: usize, hold: Hold) {
-        let fn_id = self.lane.registers[reg].fn_id.clone();
-        let taken = self
-            .lane
-            .link
-            .peer(&fn_id)
-            .wire_issues()
-            .into_iter()
-            .find(|w| w.document_id.as_deref() == Some(hold.document_id.as_str()));
-        let report = match &taken {
-            Some(w) => {
-                self.lane
-                    .rule(reg, &hold.reservation_hex, "accepted", Some(w.id.clone()))
-                    .await
-            }
-            None => {
-                self.lane
-                    .rule(reg, &hold.reservation_hex, "not-accepted", None)
-                    .await
-            }
-        };
-        self.note(format!(
-            "G4: the truthful ruling on r{reg} {} (taken: {}): {report:?}",
-            hold.doc_type,
-            taken.is_some()
-        ));
-        // The shift as the truth implies.
-        let r = &mut self.w.regs[reg];
-        r.shift = match (hold.doc_type.as_str(), taken.is_some()) {
-            ("SHIFT_OPEN", true) => Shift::Open,
-            ("SHIFT_OPEN", false) => r.shift,
-            (_, true) => Shift::Closed,
-            (_, false) => r.shift,
-        };
     }
 
     /// WORKING (the design's §4, P5) for register `reg`, or why not.
@@ -1753,6 +1840,9 @@ impl Case {
     /// The final replay of every request (P3), resolving the unanswered ones.
     async fn final_replays(&mut self) {
         for idx in 0..self.w.reqs.len() {
+            if self.person.misled.contains(&self.w.reqs[idx].reg) {
+                continue;
+            }
             self.replay(idx).await;
         }
         self.p1_ledger("after the final replays").await;
@@ -1762,7 +1852,7 @@ impl Case {
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&self) {
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg) {
+            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
@@ -1782,11 +1872,17 @@ impl Case {
                     .iter()
                     .filter(|w| w.document_id.as_deref() == Some(doc.as_str()))
                     .count();
-                if n != 1 {
+                // A receipt the person gave up is never at the server.
+                let want = if self.person.given_up.contains(*doc) {
+                    0
+                } else {
+                    1
+                };
+                if n != want {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
                         format!(
-                            "{}: a done receipt {doc} is at the server {n} times",
+                            "{}: a done receipt {doc} is at the server {n} times, not {want}",
                             r.fn_id
                         ),
                     );
@@ -1822,11 +1918,28 @@ impl Case {
         }
     }
 
-    /// P6 — no Critical row outside an open gap (G2, G3, G4) or a READ finding's window.
+    /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, or a
+    /// person's own action.
     fn p6_no_critical_row(&self, rows: &[AuditRow], before: &[Gaps], after: &[Gaps]) {
+        let fns: Vec<&str> = (self.lane.registers.iter())
+            .map(|r| r.fn_id.as_str())
+            .collect();
+        // A misled register's own rows (a row that names no other register, while one is misled).
+        let misled = |row: &AuditRow| {
+            !self.person.misled.is_empty()
+                && !fns
+                    .iter()
+                    .enumerate()
+                    .any(|(reg, f)| row.3.contains(f) && !self.person.misled.contains(&reg))
+        };
         let critical: Vec<&AuditRow> = rows
             .iter()
-            .filter(|r| r.2 == "CRITICAL" && !self.reads_admits_row(r.0))
+            .filter(|r| {
+                r.2 == "CRITICAL"
+                    && !self.reads_admits_row(r.0)
+                    && !self.person.wrote(r.0, &r.1)
+                    && !misled(r)
+            })
             .collect();
         if critical.is_empty() {
             return;
@@ -1853,6 +1966,9 @@ impl Case {
         }
         for f in &self.findings {
             *s.findings.entry(f).or_insert(0) += 1;
+        }
+        for (name, n) in &self.person.counts {
+            *s.person.entry(name.clone()).or_insert(0) += n;
         }
     }
 }
