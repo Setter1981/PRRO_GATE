@@ -472,6 +472,28 @@ fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
+/// PERSON-6 (GitHub, the baseline of a mutation shard of #632). A sale goes out over a half-open
+/// link and never arrives; support answers the truth, "not accepted", and the shop goes on selling.
+/// The link goes, a sale and the Z offline, the delivery stops at the session's BEGIN, the truthful
+/// "not accepted (offline)" cancels the Z. The way out is the senior cashier's Z — and it is refused
+/// `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` because of the FIRST sale, which was ruled out long ago:
+/// `shift_release::RULED_OUT_SQL` knows a ruled-out document in manual reconciliation only by its
+/// offline number, and an online one has none. Nothing is left to rule on. Without that first sale
+/// the same steps end well: `a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`.
+#[test]
+#[ignore = "PERSON-6: a finding, not fixed"]
+fn person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out() {
+    use lane::Op;
+    let mut ops = vec![
+        Op::LinkDown(lane::Down::HalfOpen),
+        A_SALE,
+        TRUTHFUL_RULING,
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(2));
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
 /// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
 /// accepted", and the shop goes on selling (the shift is open). The link goes, a sale and the Z
 /// again, offline; the delivery stops at the sale; support answers the truth again, "not accepted
