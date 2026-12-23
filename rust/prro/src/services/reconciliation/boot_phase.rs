@@ -286,7 +286,9 @@ pub struct DispatchHistogram {
     /// W11 PR-2b — SENT crash-recovery probe failure (TransportRetry
     /// / DecodeEscalate / Unexpected).  Doc state left at SENT; next
     /// boot tick re-attempts the probe.  Forensic audit
-    /// `BOOT_SENT_PROBE_DEFERRED` fires alongside.
+    /// `BOOT_SENT_PROBE_DEFERRED` fires alongside.  Also an answer that is
+    /// behind (our own older document, [`complete_probe_trace_last_chk_behind`]):
+    /// it settled nothing, so the tip guard asks for itself.
     pub sent_probe_failure_deferred: usize,
     /// W11 PR-2b — counter for PREPARED docs that the runtime-composed
     /// dispatcher drove forward through `stage_sign::run` →
@@ -1205,6 +1207,102 @@ pub async fn complete_probe_trace_tip_superseded(
         })
     })
     .await
+}
+
+/// The audit `event_type` of a `SENT` probe answered with one of our own OLDER taken documents
+/// ([`complete_probe_trace_last_chk_behind`]).
+pub const SENT_PROBE_LAST_CHK_BEHIND_EVENT: &str = "SENT_PROBE_LAST_CHK_BEHIND";
+
+/// The documents this run of the gateway has written [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] for: the
+/// convergence tick asks again every pass, and the row is written once per document per run.
+static BEHIND_AUDITED: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// SENT probe `Mismatch` whose returned check is a document of OURS the tax service took BEFORE this
+/// one (`fiscal_documents::submitted_below_lnd_with_number`): the answer is behind our own proof (a
+/// `SENT` document was answered with its number), it says nothing against the document. No
+/// document-state change: the in-flight probe trace is completed (`RetryableServer`, carrying the
+/// returned id) and [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] is written, once per document per run; the
+/// document stays `SENT` and is asked about again on the next pass. One `with_immediate` envelope;
+/// the wire probe already ran outside it.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_probe_trace_last_chk_behind(
+    pool: &SqlitePool,
+    doc_id: DocumentId,
+    attempt_no: i32,
+    wire_call_started_at: &str,
+    wire_call_finished_at: &str,
+    actual_id: &str,
+    doc_lnd: i64,
+    returned_lnd: i64,
+) -> anyhow::Result<()> {
+    let wire_started = wire_call_started_at.to_string();
+    let wire_finished = wire_call_finished_at.to_string();
+    let actual_id_owned = actual_id.to_string();
+    let audited = BEHIND_AUDITED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(doc_id.as_bytes());
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let n = transport_trace::complete_tx(
+                tx,
+                doc_id,
+                attempt_no,
+                transport_trace::AttemptCompletion {
+                    wire_call_started_at: wire_started,
+                    wire_call_finished_at: wire_finished,
+                    outcome_kind: transport_trace::OutcomeKind::RetryableServer,
+                    server_fiscal_no: Some(actual_id_owned.clone()),
+                    server_status_code: None,
+                    error_kind: Some("LAST_CHK_BEHIND".to_string()),
+                    error_message: Some(format!(
+                        "last_chk returned id={actual_id_owned}, our own older document \
+                         (lnd={returned_lnd} < this doc lnd={doc_lnd}): the answer is behind; \
+                         held in SENT"
+                    )),
+                    retry_class: None,
+                },
+            )
+            .await?;
+            if n != 1 {
+                anyhow::bail!(
+                    "transport_trace last-chk-behind completion: rows_affected = {n} (expected 1; doc {doc_id:?}, attempt_no = {attempt_no})"
+                );
+            }
+            if audited {
+                return Ok::<(), anyhow::Error>(());
+            }
+            let payload = serde_json::json!({
+                "document_id": hex_lower(doc_id.as_bytes()),
+                "branch": "c-sent-mismatch-behind",
+                "attempt_no": attempt_no,
+                "doc_lnd": doc_lnd,
+                "actual_id_from_dps": actual_id_owned,
+                "returned_lnd": returned_lnd,
+                "rationale":
+                    "SENT doc was answered with its fiscal number; last_chk returned our own OLDER taken document — the answer is behind, not a mismatch; held in SENT, asked again on the next pass",
+            });
+            audit_log::append_tx(
+                tx,
+                "fiscal_document",
+                &hex_lower(doc_id.as_bytes()),
+                SENT_PROBE_LAST_CHK_BEHIND_EVENT,
+                Severity::Warning,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await?;
+    // After the commit: a rolled-back row is written by the next pass.
+    BEHIND_AUDITED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(*doc_id.as_bytes());
+    Ok(())
 }
 
 /// The audit `event_type` of a `SENT` document completed because the tax service's latest check is
@@ -3491,7 +3589,9 @@ async fn defer_probe(
 /// - **Mismatch**: `cas_sent_to_manual_reconciliation_from_probe` →
 ///   state Sent → RequiresManualReconciliation (operator handoff per
 ///   W0-3 §6.4-b; whitelist edge from prep PR #35) + trace completion
-///   with `Rejected` outcome.
+///   with `Rejected` outcome.  Only when the returned check is not ours: one
+///   of our NEWER taken documents supersedes, one of our OLDER ones is an
+///   answer that is behind — both leave the doc in SENT.
 /// - **NotFound**: `cas_sent_not_found_to_manual_from_probe` → state
 ///   Sent → RequiresManualReconciliation + node STOP + trace completion
 ///   with `RetryableServer` (`retry_class = NULL`).  CS-3 S7-1 F2: a Sent
@@ -3690,6 +3790,37 @@ pub(crate) async fn dispatch_sent_via_probe(
                             histogram,
                         )
                         .await?
+                    }
+                }
+            } else if let Some(returned_lnd) =
+                crate::db::repositories::fiscal_documents::submitted_below_lnd_with_number(
+                    pool,
+                    &doc.fiscal_number,
+                    doc.lnd,
+                    &actual_id,
+                )
+                .await?
+            {
+                // The mirror of the test above: the returned check is OURS and OLDER than this
+                // document, whose send the tax service answered with a number — the answer is
+                // behind and settles nothing. As an unanswered probe (`sent_probe_failure_deferred`):
+                // the document stays SENT, asked again on the next pass, no limit counted.
+                match complete_probe_trace_last_chk_behind(
+                    pool,
+                    doc_id,
+                    attempt_no,
+                    &wire_started,
+                    &wire_finished,
+                    &actual_id,
+                    doc.lnd,
+                    returned_lnd,
+                )
+                .await
+                {
+                    Ok(_) => histogram.sent_probe_failure_deferred += 1,
+                    Err(e) => {
+                        emit_dispatch_error(pool, doc_id, "c-sent-mismatch-behind", &e, histogram)
+                            .await?
                     }
                 }
             } else {

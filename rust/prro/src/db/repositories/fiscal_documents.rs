@@ -1261,6 +1261,32 @@ pub async fn submitted_above_lnd(
     .await
 }
 
+/// The other side of [`submitted_above_lnd`]: the `lnd` of the SUBMITTED document of
+/// `fiscal_number` (the same cohort) BELOW `max_lnd_exclusive` that carries `server_fiscal_no`;
+/// `None` — no such document of ours.
+///
+/// Used by the SENT probe (`boot_phase::dispatch_sent_via_probe`): a `lastChk` answer naming one of
+/// our OLDER taken documents is an answer that is behind, not a mismatch. The number is asked for
+/// here (its twin hands back the rows): below a document lies the register's whole history.
+/// Pool-bound read, no write-tx.
+pub async fn submitted_below_lnd_with_number(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    max_lnd_exclusive: i64,
+    server_fiscal_no: &str,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(lnd) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND lnd < ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
+               AND server_fiscal_no = ? AND length(server_fiscal_no) > 0",
+    )
+    .bind(fiscal_number)
+    .bind(max_lnd_exclusive)
+    .bind(server_fiscal_no)
+    .fetch_one(pool)
+    .await
+}
+
 /// NC-04 (external-critic finding, adjudicated 2026-06-11) — the FN's NEWEST
 /// pending-submitted row by `lnd`, REGARDLESS of `server_fiscal_no` validity:
 /// the max-`lnd` doc in `{SENT, KVT1, KVT2}` (the in-flight submitted cohort —

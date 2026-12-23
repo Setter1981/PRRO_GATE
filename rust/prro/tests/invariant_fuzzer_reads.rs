@@ -133,17 +133,14 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
     }
 }
 
-/// READ-14, red until it is fixed (`harness_reads_and_link`; made smaller by hand). An offline
-/// session's BEGIN was taken by the tax service and its confirmation lost; the start is told of the
-/// check before it (READ-3), and the BEGIN goes to manual reconciliation. The tax service holds the
-/// register's session, so it answers "not online"; the return-online probe takes the session for the
+/// READ-14 (found by `harness_reads_and_link`; made smaller by hand). An offline session's BEGIN was
+/// taken by the tax service and its confirmation lost; the start is told of the check before it. The
+/// BEGIN used to go to manual reconciliation: the return-online probe takes the session for the
 /// register's own only while its BEGIN is `SENT` / `KVT1` / `KVT2` / `ACK`
-/// (`return_online_probe::own_session_at_tax_service`). The register stays `OFFLINE` for good, every
-/// answer true, and refuses every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`). Judged on the
-/// gateway itself: the lane masks READ-14.
+/// (`return_online_probe::own_session_at_tax_service`), so the register stayed `OFFLINE` for good and
+/// refused every offline sale (503 `OFFLINE_SESSION_BEGIN_PENDING`). Now the answer is taken for one
+/// that is behind and the BEGIN stays `SENT` (bd `PRRO_GATE-l78f`).
 #[tokio::test]
-#[ignore = "READ-14: the BEGIN the tax service took is in manual reconciliation, so the return-online \
-            probe does not take the session for the register's own: OFFLINE for good"]
 async fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online() {
     let mut lane = a_register_that_sells().await;
     lane.link.set(link::LinkState::Refused);
@@ -163,6 +160,50 @@ async fn a_session_whose_begin_went_to_manual_reconciliation_comes_back_online()
         "ONLINE",
         "READ-14, ninety rounds of true answers later: {docs:?}"
     );
+}
+
+/// The same start, looked at closer: the BEGIN stays `SENT`, one row says the answer was behind, an
+/// offline sale made before the register is back is NOT refused, and on true answers the register
+/// comes back online by itself with every document confirmed.
+#[tokio::test]
+async fn a_begin_the_start_was_told_nothing_new_about_lets_the_register_sell_and_come_back() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane.link.drop_at(3, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::Lag(1), 1);
+    lane.reboot().await;
+    let seen = did(&lane).await;
+    assert!(
+        (seen.iter()).any(|(caller, _)| caller.starts_with("start: SENT probe")),
+        "fixture: {seen:?}"
+    );
+    let begin = |docs: &[String]| docs.iter().find(|d| d.contains("SESSION_BEGIN")).cloned();
+    let after = docs(&lane).await;
+    assert!(
+        begin(&after).is_some_and(|d| d.ends_with(":SENT")),
+        "{after:?}"
+    );
+    assert_eq!(mode(&lane).await, "OFFLINE");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'SENT_PROBE_LAST_CHK_BEHIND'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+
+    let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+    assert_eq!((a.status, a.code.as_str()), (200, "OFFLINE_LOCAL_ACK"));
+
+    lane.ticks(10).await;
+    let end = docs(&lane).await;
+    assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
+    assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
 }
 
 // ─── directed ─────────────────────────────────────────────────────────────────────
