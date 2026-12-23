@@ -7,6 +7,9 @@
 //! the next due drain asks again. A number that is not ours, another register's, or that of an older
 //! document of ours the tax service does not hold, is the drift it always was.
 //!
+//! The same rule at the question right after an online send (bd `PRRO_GATE-dhll`): the program is
+//! told "in progress", not refused, and the online convergence confirms the document.
+//!
 //! The real ingress, write path, drain, supervisor ticks and rulings over a stub tax service;
 //! made-up names. Beside `tests/backlog_drain_per_doc_loop.rs` and
 //! `tests/backlog_drain_state_dispatch.rs`, whose files are frozen (`tests/cs1_test_provenance.rs`)
@@ -352,7 +355,15 @@ async fn a_number_that_is_not_ours_is_still_drift() {
 #[tokio::test]
 async fn the_number_of_another_registers_document_is_still_drift() {
     let g = begin_rests_sent().await;
-    let pool = g.app.db();
+    another_registers_document(g.app.db(), "DPS-OTHER-REGISTER").await;
+    g.tax
+        .show_content_as_latest("DPS-OTHER-REGISTER", &[0x5A; 96]);
+    is_still_drift(&g, "DPS-OTHER-REGISTER", "another register's").await;
+}
+
+/// Constructed by hand: another register of the same database holds a taken document numbered
+/// `number`, a copy of `older` with its `lnd`.
+async fn another_registers_document(pool: &SqlitePool, number: &str) {
     let other = "4000005552";
     sqlx::query(
         "INSERT INTO fiscal_number_config (fiscal_number, tax_number, fiscal_mode) \
@@ -368,19 +379,17 @@ async fn the_number_of_another_registers_document_is_still_drift() {
             payload_sha256_canonical, signed_by_cashier_id, server_fiscal_no) \
          SELECT randomblob(16), randomblob(16), ?, lnd, doc_type, state, backend_profile_id, \
             transport_profile_id, fs_mode, business_ts, payload_json, payload_sha256_canonical, \
-            signed_by_cashier_id, 'DPS-OTHER-REGISTER' \
+            signed_by_cashier_id, ? \
          FROM fiscal_documents WHERE fiscal_number = ? AND server_fiscal_no = ? AND state = 'ACK'",
     )
     .bind(other)
+    .bind(number)
     .bind(FN)
     .bind(doc(pool, "older").await.number)
     .execute(pool)
     .await
     .unwrap();
     assert_eq!(copied.rows_affected(), 1, "fixture");
-    g.tax
-        .show_content_as_latest("DPS-OTHER-REGISTER", &[0x5A; 96]);
-    is_still_drift(&g, "DPS-OTHER-REGISTER", "another register's").await;
 }
 
 /// Constructed by hand: the older document is ours, but not one the tax service holds as taken.
@@ -692,54 +701,275 @@ async fn sells_online() -> Gateway {
     g
 }
 
-/// CHARACTERISATION, before the fix (bd `PRRO_GATE-dhll`): the sale's send is answered with a
-/// number, and the question right after it names another check — the register's own older document,
-/// or a foreign one. The sale is refused though it is taken; the document is confirmed as far as
-/// `KVT2` and rests there, its request closed as refused; the shift's Z is refused with a 500.
+/// The sale `idem` is refused as a drift: a 500, its request closed, one drift row, the document the
+/// tax service took `SENT` — and nothing said of an answer behind.
+async fn the_sale_is_refused_as_drift(g: &Gateway, idem: &str, case: &str) {
+    let pool = g.app.db();
+    let answer = drive(g, CASHIER_A, "SELL", idem, CASH_SALE).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (500, "REPLAY_LEDGER_DRIFT"),
+        "{case}: {answer:?}"
+    );
+    let drift = audit_rows(pool, "INLINE_CONFIRM_DRIFT").await;
+    assert_eq!(drift.len(), 1, "{case}: {drift:?}");
+    assert_eq!(request_state(pool, idem).await, "REJECTED", "{case}");
+    let asked = doc(pool, idem).await;
+    assert_eq!(asked.state, "SENT", "{case}");
+    assert_eq!(
+        g.tax.accepted().last(),
+        Some(&asked.number),
+        "{case}: it is taken"
+    );
+    assert!(audit_rows(pool, BEHIND).await.is_empty(), "{case}");
+}
+
+/// CHARACTERISATION, what a REAL drift leaves today (not a wish): the sale's send is answered with a
+/// number, and the question right after it names a foreign check. The sale is refused though it is
+/// taken; when the tax service later shows it, the document is confirmed as far as `KVT2` and rests
+/// there, its request closed as refused; the shift's Z is refused with a 500, after a start too.
+/// Until bd `PRRO_GATE-dhll` an answer that was merely behind did the same.
 #[tokio::test]
 async fn today_a_taken_sale_whose_confirmation_names_another_check_is_refused_for_good() {
-    for foreign in [false, true] {
+    let g = sells_online().await;
+    let pool = g.app.db();
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+    the_sale_is_refused_as_drift(&g, "asked", "a foreign number").await;
+
+    for _ in 0..3 {
+        converge(&g).await;
+    }
+    assert_eq!(doc_state(pool, "asked").await, "KVT2");
+    assert_eq!(request_state(pool, "asked").await, "REJECTED");
+    let replay = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
+    assert_eq!(replay.code, "INBOX_REJECTED", "{replay:?}");
+    let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    assert_eq!(
+        (z.status, z.code.as_str()),
+        (500, "Z_DISPATCH_INTERNAL"),
+        "{z:?}"
+    );
+
+    let g = g.restart().await;
+    assert_eq!(doc_state(g.app.db(), "asked").await, "KVT2");
+    let z = drive(&g, CASHIER_A, "Z_REPORT", "z-after-a-start", NO_GOODS).await;
+    assert_eq!(z.code, "Z_DISPATCH_INTERNAL", "{z:?}");
+}
+
+/// Every other number is still a drift at the sale: another register's, that of an older document
+/// of ours the tax service does not hold as taken, and that of a taken document of ours NEWER than
+/// the sale (the states and the number of the row set by hand).
+#[tokio::test]
+async fn a_sale_told_any_other_number_is_refused_as_drift() {
+    let g = sells_online().await;
+    another_registers_document(g.app.db(), "DPS-OTHER-REGISTER").await;
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-OTHER-REGISTER"));
+    the_sale_is_refused_as_drift(&g, "asked", "another register's").await;
+
+    for state in ["REJECTED", RMR] {
         let g = sells_online().await;
         let pool = g.app.db();
-        if foreign {
-            g.tax
-                .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
-        } else {
-            g.tax.lag_once();
-        }
-        let answer = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
-        assert_eq!(answer.status, 500, "{answer:?}");
-        assert_eq!(answer.code, "REPLAY_LEDGER_DRIFT");
-        assert_eq!(audit_rows(pool, "INLINE_CONFIRM_DRIFT").await.len(), 1);
-        assert_eq!(request_state(pool, "asked").await, "REJECTED");
-        let asked = doc(pool, "asked").await;
-        assert_eq!(asked.state, "SENT");
-        assert_eq!(g.tax.accepted().last(), Some(&asked.number), "it is taken");
-
-        for n in 1..=3 {
-            let summary = converge(&g).await;
-            eprintln!("TRACE foreign={foreign} tick {n}: {summary:?}");
-        }
-        assert_eq!(doc_state(pool, "asked").await, "KVT2", "foreign={foreign}");
-        assert_eq!(request_state(pool, "asked").await, "REJECTED");
-        let replay = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
-        assert_eq!(replay.code, "INBOX_REJECTED", "{replay:?}");
-        let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
-        assert_eq!(
-            (z.status, z.code.as_str()),
-            (500, "Z_DISPATCH_INTERNAL"),
-            "{z:?}"
-        );
-
-        let g = g.restart().await;
-        let pool = g.app.db();
-        let after = (
-            doc_state(pool, "asked").await,
-            request_state(pool, "asked").await,
-        );
-        let z = drive(&g, CASHIER_A, "Z_REPORT", "z-after-a-start", NO_GOODS).await;
-        eprintln!("TRACE foreign={foreign} after a start: {after:?}, the Z {z:?}");
+        set_state(pool, doc(pool, "older").await.lnd, state).await;
+        g.tax.lag_once();
+        the_sale_is_refused_as_drift(&g, "asked", state).await;
     }
+
+    let g = sells_online().await;
+    let pool = g.app.db();
+    sqlx::query("UPDATE fiscal_documents SET lnd = lnd + 100 WHERE lnd = ?")
+        .bind(doc(pool, "older").await.lnd)
+        .execute(pool)
+        .await
+        .unwrap();
+    g.tax.lag_once();
+    the_sale_is_refused_as_drift(&g, "asked", "a newer one").await;
+    let (older, asked) = (doc(pool, "older").await, doc(pool, "asked").await);
+    assert!(
+        older.lnd > asked.lnd && older.state == "ACK",
+        "fixture: taken, and newer than the sale"
+    );
+}
+
+/// The document `idem`, asked for with `command`, is taken and the question about it answered
+/// behind: "in progress" to the program, the document `SENT` with its number, its request open, the
+/// one row about it (`asked_by` = `sale`), no drift.
+async fn waits_and_the_program_is_told_in_progress(
+    g: &Gateway,
+    command: &str,
+    idem: &str,
+    payload: &str,
+    named: &Doc,
+) -> Doc {
+    let pool = g.app.db();
+    let mark = audit_mark(pool).await;
+    g.tax.lag_once();
+    let answer = drive(g, CASHIER_A, command, idem, payload).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (202, "IN_PROGRESS"),
+        "{command}: {answer:?}"
+    );
+    let asked = doc(pool, idem).await;
+    assert_eq!((asked.state.as_str(), asked.holds), ("SENT", 0));
+    assert_eq!(g.tax.accepted().last(), Some(&asked.number), "it is taken");
+    assert_eq!(request_state(pool, idem).await, "PROCESSING", "{command}");
+    assert!(audit_rows(pool, "INLINE_CONFIRM_DRIFT").await.is_empty());
+    let said: Vec<_> = (audit_rows(pool, BEHIND).await.into_iter())
+        .filter(|(entity, _)| *entity == asked.id)
+        .collect();
+    assert_eq!(said.len(), 1, "{command}: {said:?}");
+    let row = &said[0].1;
+    assert_eq!(row["asked_by"], "sale", "{row}");
+    assert_eq!(row["doc_lnd"], asked.lnd, "{row}");
+    assert_eq!(row["actual_id_from_dps"], named.number.as_str(), "{row}");
+    assert_eq!(row["returned_lnd"], named.lnd, "{row}");
+    assert!(row["attempt_no"].is_null(), "no row of its own: {row}");
+    nothing_wrong_was_said(pool, mark).await;
+    clean(pool).await;
+    asked
+}
+
+/// Told the truth, one convergence tick confirms the document and closes its request; the replay of
+/// the same key is answered with the receipt, and nothing is sent again.
+async fn the_next_tick_confirms(g: &Gateway, command: &str, idem: &str, payload: &str) {
+    let pool = g.app.db();
+    let sends = g.tax.sends();
+    let summary = converge(g).await;
+    assert_eq!(summary.errors, 0, "{command}: {summary:?}");
+    assert_eq!(doc_state(pool, idem).await, "ACK", "{command}");
+    assert_eq!(request_state(pool, idem).await, "DONE", "{command}");
+    let replay = drive(g, CASHIER_A, command, idem, payload).await;
+    assert_eq!((replay.status, replay.code.as_str()), (200, "ACK"));
+    assert_eq!(g.tax.sends(), sends, "{command}: nothing sent again");
+    clean(pool).await;
+}
+
+const CASH_RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":0,"return_kopecks":1500}}"#;
+const SERVICE_IN: &str = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":5000,"return_kopecks":0}}"#;
+const SERVICE_OUT: &str = r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":0,"return_kopecks":1000}}"#;
+
+/// The question right after an online send answered with the document before it, for every kind of
+/// document in turn — a sale, service cash, a return, the shift's Z, the next shift's opening:
+/// none is refused, each is confirmed by the next tick, and the document after it is accepted.
+#[tokio::test]
+async fn a_document_just_taken_and_the_answer_behind_is_in_progress_and_then_confirmed() {
+    let g = sells_online().await;
+    let pool = g.app.db();
+    let mut named = doc(pool, "older").await;
+    for (command, payload) in [
+        ("SELL", CASH_SALE),
+        ("SERVICE_IN", SERVICE_IN),
+        ("SERVICE_OUT", SERVICE_OUT),
+        ("RETURN", CASH_RETURN),
+        ("Z_REPORT", NO_GOODS),
+        ("SHIFT_OPEN", NO_GOODS),
+    ] {
+        let idem = format!("asked-{command}");
+        waits_and_the_program_is_told_in_progress(&g, command, &idem, payload, &named).await;
+        the_next_tick_confirms(&g, command, &idem, payload).await;
+        named = doc(pool, &idem).await;
+    }
+    issue_online(&g, CASHIER_A, "SELL", "in-the-next-shift", CASH_SALE).await;
+    let shifts: Vec<String> = (shift_rows(pool).await.into_iter())
+        .map(|(_, state)| state)
+        .collect();
+    assert_eq!(shifts, vec!["CLOSED".to_string(), "OPENED".to_string()]);
+    g.tax.assert_nothing_registered_twice();
+}
+
+/// The answers stay one document behind for two sales: neither is refused, and the second is told
+/// the number of the first, which is itself still waiting. The truth confirms both.
+#[tokio::test]
+async fn two_sales_in_a_row_with_the_answer_behind_are_both_confirmed() {
+    let g = sells_online().await;
+    let pool = g.app.db();
+    let older = doc(pool, "older").await;
+    let first =
+        waits_and_the_program_is_told_in_progress(&g, "SELL", "one", CASH_SALE, &older).await;
+    waits_and_the_program_is_told_in_progress(&g, "SELL", "two", CASH_SALE, &first).await;
+    for _ in 0..2 {
+        assert_eq!(converge(&g).await.errors, 0);
+    }
+    for idem in ["one", "two"] {
+        assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
+        assert_eq!(request_state(pool, idem).await, "DONE", "{idem}");
+    }
+    issue_online(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    clean(pool).await;
+}
+
+/// The answer about the sale stays behind past the fifteen minutes, counted from the sale's own
+/// row: one Warning row for good, the status carries the code, the journal counts it as the tax
+/// service's. The truth ends it.
+#[tokio::test]
+async fn a_sale_waiting_past_fifteen_minutes_is_shown_as_the_tax_services() {
+    let g = sells_online().await;
+    let pool = g.app.db();
+    let older = doc(pool, "older").await;
+    let asked =
+        waits_and_the_program_is_told_in_progress(&g, "SELL", "asked", CASH_SALE, &older).await;
+    g.tax.show_as_latest(&older.number);
+    converge(&g).await;
+    assert!(audit_rows(pool, WAITS).await.is_empty(), "not yet");
+    assert!(!attention(pool).await.contains(&CODE.to_string()));
+
+    first_seen_behind_long_ago(pool).await;
+    for _ in 0..2 {
+        converge(&g).await;
+    }
+    let rows = audit_rows(pool, WAITS).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, asked.id);
+    assert_eq!(rows[0].1["first_behind_at"], "2020-01-15 10:00:00");
+    assert!(attention(pool).await.contains(&CODE.to_string()));
+    let found = problems(pool).await;
+    let waits: Vec<_> = found.iter().filter(|r| r.kind == WAITS).collect();
+    assert_eq!(waits.len(), 1, "{found:#?}");
+    assert_eq!(waits[0].class(), ProblemClass::TaxService);
+
+    g.tax.show_as_latest(&asked.number);
+    the_next_tick_confirms(&g, "SELL", "asked", CASH_SALE).await;
+    assert!(!attention(pool).await.contains(&CODE.to_string()));
+}
+
+/// The rows about the answer cannot be written (a trigger refuses them): the taken sale is not
+/// refused for that — it waits, the failure is in the log, and the next tick's question writes them.
+#[tokio::test]
+async fn a_sale_is_not_refused_because_the_answer_behind_could_not_be_recorded() {
+    let g = sells_online().await;
+    let pool = g.app.db();
+    sqlx::query(&format!(
+        "CREATE TRIGGER refuse_behind BEFORE INSERT ON audit_log \
+         WHEN NEW.event_type = '{BEHIND}' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    let (errors, _watching) = Errors::watch();
+    let older = doc(pool, "older").await;
+    g.tax.lag_once();
+    let answer = drive(&g, CASHIER_A, "SELL", "asked", CASH_SALE).await;
+    assert_eq!((answer.status, answer.code.as_str()), (202, "IN_PROGRESS"));
+    assert_eq!(doc_state(pool, "asked").await, "SENT");
+    assert_eq!(request_state(pool, "asked").await, "PROCESSING");
+    assert!(audit_rows(pool, BEHIND).await.is_empty());
+    let said = errors.said();
+    assert!(said.contains("the document waits SENT"), "{said}");
+
+    sqlx::query("DROP TRIGGER refuse_behind")
+        .execute(pool)
+        .await
+        .unwrap();
+    let asked = doc(pool, "asked").await;
+    g.tax.show_as_latest(&older.number);
+    converge(&g).await;
+    let rows = audit_rows(pool, BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["asked_by"], "probe");
+    g.tax.show_as_latest(&asked.number);
+    the_next_tick_confirms(&g, "SELL", "asked", CASH_SALE).await;
 }
 
 // ─── the other readers of the same question ──────────────────────────────────────────────────

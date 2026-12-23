@@ -395,11 +395,15 @@ WARNING `OFFLINE_DRAIN_INTERRUPTED` row, cause `answer_behind`, §3.5). The serv
 at the drain back-off's pace (§5) and, once the answer is true, delivers the rest and returns the
 register to `ONLINE`. The line appears after the same 15 minutes. No action.
 
+**At the moment of the sale** (or of any other document made online) the same: the cashier's program
+is answered "in progress" (HTTP 202, `IN_PROGRESS`), not an error; the document is confirmed by the
+service, and the same request asked again is then answered with the receipt. Do not ring the sale again.
+
 **What to do**: nothing at first. The service asks the tax service every minute while the register is
 `ONLINE` (offline it asks only about a document it is delivering, as above; the line stays) and
-confirms the document by itself; the line and the code then go away by themselves. Longer than an hour — support: compare the document's number
-with the taxpayer's cabinet. The problem journal has one entry of the tax service's class,
-`SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
+confirms the document by itself; the line and the code then go away by themselves. Longer than an
+hour — support: compare the document's number with the taxpayer's cabinet. The problem journal has one
+entry of the tax service's class, `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 
 ---
 
@@ -438,7 +442,7 @@ with the taxpayer's cabinet. The problem journal has one entry of the tax servic
 | `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost, or the document before the undelivered ones was ruled "not accepted — deliver the rest", and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
 | `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
-| `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run; `asked_by`: `probe`, or `drain` — a document of the offline session being delivered, `SENT` or `KVT1`). No action |
+| `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run; `asked_by`: `probe`; `drain` — a document of the offline session being delivered, `SENT` or `KVT1`; `sale` — the question right after an online send, of any document). No action |
 | `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
 
 ---

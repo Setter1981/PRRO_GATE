@@ -1210,8 +1210,8 @@ pub async fn complete_probe_trace_tip_superseded(
 }
 
 /// The audit `event_type` of a question about a taken document answered with one of our own OLDER
-/// taken documents: the `SENT` probe's ([`complete_probe_trace_last_chk_behind`]) and the offline
-/// drain's, told apart by `asked_by` ([`append_answer_behind_rows_tx`]).
+/// taken documents: the `SENT` probe's ([`complete_probe_trace_last_chk_behind`]), the offline
+/// drain's and the online send's own, told apart by `asked_by` ([`append_answer_behind_rows_tx`]).
 pub const SENT_PROBE_LAST_CHK_BEHIND_EVENT: &str = "SENT_PROBE_LAST_CHK_BEHIND";
 
 /// The audit `event_type` of a `SENT` document whose answer has been behind for
@@ -1285,8 +1285,9 @@ pub async fn complete_probe_trace_last_chk_behind(
 }
 
 /// One answer that is behind a document of ours, as its rows tell it
-/// ([`append_answer_behind_rows_tx`]). The SENT probe and the offline drain's confirmation
-/// (`offline_sync::kvt2_confirm`) record the same fact by the same rows.
+/// ([`append_answer_behind_rows_tx`]). The SENT probe, the offline drain's confirmation
+/// (`offline_sync::kvt2_confirm`) and the online send's own (`write_path::inline`) record the same
+/// fact by the same rows.
 pub(crate) struct AnswerBehindRows {
     pub(crate) fiscal_number: String,
     pub(crate) document_id: DocumentId,
@@ -1298,7 +1299,8 @@ pub(crate) struct AnswerBehindRows {
     pub(crate) actual_id: String,
     pub(crate) doc_lnd: i64,
     pub(crate) returned_lnd: i64,
-    /// `"probe"` or `"drain"`.
+    /// `"probe"`, `"drain"`, or `"sale"` (the question right after an online send, whatever the
+    /// document's type).
     pub(crate) asked_by: &'static str,
 }
 

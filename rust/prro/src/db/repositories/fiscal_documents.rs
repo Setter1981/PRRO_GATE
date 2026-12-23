@@ -1265,10 +1265,11 @@ pub async fn submitted_above_lnd(
 /// `fiscal_number` (the same cohort) BELOW `max_lnd_exclusive` that carries `server_fiscal_no`;
 /// `None` — no such document of ours.
 ///
-/// Used by the SENT probe (`boot_phase::dispatch_sent_via_probe`) and by the offline drain's
-/// question (`kvt2_confirm::ask_lastchk_about`): a `lastChk` answer naming one of our OLDER taken
-/// documents is an answer that is behind, not a mismatch. The number is asked for here (its twin
-/// hands back the rows): below a document lies the register's whole history.
+/// Used by the SENT probe (`boot_phase::dispatch_sent_via_probe`), by the offline drain's question
+/// (`kvt2_confirm::ask_lastchk_about`) and by the online send's own confirmation
+/// (`inline::online_confirm_on_ledger`): a `lastChk` answer naming one of our OLDER taken documents
+/// is an answer that is behind, not a mismatch. The number is asked for here (its twin hands back
+/// the rows): below a document lies the register's whole history.
 /// Pool-bound read, no write-tx.
 pub async fn submitted_below_lnd_with_number(
     pool: &SqlitePool,

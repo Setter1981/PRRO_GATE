@@ -2158,8 +2158,9 @@ async fn commit_sent_replay_envelope_1c_superseded(
 /// audit rows (`boot_phase::append_answer_behind_rows_tx`) and, where the question has its own
 /// `transport_trace` row (`rows.attempt_no`, allocated by 1c-pre — `SentReplay` only) with the
 /// question's start and end (`wire`), that row completed as the probe completes its own.  NO
-/// document-state CAS, NO `consecutive_holds` increment.
-async fn commit_answer_behind_envelope(
+/// document-state CAS, NO `consecutive_holds` increment.  The online send's own confirmation
+/// (`write_path::inline::online_confirm_on_ledger`) writes through it too, with no trace row.
+pub(crate) async fn commit_answer_behind_envelope(
     pool: &SqlitePool,
     rows: AnswerBehindRows,
     wire: Option<(String, String)>,
