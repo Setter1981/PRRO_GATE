@@ -478,7 +478,7 @@ async fn an_answer_that_is_behind_leaves_it_to_the_tick() {
 }
 
 /// No answer: the document rests `SENT` — the ledger a crash between the move and the question
-/// leaves too. The service starts again on the same database and confirms it.
+/// leaves too. The service starts again on the same database, asks, and the document is confirmed.
 #[tokio::test]
 async fn no_answer_leaves_it_to_the_next_start() {
     let g = an_unconfirmed("SELL", Says::Empty).await;
@@ -491,8 +491,11 @@ async fn no_answer_leaves_it_to_the_next_start() {
     let sends = g.tax.sends();
     let g = g.restart().await;
     let pool = g.app.db();
-    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    // The start's own probe takes a `SENT` document to `KVT1`; the first tick does the rest.
+    assert_eq!(doc_state(pool, "probed").await, "KVT1");
     assert_eq!(node_mode(pool).await, "ONLINE");
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
     assert_eq!(g.tax.sends(), sends, "nothing sent");
     prro::db::invariant_scan::assert_clean(pool).await;
 }
