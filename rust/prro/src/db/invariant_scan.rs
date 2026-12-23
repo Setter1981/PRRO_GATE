@@ -14,6 +14,10 @@
 //!   4. The MAC chain holds: walking signed docs by `lnd`, each doc's
 //!      `previous_hash` equals the seed left by the previous ACK; the
 //!      final seed equals `node_state.last_known_unsigned_xml_sha256`.
+//!      Each doc's own hash is the one its journal says it was signed with —
+//!      a re-chained offline tail only with its `OFFLINE_TAIL_RECHAINED` row.
+//!      One link may wait for that re-chain: the first document a «not accepted —
+//!      deliver the rest» ruling kept, while it never left.
 //!   5. A terminally-failed inbox row (`REJECTED` or `ERROR`) never
 //!      coexists with an ACCEPTED ledger doc for the same `request_id`
 //!      (replay would short-circuit `Failed` for a fiscalized receipt —
@@ -34,6 +38,7 @@
 
 use sqlx::SqlitePool;
 
+use crate::db::repositories::fiscal_documents::{pass_back_over_superseded, superseded_documents};
 use crate::services::write_path::types::hex_encode_lower;
 
 /// One detected breach of a ledger-level invariant.
@@ -212,6 +217,98 @@ pub enum Violation {
         document_id_hex: String,
         what: String,
     },
+    /// A document's own hash is not the one its journal says it was signed with: its `doc_signed`
+    /// row, then each row that replaced the signature (`MAC_RECOVERY_RESIGNED`,
+    /// `OFFLINE_TAIL_RECHAINED`). A re-chain without its row — or with a row naming another printed
+    /// hash — is this: the hash on the customer's paper would be lost.
+    HashNotOfItsSigning {
+        document_id_hex: String,
+        journal_hex: String,
+        found_hex: String,
+    },
+}
+
+/// What the journal says about the documents' own hashes ([`signed_hashes`]).
+struct SignedHashes {
+    /// The hash each document was signed with LAST, by document id (both lower hex).
+    current: std::collections::HashMap<String, String>,
+    /// Every hash a re-chain replaced → the hash that replaced it.
+    rechained: std::collections::HashMap<String, String>,
+    violations: Vec<Violation>,
+}
+
+impl SignedHashes {
+    /// Where the chain element whose hash was `hash` is now: `hash` itself unless a re-chain of the
+    /// undelivered tail replaced it (maybe more than once).
+    fn follow(&self, hash: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let mut at = hex_encode_lower(hash.as_ref()?);
+        for _ in 0..=self.rechained.len() {
+            match self.rechained.get(&at) {
+                Some(next) => at = next.clone(),
+                None => break,
+            }
+        }
+        (0..at.len() / 2)
+            .map(|i| u8::from_str_radix(&at[i * 2..i * 2 + 2], 16).ok())
+            .collect()
+    }
+}
+
+/// Walk the journal's signatures in the order they were written. A re-chain's row must name, as the
+/// printed hash, the one the document was signed with until then. A document without a `doc_signed`
+/// row (a hand-built fixture) is not judged.
+async fn signed_hashes(pool: &SqlitePool) -> sqlx::Result<SignedHashes> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT event_type, entity_id, event_payload_json FROM audit_log \
+         WHERE event_type IN ('doc_signed', 'MAC_RECOVERY_RESIGNED', 'OFFLINE_TAIL_RECHAINED') \
+         ORDER BY audit_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = SignedHashes {
+        current: Default::default(),
+        rechained: Default::default(),
+        violations: Vec::new(),
+    };
+    for (event, entity, payload) in rows {
+        let payload: serde_json::Value = payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+        if event == "OFFLINE_TAIL_RECHAINED" {
+            for d in payload["documents"].as_array().into_iter().flatten() {
+                let field = |name: &str| d[name].as_str().unwrap_or_default().to_string();
+                let (id, printed, new) = (
+                    field("document_id"),
+                    field("printed_sha256"),
+                    field("new_sha256"),
+                );
+                if let Some(signed) = out.current.get(&id).filter(|h| **h != printed) {
+                    out.violations.push(Violation::HashNotOfItsSigning {
+                        document_id_hex: id.clone(),
+                        journal_hex: signed.clone(),
+                        found_hex: printed.clone(),
+                    });
+                }
+                out.rechained.insert(printed, new.clone());
+                out.current.insert(id, new);
+            }
+            continue;
+        }
+        let name = match event.as_str() {
+            "doc_signed" => "unsigned_xml_sha256",
+            _ => "new_unsigned_xml_sha256_hex",
+        };
+        // The signing's rows name the document as `DocumentId(<uuid>)`.
+        let id = entity
+            .trim_start_matches("DocumentId(")
+            .trim_end_matches(')')
+            .replace('-', "");
+        if let Some(hash) = payload[name].as_str() {
+            out.current.insert(id, hash.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn hex32_opt(b: &Option<Vec<u8>>) -> String {
@@ -227,6 +324,7 @@ fn hex32_opt(b: &Option<Vec<u8>>) -> String {
 /// and so advances the seed from that state onward.  `chain_superseded_at` (migration
 /// 039) marks a doc whose MAC contribution was REWOUND away by a `NotAcceptedOffline`
 /// completion — historical-issued, but NOT the active chain tip (excluded from the walk).
+/// Last, the document's id (lower hex): how a ruling's row names it.
 type ChainRow = (
     i64,
     String,
@@ -235,7 +333,32 @@ type ChainRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    String,
 );
+
+/// The documents (lower hex) a "not accepted — deliver the rest" ruling left to be delivered: named
+/// in the `kept_tail` of its `OPERATOR_COMPLETION` row.
+async fn kept_by_a_ruling(pool: &SqlitePool) -> sqlx::Result<std::collections::HashSet<String>> {
+    let rows: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'OPERATOR_COMPLETION'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut kept = std::collections::HashSet::new();
+    for (payload,) in rows {
+        let payload: serde_json::Value = payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or_default();
+        if payload["resolution"] != "NotAcceptedOfflineDeliverRest" {
+            continue;
+        }
+        for d in payload["kept_tail"].as_array().into_iter().flatten() {
+            kept.extend(d["doc"].as_str().map(str::to_string));
+        }
+    }
+    Ok(kept)
+}
 
 /// Run every check; return ALL violations found (empty = clean).
 pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
@@ -410,14 +533,36 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // 4. MAC chain walk per FN: every SIGNED doc's previous_hash must
     //    equal the seed left by the previous ACK; ACKs advance the seed;
     //    the final seed must equal node_state's projection.
+    // 4a. …and every document's own hash is the one its journal says it was signed with.
+    let mut signed = signed_hashes(pool).await?;
+    out.append(&mut signed.violations);
+    let own: Vec<(String, String)> = sqlx::query_as(
+        "SELECT lower(hex(document_id)), lower(hex(unsigned_xml_sha256)) FROM fiscal_documents \
+         WHERE unsigned_xml_sha256 IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (document_id_hex, found_hex) in own {
+        if let Some(journal_hex) = signed.current.get(&document_id_hex) {
+            if *journal_hex != found_hex {
+                out.push(Violation::HashNotOfItsSigning {
+                    journal_hex: journal_hex.clone(),
+                    document_id_hex,
+                    found_hex,
+                });
+            }
+        }
+    }
     let fns: Vec<(String, Option<Vec<u8>>)> =
         sqlx::query_as("SELECT fiscal_number, last_known_unsigned_xml_sha256 FROM node_state")
             .fetch_all(pool)
             .await?;
+    let kept = kept_by_a_ruling(pool).await?;
     for (fiscal_number, node_seed) in fns {
+        let superseded = superseded_documents(pool, &fiscal_number).await?;
         let docs: Vec<ChainRow> = sqlx::query_as(
             "SELECT lnd, state, previous_hash, unsigned_xml_sha256, offline_fiscal_no, \
-                    server_fiscal_no, chain_superseded_at \
+                    server_fiscal_no, chain_superseded_at, lower(hex(document_id)) \
              FROM fiscal_documents \
              WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL \
              ORDER BY lnd ASC",
@@ -461,6 +606,7 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             offline_fiscal_no,
             server_fiscal_no,
             chain_superseded_at,
+            document_id_hex,
         ) in docs
         {
             // A `chain_superseded_at` doc (migration 039) had its MAC contribution REWOUND away by a
@@ -480,9 +626,11 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             // fork this whole fix exists to make detectable).  The marker's OWN back-pointer is NOT
             // checked against `expected` here: a T=112 replenish advanced the seed to `previous_hash`
             // WITHOUT a doc, so that transition is invisible to the walk and cannot be validated from
-            // the ledger — only re-anchored onto.
+            // the ledger — only re-anchored onto.  A document that itself chained from a superseded one
+            // (kept by a «deliver the rest» ruling, sent and ruled out before any re-chain) was rewound
+            // past it, by the ruling and by the active-tip projection alike (one walk back).
             if chain_superseded_at.is_some() {
-                expected = previous_hash;
+                expected = pass_back_over_superseded(previous_hash, &superseded).hash;
                 last_advance_ordinal = lnd;
                 prev_row_unsigned = unsigned_sha;
                 in_rewound_region = true;
@@ -522,7 +670,29 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             // predecessors cancelled by `NotAcceptedOffline`).  Anything else still is.
             let aborted_before_the_rewind =
                 state == "ABORTED" && in_rewound_region && previous_hash == prev_row_unsigned;
-            if previous_hash != expected && !aborted_before_the_rewind {
+            // An `ABORTED` document signed onto an undelivered offline tail that was RE-CHAINED
+            // afterwards keeps the back-pointer it was signed with (it is dead, nothing re-signs
+            // it), while the element it chained from has a new hash. No break when the recorded
+            // re-chain (`OFFLINE_TAIL_RECHAINED`) leads from the one to the other.
+            let aborted_before_a_rechain = state == "ABORTED" && {
+                let now = signed.follow(&previous_hash);
+                now != previous_hash
+                    && (now == expected || (in_rewound_region && now == prev_row_unsigned))
+            };
+            // The first document a «not accepted — deliver the rest» ruling kept chains from the
+            // ruled-out document's own hash until the drain re-chains the tail onto what stands
+            // before it (`expected`).  No break when ALL hold: the ruling's row names it, its bytes
+            // never left (`OFFLINE_LOCAL_ACK`), and between it and the live tip there is nothing but
+            // superseded documents.  Once sent, its link must be the re-chained one.
+            let kept_and_not_rechained_yet = kept.contains(&document_id_hex)
+                && state == "OFFLINE_LOCAL_ACK"
+                && previous_hash != expected
+                && pass_back_over_superseded(previous_hash.clone(), &superseded).hash == expected;
+            if previous_hash != expected
+                && !aborted_before_the_rewind
+                && !aborted_before_a_rechain
+                && !kept_and_not_rechained_yet
+            {
                 out.push(Violation::ChainBreak {
                     fiscal_number: fiscal_number.clone(),
                     lnd,

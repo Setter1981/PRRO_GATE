@@ -110,7 +110,8 @@ impl BootError {
 /// runtime ticker / supervisor) pattern-matches:
 ///   - [`Self::Ran`] — drain executed; inner `DrainSummary` carries
 ///     full per-doc state (advanced / held / failures).  Caller
-///     logs / aggregates per existing pattern.
+///     logs / aggregates per existing pattern.  (Also a register that is
+///     not `GOING_ONLINE`: `DrainSummary::not_going_online`.)
 ///   - [`Self::SkippedBackoff`] — drain skipped due to per-FN backoff
 ///     window not yet elapsed.  `next_eligible` is the earliest
 ///     `Instant` at which the next tick на цій FN is eligible to
@@ -1080,6 +1081,7 @@ impl App {
         self.drain_under_reconcile_mutex(
             fiscal_number,
             deps,
+            None,
             crate::services::offline_sync::backlog_drain::SkipRows::Every,
         )
         .await
@@ -1095,6 +1097,7 @@ impl App {
         &self,
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: Option<&crate::runtime::bindings::OperatorBindings>,
         skip_rows: crate::services::offline_sync::backlog_drain::SkipRows,
     ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
         use crate::services::offline_sync::backlog_drain::{self, SkipRows};
@@ -1122,7 +1125,15 @@ impl App {
                 backlog_drain::drain(&recon_guard, self.db(), deps, fiscal_number).await
             }
             SkipRows::NotRepeated => {
-                backlog_drain::drain_on_schedule(&recon_guard, self.db(), deps, fiscal_number).await
+                let signers = keys.map(|keys| backlog_drain::DrainSigners { app: self, keys });
+                backlog_drain::drain_on_schedule(
+                    &recon_guard,
+                    self.db(),
+                    deps,
+                    signers,
+                    fiscal_number,
+                )
+                .await
             }
         }
     }
@@ -1135,11 +1146,13 @@ impl App {
     ///    `ScheduledDrainOutcome::SkippedBackoff { next_eligible }`
     ///    без invoking drain (saves DPS wire-call + log noise).
     /// 2. Post-call: inspect [`DrainSummary`] для Hold-class outcomes
-    ///    (held_at_kvt1 + held_at_sent + er_redrive_queued > 0) — if
+    ///    (held_at_kvt1 + held_at_sent + er_redrive_queued > 0, or the
+    ///    drain looked and may send nothing) — if
     ///    yes, transition backoff state via `backoff::on_hold` (counter
     ///    increment + push next_eligible).  Else (Acked / drain
     ///    advance / no-op) → `backoff::on_advance` (reset counter +
-    ///    immediate eligibility).
+    ///    immediate eligibility).  A register not `GOING_ONLINE` ran no
+    ///    drain → the backoff state is left as it is.
     ///
     /// Backoff schedule per [`backoff::compute_backoff_window`]:
     /// `min(2^consecutive_holds * 30s, 30min)`.  Cap protects from
@@ -1156,6 +1169,29 @@ impl App {
         &self,
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
+    ) -> Result<ScheduledDrainOutcome, BootError> {
+        self.drain_scheduled(fiscal_number, deps, None).await
+    }
+
+    /// [`Self::drain_offline_backlog_scheduled`] handed the register's keys (`keys`, the binding
+    /// `deps` was built from) — the supervisor's entry. With them the drain looks before it sends
+    /// and may re-chain and re-sign the undelivered tail, each document with the key of the cashier
+    /// who signed it (`backlog_drain::DrainSigners`); everything else is the same.
+    pub async fn drain_offline_backlog_scheduled_with_keys<'a>(
+        &self,
+        fiscal_number: &str,
+        deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: &crate::runtime::bindings::OperatorBindings,
+    ) -> Result<ScheduledDrainOutcome, BootError> {
+        self.drain_scheduled(fiscal_number, deps, Some(keys)).await
+    }
+
+    /// The one body of the two scheduled entries above.
+    async fn drain_scheduled<'a>(
+        &self,
+        fiscal_number: &str,
+        deps: &crate::services::reconciliation::RuntimeView<'a>,
+        keys: Option<&crate::runtime::bindings::OperatorBindings>,
     ) -> Result<ScheduledDrainOutcome, BootError> {
         use crate::services::offline_sync::backoff;
         use std::time::Instant;
@@ -1177,14 +1213,22 @@ impl App {
             .drain_under_reconcile_mutex(
                 fiscal_number,
                 deps,
+                keys,
                 crate::services::offline_sync::backlog_drain::SkipRows::NotRepeated,
             )
             .await?;
 
-        // Post-call backoff state update based on summary shape.
+        // Post-call backoff state update based on summary shape. A tick the mode gate skipped ran no
+        // drain: the state stays exactly as it is. (Reset by it, an OFFLINE register between two
+        // failed drains would lose its count every time its window passed.)
+        if summary.not_going_online() {
+            return Ok(ScheduledDrainOutcome::Ran(summary));
+        }
         let any_hold = summary.held_at_kvt1() > 0
             || summary.held_at_sent() > 0
-            || summary.er_redrive_queued() > 0;
+            || summary.er_redrive_queued() > 0
+            // Looked before the first send and may send nothing: a failed tick too.
+            || summary.nothing_may_be_sent();
         {
             let now_post = Instant::now();
             let mut map = self.inner.backoff_state.lock().await;
@@ -1265,7 +1309,7 @@ impl App {
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
         match cause {
-            Cause::LastChkUnreachable => {
+            Cause::LastChkUnreachable | Cause::NothingMayBeSent => {
                 let _recon = self.inner.reconcile_mutex.lock().await;
                 let _gate = self.acquire_fn_gate(fiscal_number).await;
                 drain_interrupt::interrupt(self.db(), fiscal_number, cause).await

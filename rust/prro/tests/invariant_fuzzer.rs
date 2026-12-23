@@ -6627,7 +6627,7 @@ async fn s3_step_inner(
     }
     if let (
         Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline),
-        Some((lnd, false, _)),
+        Some((lnd, false, _, _)),
     ) = (op, held_before)
     {
         if model.held_reservation.is_none()
@@ -6679,6 +6679,10 @@ struct HoldFacts {
     /// stop escalated none). Written out here, not read from production's predicate. Only these
     /// and online documents are ever sent again.
     drain_hold: bool,
+    /// The END of the session being delivered, held after a lost answer
+    /// (`interp::held_session_end`): online origin, the resolver's by its own definition; accepted,
+    /// it rests `SENT` until the drain closes the session over it.
+    held_end: bool,
     /// The document's sends the server has received so far.
     sends: usize,
     /// The server holds the document (it issued it a fiscal id).
@@ -6686,6 +6690,12 @@ struct HoldFacts {
     /// The server's latest check is the document's predecessor (its content hashes to the held
     /// document's `previous_hash`) — the one answer that opens the resend door.
     predecessor_shown: bool,
+    /// The held document is the shift's own online SHIFT_OPEN / Z and the shift is NOT where that
+    /// document left it (`OPENING` / `CLOSING`). Production moves no shift whose own document is
+    /// held; only the fixture does (`SellWithClosedShift` writes `CLOSED` straight into the
+    /// ledger). There the acceptance's shift edge cannot apply and the whole acceptance is rolled
+    /// back, as the model has it for a person's ruling (`apply_operator_complete`).
+    shift_off_its_edge: bool,
 }
 
 /// The register's resolvable hold, if one rests (see [`HoldFacts`]).
@@ -6714,7 +6724,15 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
     let shown = peer
         .filter(|p| p.latest_check().is_some())
         .and_then(|p| p.tip());
+    let shift = ctx.read_shift_state().await;
+    let shift_off_its_edge = online
+        && match doc_type.as_str() {
+            "SHIFT_OPEN" => shift != ShiftState::Opening,
+            "Z_REPORT" => shift != ShiftState::Closing,
+            _ => false,
+        };
     Some(HoldFacts {
+        shift_off_its_edge,
         sends: sends
             .iter()
             .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
@@ -6728,38 +6746,47 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
         doc_type,
         online,
         drain_hold,
+        held_end: interp::held_session_end(&ctx.pool, ctx.fn_id()).await,
     })
 }
 
 /// Lost answer (audit row 10, F10) — one held-resolver pass held to slices E1a's and E2's rules
 /// against the simulated tax server (the per-op oracle already holds "resend only by identical
 /// bytes, at most one fiscal id per document"), for a hold of a kind the resolver acts on — an
-/// online document of the kinds below, or (E2) a drain hold of any kind:
+/// online document of the kinds below, (E2) a drain hold of any kind, or the held END of the
+/// session being delivered:
 ///   1. a pass sends at most once, and a document goes out at most three times in all;
 ///   2. an offline-origin document that is not a drain hold is never sent again;
 ///   3. no acceptance the server cannot show: an accepted document is one the server holds;
 ///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
-///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold rests `SENT` (or on),
-///      the drain's to take on;
+///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold and the session's END
+///      rest `SENT` (or on), the drain's to take on;
 ///   5. the server shows the predecessor and attempts remain → exactly one resend;
-///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays.
+///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays;
+///   7. the shift's own document on a shift the fixture moved from under it
+///      ([`HoldFacts::shift_off_its_edge`]): the acceptance of 4 and 6 cannot apply, and the hold
+///      stays whole — nothing half-accepted.
 async fn held_resolve_checks(
     ctx: &interp::FuzzCtx,
     script: &DpsScript,
     before: Option<HoldFacts>,
     real: &interp::RealOutcome,
 ) {
-    // The kinds slice E1a resolves online (its module documentation); an online shift document's
-    // hold is the operator's, and nothing here holds the pass to anything for it.
-    const RESOLVABLE: [&str; 5] = [
+    // The kinds the resolver resolves online (production's one list,
+    // `held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, written out here): since 2026-12-22 a shift
+    // open and a Z report too. Any other online document's hold is the operator's, and nothing
+    // here holds the pass to anything for it.
+    const RESOLVABLE: [&str; 7] = [
         "SELL",
         "RETURN",
         "SERVICE_IN",
         "SERVICE_OUT",
         "CASH_ADVANCE_EPZ",
+        "SHIFT_OPEN",
+        "Z_REPORT",
     ];
     let Some(h) = before else { return };
-    if !h.drain_hold && !RESOLVABLE.contains(&h.doc_type.as_str()) {
+    if !h.drain_hold && !h.held_end && !RESOLVABLE.contains(&h.doc_type.as_str()) {
         return;
     }
     let max = prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS;
@@ -6806,12 +6833,22 @@ async fn held_resolve_checks(
     if !h.online && !h.drain_hold {
         return;
     }
-    // Accepted by the pass: online, converged to `ACK`; a drain hold, `SENT` or on (the drain's).
-    let resolved = if h.drain_hold {
+    // Accepted by the pass: online, converged to `ACK`; a drain hold or the session's END, `SENT`
+    // or on (the drain's).
+    let resolved = if h.drain_hold || h.held_end {
         accepted
     } else {
         state == Some(DocState::Ack)
     };
+    if h.shift_off_its_edge {
+        assert_eq!(
+            state,
+            Some(DocState::Sending),
+            "7. the shift is not where its held document left it and the hold did not stay whole \
+             — {label}"
+        );
+    }
+    let resolved = resolved || h.shift_off_its_edge;
     if h.issued {
         assert_eq!(
             sent, h.sends,
@@ -9859,6 +9896,27 @@ fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift() {
             Op::SellWithClosedShift,
             Op::OnlineShiftOpen(DpsScript::ack_path()),
             Op::OnlineZReport(DpsScript::ack_path()),
+        ],
+        false,
+    );
+}
+
+/// Found by `harness_online_seeded` on GitHub, 2026-12-22 (`cc ab666ee9…c1d6`), once the held
+/// resolver took the shift's own documents: a Z held after a lost answer, the fixture's
+/// force-close of its shift (`SellWithClosedShift` — production closes no shift whose Z is held),
+/// then a resolver pass whose resend is answered with an id. The acceptance's shift edge
+/// `CLOSING → CLOSED` cannot apply on a shift already `CLOSED`, so the acceptance is rolled back
+/// whole and the hold stays (`held_resolve_checks`, rule 7) — the checks used to demand an
+/// accepted document there (rule 6).
+#[test]
+fn regression_held_z_of_a_force_closed_shift_stays_held_whole() {
+    drive(
+        &[
+            Op::AdvanceClock(131_749),
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+            Op::AdvanceClock(129_624),
+            Op::SellWithClosedShift,
+            Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
         ],
         false,
     );
@@ -12954,6 +13012,106 @@ fn lost_answer_resend_taken_then_accepted() {
         assert_eq!(sends.len(), 2);
         assert_eq!(ids, 1);
         assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// The day's two shift documents, their answers lost (2026-12-22): a Z the server never got goes
+/// again, the shift closes and the next one opens; a shift open the server took is accepted from
+/// `lastChk`, a sale goes through — every step under the full harness.
+#[test]
+fn lost_answer_of_a_z_and_of_a_shift_open_is_settled() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineZReport(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineShiftOpen(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (z_sends, z_ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!((z_sends.len(), z_ids), (2, 1), "the Z: one resend, one id");
+        assert_eq!(z_sends[0], z_sends[1], "the same signed bytes");
+        let (open_sends, open_ids) = lost_wire_of(&ctx, 3).await;
+        assert_eq!((open_sends.len(), open_ids), (1, 1), "the open: no resend");
+        let ledger = ctx.read_ledger().await;
+        for lnd in 1..=4 {
+            assert_eq!(ledger.get(&lnd), Some(&DocState::Ack), "lnd {lnd}");
+        }
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+    });
+}
+
+/// The offline session's END, its answer lost (the generator's drain scripts lose only the FIRST
+/// document's answer, so its lanes reach this rarely if at all — hence written out): each document
+/// of the delivery loses its answer in turn, the END last. A "not accepted" ruling on the held END
+/// is refused and changes nothing; the resolver settles it — sent again, or accepted from
+/// `lastChk` —, and the next drain tick closes the session. Every step under the full harness.
+#[test]
+fn lost_answer_of_the_session_end_is_settled_and_the_session_closes() {
+    s3_rt().block_on(async {
+        for truth in [PeerTruth::NotTook, PeerTruth::Took] {
+            // The document sent before is confirmed, the next one's answer is lost.
+            let lost = |truth| {
+                Op::GoOnline(DpsScript(vec![
+                    WireResponse::LostWithPeer(truth),
+                    WireResponse::Ack,
+                ]))
+            };
+            let settled = || Op::HeldResolve(DpsScript(vec![WireResponse::Ack]));
+            let ctx = run_harness(
+                &[
+                    Op::OfflineSell,
+                    lost(PeerTruth::NotTook), // the BEGIN
+                    settled(),
+                    lost(PeerTruth::NotTook), // the sale
+                    settled(),
+                    lost(truth), // the END
+                    Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
+                    settled(),
+                    Op::GoOnline(DpsScript::ack_path()),
+                ],
+                interp::FuzzCtx::new_offline_open_shift(3).await,
+                RefModel::new_offline_open_shift(3),
+            )
+            .await;
+            let end: (i64, String) = sqlx::query_as(
+                "SELECT lnd, state FROM fiscal_documents WHERE fiscal_number = ? \
+                   AND doc_type = 'OFFLINE_SESSION_END'",
+            )
+            .bind(ctx.fn_id())
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            let (sends, ids) = lost_wire_of(&ctx, end.0).await;
+            assert_eq!(
+                (sends.len(), ids),
+                (if truth == PeerTruth::NotTook { 2 } else { 1 }, 1),
+                "the END: {truth:?}"
+            );
+            assert!(sends.iter().all(|s| *s == sends[0]), "the same bytes");
+            let (session, mode): (String, String) = sqlx::query_as(
+                "SELECT s.state, ns.mode FROM offline_sessions s \
+                 JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
+                 WHERE s.fiscal_number = ?",
+            )
+            .bind(ctx.fn_id())
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (session.as_str(), mode.as_str()),
+                ("CLOSED", "ONLINE"),
+                "{truth:?}, the END {}",
+                end.1
+            );
+            assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+        }
     });
 }
 

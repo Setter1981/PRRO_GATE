@@ -160,6 +160,10 @@ pub enum Outcome {
     NotEntered(NotEntered),
 }
 
+/// The audit `event_type` of an automatic entry — a WARNING (`admin::go_offline_as`): routine
+/// recovery nobody has to act on; the operator's `ADMIN_GO_OFFLINE` is CRITICAL.
+pub const AUTO_GO_OFFLINE_EVENT: &str = "AUTO_GO_OFFLINE";
+
 /// The reason recorded with an automatic entry (the operator's command records theirs).
 pub const AUTO_ENTRY_REASON: &str = "the tax service could not be reached";
 
@@ -288,7 +292,7 @@ pub async fn enter(
         Trigger::Probe { .. } => AUTO_ENTRY_REASON,
         Trigger::SendNeverLeft => NEVER_LEFT_ENTRY_REASON,
     };
-    match crate::admin::go_offline_as(pool, fiscal_number, reason, "AUTO_GO_OFFLINE").await {
+    match crate::admin::go_offline_as(pool, fiscal_number, reason, AUTO_GO_OFFLINE_EVENT).await {
         Ok(entered) => Ok(Outcome::Entered {
             offline_session_id: entered.offline_session_id,
         }),

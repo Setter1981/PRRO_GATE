@@ -60,9 +60,9 @@ pub struct ShiftRow {
 ///   refused, operator decision 2026-12-13); seam #4
 ///   [`resume_from_manual_reconciliation_tx`] with, for a detached shift,
 ///   [`release_detached_from_manual_reconciliation_tx`] (after the operator's
-///   `Accepted` ruling on the held document of an offline drain's stop, the shifts
-///   return to their states before the stop — "resume delivery", operator decision
-///   2026-12-21).
+///   `Accepted` or `NotAcceptedOffline` ruling on the held document of an offline
+///   drain's stop, the shifts return to their states before the stop — "resume
+///   delivery", operator decision 2026-12-21).
 ///
 /// The 14 edges (#N matches spec §4.1 numbering):
 ///   1.  Created → Opening                      (online SHIFT_OPEN ingress)
@@ -168,7 +168,7 @@ pub async fn release_from_manual_reconciliation_tx(
 /// register's CURRENT shift out of [`ShiftState::RequiresManualReconciliation`] to the state it
 /// had before an offline drain's stop — [`ShiftState::Opened`],
 /// [`ShiftState::OpenedLocalPendingDrain`] or [`ShiftState::ClosingLocalPendingDrain`] — after
-/// the operator's `Accepted` ruling on the held document of that stop.
+/// the operator's `Accepted` or `NotAcceptedOffline` ruling on the held document of that stop.
 ///
 /// Contract — NOT routed through the [`allowed_transition`] whitelist (the 18 edges are not
 /// widened; like seam #3 [`release_from_manual_reconciliation_tx`], this seam has its own

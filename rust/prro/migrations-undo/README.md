@@ -41,7 +41,12 @@ the highest (049, 051, … in the main chain; 053 was the first) is above the fl
   the quotes SQLite's `RENAME` puts around a name do not count) and every table's rows.
 * A table the migration created goes away with its rows. A column the migration added goes
   away with its values (`DROP INDEX` on it first, then `ALTER TABLE … DROP COLUMN`).
-* Rows of every table that existed before the migration stay, byte for byte.
+* Rows of every table that existed before the migration stay, byte for byte. The one exception
+  is a value the previous structure cannot hold: the script changes exactly those values, says
+  so in its first comment, and the value must live on elsewhere (`057`: the Z number of a Z a
+  "not accepted" ruling took out of the chain is cleared only where `050`'s index would collide;
+  the number stays in the signed XML and in the ruling's audit row). Such a script is never
+  refused for that data.
 * A table rebuild (a CHECK changed, a column dropped): create `<table>_old` with the previous
   definition, copy the rows, `DROP TABLE <table>`, `ALTER TABLE <table>_old RENAME TO
   <table>`, then recreate its indexes and triggers (and drop / recreate the views that name it
