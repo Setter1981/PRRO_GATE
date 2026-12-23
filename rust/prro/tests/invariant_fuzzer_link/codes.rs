@@ -618,7 +618,10 @@ impl Case {
         let cause = text(&p["cause"]);
         let documents = p["documents"].as_array().cloned().unwrap_or_default();
         if documents.is_empty() || p["count"].as_u64() != Some(documents.len() as u64) {
-            self.fail(P11, format!("the row's count is not its documents: {payload}"));
+            self.fail(
+                P11,
+                format!("the row's count is not its documents: {payload}"),
+            );
         }
         let Some((any, three, _)) = reach_of(&cause) else {
             self.fail(P11, format!("a cause the lane does not know: {payload}"));
@@ -646,8 +649,8 @@ impl Case {
                     );
                 }
             }
-            let delivered = hash32(&old)
-                .is_some_and(|h| self.lane.link.attempts(&h).delivered_or_lost > 0);
+            let delivered =
+                hash32(&old).is_some_and(|h| self.lane.link.attempts(&h).delivered_or_lost > 0);
             if delivered || self.codes.left.contains_key(&id) {
                 self.fail(
                     P11,

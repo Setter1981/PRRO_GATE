@@ -1103,7 +1103,12 @@ impl Case {
                 let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
                     return self.ruling_on_nothing(reg, Ruling::MacReseed).await;
                 };
-                let tip = self.lane.link.peer(&fiscal_number).tip().unwrap_or_default();
+                let tip = self
+                    .lane
+                    .link
+                    .peer(&fiscal_number)
+                    .tip()
+                    .unwrap_or_default();
                 let mut action =
                     ruling_of(fiscal_number, &hold, Ruling::MacReseed, String::new(), true);
                 if let ActionRequest::ResolveOperatorPending { mac_seed, .. } = &mut action.request

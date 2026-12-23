@@ -918,10 +918,7 @@ async fn after_a_kill_at_a_taken_codes_request(
         }
         a_codes_request_under(&mut lane, Some(link::CodesFault::Kill { took: true })).await;
         assert_eq!(lane.kills, 1);
-        said.push(format!(
-            "after the kill: {}",
-            describe(&lane, &fn_id).await
-        ));
+        said.push(format!("after the kill: {}", describe(&lane, &fn_id).await));
         if up_before_the_sale {
             lane.link.set(LinkState::Up);
         }
@@ -1160,8 +1157,7 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
         if lane.kills > 0 {
             break;
         }
-        lane.link
-            .on_codes(link::CodesFault::Kill { took: false });
+        lane.link.on_codes(link::CodesFault::Kill { took: false });
         lane.ticks(1).await;
     }
     let mut said = vec![format!(
@@ -1220,13 +1216,15 @@ async fn rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds() {
     .unwrap();
     let mut said = vec![describe(&lane, &fn_id).await];
     let ruled = lane
-        .press(prro::operator_actions::ActionRequest::ResolveOperatorPending {
-            fiscal_number: fn_id.clone(),
-            reservation_id,
-            resolution: "not-accepted-offline-deliver-rest".into(),
-            accepted_fiscal_number: None,
-            mac_seed: None,
-        })
+        .press(
+            prro::operator_actions::ActionRequest::ResolveOperatorPending {
+                fiscal_number: fn_id.clone(),
+                reservation_id,
+                resolution: "not-accepted-offline-deliver-rest".into(),
+                accepted_fiscal_number: None,
+                mac_seed: None,
+            },
+        )
         .await;
     said.push(ruled.map(|p| p.report).unwrap_or_default());
     lane.link.set(LinkState::Up);
