@@ -358,6 +358,29 @@ async fn r6_a_ruled_out_shift_opening_the_register_comes_back_without_a_shift() 
     clean(pool).await;
 }
 
+/// R6. …and its completion row says whose decision closed the shift: a ruled-out document — not a
+/// session with no shift to confirm (`shift_to_confirm`, R12–R17), though it too has its END taken.
+#[tokio::test]
+async fn r6_the_completion_row_of_a_ruled_out_opening_does_not_say_there_was_no_shift() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+    link_back(&g).await;
+    lost_send(&g, 1).await;
+    rule_not_accepted(&g).await;
+    ten_minutes(&g, false).await;
+    back_online(&g, "offline-open").await;
+    let row = audit_rows(pool, "OFFLINE_DRAIN_RECOVERED_FINALIZE")
+        .await
+        .remove(0)
+        .1;
+    assert!(row.get("shift_to_confirm").is_none(), "{row}");
+}
+
 /// The session was closed here and nothing of it was sent: no END, no send at all; `CLOSED` with
 /// its own end mark (`closed_at`, no `aborted_at`), so the month counts its own length and not the
 /// time since; the register `ONLINE`, a sale and the shift's Z accepted.
