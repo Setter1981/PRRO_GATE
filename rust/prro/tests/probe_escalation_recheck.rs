@@ -643,6 +643,37 @@ async fn no_answer_leaves_it_to_the_next_start() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
+/// A document of an offline session is the delivery's in ANY mode: the action asks nothing about it,
+/// even where the online road would.
+///
+/// CONSTRUCTED: the document is put into the offline session, and the register back `ONLINE`, by
+/// hand. The product's own road, the register `OFFLINE` over the session, is in
+/// `invariant_fuzzer_reads.rs` — there the online road would ask nothing either.
+#[tokio::test]
+async fn a_document_of_an_offline_session_is_not_asked_about_here() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let own = server_number(pool, "probed").await.expect("its number");
+    g.tax.show_as_latest(&own);
+    go_offline(&g, 3).await;
+    set_mode(pool, "ONLINE").await;
+    let put = sqlx::query(
+        "UPDATE fiscal_documents \
+         SET offline_session_id = (SELECT offline_session_id FROM offline_sessions) \
+         WHERE document_id = ?",
+    )
+    .bind(id_of(pool, "probed").await.as_bytes().to_vec())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(put.rows_affected(), 1);
+    let (asked, probed) = (g.tax.last_chks(), probes(pool).await);
+    let said = recheck(&g).await;
+    assert_said(&said, 0, "NOT_YET", "reason=LEFT_TO_OFFLINE_DELIVERY ");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!((g.tax.last_chks(), probes(pool).await), (asked, probed));
+}
+
 // ─── 7. refusals ────────────────────────────────────────────────────────────────
 
 /// Not in manual reconciliation at all; there by a person's ruling; no such document.
