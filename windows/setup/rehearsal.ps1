@@ -24,6 +24,10 @@
                    окна, запускается вместе с Windows, останавливается корректно. Нужны права
                    администратора (gateway-service-on.cmd просит их сам).
     GatewayServiceOff  снимает службу; базы, настройки и журналы остаются.
+    PrintServiceOn     ставит службу печати (print-service.exe) СЛУЖБОЙ Windows. В первый раз
+                   кладёт файл настроек, в котором надо указать принтер, и на этом
+                   останавливается. Нужны права администратора (print-service-on.cmd просит сам).
+    PrintServiceOff    снимает службу печати; настройки и журнал остаются.
     MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
                    вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
                    Какая касса, кассир и форма оплаты чему соответствуют — задаётся в окне
@@ -40,6 +44,7 @@
     gateway\prro.toml, gateway\var\   настройки и базы шлюза
     mirror\state.json, journal.jsonl  где остановилось зеркало и журнал сравнения
     rehearsal.settings.json           номера касс и кассиров
+    print-service\print-service.toml, print-service\logs\   настройки и журнал службы печати
 
   Ничего не меняет в 1С, WebCheck и реестре Windows.
 
@@ -53,7 +58,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'PrintServiceOn', 'PrintServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -99,6 +104,11 @@ $ImportExe = if ($env:PRRO_RIG_IMPORT_EXE) { $env:PRRO_RIG_IMPORT_EXE } else { J
 $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
 # Имя службы Windows для шлюза репетиции. PRRO_RIG_SERVICE_NAME — только для проверки комплекта.
 $ServiceName = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
+# Служба печати: отдельная программа, со шлюзом не связана.
+$PrintServiceName = 'PrroPrintService'
+$PrintExe = Join-Path $Kit 'print-service.exe'
+$PrintDir = Join-Path $Data 'print-service'
+$PrintConfigFile = Join-Path $PrintDir 'print-service.toml'
 
 . (Join-Path $Kit 'rig-mapping.ps1')
 . (Join-Path $Kit 'rig-webcheck.ps1')
@@ -873,6 +883,50 @@ switch ($Action) {
         Write-Host 'Служба снята. Базы, настройки и журналы на месте; права на папку шлюза оставлены как есть'
         Write-Host '(полный доступ только у SYSTEM и Администраторов).'
         Write-Host 'Запускать шлюз теперь снова gateway-start.cmd - от администратора: шлюз встановлено службою; консольний запуск — лише від адміністратора.'
+    }
+
+    'PrintServiceOn' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-on.cmd (он попросит их сам).' }
+        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
+            Fail "Служба $PrintServiceName уже установлена. Новые настройки ($PrintConfigFile) она читает при запуске: net stop $PrintServiceName, затем net start $PrintServiceName. Снять службу - print-service-off.cmd."
+        }
+        if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
+            New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
+            Step 'Служба печати ещё НЕ установлена: укажите принтер'
+            Write-Host "Создан файл настроек: $PrintConfigFile"
+            Write-Host 'Откройте его в Блокноте, запущенном от администратора, уберите # у одного из примеров,'
+            Write-Host 'впишите свой принтер и сохраните. Затем запустите print-service-on.cmd ещё раз.'
+            exit 1
+        }
+
+        Step 'Служба Windows'
+        & $PrintExe service install --config $PrintConfigFile --name $PrintServiceName | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось установить службу печати (код $LASTEXITCODE; причина выше). Настройки: $PrintConfigFile" }
+
+        Step 'Запуск'
+        # «Запущена» служба сообщает, когда уже слушает свой адрес; не смогла - причина в журнале.
+        try { Start-Service -Name $PrintServiceName }
+        catch { Fail "Служба печати установлена, но не запустилась: $($_.Exception.Message) Причина - в конце журнала: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)." }
+
+        Step 'Готово'
+        Write-Host "Служба печати работает службой Windows ($PrintServiceName): без окна, запускается вместе с Windows."
+        Write-Host "Настройки: $PrintConfigFile"
+        Write-Host "Журнал: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)"
+        Write-Host 'Проверочная страница (адрес - listen из настроек, front - имя вашего принтера в них):'
+        Write-Host '    powershell -Command "Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test"'
+        Write-Host 'Снять службу: print-service-off.cmd.'
+    }
+
+    'PrintServiceOff' {
+        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-off.cmd (он попросит их сам).' }
+        if (-not (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue)) { Write-Host 'Служба печати и не была установлена.'; break }
+        Step 'Остановка и снятие службы печати'
+        & $PrintExe service uninstall --name $PrintServiceName | Out-Host
+        if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу печати (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
+        Write-Host "Служба печати снята. Настройки и журнал на месте: $PrintDir"
     }
 
     'MirrorStart' {

@@ -44,6 +44,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Storage_Xps",
 ] }
+# The program as a Windows service (src/service/windows.rs): the gateway's own crate and version,
+# already in the lockfile.
+windows-service = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

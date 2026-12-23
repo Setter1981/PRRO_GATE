@@ -25,6 +25,7 @@ set -euo pipefail
 #   <package folder, from the checkout's root>  <cargo package>  <binary>
 PROGRAMS=(
     "rust prro prro"
+    "rust print-service print-service"
     "windows/webcheck-mirror prro-webcheck-mirror prro-webcheck-mirror"
     "windows/webcheck-import prro-webcheck-import prro-webcheck-import"
     "windows/maria304-tap maria304-tap maria304-tap"
