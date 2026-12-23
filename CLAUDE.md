@@ -202,6 +202,17 @@ minute of refused sales; a drain tick skipped by the mode gate leaves the back-o
 Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
 the projection already holds.
 
+**An answer that is behind** (bd `PRRO_GATE-l78f`): when `lastChk` names one of this register's
+own taken documents BELOW the one asked about (`fiscal_documents::submitted_below_lnd_with_number`),
+the tax service's answer is behind our own proof — not a foreign check. The SENT probe
+(`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Warning
+`SENT_PROBE_LAST_CHK_BEHIND` once per document per run, asked again on the next pass, counted
+toward no limit. The boot tip guard and `admin recheck-tip` read the same answer as
+`TipConsistency::AnswerBehind` (`TIP_GUARD_DEFERRED_ANSWER_BEHIND`): no block, and a standing block
+is neither lifted nor confirmed by it. A check that is not ours still escalates / blocks as before,
+and an EMPTY answer against a `SENT` document still escalates on purpose (bd `PRRO_GATE-r2vs`).
+Open: a tax service that stays behind for good leaves the document `SENT` without a bound.
+
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is
 no `crypto.provider` key in `config/mod.rs`; `prro_sidecar` is a separate binary, not the gateway's

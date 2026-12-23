@@ -225,3 +225,7 @@ prro::delivery_resume	an_accepted_number_the_tax_service_does_not_confirm_halts_
 # old test pinned that a refusal does NOT end with READY; by the wire format READY ends every
 # answer, a refusal's too, and the client library reads on until it. Replaced in the same module.
 maria304_driver	session::dispatcher::tests::error_dispatch_never_ends_with_ready	maria304_driver	session::dispatcher::tests::a_refusal_ends_with_ready_and_has_no_done	the old name's claim contradicts the wire format (READY ends every answer; success and refusal differ by DONE): a refusal is now its error frame, then READY, with no DONE
+# 2026-12-23 — an `#[ignore]` taken off (a flag flip; the test replaces itself). The read lane's
+# READ-14 reproduction was red until the SENT probe's "the answer is behind" rule (bd
+# `PRRO_GATE-l78f`): the test is unchanged and now runs.
+prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	un-ignored: READ-14 is fixed (the SENT probe takes an answer naming our own older document for one that is behind), the test runs as written

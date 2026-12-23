@@ -54,6 +54,12 @@ pub const BLOCK_CAUSE_EVENTS: [&str; 3] = [
 /// (`TipConsistency::OwnOutstandingRequest`): the drain has still to settle it.
 pub const MATCHED_BY_OWN_REQUEST: &str = "OWN_OUTSTANDING_REQUEST";
 
+/// [`Recheck::Unavailable`]'s reason when the tax service DID answer, with one of our own older
+/// documents (`TipConsistency::AnswerBehind`): it settles nothing, the block is neither lifted nor
+/// confirmed. The admin page words this case by it.
+pub const REASON_ANSWER_BEHIND: &str =
+    "its answer is behind: it names an older document of this register, not the latest one";
+
 /// Who asks for the recheck — decides only the audit event names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asker {
@@ -107,7 +113,8 @@ pub enum Recheck {
     PendingApply,
     /// No submitted document — no tip to recheck.
     NoSubmittedTip,
-    /// The tax service could not be asked (transport / decode / unexpected error).
+    /// The tax service could not be asked (transport / decode / unexpected error), or its answer
+    /// is behind ([`REASON_ANSWER_BEHIND`]): ask again later.
     Unavailable { reason: String },
 }
 
@@ -322,6 +329,11 @@ pub async fn recheck_as(
         TipConsistency::OwnOutstandingRequest {
             dps_last_chk_id, ..
         } => (dps_last_chk_id, MATCHED_BY_OWN_REQUEST),
+        TipConsistency::AnswerBehind { .. } => {
+            return Ok(Recheck::Unavailable {
+                reason: REASON_ANSWER_BEHIND.to_string(),
+            });
+        }
         TipConsistency::Diverged { dps_last_chk_id } => {
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
@@ -448,7 +460,7 @@ pub async fn recheck_at_boot(
         Recheck::Unavailable { reason } => tracing::warn!(
             fiscal_number = %fiscal_number,
             reason = %reason,
-            "start: the tax service could not be asked about a tip-guard block — the register \
+            "start: a tip-guard block could not be checked with the tax service — the register \
              stays BLOCKED; rechecked at the next start"
         ),
         Recheck::NoNodeState

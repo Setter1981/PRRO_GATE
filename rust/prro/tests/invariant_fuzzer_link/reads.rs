@@ -513,16 +513,18 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                 services/offline_sync/backlog_drain.rs, OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
         condition: |_, _| false,
     },
-    // Hides a register `OFFLINE` for good after READ-3; the return-online probe's fix removes it.
-    // Its condition is over the ledger too ([`Case::offline_over_a_lost_begin`]).
+    // Its condition is over the ledger too ([`Case::offline_over_a_lost_begin`]), and only after
+    // an EMPTY answer: one that named an older document of ours leaves the BEGIN `SENT`
+    // (bd `PRRO_GATE-l78f`).
     ReadFinding {
         id: LOST_BEGIN,
         ordinary: false,
-        what: "after READ-3 over the BEGIN of the live offline session: the tax service holds the \
-               session and answers \"not online\", the return-online probe does not take a session \
-               whose BEGIN is in manual reconciliation for the register's own: OFFLINE for good",
-        place: "services/offline_sync/return_online_probe.rs, own_session_at_tax_service / \
-                tax_service_took",
+        what: "an empty answer (EmptyAnswer, or a Lag past the register's first document) at the \
+               start's SENT probe sent the session's BEGIN to manual reconciliation: OFFLINE for \
+               good; no ruling applies to such a document; open item",
+        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
+                over an empty id; services/offline_sync/return_online_probe.rs, \
+                own_session_at_tax_service",
         condition: |_, _| false,
     },
 ];
@@ -569,6 +571,8 @@ pub struct Reads {
     pub bare: bool,
     pub link_too: bool,
     taints: Vec<Taint>,
+    /// Documents READ-3 sent to manual reconciliation on an EMPTY answer.
+    lost_to_nothing: HashSet<String>,
     /// The distorted questions of the last request.
     last: Vec<ReadEvent>,
     /// Critical rows written inside a finding's window.
@@ -591,6 +595,7 @@ impl Reads {
             bare,
             link_too,
             taints: Vec::new(),
+            lost_to_nothing: HashSet::new(),
             last: Vec::new(),
             rows: HashSet::new(),
             pending_shift: HashMap::new(),
@@ -759,6 +764,11 @@ impl Case {
                     Decision::MarkedForAPerson => None,
                 };
                 let reads = self.r();
+                if let (START_SENT_PROBE, true, Decision::DocumentManual(doc)) =
+                    (id, e.said_nothing, &d)
+                {
+                    reads.lost_to_nothing.insert(doc.clone());
+                }
                 if let Some(mark) = mark {
                     reads.taint(reg, id, mark);
                 }
@@ -946,7 +956,7 @@ impl Case {
     }
 
     /// READ-14: the node is `OFFLINE` over a live offline session whose BEGIN is in manual
-    /// reconciliation because READ-3, and no other finding, sent it there.
+    /// reconciliation because READ-3 sent it there on an empty answer.
     async fn offline_over_a_lost_begin(&self, reg: usize) -> bool {
         let Some(reads) = &self.reads else {
             return false;
@@ -964,10 +974,7 @@ impl Case {
         .fetch_all(self.lane.db())
         .await
         .unwrap();
-        reads.taints.iter().any(|t| {
-            t.finding == START_SENT_PROBE
-                && matches!(&t.mark, Mark::Document(d) if begins.contains(d))
-        })
+        begins.iter().any(|d| reads.lost_to_nothing.contains(d))
     }
 
     /// P4: is this refusal, with the link down, READ-13's?
