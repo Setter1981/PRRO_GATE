@@ -373,10 +373,10 @@ fn person_a_truthful_accepted_carries_the_servers_number() {
 }
 
 /// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the
-/// ruling is given while the link is down and the drain interrupted (the offline session back in `OPEN`, the
-/// register selling). What the person is told then, by the ruling and by `resume-delivery` after
-/// it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by the offline drain …
-/// contact support" — wrong on both counts, where the runbook (§3.5) promises
+/// ruling is given while the link is down and the drain interrupted (the offline session back in
+/// `OPEN`, the register selling). What the person is told then, by the ruling and by
+/// `resume-delivery` after it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by
+/// the offline drain … contact support" — wrong on both counts, where the runbook (§3.5) promises
 /// `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` and "a Z-report by a senior cashier releases the
 /// shift". The shop stands waiting for support over a thing its own senior cashier could do.
 #[test]
@@ -388,6 +388,42 @@ fn person_3_after_an_interrupted_drain_the_way_out_is_not_named() {
         trace.contains("a Z-report by a senior cashier releases the shift"),
         "\nTRACE   the way out is not named:\nTRACE   {trace}"
     );
+}
+
+/// The day's shift opened online, the gateway's process dead between the answer and its
+/// confirmation (the tax service holds the opening, the ledger's row short of `ACK`); the link gone
+/// at once, a sale and the Z offline; the delivery interrupted at the session's BEGIN; the ruling.
+fn an_opening_unconfirmed_and_a_z_cancelled() -> Vec<lane::Op> {
+    use lane::Op;
+    let mut ops = vec![
+        Op::ZReport { reg: 0 },
+        Op::Kill { n: 2, took: false },
+        Op::ShiftOpen { reg: 0 },
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(2));
+    ops
+}
+
+/// PERSON-4. The way out named for a shift whose own Z a ruling cancelled — the senior cashier's
+/// Z — is refused `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`.
+#[test]
+#[ignore = "PERSON-4: a known finding, not fixed"]
+fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
+    let (working, trace) =
+        lane::person::after_every_remedy(&an_opening_unconfirmed_and_a_z_cancelled());
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
+/// TEMPORARY: does a restart help?
+#[test]
+#[ignore = "PERSON-4: a known finding, not fixed"]
+fn person_4_temp_reboot() {
+    let mut ops = an_opening_unconfirmed_and_a_z_cancelled();
+    ops.push(lane::Op::LinkUp);
+    ops.push(lane::Op::Ticks(2));
+    ops.push(lane::Op::Reboot);
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
 /// The ledger oracle is clean.

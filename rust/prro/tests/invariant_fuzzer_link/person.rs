@@ -726,6 +726,12 @@ pub fn after_every_remedy(ops: &[Op]) -> (Result<(), String>, String) {
         }
         case.rounds(B).await;
         let said = case.working(0).await;
+        for d in gateway::ledger(case.lane.db(), &case.lane.registers[0].fn_id).await {
+            case.trace.push(format!(
+                "ledger: {} {} {} {:?}",
+                d.lnd, d.doc_type, d.state, d.server_fiscal_no
+            ));
+        }
         (said, case.trace.join("\nTRACE   "))
     })
 }
