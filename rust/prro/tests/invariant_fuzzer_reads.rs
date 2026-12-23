@@ -211,6 +211,37 @@ fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start
     reads::run_case_masked(&case, false, false);
 }
 
+/// P12 over READ-5: an offline sale, its receipt printed (answered done). The drain sends it, the
+/// tax service takes it, the answer to its confirmation is lost; the drain's next pass is told "no
+/// document", once, and sends it to manual reconciliation. The replay of its key is refused.
+#[test]
+#[ignore = "P12 over READ-5: a finding, not fixed: the replay of a printed offline sale the tax service \
+            took is refused after one \"no document\" to the drain"]
+fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_drain() {
+    let sale = Op::Doc {
+        reg: 0,
+        kind: Kind::Sale,
+    };
+    let case = ReadsCase {
+        regs: 1,
+        bare: false,
+        ops: vec![
+            Op::LinkDown(Down::Refused),
+            sale,
+            Op::DropAt { n: 5, took: true },
+            Op::Ticks(1),
+            Op::ReadFault {
+                reg: 0,
+                kind: FaultKind::EmptyAnswer,
+                calls: 1,
+            },
+            Op::LinkUp,
+            Op::Ticks(3),
+        ],
+    };
+    reads::run_case_masked(&case, true, false);
+}
+
 /// The other known cases of P12, as the lanes judge them: each is seen, once, under its own name and
 /// with its own code (after the start the reaper has closed the row, after the tick it has not).
 #[test]

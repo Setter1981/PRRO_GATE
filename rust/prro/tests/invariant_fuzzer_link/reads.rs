@@ -17,7 +17,8 @@
 //! offline).
 //!
 //! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
-//! and:
+//! its P12 at the end ([`super::lane::terminal`]: no finding of this lane excuses it, its own masks
+//! alone do), and:
 //! - R1 [`Case::reads_judge`] (every distorted question: what its caller did with the answer, up to
 //!   the gateway's next wire call) and [`Case::reads_state`] (the ledger after every step);
 //! - R2 [`Case::reads_after_fresh_answer`] and [`Case::reads_admits_replay`];
