@@ -153,6 +153,14 @@ async fn a_start_told_our_older_document_leaves_the_sent_one_for_the_next_pass()
         Some("LAST_CHK_BEHIND".to_string()),
     );
     assert_eq!(probes(pool).await, vec![behind]);
+    // The start's own summary counts it with the probes that settled nothing: asked once, deferred.
+    let summaries = audit_rows(pool, "NODE_STATE_BOOT_RECONCILED").await;
+    let (_, summary) = summaries.last().expect("the start's summary row");
+    assert_eq!(
+        summary["by_outcome"]["sent_probe_failure_deferred"], 1,
+        "{summary}"
+    );
+    assert_eq!(summary["by_outcome"]["sent_mismatch_to_manual"], 0);
     let written = audit_since(pool, mark).await;
     assert!(
         !written.iter().any(|(_, s)| s == "CRITICAL" || s == "ERROR"),

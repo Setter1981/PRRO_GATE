@@ -9,8 +9,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prro_webcheck_mirror::answer_service::{serve, Engine, Settings, Timing};
+use prro_webcheck_mirror::answer_service::{
+    self, serve, serve_as_service, Engine, Settings, Timing,
+};
 use prro_webcheck_mirror::printing;
+use prro_webcheck_mirror::service::{StopSignal, EXIT_NOT_STARTED, EXIT_REFUSED};
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::Config;
 use serde_json::{json, Value};
@@ -250,10 +253,11 @@ fn start(folder: &Path, gateway: &str) -> Service {
     start_printing(folder, gateway, &printing::Settings::default())
 }
 
-fn start_printing(folder: &Path, gateway: &str, printing: &printing::Settings) -> Service {
+fn settings(folder: &Path, gateway: &str) -> Settings {
     let mut config = Config::new();
     config.fn_map.insert(FN.to_owned(), GW_FN.to_owned());
-    let engine = Engine::new(&Settings {
+    Settings {
+        listen: "127.0.0.1:0".parse().unwrap(),
         gateway: gateway.to_owned(),
         gateway_by_register: BTreeMap::new(),
         config,
@@ -261,13 +265,26 @@ fn start_printing(folder: &Path, gateway: &str, printing: &printing::Settings) -
         journal_dir: folder.join("journal"),
         timing: quick(),
         repeat_window: REPEAT_WINDOW,
+        printing: printing::Settings::default(),
+        heartbeat_dir: None,
+    }
+}
+
+fn start_printing(folder: &Path, gateway: &str, printing: &printing::Settings) -> Service {
+    let engine = Engine::new(&Settings {
         printing: printing.clone(),
+        ..settings(folder, gateway)
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let engine = Arc::new(engine);
-    std::thread::spawn(move || serve(&engine, &listener));
+    std::thread::spawn(move || serve(&engine, listener, &StopSignal::new()));
+    at(base)
+}
+
+/// The service that answers at `base`.
+fn at(base: String) -> Service {
     Service {
         base,
         session: "11111111-aaaa-bbbb-cccc-000000000001".to_owned(),
@@ -1096,16 +1113,7 @@ fn a_restart_in_the_middle_of_a_shift_keeps_its_cashier() {
 fn a_damaged_state_file_stops_the_start() {
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("state.json"), "{\"v\":1,\"pend").unwrap();
-    let refused = Engine::new(&Settings {
-        gateway: "http://127.0.0.1:1".to_owned(),
-        gateway_by_register: BTreeMap::new(),
-        config: Config::new(),
-        state: folder.path().join("state.json"),
-        journal_dir: folder.path().join("journal"),
-        timing: quick(),
-        repeat_window: REPEAT_WINDOW,
-        printing: printing::Settings::default(),
-    });
+    let refused = Engine::new(&settings(folder.path(), "http://127.0.0.1:1"));
     assert!(refused.err().unwrap().contains("damaged"));
 }
 
@@ -1138,6 +1146,170 @@ fn an_answer_that_did_not_reach_1c_is_not_lost() {
     let before = gateway.keys().len();
     assert_eq!(service.sell("1.00")["params"][5], "F-0");
     assert_eq!(gateway.keys().len(), before);
+}
+
+// ── as a Windows service: what does not need Windows ───────────────────────
+
+/// `answer` as the service runs it: its stop, its exit code when it has ended, its log.
+struct AsService {
+    stop: StopSignal,
+    ended: std::thread::JoinHandle<u32>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl AsService {
+    fn start(settings: Result<Settings, String>) -> Self {
+        let (stop, log) = (StopSignal::new(), Arc::<Mutex<Vec<String>>>::default());
+        let (asked, lines) = (stop.clone(), Arc::clone(&log));
+        let say: answer_service::Say =
+            Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()));
+        let ended = std::thread::spawn(move || serve_as_service("A", settings, &asked, &say));
+        Self { stop, ended, log }
+    }
+
+    /// The service at the address its log names, connected and with its shift open.
+    fn ready(&self) -> Service {
+        let base = eventually(|| {
+            let log = self.log.lock().unwrap();
+            log.iter()
+                .find_map(|line| line.strip_prefix("ANSWERING on ").map(str::to_owned))
+        });
+        let mut service = at(base);
+        service.connect();
+        assert_eq!(service.open_shift()["ret"], true);
+        service
+    }
+}
+
+fn eventually<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..400 {
+        if let Some(value) = ready() {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("not within 10 s");
+}
+
+fn state_file(folder: &Path) -> Value {
+    let text = std::fs::read_to_string(folder.join("state.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_stop_lets_the_call_in_hand_end_lets_nobody_new_in_and_leaves_a_whole_state_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start();
+    let running = AsService::start(Ok(Settings {
+        timing: Timing {
+            budget: Duration::from_secs(60),
+            ..quick()
+        },
+        heartbeat_dir: Some(folder.path().join("companions")),
+        ..settings(folder.path(), &gateway.base)
+    }));
+    let mut service = running.ready();
+    let base = service.base.clone();
+    gateway.forget();
+    gateway.says(&[Say::InProgress]);
+    let selling = std::thread::spawn(move || service.sell("1.00"));
+    eventually(|| (gateway.keys().len() > 1).then_some(()));
+
+    running.stop.request();
+
+    // The door is closed, and the receipt being worked on is not dropped.
+    eventually(|| {
+        let asked = ureq::get(&format!("{base}/v1/addin/state")).call();
+        matches!(asked, Err(ureq::Error::Transport(_))).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!running.ended.is_finished());
+    assert_ne!(state_file(folder.path())["pending"], json!({}));
+    gateway.says(&[Say::Issued]);
+    let told = selling.join().unwrap();
+    assert_eq!(
+        (&told["ret"], &told["params"][5]),
+        (&json!(true), &json!("F-0"))
+    );
+    assert_eq!(running.ended.join().unwrap(), 0);
+
+    let state = state_file(folder.path());
+    assert_eq!(state["pending"], json!({}));
+    assert_eq!(state["orphans"], json!([]));
+    assert_eq!(state["cashier_by_register"][FN], CASHIER);
+    assert!(!folder.path().join("state.json.tmp").exists());
+    let log = running.log.lock().unwrap();
+    assert!(log[0].starts_with("service A started: "), "{log:?}");
+    assert_eq!(log.last().unwrap(), "service A stopped (exit code 0)");
+
+    // The heartbeat's last word.
+    let beat = folder
+        .path()
+        .join("companions/webcheck-answer.heartbeat.json");
+    let beat: Value = serde_json::from_str(&std::fs::read_to_string(beat).unwrap()).unwrap();
+    assert_eq!(beat["component"], "webcheck-answer");
+    let expected = json!({"calls_answered": 4, "documents_issued": 2, "documents_pending": 0,
+                          "orphans_kept": 0, "not_printed_kept": 0, "stopped": 1});
+    assert_eq!(beat["counters"], expected);
+}
+
+#[test]
+fn a_stop_with_nothing_in_hand_ends_at_once_and_writes_the_state_once_more() {
+    let folder = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start();
+    let running = AsService::start(Ok(settings(folder.path(), &gateway.base)));
+    running.ready();
+    std::fs::remove_file(folder.path().join("state.json")).unwrap();
+    let asked = std::time::Instant::now();
+    running.stop.request();
+    assert_eq!(running.ended.join().unwrap(), 0);
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        state_file(folder.path())["cashier_by_register"][FN],
+        CASHIER
+    );
+}
+
+#[test]
+fn a_service_that_cannot_begin_says_why_and_ends_with_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let refused = AsService::start(Err("answer needs --state FILE\n\nusage: …".to_owned()));
+    assert_eq!(refused.ended.join().unwrap(), EXIT_REFUSED);
+    assert_eq!(
+        *refused.log.lock().unwrap(),
+        ["service A: its answer arguments are refused, it stops: answer needs --state FILE"]
+    );
+
+    // Its address is taken: by another one, whose state file it leaves alone.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = AsService::start(Ok(Settings {
+        listen: taken.local_addr().unwrap(),
+        ..settings(folder.path(), "http://127.0.0.1:1")
+    }));
+    assert_eq!(second.ended.join().unwrap(), EXIT_NOT_STARTED);
+    let log = second.log.lock().unwrap();
+    assert!(
+        log[1].starts_with(&taken.local_addr().unwrap().to_string()),
+        "{log:?}"
+    );
+    assert!(!folder.path().join("state.json").exists());
+}
+
+#[test]
+fn the_state_route_names_the_registers_it_was_started_with() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = start_printing(
+        folder.path(),
+        "http://127.0.0.1:1/",
+        &printing_at("http://127.0.0.1:2"),
+    );
+    assert_eq!(
+        service.state()["registers"],
+        json!([{"register": FN, "gateway_register": GW_FN, "gateway": "http://127.0.0.1:1",
+                "printer": PRINTER}])
+    );
+    let service = start(folder.path(), "http://127.0.0.1:1");
+    assert_eq!(service.state()["registers"][0]["printer"], Value::Null);
 }
 
 // ── paper ───────────────────────────────────────────────────────────────────

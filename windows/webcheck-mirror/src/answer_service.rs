@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -39,9 +39,10 @@ use crate::answer::{
     Document, Fault, GatewayAnswer, Reply, Seen, SessionView, Status, METHODS,
     PREVIOUS_IN_PROGRESS, UNKNOWN_OUTCOME,
 };
-use crate::heartbeat::rfc3339_utc;
+use crate::heartbeat::{self, kind, rfc3339_utc, Heartbeat, ANSWER_COMPONENT};
 use crate::printing::{self, Paper, Printer};
 use crate::run::{busy_wait, is_gateway_busy};
+use crate::service::{refused as service_refused, StopSignal, EXIT_NOT_STARTED, EXIT_REFUSED};
 use crate::translate::{Config, ADD_IN_CALL};
 
 /// Where the add-in class looks for the service unless it is told another address.
@@ -76,6 +77,8 @@ const NOT_PRINTED_KEPT: usize = 100;
 /// The add-in service's settings, checked.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Checked by [`loopback`].
+    pub listen: SocketAddr,
     pub gateway: String,
     /// The gateway's register → its own address (`--gateway-map`).
     pub gateway_by_register: BTreeMap<String, String>,
@@ -86,6 +89,8 @@ pub struct Settings {
     pub timing: Timing,
     pub repeat_window: Duration,
     pub printing: printing::Settings,
+    /// `--heartbeat-dir`: the companions folder its heartbeat is kept in.
+    pub heartbeat_dir: Option<PathBuf>,
 }
 
 /// How long things are waited for: one budget, and what is taken out of it. Every wait and every
@@ -387,10 +392,13 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// Where the service's lines go: the console, or a Windows service's log.
+pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// A line for whoever watches the console, printed by a thread of its own: a console may stand
 /// still (somebody selects text in its window), and 1C is not to wait for it. Lines that cannot
 /// be printed, or that wait behind a thousand others, are lost.
-fn say(line: &str) {
+pub fn say_on_the_console(line: &str) {
     static PRINTER: OnceLock<SyncSender<String>> = OnceLock::new();
     let printer = PRINTER.get_or_init(|| {
         let (printer, lines) = sync_channel::<String>(1000);
@@ -523,6 +531,29 @@ const NO_PROOF_ON_REPEAT: [&str; 4] = [
     "INBOX_LEDGER_DRIFT",
 ];
 
+// ── the heartbeat's counters ────────────────────────────────────────────────
+
+/// What `answer`'s heartbeat counts, since `started_at` — but the last three, which are current
+/// values. No register, no person and no sum is in it.
+pub mod counter {
+    pub const CALLS_ANSWERED: &str = "calls_answered";
+    /// Of those, answered false.
+    pub const CALLS_REFUSED: &str = "calls_refused";
+    /// Documents issued, and 1C told.
+    pub const DOCUMENTS_ISSUED: &str = "documents_issued";
+    /// Times 1C was told that an outcome is not known.
+    pub const OUTCOMES_UNKNOWN: &str = "outcomes_unknown";
+    /// Documents that became orphans.
+    pub const ORPHANED: &str = "orphaned";
+    /// Documents that did not get to the printer.
+    pub const PRINTS_FAILED: &str = "prints_failed";
+    /// Documents without a known outcome now; orphans not looked at yet; documents listed as not
+    /// printed.
+    pub const DOCUMENTS_PENDING: &str = "documents_pending";
+    pub const ORPHANS_KEPT: &str = "orphans_kept";
+    pub const NOT_PRINTED_KEPT: &str = "not_printed_kept";
+}
+
 // ── the engine ──────────────────────────────────────────────────────────────
 
 /// One call as the add-in class sends it.
@@ -629,6 +660,8 @@ pub struct Engine {
     /// 1C's register → taken while a document of it is dealt with.
     registers: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     journal: Mutex<()>,
+    say: Say,
+    heartbeat: Option<Heartbeat>,
 }
 
 /// A thread that panicked left no half-made change behind that would matter more than going on.
@@ -666,7 +699,57 @@ impl Engine {
             errors: Mutex::default(),
             registers: Mutex::default(),
             journal: Mutex::default(),
+            say: Arc::new(say_on_the_console),
+            heartbeat: None,
         })
+    }
+
+    /// Its lines go to `say` instead of the console.
+    #[must_use]
+    pub fn saying(self, say: Say) -> Self {
+        Self { say, ..self }
+    }
+
+    #[must_use]
+    pub fn beating(self, heartbeat: Option<Heartbeat>) -> Self {
+        let engine = Self { heartbeat, ..self };
+        engine.beat_state(&locked(&engine.state));
+        engine
+    }
+
+    fn say(&self, line: &str) {
+        (self.say)(line);
+    }
+
+    fn count(&self, name: &str) {
+        if let Some(heartbeat) = &self.heartbeat {
+            heartbeat.add(name, 1);
+        }
+    }
+
+    /// The counters that are current values.
+    fn beat_state(&self, state: &State) {
+        let Some(heartbeat) = &self.heartbeat else {
+            return;
+        };
+        let not_printed = state.not_printed.values().map(Vec::len).sum();
+        for (name, value) in [
+            (counter::DOCUMENTS_PENDING, state.pending.len()),
+            (counter::ORPHANS_KEPT, state.orphans.len()),
+            (counter::NOT_PRINTED_KEPT, not_printed),
+        ] {
+            heartbeat.set(name, u64::try_from(value).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// Say, and count under `counter`, that a file could not be written.
+    fn not_written(&self, counter: &str, kind: &str, path: &Path, why: &std::io::Error) {
+        let text = format!("{}: {why}", path.display());
+        self.say(&text);
+        if let Some(heartbeat) = &self.heartbeat {
+            heartbeat.add(counter, 1);
+            heartbeat.error(kind, &text);
+        }
     }
 
     /// Answer one call: the reply is in the journal, and what must outlive this process is in
@@ -685,13 +768,25 @@ impl Engine {
         }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.journal_call(call, &reply, started_at, elapsed);
+        self.count(counter::CALLS_ANSWERED);
+        if let Some(fault) = &reply.error {
+            self.count(counter::CALLS_REFUSED);
+            if fault.text == UNKNOWN_OUTCOME {
+                self.count(counter::OUTCOMES_UNKNOWN);
+            }
+        }
+        if told.is_some() {
+            self.count(counter::DOCUMENTS_ISSUED);
+        }
         // Neither texts nor values: a text may name a cashier.
-        say(&json!({
-            "ts": now(), "session": call.session, "n": call.n, "method": call.method,
-            "ok": reply.error.is_none(), "error": reply.error.as_ref().map(|e| e.code),
-            "ms": elapsed,
-        })
-        .to_string());
+        self.say(
+            &json!({
+                "ts": now(), "session": call.session, "n": call.n, "method": call.method,
+                "ok": reply.error.is_none(), "error": reply.error.as_ref().map(|e| e.code),
+                "ms": elapsed,
+            })
+            .to_string(),
+        );
         Ok(Answered {
             body: json!({
                 "v": VERSION, "ret": reply.ret, "params": reply.params, "error": reply.error,
@@ -808,13 +903,24 @@ impl Engine {
 
     /// Save, saying so when it fails. Returns whether it was saved.
     fn save(&self, state: &State) -> bool {
+        self.beat_state(state);
         match state.save(&self.state_path) {
             Ok(()) => true,
             Err(e) => {
-                say(&format!("{}: {e}", self.state_path.display()));
+                let (counter, kind) = (
+                    heartbeat::counter::STATE_WRITES_FAILED,
+                    kind::STATE_WRITE_FAILED,
+                );
+                self.not_written(counter, kind, &self.state_path, &e);
                 false
             }
         }
+    }
+
+    /// The last save of a service that stops. (Everything that matters was saved as it changed;
+    /// this adds when each session was heard of last.)
+    fn save_at_the_end(&self) {
+        self.save(&locked(&self.state));
     }
 
     // ── reads ───────────────────────────────────────────────────────────────
@@ -976,13 +1082,14 @@ impl Engine {
         }
         self.save(&state);
         drop(state);
+        self.count(counter::PRINTS_FAILED);
         self.append(&json!({
             "v": crate::spool::FORMAT_VERSION, "ts": failure.at, "pid": std::process::id(), "n": 0,
             "verb": NOT_PRINTED_VERB,
             "args": [failure.register, failure.document_id, failure.code],
             "ret": null, "error": null, "elapsed_ms": 0,
         }));
-        say(&format!(
+        self.say(&format!(
             "NOT PRINTED {} document {}",
             failure.code, failure.document_id
         ));
@@ -1339,7 +1446,8 @@ impl Engine {
             "args": [orphan.register, orphan.kind, orphan.key, orphan.at, orphan.outcome],
             "ret": orphan.fiscal_id, "error": null, "elapsed_ms": 0,
         }));
-        say(&format!(
+        self.count(counter::ORPHANED);
+        self.say(&format!(
             "ORPHAN {} {} key {}: the cash program does not know of it",
             orphan.outcome, orphan.kind, orphan.key
         ));
@@ -1520,7 +1628,7 @@ impl Engine {
             "args": ["operator", action, register, kind, key, outcome],
             "ret": fiscal_id, "error": null, "elapsed_ms": 0,
         }));
-        say(&format!("OPERATOR {action} {key} {outcome}"));
+        self.say(&format!("OPERATOR {action} {key} {outcome}"));
     }
 
     // ── the gateway asked ───────────────────────────────────────────────────
@@ -1651,7 +1759,11 @@ impl Engine {
             .open(&path)
             .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
         if let Err(e) = written {
-            say(&format!("{}: {e}", path.display()));
+            let (counter, kind) = (
+                heartbeat::counter::JOURNAL_WRITES_FAILED,
+                kind::JOURNAL_WRITE_FAILED,
+            );
+            self.not_written(counter, kind, &path, &e);
         }
     }
 
@@ -1670,8 +1782,21 @@ impl Engine {
             .collect();
         let (pending, orphans) = state.shown();
         let not_printed: Vec<&NotPrinted> = state.not_printed.values().flatten().collect();
+        // What it was started with, for whoever checks that it is this PC's.
+        let registers: Vec<Value> = self
+            .config
+            .fn_map
+            .iter()
+            .map(|(register, gateway_register)| {
+                json!({
+                    "register": register, "gateway_register": gateway_register,
+                    "gateway": self.link.base_of(gateway_register),
+                    "printer": self.printer.as_ref().and_then(|p| p.name_of(register)),
+                })
+            })
+            .collect();
         json!({
-            "v": VERSION, "version": crate::build_info::VERSION,
+            "v": VERSION, "version": crate::build_info::VERSION, "registers": registers,
             "sessions": sessions, "pending": pending, "orphans": orphans,
             "not_printed": not_printed,
         })
@@ -1734,26 +1859,143 @@ const BODY_MAX: usize = 8 * 1024 * 1024;
 const REQUEST_WITHIN: Duration = Duration::from_secs(30);
 const CONNECTIONS_MAX: usize = 64;
 
-/// Serve until the process ends. The address was checked when `listener` was bound.
-pub fn serve(engine: &Arc<Engine>, listener: &TcpListener) {
+/// How long a stop waits for the calls in hand: the longest call, and what is around it.
+pub fn stops_within(budget: Duration) -> Duration {
+    budget + Duration::from_secs(30)
+}
+
+/// A connection being dealt with, until it is dropped.
+struct Connection(Arc<AtomicUsize>);
+
+impl Connection {
+    /// `None`: there are too many.
+    fn begin(open: &Arc<AtomicUsize>) -> Option<Self> {
+        let connection = Self(Arc::clone(open));
+        (open.fetch_add(1, Ordering::SeqCst) < CONNECTIONS_MAX).then_some(connection)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Serve until `stop` is asked for. Then nobody new is let in — 1C is told "no connection" by
+/// the add-in class, and nothing was sent —, the calls in hand get their answers, and the state
+/// file is written once more. The listener's address was checked when it was bound.
+pub fn serve(engine: &Arc<Engine>, listener: TcpListener, stop: &StopSignal) {
     let open = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        if open.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
-            open.fetch_sub(1, Ordering::SeqCst);
-            let _ = respond(&mut stream, 503, &json!({"error": "too many connections"}));
-            continue;
-        }
-        let engine = Arc::clone(engine);
-        let done = Arc::clone(&open);
-        let started = std::thread::Builder::new().spawn(move || {
-            one_request(&engine, &mut stream);
-            done.fetch_sub(1, Ordering::SeqCst);
+    let closed = Arc::new(AtomicBool::new(false));
+    if let Ok(address) = listener.local_addr() {
+        let (stop, closed) = (stop.clone(), Arc::clone(&closed));
+        // `accept` waits for a connection, not for a stop: the stop makes one.
+        let _ = std::thread::Builder::new().spawn(move || {
+            stop.wait();
+            while !closed.load(Ordering::SeqCst) {
+                let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(50));
+            }
         });
-        if started.is_err() {
-            open.fetch_sub(1, Ordering::SeqCst);
+    }
+    for stream in listener.incoming() {
+        if let Ok(mut stream) = stream {
+            if let Some(connection) = Connection::begin(&open) {
+                let engine = Arc::clone(engine);
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _until_answered = connection;
+                    one_request(&engine, &mut stream);
+                });
+            } else {
+                let _ = respond(&mut stream, 503, &json!({"error": "too many connections"}));
+            }
+        }
+        if stop.is_requested() {
+            break;
         }
     }
+    closed.store(true, Ordering::SeqCst);
+    drop(listener);
+    let until = Instant::now() + stops_within(engine.timing.budget);
+    while open.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine.save_at_the_end();
+}
+
+/// Answer 1C with `settings` until `stop` is asked for; `say` is told what a console shows.
+/// `Err`: it could not begin.
+pub fn answer_until(settings: &Settings, stop: &StopSignal, say: &Say) -> Result<(), String> {
+    // The address first: a second service on it must not touch the first one's state file.
+    let listener =
+        TcpListener::bind(settings.listen).map_err(|e| format!("{}: {e}", settings.listen))?;
+    let heartbeat = match settings.heartbeat_dir.as_deref() {
+        None => None,
+        Some(dir) => Some(
+            Heartbeat::of_component(ANSWER_COMPONENT, dir, heartbeat::DEFAULT_DETAIL)
+                .map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?,
+        ),
+    };
+    let engine = Engine::new(settings)?
+        .saying(Arc::clone(say))
+        .beating(heartbeat.clone());
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    say(&format!("ANSWERING on http://{address}"));
+    let printing = &settings.printing;
+    let printers = &printing.printer_by_register;
+    let prints = printing.url.is_some() || printing.session_base_port.is_some();
+    if prints && !printers.is_empty() {
+        let named: Vec<String> = printers.iter().map(|(r, p)| format!("{r}={p}")).collect();
+        say(&format!("PRINTING {}", named.join(" ")));
+    } else {
+        say("PRINTING nothing (it takes --print-url and --printer-map)");
+    }
+    // A heartbeat that cannot be written is counted, and holds nothing up.
+    let ticker = heartbeat.as_ref().map(|beat| {
+        beat.install_panic_hook();
+        let _ = beat.write();
+        beat.tick_every(heartbeat::EVERY)
+    });
+    serve(&Arc::new(engine), listener, stop);
+    drop(ticker);
+    if let Some(beat) = &heartbeat {
+        beat.stop();
+    }
+    Ok(())
+}
+
+/// What the Windows service does while it runs ([`crate::service`], `--answer`): answer until
+/// `stop`. Returns the exit code the service manager records.
+pub fn serve_as_service(
+    name: &str,
+    settings: Result<Settings, String>,
+    stop: &StopSignal,
+    say: &Say,
+) -> u32 {
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(message) => {
+            say(&service_refused(name, "answer", &message));
+            return EXIT_REFUSED;
+        }
+    };
+    say(&format!(
+        "service {name} started: gateway {}, state {}, journal {}; build {} {}",
+        settings.gateway,
+        settings.state.display(),
+        settings.journal_dir.display(),
+        crate::build_info::VERSION,
+        crate::build_info::TARGET,
+    ));
+    let code = match answer_until(&settings, stop, say) {
+        Ok(()) => 0,
+        Err(why) => {
+            say(&why);
+            EXIT_NOT_STARTED
+        }
+    };
+    say(&format!("service {name} stopped (exit code {code})"));
+    code
 }
 
 fn one_request(engine: &Engine, stream: &mut TcpStream) {

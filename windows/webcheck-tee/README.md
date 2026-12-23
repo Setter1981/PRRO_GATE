@@ -112,13 +112,42 @@ For a register that no longer uses WebCheck. 1C goes on calling the equipment ad
 `AddIn.vk_WebCheck`; the real one is neither created nor looked for. **Only this entry point**: the
 COM object and the server variant's two go to WebCheck in either mode.
 
-Switch it with one command, as Administrator, 1C closed, **the shift closed** (WebCheck and the
+On a site PC the kit does all of this (`webcheck-answer-on.cmd`, `-off`, `-status`;
+[`docs/operations/webcheck-replacement.md`](../../docs/operations/webcheck-replacement.md)). By hand,
+where the tee is installed already: one command, as Administrator, 1C closed, **the shift closed** (WebCheck and the
 gateway are two registers; neither knows of a shift opened in the other):
 
 ```
 powershell -ExecutionPolicy Bypass -File mode.ps1 -Mode answer [-Url http://127.0.0.1:18090]
 powershell -ExecutionPolicy Bypass -File mode.ps1 -Mode tee
 ```
+
+Where it is not, `install.ps1` installs for this mode straight away. Of the four entry points it then
+takes over the add-in's only, and writes the mode before it switches the ProgID:
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1 -Mode answer [-Url http://127.0.0.1:18090]
+powershell -ExecutionPolicy Bypass -File install.ps1 -Mode answer -WithoutWebCheck
+```
+
+| | Going back |
+|---|---|
+| The tee was in use before | `mode.ps1 -Mode tee` |
+| It was not (`InstalledFor` = `answer`) | `uninstall.ps1`: the ProgID is WebCheck's own class again |
+| `-WithoutWebCheck` (`AddInNothingBehind` = `1`) | `uninstall.ps1`: the ProgID is removed |
+
+**A PC where WebCheck was never installed** — `-WithoutWebCheck` registers our class under WebCheck's
+name with nothing behind it. It goes with `-Mode answer` only: for the tee there is nothing to pass a
+call on to, so `install.ps1` refuses it there, and `mode.ps1 -Mode tee` refuses such a PC. It is
+refused where any of the four ProgIDs belongs to a WebCheck. A WebCheck installed later takes its
+ProgID back; `install.ps1 -Mode answer` run again then records its class and takes the mark away.
+
+What 1C's equipment form is told there (`GetDescription`, `GetVersion`, `GetParameters`): the name
+«ПРРО-шлюз», the description «Каса ПРРО: чеки фіскалізує локальний шлюз» and the version, no
+company site, our version number instead of WebCheck's, the type `ККТ`, and ONE setting, «ФН» — no
+fields for the key's file and password. The device test shows the register, its mode and its shift. The driver to
+choose in the form is still the one 1C has for WebCheck. *What a real form makes of it has not been
+seen*; one that asks for a driver's file or its site has nothing to be given.
 
 `-DryRun` looks only. `status.ps1` shows the mode and the address. `install.ps1` run again keeps
 the mode; `uninstall.ps1` removes it with the other settings and gives the ProgID back to
@@ -128,6 +157,8 @@ on the PC ([its README](../webcheck-mirror/README.md), **Answering in WebCheck's
 | `HKLM\SOFTWARE\PrroWebCheckTee` | |
 |---|---|
 | `AddInMode` | `tee` or none: the tee. `answer`. Anything else: 1C cannot create the add-in — a misspelt mode must not sell through the wrong register. |
+| `InstalledFor` | `answer`: installed by `-Mode answer` where the tee was not in use. A later `install.ps1` without `-Mode` removes it. |
+| `AddInNothingBehind` | `1`: installed by `-WithoutWebCheck`. |
 | `AnswerUrl` | `http://127.0.0.1:18090` when there is none. Plain HTTP to this PC only; another address is not called, and every call is false with the reason. |
 
 **What the class answers itself** (`src/AnsweringAddIn.cs`): the extension's name, the 19 methods
@@ -229,8 +260,8 @@ AnyCPU — the framework WebCheck itself targets), and the same sources for an o
 
 **Which build.** `BuildIdentity.targets` (imported by both projects) puts the build's identity
 in the assembly's informational version — the DLL's *product version* in Explorer's file
-properties, and the heartbeat's `version`: `0.2.3+16706dfe` (the first 8 hex digits of the
-commit), `.dirty` after it when the sources had uncommitted changes, `0.2.3+unknown` when built
+properties, and the heartbeat's `version`: `0.2.4+16706dfe` (the first 8 hex digits of the
+commit), `.dirty` after it when the sources had uncommitted changes, `0.2.4+unknown` when built
 without git or outside a checkout (the build does not fail then). The format every site tool
 shares (`windows/maria304-tap/build.rs`). On the PC: `(Get-Item PrroWebCheckTee.dll).VersionInfo.ProductVersion`.
 
@@ -242,7 +273,14 @@ dotnet test windows/webcheck-tee/tests -p:TeeNet40=true
 python3 windows/webcheck-tee/tools/generate_forwarders.py --check
 ```
 
-The second run compiles the sources as the net40 DLL has them (`src/Net40Compat.cs` in place of
+The scripts, on a registry in memory (Windows PowerShell 5.1; nothing on the PC is changed) — each of
+the four keeps all it does to the PC in one block, `#region Machine`, which the tests replace:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\webcheck-tee\tests\scripts-tests.ps1
+```
+
+The second `dotnet test` compiles the sources as the net40 DLL has them (`src/Net40Compat.cs` in place of
 two .NET 4.5 APIs) — still on .NET 8.
 
 The forwarding methods and the tests' stand-in WebCheck are generated from
@@ -445,7 +483,11 @@ The `answer` mode (2026-12-23):
   register set while the service was away not sent again; an answer with another number of
   parameters accepted; the last error not cleared; the tee hiding a setting it recorded before;
   another PC's address accepted.
-- **Not verified:** a real 1C in this mode; `mode.ps1` without `-DryRun`; a terminal server; the class against the real service (each has been tested
+- `install.ps1` (as the tee, `-Mode answer`, `-WithoutWebCheck`), `uninstall.ps1`, `mode.ps1` and
+  `status.ps1` on a stand-in registry, Windows PowerShell 5.1, 45 checks: the marks, the order (mode
+  before ProgID), every refusal with nothing written, uninstall giving back exactly what stood
+  before. Teeth seen: the refusal of the tee without WebCheck, in `install.ps1` and in `mode.ps1`.
+- **Not verified:** a real 1C in this mode; the scripts on a real registry without `-DryRun`; a terminal server; the class against the real service (each has been tested
   against a stand-in of the other, with the contract's JSON in both).
 
 **Not verified** — has never been run:
