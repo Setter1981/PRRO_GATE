@@ -281,8 +281,17 @@ pub fn op(regs: usize) -> BoxedStrategy<Op> {
 /// and a flat stream of single steps meets too rarely — a one-document outage with the drop late
 /// in the drain (its END), a kill on a shift open, the resolver's resends lost three times over,
 /// a send that never leaves in the middle of a drain, a never-left online sale and its replay, a
-/// kill on a Z, a backlog under a half-open link for an hour.
+/// kill on a Z, a backlog under a half-open link for an hour. The "read answers" lanes draw from
+/// here; the person's steps only with [`person::PERSON_STEPS_IN_READ_LANES`].
 pub fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+    if person::PERSON_STEPS_IN_READ_LANES {
+        prop_oneof![9 => own_block(regs), 1 => person::person_block(regs)].boxed()
+    } else {
+        own_block(regs)
+    }
+}
+
+fn own_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     prop_oneof![
         44 => op(regs).prop_map(|op| vec![op]),
         1 => (0..regs, 4..=6usize, any::<bool>()).prop_map(|(reg, n, took)| vec![
@@ -335,7 +344,7 @@ pub fn block(regs: usize) -> BoxedStrategy<Vec<Op>> {
 /// A case: 12–30 steps, at least one link fault, the person's blocks among them, at most
 /// [`MAX_CASE_ROUNDS`] rounds.
 pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
-    let own = proptest::collection::vec(block(regs), 12..=24).prop_map(|blocks| {
+    let own = proptest::collection::vec(own_block(regs), 12..=24).prop_map(|blocks| {
         let mut ops: Vec<Op> = blocks.into_iter().flatten().collect();
         ops.truncate(30);
         if !ops.iter().any(Op::is_link_fault) {

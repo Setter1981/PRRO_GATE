@@ -48,7 +48,8 @@ use crate::link::LinkState;
 
 /// Do the "read answers" lanes (`tests/invariant_fuzzer_reads.rs`, which draw their steps from
 /// [`super::block`]) get the person's steps too? Not yet: their known findings are stated for
-/// registers nobody presses anything on.
+/// registers nobody presses anything on. (Switched on, P7 and P8 stay with the link lane: those
+/// lanes break the answers an action reads.)
 pub const PERSON_STEPS_IN_READ_LANES: bool = false;
 
 /// The share of untruthful rulings among the presses, against [`SENSIBLE_WEIGHT`] and
@@ -175,15 +176,18 @@ fn press_over_a_hold() -> BoxedStrategy<Press> {
 /// The person's block: one press, or a short sequence to a state worth pressing something in —
 /// a drain's hold, an online hold (a sale, a Z, a shift open), a closed shift, a register sent
 /// offline by the person.
-fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+pub fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     let on = |reg: usize, press: Press| Op::Person { reg, press };
     prop_oneof![
         10 => (0..regs, press()).prop_map(move |(reg, press)| vec![on(reg, press)]),
-        5 => (0..regs, 1..=3usize, 2..=5usize, any::<bool>(), 0..=6usize, any::<bool>(),
+        5 => (0..regs, 1..=3usize, 2..=5usize, any::<bool>(), 0..=6usize, any::<(bool, bool)>(),
               press_over_a_hold())
-            .prop_map(move |(reg, docs, n, took, rounds, up, press)| {
+            .prop_map(move |(reg, docs, n, took, rounds, (up, z), press)| {
                 let mut ops = vec![Op::LinkDown(Down::Refused)];
                 ops.extend((0..docs).map(|_| Op::Doc { reg, kind: Kind::Sale }));
+                if z {
+                    ops.push(Op::ZReport { reg });
+                }
                 ops.extend([Op::DropAt { n, took }, Op::Ticks(1 + rounds)]);
                 if up {
                     ops.push(Op::LinkUp);
@@ -232,6 +236,18 @@ fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             Op::Kill { n: at, took },
             on(reg, press),
         ]),
+        // A shift opened offline, its delivery dropped (PERSON-2's way in).
+        1 => (0..regs, 2..=5usize, any::<bool>(), press_over_a_hold())
+            .prop_map(move |(reg, n, took, press)| vec![
+                Op::LinkUp,
+                Op::Ticks(3),
+                Op::ZReport { reg },
+                on(reg, Press::GoOffline),
+                Op::ShiftOpen { reg },
+                Op::DropAt { n, took },
+                Op::Ticks(4),
+                on(reg, press),
+            ]),
         3 => (0..regs, any::<bool>(), any::<bool>(), any::<bool>())
             .prop_map(move |(reg, sale, down, back)| {
                 let mut ops = vec![Op::LinkUp, Op::Ticks(3), on(reg, Press::GoOffline)];
@@ -566,8 +582,8 @@ pub const PERSON_REACH: &[&str] = &[
     "recheck-tip: refused",
     "resume-delivery: refused",
     "remedy: attempts spent (G3)",
-    "remedy: an online shift document held (G4)",
     "remedy: sent offline by the person",
+    "remedy: a shift in manual reconciliation",
 ];
 
 /// What the lane cannot bring about, and what is missing; printed with its count, not demanded.
@@ -588,8 +604,9 @@ pub const PERSON_NOT_DEMANDED: &[(&str, &str)] = &[
     ("remedy: STOP_MODE with nothing held", "as reset-stop-mode"),
     ("remedy: BLOCKED by the tip guard", "as recheck-tip"),
     (
-        "remedy: a shift in manual reconciliation",
-        "as resume-delivery",
+        "remedy: an online shift document held (G4)",
+        "the resolver sends an online shift open and Z again itself now \
+         (AUTO_RESOLVABLE_DOC_TYPES): none rests G4_WAIT rounds of the link up",
     ),
 ];
 
