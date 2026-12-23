@@ -378,11 +378,10 @@ fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
     if !changes.iter().any(put_back) {
         return changes;
     }
+    let its_stamp = |c: &String| c.starts_with("node_state[") && c.contains("]: updated_at=");
     changes
         .into_iter()
-        .filter(|c| {
-            !put_back(c) && !(c.starts_with("node_state[") && c.contains("]: updated_at="))
-        })
+        .filter(|c| !put_back(c) && !its_stamp(c))
         .collect()
 }
 
@@ -495,29 +494,40 @@ pub const REMEDIES: &[Remedy] = &[
     },
 ];
 
-/// A state a person's TRUTHFUL press leaves and the product names no way out of ("none: escalate",
-/// admin-runbook §3.5): the settle stops for the register, P4 admits its refusals; P1, P2, P3, P6,
-/// P7 and P8 go on.
-pub struct DeadEnd {
+/// A finding of the person's steps, known and not fixed: its exact condition, what is admitted
+/// under it, its reproduction (an `#[ignore]`d test of `tests/invariant_fuzzer_link.rs`).
+pub struct PersonFinding {
     pub id: &'static str,
     pub condition: &'static str,
+    pub admitted: &'static str,
     pub reproduction: &'static str,
 }
 
-/// The findings of this lane (see [`Case::dead_end`]).
-pub const DEAD_ENDS: &[DeadEnd] = &[
-    DeadEnd {
+/// The findings of this lane (their conditions: [`Case::dead_end`], [`Case::apply`]). The first
+/// two the runbook knows and says of them "none: escalate" (§3.5; bd `PRRO_GATE-1m91`).
+pub const PERSON_FINDINGS: &[PersonFinding] = &[
+    PersonFinding {
         id: "PERSON-1",
         condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
                     truthful not-accepted-offline on an earlier document, and the tax service \
                     accepted a document of that offline session",
+        admitted: "P4: refusals; P9: the settle ends for the register. P1-P3, P6-P8 go on",
         reproduction: "person_1_a_shift_whose_z_a_ruling_cancelled_has_no_way_out",
     },
-    DeadEnd {
+    PersonFinding {
         id: "PERSON-2",
         condition: "the current shift is in manual reconciliation and its own offline opening was \
                     CANCELLED by a truthful not-accepted-offline on an earlier document",
+        admitted: "as PERSON-1",
         reproduction: "person_2_a_shift_whose_opening_a_ruling_cancelled_has_no_way_out",
+    },
+    PersonFinding {
+        id: "PERSON-3",
+        condition: "the way out is the senior cashier's Z, but the ruling was given while the \
+                    drain was interrupted (the offline session OPEN, not DRAINING): the product \
+                    says DELIVERY_RESUME_NOT_A_DRAIN_STOP, \"contact support\"",
+        admitted: "P9: the remedy is pressed though the product does not name it",
+        reproduction: "person_3_after_an_interrupted_drain_the_way_out_is_not_named",
     },
 ];
 
@@ -625,6 +635,8 @@ pub struct Person {
     remedied: HashMap<usize, (&'static Remedy, usize)>,
     /// Kills inside a start already counted.
     kills_in_a_start: usize,
+    /// What the last press answered.
+    last_report: String,
 }
 
 /// The Critical rows an operator action writes itself — P6 admits them inside a press, and
@@ -961,6 +973,10 @@ impl Case {
         self.person.windows.push(window);
         let mode_after = gateway::node_mode(self.lane.db(), &fn_id).await;
         let said = pressed.as_ref().map(|p| p.said);
+        self.person.last_report = pressed
+            .as_ref()
+            .map(|p| p.report.clone())
+            .unwrap_or_default();
         self.note(format!(
             "the person: {} on r{reg} ({press:?}; the node {mode_before} -> {mode_after}): {}",
             action.name,
@@ -1086,7 +1102,7 @@ impl Case {
             .map(|(_, doc_type, accepted)| (doc_type, accepted))
     }
 
-    /// Does the register stand in one of [`DEAD_ENDS`]?
+    /// Does the register stand in PERSON-1 or PERSON-2 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
@@ -1265,6 +1281,30 @@ impl Case {
         self.note(format!("{} on r{reg}", row.name));
         self.person.count(row.name);
         for press in row.press {
+            // The senior cashier's Z only where the product names it: the refusal before it says so.
+            if *press == Press::SeniorCashiersZ {
+                let refusal = self.person.last_report.clone();
+                let fn_id = self.lane.registers[reg].fn_id.clone();
+                let open: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM offline_sessions \
+                                    WHERE fiscal_number = ? AND state = 'OPEN')",
+                )
+                .bind(&fn_id)
+                .fetch_one(self.lane.db())
+                .await
+                .unwrap();
+                if refusal.contains("DELIVERY_RESUME_NOT_A_DRAIN_STOP") && open {
+                    self.findings.insert("PERSON-3");
+                } else if !refusal.contains("a Z-report by a senior cashier releases the shift") {
+                    self.fail(
+                        P9,
+                        format!(
+                            "register {reg}: {:?} — the product names no action: {refusal}",
+                            row.cause
+                        ),
+                    );
+                }
+            }
             if self.person_presses(reg, *press).await == Some(Said::Done) {
                 return;
             }
