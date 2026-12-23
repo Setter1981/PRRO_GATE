@@ -416,6 +416,29 @@ fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
+/// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
+/// accepted", and the shop goes on selling (the shift is open). The link goes, a sale and the Z
+/// again, offline; the delivery stops at the sale; support answers the truth again, "not accepted
+/// (offline)": the sale is given up, the Z behind it cancelled. Where the shift would go to manual
+/// reconciliation (PERSON-1), here the first Z, given up long ago, passes for the shift's live
+/// closing document (`backlog_drain::dead_anchor_of` leaves out `ABORTED` / `REJECTED` /
+/// `CANCELLED`, not a document ruled out), the drain finishes, and the shift is `CLOSED`, the
+/// register `ONLINE`, nobody told — while the tax service has no Z of that shift and holds it open.
+/// A new Z is refused `NO_OPEN_SHIFT`.
+#[test]
+#[ignore = "PERSON-5: a known finding, not fixed"]
+fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
+    use lane::Op;
+    let mut ops = vec![
+        Op::DropAt { n: 1, took: false },
+        Op::ZReport { reg: 0 },
+        TRUTHFUL_RULING,
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(4));
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;

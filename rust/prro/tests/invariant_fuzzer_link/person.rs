@@ -555,6 +555,15 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
                    (in PERSON-1 too)",
         reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
     },
+    PersonFinding {
+        id: "PERSON-5",
+        condition: "the current shift is CLOSED (or CLOSING_LOCAL_PENDING_DRAIN) while the tax \
+                    service accepted no Z of it: its last Z was CANCELLED by a truthful \
+                    not-accepted-offline, and an earlier Z of the same shift, given up by a \
+                    ruling before, rests in manual reconciliation",
+        admitted: "as PERSON-1",
+        reproduction: "person_5_a_shift_is_closed_with_no_z_at_the_tax_service",
+    },
 ];
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
@@ -1137,8 +1146,37 @@ impl Case {
             .map(|(_, doc_type, accepted)| (doc_type, accepted))
     }
 
-    /// Does the register stand in PERSON-1, PERSON-2 or PERSON-4 (see [`PERSON_FINDINGS`])?
+    /// The current shift is being closed, or is `CLOSED`, by a Z that a truthful ruling cancelled:
+    /// an earlier Z of it, given up too, passed for a live one (PERSON-5). Its state.
+    pub(super) async fn closed_without_a_z(&self, reg: usize) -> Option<String> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lower(hex(z.document_id)), s.state FROM node_state ns \
+             JOIN shifts s ON s.shift_id = ns.current_shift_id \
+             JOIN fiscal_documents z ON z.shift_id = s.shift_id \
+             WHERE ns.fiscal_number = ? AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'CLOSED') \
+               AND z.doc_type = 'Z_REPORT' AND z.state = 'CANCELLED' \
+               AND EXISTS (SELECT 1 FROM fiscal_documents e \
+                           WHERE e.shift_id = s.shift_id AND e.doc_type = 'Z_REPORT' \
+                             AND e.lnd < z.lnd AND e.server_fiscal_no IS NULL \
+                             AND e.state = 'REQUIRES_MANUAL_RECONCILIATION') \
+               AND NOT EXISTS (SELECT 1 FROM fiscal_documents a \
+                               WHERE a.shift_id = s.shift_id AND a.doc_type = 'Z_REPORT' \
+                                 AND a.server_fiscal_no IS NOT NULL)",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        rows.into_iter()
+            .find(|(id, _)| self.person.given_up.contains(id))
+            .map(|(_, state)| state)
+    }
+
+    /// Does the register stand in PERSON-1, -2, -4 or -5 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
+        if self.closed_without_a_z(reg).await.as_deref() == Some("CLOSED") {
+            return Some("PERSON-5");
+        }
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),

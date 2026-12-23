@@ -1650,6 +1650,10 @@ impl Case {
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
             return;
         }
+        if refused_code.is_some() && self.closed_without_a_z(reg).await.is_some() {
+            self.findings.insert("PERSON-5");
+            return;
+        }
         let r = &self.w.regs[reg];
         let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
