@@ -727,6 +727,52 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
         admitted: "as PERSON-1",
         reproduction: "person_5_a_shift_is_closed_with_no_z_at_the_tax_service",
     },
+    PersonFinding {
+        id: "PERSON-6",
+        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
+                    truthful not-accepted-offline, the server holds nothing of that session, and an \
+                    online document of the shift that the person truthfully ruled not-accepted, and \
+                    the server does not hold, rests in manual reconciliation (the ruling writes \
+                    nothing but the state: no chain_superseded_at, no other mark, and \
+                    shift_release::RULED_OUT_SQL asks for an offline number); and every button of \
+                    the table, pressed once, answered the refusal named in REFUSED_IN_PERSON_6. (An \
+                    ordinary Z would not be refused for that receipt: the quiescence check wants a \
+                    server number on it.)",
+        admitted: "as PERSON-1",
+        reproduction: "person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out",
+    },
+];
+
+/// What each button of the table answers in PERSON-6 (one of the names); another answer is red.
+const REFUSED_IN_PERSON_6: &[(Press, &[&str])] = &[
+    (Press::RetryDelivery, &["DELIVERY_RETRY_NOT_A_DRAIN_HOLD"]),
+    // Nothing is held: over the last reservation, resolved long ago.
+    (Press::Rule { truthful: true }, &["ACCEPTED_NOT_CONFIRMED"]),
+    (
+        Press::MacReseed,
+        &["reservation is not OUTCOME_OBSERVED / PENDING_APPLY"],
+    ),
+    (
+        Press::DeliverRest { truthful: true },
+        &["DELIVER_REST_OVER_SESSION_BEGIN"],
+    ),
+    (Press::GoOnline, &["expected OFFLINE or GOING_OFFLINE"]),
+    (Press::CheckHeld, &["NOTHING_HELD"]),
+    (Press::ResetStopMode, &["expected STOP_MODE"]),
+    (Press::RecheckTip, &["expected BLOCKED"]),
+    (Press::AdoptRegister, &["ADOPT_NODE_MODE"]),
+    (
+        Press::ResumeDelivery,
+        &[
+            "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED",
+            // PERSON-3: the ruling was given while the drain was interrupted.
+            "DELIVERY_RESUME_NOT_A_DRAIN_STOP",
+        ],
+    ),
+    (
+        Press::SeniorCashiersZ,
+        &["SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT"],
+    ),
 ];
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
@@ -831,6 +877,10 @@ pub struct Person {
     /// Documents a truthful `not-accepted-offline` gave up: never at the server, never a receipt
     /// again.
     pub given_up: HashSet<String>,
+    /// Online documents a truthful `not-accepted` gave up.
+    ruled_out_online: HashSet<String>,
+    /// PERSON-6: the registers every button of the table was pressed on, each refused by its name.
+    no_way_out: HashSet<usize>,
     /// The `audit_id`s written during the presses: `(after, up to)`.
     windows: Vec<(i64, i64)>,
     /// Presses and faults, by name (see [`PERSON_REACH`] and the module docs).
@@ -1265,6 +1315,9 @@ impl Case {
             }
             (h, _) => h.cloned(),
         };
+        if let (Some((Ruling::NotAccepted, true)), Some(h)) = (&action.ruled, &resolved) {
+            self.person.ruled_out_online.insert(h.document_id.clone());
+        }
         if let (Some((ruling, false)), Some(h)) = (&action.ruled, &hold) {
             let stored = resolved.is_some();
             self.person.count(format!(
@@ -1380,7 +1433,102 @@ impl Case {
             .map(|(_, state)| state)
     }
 
-    /// Does the register stand in PERSON-1, -2, -4 or -5 (see [`PERSON_FINDINGS`])?
+    /// PERSON-6's condition on register `reg`, but for the buttons (see [`PERSON_FINDINGS`]). What
+    /// the server holds is the server's word; what was ruled, the lane's own record of the presses.
+    async fn shut_by_a_receipt_ruled_out(&self, reg: usize) -> bool {
+        let Some((doc_type, _)) = self.shift_cancelled_by_a_ruling(reg).await else {
+            return false;
+        };
+        if doc_type != "Z_REPORT" || self.unconfirmed_document(reg).await {
+            return false;
+        }
+        let fn_id = &self.lane.registers[reg].fn_id;
+        let held: HashSet<String> = (self.lane.link.peer(fn_id).wire_issues().into_iter())
+            .filter_map(|w| w.document_id)
+            .collect();
+        let of_the_sessions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lower(hex(z.document_id)), lower(hex(fd.document_id)) FROM node_state ns \
+             JOIN fiscal_documents z ON z.shift_id = ns.current_shift_id \
+              AND z.doc_type = 'Z_REPORT' AND z.state = 'CANCELLED' \
+             JOIN fiscal_documents fd ON fd.offline_session_id = z.offline_session_id \
+             WHERE ns.fiscal_number = ?",
+        )
+        .bind(fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        let nothing_taken = (of_the_sessions.iter())
+            .filter(|(z, _)| self.person.given_up.contains(z))
+            .all(|(_, d)| !held.contains(d));
+        let resting: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(fd.document_id)) FROM node_state ns \
+             JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
+             WHERE ns.fiscal_number = ? AND fd.offline_fiscal_no IS NULL \
+               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
+        )
+        .bind(fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        nothing_taken
+            && (resting.iter())
+                .any(|d| self.person.ruled_out_online.contains(d) && !held.contains(d))
+    }
+
+    /// PERSON-6's proof, once per register, in a settle that has had [`G4_WAIT`] rounds: every
+    /// button of the table pressed once, each answering the refusal named for it.
+    pub(super) async fn every_button_refused(&mut self, rounds: usize) {
+        if self.reads.is_some() || rounds < G4_WAIT {
+            return;
+        }
+        for reg in 0..self.lane.registers.len() {
+            if self.person.misled.contains(&reg)
+                || self.person.no_way_out.contains(&reg)
+                || !self.shut_by_a_receipt_ruled_out(reg).await
+            {
+                continue;
+            }
+            self.note(format!("PERSON-6 on r{reg}: every button once"));
+            let gaps_before = self.all_gaps().await;
+            let mut pressed: Vec<Press> = Vec::new();
+            for press in REMEDIES.iter().flat_map(|row| row.press) {
+                if pressed.contains(press) {
+                    continue;
+                }
+                pressed.push(*press);
+                let Some(said) = self.person_presses(reg, *press).await else {
+                    // The process died inside the press: from the start next round.
+                    self.after_step(&gaps_before).await;
+                    return;
+                };
+                let answer = match (press, self.w.reqs.last().map(|r| &r.ans)) {
+                    (Press::SeniorCashiersZ, Some(Ans::Refused(code))) => code.clone(),
+                    (Press::SeniorCashiersZ, other) => format!("{other:?}"),
+                    _ => self.person.last_report.clone(),
+                };
+                let names = REFUSED_IN_PERSON_6
+                    .iter()
+                    .find(|(p, _)| p == press)
+                    .map_or(&[][..], |(_, names)| *names);
+                if said == Said::Done || !names.iter().any(|n| answer.contains(n)) {
+                    self.note_the_last_rows().await;
+                    self.fail(
+                        P9,
+                        format!(
+                            "register {reg}: PERSON-6 is not what it was: {press:?} answered \
+                             {said:?} {answer}, not one of {names:?}"
+                        ),
+                    );
+                }
+            }
+            self.person.no_way_out.insert(reg);
+            self.person
+                .count("PERSON-6: a register left with no way out");
+            self.after_step(&gaps_before).await;
+        }
+    }
+
+    /// Does the register stand in PERSON-1, -2, -4, -5 or -6 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
         if self.closed_without_a_z(reg).await.as_deref() == Some("CLOSED") {
             return Some("PERSON-5");
@@ -1388,7 +1536,10 @@ impl Case {
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
-            (_, false) => self.unconfirmed_document(reg).await.then_some("PERSON-4"),
+            (_, false) if self.unconfirmed_document(reg).await => Some("PERSON-4"),
+            (_, false) => (self.person.no_way_out.contains(&reg)
+                && self.shut_by_a_receipt_ruled_out(reg).await)
+                .then_some("PERSON-6"),
         }
     }
 

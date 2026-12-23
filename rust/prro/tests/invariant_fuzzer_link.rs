@@ -481,17 +481,27 @@ fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
 /// offline number, and an online one has none. Nothing is left to rule on. Without that first sale
 /// the same steps end well: `a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`.
 #[test]
-#[ignore = "PERSON-6: a finding, not fixed"]
+#[ignore = "PERSON-6 (bd PRRO_GATE-p08e): a finding, not fixed"]
 fn person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out() {
-    use lane::Op;
+    let (working, trace) = lane::person::after_every_remedy(&a_receipt_then_a_z_ruled_out());
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+}
+
+fn a_receipt_then_a_z_ruled_out() -> Vec<lane::Op> {
     let mut ops = vec![
-        Op::LinkDown(lane::Down::HalfOpen),
+        lane::Op::LinkDown(lane::Down::HalfOpen),
         A_SALE,
         TRUTHFUL_RULING,
     ];
     ops.extend(a_z_cancelled_by_a_ruling(2));
-    let (working, trace) = lane::person::after_every_remedy(&ops);
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    ops
+}
+
+/// PERSON-6 through the lane: every button of the table pressed once, each answering its named
+/// refusal, and only then the settle ends for the register. A fix of the product turns this red.
+#[test]
+fn person_6_is_admitted_only_after_every_button_said_its_refusal() {
+    lane::run_case(1, &a_receipt_then_a_z_ruled_out());
 }
 
 /// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
@@ -1198,6 +1208,57 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
         story.contains("the lost answer settled: [\"processed by before_document\"]"),
         "\nTRACE   {story}"
     );
+}
+
+/// The PC dies at the question a sale asks first while a lost codes answer is outstanding
+/// (`settle_before_document`): the request is in the inbox, no document of it exists. Then the start,
+/// the same request asked again, and a sale with a new key. Gives the reaper's rows and the story.
+async fn a_kill_at_the_question_before_the_document() -> (Vec<String>, Vec<String>, String) {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    a_codes_request_under(&mut lane, Some(link::CodesFault::Drop { took: true })).await;
+    lane.link.set(LinkState::Up);
+    let mut said = vec![describe(&lane, &fn_id).await];
+    lane.link.kill_at(1, false);
+    let mut answers = Vec::new();
+    for idem in ["dies", "dies", "new"] {
+        let a = lane.pos(0, "SELL", idem, CASH_SALE).await;
+        answers.push(a.as_ref().map(|a| a.code.clone()).unwrap_or_default());
+        said.push(format!(
+            "{idem}: {a:?} -> {}",
+            describe(&lane, &fn_id).await
+        ));
+    }
+    assert_eq!(lane.kills, 1, "\nTRACE   {}", said.join("\nTRACE   "));
+    let reaped: Vec<String> = sqlx::query_scalar(
+        "SELECT severity || ' ' || event_type || ' ' || COALESCE(event_payload_json, '') \
+         FROM audit_log WHERE event_type LIKE 'INBOX_REAPER%' ORDER BY audit_id",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    said.extend(reaped.iter().cloned());
+    (reaped, answers, said.join("\nTRACE   "))
+}
+
+/// CODES-5 (2400 cases on 34f41565, seed 3f840654). The PC dies while a sale waits for the answer
+/// that settles a lost codes request: nothing was fiscalised, and the start writes a Critical row
+/// (`INBOX_REAPER_NO_DOC_TERMINALISED`) for an ordinary power cut.
+#[tokio::test]
+#[ignore = "CODES-5: a finding, not fixed"]
+async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
+    let (reaped, _, story) = a_kill_at_the_question_before_the_document().await;
+    assert!(
+        reaped.iter().all(|r| !r.starts_with("CRITICAL")),
+        "\nTRACE   {story}"
+    );
+}
+
+/// What CODES-5 costs: the same request is refused for good, a new one sells.
+#[tokio::test]
+async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells() {
+    let (_, answers, story) = a_kill_at_the_question_before_the_document().await;
+    assert_eq!(answers, ["", "INBOX_REJECTED", "ACK"], "\nTRACE   {story}");
 }
 
 /// CODES-1. The link drops the answer of the automatic request for offline codes, and the journal

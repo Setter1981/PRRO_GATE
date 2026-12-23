@@ -1800,6 +1800,7 @@ impl Case {
         let mut rounds = 0;
         loop {
             self.one_sale_behind_a_codes_request(rounds).await;
+            self.every_button_refused(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
                 if self.person.misled.contains(&reg)
