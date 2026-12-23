@@ -124,6 +124,7 @@ foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig
 $stubText = @(
     '@echo off'
     '>>"%~dp0prro-calls.log" echo %*'
+    'if "%~1"=="version" echo prro 0.0.1+0a1b2c3d (x86_64-pc-windows-gnu)'
     'if not "%~2"=="add-operator" exit /b 0'
     'if not "%~3"=="--help" exit /b 0'
     'if defined FAKE_PRRO_NO_IMPORT exit /b 0'
@@ -151,7 +152,7 @@ $importStubText = @(
 [IO.File]::WriteAllText($importStub, $importStubText + "`r`n", [Text.Encoding]::ASCII)
 
 $savedEnv = @{}
-foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS')) {
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS', 'PRRO_RIG_TELEMETRY_URL', 'PRRO_RIG_UPDATES_URL')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
@@ -159,6 +160,8 @@ $env:PRRO_RIG_GATEWAY_EXE = $stub
 $env:PRRO_RIG_IMPORT_EXE = $importStub
 $env:PRRO_WEBCHECK_TEE_SPOOL = Join-Path $work 'spool'
 $env:PRRO_RIG_DPS_ENDPOINT = $null
+$env:PRRO_RIG_TELEMETRY_URL = $null
+$env:PRRO_RIG_UPDATES_URL = $null
 $env:FAKE_PRRO_NO_IMPORT = $null
 $env:FAKE_PRRO_IMPORT_FAIL = $null
 # The kit's default listener ports: a rehearsal gateway already running on this PC may hold them.
@@ -235,14 +238,16 @@ function Test-AdminUi([string]$toml, [int]$port) {
 $testKey = 'pek_kit_test_only_0001'
 $defaultTelemetryUrl = 'https://telemetry.omela.pp.ua'
 $defaultManifestUrl = 'https://updates.omela.pp.ua/gateway/windows-x64/manifest.json'
-function Test-SiteSections([string]$toml, [string]$telemetryUrl, [string]$key, [string]$manifestUrl) {
+# A new gateway (GatewayInstall) updates from the stable channel of the build it was given.
+$stableManifestUrl = 'https://updates.omela.pp.ua/channels/stable/x86_64-pc-windows-gnu/manifest.json'
+function Test-SiteSections([string]$toml, [string]$telemetryUrl, [string]$key, [string]$manifestUrl, [string]$enabled = 'false') {
     $telemetry = Get-TomlSection $toml 'telemetry'
     $updates = Get-TomlSection $toml 'updates'
     if ($telemetryUrl) { $ok = $telemetry -match ('(?m)^url = "' + [regex]::Escape($telemetryUrl) + '"$') }
     else { $ok = -not ($toml -match '(?m)^\[telemetry\]') }
     if ($key) { $ok = $ok -and $telemetry -match ('(?m)^enrollment_key = "' + [regex]::Escape($key) + '"$') }
     else { $ok = $ok -and $toml -notmatch 'enrollment_key' }
-    if ($manifestUrl) { $ok = $ok -and $updates -match '(?m)^enabled = false$' -and $updates -notmatch '(?m)^enabled = true' -and $updates -match ('(?m)^manifest_url = "' + [regex]::Escape($manifestUrl) + '"$') }
+    if ($manifestUrl) { $ok = $ok -and $updates -match "(?m)^enabled = $enabled$" -and [regex]::Matches($updates, '(?m)^enabled\b').Count -eq 1 -and $updates -match ('(?m)^manifest_url = "' + [regex]::Escape($manifestUrl) + '"$') }
     else { $ok = $ok -and -not ($toml -match '(?m)^\[updates\]') }
     return [bool]$ok
 }
@@ -680,8 +685,15 @@ try {
     $noService = @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) }
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall'
-    Check '-DryRun: exit 0, names the page and the test server, writes nothing, no call' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/' -and $run.out.Contains('cabinet.tax.gov.ua:9443') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Check '-DryRun: exit 0, names the page and the test server, writes nothing, asks only the version' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/' -and $run.out.Contains('cabinet.tax.gov.ua:9443') -and -not (Test-Path -LiteralPath $run.data) -and ($run.calls -join '|') -eq 'version') "exit=$($run.code) $($run.calls -join ' | ')"
     if ($run.code -ne 0) { Show-Output $run }
+    $shown = $run.out -replace "`r`n", "`n"
+    Check '-DryRun shows the settings: reports to the collector without a key, updates ON from the stable channel of this build' (Test-SiteSections $shown $defaultTelemetryUrl '' $stableManifestUrl 'true')
+    $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = $noService.PRRO_RIG_SERVICE_NAME; PRRO_RIG_TELEMETRY_URL = 'https://127.0.0.1:9/t'; PRRO_RIG_UPDATES_URL = 'https://127.0.0.1:9/m.json' } 'GatewayInstall'
+    Check 'the test addresses replace both (what the smoke uses)' (Test-SiteSections ($run.out -replace "`r`n", "`n") 'https://127.0.0.1:9/t' '' 'https://127.0.0.1:9/m.json' 'true')
+    $run = Invoke-Setup '-DryRun -Reports 3' @() $noService 'GatewayInstall'
+    # Not the exit code: the parameter is refused before the script runs, and -Command goes on to `exit`.
+    Check 'a level of reports that does not exist: the action does not run' ($run.calls.Count -eq 0 -and -not $run.out.Contains('[telemetry]'))
     $held = Start-Holding @(8443..8452)
     try { $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' } finally { Stop-Holding $held }
     Check '8443-8452 all held: refused naming the ports, nothing written' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
@@ -693,12 +705,14 @@ try {
     else {
         # The stub "installs" no service, so the start fails: what is written before it is the check
         # here; the whole action against the real prro.exe is scripts/windows/installer-smoke.ps1.
-        $run = Invoke-Setup '' @() $noService 'GatewayInstall'
+        $run = Invoke-Setup '-Reports 1 -UpdatesByButton' @() $noService 'GatewayInstall'
         $empty = $run.data
+        # "ne zastosovano": the person's choice did not get as far as the gateway - said, not lost silently.
+        Check 'the choice of reports and updates that was not applied is named' ($run.out.Contains((Cyr '043d 0435 0020 0437 0430 0441 0442 043e 0441 043e 0432 0430 043d 043e')))
         $emptyToml = Join-Path $empty 'gateway\prro.toml'
         $written = if (Test-Path -LiteralPath $emptyToml) { [IO.File]::ReadAllText($emptyToml) } else { '' }
-        Check 'the service that is not there is a failure (exit 1), after migrate and service install' ($run.code -eq 1 -and $run.calls.Count -eq 2 -and $run.calls[0] -match '^migrate --config prro\.toml' -and $run.calls[1] -match '^service install --config ') "exit=$($run.code) $($run.calls -join ' | ')"
-        Check 'prro.toml: no listener, the test server, the page on, offline codes, updates off, the limits stay' (($written -ne '') -and $written -notmatch '\[\[listeners\]\]' -and (Get-TomlSection $written 'supervisor.dps') -match '(?m)^endpoint = "https://cabinet\.tax\.gov\.ua:9443"$' -and (Get-TomlSection $written 'admin_ui') -match '(?m)^enabled = true$' -and (Test-AutoCodes $written) -and (Test-CommandUrl $written) -and (Test-SiteSections $written $defaultTelemetryUrl '' $defaultManifestUrl) -and $written.Contains('emergency_regime = false'))
+        Check 'the service that is not there is a failure (exit 1), after migrate and service install' ($run.code -eq 1 -and $run.calls.Count -eq 3 -and $run.calls[0] -eq 'version' -and $run.calls[1] -match '^migrate --config prro\.toml' -and $run.calls[2] -match '^service install --config ') "exit=$($run.code) $($run.calls -join ' | ')"
+        Check 'prro.toml: no listener, the test server, the page on, offline codes, updates from stable, the limits stay' (($written -ne '') -and $written -notmatch '\[\[listeners\]\]' -and (Get-TomlSection $written 'supervisor.dps') -match '(?m)^endpoint = "https://cabinet\.tax\.gov\.ua:9443"$' -and (Get-TomlSection $written 'admin_ui') -match '(?m)^enabled = true$' -and (Test-AutoCodes $written) -and (Test-CommandUrl $written) -and (Test-SiteSections $written $defaultTelemetryUrl '' $stableManifestUrl 'true') -and $written.Contains('emergency_regime = false'))
         $mapping = Get-RigMapping ([IO.File]::ReadAllText((Join-Path $empty 'rehearsal.settings.json')) | ConvertFrom-Json)
         Check 'the mapping file is there and empty' (@($mapping.registers).Count -eq 0 -and @($mapping.cashiers).Count -eq 0 -and @($mapping.pay_forms).Count -eq 0)
         $status = Invoke-Setup '' @() $noService 'Status' $empty
@@ -708,8 +722,8 @@ try {
         # Over settings that are there already (an update, a service taken off): not a byte changed.
         $own = $written.Replace("`n[supervisor]`n", "`n# the person's own line`n[supervisor]`n").Replace("`n", "`r`n")
         [IO.File]::WriteAllText($emptyToml, $own)
-        $run = Invoke-Setup '' @() $noService 'GatewayInstall' $empty
-        Check 'settings already there: left as they are, no migrate, the service installed' ([IO.File]::ReadAllText($emptyToml) -eq $own -and $run.calls.Count -eq 1 -and $run.calls[0] -match '^service install ') "exit=$($run.code) $($run.calls -join ' | ')"
+        $run = Invoke-Setup '-Reports 2 -UpdatesByButton' @() $noService 'GatewayInstall' $empty
+        Check 'settings already there: left as they are, no migrate, no level or switch set, the service installed' ([IO.File]::ReadAllText($emptyToml) -eq $own -and $run.calls.Count -eq 1 -and $run.calls[0] -match '^service install ') "exit=$($run.code) $($run.calls -join ' | ')"
         $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $empty
         Check 'the page''s address is read from settings saved with CRLF' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/') "exit=$($run.code)"
         if ($run.code -ne 0) { Show-Output $run }

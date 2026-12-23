@@ -21,7 +21,8 @@ Windows shows "Unknown publisher", and SmartScreen may ask.
 
 ## The wizard
 
-Welcome → components (the folder is shown there; it is fixed) → installation → finish. No licence page.
+Welcome → components (the folder is shown there; it is fixed) → «Оновлення і звіти» (a new gateway only)
+→ installation → finish. No licence page.
 
 | component | what the wizard does |
 |---|---|
@@ -30,6 +31,30 @@ Welcome → components (the folder is shown there; it is fixed) → installation
 | Друк чеків | puts the files there; Start menu → «Завершити налаштування - друк чеків» runs `print-service-on.cmd`: the first time it makes the settings file and stops, a printer must be named in it, then once more |
 
 A component already on the PC is ticked and cannot be cleared: it is updated with the gateway.
+
+### «Оновлення і звіти»
+
+| box | at first | what it sets |
+|---|---|---|
+| Надсилати статистику та помилки | ticked | consent level 1: `prro admin telemetry --level 1` |
+| Надсилати розширену діагностику | not ticked | level 2; only together with the first box |
+| Оновлювати тільки по кнопці | not ticked | `prro admin update auto off` |
+
+Neither of the first two — level 0, nothing is sent. They are the gateway's own switches, the same as on
+its page «Шлюз», set by its own commands once the settings page answers; if one cannot be set, the
+installer says which and ends with exit 2 (the gateway works). What the boxes start with is two lines at
+the top of `setup.nsi`.
+
+**Over settings that are there already** (`prro.toml`) the page is not shown and nothing of this is
+changed; the components page says so.
+
+A new gateway gets `[updates] enabled = true` with the address of the channel **stable** for its build
+(`…/channels/stable/<target>/manifest.json`), and the collector's address in `[telemetry]`. The
+parallel-run setup (`gateway-setup.cmd`) keeps its own: updates off.
+
+**The level is stored, but a new installation cannot report yet**: the collector takes a new one only with
+an enrolment key (`[telemetry] enrollment_key`), and the installer carries none — it is a secret. Until
+there is a key the collector refuses the reports.
 
 ## The steps
 
@@ -56,13 +81,15 @@ the new port from the registers already there and, with none, takes port 1. Know
 ## Silent
 
 ```
-prro-setup-<version>-win64.exe /S
+prro-setup-<version>-win64.exe /S [/REPORTS=0|1|2] [/UPDATEBUTTONONLY]
 "C:\Program Files\PrroWebCheckRig\uninstall-prro.exe" /S _?=C:\Program Files\PrroWebCheckRig
 ```
 
 Exit codes: 0 — done; 3 — refused, nothing changed; 2 — a step failed. The gateway alone is
 installed (plus the components already there). `_?=` makes the uninstaller wait and return its code;
-its own file and the folder then stay. `/D=` is not offered: the folder is fixed.
+its own file and the folder then stay. `/D=` is not offered: the folder is fixed. Without `/REPORTS`
+nothing is sent (0): nobody saw the page. Another value is refused. Over an existing gateway both are
+ignored.
 
 ## The log
 

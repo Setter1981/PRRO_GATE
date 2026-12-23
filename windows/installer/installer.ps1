@@ -10,7 +10,8 @@
     Check    нічого не змінює. Відмовляє: немає прав адміністратора, Windows не запустить
              непідписані програми (Smart App Control), уже стоїть НОВІША версія, оновлення шлюзу не
              завершене (prro.exe.update-state.json), служби шлюзу стоять з іншої папки, відкрита 1С
-             тримає наш компонент. Пише installed.txt - версію, що вже стоїть.
+             тримає наш компонент. Пише installed.txt - версію, що вже стоїть, і existing.txt, якщо
+             налаштування шлюзу вже є (тоді оновлення і звіти не питають і не змінюють).
     Stop     зупиняє те, що працює з папки програми: службу шлюзу знімає дією комплекту
              GatewayServiceOff, службу відповідей і службу друку лише зупиняє (їхня реєстрація з
              принтерами й адресами лишається). Не вийшло - запускає зупинене назад і відмовляє.
@@ -35,7 +36,11 @@ param(
     [string]$InstallDir = '',
     [string]$NewVersion = '',
     [string]$Log = '',
-    [string]$Out = ''
+    [string]$Out = '',
+    # Gateway, лише нове встановлення: вибір зі сторінки «Оновлення і звіти» (-1 - не задано).
+    [ValidateRange(-1, 2)]
+    [int]$Reports = -1,
+    [switch]$UpdatesByButton
 )
 
 $ErrorActionPreference = 'Stop'
@@ -160,8 +165,8 @@ function Invoke-KitScript([string]$script, [string[]]$arguments) {
     return [pscustomobject]@{ code = $code; lines = $lines }
 }
 
-function Invoke-KitAction([string]$action) {
-    return (Invoke-KitScript (Join-Path $InstallDir 'rehearsal.ps1') @('-Action', $action))
+function Invoke-KitAction([string]$action, [string[]]$more = @()) {
+    return (Invoke-KitScript (Join-Path $InstallDir 'rehearsal.ps1') (@('-Action', $action) + $more))
 }
 
 # Версія prro.exe від неї самої; $null - не відповіла.
@@ -279,6 +284,7 @@ switch ($Step) {
         }
         $refusal = Get-OpenOneCRefusal
         if ($refusal) { Stop-Step $refusal }
+        if (Test-Path -LiteralPath $ConfigFile) { Write-Answer 'existing.txt' $ConfigFile }
     }
 
     'Stop' {
@@ -355,12 +361,15 @@ switch ($Step) {
     }
 
     'Gateway' {
-        $run = Invoke-KitAction 'GatewayInstall'
+        $choices = @()
+        if ($Reports -ge 0) { $choices += @('-Reports', [string]$Reports) }
+        if ($UpdatesByButton) { $choices += '-UpdatesByButton' }
+        $run = Invoke-KitAction 'GatewayInstall' $choices
         $others = @(Start-Stopped -ExceptGateway)
         if ($run.code -ne 0) {
             $backup = Join-Path $GatewayDir 'installer-backup'
             $where = if (Test-Path -LiteralPath $backup) { "`r`nКопії баз і попередньої програми: $backup" } else { '' }
-            Stop-Step "Файли встановлено, але шлюз не запустився.`r`n$(Get-FailureTail $run.lines)$where"
+            Stop-Step "Файли встановлено, але запуск шлюзу не завершено.`r`n$(Get-FailureTail $run.lines)$where"
         }
         foreach ($line in $run.lines) { if ($line -match '(http://127\.0\.0\.1:\d+/)') { Write-Answer 'page.txt' $Matches[1] } }
         if ($others.Count -gt 0) { Stop-Step "Шлюз працює, але не запустилося те, що працювало до встановлення: $($others -join '; ')" }

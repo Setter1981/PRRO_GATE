@@ -14,8 +14,13 @@ Unicode true
 !include "LogicLib.nsh"
 !include "Sections.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 !define PRODUCT "ПРРО шлюз"
+; What the page «Оновлення і звіти» starts with (0 / 1 / 2 and 0 / 1). A silent installation starts
+; with 0: nobody saw the page.
+!define REPORTS_DEFAULT 1
+!define BUTTONONLY_DEFAULT 0
 ; The folder and the uninstall key: fixed. The scripts look for the kit in this very folder, and the
 ; print service in sessions is refused anywhere but under Program Files.
 !define FOLDER "PrroWebCheckRig"
@@ -45,6 +50,14 @@ Var Reason          ; why a step failed, in words
 Var InstalledNow    ; the version already installed, '' when there is none
 Var Page            ; the settings page's address
 Var WelcomeText
+Var ComponentsText
+Var Existing        ; settings of a gateway are here already: '' - no
+Var ReportsLevel    ; 0 / 1 / 2: what the gateway may send to the developer
+Var ButtonOnly      ; 1 - updates are installed only by the button
+Var StepArgs        ; what else RunStep gives installer.ps1
+Var BoxReports
+Var BoxExtended
+Var BoxButton
 
 ; ---- the pages ----------------------------------------------------------------
 
@@ -54,8 +67,10 @@ Var WelcomeText
 !insertmacro MUI_PAGE_WELCOME
 
 !define MUI_COMPONENTSPAGE_SMALLDESC
-!define MUI_COMPONENTSPAGE_TEXT_TOP "Папка програми: $INSTDIR (змінити не можна).$\r$\nШлюз запуститься одразу; решта - лише файли, їх налаштування завершують з меню «Пуск»."
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Папка програми: $INSTDIR (змінити не можна).$\r$\n$ComponentsText"
 !insertmacro MUI_PAGE_COMPONENTS
+
+Page custom ChoicesPage ChoicesLeave
 
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -130,7 +145,7 @@ Function ${un}RunStep
   Push $R1
   StrCpy $Reason ""
   Delete "$PLUGINSDIR\reason.txt"
-  nsExec::Exec '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer.ps1" -Step $R0 -InstallDir "$INSTDIR" -NewVersion ${VERSION} -Log "$LogFile" -Out "$PLUGINSDIR"'
+  nsExec::Exec '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer.ps1" -Step $R0 -InstallDir "$INSTDIR" -NewVersion ${VERSION} -Log "$LogFile" -Out "$PLUGINSDIR"$StepArgs'
   Pop $R1
   ${If} $R1 != "0"
     Push "reason.txt"
@@ -275,8 +290,15 @@ Section "-finish"
   CreateShortcut "${MENU}\Видалити.lnk" "$INSTDIR\uninstall-prro.exe"
 
   DetailPrint "Встановлюю шлюз службою Windows і чекаю на сторінку налаштувань (до кількох хвилин)..."
+  ${If} $Existing == ""
+    StrCpy $StepArgs " -Reports $ReportsLevel"
+    ${If} $ButtonOnly == "1"
+      StrCpy $StepArgs "$StepArgs -UpdatesByButton"
+    ${EndIf}
+  ${EndIf}
   Push "Gateway"
   Call RunStep
+  StrCpy $StepArgs ""
   ; Gateway starts again whatever Stop stopped, itself: no Restore here.
   ${If} $Reason != ""
     Call FailStep
@@ -301,6 +323,110 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPrint} "Служба друку чеків. Лише кладе файли; указати принтер і ввімкнути - з меню «Пуск», «Завершити налаштування - друк чеків»."
 !endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+; The page «Оновлення і звіти», only where no gateway is set up yet. The two levels are the gateway's
+; own (rust/prro/src/telemetry/consent.rs); what they send is quoted, shortened, from its page
+; «Що надсилається» (rust/prro/src/admin_ui/telemetry.rs, LEVEL1_SENDS .. NEVER_SENT): change it there
+; first, then here.
+Function ChoicesPage
+  ${If} $Existing != ""
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "Оновлення і звіти" "Усе це можна змінити потім на сторінці налаштувань, «Шлюз»; там же повний перелік - «Що надсилається»."
+  Push $0
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateCheckbox} 0 0 100% 10u "Надсилати статистику та помилки"
+  Pop $BoxReports
+  ${NSD_CreateLabel} 12u 11u 288u 41u "Надсилається: назва і податковий номер підприємства (для ФОП - номер облікової картки), назва та адреса торгової точки, номери кас, стан кас, лічильники документів і помилок, журнал проблем, відомості про комп'ютер. Не надсилається: вміст чеків (товари, ціни, суми, оплати), XML документів, ім'я та податковий номер касира."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 54u 100% 10u "Надсилати розширену діагностику"
+  Pop $BoxExtended
+  ${NSD_CreateLabel} 12u 65u 288u 33u "Для документів з проблемою (не для кожного чека) - команда каси повністю (товари, ціни, суми, оплати, ім'я та податковий номер касира), XML документа, тексти помилок, ім'я комп'ютера. Звичайні чеки без проблем не надсилаються ніколи."
+  Pop $0
+  ${NSD_CreateLabel} 0 99u 100% 9u "Ніколи, на жодному рівні: особисті ключі, паролі ключів, файли ключів, PIN."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 112u 100% 10u "Оновлювати тільки по кнопці"
+  Pop $BoxButton
+  ${NSD_CreateLabel} 12u 123u 288u 17u "Нова версія завантажиться, але встановиться, лише коли ви натиснете кнопку на сторінці «Шлюз». Без позначки шлюз оновлюється сам."
+  Pop $0
+  ${If} $ReportsLevel >= 1
+    ${NSD_Check} $BoxReports
+  ${Else}
+    EnableWindow $BoxExtended 0
+  ${EndIf}
+  ${If} $ReportsLevel >= 2
+    ${NSD_Check} $BoxExtended
+  ${EndIf}
+  ${If} $ButtonOnly == "1"
+    ${NSD_Check} $BoxButton
+  ${EndIf}
+  ${NSD_OnClick} $BoxReports ReportsClicked
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+; The extended diagnostics go only together with the statistics, as on the gateway's page.
+Function ReportsClicked
+  Exch $0
+  ${NSD_GetState} $BoxReports $0
+  ${If} $0 == ${BST_CHECKED}
+    EnableWindow $BoxExtended 1
+  ${Else}
+    ${NSD_Uncheck} $BoxExtended
+    EnableWindow $BoxExtended 0
+  ${EndIf}
+  Pop $0
+FunctionEnd
+
+Function ChoicesLeave
+  Push $0
+  StrCpy $ReportsLevel 0
+  ${NSD_GetState} $BoxReports $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $ReportsLevel 1
+    ${NSD_GetState} $BoxExtended $0
+    ${If} $0 == ${BST_CHECKED}
+      StrCpy $ReportsLevel 2
+    ${EndIf}
+  ${EndIf}
+  StrCpy $ButtonOnly 0
+  ${NSD_GetState} $BoxButton $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $ButtonOnly 1
+  ${EndIf}
+  Pop $0
+FunctionEnd
+
+; The same choices on the command line: /REPORTS=0|1|2 and /UPDATEBUTTONONLY.
+Function ReadChoices
+  Push $0
+  Push $1
+  StrCpy $ReportsLevel ${REPORTS_DEFAULT}
+  StrCpy $ButtonOnly ${BUTTONONLY_DEFAULT}
+  ${If} ${Silent}
+    StrCpy $ReportsLevel 0
+  ${EndIf}
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/REPORTS=" $1
+  ${IfNot} ${Errors}
+    ${If} $1 != "0"
+    ${AndIf} $1 != "1"
+    ${AndIf} $1 != "2"
+      StrCpy $Reason "Невідоме значення /REPORTS=$1: можна 0, 1 або 2. Нічого не змінено."
+      Call Refuse
+    ${EndIf}
+    StrCpy $ReportsLevel $1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/UPDATEBUTTONONLY" $1
+  ${IfNot} ${Errors}
+    StrCpy $ButtonOnly 1
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
 
 ; What the settings page itself says of a register added on it (rust/prro/src/admin_ui/settings.rs,
 ; listener_note). A label of its own under the tick box: the page's text above holds seven lines.
@@ -353,6 +479,7 @@ Function .onInit
     StrCpy $INSTDIR "$PROGRAMFILES\${FOLDER}"
   ${EndIf}
   Call FindWindows
+  Call ReadChoices
 
   InitPluginsDir
   File "/oname=$PLUGINSDIR\installer.ps1" "installer.ps1"
@@ -369,6 +496,15 @@ Function .onInit
     StrCpy $WelcomeText "Встановлювач покладе ${PRODUCT} на цей комп'ютер і запустить його службою Windows.$\r$\n$\r$\nНічого заповнювати не потрібно: каси, ключі та касирів додають потім, на сторінці налаштувань."
   ${Else}
     StrCpy $WelcomeText "На цьому комп'ютері вже стоїть версія $InstalledNow. Встановлювач зупинить шлюз, збереже копію баз, замінить файли програми на версію ${VERSION} і запустить шлюз знову. Налаштування, ключі та бази залишаться.$\r$\n$\r$\nПродажі на цей час зупиняться: краще робити це, коли зміну закрито. 1С закрийте."
+  ${EndIf}
+  Push "existing.txt"
+  Call ReadAnswer
+  Pop $Existing
+  StrCpy $ComponentsText "Шлюз запуститься одразу; решта - лише файли, їх налаштування завершують з меню «Пуск»."
+  ${If} $Existing != ""
+    StrCpy $ComponentsText "Налаштування шлюзу тут уже є: ваш вибір оновлень і звітів лишається, як був."
+    Push "Налаштування шлюзу вже є: оновлення і звіти не змінюються."
+    Call WriteLog
   ${EndIf}
 !ifdef HAVE_ANSWERS
   !insertmacro KeepInstalled ${SecAnswers} "prro-webcheck-mirror.exe"

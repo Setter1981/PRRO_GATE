@@ -13,8 +13,9 @@
   Uses the installer's REAL names and folders (Program Files, ProgramData, the service list): it
   refuses to run where any of them is there already, and leaves the data folder behind. For a
   disposable PC (CI's runner). Needs an administrator and Windows PowerShell 5.1 (`powershell`:
-  a pwsh parent hands its own module path down to the installer's Windows PowerShell). The tax
-  service's address is replaced by a closed local port: no DPS, no key, no fiscal document.
+  a pwsh parent hands its own module path down to the installer's Windows PowerShell). The
+  addresses of the tax service, the collector and the updates are replaced by a closed local port:
+  no network, no key, no fiscal document.
 
 .PARAMETER Installer
   Path to prro-setup-<version>-<platform>.exe.
@@ -64,16 +65,36 @@ function Test-Page([string]$tomlText) {
 }
 function Get-State { $s = Get-Service -Name $serviceName -ErrorAction SilentlyContinue; if ($s) { return [string]$s.Status } else { return 'none' } }
 
+# What the gateway itself says of the two choices, asked beside the running service.
+function Get-Choices {
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    Push-Location -LiteralPath (Split-Path -Parent $toml)
+    try { return ((@(& $exe admin telemetry --config prro.toml) + @(& $exe admin update status --config prro.toml)) -join "`n") }
+    finally { Pop-Location }
+}
+$level1 = -join @(0x441, 0x442, 0x430, 0x442, 0x438, 0x441, 0x442, 0x438, 0x43A, 0x430, 0x20, 0x442, 0x430, 0x20, 0x43F, 0x43E, 0x43C, 0x438, 0x43B, 0x43A, 0x438 | ForEach-Object { [char]$_ })   # statystyka ta pomylky
+
+# Closed local ports: neither the tax service, nor the collector, nor the update server is asked.
 $env:PRRO_RIG_DPS_ENDPOINT = 'http://127.0.0.1:9'
+$env:PRRO_RIG_TELEMETRY_URL = 'https://127.0.0.1:9'
+$env:PRRO_RIG_UPDATES_URL = 'https://127.0.0.1:9/manifest.json'
 $passed = $false
 try {
+    Write-Host 'A level of reports that does not exist'
+    $code = Invoke-Silent $Installer @('/S', '/REPORTS=5')
+    Check 'refused: exit 3, nothing installed' ($code -eq 3 -and -not (Test-Path -LiteralPath $programs) -and (Get-State) -eq 'none') "exit=$code"
+
     Write-Host 'A silent installation'
-    $code = Invoke-Silent $Installer @('/S')
+    $code = Invoke-Silent $Installer @('/S', '/REPORTS=1', '/UPDATEBUTTONONLY')
     Check 'exits 0' ($code -eq 0) "exit=$code"
     Check 'the service runs' ((Get-State) -eq 'Running') (Get-State)
     $tomlText = Read-Text $toml
     Check 'with NO registers: no listener in prro.toml' (($tomlText -ne '') -and $tomlText -notmatch '\[\[listeners\]\]')
     Check 'and its settings page answers' (Test-Page $tomlText)
+    Check 'only the closed local addresses are in it' ($tomlText.Contains('url = "https://127.0.0.1:9"') -and $tomlText.Contains('manifest_url = "https://127.0.0.1:9/manifest.json"') -and -not $tomlText.Contains('omela'))
+    $choices = Get-Choices
+    Check '/REPORTS=1: the gateway says level 1 is stored' ($choices -match "(?m): $level1\r?$") $choices
+    Check '/UPDATEBUTTONONLY: the gateway says auto_install=off' ($choices -match '(?m)^auto_install=off\r?$') $choices
     $path = [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'").PathName
     Check 'the service''s program is the installed one' ($path.IndexOf($exe, [StringComparison]::OrdinalIgnoreCase) -ge 0) $path
     $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
@@ -86,8 +107,10 @@ try {
     Check 'and the kit''s Ukrainian output is readable in it' ((Read-Text $log).Contains((-join @(0x413, 0x43E, 0x442, 0x43E, 0x432, 0x43E | ForEach-Object { [char]$_ }))))
 
     Write-Host 'The same installer over it'
-    $code = Invoke-Silent $Installer @('/S')
+    $code = Invoke-Silent $Installer @('/S', '/REPORTS=0')
     Check 'exits 0' ($code -eq 0) "exit=$code"
+    $choices = Get-Choices
+    Check 'the choices made before stand, whatever /REPORTS says now' ($choices -match "(?m): $level1\r?$" -and $choices -match '(?m)^auto_install=off\r?$') $choices
     Check 'the service runs again and the page answers' ((Get-State) -eq 'Running' -and (Test-Page (Read-Text $toml)))
     Check 'prro.toml is as it was' ((Read-Text $toml) -ceq $tomlText)
     $copies = @(Get-ChildItem -LiteralPath (Join-Path $data 'gateway\installer-backup') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })

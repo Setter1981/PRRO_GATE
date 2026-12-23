@@ -21,6 +21,8 @@
                    служба; проверяет, что отвечает страница администрирования. Кассы заводят на ней.
                    Ничего не спрашивает; его зовёт установщик (windows/installer). Настройки и базы,
                    которые уже есть, не трогает — только ставит службу. Нужны права администратора.
+                   Обновления включены, канал stable (у репетиции — выключены). -Reports 0|1|2 и
+                   -UpdatesByButton — выбор при новой установке, командами самого шлюза.
     GatewayAddRegister  добавляет шлюзу ещё одну ТЕСТОВУЮ кассу (свой порт, свой кассир) и
                    записывает её в соответствия. Шлюз при этом должен быть остановлен.
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
@@ -103,6 +105,12 @@ param(
     # Не ждать подтверждения (для проверки комплекта; при запущенной 1С — спросит всё равно).
     [switch]$Yes,
 
+    # GatewayInstall, только новая установка: согласие на отчёты разработчику (0 / 1 / 2; -1 - не
+    # задано, остаётся 0) и «обновлять только по кнопке» - те же переключатели, что на странице «Шлюз».
+    [ValidateRange(-1, 2)]
+    [int]$Reports = -1,
+    [switch]$UpdatesByButton,
+
     # PrintSessionOn: базовый порт; служба печати сеанса N отвечает на порту «базовый + N».
     [ValidateRange(1, 65000)]
     [int]$PrintBasePort = 9200,
@@ -163,7 +171,9 @@ $AnswersFile = Join-Path $Kit 'gateway-answers.json'
 $DemoDps = if ($env:PRRO_RIG_DPS_ENDPOINT) { $env:PRRO_RIG_DPS_ENDPOINT } else { 'https://cabinet.tax.gov.ua:9443' }
 
 function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
-function Fail([string]$text) { Write-Host ''; Write-Host "ОШИБКА: $text" -ForegroundColor Red; exit 1 }
+# Что ещё сказать при отказе (GatewayInstall: выбор человека, который не успели применить).
+$FailNote = ''
+function Fail([string]$text) { Write-Host ''; Write-Host "ОШИБКА: $text$FailNote" -ForegroundColor Red; exit 1 }
 
 function Ask([string]$question, [string]$pattern, [string]$hint) {
     while ($true) {
@@ -223,7 +233,8 @@ function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
 }
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
-function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null) {
+# $updatesOn — новая установка шлюза (GatewayInstall): обновления включены; у репетиции — выключены.
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null, [bool]$updatesOn = $false) {
     $lines = @(
         '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
         'app_name = "prro"'
@@ -277,7 +288,9 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$admi
         if ($site.enrollment_key) { $lines += "enrollment_key = $(ConvertTo-TomlString $site.enrollment_key)" }
     }
     if ($null -ne $site -and $site.manifest_url) {
-        $lines += @('', '[updates]', '# Обновления ВЫКЛЮЧЕНЫ: комплект их не включает никогда.', 'enabled = false', "manifest_url = $(ConvertTo-TomlString $site.manifest_url)")
+        $state = @('# Обновления ВЫКЛЮЧЕНЫ: комплект их не включает никогда.', 'enabled = false')
+        if ($updatesOn) { $state = @('# Канал stable. Сам или только по кнопке — переключатель на странице «Шлюз», не здесь.', 'enabled = true') }
+        $lines += @('', '[updates]') + $state + "manifest_url = $(ConvertTo-TomlString $site.manifest_url)"
     }
     return (($lines -join "`n") + "`n")
 }
@@ -464,6 +477,39 @@ function Get-AdminPageUrl([string]$toml) {
 function Test-AdminPage([string]$url) {
     try { return ([string](Invoke-WebRequest -Uri "$($url)login" -UseBasicParsing -TimeoutSec 5).Content).Contains('action="/login"') }
     catch { return $false }
+}
+
+# Адреса новой установки (GatewayInstall): отчёты — как у репетиции, без ключа сборщика;
+# обновления — канал stable для той сборки, что в комплекте (channels/<канал>/<сборка>, раскладка —
+# scripts/release/README.md). PRRO_RIG_TELEMETRY_URL / PRRO_RIG_UPDATES_URL — только для проверки
+# комплекта: чтобы она не обращалась ни к сборщику, ни к серверу обновлений.
+function Get-InstallSite {
+    $site = Get-SiteSettings $null
+    if ($env:PRRO_RIG_TELEMETRY_URL) { $site.telemetry_url = $env:PRRO_RIG_TELEMETRY_URL }
+    if ($env:PRRO_RIG_UPDATES_URL) { $site.manifest_url = $env:PRRO_RIG_UPDATES_URL; return $site }
+    $run = Invoke-GatewayCaptured ([System.IO.Path]::GetTempPath()) @('version')
+    $target = ''
+    foreach ($line in @($run.lines)) { if ($line -match '^\s*prro\s+\S+\s+\(([a-z0-9_]+(-[a-z0-9_]+)+)\)\s*$') { $target = $Matches[1] } }
+    if (-not $target) { Fail "prro.exe не каже, яка це збірка (prro.exe version, код $($run.code)): адресу оновлень не визначити. Нічого не записано." }
+    $site.manifest_url = "https://updates.omela.pp.ua/channels/stable/$target/manifest.json"
+    return $site
+}
+
+# Выбор человека при новой установке — теми же командами, что и страница «Шлюз» (одна реализация в
+# шлюзе). Возвращает, что не вышло, словами.
+function Set-FirstChoices {
+    $problems = @()
+    if ($Reports -ge 0) {
+        Step "Звіти розробнику: рівень $Reports"
+        $code = Invoke-Gateway @('admin', 'telemetry', '--config', 'prro.toml', '--level', [string]$Reports)
+        if ($code -ne 0) { $problems += "рівень звітів $Reports (код $code)" }
+    }
+    if ($UpdatesByButton) {
+        Step 'Оновлення: тільки по кнопці'
+        $code = Invoke-Gateway @('admin', 'update', 'auto', 'off', '--config', 'prro.toml')
+        if ($code -ne 0) { $problems += "«оновлювати тільки по кнопці» (код $code)" }
+    }
+    return $problems
 }
 
 # Файл автозапуска при входе в Windows. Шлюз, установленный службой, запускается сам —
@@ -817,7 +863,8 @@ switch ($Action) {
             if ($adminPort -eq 0) {
                 Fail 'Порти 127.0.0.1:8443-8452 для сторінки налаштувань зайняті іншими програмами: служба шлюзу не запуститься. Звільніть один із них і повторіть. Нічого не записано.'
             }
-            $toml = New-GatewayToml @() $false $adminPort (Get-SiteSettings $null)
+            $toml = New-GatewayToml @() $false $adminPort (Get-InstallSite) $true
+            if ($Reports -gt 0 -or $UpdatesByButton) { $FailNote = "`nВибір «Оновлення і звіти» не застосовано: зробіть його на сторінці налаштувань, «Шлюз»." }
         }
         else { $toml = [System.IO.File]::ReadAllText($ConfigFile, $Utf8) }
         $page = Get-AdminPageUrl $toml
@@ -835,6 +882,12 @@ switch ($Action) {
             else { Write-Host "Налаштування і бази вже є, лишаються як є: $ConfigFile" }
             Write-Host "Служба: prro.exe service install --config $ConfigFile --name $ServiceName, потім запуск."
             Write-Host "Сторінка налаштувань: $page"
+            if ($isNew) {
+                Write-Host "Звіти розробнику: рівень $([Math]::Max(0, $Reports)); оновлення: $(if ($UpdatesByButton) { 'тільки по кнопці' } else { 'самі' })."
+                Write-Host "Файл налаштувань буде таким:"
+                Write-Host $toml
+            }
+            elseif ($Reports -ge 0 -or $UpdatesByButton) { Write-Host 'Оновлення і звіти лишаються, як були: шлюз тут уже налаштовано.' }
             exit 0
         }
 
@@ -860,7 +913,16 @@ switch ($Action) {
             # Страница выключена в настройках — остаётся то, что служба не остановилась сама.
             $running = if ($page) { Test-AdminPage $page } else { $i -ge 10 -and (Get-GatewayService).Status -eq 'Running' }
         }
-        if (-not $running) { Fail "Службу запущено, але сторінка налаштувань $page не відповідає. Журнал шлюзу: $logs" }
+        # И если страница не ответила: служба, возможно, работает, а выбор человека уже сделан.
+        $problems = @()
+        if ($isNew) {
+            $problems = @(Set-FirstChoices)
+            $FailNote = ''
+        }
+        elseif ($Reports -ge 0 -or $UpdatesByButton) { Write-Host 'Оновлення і звіти лишаються, як були: шлюз тут уже налаштовано.' }
+        $undone = if ($problems.Count -gt 0) { "Не застосовано: $($problems -join '; '). Зробіть це на сторінці налаштувань, «Шлюз»." } else { '' }
+        if (-not $running) { Fail "Службу запущено, але сторінка налаштувань $page не відповідає. Журнал шлюзу: $logs $undone" }
+        if ($undone) { Fail "Шлюз працює ($page), але вибір при встановленні записано не весь. $undone" }
         if (Test-Path -LiteralPath $StartupEntry) { Write-StartupEntry }
 
         Step 'Готово'
