@@ -8,7 +8,9 @@
 //!
 //! Mechanism (deliberately reuses the whole live Z path, not a parallel one): a
 //! synthetic `Z_REPORT` inbox row is minted with a DETERMINISTIC idempotency key
-//! (`autoz-<fn>-<shift_hex>`, one per shift → crash-safe / re-tick idempotent)
+//! (`autoz-<fn>-<shift_hex>`, one per shift → crash-safe / re-tick idempotent;
+//! `#2`, `#3`, … appended only after an attempt that can no longer produce a Z,
+//! see `internal_attempts`)
 //! and driven through [`inline::run`], which routes Z-class ops to
 //! `run_z_dispatch`:
 //!   - ONLINE shift  → normal online Z dispatch (edges 8/10; failure → edges
@@ -36,15 +38,17 @@
 use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::db::models::enums::{Protocol, Severity, ShiftState};
+use crate::db::models::enums::{NodeMode, Protocol, Severity, ShiftState};
 use crate::db::repositories::audit_log;
-use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::db::repositories::ingress_inbox::NewInboxEntry;
 use crate::db::repositories::node_state;
 use crate::db::types::DbShiftId;
 use crate::runtime::ingress::seam::FiscalError;
 use crate::runtime::ingress::z_builder::{quiesce_shift_before_z, QuiescenceOutcome};
 use crate::services::time_budget::{self, Clock, EnforcementToggles, TimeBudgetGate};
 use crate::services::write_path::inline;
+use crate::services::write_path::inline_map::codes;
+use crate::services::write_path::internal_attempts::{self, Claim};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::services::write_path::types::hex_encode_lower;
 use crate::transports::dps::channel::DpsChannel;
@@ -106,18 +110,13 @@ async fn scheduled_trigger(
     )
 }
 
-/// The deterministic synthetic idempotency key / request_id anchor for the
-/// auto-Z of a given shift. One per shift → a crash mid-Z + re-tick resolves the
-/// SAME inbox row (idempotency, INV-7) instead of minting a second Z.
+/// The deterministic synthetic idempotency key of the FIRST attempt at the
+/// auto-Z of a given shift (its request id is `sha256` of it; later attempts
+/// append their ordinal, `internal_attempts`). One per shift → a crash mid-Z +
+/// re-tick resolves the SAME attempt (idempotency, INV-7) instead of minting a
+/// second Z.
 fn auto_z_idempotency_key(fiscal_number: &str, shift_id_hex: &str) -> String {
     format!("autoz-{fiscal_number}-{shift_id_hex}")
-}
-
-fn auto_z_request_id(idempotency_key: &str) -> [u8; 16] {
-    let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(idempotency_key.as_bytes()).into();
-    let mut r = [0u8; 16];
-    r.copy_from_slice(&h[..16]);
-    r
 }
 
 /// Whether a shift state is one the auto-Z can close (an OPENED-family shift that
@@ -270,21 +269,22 @@ pub async fn run_auto_z_if_over_limit(
 
     // (3) Mint (idempotently) the synthetic Z_REPORT inbox row for THIS shift and
     // drive it through the real write path. A deterministic key means a re-tick
-    // after a crash mid-Z resolves the SAME row (INV-7), never a second Z.
+    // after a crash mid-Z resolves the SAME attempt (INV-7), never a second Z; a new attempt
+    // is made only when the last one can no longer produce a Z (`internal_attempts`).
     // (`shift_hex` computed above at the quiescence gate.)
-    let idem = auto_z_idempotency_key(fiscal_number, &shift_hex);
-    let request_id = auto_z_request_id(&idem);
+    let first_key = auto_z_idempotency_key(fiscal_number, &shift_hex);
     // A Z carries no total; business_ts = the injected now (the close instant).
     let business_ts = clock.now_utc().to_rfc3339();
     let payload_json = "{}".to_string();
     let payload_sha256_canonical: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
     let entry = NewInboxEntry {
-        request_id,
+        // The key and the id are the attempt's (`internal_attempts::claim`).
+        request_id: [0; 16],
         fiscal_number: fiscal_number.to_string(),
         protocol: Protocol::Rest,
         operation_type: "Z_REPORT".to_string(),
-        idempotency_key: idem.clone(),
+        idempotency_key: first_key.clone(),
         payload_json,
         payload_sha256_canonical,
         correlation_id: Some(
@@ -302,11 +302,36 @@ pub async fn run_auto_z_if_over_limit(
         total_sum_kop: None,
     };
 
-    let row = match ingress_inbox::insert(pool, &entry).await? {
-        InboxInsertOutcome::Created(row) => {
-            if let Trigger::Schedule { at_minute } = trigger {
-                // Once per shift (a re-tick replays the row and is silent): the schedule,
-                // not the 24h limit, is what closes this shift. Best-effort.
+    let escalated = |code: &str| {
+        let code = code.to_string();
+        match trigger {
+            Trigger::ShiftLimit => AutoZOutcome::Escalated { code },
+            Trigger::Schedule { .. } => AutoZOutcome::ScheduledEscalated { code },
+        }
+    };
+    let purpose = internal_attempts::Purpose {
+        first_key,
+        entity_type: "shift",
+        entity_id: shift_hex.clone(),
+        exhausted_event: ATTEMPTS_EXHAUSTED_EVENT,
+    };
+    let (row, new) = match internal_attempts::claim(
+        pool,
+        purpose,
+        entry,
+        refused_by_the_mode(ns.mode),
+    )
+    .await?
+    {
+        Claim::New(row) => {
+            // The schedule, not the 24h limit, is what closes this shift: said once per shift.
+            // Best-effort.
+            if let (Trigger::Schedule { at_minute }, false) = (
+                trigger,
+                already_said(pool, &shift_hex, "AUTO_Z_SCHEDULED_DUE")
+                    .await
+                    .unwrap_or(false),
+            ) {
                 let payload = serde_json::json!({
                     "fiscal_number": fiscal_number,
                     "at": crate::db::repositories::scheduled_z::minute_text(at_minute),
@@ -324,10 +349,14 @@ pub async fn run_auto_z_if_over_limit(
                 )
                 .await;
             }
-            row
+            (row, true)
         }
-        InboxInsertOutcome::Replay(row) => row,
-        InboxInsertOutcome::Conflict { .. } => {
+        Claim::Stands(row) => (row, false),
+        // The register's mode would refuse the Z: no attempt is spent on it, the next tick asks
+        // again.
+        Claim::Refused(code) => return Ok(escalated(code)),
+        Claim::Exhausted => return Ok(escalated(ATTEMPTS_EXHAUSTED_EVENT)),
+        Claim::Conflict => {
             // A DIFFERENT payload already used this deterministic key — impossible
             // for our fixed synthetic payload, but never panic on a runtime path.
             tracing::error!(
@@ -385,6 +414,11 @@ pub async fn run_auto_z_if_over_limit(
             // transient; surface the code for the tick's audit. A subsequent tick
             // re-drives (retryable) or sees the terminal (RMR) and does not loop.
             let code = fiscal_error_code(&e);
+            // A refusal before the document (the session's BEGIN pending: no codes yet) leaves
+            // the row `NEW`: freed as a program's is, so that waiting costs no attempt.
+            if new {
+                inline::release_refused_request(pool, &row, &e).await;
+            }
             tracing::warn!(
                 fiscal_number,
                 shift = %shift_hex,
@@ -393,12 +427,38 @@ pub async fn run_auto_z_if_over_limit(
                 "auto_z: Z attempt did not succeed — handled via the existing Z \
                  failure route (retry / RMR), never silent"
             );
-            Ok(match trigger {
-                Trigger::ShiftLimit => AutoZOutcome::Escalated { code },
-                Trigger::Schedule { .. } => AutoZOutcome::ScheduledEscalated { code },
-            })
+            Ok(escalated(&code))
         }
     }
+}
+
+/// The automatic Z's attempts for a shift are used up (`internal_attempts::MAX_ATTEMPTS`): one
+/// CRITICAL audit row per shift, and the code of every later tick. A person closes the shift.
+pub(crate) const ATTEMPTS_EXHAUSTED_EVENT: &str = "AUTO_Z_ATTEMPTS_EXHAUSTED";
+
+/// The code of the refusal a new document meets in this mode (`stage_acquire`'s mode guard, which
+/// stays the one that decides), `None` where it is admitted.
+fn refused_by_the_mode(mode: NodeMode) -> Option<&'static str> {
+    match mode {
+        NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => None,
+        NodeMode::GoingOnline => Some(codes::NODE_GOING_ONLINE),
+        NodeMode::StopMode => Some(codes::NODE_STOP_MODE),
+        NodeMode::Blocked => Some(codes::NODE_BLOCKED),
+        NodeMode::CryptoDegraded => Some(codes::NODE_CRYPTO_DEGRADED),
+    }
+}
+
+/// Is `event` recorded for the shift already?
+async fn already_said(pool: &SqlitePool, shift_hex: &str, event: &str) -> sqlx::Result<bool> {
+    let said: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM audit_log \
+         WHERE entity_type = 'shift' AND entity_id = ? AND event_type = ? LIMIT 1",
+    )
+    .bind(shift_hex)
+    .bind(event)
+    .fetch_optional(pool)
+    .await?;
+    Ok(said.is_some())
 }
 
 /// The stable HTTP-facing code carried by a `FiscalError` (mirror of
@@ -519,8 +579,8 @@ mod tests {
         );
         // The request_id anchor (sha256 of the key) must therefore also differ.
         assert_ne!(
-            auto_z_request_id(&k1),
-            auto_z_request_id(&k2),
+            internal_attempts::request_id_of(&k1),
+            internal_attempts::request_id_of(&k2),
             "auto-Z request_id (sha256 of the key) must be per-shift"
         );
         // Same shift → same key: the crash-resume re-tick idempotency (INV-7)

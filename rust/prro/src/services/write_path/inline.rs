@@ -54,6 +54,7 @@ use crate::services::write_path::inline_map::{
     classify_send_outcome, code_of, codes, map_build_reject, map_dispatcher_refusal,
     map_offline_refusal, map_rejection, map_send_error, map_sign_error, SendDisposition,
 };
+use crate::services::write_path::internal_attempts::{self, Claim, LastAttempt};
 use crate::services::write_path::key_validity;
 use crate::services::write_path::kvt2_advance::{advance_to_ack, ConfirmError};
 use crate::services::write_path::stage_acquire;
@@ -2439,6 +2440,15 @@ fn retarget(fe: FiscalError, request_id: [u8; 16]) -> FiscalError {
 /// without a session BEGIN (`-5 "offline id in online mode"`, 2026-12-09
 /// rehearsal).  A BEGIN minted under the old key is never read as a later
 /// session's BEGIN (different key → different `request_id`).
+///
+/// The FIRST attempt's key.  Its request id is `sha256(key)[..16]`, stamped at
+/// mint: the crash-safe idempotency anchor shared by
+/// [`session_begin_state_tx`] (every probe) and `mint_offline_session_begin`'s
+/// inbox/doc insert — all keyed on the active OPEN session, so a crashed
+/// PREPARED/SIGNED BEGIN of the CURRENT session is found (no double mint) while
+/// a previous session's BEGIN is not.  A later attempt, made only when the last
+/// one can no longer produce a BEGIN, appends its ordinal
+/// (`internal_attempts`).
 fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> String {
     format!(
         "b10-begin-{fiscal_number}-{}",
@@ -2446,24 +2456,11 @@ fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> S
     )
 }
 
-/// B10 — the DETERMINISTIC synthetic `request_id` of an offline session's
-/// BEGIN (`sha256(begin_idempotency_key)[..16]`).  Stamped at mint; the
-/// crash-safe idempotency anchor shared by `ensure_offline_session_begin`'s
-/// existence probe, `enforce_offline_close_reserve`'s BEGIN-present probe and
-/// `mint_offline_session_begin`'s inbox/doc insert — all keyed on the active
-/// OPEN session, so a crashed PREPARED/SIGNED BEGIN of the CURRENT session is
-/// found (no double mint) while a previous session's BEGIN is not.
-fn begin_request_id(fiscal_number: &str, session_id: OfflineSessionId) -> [u8; 16] {
-    let idem = begin_idempotency_key(fiscal_number, session_id);
-    let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(idem.as_bytes()).into();
-    let mut r = [0u8; 16];
-    r.copy_from_slice(&h[..16]);
-    r
-}
-
-/// B10 — the state of the active offline session's BEGIN (`None` = it has none).
+/// B10 — the state of the active offline session's BEGIN (`None` = it has none):
+/// the attempt that stands or, with none, the last dead one's
+/// ([`internal_attempts::last_attempt_tx`]).
 ///
-/// Keyed on the per-session [`begin_request_id`].  Upgrade bridge, read-only: a
+/// Keyed on the per-session [`begin_idempotency_key`].  Upgrade bridge, read-only: a
 /// BEGIN minted before per-session ids carries the former per-register id
 /// `sha256("b10-begin-<fn>")[..16]`; it is THIS session's BEGIN only when its
 /// document is stamped with this session (`offline_session_id`, set at sign) —
@@ -2475,9 +2472,16 @@ pub(crate) async fn session_begin_state_tx(
     fiscal_number: &str,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DocState>> {
-    let current = begin_request_id(fiscal_number, session_id);
-    if let Some(state) = fiscal_documents::doc_state_by_request_id_tx(tx, &current).await? {
-        return Ok(Some(state));
+    let first_key = begin_idempotency_key(fiscal_number, session_id);
+    match internal_attempts::last_attempt_tx(tx, &first_key).await? {
+        LastAttempt::Stands { state, .. }
+        | LastAttempt::Free {
+            last_state: Some(state),
+            ..
+        } => return Ok(Some(state)),
+        LastAttempt::Free {
+            last_state: None, ..
+        } => {}
     }
     let legacy: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(format!("b10-begin-{fiscal_number}").as_bytes())
@@ -3046,8 +3050,8 @@ async fn ensure_offline_session_begin(
     }
 
     // Existence + state probe keyed on the BEGIN's DETERMINISTIC `request_id`
-    // for the ACTIVE OPEN SESSION (`begin_request_id(fn, session)`, the same id
-    // `mint_offline_session_begin` stamps; a previous session's BEGIN has another
+    // for the ACTIVE OPEN SESSION (the attempts of `begin_idempotency_key(fn, session)`,
+    // whose ids `mint_offline_session_begin` stamps; a previous session's BEGIN has another
     // id and is never taken for this session's).  This is the ONLY crash-safe
     // anchor that works for EVERY first-doc type (Finding B):
     //   - `shift_id` fails when the first offline doc is a SHIFT_OPEN (the shift
@@ -3067,8 +3071,8 @@ async fn ensure_offline_session_begin(
     // offline shift-lifecycle refusal was clean pre-mint).
     // `pool_has_code` is also `false` while the register's S7-2 fence is up (an in-flight
     // delivery reservation): the BEGIN's sign would be refused its code by that very fence
-    // (`stage_sign`) and the BEGIN would rest ABORTED — a slot its session can never refill
-    // (the BEGIN's identity is per session). Same pre-mint refusal, nothing minted (S3-F2).
+    // (`stage_sign`) and the BEGIN would rest ABORTED — one of the few attempts its session has
+    // (`internal_attempts::MAX_ATTEMPTS`). Same pre-mint refusal, nothing minted (S3-F2).
     // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
     // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
     // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
@@ -3146,8 +3150,8 @@ async fn ensure_offline_session_begin(
             | DocState::Ack,
         ) => Ok(()),
         // Terminal-FAILED (a prior BEGIN attempt aborted / was rejected /
-        // escalated): the slot is free (mirrors the migration-030 partial UNIQUE
-        // `ux_fd_active_offline_boundary` which excludes these) → mint a fresh one.
+        // escalated): a new attempt, unless the document may still be the real one
+        // (`internal_attempts::claim` judges it by the ledger and refuses).
         Some(
             DocState::Aborted
             | DocState::Rejected
@@ -3255,9 +3259,9 @@ fn begin_business_ts(
 /// The command is built DIRECTLY (bypassing ingress `build_canonical`, which
 /// rejects the gateway-internal boundary op-types by design).  Idempotent: the
 /// synthetic inbox `idempotency_key` is deterministic per offline session
-/// (`b10-begin-<fn>-<session hex>`, [`begin_idempotency_key`]), so a re-drive
-/// after crash resolves to the existing row rather than a second mint; the
-/// partial UNIQUE `ux_fd_active_offline_boundary` is the fail-closed backstop.
+/// (`b10-begin-<fn>-<session hex>`, [`begin_idempotency_key`]), so a BEGIN that
+/// stands is met rather than minted twice; a new attempt is made only when the
+/// last one can no longer produce a BEGIN ([`internal_attempts::claim`]).
 /// Runs on the caller's FN gate (sequential sub-drive; no re-lock).
 #[allow(clippy::too_many_arguments)]
 async fn mint_offline_session_begin(
@@ -3297,15 +3301,15 @@ async fn mint_offline_session_begin(
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
 
     // Deterministic synthetic inbox row (idempotent per offline session) — the
-    // SAME request_id the existence probe keys on (`begin_request_id`).
-    let idem = begin_idempotency_key(fiscal_number, session_id);
-    let synth_request_id: [u8; 16] = begin_request_id(fiscal_number, session_id);
+    // SAME attempts the existence probe reads (`session_begin_state_tx`).
+    let first_key = begin_idempotency_key(fiscal_number, session_id);
     let entry = ingress_inbox::NewInboxEntry {
-        request_id: synth_request_id,
+        // The key and the id are the attempt's (`internal_attempts::claim`).
+        request_id: [0; 16],
         fiscal_number: fiscal_number.to_string(),
         protocol: crate::db::models::enums::Protocol::Internal,
         operation_type: DocType::OfflineSessionBegin.as_str().to_string(),
-        idempotency_key: idem,
+        idempotency_key: first_key.clone(),
         payload_json: payload_json.clone(),
         payload_sha256_canonical,
         correlation_id: None,
@@ -3315,17 +3319,22 @@ async fn mint_offline_session_begin(
         total_sum_kop: None,
     };
 
-    let synth_row: InboxRow = match ingress_inbox::insert(pool, &entry)
+    let purpose = internal_attempts::Purpose {
+        first_key,
+        entity_type: "offline_session",
+        entity_id: hex_encode_lower(session_id.as_bytes()),
+        exhausted_event: "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED",
+    };
+    let synth_row: Box<InboxRow> = match internal_attempts::claim(pool, purpose, entry, None)
         .await
         .map_err(|_| internal_fail(codes::ACQUIRE_INTERNAL))?
     {
-        ingress_inbox::InboxInsertOutcome::Created(r) => r,
-        // Replay/Conflict → a prior tick already minted (or is minting) the
-        // BEGIN.  The existence-probe in `ensure_offline_session_begin` should
-        // have caught an issued/pending BEGIN; a Replay here means a crash
-        // between inbox-insert and the fiscal_documents INSERT.  Fail-closed
-        // RETRYABLE so the SELL retries after the redrive resolves the BEGIN.
-        _ => {
+        Claim::New(r) => r,
+        // The last attempt stands though it did not issue a BEGIN (it waits for a
+        // person: manual reconciliation without a ruling), or the attempts are used
+        // up.  Nothing re-drives a BEGIN by itself: fail-closed RETRYABLE, the next
+        // document of the session asks again.
+        Claim::Stands(_) | Claim::Refused(_) | Claim::Exhausted | Claim::Conflict => {
             return Err(FiscalError::OfflineRefused {
                 request_id: parent_request_id,
                 code: codes::OFFLINE_SESSION_BEGIN_PENDING,

@@ -265,6 +265,15 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "AUTO_Z_SCHEDULED_DUE" => "настав час Z-звіту за розкладом",
         "AUTO_Z_SCHEDULED_CLOSED" => "зміну закрито Z-звітом за розкладом",
         "AUTO_Z_SCHEDULED_ESCALATED" => "Z-звіт за розкладом не пройшов",
+        "AUTO_Z_ATTEMPTS_EXHAUSTED" => {
+            "автоматичний Z-звіт не вдався після кількох спроб — закрийте зміну вручну"
+        }
+        "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED" => {
+            "офлайн-сесію не вдалося почати після кількох спроб — офлайн-продажі неможливі"
+        }
+        "INTERNAL_REQUEST_LEFT_OPEN_CLOSED" => {
+            "закрито незавершений запит самого шлюзу (службу було перервано)"
+        }
         // Node / offline.
         "NODE_GOING_ONLINE" => "каса повертається онлайн",
         "NODE_STOP_MODE" => "касу зупинено (стоп)",

@@ -754,6 +754,12 @@ the same automatic Z as the 24 h rule (same document, signed as the shift's owne
 | `AUTO_Z_SCHEDULED_DUE` | Info | The schedule's time came for an open shift; the Z is being issued (once per shift). |
 | `AUTO_Z_SCHEDULED_CLOSED` | Info | The scheduled Z closed the shift. |
 | `AUTO_Z_SCHEDULED_ESCALATED` | Critical | The scheduled Z did not go through — handled by the Z failure routes (retry / manual reconciliation), as for the 24 h Z. |
+| `AUTO_Z_ATTEMPTS_EXHAUSTED` | Critical | Five attempts at the shift's automatic Z ended without one (refused by the tax service, or failed here); once per shift. The gateway makes no more by itself: close the shift by hand. |
+
+While the register is not serving (`GOING_ONLINE`, `STOP_MODE`, `BLOCKED`, `CRYPTO_DEGRADED`) the
+automatic Z waits and spends no attempt: the first tick after the register is back issues it. A new
+attempt is made only when the last one can no longer produce a Z (no document, or one refused,
+aborted, cancelled or ruled out); a Z that is held or waits for a person's ruling gets none.
 
 ### 6d.3 Cash in the drawer across shifts per register
 
@@ -882,6 +888,10 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
     (the Z itself always gets its code);
   - an empty pool before the session's first document: `OFFLINE_SESSION_BEGIN_PENDING` (the code's
     name does not say "no codes"; the admin page's console words it neither — known);
+  - the session's BEGIN could not be issued (its signature failed, the service died over it): the
+    same `OFFLINE_SESSION_BEGIN_PENDING`, and the next receipt makes a new attempt at the BEGIN. After
+    five failed ones the journal gets one `OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED` (Critical) and nothing
+    more is sold offline in this session;
   - an outage with no code: the register stays ONLINE, the request gets `DPS_UNREACHABLE`, the
     journal `AUTO_GO_OFFLINE_NOT_ENTERED` with `"why": "NO_OFFLINE_CODES"`.
 - What the regime does not change: a shift still closes at 24 h (the unconditional automatic Z
