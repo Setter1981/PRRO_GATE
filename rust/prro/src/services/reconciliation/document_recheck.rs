@@ -51,7 +51,8 @@ use crate::db::tx::with_immediate;
 pub const DOCUMENT_RECHECK_REQUESTED_EVENT: &str = "OPERATOR_DOCUMENT_RECHECK_REQUESTED";
 
 /// Said with "confirmed" of a receipt whose request had been closed and was reopened: its client had
-/// been told "rejected" ([`Rechecked::may_be_a_second_receipt`]). The page's banner and the command line print the same sentence.
+/// been told "rejected" ([`Rechecked::may_be_a_second_receipt`]). The page's banner and the command
+/// line print the same sentence.
 pub const SECOND_RECEIPT_WARNING: &str =
     "Якщо цей чек після відмови пробивали повторно, у ДПС два \
      чеки: за потреби оформіть повернення.";

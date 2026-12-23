@@ -1173,7 +1173,11 @@ async fn the_reaper_leaves_the_request_of_a_document_put_back_under_it() {
     let (moved, swept) = tokio::join!(moving, reaping);
     assert!(moved.expect("the move"));
     let swept = swept.expect("a sweep");
-    assert_eq!((swept.raced, swept.failed_terminalised), (1, 0), "{swept:?}");
+    assert_eq!(
+        (swept.raced, swept.failed_terminalised),
+        (1, 0),
+        "{swept:?}"
+    );
     assert_eq!(request_row(pool, "probed").await, was);
     assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
 
