@@ -18,7 +18,9 @@
 #   <output.exe>      where the stripped program goes; default <target folder>/out/<binary>.exe
 #
 # Environment (all optional):
-#   PRRO_TARGET_DIR   cargo's target folder; default $HOME/targets/cross-build/<vista32|win64>
+#   PRRO_TARGET_DIR   cargo's target folder; default
+#                     $HOME/targets/cross-build/<checkout>/<vista32|win64> — one per checkout
+#                     (common.sh says why); never point two checkouts at one folder
 #   PRRO_PROFILE      release (default: optimised) or debug
 #   PRRO_TOOLCHAIN    the Rust toolchain; default the channel of rust/rust-toolchain.toml
 #   PRRO_CARGO        cargo (a rustup proxy); default cargo on PATH, else $HOME/.cargo/bin/cargo
@@ -73,7 +75,7 @@ for tool in "$cc" "$cxx" "$ar" "$strip_tool" "$objdump"; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found (mingw-w64)"
 done
 
-target_dir="${PRRO_TARGET_DIR:-$HOME/targets/cross-build/$platform}"
+target_dir="${PRRO_TARGET_DIR:-$default_target_root/$platform}"
 out="${5:-$target_dir/out/$bin.exe}"
 mkdir -p "$target_dir" "$(dirname "$out")"
 target_dir="$(cd "$target_dir" && pwd)"

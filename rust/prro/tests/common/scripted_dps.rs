@@ -422,6 +422,9 @@ struct PeerInner {
     /// content (`data_sign`).  The code request is the case that matters: the register never
     /// learns its id, so only the content can tie it to our chain (live finding 2026-12-09).
     latest_check: Option<LatestCheck>,
+    /// Fuzzer lane "read answers" — every document the peer took, in order, as `lastChk` shows it
+    /// right after ([`PeerLedger::check_accepted_ago`]). Read by no other lane.
+    taken: Vec<LatestCheck>,
     /// The signed envelope of the last code request that reached the peer.  Whether the peer
     /// PROCESSED it is not visible from the stub (a lost reply and a refusal are both `Err`); the
     /// interpreter decides and reports it through `converge_to` / `advance_without_us`, which
@@ -494,6 +497,10 @@ struct PeerInner {
     /// [`PeerLedger::take_rule_refusals`]): what the harness compares with the refusals its model
     /// predicted.
     rule_refusals: Vec<String>,
+    /// How many accepting replies to come the service answers WITHOUT recording the document
+    /// (no tip move, no latest check, no fiscal id issued) — a planted fault, armed only by
+    /// [`PeerLedger::forget_next_acceptance`] (the stop-reason oracle's S2 pin). 0 by default.
+    forget_acceptances: usize,
 }
 
 /// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
@@ -567,6 +574,7 @@ impl PeerInner {
                     .unwrap_or_else(|| "PEER-UNNAMED-DOCUMENT".to_string()),
                 data_sign,
             });
+            self.taken.extend(self.latest_check.clone());
         }
     }
 }
@@ -624,6 +632,12 @@ impl PeerLedger {
             .rev()
             .filter(|(f, fn_id, _)| *f == file && fn_id == fiscal_number)
             .find_map(|(_, _, w)| w.upgrade())
+    }
+
+    /// A planted fault (the stop-reason oracle's S2 pin): the next accepting reply is answered
+    /// but the service records nothing of the document — "counted delivered, not held".
+    pub fn forget_next_acceptance(&self) {
+        self.inner.lock().unwrap().forget_acceptances += 1;
     }
 
     /// Fuzzer slice 3 — is an offline session open on the tax service's side?
@@ -1040,6 +1054,15 @@ impl PeerLedger {
         self.inner.lock().unwrap().latest_check.clone()
     }
 
+    /// Fuzzer lane "read answers" — the latest check as it was `k` accepted DOCUMENTS ago (0: the
+    /// newest document); `None` if the peer had taken no document of the register then. A request
+    /// for offline codes is not a document and is not counted.
+    pub fn check_accepted_ago(&self, k: usize) -> Option<LatestCheck> {
+        let g = self.inner.lock().unwrap();
+        let at = g.taken.len().checked_sub(k + 1)?;
+        g.taken.get(at).cloned()
+    }
+
     pub fn mismatches(&self) -> Vec<PeerMismatch> {
         self.inner.lock().unwrap().mismatches.clone()
     }
@@ -1248,6 +1271,11 @@ impl PeerLedger {
         }
         let mut g = self.inner.lock().unwrap();
         match reply {
+            // A planted fault for the stop-reason oracle's S2 pin (off unless armed): the service
+            // answers this success and records nothing of it.
+            Ok(_) if g.forget_acceptances > 0 => {
+                g.forget_acceptances -= 1;
+            }
             Ok(ack) => {
                 // Fuzzer slice 3 — the accepted BEGIN opens the tax service's offline session,
                 // the accepted END closes it.
@@ -1270,10 +1298,12 @@ impl PeerLedger {
                 // The accepted document is the tax service's latest check, under the id it
                 // answered with and with the signed bytes it received.
                 if let Some(data_sign) = g.in_flight_sign.clone() {
-                    g.latest_check = Some(LatestCheck {
+                    let check = LatestCheck {
                         id: ack.id.clone(),
                         data_sign,
-                    });
+                    };
+                    g.taken.push(check.clone());
+                    g.latest_check = Some(check);
                 }
                 // Accepting it, the tax service issued that id for the document.
                 let issue = WireIssue {
@@ -1297,6 +1327,15 @@ impl PeerLedger {
             // A parsed business reject: the peer looked at it and refused — its
             // tip does not move, and the chains still agree.
             Err(DpsError::Server { .. }) => {}
+            // A DEFINITE refusal by the peer's own verdict (an `Authorization` reject — the
+            // document-level `-1`; `is_named_peer_verdict`) of an ONLINE-shaped document: the
+            // peer refused it and holds nothing of it, and production does not count it issued
+            // (a pre-SENT reject: `Sending → Rejected`, the seed not advanced — D2), so the two
+            // sides still agree, exactly as for the `Server` reject above. Phase A's catch-all
+            // below was written for the held class (transport, decode, indeterminate) and caught
+            // this one by omission. An OFFLINE document refused in the drain stays a divergence:
+            // the register counted it issued at its offline acknowledgement and chained on it.
+            Err(e) if is_named_peer_verdict(e) && !g.in_flight_offline => {}
             // Anything else (transport, decode, indeterminate) is a HELD outcome:
             // whether the peer took it is exactly what we cannot know.  Phase A
             // does not guess — it stops asserting.

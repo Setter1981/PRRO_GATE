@@ -44,7 +44,8 @@
 //! the driver for a page as long as the job; a driver that keeps its own page length gets the
 //! job on as many pages as it takes — never a line cut through, none lost or printed twice — and
 //! the answer says how many (`pages`). No dialog is ever shown, the system's default printer is
-//! never used or changed, and a printer whose port would ask for a file name is refused.
+//! never changed (and used only by an entry that says `@default`, below), and a printer whose port
+//! would ask for a file name is refused.
 //!
 //! Differences from the methods that send printer commands: text is not limited to a code page
 //! (control characters and characters beyond U+FFFF are still refused, `char_not_in_code_page`);
@@ -54,6 +55,23 @@
 //! driver said of its page and the font Windows gave ([`DriverPage`]). A QR code that turns out
 //! too big for the driver's page at print time (the page was narrower than at acceptance) fails
 //! the job with `bad_item`.
+//!
+//! ## `@default`: the default printer of the account
+//!
+//! A `windows_raw` or `windows_driver` entry of the settings may say `printer = "@default"`
+//! instead of a Windows printer's name: the default printer of the Windows account the program
+//! runs under, asked of Windows afresh for every job and every look (on a terminal server a
+//! redirected printer's name changes with every logon). The caller names the entry as usual. The
+//! answers about such a printer — [`JobAnswer`], [`PrinterStatus`] — name the Windows printer in
+//! `system_printer`. No default printer at that moment: the job is `failed` / `device_connect`,
+//! the state is `unreachable`, and there is no `system_printer`.
+//!
+//! **A caller built before `system_printer` cannot read the answers of an `@default` printer**
+//! (nor a [`PrinterList`] with one in it): the types of this crate refuse unknown fields, and
+//! `schema_version` stays 1. The answers of every other printer are byte for byte what they were.
+//! So the print service and its callers on one machine must come from one kit.
+//!
+//! ## A printer described in the request
 //!
 //! A printer may also be described right in the request ([`PrinterRef::Inline`]) — only when the
 //! service's settings allow it (`allow_inline_printer = true`, off by default); otherwise such a
@@ -200,7 +218,7 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
-//! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
+//! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
 //!
@@ -531,6 +549,12 @@ pub struct JobAnswer {
     /// took (1 when the driver gave a page as long as the job).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<u32>,
+    /// Only for a printer whose settings say `printer = "@default"`: the Windows printer this job
+    /// went to (or was refused by) — what `@default` was when the job was sent. Absent for every
+    /// other printer, and when there was no default printer. See the crate docs: a caller built
+    /// before this field cannot read an answer that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_printer: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -595,6 +619,12 @@ pub struct PrinterStatus {
     /// the grid and font the service draws on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<DriverPage>,
+    /// Only for a printer whose settings say `printer = "@default"`: the Windows printer that was
+    /// the default one at the last look or job Windows answered; absent for every other printer,
+    /// before the first look or job, and when there was no default printer. See the crate docs: a
+    /// caller built before this field cannot read an answer that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_printer: Option<String>,
 }
 
 /// What a `windows_driver` printer's driver said of its page at the last look or job, and the

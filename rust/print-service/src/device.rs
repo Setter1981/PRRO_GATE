@@ -30,6 +30,9 @@ pub struct DeviceError {
     /// [`reason::DEVICE_CONNECT`], [`reason::DEVICE_WRITE`] or [`reason::DEVICE_TIMEOUT`].
     pub code: &'static str,
     pub text: String,
+    /// For a printer that is `@default` in the settings: the Windows printer it was when this
+    /// failed, if Windows had said so.
+    pub system_printer: Option<String>,
 }
 
 impl DeviceError {
@@ -37,6 +40,15 @@ impl DeviceError {
         DeviceError {
             code,
             text: text.into(),
+            system_printer: None,
+        }
+    }
+
+    /// This failure, of the Windows printer `@default` was.
+    pub fn of(self, system_printer: Option<String>) -> DeviceError {
+        DeviceError {
+            system_printer,
+            ..self
         }
     }
 }
@@ -48,33 +60,47 @@ impl std::fmt::Display for DeviceError {
 }
 
 /// What a device did with a job's bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handover {
     /// The device took them (a network printer: every byte written; a folder: the file is there).
     Taken,
-    /// A print queue of the system took the whole job; the number is the queue's own job number,
-    /// for [`Device::follow`].
-    Queued(u32),
-    /// A print queue of the system took the whole drawn document (`windows_driver`): the
-    /// queue's job number, for [`Device::follow`], and the pages the drawing took.
-    Drawn { queue_job: u32, pages: u32 },
+    /// A print queue of the system took the whole job, for [`Device::follow`].
+    Queued(QueueJob),
+    /// A print queue of the system took the whole drawn document (`windows_driver`), for
+    /// [`Device::follow`]; and the pages the drawing took.
+    Drawn { job: QueueJob, pages: u32 },
+}
+
+/// A job in a print queue of the system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueJob {
+    /// The queue's own job number.
+    pub number: u32,
+    /// For a printer that is `@default` in the settings: the Windows printer this job went to.
+    /// The job is followed there, whatever the default printer is by then.
+    pub system_printer: Option<String>,
 }
 
 impl Handover {
-    /// The queue's job number to follow in `wait` mode, if the job went into a print queue.
-    pub fn queue_job(self) -> Option<u32> {
+    /// The job to follow in `wait` mode, if it went into a print queue.
+    pub fn queue_job(&self) -> Option<&QueueJob> {
         match self {
             Handover::Taken => None,
-            Handover::Queued(job) | Handover::Drawn { queue_job: job, .. } => Some(job),
+            Handover::Queued(job) | Handover::Drawn { job, .. } => Some(job),
         }
     }
 
     /// The pages a drawn job took.
-    pub fn pages(self) -> Option<u32> {
+    pub fn pages(&self) -> Option<u32> {
         match self {
-            Handover::Drawn { pages, .. } => Some(pages),
+            Handover::Drawn { pages, .. } => Some(*pages),
             Handover::Taken | Handover::Queued(_) => None,
         }
+    }
+
+    /// The Windows printer a job of an `@default` printer went to.
+    pub fn system_printer(&self) -> Option<&str> {
+        self.queue_job()?.system_printer.as_deref()
     }
 }
 
@@ -97,12 +123,12 @@ pub trait Device: Send + Sync + 'static {
     /// `wait` and say what the caller is answered — `printed` or `accepted_not_finished`, with
     /// the reason text. Only a device that answers [`Handover::Queued`] is asked; the others keep
     /// this default.
-    fn follow(
-        &self,
-        queue_job: u32,
+    fn follow<'a>(
+        &'a self,
+        job: &'a QueueJob,
         wait: Duration,
-    ) -> DeviceFuture<'_, (Outcome, Option<String>)> {
-        let _ = (queue_job, wait);
+    ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
+        let _ = (job, wait);
         Box::pin(async { (Outcome::Printed, None) })
     }
 
@@ -132,6 +158,13 @@ pub trait Device: Send + Sync + 'static {
     /// What the driver said of its page at the last look or job (`windows_driver`); `None` for
     /// every other device.
     fn page(&self) -> Option<DriverPage> {
+        None
+    }
+
+    /// For a printer that is `@default` in the settings: the Windows printer it was at the last
+    /// look or job Windows answered (`None`: there was no default printer, or nothing was asked
+    /// yet). `None` for every other printer.
+    fn system_printer(&self) -> Option<String> {
         None
     }
 }
