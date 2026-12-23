@@ -322,7 +322,8 @@ async fn a_begin_whose_process_died_before_the_document() {
 }
 
 /// 4c by the start: the process dies over the BEGIN's document, not yet signed, and it starts
-/// again. What the start makes of the BEGIN, and the next sale.
+/// again. The start issues the BEGIN (its request row left `PROCESSING` for the inbox reaper), and
+/// the next sale is sold.
 #[tokio::test]
 async fn a_begin_whose_process_died_over_the_document() {
     let mut g = offline_with_nothing_sold().await;
@@ -336,7 +337,7 @@ async fn a_begin_whose_process_died_over_the_document() {
     let next = drive(&g, CASHIER_A, "SELL", "sell-next", CASH_SALE).await;
     assert_eq!(
         after,
-        vec![row("DONE", Some("OFFLINE_LOCAL_ACK"))],
+        vec![row("PROCESSING", Some("OFFLINE_LOCAL_ACK"))],
         "{next:?}"
     );
     assert_eq!(next.status, 200);
