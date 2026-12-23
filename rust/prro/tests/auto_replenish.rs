@@ -1044,6 +1044,43 @@ mod pass {
     }
 
     #[tokio::test]
+    async fn the_services_own_loop_asks_about_a_register_that_is_offline() {
+        // The same loop's other errand, over the whole service: a register offline without a
+        // term comes back by itself once the tax service answers.
+        let (_dir, app) = boot_app().await;
+        seed_register(&app, 0, 0).await;
+        prro::admin::go_offline(app.db(), FN, "drill")
+            .await
+            .expect("offline");
+        let dps = scripted();
+        dps.push_status(Ok(prro::transports::dps::dto::StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "Cashier".into(),
+        }));
+        let registry = registry_over(&app, dps.clone()).await;
+        let pool = app.db().clone();
+        // Run until the register has left OFFLINE - or for twenty seconds at most.
+        let came_back = async move {
+            for _ in 0..400 {
+                let node = node_state::get(&pool, FN).await.unwrap().unwrap();
+                if node.mode != NodeMode::Offline {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+
+        prro::runtime::supervisor::run_with_registry(app.clone(), Arc::new(registry), came_back)
+            .await
+            .expect("the service runs and stops");
+
+        assert_eq!(dps.status_calls(), 1, "asked once: the answer brought it back");
+        let node = node_state::get(app.db(), FN).await.unwrap().unwrap();
+        assert_ne!(node.mode, NodeMode::Offline);
+    }
+
+    #[tokio::test]
     async fn a_pass_during_shutdown_asks_for_nothing() {
         let (_dir, app) = boot_app().await;
         seed_register(&app, 0, 0).await;

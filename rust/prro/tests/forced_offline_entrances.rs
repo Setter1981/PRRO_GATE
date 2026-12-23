@@ -101,6 +101,63 @@ async fn the_page_asks_for_the_term_and_says_until_when() {
     service.stop().await;
 }
 
+/// The page says who ordered the offline, whichever entrance it came by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_says_who_ordered_the_offline() {
+    let stand = stand(false).await;
+    seed_codes(&stand.pool).await;
+    let service = Service::start(&stand, false).await;
+    let router = service.admin_router();
+    let signed = sign_in(&router).await;
+    let r = press(&router, &signed, &[("for", "2h"), ("confirm", "1")]).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", r.body);
+    for (by, words) in [
+        ("admin_ui", "Команду дано: на цій сторінці."),
+        ("collector", "Команду дано: розробник (збирач звітів)."),
+        ("cli", "Команду дано: командою prro admin."),
+    ] {
+        if by != "admin_ui" {
+            sqlx::query(
+                "UPDATE gateway_meta SET value = json_set(value, '$.by', ?) WHERE key = ?",
+            )
+            .bind(by)
+            .bind(offline_hold::key(FN))
+            .execute(&stand.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(term(&stand.pool).await, (by.to_string(), 7_200));
+        let path = format!("/kasa/{FN}/obsluhovuvannia");
+        let page = send(&router, get(&path, Some(&signed.0))).await.body;
+        let shown = visible_text(&page);
+        assert!(shown.contains(words), "{by}: {shown}");
+    }
+    service.stop().await;
+}
+
+/// A go-offline that asks for no term holds nothing, and says nothing of a hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_without_a_term_says_nothing_of_a_hold() {
+    let stand = stand(true).await;
+    seed_codes(&stand.pool).await;
+    let service = Service::start(&stand, true).await;
+    let ask = ActionRequest::GoOffline {
+        fiscal_number: FN.into(),
+        reason: "drill".into(),
+        for_s: 0,
+    };
+    let report = run_command(&stand.config_path, ask, None).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(report.stdout.len(), 1, "{report:?}");
+    assert!(
+        report.stdout[0].starts_with("ADMIN_GO_OFFLINE OK "),
+        "{report:?}"
+    );
+    assert_eq!(mode(&stand.pool).await, "OFFLINE");
+    assert_eq!(hold(&stand.pool).await, None);
+    service.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_command_line_holds_for_its_term() {
     let stand = stand(true).await;
