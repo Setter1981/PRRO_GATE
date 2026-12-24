@@ -955,6 +955,34 @@ fn the_service_commands_say_in_one_line_that_they_are_for_windows() {
             "{args:?}"
         );
     }
+    // The same of `answer`, once its arguments are what `answer` itself takes.
+    let (state, calls) = (path("answer state.json"), path("calls"));
+    let answer_args = [
+        "--gateway",
+        "http://127.0.0.1:1",
+        "--state",
+        &state,
+        "--journal-dir",
+        &calls,
+        "--fn-map",
+        "4000000001=4000000001",
+    ];
+    for action in ["install", "run"] {
+        let service = ["service", action, "--answer", "--name", "A", "--"];
+        let output = run(&[&service[..], &answer_args[..]].concat());
+        assert_eq!(output.status.code(), Some(2), "{action}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Windows services exist only on Windows; use `prro-webcheck-mirror answer` here\n",
+            "{action}"
+        );
+    }
+    let refused = [&answer_args[..], &["--listen", "192.168.0.7:18090"]].concat();
+    let as_answer = run(&[&["answer"][..], &refused[..]].concat());
+    let install = ["service", "install", "--answer", "--name", "A", "--"];
+    let as_service = run(&[&install[..], &refused[..]].concat());
+    assert_eq!(as_service.status.code(), Some(2));
+    assert_eq!(as_service.stderr, as_answer.stderr);
     // Nothing was made: no state, no journal, no heartbeat, no log.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

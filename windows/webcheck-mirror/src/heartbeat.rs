@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA_VERSION: u32 = 1;
 /// The component's name: in the file, and in the file's name.
 pub const COMPONENT: &str = "webcheck-mirror";
+/// The name of the program's other work, `answer` (`answer_service`): a component of its own,
+/// with counters of its own.
+pub const ANSWER_COMPONENT: &str = "webcheck-answer";
 /// How many errors the file keeps (the newest).
 pub const ERRORS_KEPT: usize = 20;
 /// An error's text is cut to this many characters.
@@ -374,6 +377,7 @@ struct Inner {
 }
 
 struct Shared {
+    component: &'static str,
     path: PathBuf,
     temporary: PathBuf,
     pid: u32,
@@ -427,13 +431,23 @@ impl Heartbeat {
 
     /// As [`Self::new`], carrying `detail` of a discrepancy.
     pub fn with_detail(dir: &Path, detail: Detail) -> std::io::Result<Self> {
+        Self::of_component(COMPONENT, dir, detail)
+    }
+
+    /// As [`Self::with_detail`], of another component.
+    pub fn of_component(
+        component: &'static str,
+        dir: &Path,
+        detail: Detail,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let name = format!("{COMPONENT}.heartbeat.json");
+        let name = format!("{component}.heartbeat.json");
         let pid = std::process::id();
         let mut counters = BTreeMap::new();
         counters.insert(counter::STOPPED.to_owned(), 0);
         Ok(Self {
             shared: Arc::new(Shared {
+                component,
                 path: dir.join(&name),
                 // Never matches `*.heartbeat.json`: a reader cannot mistake it for the file.
                 temporary: dir.join(format!("{name}.{pid}.tmp")),
@@ -494,7 +508,7 @@ impl Heartbeat {
         self.shared.counters_file.get()?;
         let document = CountersDocument {
             schema_version: SCHEMA_VERSION,
-            component: COMPONENT.to_owned(),
+            component: self.shared.component.to_owned(),
             updated_at: rfc3339_utc(SystemTime::now()),
             counters: inner.counters.clone(),
         };
@@ -636,7 +650,7 @@ impl Heartbeat {
     fn render(&self, inner: &Inner) -> Vec<u8> {
         let document = Document {
             schema_version: SCHEMA_VERSION,
-            component: COMPONENT,
+            component: self.shared.component,
             version: crate::build_info::VERSION,
             pid: self.shared.pid,
             started_at: &self.shared.started_at,

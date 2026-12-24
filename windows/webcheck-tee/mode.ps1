@@ -18,6 +18,9 @@
   SWITCH WITH THE SHIFT CLOSED: WebCheck and the gateway are two different registers, and neither
   knows of a shift opened in the other.
 
+  -Mode tee is refused on a PC installed with install.ps1 -WithoutWebCheck: nothing is behind our
+  class there. uninstall.ps1 undoes that one.
+
   Run as Administrator. status.ps1 shows the mode.
 
 .PARAMETER Mode
@@ -67,12 +70,18 @@ if ($Mode -eq 'answer') {
     throw '-Url goes with -Mode answer only. Nothing changed.'
 }
 
-$identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if (-not $DryRun -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run this script as Administrator.'
+#region Machine
+# All of this script that reads or changes the PC itself; tests/scripts-tests.ps1 puts a stand-in in
+# the place of this block and drives the rest as it is.
+function Test-Administrator {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
-
+function Open-Hklm($view) {
+    # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
+    if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
+    [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+}
 # View: the name of a [Microsoft.Win32.RegistryView] (the type itself is .NET 4).
 $views = @(
     @{ Name = '64-bit'; View = 'Registry64' },
@@ -82,21 +91,22 @@ $views = @(
 if ($Clr2 -or -not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
 }
+#endregion
 
-function Open-Hklm($view) {
-    # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
-    if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
-    [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+if (-not $DryRun -and -not (Test-Administrator)) {
+    throw 'Run this script as Administrator.'
 }
 
 # The views the tee is installed in: those that hold its settings.
 $installed = @()
+$nothingBehind = $false
 foreach ($v in $views) {
     $hklm = Open-Hklm $v.View
     try {
         $settings = $hklm.OpenSubKey($SettingKey)
         if ($null -ne $settings) {
             $installed += $v
+            if ([string]$settings.GetValue('AddInNothingBehind') -eq '1') { $nothingBehind = $true }
             $settings.Close()
         }
     } finally {
@@ -105,6 +115,9 @@ foreach ($v in $views) {
 }
 if ($installed.Count -eq 0) {
     throw "The tee is not installed on this PC (no HKLM\$SettingKey). Run install.ps1 first; nothing changed."
+}
+if ($Mode -eq 'tee' -and $nothingBehind) {
+    throw 'There is no WebCheck behind our class on this PC (install.ps1 -WithoutWebCheck): nothing could answer 1C in the tee mode. To take our class away: uninstall.ps1. Nothing changed.'
 }
 
 foreach ($v in $installed) {

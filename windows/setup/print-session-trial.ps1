@@ -105,6 +105,10 @@ if (Test-Path -LiteralPath $work) { Write-Host "The folder $work is already ther
 
 Write-Host "Print service in a session, trial: $Exe, session $session, port $port, folder $work"
 New-Item -ItemType Directory -Path $work | Out-Null
+# The program does not create a "file" printer's folder (a missing one is "device_connect", as a
+# printer that cannot be reached), so the trial makes it. The twin trial of the Windows service
+# failed at its test page for exactly this (2026-12-23).
+New-Item -ItemType Directory -Path $out | Out-Null
 $codePage = if ($Method -eq 'windows_raw') { 'code_page = "cp1251"' } else { '' }
 $text = @(
     'listen = "127.0.0.1:9120"'
@@ -188,7 +192,10 @@ try {
     Check 'nothing answers any more' (-not $answers)
 }
 catch {
-    Check 'the trial went to its end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    # The program's own words, when the failure is an answer of its (a refused job says why).
+    $said = ''
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $said = " | the program: $($_.ErrorDetails.Message)" }
+    Check 'the trial went to its end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))$said"
 }
 finally {
     foreach ($started in @($program, $second)) {
