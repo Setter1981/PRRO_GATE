@@ -247,8 +247,10 @@ async fn client_cmd(cmd: ClientCmd) -> anyhow::Result<()> {
         }
         ClientCmd::List { config } => {
             let (cfg, pool) = open(&config).await?;
-            let today =
-                prro_collector::util::local_day(chrono::Utc::now(), store::tz_of(&cfg.alerts.time_zone));
+            let today = prro_collector::util::local_day(
+                chrono::Utc::now(),
+                store::tz_of(&cfg.alerts.time_zone),
+            );
             for c in admission::clients(&pool).await? {
                 let state = match c.state(&today) {
                     admission::ClientState::Open => "open",

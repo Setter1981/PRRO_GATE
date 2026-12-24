@@ -91,11 +91,12 @@ pub async fn authenticate(
         }
         None => {
             // Waiting or refused: the secret was bound when its card was made.
-            let bound: Option<String> =
-                sqlx::query_scalar("SELECT secret_sha256 FROM admission_cards WHERE install_id = ?")
-                    .bind(install_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
+            let bound: Option<String> = sqlx::query_scalar(
+                "SELECT secret_sha256 FROM admission_cards WHERE install_id = ?",
+            )
+            .bind(install_id)
+            .fetch_optional(&mut *conn)
+            .await?;
             if bound.is_some_and(|b| !ct_eq(b.as_bytes(), presented.as_bytes())) {
                 return Ok(None);
             }

@@ -73,11 +73,12 @@ replaces what the caller wrote there: the caller chooses its own address.
 For a Cloudflare tunnel put this at the top level of the settings (before the first `[section]`):
 
 ```toml
+trust_proxy_headers = true
 client_ip_header = "CF-Connecting-IP"
 ```
 
 Cloudflare sets this header on every request and replaces the caller's own. With the key set, ONLY
-that header is read, and only from a loopback or trusted peer. A request without it has an
+that header is read, and only from a loopback peer. A request without it has an
 unknown address: the collector does not fall back to the other two headers, and only the limits
 of all callers together hold it. Without the key everything is as before.
 
@@ -86,7 +87,7 @@ leaves one waiting card, §8, dropped after 30 days):
 
 ```sh
 curl -sS https://telemetry.example.org/v1/pulse \
-  -H 'Authorization: Bearer address-check' -H 'X-Prro-Admission: 1' -H 'X-Real-IP: 203.0.113.7' \
+  -H 'Authorization: Bearer address-check-of-the-tunnel' -H 'X-Prro-Admission: 1' -H 'X-Real-IP: 203.0.113.7' \
   --json '{"schema_version":1,"install_id":"address-check","seq":1,"sent_at":"2026-01-01T00:00:00Z","version":"0","uptime_s":0,"registers_total":0,"registers_stopped":0,"consent_level":1}'
 sudo -u prro-collector prro-collector installation list --config /etc/prro-collector/collector.toml
 ```

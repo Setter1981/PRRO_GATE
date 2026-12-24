@@ -360,10 +360,7 @@ async fn the_gateway_page_says_that_the_installation_waits_or_is_refused_with_it
     assert!(marks.iter().all(|m| !page.contains(m)), "admitted: nothing");
 
     for (standing, words) in [
-        (
-            Standing::Waiting,
-            "Очікує підтвердження службою підтримки",
-        ),
+        (Standing::Waiting, "Очікує підтвердження службою підтримки"),
         (
             Standing::Refused,
             "Служба підтримки відмовила цьому встановленню",

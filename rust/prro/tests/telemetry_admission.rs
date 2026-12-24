@@ -150,10 +150,7 @@ impl Gw {
 
     /// The gateway started (again) with these settings.
     fn runner(&self, url: &str, extra: &str) -> Runner {
-        Runner::new(
-            self.main.clone(),
-            Self::handle(self.dir.path(), url, extra),
-        )
+        Runner::new(self.main.clone(), Self::handle(self.dir.path(), url, extra))
     }
 
     fn queued(&self) -> Vec<u64> {
@@ -391,7 +388,13 @@ async fn a_card_the_collector_does_not_take_costs_no_report() {
     let g = Gw::new(&s.url, "").await;
     let mut r = g.runner(&s.url, "");
     // The pulse of 300 s is answered `waiting` and does not shorten the backoff.
-    for (secs, tried) in [(0, true), (60, true), (180, true), (300, false), (420, true)] {
+    for (secs, tried) in [
+        (0, true),
+        (60, true),
+        (180, true),
+        (300, false),
+        (420, true),
+    ] {
         let did = tick(&mut r, secs).await;
         assert!(did.send_failed == tried && did.set_aside == 0, "{secs}");
     }

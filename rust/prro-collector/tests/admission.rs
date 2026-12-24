@@ -170,7 +170,9 @@ async fn admit(h: &H, prefix: &str) -> Result<String, NotDone> {
 }
 
 async fn refuse(h: &H, prefix: &str) -> Result<String, NotDone> {
-    admission::refuse(&h.st.pool, prefix, h.now()).await.unwrap()
+    admission::refuse(&h.st.pool, prefix, h.now())
+        .await
+        .unwrap()
 }
 
 fn id(n: u32) -> String {
@@ -389,7 +391,16 @@ async fn a_refused_installation_stays_refused_and_only_a_key_lets_it_in() {
     )
     .await;
     assert_eq!(dead.status, StatusCode::UNAUTHORIZED);
-    ordinary(&show_as(&h, &report_of(ID, 3, TAX), Says::Ordinary, SECRET, Some(&h.key)).await);
+    ordinary(
+        &show_as(
+            &h,
+            &report_of(ID, 3, TAX),
+            Says::Ordinary,
+            SECRET,
+            Some(&h.key),
+        )
+        .await,
+    );
     let row: (String, String) =
         sqlx::query_as("SELECT admitted_by, first_seen_at FROM installations")
             .fetch_one(&h.st.pool)
@@ -737,12 +748,8 @@ async fn the_page_shows_and_does_what_the_commands_do() {
         let h = &h;
         let cookie = cookie.clone();
         async move {
-            h.post_form(
-                &format!("/admission/installation/{who}"),
-                &f,
-                Some(&cookie),
-            )
-            .await
+            h.post_form(&format!("/admission/installation/{who}"), &f, Some(&cookie))
+                .await
         }
     };
     let r = act(id(1), "csrf=forged&action=admit".into()).await;
@@ -761,10 +768,7 @@ async fn the_page_shows_and_does_what_the_commands_do() {
     // The PC's own page says how it was admitted.
     for (who, words) in [(id(1), "вручну"), (ID.to_string(), "за списком клієнтів")]
     {
-        let page = h
-            .get(&format!("/install/{who}"), Some(&cookie))
-            .await
-            .body;
+        let page = h.get(&format!("/install/{who}"), Some(&cookie)).await.body;
         assert!(page.contains(&format!("<td>{words}</td>")), "{who}");
     }
 }
