@@ -23,6 +23,7 @@ use crate::op::{
     DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
     ReturnShape, RoundedReceipt, WireResponse, WrongRounding, DPS_RECOVERY_TIP,
 };
+use crate::rounded_request::MIXED_PAYMENT;
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
 
 /// U1 D3 — model-local FORK of the offline-origin "issued" set.  Deliberately a
@@ -568,16 +569,25 @@ pub fn paid_return_money(shape: ReturnShape) -> Result<ReceiptMoney, &'static st
 /// under this error code, before anything is minted; `cash_on_hand` is the drawer it would read.
 ///
 /// The order of the refusals is the gateway's (`convert.rs`): the command, the size, a cash leg, a
-/// leg that is not cash, a sum to pay above zero, whole tens; then the payments; then — a return —
-/// the drawer.
+/// leg that is not cash (until [`MIXED_PAYMENT`]), a sum to pay above zero, whole tens; then the
+/// payments; then — a return — the drawer. With [`MIXED_PAYMENT`] the last two are asked of what
+/// the largest cash leg is left to pay, not of the whole receipt.
 pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMoney, &'static str> {
     let owed = r.goods_kop + r.rounding_kop;
     // What is handed over: (cash, card).
     let (cash, card) = match r.wrong {
         Some(WrongRounding::WithoutCash) => (0, owed),
         Some(WrongRounding::WithNonCash) => (owed - 10, 10),
-        Some(WrongRounding::TotalNotPositive) => (10, 0),
-        _ => (owed + r.over_kop, 0),
+        Some(WrongRounding::TotalNotPositive) => (10, r.card_kop),
+        _ => (owed + r.over_kop - r.card_kop, r.card_kop),
+    };
+    // The largest cash leg carries the rounding; what it is left to pay before it is the goods less
+    // every other leg.
+    let largest = r.split_kop.max(cash - r.split_kop);
+    let base = if MIXED_PAYMENT {
+        r.goods_kop - card - (cash - largest)
+    } else {
+        r.goods_kop
     };
     if r.rounding_kop != 0 {
         if r.wrong == Some(WrongRounding::NotSupported) {
@@ -589,36 +599,40 @@ pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMon
         if cash == 0 {
             return Err("CASH_ROUNDING_WITHOUT_CASH");
         }
-        if card != 0 {
+        if card != 0 && !MIXED_PAYMENT {
             return Err("CASH_ROUNDING_WITH_NON_CASH");
         }
-        if owed <= 0 {
+        if base <= 0 || base + r.rounding_kop <= 0 {
             return Err("CASH_ROUNDING_TOTAL_NOT_POSITIVE");
         }
-        if owed % 10 != 0 {
+        if (base + r.rounding_kop) % 10 != 0 {
             return Err("CASH_ROUNDING_NOT_TEN_KOPECKS");
         }
     }
-    assert_eq!(card, 0, "a valid receipt of this family is paid in cash: {r:?}");
-    if r.is_return && cash != owed {
+    assert_eq!(r.wrong, None, "a wrong request of this family is refused: {r:?}");
+    if r.is_return && cash + card != owed {
         return Err("RETURN_PAYMENTS_MISMATCH");
     }
-    if r.is_return && cash_on_hand < owed {
+    // What the receipt settles in cash, net of change.
+    let settled = owed - card;
+    if r.is_return && cash_on_hand < settled {
         return Err("CASH_INSUFFICIENT");
     }
     // Change is given from the largest cash leg, and only up to it.
-    let largest = r.split_kop.max(cash - r.split_kop);
-    if cash - owed > largest {
+    if cash - settled > largest {
         return Err("CHANGE_EXCEEDS_CASH");
     }
-    let (cash, inn, out) = if r.is_return {
-        (-owed, 0, owed)
-    } else {
-        (owed, owed, 0)
+    let form = |class: &str, name: &str, kop: i64| {
+        let (inn, out) = if r.is_return { (0, kop) } else { (kop, 0) };
+        (class.to_string(), name.to_string(), inn, out)
     };
+    let mut forms = vec![form("0", CASH_FORM_NAME, settled)];
+    if card != 0 {
+        forms.push(form("1", CARD_FORM_NAME, card));
+    }
     Ok(ReceiptMoney {
-        cash,
-        forms: vec![("0".to_string(), CASH_FORM_NAME.to_string(), inn, out)],
+        cash: if r.is_return { -settled } else { settled },
+        forms,
         rounding: r.rounding_kop,
     })
 }

@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use super::{Ans, Case, Kind, Op};
-use crate::cash_line::{Answered, Asked, Memory};
+use crate::cash_line::{Asked, Memory};
 use crate::gateway::Answer;
-use crate::rounded_request::{self as request, Bits, RoundedReceipt};
+use crate::rounded_request::{self as request, Bits, RoundedReceipt, MIXED_PAYMENT};
 
 // ─── the generator ────────────────────────────────────────────────────────────────
 
@@ -77,6 +77,12 @@ const IN_A_Z: &str = "rounding: a Z over rounded receipts";
 const AGAIN: &str = "rounding: a rounded request again, the same money answered";
 const CONFLICT: &str = "rounding: another rounding under the key, a conflict";
 const FREED: &str = "rounding: a refused request's key taken by the right one";
+/// A card beside the rounded cash: refused, or (see [`MIXED_PAYMENT`]) a receipt like any other.
+const CARD_BESIDE: &str = if MIXED_PAYMENT {
+    "rounding: a receipt rounded in cash beside a card"
+} else {
+    "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
+};
 
 /// Demanded as the lane's [`super::REACH`].
 pub const ROUNDING_REACH: &[&str] = &[
@@ -93,7 +99,7 @@ pub const ROUNDING_REACH: &[&str] = &[
     FREED,
     "rounding: refused CASH_ROUNDING_TOO_LARGE",
     "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
-    "rounding: refused CASH_ROUNDING_WITH_NON_CASH",
+    CARD_BESIDE,
     "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
     "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
     "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",
@@ -119,7 +125,7 @@ pub struct Desk {
     last: BTreeMap<usize, (String, RoundedReceipt)>,
 }
 
-/// What a receipt's wire body asks (`None`: not a receipt settled in cash alone).
+/// What a receipt's wire body asks (`None`: not a sale or a return with payment legs).
 fn asked_in(body: &str) -> Option<Asked> {
     let cmd: serde_json::Value = serde_json::from_str(body).ok()?;
     let is_return = match cmd["command_type"].as_str()? {
@@ -134,14 +140,12 @@ fn asked_in(body: &str) -> Option<Asked> {
         "sale_kopecks"
     };
     let legs = payload["payments"].as_array()?;
-    legs.iter()
-        .all(|leg| leg["type"] == "CASH")
-        .then(|| Asked {
-            is_return,
-            goods: payload["totals"][side].as_i64().unwrap_or(0),
-            rounding: payload["cash_rounding_kopecks"].as_i64().unwrap_or(0),
-            paid: legs.iter().filter_map(|l| l["amount_kopecks"].as_i64()).sum(),
-        })
+    (!legs.is_empty()).then(|| Asked {
+        is_return,
+        goods: payload["totals"][side].as_i64().unwrap_or(0),
+        rounding: payload["cash_rounding_kopecks"].as_i64().unwrap_or(0),
+        paid: legs.iter().filter_map(|l| l["amount_kopecks"].as_i64()).sum(),
+    })
 }
 
 const P13: &str = "P13 (the cash line)";
@@ -186,6 +190,9 @@ impl Case {
             }
             if receipt.over_kop > 0 {
                 self.reach.insert(CHANGE);
+            }
+            if receipt.card_kop > 0 {
+                self.reach.insert(CARD_BESIDE);
             }
         }
         if reissued {

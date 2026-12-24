@@ -828,8 +828,8 @@ fn p12_a_sale_before_a_document_truthfully_ruled_out_is_answered() {
 #[test]
 fn rounding_meets_each_of_its_paths_over_the_link() {
     use lane::{Down, Op};
-    use rounded_request::{RoundedReceipt, WrongRounding};
-    let ask = |is_return, goods_kop, rounding_kop, over_kop, wrong| Op::Rounded {
+    use rounded_request::{RoundedReceipt, WrongRounding, MIXED_PAYMENT};
+    let paid = |is_return, goods_kop, rounding_kop, over_kop, card_kop, wrong| Op::Rounded {
         reg: 0,
         receipt: RoundedReceipt {
             is_return,
@@ -837,8 +837,12 @@ fn rounding_meets_each_of_its_paths_over_the_link() {
             rounding_kop,
             over_kop,
             split_kop: 0,
+            card_kop,
             wrong,
         },
+    };
+    let ask = |is_return, goods, rounding, over, wrong| {
+        paid(is_return, goods, rounding, over, 0, wrong)
     };
     let sale = |goods, rounding| ask(false, goods, rounding, 0, None);
     let wrong = |w, goods, rounding| ask(false, goods, rounding, 0, Some(w));
@@ -854,7 +858,11 @@ fn rounding_meets_each_of_its_paths_over_the_link() {
             ask(true, 23_837, 13, 0, None),
             wrong(WrongRounding::TooLarge, 2_007, -57),
             wrong(WrongRounding::WithoutCash, 2_007, 3),
-            wrong(WrongRounding::WithNonCash, 2_007, 3),
+            if MIXED_PAYMENT {
+                paid(false, 6_051, 10, 0, 1_001, None)
+            } else {
+                wrong(WrongRounding::WithNonCash, 2_007, 3)
+            },
             wrong(WrongRounding::TotalNotPositive, 37, -37),
             wrong(WrongRounding::NotTenKopecks, 2_007, 4),
             wrong(WrongRounding::NotSupported, 2_007, 3),

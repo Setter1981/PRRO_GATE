@@ -13508,6 +13508,7 @@ fn rounded_op(is_return: bool, goods: i64, rounding: i64, over: i64) -> Op {
             rounding_kop: rounding,
             over_kop: over,
             split_kop: 0,
+            card_kop: 0,
             wrong: None,
         },
         DpsScript::ack_path(),
@@ -13536,6 +13537,9 @@ fn generator_emits_every_rounding_step() {
                         if r.split_kop > 0 {
                             see("two notes".into());
                         }
+                        if r.card_kop > 0 {
+                            see("a card beside the cash".into());
+                        }
                     }
                 },
                 Op::RoundedRepeat { other } => see(format!("repeat other={other}")),
@@ -13544,6 +13548,7 @@ fn generator_emits_every_rounding_step() {
         }
     }
     eprintln!("TRACE rounding steps drawn: {seen:?}");
+    // (With MIXED_PAYMENT the card beside the cash is a receipt's, not a wrong request's.)
     assert_eq!(seen.len(), 16, "every rounding step drawn: {seen:?}");
 }
 
@@ -13590,7 +13595,11 @@ fn cash_rounding_meets_its_paths() {
         "rounding: answered with the sum to pay and the change",
         "rounding: refused CASH_ROUNDING_TOO_LARGE",
         "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
-        "rounding: refused CASH_ROUNDING_WITH_NON_CASH",
+        if rounded_request::MIXED_PAYMENT {
+            "rounding: a receipt rounded in cash beside a card"
+        } else {
+            "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
+        },
         "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
         "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
         "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",

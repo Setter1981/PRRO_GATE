@@ -3458,8 +3458,12 @@ async fn rounded_receipt(
         rounding_word(r)
     ));
     if r.rounding_kop != 0 {
-        let rule = crate::rounded_request::rounding_rule(r.goods_kop, r.rounding_kop);
+        let in_cash = r.goods_kop - r.card_kop;
+        let rule = crate::rounded_request::rounding_rule(in_cash, r.rounding_kop);
         cover(format!("rounding: rule {rule}"));
+        if r.card_kop > 0 {
+            cover("rounding: a receipt rounded in cash beside a card".into());
+        }
     }
     if r.over_kop > 0 && r.rounding_kop != 0 {
         cover("rounding: a rounded sale with change".into());
