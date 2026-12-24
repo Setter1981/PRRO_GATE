@@ -772,21 +772,46 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
     }
 }
 
-/// The sale before it, as the lane judges it: seen once, as its known case and no other.
-#[test]
-fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
-    let hits = lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), true);
-    let [hit] = hits.as_slice() else {
-        panic!("one request is refused though its document is taken: {hits:#?}");
+/// The sale before it, as the lane judges it: seen once, as its known case and no other. The same
+/// refusal with no untruthful ruling stored, or over a number that belongs to no document of the
+/// register, is known by no name — it would be red.
+#[tokio::test]
+async fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
+    let known = |hits: &[lane::terminal::Hit], when: &str| -> Vec<&'static str> {
+        let [hit] = hits else {
+            panic!("{when}: one request is refused though its document is taken: {hits:#?}");
+        };
+        (lane::terminal::P12_KNOWN.iter())
+            .filter(|k| (k.condition)(hit))
+            .map(|k| k.id)
+            .collect()
     };
-    let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
-        .filter(|k| (k.condition)(hit))
-        .map(|k| k.id)
-        .collect();
+    let ops = a_sale_before_a_document_wrongly_ruled_out();
+    let mut case = lane::Case::new(1, &ops, None).await;
+    case.run().await;
     let id = "PRRO_GATE-dv7n (the document before the one ruled out)";
-    assert_eq!(known, [id], "{}", hit.text());
+    assert_eq!(known(&case.p12_seen, "as it was"), [id]);
     let ruling = Some("ruling not-accepted-offline");
-    assert_eq!(hit.told_of_the_ruled_out, ruling, "{}", hit.text());
+    assert_eq!(case.p12_seen[0].told_of_the_ruled_out, ruling);
+    let unruled = case.p12_hits_without_the_ruling().await;
+    let nobody: [&str; 0] = [];
+    assert_eq!(known(&unruled, "no ruling"), nobody, "NOT the known case");
+    let nobodys = case.p12_hits_with_nobodys_number().await;
+    assert_eq!(
+        known(&nobodys, "nobody's number"),
+        nobody,
+        "NOT the known case"
+    );
+}
+
+/// The same steps, the drain's document never taken and the ruling true: no request is refused.
+#[test]
+fn p12_a_sale_before_a_document_truthfully_ruled_out_is_answered() {
+    let mut ops = a_sale_before_a_document_wrongly_ruled_out();
+    ops[3] = lane::Op::DropAt { n: 2, took: false };
+    ops[5] = TRUTHFUL_RULING;
+    let hits = lane::run_case_masked(1, &ops, false);
+    assert!(hits.is_empty(), "{hits:#?}");
 }
 
 /// The ledger oracle is clean.

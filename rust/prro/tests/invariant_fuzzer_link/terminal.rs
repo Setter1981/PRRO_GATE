@@ -407,6 +407,29 @@ impl Case {
         hits
     }
 
+    /// For a guard test: the finished case judged again as if no untruthful ruling had been stored.
+    pub async fn p12_hits_without_the_ruling(&mut self) -> Vec<Hit> {
+        let kept = std::mem::take(&mut self.person.wrongly_ruled_out);
+        let hits = self.p12_hits().await;
+        self.person.wrongly_ruled_out = kept;
+        hits
+    }
+
+    /// For a guard test: the finished case judged again, the tax service having named a number that
+    /// belongs to no document of the register.
+    pub async fn p12_hits_with_nobodys_number(&mut self) -> Vec<Hit> {
+        let changed = sqlx::query(
+            "UPDATE audit_log SET event_payload_json = \
+                 json_set(event_payload_json, '$.actual_id_from_dps', 'NOBODYS-1') \
+             WHERE event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM'",
+        )
+        .execute(self.lane.db())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1, "the row of the one document");
+        self.p12_hits().await
+    }
+
     /// P12 — at the end of the case (see the module docs).
     pub(super) async fn p12_no_terminal_refusal_for_a_taken_document(&mut self) {
         let judged: usize = (0..self.lane.registers.len())
