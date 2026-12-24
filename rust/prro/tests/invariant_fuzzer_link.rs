@@ -533,6 +533,48 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
+/// PERSON-5 one step on: the register `CLOSED` and `ONLINE`, the link up, then `more`.
+fn after_a_shift_closed_with_no_z(more: &[lane::Op]) -> Vec<lane::Op> {
+    use lane::Op;
+    let mut ops = vec![
+        Op::DropAt { n: 1, took: false },
+        Op::ZReport { reg: 0 },
+        TRUTHFUL_RULING,
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(4));
+    ops.extend([Op::LinkUp, Op::Ticks(3)]);
+    ops.extend_from_slice(more);
+    ops
+}
+
+/// PERSON-5, the next morning: the tax service still holds the shift the gateway calls `CLOSED`, so
+/// the next shift's opening is refused `-2 shift is already open`. The lane admits PERSON-5 only
+/// while that shift is the current one; from the opening on the case is red (P6: the refusal's
+/// Critical row).
+#[test]
+#[ignore = "PERSON-5, the next shift: a finding, not fixed"]
+fn person_5_the_next_shift_is_refused_by_the_tax_service() {
+    lane::run_case(
+        1,
+        &after_a_shift_closed_with_no_z(&[lane::Op::ShiftOpen { reg: 0 }]),
+    );
+}
+
+/// The same, the opening's first send lost: it is held, every resend is refused `-2`, and the
+/// register stays in `STOP_MODE` for good (P5). `harness_link` found it at 1024 cases without a seed
+/// (2026-12-24, on 2acb8263, cc 7394c5dfc8ac7a3720352ad0092ff14ee8ba2c6d5c1313120fe51c9e08940afd,
+/// shrunk to a long case with rounded receipts among its steps; it needs none, as here). The line
+/// is not in the corpus: it would keep `harness_link` red until the finding is fixed.
+#[test]
+#[ignore = "PERSON-5, the next shift: a finding, not fixed"]
+fn person_5_the_next_shifts_lost_opening_stops_the_register_for_good() {
+    let opening = [
+        lane::Op::DropAt { n: 1, took: false },
+        lane::Op::ShiftOpen { reg: 0 },
+    ];
+    lane::run_case(1, &after_a_shift_closed_with_no_z(&opening));
+}
+
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
 /// lost and the link with it. Support rules it "not accepted", which is not true.
 fn a_printed_sale_wrongly_ruled_out(press: lane::person::Press) -> [lane::Op; 5] {
