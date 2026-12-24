@@ -38,7 +38,9 @@
 
 use sqlx::SqlitePool;
 
-use crate::db::repositories::fiscal_documents::{pass_back_over_superseded, superseded_documents};
+use crate::db::repositories::fiscal_documents::{
+    pass_back_over_superseded, ruled_out_sql, superseded_documents,
+};
 use crate::services::write_path::types::hex_encode_lower;
 
 /// One detected breach of a ledger-level invariant.
@@ -147,9 +149,11 @@ pub enum Violation {
     /// (`OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`) whose ANCHOR
     /// lifecycle doc is dead: the offline `SHIFT_OPEN` (for OLPD) or the offline
     /// `SHIFT_CLOSE` / `Z_REPORT` (for CLPD) is present only in a terminal
-    /// non-issued state (`ABORTED` / `REJECTED` / `CANCELLED`), with NO live
-    /// anchor (a `PREPARED` / `SIGNED` mid-flight doc, or an issued
-    /// `OFFLINE_LOCAL_ACK` / `ACK`).  Such a shift can never fire its only exit
+    /// non-issued state (`ABORTED` / `REJECTED` / `CANCELLED`) or ruled out by a
+    /// person (`fiscal_documents::is_ruled_out`), with NO live
+    /// anchor (a `PREPARED` / `SIGNED` mid-flight doc, an issued
+    /// `OFFLINE_LOCAL_ACK` / `ACK`, or one in manual reconciliation nobody ruled
+    /// on: the tax service may have it).  Such a shift can never fire its only exit
     /// (edge 5 / 13 needs the anchor to drain) — the orphan wedge fix (b) /
     /// boot SW-2 escalate to `RequiresManualReconciliation`.  DETECTOR ONLY
     /// (read-only): the auto-heal lives in the runtime / boot escalation, not
@@ -159,6 +163,15 @@ pub enum Violation {
         fiscal_number: String,
         shift_id_hex: String,
         state: String,
+    },
+    /// bd `PRRO_GATE-4j3w` — a shift recorded `CLOSED` whose closing documents (`SHIFT_CLOSE` /
+    /// `Z_REPORT`) are ALL dead, as [`Self::OrphanedPendingDrainShift`] judges them: nothing of it
+    /// can have closed the shift at the tax service, which holds it open, and nobody is told. A
+    /// closed shift with no closing document at all is not this (a rolled-back opening, edges
+    /// 16 / 17, leaves one).
+    ClosedShiftWithDeadClosingDocuments {
+        fiscal_number: String,
+        shift_id_hex: String,
     },
     /// **L0 INV-21 — cash-anchor drift**.  The opening `cash_balance_kop` stored
     /// in the current open shift's row diverges from the re-derived opening
@@ -878,26 +891,32 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // 15. A′.3 PR-O3 fix (c) — orphaned pending-drain shift.  A shift resting in
     // OpenedLocalPendingDrain / ClosingLocalPendingDrain whose ANCHOR lifecycle
     // doc (SHIFT_OPEN for OLPD; SHIFT_CLOSE / Z_REPORT for CLPD) exists only in a
-    // terminal non-issued state (ABORTED / REJECTED / CANCELLED) — i.e. NO live
+    // terminal non-issued state (ABORTED / REJECTED / CANCELLED) or ruled out by a
+    // person — i.e. NO live
     // anchor (PREPARED/SIGNED mid-flight, or issued OFFLINE_LOCAL_ACK/ACK).  Such
     // a shift can never fire edge 5 / 13; fix (b) / boot SW-2 escalate it to RMR,
     // so at a quiescent boundary this fires ONLY in the pre-escalation window
     // (a best-effort runtime failure before the boot re-run).  Detector only.
-    let orphan_shifts: Vec<(String, Vec<u8>, String)> = sqlx::query_as(
+    // What is live is the drain's own question (`backlog_drain::dead_anchor_of`).
+    let live = format!(
+        "d.shift_id = s.shift_id AND d.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') \
+         AND NOT {}",
+        ruled_out_sql!("d.")
+    );
+    let orphan_shifts: Vec<(String, Vec<u8>, String)> = sqlx::query_as(&format!(
         "SELECT s.fiscal_number, s.shift_id, s.state \
          FROM shifts s \
          WHERE s.state IN ('OPENED_LOCAL_PENDING_DRAIN', 'CLOSING_LOCAL_PENDING_DRAIN') \
            AND NOT EXISTS ( \
              SELECT 1 FROM fiscal_documents d \
-             WHERE d.shift_id = s.shift_id \
-               AND d.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') \
+             WHERE {live} \
                AND ( \
                      (s.state = 'OPENED_LOCAL_PENDING_DRAIN' AND d.doc_type = 'SHIFT_OPEN') \
                   OR (s.state = 'CLOSING_LOCAL_PENDING_DRAIN' \
                       AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT')) \
                ) \
            )",
-    )
+    ))
     .fetch_all(pool)
     .await?;
     for (fiscal_number, shift_id, state) in orphan_shifts {
@@ -905,6 +924,25 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             fiscal_number,
             shift_id_hex: hex_encode_lower(&shift_id),
             state,
+        });
+    }
+
+    // 15b. bd `PRRO_GATE-4j3w` — a shift CLOSED over closing documents that are all dead, by the
+    // same question.
+    let closed_over_dead: Vec<(String, Vec<u8>)> = sqlx::query_as(&format!(
+        "SELECT s.fiscal_number, s.shift_id FROM shifts s \
+         WHERE s.state = 'CLOSED' \
+           AND EXISTS (SELECT 1 FROM fiscal_documents d WHERE d.shift_id = s.shift_id \
+                         AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT')) \
+           AND NOT EXISTS (SELECT 1 FROM fiscal_documents d WHERE {live} \
+                             AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT'))",
+    ))
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, shift_id) in closed_over_dead {
+        out.push(Violation::ClosedShiftWithDeadClosingDocuments {
+            fiscal_number,
+            shift_id_hex: hex_encode_lower(&shift_id),
         });
     }
 

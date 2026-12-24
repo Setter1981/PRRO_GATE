@@ -562,6 +562,75 @@ async fn two_online_documents_ruled_out_in_a_row_stand_on_the_same_seed() {
     clean(pool).await;
 }
 
+// ─── the ledger oracle ───────────────────────────────────────────────────────
+
+/// CRAFTED: the register's shift put into `state`, the row and its mirror.
+async fn set_shift(pool: &SqlitePool, state: &str) {
+    for sql in [
+        "UPDATE shifts SET state = ?",
+        "UPDATE node_state SET shift_state = ?",
+    ] {
+        sqlx::query(sql).bind(state).execute(pool).await.unwrap();
+    }
+}
+
+/// A shift whose one closing document is a Z ruled out online.
+async fn shift_with_only_a_dead_z() -> Gateway {
+    let g = gateway(Seam::Closed).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    lose_and_rule_out_online(&g, "Z_REPORT", "dead-z", NO_GOODS).await;
+    g
+}
+
+/// The oracle judges the shift's closing document as the drain does (bd PRRO_GATE-4j3w): a shift
+/// CLOSED, or closed offline and waiting for its delivery, over nothing but a ruled-out Z is
+/// reported; over an undecided Z it is not — the tax service may have that one.
+#[tokio::test]
+async fn the_oracle_reports_a_shift_closed_over_a_dead_z() {
+    use prro::db::invariant_scan::{scan, Violation};
+    let g = shift_with_only_a_dead_z().await;
+    let pool = g.app.db();
+    let shift_id_hex = hex(current(pool).await);
+    let fiscal_number = FN.to_string();
+    set_shift(pool, "CLOSED").await;
+    assert_eq!(
+        scan(pool).await.unwrap(),
+        vec![Violation::ClosedShiftWithDeadClosingDocuments {
+            fiscal_number: fiscal_number.clone(),
+            shift_id_hex: shift_id_hex.clone(),
+        }]
+    );
+    set_shift(pool, CLPD).await;
+    assert_eq!(
+        scan(pool).await.unwrap(),
+        vec![Violation::OrphanedPendingDrainShift {
+            fiscal_number,
+            shift_id_hex,
+            state: CLPD.into(),
+        }]
+    );
+    without_the_mark(pool).await;
+    for state in ["CLOSED", CLPD] {
+        set_shift(pool, state).await;
+        assert_eq!(scan(pool).await.unwrap(), vec![], "{state}, undecided");
+    }
+}
+
+/// …and it reports neither a shift closed by an accepted Z beside a ruled-out earlier one, nor a
+/// shift in manual reconciliation over an undecided Z.
+#[tokio::test]
+async fn the_oracle_is_clean_over_a_live_z_beside_a_dead_one() {
+    let g = shift_with_only_a_dead_z().await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "live-z", NO_GOODS).await;
+    assert_eq!(projection(g.app.db()).await.0, "CLOSED");
+    clean(g.app.db()).await;
+
+    let g = shift_with_only_a_dead_z().await;
+    without_the_mark(g.app.db()).await;
+    set_shift(g.app.db(), RMR).await;
+    clean(g.app.db()).await;
+}
+
 // ─── the Z number ────────────────────────────────────────────────────────────
 
 /// An online Z held and ruled out gives its number back in the ruling's transaction, the ruling's

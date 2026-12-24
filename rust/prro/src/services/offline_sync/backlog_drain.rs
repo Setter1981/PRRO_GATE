@@ -3483,7 +3483,7 @@ async fn escalate_detached_shifts_alone(
 /// `Z_REPORT` for CLPD — edge 5 / 13). If every such document of the shift is `ABORTED` /
 /// `REJECTED` / `CANCELLED` or ruled out by a person — none in flight, none locally issued — the
 /// exit can never fire. This is the predicate the ledger oracle reports as
-/// `OrphanedPendingDrainShift` (`db/invariant_scan.rs`; it does not name a ruled-out document),
+/// `OrphanedPendingDrainShift` (`db/invariant_scan.rs`),
 /// and the ONE implementation of acting on it:
 ///
 /// * boot sweep SW-2 (`boot_phase.rs`) — the backstop for a crash before the escalation;
