@@ -23,7 +23,8 @@
 //! both a match and a mismatch are testable.  The DB is read by the test via
 //! `FuzzCtx` accessors, not inside the comparison.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -884,11 +885,45 @@ fn format_bps(bps: i64) -> String {
 /// Run the REAL ledger invariant scanner at a QUIESCENT boundary — after a
 /// completed op or after `Reboot` / recovery, NEVER mid-crash (a committed
 /// `SENDING` wire-in-flight is a legal transient that the scanner would
-/// false-positive on as `StuckSending`, spec §7.2).  Wraps
-/// `prro::db::invariant_scan::assert_clean` (panics on a real violation) so the
+/// false-positive on as `StuckSending`, spec §7.2).  Panics on a violation of the
+/// real scanner ([`scan`]), so the
 /// fuzzer does NOT re-implement the invariants (chain / Mirror-1 / Mirror-3).
 pub async fn assert_clean(pool: &SqlitePool) {
-    prro::db::invariant_scan::assert_clean(pool).await;
+    let violations = scan(pool).await.expect("invariant scan query failed");
+    assert!(
+        violations.is_empty(),
+        "ledger invariant scan found {} violation(s):\n{violations:#?}",
+        violations.len()
+    );
+}
+
+thread_local! {
+    /// The shifts [`scan`] excused since [`take_shortcut_excused`] was last asked.
+    static SHORTCUT_EXCUSED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// The real scanner, with ONE excuse: `ClosedShiftWithDeadClosingDocuments` of a shift the
+/// fuzzer's own shortcut closed (`FuzzCtx::force_shift_closed`, recorded there by shift).  The
+/// shortcut writes `CLOSED` over a ledger production would have sent to manual reconciliation — a
+/// property of the shortcut, not of the core.  The same violation on any other shift is
+/// the defect of bd `PRRO_GATE-4j3w` and stays red; no other violation is excused.
+pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
+    let mut violations = prro::db::invariant_scan::scan(pool).await?;
+    violations.retain(|v| match v {
+        Violation::ClosedShiftWithDeadClosingDocuments { shift_id_hex, .. }
+            if crate::interp::closed_by_shortcut(shift_id_hex) =>
+        {
+            SHORTCUT_EXCUSED.with(|e| e.borrow_mut().insert(shift_id_hex.clone()));
+            false
+        }
+        _ => true,
+    });
+    Ok(violations)
+}
+
+/// How many shifts [`scan`] excused since the last call (the lanes' totals count them).
+pub fn take_shortcut_excused() -> usize {
+    SHORTCUT_EXCUSED.with(|e| std::mem::take(&mut *e.borrow_mut()).len())
 }
 
 /// O5 — the `ArtifactNoResend` terminal scan filter.
@@ -1510,7 +1545,7 @@ pub async fn check_ledger_identities(
 /// must have docs"), so a session with zero cohort docs never false-positives.
 pub async fn check_mirrors(pool: &SqlitePool) -> Result<(), Divergence> {
     // Mirror-1 / Mirror-3 / chain / check-6d — surface the real scanner.
-    let violations = prro::db::invariant_scan::scan(pool)
+    let violations = scan(pool)
         .await
         .map_err(|e| Divergence(format!("invariant_scan query failed: {e}")))?;
     if !violations.is_empty() {

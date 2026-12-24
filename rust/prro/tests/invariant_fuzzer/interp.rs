@@ -769,8 +769,17 @@ impl FuzzCtx {
 
     /// Fixture-level setter: close the shift (both `shifts.state` and the
     /// `node_state.shift_state` mirror) — realizes the `SellWithClosedShift`
-    /// adverse precondition.
+    /// adverse precondition.  Records the shifts it closes ([`closed_by_shortcut`]); one already
+    /// CLOSED is not its doing.
     async fn force_shift_closed(&self) {
+        let closes: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(shift_id)) FROM shifts WHERE fiscal_number = ? AND state <> 'CLOSED'",
+        )
+        .bind(self.fn_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        SHORTCUT_CLOSED.lock().unwrap().extend(closes);
         sqlx::query("UPDATE shifts SET state = 'CLOSED' WHERE fiscal_number = ?")
             .bind(self.fn_id.as_str())
             .execute(&self.pool)
@@ -3273,6 +3282,16 @@ fn cover(label: String) {
 /// The counts so far (see [`COVERAGE`]).
 pub fn coverage() -> std::collections::BTreeMap<String, usize> {
     COVERAGE.lock().unwrap().clone()
+}
+
+/// The shifts (lower hex ids, random per shift) [`FuzzCtx::force_shift_closed`] closed in this
+/// process.
+static SHORTCUT_CLOSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Did the fuzzer's own shortcut, not production, close this shift?
+pub fn closed_by_shortcut(shift_id_hex: &str) -> bool {
+    SHORTCUT_CLOSED.lock().unwrap().contains(shift_id_hex)
 }
 
 /// The first word of a `Debug` rendering — an error's variant name.

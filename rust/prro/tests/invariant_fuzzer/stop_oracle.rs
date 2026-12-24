@@ -388,6 +388,8 @@ struct LaneTotals {
     /// Cases with a register an unscripted send stopped ([`RegRecord::unscripted`]).
     unscripted: usize,
     masked: BTreeMap<&'static str, usize>,
+    /// Shifts whose close by the interpreter's shortcut the ledger scan excused (`oracle::scan`).
+    shortcut_excused: usize,
     rounds: Vec<usize>,
     /// Cases whose settle did not bring every owing register to WORKING (a fixed point or
     /// [`MAX_ROUNDS`]): red, or a known stop.
@@ -425,6 +427,7 @@ impl LaneTotals {
              an unscripted send stopped a register (forced by the interpreter, not judged) {} \
              ({:.1}%); person causes [{}]; TODAY percentages are shares of the lane's GENERATED \
              cases, not of real life — no field rate; known stops {:?}; \
+             shifts the shortcut closed over dead closing documents (scan excused) {}; \
              documents issued past an unresolved send {}; \
              settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}, not reached: {}",
             self.cases,
@@ -437,6 +440,7 @@ impl LaneTotals {
             pct(self.unscripted),
             causes.join(", "),
             self.masked,
+            self.shortcut_excused,
             self.issued_past_unresolved,
             self.rounds.iter().max().copied().unwrap_or(0),
             bucket(0, 2),
@@ -1718,6 +1722,7 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     }
     with_totals(lane, |t| {
         t.cases += 1;
+        t.shortcut_excused += crate::oracle::take_shortcut_excused();
         for c in causes {
             *t.causes.entry(c).or_default() += 1;
         }

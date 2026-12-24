@@ -6091,9 +6091,7 @@ async fn terminal_local_checks(
 /// and must not fail another tenant's clean terminal either.
 async fn terminal_scan(pool: &sqlx::SqlitePool, excuse_artifacts: bool) {
     if excuse_artifacts {
-        let violations = prro::db::invariant_scan::scan(pool)
-            .await
-            .expect("invariant_scan query");
+        let violations = oracle::scan(pool).await.expect("invariant_scan query");
         if let Err(d) = oracle::filter_artifact_violations(violations) {
             panic!("terminal ArtifactNoResend scan: {d:?}");
         }
@@ -10678,6 +10676,54 @@ fn teeth_o5_artifact_flags_non_stuck_sending() {
          (AckWithoutServerFiscalNo) even though a deferred StuckSending is also present and \
          excused. It returned cleanly → the branch skipped the scan (the blind spot); revert \
          target: the scan+filter in settle_and_scan's ArtifactNoResend arm."
+    );
+}
+
+/// `oracle::scan`'s one excuse is keyed by the shift: of two registers whose shift rests CLOSED
+/// over a Z a person ruled out, the one the fuzzer's shortcut closed is excused, and the one
+/// closed otherwise (bd PRRO_GATE-4j3w) stays reported — also once the shortcut has run over it.
+#[tokio::test]
+async fn teeth_shortcut_excuse_is_only_for_the_shifts_it_closed() {
+    use prro::db::invariant_scan::Violation::ClosedShiftWithDeadClosingDocuments as DeadClose;
+    let mut a = interp::FuzzCtx::new_online_open_shift().await;
+    let mut b = a.sibling_online_open_shift("4000000002").await;
+    let ruled = Op::OperatorComplete(OperatorResolutionKind::NotAccepted);
+    for ctx in [&mut a, &mut b] {
+        let lost = Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded]));
+        let _ = interp::run_op(ctx, &lost).await;
+        let _ = interp::run_op(ctx, &ruled).await;
+    }
+    for sql in [
+        "UPDATE shifts SET state = 'CLOSED' WHERE fiscal_number = ?",
+        "UPDATE node_state SET shift_state = 'CLOSED' WHERE fiscal_number = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(b.fn_id())
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    }
+    for ctx in [&mut a, &mut b] {
+        let _ = interp::run_op(ctx, &Op::SellWithClosedShift).await;
+        let all = prro::db::invariant_scan::scan(&ctx.pool).await.unwrap();
+        let reported = oracle::scan(&ctx.pool).await.unwrap();
+        assert_eq!(all.len(), 2, "both shifts, to the scanner itself: {all:?}");
+        assert!(
+            matches!(&reported[..], [DeadClose { fiscal_number, .. }] if fiscal_number == "4000000002"),
+            "only the shift the shortcut did not close: {reported:?}"
+        );
+    }
+    assert!(oracle::check_mirrors(&b.pool).await.is_err());
+    assert_eq!(oracle::take_shortcut_excused(), 1, "counted once a shift");
+}
+
+/// Found by `harness_slice3` (`cc f32eedde…5e97`) with the scan's check of a shift CLOSED over dead
+/// closing documents: the shortcut's close over the ruled-out offline Z is excused.
+#[test]
+fn regression_shortcut_close_over_a_ruled_out_z_is_excused() {
+    drive_s3(
+        slice3::Scenario::Ruled,
+        &[S3Op::Core(Op::SellWithClosedShift)],
     );
 }
 
