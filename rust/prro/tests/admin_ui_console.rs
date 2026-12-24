@@ -253,7 +253,7 @@ async fn a_shift_from_the_console_goes_the_way_of_1c() {
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     let shown = visible_text(&r.body);
     assert!(shown.contains("X-звіт"), "{shown}");
-    assert!(shown.contains("901,96\u{a0}грн"), "two sales: {shown}");
+    assert!(shown.contains("902,00\u{a0}грн"), "two sales: {shown}");
     assert_eq!(
         count(
             s.db(),

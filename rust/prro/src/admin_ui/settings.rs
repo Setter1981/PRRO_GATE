@@ -225,7 +225,8 @@ fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
 /// The list of a register's settings groups, each a link to its card on the page.
 const SETTINGS_SECTIONS: &str = "<nav class=\"toc\" aria-label=\"Розділи налаштувань\">\
      <a href=\"#slukhach\">Слухач</a><a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
-     <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#druk\">Друк</a>\
+     <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#zaokruhlennia\">Заокруглення готівки</a>\
+     <a href=\"#druk\">Друк</a>\
      <a href=\"#podatky\">Податкові групи</a><a href=\"#oplaty\">Форми оплати</a>\
      <a href=\"#prapory\">Прапорці</a></nav>";
 

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use drain_stop_common::*;
+use prro::app::App;
 use prro::crypto::errors::CryptoError;
 use prro::crypto::provider::{
     CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
@@ -38,6 +39,7 @@ use prro::services::offline_sync::offline_code_replenish::{
     OfflineCodeReplenishService, RequestedBy,
 };
 use prro::services::offline_sync::rechain::EVENT_TAIL_RECHAINED;
+use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::error_routing::MacRecoveryHint;
 use prro::services::write_path::mac_recovery::{run_mac_recovery, MacRecoveryOutcome};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -496,9 +498,35 @@ async fn a_prepared_rounded_receipt_is_signed_at_the_start_as_it_would_have_been
     assert_eq!(being_signed.len(), 1, "fixture: one signature was asked for");
     assert_eq!(doc_state(g.app.db(), "up").await, "PREPARED", "fixture");
 
-    let g = g.restart().await;
+    // What the dead process left on the disk: the signing that never ends still holds the service's
+    // lock on the first files.
+    let left = tempfile::tempdir().unwrap();
+    let mut cfg = g.cfg.clone();
+    cfg.database.db_path = left.path().join("main.db");
+    cfg.database.secure_db_path = left.path().join("secure.db");
+    for (from, to) in [
+        (g.app.db(), &cfg.database.db_path),
+        (g.app.db_secure(), &cfg.database.secure_db_path),
+    ] {
+        sqlx::query("VACUUM INTO ?")
+            .bind(to.display().to_string())
+            .execute(from)
+            .await
+            .unwrap();
+    }
+    let app = App::boot(cfg).await.expect("the service starts again");
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(view))
+        .await
+        .expect("boot reconciliation");
 
-    let pool = g.app.db();
+    let pool = app.db();
     assert_eq!(doc_state(pool, "up").await, "ACK");
     let sale = docs(pool).await.pop().unwrap();
     assert_eq!(sale.xml, text(being_signed[0].clone()));
