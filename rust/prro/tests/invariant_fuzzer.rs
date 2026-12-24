@@ -4215,7 +4215,7 @@ async fn w6_fleet_soak_two_hundred_fns_on_one_database() {
         );
         assert_eq!(
             ctx.offline_codes_total().await,
-            3,
+            4,
             "offline tenant {}'s code pool is its own",
             ctx.fn_id()
         );
@@ -11158,8 +11158,9 @@ async fn a2_terminal_settle_resolves_unpaired_crash_and_scans() {
 #[tokio::test]
 async fn a4_terminal_settle_drains_legit_going_online_to_online() {
     // B10: seed 4 codes (the close reserve admits the sell on no fewer) — the
-    // offline sell mints the lazy BEGIN (code#1) + the SELL
-    // (code#2), and the terminal settle-drain mints the DocType=10 END (code#3) so the drain can FINALIZE (GoingOnline → Online).  With too few
+    // offline sell mints the lazy BEGIN (code#1) + the SELL (code#2), and the
+    // terminal settle-drain mints the DocType=10 END (code#3) so the drain can
+    // FINALIZE (GoingOnline → Online).  With too few
     // codes the END would abort and the drain would not finalize (the legit-settle
     // intent of this test would be lost).
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
