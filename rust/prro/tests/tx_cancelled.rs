@@ -199,7 +199,10 @@ async fn dropped_with_the_commit_in_flight() {
         in_flight += usize::from(dropped.is_none());
         l.assert_writers_are_free("the COMMIT in flight").await;
         let stored = l.notes(n).await;
-        assert!(stored == 2 || (stored == 0 && dropped.is_none()), "{stored}");
+        assert!(
+            stored == 2 || (stored == 0 && dropped.is_none()),
+            "{stored}"
+        );
     }
     assert!(in_flight > 0, "no COMMIT was caught in flight");
 }

@@ -176,9 +176,7 @@ async fn probe_a_client_that_leaves_during_the_insert_does_not_stop_the_writers(
         log.push(format!("next-{i} after {:?}: {answer}", at.elapsed()));
     }
     let outside = sqlx::query("BEGIN IMMEDIATE").execute(&mut other).await;
-    log.push(format!(
-        "another connection's BEGIN IMMEDIATE: {outside:?}"
-    ));
+    log.push(format!("another connection's BEGIN IMMEDIATE: {outside:?}"));
     assert_eq!(failed, 0, "{log:#?}");
     assert!(outside.is_ok(), "{log:#?}");
 }
