@@ -955,12 +955,14 @@ async fn a_page_made_listener_answers_while_the_core_is_away() {
         .await;
     refused().await;
     for _round in 0..2 {
+        let fronts = &fronts;
         stand
-            .serving(NEVER, Some(&fronts), |g| async move {
+            .serving(NEVER, Some(fronts), |g| async move {
                 g.served_at(port).await;
+                // As the serving process does: the refusal first, then the core's stop.
+                fronts.refuse(STARTING);
             })
             .await;
-        fronts.refuse(STARTING);
         refused().await;
     }
 }
