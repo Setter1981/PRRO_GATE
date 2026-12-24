@@ -6,8 +6,8 @@
 //! fuzzer and the link lanes (each names this file). It reads the stored signed bytes
 //! (`document_files`, `PAYLOAD_XML`) with its own reader and does its own sums; it reads neither
 //! the gateway's aggregation nor the lanes' models. In detail:
-//! - a receipt ([`receipt`]): the largest cash leg carries the rounding —`SM − RM = SMB + SMP − SMM`,
-//!   exactly one of `SMP` / `SMM` (1..=50 kop), `SMB` the goods total less every other leg, the sum
+//! - a receipt ([`receipt`]): the largest cash leg carries the rounding —
+//!   `SM − RM = SMB + SMP − SMM`, exactly one of `SMP` / `SMM` (1..=50 kop), `SMB` the goods total less every other leg, the sum
 //!   whole tens above zero —, and the legs together settle the goods total with the rounding; none
 //!   of the three on a receipt that is not rounded, whose legs settle the goods total. (Without
 //!   change `RM` is absent; with change `SM` is the cash handed over.)
