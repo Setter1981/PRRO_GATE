@@ -527,6 +527,68 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
+/// `before`, the untruthful `press` (the tax service holds the document the person rules "not
+/// accepted"), then every request of the register asked again.
+fn a_lie_then_every_replay(before: Vec<lane::Op>, press: lane::person::Press) -> Vec<lane::Op> {
+    let mut ops = before;
+    ops.push(lane::Op::Person { reg: 0, press });
+    ops.extend((0..6).map(|i| lane::Op::Replay { reg: 0, i }));
+    ops
+}
+
+/// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
+/// lost and the link with it.
+fn a_printed_sale_taken_its_answer_lost() -> Vec<lane::Op> {
+    use lane::Op;
+    vec![
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::DropAt { n: 4, took: true },
+        Op::Ticks(2),
+    ]
+}
+
+/// P12 over an untruthful ruling (2400 cases, seed 0e218b8f; bd `PRRO_GATE-tidi`): support rules
+/// "not accepted — deliver the rest" over a printed receipt the tax service holds. The gateway
+/// stores the ruling, and from then on the replay of the receipt's key is refused.
+#[test]
+#[ignore = "P12 over an untruthful ruling: a finding, not fixed: \"deliver the rest\""]
+fn p12_a_printed_sale_wrongly_ruled_out_deliver_the_rest_is_not_refused() {
+    lane::run_case(
+        1,
+        &a_lie_then_every_replay(
+            a_printed_sale_taken_its_answer_lost(),
+            lane::person::Press::DeliverRest { truthful: false },
+        ),
+    );
+}
+
+/// The same, the ruling "not accepted (offline)".
+#[test]
+#[ignore = "P12 over an untruthful ruling: a finding, not fixed: \"not accepted (offline)\""]
+fn p12_a_printed_sale_wrongly_ruled_out_is_not_refused() {
+    lane::run_case(
+        1,
+        &a_lie_then_every_replay(
+            a_printed_sale_taken_its_answer_lost(),
+            lane::person::Press::Rule { truthful: false },
+        ),
+    );
+}
+
+/// The same over an online sale held after a lost answer, the ruling "not accepted".
+#[test]
+#[ignore = "P12 over an untruthful ruling: a finding, not fixed: \"not accepted\" over an online sale"]
+fn p12_an_online_sale_wrongly_ruled_out_is_not_refused() {
+    lane::run_case(
+        1,
+        &a_lie_then_every_replay(
+            vec![lane::Op::DropAt { n: 1, took: true }, A_SALE],
+            lane::person::Press::Rule { truthful: false },
+        ),
+    );
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;

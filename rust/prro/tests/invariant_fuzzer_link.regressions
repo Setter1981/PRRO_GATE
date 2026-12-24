@@ -17,3 +17,4 @@ cc b35967c1ab2dd7a3aed52a1c6a8d377fe9da3cf22444a3b4dd9b48fef949c2b2 # 2400 cases
 cc 6c2c6e557c270aca35c7343deda20ae93e9b7c0af38e89379da70082fbe153cf # 2400 cases on 7583ca41: CODES-4, an online receipt held behind our own lost codes request
 cc 3f840654d59df01e668daacb148b8a12a07502ef32e5fbfbebf007f83cb5a996 # 2400 cases on 34f41565
 cc 0b9a0f75140368e4e0ecf4066b2e77bab2aa03ae288d9b2ff8de86554d068967 # 2400 cases on a564db06: P2's end admission narrowed too far, a Z answered 202 for good in a dead register
+cc 0e218b8fe8fc9e12098ab84647a399c285ae4892333e069972f5904142baaedc # 2400 cases on 43669e33: P12, a receipt wrongly ruled "not accepted" by a person, refused on its replay
