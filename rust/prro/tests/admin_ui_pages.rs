@@ -569,6 +569,7 @@ fn every_attention_code_has_a_sentence() {
     let worst = Counters {
         offline_backlog: 1,
         manual_reconciliation: 1,
+        ruled_out: 1,
         offline_codes_free: 0,
         offline_month_seconds_used: i64::MAX,
         offline_enabled: true,

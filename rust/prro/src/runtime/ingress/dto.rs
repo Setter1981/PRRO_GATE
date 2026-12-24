@@ -351,8 +351,14 @@ pub struct StatusResponse {
     pub key_expiry_warning: bool,
     /// Documents issued offline that the tax service has not confirmed yet. Additive.
     pub offline_backlog: i64,
-    /// Documents held for manual reconciliation — each waits for a person. Additive.
+    /// Documents held for manual reconciliation that nobody ruled on yet — each waits for a
+    /// person. Additive.
     pub manual_reconciliation: i64,
+    /// Documents a person ruled "not accepted": settled, waiting for nobody, never in
+    /// `attention`. Additive; OMITTED when 0 and read as 0 when absent, as
+    /// [`Self::detached_shifts`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ruled_out_documents: i64,
     /// Unused offline codes. Additive.
     pub offline_codes_free: i64,
     /// Seconds of offline work this calendar month, and the legal limit. Additive.
@@ -369,14 +375,16 @@ pub struct StatusResponse {
     pub pending_restart: Option<PendingRestart>,
     /// How many DETACHED shifts the register holds — shifts closed offline whose Z the tax
     /// service has not received yet, after which the next shift was opened (design "a new shift
-    /// during a long outage"; `shifts::detached_for_fn`). Additive, and the ONE exception to the
-    /// null policy above: OMITTED when 0, so the answer for a register without one is
-    /// byte-for-byte what it was before the field existed; read as 0 when absent.
+    /// during a long outage"; `shifts::detached_for_fn`). Additive, and with
+    /// [`Self::ruled_out_documents`] the exception to the null policy above: OMITTED when 0, so
+    /// the answer for a register without one is byte-for-byte what it was before the field
+    /// existed; read as 0 when absent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub detached_shifts: i64,
 }
 
-/// `skip_serializing_if` of [`StatusResponse::detached_shifts`].
+/// `skip_serializing_if` of [`StatusResponse::detached_shifts`] and
+/// [`StatusResponse::ruled_out_documents`].
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }

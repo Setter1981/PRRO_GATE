@@ -1697,8 +1697,8 @@ async fn result_html(
         return s;
     };
     let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
-    let (state_word, tone) =
-        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    let (state_word, tone) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
+        .unwrap_or(("невідомий стан", Tone::Warn));
     s.push_str(&format!("<h2>Видано: {} № {}</h2><dl>", esc(kind), d.lnd));
     match (&d.server_fiscal_no, d.offline_origin) {
         (Some(n), _) => s.push_str(&format!(

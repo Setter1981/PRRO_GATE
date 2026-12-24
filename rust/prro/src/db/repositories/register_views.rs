@@ -9,6 +9,7 @@
 use sqlx::SqlitePool;
 
 use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
+use super::fiscal_documents::ruled_out_sql;
 use crate::db::models::enums::Severity;
 
 /// The register's current shift: who opened it and when.
@@ -211,7 +212,8 @@ pub struct HeldOfflineDocument {
 /// `CANCELLED` cohort of a `NotAcceptedOffline` ruling. The cohort is identified exactly as
 /// the ruling made it (`delivery_reservation::offline_cohort_cleanup`): a `CANCELLED`
 /// offline-issued document of the SAME offline session at a HIGHER local number than a
-/// held document the ruling marked `chain_superseded_at` (only that ruling sets it).
+/// document the ruling took out (`fiscal_documents::is_ruled_out`; one ruled out ONLINE is of no
+/// offline session).
 pub async fn held_offline_documents(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -226,10 +228,10 @@ pub async fn held_offline_documents(
                       SELECT 1 FROM fiscal_documents h \
                        WHERE h.fiscal_number = fd.fiscal_number \
                          AND h.offline_session_id = fd.offline_session_id \
-                         AND h.state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                         AND h.chain_superseded_at IS NOT NULL \
+                         AND {held_ruled_out} \
                          AND h.lnd < fd.lnd))) \
-         ORDER BY fd.lnd ASC"
+         ORDER BY fd.lnd ASC",
+        held_ruled_out = ruled_out_sql!("h."),
     );
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
@@ -306,24 +308,23 @@ type ShiftRow = (
 //
 // A Z that is not dead: the complement of what `ux_fd_fn_zrn` leaves out (migrations 050 / 057),
 // `ABORTED` with it.
-const SHIFT_SELECT: &str =
+const SHIFT_SELECT: &str = concat!(
     "SELECT s.shift_id, s.state, s.opened_by_cashier_id, s.closed_by_cashier_id, \
         (SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'SHIFT_OPEN' ORDER BY fd.lnd ASC LIMIT 1), \
         COALESCE((SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'Z_REPORT' \
-           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') \
-           AND NOT (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                    AND fd.chain_superseded_at IS NOT NULL) \
-           ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
+           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') AND NOT ",
+    ruled_out_sql!("fd."),
+    " ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
         (SELECT fd.z_report_number FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'Z_REPORT' \
-           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') \
-           AND NOT (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                    AND fd.chain_superseded_at IS NOT NULL) \
-           ORDER BY fd.lnd DESC LIMIT 1), \
+           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') AND NOT ",
+    ruled_out_sql!("fd."),
+    " ORDER BY fd.lnd DESC LIMIT 1), \
         s.cash_balance_kop, s.opening_cash_mode \
-     FROM shifts s";
+     FROM shifts s"
+);
 
 fn shift_from_row(r: ShiftRow) -> Option<ShiftSummary> {
     Some(ShiftSummary {
@@ -379,6 +380,9 @@ pub struct DocumentView {
     pub lnd: i64,
     pub doc_type: String,
     pub state: String,
+    /// A person ruled the document "not accepted" (`fiscal_documents::is_ruled_out`): nobody is
+    /// waited for.
+    pub ruled_out: bool,
     pub business_ts: String,
     pub total_sum_kop: Option<i64>,
     /// The tax service's fiscal number (online, or once an offline document is delivered).
@@ -400,54 +404,60 @@ pub struct DocumentView {
     pub header_snapshot_id: Option<i64>,
 }
 
-type DocRow = (
-    Vec<u8>,
-    i64,
-    String,
-    String,
-    String,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-    bool,
-    String,
-    Option<i64>,
-    Option<Vec<u8>>,
-    Option<String>,
-    Option<Vec<u8>>,
-    Option<i64>,
-    Option<i64>,
-);
+/// By column name: one column more than sqlx reads into a tuple.
+#[derive(sqlx::FromRow)]
+struct DocRow {
+    document_id: Vec<u8>,
+    lnd: i64,
+    doc_type: String,
+    state: String,
+    ruled_out: bool,
+    business_ts: String,
+    total_sum_kop: Option<i64>,
+    server_no: Option<String>,
+    offline_code: Option<String>,
+    offline_origin: bool,
+    payload_json: String,
+    signing_config_snapshot_id: Option<i64>,
+    shift_id: Option<Vec<u8>>,
+    signed_by_cashier_id: Option<String>,
+    unsigned_xml_sha256: Option<Vec<u8>>,
+    z_report_number: Option<i64>,
+    header_snapshot_id: Option<i64>,
+}
 
 fn doc_select() -> String {
     format!(
-        "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.state, fd.business_ts, fd.total_sum_kop, \
-                NULLIF(fd.server_fiscal_no, ''), {OFFLINE_CODE_SQL}, \
-                fd.offline_fiscal_no IS NOT NULL, fd.payload_json, \
+        "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.state, {ruled_out} AS ruled_out, \
+                fd.business_ts, fd.total_sum_kop, \
+                NULLIF(fd.server_fiscal_no, '') AS server_no, {OFFLINE_CODE_SQL} AS offline_code, \
+                fd.offline_fiscal_no IS NOT NULL AS offline_origin, fd.payload_json, \
                 fd.signing_config_snapshot_id, fd.shift_id, fd.signed_by_cashier_id, \
                 fd.unsigned_xml_sha256, fd.z_report_number, fd.header_snapshot_id \
-         FROM fiscal_documents fd"
+         FROM fiscal_documents fd",
+        ruled_out = ruled_out_sql!("fd."),
     )
 }
 
 fn doc_from_row(r: DocRow) -> Option<DocumentView> {
     Some(DocumentView {
-        document_id: r.0.as_slice().try_into().ok()?,
-        lnd: r.1,
-        doc_type: r.2,
-        state: r.3,
-        business_ts: r.4,
-        total_sum_kop: r.5,
-        server_fiscal_no: r.6,
-        offline_code: r.7,
-        offline_origin: r.8,
-        payload_json: r.9,
-        signing_config_snapshot_id: r.10,
-        shift_id: r.11,
-        signed_by_cashier_id: r.12,
-        unsigned_xml_sha256: r.13,
-        z_report_number: r.14,
-        header_snapshot_id: r.15,
+        document_id: r.document_id.as_slice().try_into().ok()?,
+        lnd: r.lnd,
+        doc_type: r.doc_type,
+        state: r.state,
+        ruled_out: r.ruled_out,
+        business_ts: r.business_ts,
+        total_sum_kop: r.total_sum_kop,
+        server_fiscal_no: r.server_no,
+        offline_code: r.offline_code,
+        offline_origin: r.offline_origin,
+        payload_json: r.payload_json,
+        signing_config_snapshot_id: r.signing_config_snapshot_id,
+        shift_id: r.shift_id,
+        signed_by_cashier_id: r.signed_by_cashier_id,
+        unsigned_xml_sha256: r.unsigned_xml_sha256,
+        z_report_number: r.z_report_number,
+        header_snapshot_id: r.header_snapshot_id,
     })
 }
 

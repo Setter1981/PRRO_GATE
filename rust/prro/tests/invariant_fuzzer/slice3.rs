@@ -199,8 +199,9 @@ pub struct S3Model {
     /// lnds that reached the tax service — a server fiscal number was stamped (observed at
     /// `SENT` / `KVT1` / `KVT2` / `ACK`; the number stays when a document moves on).
     sfn_lnds: BTreeSet<i64>,
-    /// lnds the operator's `NotAcceptedOffline` ruling marked chain-superseded: the held document
-    /// itself, and only it (`delivery_reservation.rs`, the sole writer of `chain_superseded_at`).
+    /// lnds the operator's "not accepted" ruling (`NotAccepted` online, `NotAcceptedOffline`
+    /// offline) marked chain-superseded: the held document itself, and only it
+    /// (`delivery_reservation.rs` `mark_ruled_out`, the sole writer of `chain_superseded_at`).
     superseded: BTreeSet<i64>,
     /// The cached cashier roles (`cashier_roles`): cashier → senior. Unknown ⇒ ordinary, as
     /// production reads it.
@@ -349,8 +350,8 @@ impl S3Model {
         }
     }
 
-    /// The ruling just released the held offline document `lnd` to manual reconciliation: it is
-    /// the one document production stamps `chain_superseded_at` on.
+    /// The "not accepted" ruling just released the held document `lnd` to manual reconciliation: it
+    /// is the one document production stamps `chain_superseded_at` on.
     pub fn record_ruling(&mut self, lnd: i64) {
         self.superseded.insert(lnd);
     }
@@ -461,18 +462,16 @@ impl S3Model {
         self.session_hex = Some(session_hex);
     }
 
-    /// A document is "ruled out" — neither counts nor blocks (`shift_release.rs` `RULED_OUT_SQL`):
-    /// cancelled, aborted, rejected before it got a server number, or an offline document in manual
-    /// reconciliation the ruling superseded that never got one. (`REJECTED` never carries a server
-    /// number: a post-SEND refusal goes to manual reconciliation, never `REJECTED` — the A.3 pin.)
-    fn ruled_out(&self, model: &RefModel, lnd: i64, st: DocState) -> bool {
+    /// A document neither counts nor blocks (`shift_release.rs` `dead_sql`): never owed —
+    /// cancelled, aborted, rejected before it got a server number (`fiscal_documents`
+    /// `NEVER_OWED_SQL`) — or ruled out by a person, online or offline: in manual reconciliation
+    /// with the ruling's mark (`RULED_OUT_SQL`). (`REJECTED` never carries a server number: a
+    /// post-SEND refusal goes to manual reconciliation, never `REJECTED` — the A.3 pin.)
+    fn dead(&self, lnd: i64, st: DocState) -> bool {
         matches!(
             st,
             DocState::Cancelled | DocState::Aborted | DocState::Rejected
-        ) || (st == DocState::RequiresManualReconciliation
-            && model.offline_origin_lnds.contains(&lnd)
-            && self.superseded.contains(&lnd)
-            && !self.sfn_lnds.contains(&lnd))
+        ) || (st == DocState::RequiresManualReconciliation && self.superseded.contains(&lnd))
     }
 
     /// `ZBy` — the write path's pre-step (`inline.rs` `release_for_senior_z`) and the release's
@@ -512,30 +511,25 @@ impl S3Model {
             .range(open_lnd..)
             .map(|(l, s)| (*l, *s))
             .collect();
-        // P5 — no closing document of the shift other than a ruled-out one.
+        // P5 — no closing document of the shift other than a dead one.
         for (lnd, st) in &shift_docs {
             let closing =
                 model.shift_lifecycle_lnds.contains(lnd) && !model.shift_open_lnds.contains(lnd);
-            if closing
-                && !matches!(
-                    st,
-                    DocState::Cancelled | DocState::Aborted | DocState::Rejected
-                )
-            {
+            if closing && !self.dead(*lnd, *st) {
                 return ZByVerdict::Refused("SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT");
             }
         }
-        // P6 — every document of the shift accepted or ruled out.
+        // P6 — every document of the shift accepted or dead.
         for (lnd, st) in &shift_docs {
-            if *st != DocState::Ack && !self.ruled_out(model, *lnd, *st) {
+            if *st != DocState::Ack && !self.dead(*lnd, *st) {
                 return ZByVerdict::Refused("SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT");
             }
         }
-        // P7 — the ruling happened in this shift.
-        if !shift_docs
-            .iter()
-            .any(|(lnd, _)| self.superseded.contains(lnd))
-        {
+        // P7 — an OFFLINE ruling happened in this shift: only it follows an escalation of the
+        // shift (an online ruling never does).
+        if !shift_docs.iter().any(|(lnd, _)| {
+            self.superseded.contains(lnd) && model.offline_origin_lnds.contains(lnd)
+        }) {
             return ZByVerdict::Refused("SHIFT_RELEASE_NO_RULING");
         }
         // P8 — the seed is the active chain tip. Not re-derived: the harness's phase-C tip check
@@ -585,7 +579,7 @@ impl S3Model {
                     return ZByVerdict::Refused("SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE");
                 }
                 let st = model.docs.get(lnd).copied().unwrap_or(DocState::Prepared);
-                if !self.ruled_out(model, *lnd, st) {
+                if !self.dead(*lnd, st) {
                     return ZByVerdict::Refused("SHIFT_RELEASE_SESSION_UNDELIVERED");
                 }
             }

@@ -33,6 +33,7 @@ fn healthy(shift_seconds: Option<i64>) -> Counters {
     Counters {
         offline_backlog: 0,
         manual_reconciliation: 0,
+        ruled_out: 0,
         offline_codes_free: 10,
         offline_month_seconds_used: 0,
         offline_enabled: true,

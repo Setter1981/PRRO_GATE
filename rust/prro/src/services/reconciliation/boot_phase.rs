@@ -2319,6 +2319,24 @@ pub(crate) async fn initialise_fresh_node_state_tx(
     Ok(())
 }
 
+/// How many documents of the register are in flight or wait for something: everything but `ACK` /
+/// `REJECTED` / `CANCELLED` / `ABORTED` and a document a person ruled out
+/// (`fiscal_documents::is_ruled_out`). The "nothing in flight" of [`recover_refused_shift_open`]
+/// and [`recover_refused_close`].
+async fn documents_not_settled(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
+           AND state NOT IN ('ACK', 'REJECTED', 'CANCELLED', 'ABORTED') AND NOT {}",
+        fiscal_documents::RULED_OUT_SQL
+    ))
+    .bind(fiscal_number)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 /// P1 2026-12-13 — boot recovery of a register dead-ended by a DEFINITE tax-service
 /// refusal of its online `SHIFT_OPEN` that the inline reject arm escalated to manual
 /// reconciliation (edge 4).  The shift was never opened at the tax service (spec §16.7:
@@ -2334,8 +2352,8 @@ pub(crate) async fn initialise_fresh_node_state_tx(
 ///   3. the escalation is the inline SHIFT_OPEN / Z reject arm's, from `OPENING`, for
 ///      that document (`INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL` — not a drain, boot,
 ///      convergence or operator escalation, and not a refused Z from `CLOSING`);
-///   4. the register has nothing in flight (every document `ACK` / `REJECTED` /
-///      `CANCELLED` / `ABORTED`) and no `OPENING` / `OPEN` / `DRAINING` offline session.
+///   4. the register has nothing in flight ([`documents_not_settled`]) and no `OPENING` / `OPEN` /
+///      `DRAINING` offline session.
 async fn recover_refused_shift_open(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -2394,13 +2412,7 @@ async fn recover_refused_shift_open(
                 return Ok(false);
             }
             // 4. Nothing in flight, no live offline session.
-            let in_flight: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
-                   AND state NOT IN ('ACK', 'REJECTED', 'CANCELLED', 'ABORTED')",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let in_flight = documents_not_settled(tx, &fn_owned).await?;
             let sessions: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? \
                    AND state IN ('OPENING', 'OPEN', 'DRAINING')",
@@ -2471,8 +2483,8 @@ async fn recover_refused_shift_open(
 ///   3. manual reconciliation only: the escalation is the inline SHIFT_OPEN / Z reject
 ///      arm's, from `CLOSING`, for that document (`INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL`
 ///      — not a drain, boot, convergence or operator escalation, nor a refused open);
-///   4. the register has nothing in flight (every document `ACK` / `REJECTED` /
-///      `CANCELLED` / `ABORTED`) and no `OPENING` / `OPEN` / `DRAINING` offline session.
+///   4. the register has nothing in flight ([`documents_not_settled`]) and no `OPENING` / `OPEN` /
+///      `DRAINING` offline session.
 async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow::Result<bool> {
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
@@ -2538,13 +2550,7 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
                 }
             }
             // 4. Nothing in flight, no live offline session.
-            let in_flight: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
-                   AND state NOT IN ('ACK', 'REJECTED', 'CANCELLED', 'ABORTED')",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let in_flight = documents_not_settled(tx, &fn_owned).await?;
             let sessions: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? \
                    AND state IN ('OPENING', 'OPEN', 'DRAINING')",

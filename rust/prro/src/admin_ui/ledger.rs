@@ -311,8 +311,8 @@ fn number_html(d: &DocumentView) -> String {
 }
 
 fn doc_state_badge(d: &DocumentView) -> String {
-    let (w, t) =
-        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    let (w, t) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
+        .unwrap_or(("невідомий стан", Tone::Warn));
     badge(w, t)
 }
 

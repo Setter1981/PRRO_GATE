@@ -71,7 +71,7 @@ pub enum ReleaseRefused {
         doc_type: String,
         state: String,
     },
-    /// P7 — no document of the shift carries `chain_superseded_at`: no ruling happened.
+    /// P7 — no offline document of the shift is ruled out: no ruling left the shift here.
     NoRuling,
     /// P8 — the node's chain seed is not the active chain tip.
     SeedNotChainTip,
@@ -144,7 +144,7 @@ impl ReleaseRefused {
                 "document lnd {lnd} ({doc_type}, {state}) is neither accepted nor ruled out \
                  by the operator — the shift cannot be released over it"
             ),
-            Self::NoRuling => "no document of the shift was ruled out by the operator \
+            Self::NoRuling => "no offline document of the shift was ruled out by the operator \
                  (no chain_superseded_at) — run resolve-operator-pending first"
                 .to_string(),
             Self::SeedNotChainTip => "the register's chain seed is not its chain tip — the \
@@ -297,13 +297,15 @@ struct Facts {
     session: Option<(OfflineSessionId, OfflineSessionState)>,
 }
 
-/// A document of the shift is "ruled out" — it neither counts nor blocks: cancelled,
-/// aborted, rejected before it got a server number, or the held document of a ruling (an
-/// offline document in manual reconciliation whose chain was superseded by the ruling).
-const RULED_OUT_SQL: &str = "( state IN ('CANCELLED','ABORTED') \
-       OR (state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = '') \
-       OR (state = 'REQUIRES_MANUAL_RECONCILIATION' AND offline_fiscal_no IS NOT NULL \
-           AND chain_superseded_at IS NOT NULL AND COALESCE(server_fiscal_no, '') = '') )";
+/// A dead document of the shift neither counts nor blocks: never owed to the tax service, or
+/// ruled out by a person, online or offline (the shared table, `fiscal_documents::is_ruled_out`).
+fn dead_sql() -> String {
+    format!(
+        "({} OR {})",
+        fiscal_documents::NEVER_OWED_SQL,
+        fiscal_documents::RULED_OUT_SQL
+    )
+}
 
 /// P3: the register has a delivery reservation in flight (`RESERVED_NOT_STARTED` /
 /// `CALL_STARTED`) or awaiting the operator's ruling (`PENDING_APPLY`). The one check, shared
@@ -407,15 +409,14 @@ async fn check(
         return Ok(Err(ReleaseRefused::ShiftOpenNotAccepted));
     }
 
-    // P5 — no closing document of the shift other than a ruled-out one.
+    // P5 — no closing document of the shift other than a dead one.
     // ordering-justified: `lnd` is unique per register (`ux_fd_fn_lnd`) — a total order.
-    let close: Option<(i64, String)> = sqlx::query_as(
+    let dead = dead_sql();
+    let close: Option<(i64, String)> = sqlx::query_as(&format!(
         "SELECT lnd, state FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') \
-           AND NOT ( state IN ('CANCELLED','ABORTED') \
-                     OR (state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = '') ) \
-         ORDER BY lnd LIMIT 1",
-    )
+           AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') AND NOT {dead} \
+         ORDER BY lnd LIMIT 1"
+    ))
     .bind(fiscal_number)
     .bind(DbShiftId(shift_id))
     .fetch_optional(&mut *conn)
@@ -424,12 +425,12 @@ async fn check(
         return Ok(Err(ReleaseRefused::CloseDocumentPresent { lnd, state }));
     }
 
-    // P6 — every document of the shift is accepted (ACK) or ruled out.
+    // P6 — every document of the shift is accepted (ACK) or dead.
     // ordering-justified: `lnd` is unique per register — a total order.
     let open_doc: Option<(i64, String, String)> = sqlx::query_as(&format!(
         "SELECT lnd, doc_type, state FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
-           AND NOT ( (state = 'ACK' AND COALESCE(server_fiscal_no, '') != '') OR {RULED_OUT_SQL} ) \
+           AND NOT ( (state = 'ACK' AND COALESCE(server_fiscal_no, '') != '') OR {dead} ) \
          ORDER BY lnd LIMIT 1"
     ))
     .bind(fiscal_number)
@@ -444,11 +445,14 @@ async fn check(
         }));
     }
 
-    // P7 — the ruling happened: a document of the shift carries `chain_superseded_at`.
-    let ruled: i64 = sqlx::query_scalar(
+    // P7 — the ruling that leaves a shift here happened: an OFFLINE document of the shift is ruled
+    // out. A ruling on an online document never sends a shift to manual reconciliation, so it does
+    // not explain why this one is there.
+    let ruled: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
-           AND chain_superseded_at IS NOT NULL",
-    )
+           AND offline_fiscal_no IS NOT NULL AND {}",
+        fiscal_documents::RULED_OUT_SQL
+    ))
     .bind(fiscal_number)
     .bind(DbShiftId(shift_id))
     .fetch_one(&mut *conn)
@@ -482,7 +486,7 @@ async fn check(
         // (`ux_fd_fn_lnd`) — a total order.
         let undelivered: Option<(i64, String)> = sqlx::query_as(&format!(
             "SELECT lnd, state FROM fiscal_documents WHERE offline_session_id = ? \
-               AND NOT {RULED_OUT_SQL} ORDER BY lnd LIMIT 1"
+               AND NOT {dead} ORDER BY lnd LIMIT 1"
         ))
         .bind(&id)
         .fetch_optional(&mut *conn)
@@ -526,8 +530,9 @@ async fn check(
     }))
 }
 
-/// The receipts of the shift the tax service did not accept: the ruling's held document(s)
-/// and the successors it cancelled (not the session's own opening/closing documents).
+/// The receipts of the shift the tax service did not accept: the ruled-out document(s), online or
+/// offline, and the successors a ruling cancelled (not the session's own opening/closing
+/// documents).
 async fn ruled_out_receipts(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
@@ -535,17 +540,17 @@ async fn ruled_out_receipts(
 ) -> sqlx::Result<Vec<RuledOutReceipt>> {
     // ordering-justified: `lnd` is unique per register — a total order.
     let rows: Vec<ReceiptRow> =
-        sqlx::query_as(
+        sqlx::query_as(&format!(
             "SELECT lnd, doc_type, state, offline_fiscal_no, \
                     (SELECT c.dps_code FROM offline_codes c \
                       WHERE c.consumed_by_document_id = fiscal_documents.document_id), \
                     business_ts, total_sum_kop, payload_json \
              FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
                AND doc_type NOT IN ('OFFLINE_SESSION_BEGIN','OFFLINE_SESSION_END') \
-               AND ( state = 'CANCELLED' \
-                     OR (state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NOT NULL) ) \
+               AND ( state = 'CANCELLED' OR {} ) \
              ORDER BY lnd",
-        )
+            fiscal_documents::RULED_OUT_SQL
+        ))
         .bind(fiscal_number)
         .bind(DbShiftId(shift_id))
         .fetch_all(&mut *conn)
@@ -940,7 +945,7 @@ mod tests {
             ),
             (
                 ReleaseRefused::NoRuling,
-                "no document of the shift was ruled out",
+                "no offline document of the shift was ruled out",
             ),
             (
                 ReleaseRefused::SeedNotChainTip,

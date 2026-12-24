@@ -24,9 +24,9 @@
 //!      (`Opening -> Closed` for a never-opened shift; `Closing -> Opened` for a not-closed one);
 //!   2. it runs the repository core [`complete_operator_pending`] (document `Sending -> Sent`/`RMR`,
 //!      SFN, origin-split seed, `APPLIED`, pointer clear, verified mode target);
-//!   3. a not-accepted ruling on an OFFLINE document gives back the Z numbers of the Z reports it
-//!      took out of the chain (no gap in the register's Z numbering — migration 057). It is one of
-//!      two: `NotAcceptedOffline` cancels the offline documents behind it,
+//!   3. a not-accepted ruling, online or offline, gives back the Z numbers of the Z reports it ruled
+//!      out or cancelled (no gap in the register's Z numbering — migration 057). On an OFFLINE
+//!      document it is one of two: `NotAcceptedOffline` cancels the offline documents behind it,
 //!      `NotAcceptedOfflineDeliverRest` keeps them for the drain ([`DeliverRestRefused`] — where it
 //!      may not), names them in the row, and names a kept Z that still counts the ruled-out
 //!      document;
@@ -323,8 +323,8 @@ pub async fn complete_operator_resolution_as(
     let result = complete_operator_pending(tx, reservation_id, resolution.clone()).await?;
 
     // 4a. The Z numbers of the Z reports this ruling took out of the chain — the held document's
-    //     own and every cancelled one's — go back to the counter.
-    let z_numbers_given_back = if resolution.rules_out_offline() {
+    //     own, online or offline, and every cancelled one's — go back to the counter.
+    let z_numbers_given_back = if not_accepted {
         let mut ruled_out: Vec<DocumentId> =
             result.cancelled_cohort.iter().map(|(id, _)| *id).collect();
         ruled_out.push(doc_id);

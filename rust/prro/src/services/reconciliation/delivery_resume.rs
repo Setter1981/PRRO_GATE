@@ -673,9 +673,9 @@ async fn live_docs(
     sqlx::query_as(&format!(
         "SELECT offline_session_id, state, server_fiscal_no FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? AND doc_type IN {doc_types} \
-           AND state NOT IN ('ABORTED','REJECTED','CANCELLED') \
-           AND NOT (state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NOT NULL) \
-         ORDER BY lnd"
+           AND state NOT IN ('ABORTED','REJECTED','CANCELLED') AND NOT {} \
+         ORDER BY lnd",
+        fiscal_documents::RULED_OUT_SQL
     ))
     .bind(fiscal_number)
     .bind(DbShiftId(shift_id))

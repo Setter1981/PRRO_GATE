@@ -130,7 +130,9 @@ reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escal
 3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
    `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
    time, total, items) and in the service log (WARN, "Receipts the tax service did not accept —
-   re-issue them online"). The Z counts only what the tax service accepted
+   re-issue them online"). The list also names a receipt of the shift ruled `not-accepted` while the
+   register was online (no offline number): if it was rung again then, do not ring it a second time.
+   The Z counts only what the tax service accepted
    (`next_z_preview` in the same row). Then open the next shift as usual.
 
 **Refusals** (the Z is refused, nothing changes, a WARNING `SHIFT_RELEASE_REFUSED` row names the
@@ -142,9 +144,9 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_NODE_MODE` | the register is not `GOING_ONLINE`/`ONLINE` | resolve the stop / block first |
 | `SHIFT_RELEASE_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
 | `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the shift was not opened online with the tax service | escalate (not covered) |
-| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document | escalate |
+| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document (one ruled "not accepted" does not count) | escalate |
 | `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` | a document of the shift is in flight / undelivered / not ruled on | let the drain finish or rule first |
-| `SHIFT_RELEASE_NO_RULING` | no ruling on the shift | `resolve-operator-pending` first |
+| `SHIFT_RELEASE_NO_RULING` | no "not accepted" ruling on an offline document of the shift | `resolve-operator-pending` first |
 | `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
 | `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
 | `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked, or its answer is behind (it named an older document of ours) | retry later |
@@ -345,6 +347,19 @@ the same document again, at most three attempts in all; after them it only asks.
 shift open (`SHIFT_OPEN`) and a Z report (`Z_REPORT`): accepted, the shift opens / closes with it.
 An online `SHIFT_CLOSE` is NOT sent again: `resolve-operator-pending`. The offline session's END (an
 online document too) IS, while its session is being delivered (above).
+
+**After `not-accepted` on such an online document** the register is `ONLINE` at once and the document
+is settled, exactly as one ruled `not-accepted-offline`: it stays in manual reconciliation with the
+mark of the ruling, the page shows it «не прийнято — рішення ухвалено», and it asks for nothing — it
+is not among the documents that need a person (`manual_reconciliation` and `attention` of
+`/v1/status`; it is counted apart, `ruled_out_documents`), and it stops neither the senior cashier's
+Z (§3.3), nor `adopt-register`, nor `check-before-deregistration`, nor the start's recoveries. The
+chain does not move: such a document was never part of it. A receipt is rung again; its excise stamps
+are free for that. A Z's number goes back to the counter in the ruling itself (`z_numbers_given_back`
+in the `OPERATOR_COMPLETION` row) and the shift, open again, closes with a new Z that carries it.
+Rule so only when the tax service really does not have the document. An online document ruled
+`not-accepted` by a version before this one carries no mark: it goes on being shown and counted as
+waiting for a person («не прийнято — потрібна людина»), and nothing marks it afterwards.
 
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
 latest document first. Already ours — the document is recorded as accepted with the tax service's

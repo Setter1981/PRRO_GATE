@@ -6647,9 +6647,13 @@ async fn s3_step_inner(
         // The frozen re-sync drops a held shift's drawer; the release can bring it back.
         slice3::HeldShiftDrawer::keep(held_drawer, ctx, model).await;
     }
+    // Either "not accepted" ruling: the origin cross-check refuses the wrong one with the hold
+    // intact.
     if let (
-        Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline),
-        Some((lnd, false, _, _)),
+        Op::OperatorComplete(
+            OperatorResolutionKind::NotAccepted | OperatorResolutionKind::NotAcceptedOffline,
+        ),
+        Some((lnd, _, _, _)),
     ) = (op, held_before)
     {
         if model.held_reservation.is_none()

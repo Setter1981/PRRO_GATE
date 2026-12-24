@@ -943,6 +943,7 @@ pub async fn build_status_at(
         key_expiry_warning,
         offline_backlog: counters.offline_backlog,
         manual_reconciliation: counters.manual_reconciliation,
+        ruled_out_documents: counters.ruled_out,
         offline_codes_free: counters.offline_codes_free,
         offline_month_seconds_used: counters.offline_month_seconds_used,
         offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,

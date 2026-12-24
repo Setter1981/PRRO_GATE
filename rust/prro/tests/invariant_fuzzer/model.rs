@@ -370,8 +370,8 @@ pub struct RefModel {
     /// shift is not in manual reconciliation by a drain stop (another escalation, or none).
     pub drain_stop_from: Option<ShiftState>,
 
-    /// lnds a `NotAcceptedOffline` ruling put out of the chain — prod's `chain_superseded_at` on
-    /// the held document itself (never cleared).
+    /// lnds a "not accepted" ruling (`NotAccepted` online, `NotAcceptedOffline` offline) took
+    /// out — prod's `chain_superseded_at` on the held document itself (never cleared).
     pub ruled_out_lnds: BTreeSet<i64>,
 
     /// The first lnd of the register's latest offline session (its BEGIN): an offline-origin
@@ -1558,6 +1558,11 @@ impl RefModel {
             _ => DocState::RequiresManualReconciliation,
         };
         self.docs.insert(held_lnd, new_doc_state);
+        // An ONLINE "not accepted" marks the document too (`delivery_reservation.rs`
+        // `mark_ruled_out`); the chain does not move by it. `MacReseed` leaves no mark.
+        if matches!(kind, OperatorResolutionKind::NotAccepted) {
+            self.ruled_out_lnds.insert(held_lnd);
+        }
         self.mode = node_mode_from_str(witness.node_mode);
         // k3y: the §3.4 shift edge commits with the rest of the completion (ONE tx).
         if let Some(to) = shift_after {

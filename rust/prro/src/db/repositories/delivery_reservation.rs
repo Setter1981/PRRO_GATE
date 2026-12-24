@@ -1994,8 +1994,10 @@ pub enum CompletionError {
 /// 3. the origin-split effect per resolution:
 ///    - `Accepted{F}` — stamp F; **online** advances the seed from the document's immutable
 ///      `unsigned_xml_sha256`, **offline** performs zero seed writes (chain already advanced);
-///    - `NotAccepted` (online) — document `Sending -> RequiresManualReconciliation`, seed unchanged;
-///    - `MacReseed{seed}` — install the operator seed, move the document to its manual state;
+///    - `NotAccepted` (online) — document `Sending -> RequiresManualReconciliation`, marked ruled
+///      out (`fiscal_documents::is_ruled_out`), seed unchanged;
+///    - `MacReseed{seed}` — install the operator seed, move the document to its manual state
+///      (unmarked: nobody ruled whether the tax service has it);
 /// 4. mark `APPLIED` and clear the active pointer (the sole pointer-clearing branch, §3.4);
 /// 5. select the mode target — `GOING_ONLINE` iff an active OPEN/DRAINING offline session exists,
 ///    else `ONLINE` — and CAS the node out of STOP_MODE.
@@ -2197,7 +2199,10 @@ pub async fn complete_operator_pending(
         }
         OperatorResolution::NotAccepted => {
             // Online-origin not-accepted (the cross-check ensured `online`): manual/terminal,
-            // seed unchanged.
+            // marked ruled out like an offline one. The seed is unchanged, and so is every
+            // reader of the chain: the document never moved the seed (it was not issued), so its
+            // `previous_hash` — what the mark makes the tip projection answer — IS the seed.
+            mark_ruled_out(tx, doc_id).await?;
             doc_to_rmr(tx, doc_id).await?;
         }
         OperatorResolution::NotAcceptedOffline
@@ -2262,17 +2267,10 @@ pub async fn complete_operator_pending(
             // the tip — otherwise an NC-03 boot resurrects THIS doc's hash instead of the rewound seed
             // (H0). SAME tx as the rewind + `doc_to_rmr` (atomicity is load-bearing:
             // a crash between a committed rewind and a separate marker write would leave seed=H0 with
-            // no marker → boot re-picks H1). Set once; ONLY this arm sets it —
-            // `is_issued`/RMR-state alone never marks (bd PRRO_GATE-2nk). With the tail kept it
-            // says the same — the tax service never took it — and the tip is the tail's last.
-            sqlx::query(
-                "UPDATE fiscal_documents SET chain_superseded_at = datetime('now') \
-                 WHERE document_id = ? AND chain_superseded_at IS NULL",
-            )
-            .bind(DbDocumentId(doc_id))
-            .execute(&mut **tx)
-            .await
-            .map_err(CompletionError::Db)?;
+            // no marker → boot re-picks H1). `is_issued`/RMR-state alone never marks (bd
+            // PRRO_GATE-2nk). With the tail kept it says the same — the tax service never took
+            // it — and the tip is the tail's last.
+            mark_ruled_out(tx, doc_id).await?;
             doc_to_rmr(tx, doc_id).await?;
         }
         OperatorResolution::MacReseed { seed } => {
@@ -2504,6 +2502,24 @@ fn hex_lower_bytes(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Mark the document of a "not accepted" ruling, online or offline, as ruled out by a person
+/// (`fiscal_documents::is_ruled_out`) — the only writer of `chain_superseded_at`, always beside
+/// [`doc_to_rmr`] in the ruling's transaction. Set once.
+async fn mark_ruled_out(
+    tx: &mut WriteTxConn<'_>,
+    doc_id: DocumentId,
+) -> Result<(), CompletionError> {
+    sqlx::query(
+        "UPDATE fiscal_documents SET chain_superseded_at = datetime('now') \
+         WHERE document_id = ? AND chain_superseded_at IS NULL",
+    )
+    .bind(DbDocumentId(doc_id))
+    .execute(&mut **tx)
+    .await
+    .map_err(CompletionError::Db)?;
+    Ok(())
 }
 
 /// Move a `Sending` document to `RequiresManualReconciliation` (the operator manual/terminal edge,

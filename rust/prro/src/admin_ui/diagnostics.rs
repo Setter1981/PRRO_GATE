@@ -393,6 +393,12 @@ async fn register_lines(
                 "Документи на ручній звірці: {}",
                 s.manual_reconciliation
             ));
+            if s.ruled_out_documents > 0 {
+                out.push(format!(
+                    "Документи, про які вже вирішено «не прийнято» (нічого не потребують): {}",
+                    s.ruled_out_documents
+                ));
+            }
             if s.attention.is_empty() {
                 out.push("Потребує уваги: ні".into());
             } else {

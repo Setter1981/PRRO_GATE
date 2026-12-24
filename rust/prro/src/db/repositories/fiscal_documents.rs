@@ -1201,8 +1201,8 @@ pub async fn newest_submitted_doc(
 }
 
 /// One Z report or offline-session BEGIN / END of a register:
-/// `(lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)`.
-pub type ClosingDocRow = (i64, String, String, Option<i64>, Option<String>);
+/// `(lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, chain_superseded_at IS NOT NULL)`.
+pub type ClosingDocRow = (i64, String, String, Option<i64>, Option<String>, bool);
 
 /// The register's Z reports and offline-session BEGIN / END documents (the offline notices), in
 /// chain order — the documents Order 317 (section III point 2) wants delivered before a
@@ -1215,7 +1215,8 @@ pub async fn z_and_offline_notice_docs(
     sqlx::query_as::<_, ClosingDocRow>(
         // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is scoped
         // to one register, so `lnd` is a total order — the first one reported is always the same.
-        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, \
+                chain_superseded_at IS NOT NULL FROM fiscal_documents \
          WHERE fiscal_number = ? \
            AND doc_type IN ('Z_REPORT', 'OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END') \
          ORDER BY lnd ASC",
@@ -1724,6 +1725,65 @@ pub fn is_issued(
     }
 }
 
+/// **Where a document in manual reconciliation stands** — the ONE definition, read by everything
+/// that asks "does a person still have to decide about this document?". Derived from the row,
+/// never stored:
+///
+/// | standing | `state` | `chain_superseded_at` | meaning |
+/// |---|---|---|---|
+/// | **ruled out** ([`is_ruled_out`], [`RULED_OUT_SQL`]) | `REQUIRES_MANUAL_RECONCILIATION` | set | a person ruled "not accepted" (`NotAccepted`, `NotAcceptedOffline`, `NotAcceptedOfflineDeliverRest`): the tax service does not have it, nothing will ever send it — a dead document that asks for nothing |
+/// | **undecided** ([`is_undecided`], [`UNDECIDED_SQL`]) | `REQUIRES_MANUAL_RECONCILIATION` | NULL | nobody ruled: it waits for a person |
+/// | **never owed** ([`NEVER_OWED_SQL`]) | `CANCELLED`, `ABORTED`; `REJECTED` without a server number | — | never the tax service's: cancelled behind a ruled-out document, refused before it was issued, or refused by the tax service |
+/// | everything else | any other state | — | as [`is_issued`], [`holds`], [`counted_in_turnover`] and the state itself say |
+///
+/// Neither the document's origin nor its numbers enter the first two rows: the mark alone tells
+/// them apart. It is written with the ruling, in its transaction, by one statement for every "not
+/// accepted" ruling (`delivery_reservation::complete_operator_pending`), and by nothing else: a
+/// `MacReseed` leaves its document unmarked, undecided. An ONLINE document ruled `NotAccepted`
+/// before the mark was written for it (2026-12-24) has none and stays undecided; it is not
+/// backfilled.
+///
+/// The mark's column keeps the name of its first use (`chain_superseded_at`, migration 039). It
+/// says "a person's ruling took the document out", which for an offline document also rewinds the
+/// chain past it. An online document never moved the chain: its `previous_hash` IS the tip, so a
+/// marked one gives every reader of the chain the tip they had
+/// ([`active_chain_tip_unsigned_xml_sha256`]).
+pub fn is_ruled_out(state: &str, chain_superseded: bool) -> bool {
+    state == DocState::RequiresManualReconciliation.as_str() && chain_superseded
+}
+
+/// The document rests in manual reconciliation and nobody ruled on it: it waits for a person. The
+/// table is [`is_ruled_out`]'s.
+pub fn is_undecided(state: &str, chain_superseded: bool) -> bool {
+    state == DocState::RequiresManualReconciliation.as_str() && !chain_superseded
+}
+
+/// [`is_ruled_out`] in SQL, over a `fiscal_documents` row named by the alias prefix given (`""` —
+/// the bare columns). One text for every query: [`RULED_OUT_SQL`] and its aliased forms.
+macro_rules! ruled_out_sql {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            "state = 'REQUIRES_MANUAL_RECONCILIATION' AND ",
+            $alias,
+            "chain_superseded_at IS NOT NULL)"
+        )
+    };
+}
+pub(crate) use ruled_out_sql;
+
+/// [`is_ruled_out`] over the bare columns of `fiscal_documents`.
+pub(crate) const RULED_OUT_SQL: &str = ruled_out_sql!("");
+
+/// [`is_undecided`] over the bare columns of `fiscal_documents`.
+pub(crate) const UNDECIDED_SQL: &str =
+    "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL)";
+
+/// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
+pub(crate) const NEVER_OWED_SQL: &str = "(state IN ('CANCELLED','ABORTED') \
+     OR (state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = ''))";
+
 /// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
 /// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
 /// RETURN gives its stamps back only once it is ISSUED ([`is_issued`], see
@@ -1731,18 +1791,15 @@ pub fn is_issued(
 ///
 /// `offline_origin` is the discriminator [`is_issued`] uses: `offline_fiscal_no IS NOT NULL`.
 /// `ruled_not_accepted` — `chain_superseded_at IS NOT NULL`: the operator ruled the document NOT
-/// ACCEPTED offline (`NotAcceptedOffline`, the only writer of that column,
-/// `delivery_reservation::complete_operator_pending`; the same mark `shift_release` and
-/// `register_views::held_offline_documents` read as "the ruling's held document").
+/// ACCEPTED, online or offline (the mark of [`is_ruled_out`]).
 ///
 /// - a document on its way, issued, or waiting for a decision holds: `PREPARED` … `ENCRYPTED`
 ///   (in flight), `SENDING` … `ACK`, `OFFLINE_LOCAL_ACK`, `ERROR_RETRYABLE` (it may still be
 ///   issued);
 /// - `REQUIRES_MANUAL_RECONCILIATION` holds — the tax service may have it — UNTIL the operator
-///   rules it not accepted: then it frees (operator decision 2026-12-16 — the receipt is rung again,
-///   and the new one must not be taken for a resale of its own predecessor). Only the OFFLINE
-///   ruling leaves a mark on the document; an ONLINE `NotAccepted` lands in the same state with no
-///   mark, so it still holds (see the S1 report);
+///   rules it not accepted ([`is_undecided`]): then it frees (operator decision 2026-12-16 — the
+///   receipt is rung again, and the new one must not be taken for a resale of its own
+///   predecessor), whether it was issued online or offline;
 /// - `ABORTED` never was a receipt: frees;
 /// - `CANCELLED` — an offline receipt the `NotAcceptedOffline` rollback cancelled: frees (operator
 ///   decision 2026-12-16 — those receipts are rung again to make them lawful, and the re-rung
@@ -1766,7 +1823,7 @@ pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) ->
         | DocState::Ack
         | DocState::OfflineLocalAck
         | DocState::ErrorRetryable => true,
-        DocState::RequiresManualReconciliation => !ruled_not_accepted,
+        DocState::RequiresManualReconciliation => is_undecided(state.as_str(), ruled_not_accepted),
         DocState::Aborted => false,
         DocState::Cancelled => false,
         DocState::Rejected => offline_origin,

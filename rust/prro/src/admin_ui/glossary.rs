@@ -142,8 +142,16 @@ pub fn doc_type(t: &str) -> Option<&'static str> {
 }
 
 /// `fiscal_documents.state` in words. `offline_origin` — the document was issued offline
-/// (then `SENDING`…`KVT2` mean it is being delivered, not that it was just issued).
-pub fn doc_state(state: &str, offline_origin: bool) -> Option<(&'static str, Tone)> {
+/// (then `SENDING`…`KVT2` mean it is being delivered, not that it was just issued). `ruled_out` —
+/// a person ruled it "not accepted" (`fiscal_documents::is_ruled_out`): nobody is waited for.
+pub fn doc_state(
+    state: &str,
+    offline_origin: bool,
+    ruled_out: bool,
+) -> Option<(&'static str, Tone)> {
+    if ruled_out {
+        return Some(("не прийнято — рішення ухвалено", Tone::Neutral));
+    }
     Some(match (state, offline_origin) {
         ("ACK", _) => ("прийнято", Tone::Ok),
         ("SENT" | "KVT1" | "KVT2", false) => ("прийнято", Tone::Ok),
@@ -413,7 +421,8 @@ fn resale_details(payload: &str) -> Option<String> {
             let state = s["earlier_state"]
                 .as_str()
                 .map(|st| {
-                    doc_state(st, s["earlier_offline"].as_bool().unwrap_or(false))
+                    // A holder of a stamp is never ruled out (`fiscal_documents::holds`).
+                    doc_state(st, s["earlier_offline"].as_bool().unwrap_or(false), false)
                         .map(|(w, _)| w.to_string())
                         .unwrap_or_else(|| st.to_string())
                 })

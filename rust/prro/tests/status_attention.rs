@@ -181,6 +181,7 @@ fn healthy() -> Counters {
     Counters {
         offline_backlog: 0,
         manual_reconciliation: 0,
+        ruled_out: 0,
         offline_codes_free: 10,
         offline_month_seconds_used: 0,
         offline_enabled: true,
@@ -332,6 +333,7 @@ fn several_reasons_come_in_a_fixed_order() {
     let bad = Counters {
         offline_backlog: 3,
         manual_reconciliation: 2,
+        ruled_out: 0,
         offline_codes_free: 0,
         offline_month_seconds_used: OFFLINE_MONTH_MAX_SECONDS + 5,
         offline_enabled: true,
@@ -460,6 +462,7 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
         Counters {
             offline_backlog: 6,
             manual_reconciliation: 2,
+            ruled_out: 0,
             offline_codes_free: 4,
             // 10 h this month; November's session itself counts nothing here, but the gap
             // since it holds no receipt registered online, so its December part — 1 Dec 00:00
@@ -480,6 +483,7 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
         Counters {
             offline_backlog: 1,
             manual_reconciliation: 1,
+            ruled_out: 0,
             offline_codes_free: 9,
             offline_month_seconds_used: 0,
             offline_enabled: false,

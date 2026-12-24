@@ -29,6 +29,9 @@
 //! 8. no issued document is held for manual reconciliation;
 //! 9. every Z report here is delivered.
 //!
+//! A document a person ruled "not accepted" (`fiscal_documents::is_ruled_out`) will never be
+//! delivered and waits for nobody: 7, 8 and 9 pass over it.
+//!
 //! Then the tax service, asked `statusRro` and `lastChk` (each whatever the other answered):
 //! no shift open there, the register not offline there, and its latest document OURS — by number
 //! (our newest submitted document's server fiscal number) or by content (`sha256` of its signed
@@ -414,14 +417,18 @@ struct Closing {
 }
 
 impl Closing {
-    /// One more document, in chain order. Final: delivered (`ACK`), or a non-issued artifact of a
-    /// refusal resting where adoption lets it rest (`adopt::RESTING_NON_ISSUED_STATES`).
+    /// One more document, in chain order. Final: delivered (`ACK`), ruled out by a person, or a
+    /// non-issued artifact of a refusal resting where adoption lets it rest
+    /// (`adopt::RESTING_NON_ISSUED_STATES`).
     fn add(&mut self, row: fiscal_documents::ClosingDocRow) {
-        let (lnd, doc_type, state, offline_fiscal_no, server_fiscal_no) = row;
+        let (lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, chain_superseded) = row;
         let delivered = state == "ACK";
-        let resting =
-            !fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref())
-                && adopt::RESTING_NON_ISSUED_STATES.contains(&state.as_str());
+        let resting = fiscal_documents::is_ruled_out(&state, chain_superseded)
+            || (!fiscal_documents::is_issued(
+                &state,
+                offline_fiscal_no,
+                server_fiscal_no.as_deref(),
+            ) && adopt::RESTING_NON_ISSUED_STATES.contains(&state.as_str()));
         match (doc_type.as_str(), delivered) {
             ("Z_REPORT", true) => {
                 self.z_delivered += 1;
@@ -848,6 +855,7 @@ mod tests {
             state.to_string(),
             offline,
             sfn.map(str::to_string),
+            false,
         )
     }
 
@@ -898,6 +906,20 @@ mod tests {
         );
         c.add(row(13, "OFFLINE_SESSION_END", "ACK", None, Some("E-13")));
         assert_eq!(c.without_end(), 1);
+        // A document a person ruled out is not open; the same one undecided is.
+        let manual = |lnd, doc_type, ruled_out| {
+            let mut r = row(lnd, doc_type, "REQUIRES_MANUAL_RECONCILIATION", Some(9), None);
+            r.5 = ruled_out;
+            r
+        };
+        c.add(manual(14, "Z_REPORT", true));
+        c.add(manual(15, "OFFLINE_SESSION_BEGIN", true));
+        assert_eq!(c.z_open, Some((2, 5, "SENT".to_string())));
+        assert_eq!(c.notices_open, Some((2, 6)));
+        c.add(manual(16, "Z_REPORT", false));
+        c.add(manual(17, "OFFLINE_SESSION_BEGIN", false));
+        assert_eq!(c.z_open, Some((3, 5, "SENT".to_string())));
+        assert_eq!(c.notices_open, Some((3, 6)));
     }
 
     /// Check 11 without a document there, and by number: none and nothing issued passes; none

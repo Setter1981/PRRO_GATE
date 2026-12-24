@@ -95,9 +95,10 @@ impl DocumentMarkKind {
 ///   online lane keyed on the server's fiscal number): a return still on its way, or one that ends
 ///   rejected / aborted / cancelled, gives nothing back — otherwise two sales could hold one stamp
 ///   with nothing recording the overlap;
-/// - a document the operator ruled NOT ACCEPTED (`ruled_not_accepted`, `chain_superseded_at IS
-///   NOT NULL` — see [`holds`](fiscal_documents::holds)) counts for nothing, sale or return, like
-///   the `CANCELLED` successors of the same ruling: it is rung again (operator decision
+/// - a document the operator ruled NOT ACCEPTED, online or offline (`ruled_not_accepted`,
+///   `chain_superseded_at IS NOT NULL` — see
+///   [`is_ruled_out`](fiscal_documents::is_ruled_out)) counts for nothing, sale or return, like
+///   the `CANCELLED` successors of an offline ruling: it is rung again (operator decision
 ///   2026-12-16).
 pub fn document_mark_counts(
     kind: DocumentMarkKind,

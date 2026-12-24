@@ -12,6 +12,7 @@
 use sqlx::SqlitePool;
 
 use crate::db::models::enums::{NodeMode, ShiftState};
+use crate::db::repositories::fiscal_documents::{RULED_OUT_SQL, UNDECIDED_SQL};
 use crate::db::repositories::fiscal_number_config;
 use crate::services::time_budget::{
     self, Clock, OFFLINE_MONTH_MAX_SECONDS, SHIFT_DURATION_NEAR_SECONDS,
@@ -22,8 +23,12 @@ use crate::services::time_budget::{
 pub struct Counters {
     /// Documents issued offline that the tax service has not confirmed yet.
     pub offline_backlog: i64,
-    /// Documents held for manual reconciliation.
+    /// Documents held for manual reconciliation that nobody ruled on yet
+    /// (`fiscal_documents::is_undecided`) — each waits for a person.
     pub manual_reconciliation: i64,
+    /// Documents a person ruled "not accepted" (`fiscal_documents::is_ruled_out`): settled, they
+    /// ask for nothing and raise no [`attention`].
+    pub ruled_out: i64,
     /// Unused offline codes.
     pub offline_codes_free: i64,
     /// Seconds of offline work this calendar month.
@@ -55,10 +60,12 @@ pub async fn counters(
     .bind(fiscal_number)
     .fetch_one(pool)
     .await?;
-    let manual_reconciliation: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents \
+    let (manual_reconciliation, ruled_out): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT COUNT(CASE WHEN {UNDECIDED_SQL} THEN 1 END), \
+                COUNT(CASE WHEN {RULED_OUT_SQL} THEN 1 END) \
+         FROM fiscal_documents \
          WHERE fiscal_number = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
-    )
+    ))
     .bind(fiscal_number)
     .fetch_one(pool)
     .await?;
@@ -79,6 +86,7 @@ pub async fn counters(
     Ok(Counters {
         offline_backlog,
         manual_reconciliation,
+        ruled_out,
         offline_codes_free,
         offline_month_seconds_used,
         offline_enabled,
