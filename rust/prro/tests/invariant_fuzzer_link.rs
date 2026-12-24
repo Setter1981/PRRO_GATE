@@ -1156,7 +1156,9 @@ async fn codes_of(lane: &Lane, fn_id: &str) -> (i64, i64) {
 }
 
 /// The automatic request for offline codes in the round, answered by the server from its own
-/// state: fresh codes, as many as asked for, the server's tip moved, the next sale chained on it.
+/// state: the register's whole unused stock (the four it still holds) topped up to the size asked
+/// for with fresh ones, the server's tip moved, the next sale chained on it. The register adds the
+/// fresh ones only.
 #[tokio::test]
 async fn plumbing_the_loop_asks_for_codes_and_the_server_gives_fresh_ones() {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
@@ -1166,12 +1168,25 @@ async fn plumbing_the_loop_asks_for_codes_and_the_server_gives_fresh_ones() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].given, gateway::ASK_FOR as usize, "{calls:?}");
     assert_eq!(calls[0].shift_state, "OPENED", "{calls:?}");
-    let given = lane.link.codes_arrived(&fn_id);
-    assert_eq!(given, lane.link.peer(&fn_id).issued_codes());
-    let distinct: std::collections::HashSet<&String> = given.iter().collect();
-    assert_eq!(distinct.len(), given.len(), "{given:?}");
-    let (rows, _) = codes_of(&lane, &fn_id).await;
-    assert_eq!(rows as usize, given.len(), "{}", codes_story(&lane).await);
+    let peer = lane.link.peer(&fn_id);
+    let (issued, used) = (peer.issued_codes(), peer.used_codes());
+    let distinct: std::collections::HashSet<&String> = issued.iter().collect();
+    assert_eq!(distinct.len(), issued.len(), "{issued:?}");
+    let few = gateway::FEW_CODES;
+    let held = (issued[..few].iter())
+        .filter(|c| calls[0].codes.contains(c))
+        .count();
+    let fresh = issued.len() - few;
+    assert!(held > 0 && fresh > 0, "{calls:?}");
+    assert_eq!(held + fresh, calls[0].given, "{calls:?}");
+    assert!(calls[0].codes.iter().all(|c| !used.contains(c)), "{used:?}");
+    let (rows, unused) = codes_of(&lane, &fn_id).await;
+    assert_eq!(
+        (rows as usize, unused as usize),
+        (few + fresh, held + fresh),
+        "{}",
+        codes_story(&lane).await
+    );
     let a = sale_done(&mut lane, "after").await;
     assert_eq!(a.code, "ACK", "{a:?}");
     clean(&lane, "after the codes").await;
@@ -1874,6 +1889,97 @@ async fn rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds() {
         "\nTRACE   {violations:?}\nTRACE   {}",
         said.join("\nTRACE   ")
     );
+}
+
+/// Three outages of a register with few codes, the automatic request on. In each the cashier sells
+/// until refused, three receipts at most. `ruled`: the first receipt is lost on its way when the
+/// link is back, and the person says so, truthfully ("not accepted": it and the receipts behind it
+/// are given up). Then twenty rounds of the link up — the service asks for codes. Gives each
+/// outage's receipts taken, the free codes before each outage and at the end, and the story.
+async fn three_outages_of_a_small_pool(ruled: bool) -> (Vec<usize>, Vec<i64>, String) {
+    use prro::operator_actions::ActionRequest;
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    let (mut sold, mut free, mut said) = (Vec::new(), Vec::new(), Vec::new());
+    for outage in 1..=3 {
+        free.push(codes_of(&lane, &fn_id).await.1);
+        lane.link.set(LinkState::Refused);
+        let mut taken = 0;
+        for i in 1..=3 {
+            let idem = format!("outage-{outage}-{i}");
+            let a = lane.pos(0, "SELL", &idem, CASH_SALE).await;
+            if a.as_ref().is_some_and(|a| a.code == "OFFLINE_LOCAL_ACK") {
+                taken += 1;
+            } else {
+                said.push(format!("{idem}: {a:?}"));
+                break;
+            }
+        }
+        sold.push(taken);
+        if ruled && taken > 0 {
+            // The status, the look before the first send, the BEGIN; the first receipt is lost.
+            lane.link.drop_at(4, false);
+            lane.ticks(2).await;
+            let reservation: Option<String> = sqlx::query_scalar(
+                "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state \
+                 WHERE fiscal_number = ? AND active_delivery_reservation_id IS NOT NULL",
+            )
+            .bind(&fn_id)
+            .fetch_optional(lane.db())
+            .await
+            .unwrap();
+            let pressed = lane
+                .press(ActionRequest::ResolveOperatorPending {
+                    fiscal_number: fn_id.clone(),
+                    reservation_id: reservation.unwrap_or_default(),
+                    resolution: "not-accepted-offline".into(),
+                    accepted_fiscal_number: None,
+                    mac_seed: None,
+                })
+                .await;
+            assert_eq!(
+                pressed.as_ref().map(|p| p.exit_code),
+                Some(0),
+                "outage {outage}: {:?}\nTRACE   {}\nTRACE   {}",
+                pressed.map(|p| p.report),
+                describe(&lane, &fn_id).await,
+                said.join("\nTRACE   ")
+            );
+        }
+        lane.link.set(LinkState::Up);
+        lane.ticks(20).await;
+        said.push(format!(
+            "outage {outage}: {taken} sold, {:?} codes (all, unused) after: {}",
+            codes_of(&lane, &fn_id).await,
+            describe(&lane, &fn_id).await
+        ));
+        clean(&lane, "the outage").await;
+    }
+    free.push(codes_of(&lane, &fn_id).await.1);
+    said.push(codes_story(&lane).await);
+    (sold, free, said.join("\nTRACE   "))
+}
+
+/// The codes of receipts the tax service took are made up for by the next request: every outage
+/// sells as the first did.
+#[tokio::test]
+async fn the_codes_of_delivered_receipts_are_made_up_for() {
+    let (sold, _, story) = three_outages_of_a_small_pool(false).await;
+    assert_eq!(sold, [3, 3, 3], "\nTRACE   {story}");
+}
+
+/// CODES-6. The codes of receipts given up by a ruling "not accepted" are spent in the gateway for
+/// good (`offline_codes.consumed_at` never goes back) and unused at the tax service. Every request
+/// returns them, they count towards the size asked for, and the gateway skips them as codes it has
+/// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
+/// pool shrinks with every ruling, and nothing makes up for it: the next outage sells less, and
+/// with as many such codes as one request asks for — nothing, ever.
+#[tokio::test]
+#[ignore = "CODES-6: a finding, not fixed"]
+async fn codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good() {
+    let (sold, free, story) = three_outages_of_a_small_pool(true).await;
+    assert_eq!(sold, [3, 3, 3], "free: {free:?}\nTRACE   {story}");
 }
 
 /// Three registers in one gateway over one database and one link: each its own server.
