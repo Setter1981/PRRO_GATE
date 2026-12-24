@@ -17,7 +17,8 @@
 //! refusals ([`FINAL_CODES`]). A refusal that leaves the key open (503 while the register is
 //! stopped: nothing recorded, or the row still in progress) is not one.
 //!
-//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test.
+//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. READ-12 has none: its
+//! three cases in a thousand came from late answers, waited out since PRRO_GATE-l78f; a hit is red.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -145,12 +146,6 @@ pub const P12_KNOWN: &[Known] = &[
         id: "READ-3 / PRRO_GATE-3sjt",
         what: "the same, the empty answer given to a start (READ-3)",
         condition: |hit| refused_over_manual_reconciliation(hit, "READ-3", &REPLAY_422),
-    },
-    Known {
-        id: "READ-12 / PRRO_GATE-3sjt",
-        what: "the same, the document followed the tax service's latest check, itself in manual \
-               reconciliation, on a true answer (READ-12)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-12", &REPLAY_422),
     },
     Known {
         id: "READ-5 / PRRO_GATE-3sjt item 5",
