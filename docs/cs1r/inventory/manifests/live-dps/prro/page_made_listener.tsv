@@ -1,4 +1,5 @@
 live-dps	prro	prro::page_made_listener	a_changed_port_answers_first_and_the_old_ones_request_finishes	false
+live-dps	prro	prro::page_made_listener	a_moved_listeners_audit_row_names_the_registers_own_earlier_address	false
 live-dps	prro	prro::page_made_listener	a_new_port_that_cannot_be_bound_leaves_the_old_one_serving	false
 live-dps	prro	prro::page_made_listener	a_page_made_listener_answers_while_the_core_is_away	false
 live-dps	prro	prro::page_made_listener	a_register_added_on_the_page_is_served_at_once_and_after_a_restart	false
