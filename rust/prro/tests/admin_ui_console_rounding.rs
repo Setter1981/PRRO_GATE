@@ -138,6 +138,16 @@ struct Seen {
     xml: String,
 }
 
+impl Seen {
+    /// What is stored, its hash and what is signed — without what differs from run to run — are
+    /// the recorded ones.
+    fn assert_is(&self, (payload, hash, xml): (&str, &str, &str), mode: &str) {
+        assert_eq!(self.payload, payload, "{mode}");
+        assert_eq!(self.hash, hash, "{mode}");
+        assert_eq!(without_run_values(&self.xml), xml, "{mode}");
+    }
+}
+
 /// The sale form for one good priced `price` (quantity 1).
 fn sale_form<'a>(price: &'a str, pay: &'a str, received: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
@@ -580,35 +590,63 @@ async fn the_forms_say_how_cash_is_rounded() {
 
 /// Card receipts, cash totals that are a multiple of 50 kopecks (paid exactly and with change),
 /// a cash total of 0.20 (the rule takes it to nothing, so it is not rounded) and the returns of
-/// the first two: what is stored, its hash and what is signed, taken from the code before the
-/// console rounded.
+/// the first two, whatever the register's setting; a cash sale of 50.57 on a register that does not
+/// round: what is stored, its hash and what is signed, taken from the code before the console
+/// rounded.
 #[tokio::test]
 async fn golden_what_the_console_does_not_round_is_what_it_was() {
-    let c = Console::opened().await;
-    let card = c.sale("50,51", "2", "").await;
-    let exact = c.sale("50,50", "1", "").await;
-    let change = c.sale("51", "1", "100").await;
-    let to_nothing = c.sale("0,20", "1", "").await;
-    let card_back = c.give_back(&card.number, "1", "2").await;
-    let cash_back = c.give_back(&exact.number, "1", "1").await;
-    let uneven = c.sale("50,57", "1", "60").await;
-    let mut got = String::new();
-    for d in [
-        &card,
-        &exact,
-        &change,
-        &to_nothing,
-        &card_back,
-        &cash_back,
-        &uneven,
-    ] {
-        got.push_str(&format!(
-            "{}\n{}\n{}\n",
-            d.payload,
-            d.hash,
-            without_run_values(&d.xml)
-        ));
+    let golden = [
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":5051,"quantity_thousandths":1000,"sum_kop":5051,"tax_group_1":1}],"payments":[{"name":"Картка","sum_kop":5051,"type_code":"1"}]}"#,
+            "1785c88b0f09eae5da8cbc60eaf403ebfc8ac70f3872a24464557d676a2c50d8",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="2" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Хліб" PRC="5051" Q="1000" SM="5051" TX="1"></P><M N="2" NM="Картка" SM="5051" T="1"></M><E FN="4000000055" N="3" NO="2" SM="5051" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="842" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":5050,"quantity_thousandths":1000,"sum_kop":5050,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":5050,"type_code":"0"}]}"#,
+            "6f1e91d5d3bf924568ecf657af34ffe5fc6ef0c91b515c5b51077d681f36432b",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="3" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Хліб" PRC="5050" Q="1000" SM="5050" TX="1"></P><M N="2" NM="Готівка" SM="5050" T="0"></M><E FN="4000000055" N="3" NO="3" SM="5050" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="842" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":5100,"quantity_thousandths":1000,"sum_kop":5100,"tax_group_1":1}],"payments":[{"name":"Готівка","rm":4900,"sum_kop":10000,"type_code":"0"}]}"#,
+            "ef021a4858306bbc55c29da2650cbe1f0333e6041c0691438f8eeab80ba70e41",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="4" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Хліб" PRC="5100" Q="1000" SM="5100" TX="1"></P><M N="2" NM="Готівка" RM="4900" SM="10000" T="0"></M><E FN="4000000055" N="3" NO="4" SM="5100" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="850" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":20,"quantity_thousandths":1000,"sum_kop":20,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":20,"type_code":"0"}]}"#,
+            "7fef36613d7e5ccdb8fe31ef7edf60616565f54cdb1d859b5c75037c2404e0dd",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="5" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Хліб" PRC="20" Q="1000" SM="20" TX="1"></P><M N="2" NM="Готівка" SM="20" T="0"></M><E FN="4000000055" N="3" NO="5" SM="20" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="3" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":5051,"quantity_thousandths":1000,"sum_kop":5051,"tax_group_1":1}],"payments":[{"name":"Картка","sum_kop":5051,"type_code":"1"}],"return_check_number":"7000000001"}"#,
+            "394c99cb18d32def554eb71a7753f870885a6e504bc6faff35be4cff1aacdedd",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="6" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="1"><P C="101" N="1" NM="Хліб" PRC="5051" Q="1000" SM="5051" TX="1"></P><M N="2" NM="Картка" SM="5051" T="1"></M><E FN="4000000055" N="3" NO="6" SM="5051" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="842" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+        (
+            r#"{"items":[{"code":"101","name":"Хліб","price_kop":5050,"quantity_thousandths":1000,"sum_kop":5050,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":5050,"type_code":"0"}],"return_check_number":"7000000002"}"#,
+            "70f728b2307a754c42908988b2486b24d7492c9eddc194058fccaa1e60321f60",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="7" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="1"><P C="101" N="1" NM="Хліб" PRC="5050" Q="1000" SM="5050" TX="1"></P><M N="2" NM="Готівка" SM="5050" T="0"></M><E FN="4000000055" N="3" NO="7" SM="5050" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="842" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+        ),
+    ];
+    let uneven_golden = (
+        r#"{"items":[{"code":"101","name":"Хліб","price_kop":5057,"quantity_thousandths":1000,"sum_kop":5057,"tax_group_1":1}],"payments":[{"name":"Готівка","rm":943,"sum_kop":6000,"type_code":"0"}]}"#,
+        "857433d9aa9debe6d5be20a8f1947fad9c61a05b9118ee2051cd7a7810c96e87",
+        r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="8" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Хліб" PRC="5057" Q="1000" SM="5057" TX="1"></P><M N="2" NM="Готівка" RM="943" SM="6000" T="0"></M><E FN="4000000055" N="3" NO="8" SM="5057" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="843" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+    );
+    for mode in ["ten", "fifty", "none"] {
+        let c = Console::rounding(mode).await;
+        let card = c.sale("50,51", "2", "").await;
+        let exact = c.sale("50,50", "1", "").await;
+        let change = c.sale("51", "1", "100").await;
+        let to_nothing = c.sale("0,20", "1", "").await;
+        let card_back = c.give_back(&card.number, "1", "2").await;
+        let cash_back = c.give_back(&exact.number, "1", "1").await;
+        let issued = [card, exact, change, to_nothing, card_back, cash_back];
+        for (seen, golden) in issued.iter().zip(golden) {
+            seen.assert_is(golden, mode);
+        }
+        if mode == "none" {
+            let uneven = c.sale("50,57", "1", "60").await;
+            uneven.assert_is(uneven_golden, mode);
+        }
     }
-    // The recording: the build server's runner cuts long output, so the values go to a file.
-    std::fs::write("/tmp/rcons-golden.txt", &got).expect("the recording");
 }
