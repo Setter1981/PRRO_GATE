@@ -18,8 +18,8 @@
 //! # Refusals of the whole gateway (not of one request)
 //!
 //! Two machine codes a client may get on ANY route (`POST /v1/ingress/:source`,
-//! `GET /v1/status/:fn`, `GET /v1/print/:fn`) while the gateway cannot serve for a moment:
-//! HTTP `503`, the usual error envelope (`ok: false`, `error_code`, `error_message` — a short
+//! `GET /v1/status/:fn`, `GET /v1/print/:fn`, `GET /v1/request/:fn`) while the gateway cannot
+//! serve for a moment: HTTP `503`, the usual error envelope (`ok: false`, `error_code`, `error_message` — a short
 //! text for the cashier), and a `Retry-After` header (seconds). The request was NOT taken:
 //! nothing was recorded — no inbox row, no document — so **the client repeats the same request
 //! with the same `idempotency_key`** after `Retry-After`; the repeat is answered as the first

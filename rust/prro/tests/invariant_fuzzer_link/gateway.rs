@@ -79,6 +79,7 @@ use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
+use prro::runtime::ingress::server::IngressState;
 use prro::runtime::key_loader::build_fn_sign;
 use prro::runtime::supervisor::{
     drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
@@ -736,6 +737,41 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
             message: er.error_message,
         },
         IngressBody::XReport(_) => unreachable!("no X-report in this lane"),
+    }
+}
+
+/// `GET /v1/request/<fn_id>?key=<idem>` through the real ingress router (the lane's keys need no
+/// percent-encoding).
+pub async fn ask_about(gw: &Gw, fn_id: &str, idem: &str) -> Answer {
+    use tower::ServiceExt as _;
+    let router = prro::runtime::ingress::server::router(IngressState {
+        main_pool: gw.app.db().clone(),
+        secure_pool: gw.app.db_secure().clone(),
+        listener_fn: fn_id.to_string(),
+        driver_id: DriverId::new("drv-link").unwrap(),
+        protocol: Protocol::Rest,
+        write_path: gw.wp.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let request = axum::http::Request::get(format!("/v1/request/{fn_id}?key={idem}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = router.oneshot(request).await.expect("the router answers");
+    let status = resp.status().as_u16();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("the body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON answer");
+    let text = |field: &str| body[field].as_str().map(str::to_string);
+    Answer {
+        status,
+        code: text("error_code")
+            .or_else(|| text("document_state"))
+            .unwrap_or_default(),
+        document_id: text("document_id"),
+        fiscal_id: text("fiscal_id"),
+        message: text("error_message").unwrap_or_default(),
     }
 }
 

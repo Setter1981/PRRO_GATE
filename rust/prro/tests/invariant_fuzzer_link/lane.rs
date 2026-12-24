@@ -47,7 +47,9 @@
 //! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
 //!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
-//!   "read answers" lanes' too: [`terminal`].
+//!   "read answers" lanes' too: [`terminal`];
+//! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
+//!   nothing and, for a request on record, answers what the repeat is then answered.
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -1075,7 +1077,9 @@ impl Case {
         let before = self.lane.link.events_so_far();
         let taken_before = self.taken_by_the_server(reg).len();
         let asked_with = format!("{:?}", self.lane.link.state());
+        let told = self.p13_ask(reg, idem).await;
         let answer = self.lane.submit(reg, body).await;
+        self.p13_the_repeat_answers_what_was_told(idem, &told, answer.as_ref());
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
@@ -1798,6 +1802,53 @@ impl Case {
                 );
             }
         }
+    }
+
+    /// P13, before a request is sent (a fresh one, or a repeat): what the read-only question about
+    /// its key is answered. Asking leaves the inbox, the documents and the audit log as they are,
+    /// and a request once answered done is never "not found".
+    async fn p13_ask(&self, reg: usize, idem: &str) -> Answer {
+        const P13: &str = "P13 (asking about a key issues nothing and tells the truth)";
+        let before = self.rows_of_the_ledger().await;
+        let told = gateway::ask_about(self.lane.gw(), &self.lane.registers[reg].fn_id, idem).await;
+        let after = self.rows_of_the_ledger().await;
+        if before != after {
+            self.fail(
+                P13,
+                format!("asking about {idem} wrote: {before:?} -> {after:?}"),
+            );
+        }
+        let done = |q: &Req| q.idem == idem && matches!(q.ans, Ans::Done { .. });
+        if told.status == 404 && self.w.reqs.iter().any(done) {
+            self.fail(P13, format!("{idem} was done and is now not found"));
+        }
+        told
+    }
+
+    /// P13 — what was told about a request on record is what its repeat is answered.
+    fn p13_the_repeat_answers_what_was_told(
+        &self,
+        idem: &str,
+        told: &Answer,
+        answer: Option<&Answer>,
+    ) {
+        if let Some(answer) = answer.filter(|a| told.status != 404 && *a != told) {
+            self.fail(
+                "P13 (asking about a key issues nothing and tells the truth)",
+                format!("told about {idem}: {told:?}; its repeat was answered {answer:?}"),
+            );
+        }
+    }
+
+    /// The rows of the inbox, the documents and the audit log.
+    async fn rows_of_the_ledger(&self) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM ingress_inbox), \
+                    (SELECT COUNT(*) FROM fiscal_documents), (SELECT COUNT(*) FROM audit_log)",
+        )
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
     }
 
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).

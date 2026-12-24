@@ -24,6 +24,7 @@ use prro::operator_actions::{report, ActionReport, ActionRequest};
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, WritePathEntry};
+use prro::runtime::ingress::server::{router, IngressState};
 use prro::runtime::supervisor::drain_tick_for_testing;
 use prro::services::reconciliation::{inbox_reaper, RuntimeView};
 use prro::update::decision::{read_ledger, Snapshot};
@@ -72,9 +73,56 @@ async fn ask_through(
     (answer.http_status, body)
 }
 
-/// One request (the first, or a replay) through the register's own write path.
+/// One request (the first, or a replay) through the register's own write path. Before it the
+/// read-only question about its key (`GET /v1/request/:fn`, the real router) is put: of a request on
+/// record it says what the repeat is then answered, and it leaves the requests, the documents and the
+/// audit log as they are.
 async fn ask(g: &Gateway, command: &str, idem: &str) -> (u16, Value) {
-    ask_through(g, &*g.wp, command, idem).await
+    let was = as_it_stands(g).await;
+    let told = told_about(g, idem).await;
+    assert_eq!(
+        as_it_stands(g).await,
+        was,
+        "asking about {idem} wrote something"
+    );
+    let answer = ask_through(g, &*g.wp, command, idem).await;
+    if told.1["error_code"] != "REQUEST_NOT_FOUND" {
+        assert_eq!(told, answer, "told about {idem}, and its repeat");
+    }
+    answer
+}
+
+/// The ledger, the last audit row, every request's row.
+async fn as_it_stands(g: &Gateway) -> (String, i64, Vec<(String, String, Option<String>)>) {
+    let pool = g.app.db();
+    let requests = sqlx::query_as(
+        "SELECT idempotency_key, status, processed_at FROM ingress_inbox ORDER BY rowid",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (ledger(pool).await, audit_mark(pool).await, requests)
+}
+
+/// `GET /v1/request/<FN>?key=<idem>`: the HTTP status and the whole answer.
+async fn told_about(g: &Gateway, idem: &str) -> (u16, Value) {
+    let listener = router(IngressState {
+        main_pool: g.app.db().clone(),
+        secure_pool: g.app.db_secure().clone(),
+        listener_fn: FN.to_string(),
+        driver_id: DriverId::new("drv-test").unwrap(),
+        protocol: Protocol::Rest,
+        write_path: g.wp.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let answer = send(
+        &listener,
+        get(&format!("/v1/request/{FN}?key={idem}"), None),
+    )
+    .await;
+    let body = serde_json::from_str(&answer.body).expect("JSON");
+    (answer.status.as_u16(), body)
 }
 
 /// The answer over an undecided document of request `idem`: `202`, the code, the cashier's text, the

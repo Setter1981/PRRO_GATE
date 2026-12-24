@@ -278,8 +278,8 @@ pub struct CanonicalErrorResponse {
     /// is NOT rejected.
     ///   - `"IN_PROGRESS"`: still being fiscalized (a replay of an in-flight
     ///     key).  A blocking client (the WebCheck COM shim) MUST re-poll
-    ///     (`GET /v1/status/:fn` or a bounded re-POST) rather than surface it
-    ///     to the cashier as a failure.
+    ///     (`GET /v1/request/:fn?key=…` or a bounded re-POST) rather than
+    ///     surface it to the cashier as a failure.
     ///   - `"AWAITS_OPERATOR_RULING"`: the document waits for a person
     ///     (`document_id`, and `server_fiscal_no` when it has one).  Polling
     ///     does not settle it: show `error_message` to the cashier and do NOT
@@ -307,6 +307,15 @@ pub struct CanonicalErrorResponse {
     /// `fiscal_id`: a success answer's field, and this answer is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_fiscal_no: Option<String>,
+}
+
+/// `GET /v1/request/:fn` — `404 REQUEST_NOT_FOUND`: the error envelope, then the key as the
+/// gateway read it from the query, so that a caller that encoded it wrongly sees the difference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestNotFound {
+    #[serde(flatten)]
+    pub answer: CanonicalErrorResponse,
+    pub key: String,
 }
 
 /// RS-2 piece-6 — read-only status envelope for `GET /v1/status/:fn` (the
