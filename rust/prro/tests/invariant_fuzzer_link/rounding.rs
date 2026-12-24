@@ -151,7 +151,10 @@ fn asked_in(body: &str) -> Option<Asked> {
         is_return,
         goods: payload["totals"][side].as_i64().unwrap_or(0),
         rounding: payload["cash_rounding_kopecks"].as_i64().unwrap_or(0),
-        paid: legs.iter().filter_map(|l| l["amount_kopecks"].as_i64()).sum(),
+        paid: legs
+            .iter()
+            .filter_map(|l| l["amount_kopecks"].as_i64())
+            .sum(),
     })
 }
 
@@ -176,12 +179,7 @@ impl Case {
     }
 
     /// The counters of a right rounded request, answered; no refusal of the six is right for it.
-    pub(super) fn rounded_answered(
-        &mut self,
-        receipt: &RoundedReceipt,
-        ans: &Ans,
-        reissued: bool,
-    ) {
+    pub(super) fn rounded_answered(&mut self, receipt: &RoundedReceipt, ans: &Ans, reissued: bool) {
         if let Ans::Refused(code) = ans {
             if code.starts_with("CASH_ROUNDING") || code == "IDEMPOTENCY_CONFLICT" {
                 self.fail(P13, format!("{receipt:?} was refused {code}"));
@@ -217,7 +215,10 @@ impl Case {
         let answer = self.submit_receipt(reg, &key, receipt).await;
         let said = answer.as_ref().map(|a| (a.status, a.code.as_str()));
         if said != Some((422, want)) {
-            self.fail(P13, format!("{receipt:?} must be refused {want}: {answer:?}"));
+            self.fail(
+                P13,
+                format!("{receipt:?} must be refused {want}: {answer:?}"),
+            );
         }
         let rows = self.inbox_rows(reg, &key).await;
         let called = self.lane.link.calls() - calls;

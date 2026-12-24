@@ -841,9 +841,8 @@ fn rounding_meets_each_of_its_paths_over_the_link() {
             wrong,
         },
     };
-    let ask = |is_return, goods, rounding, over, wrong| {
-        paid(is_return, goods, rounding, over, 0, wrong)
-    };
+    let ask =
+        |is_return, goods, rounding, over, wrong| paid(is_return, goods, rounding, over, 0, wrong);
     let sale = |goods, rounding| ask(false, goods, rounding, 0, None);
     let wrong = |w, goods, rounding| ask(false, goods, rounding, 0, Some(w));
     let codes_lost = Op::OnCodes {

@@ -1234,8 +1234,7 @@ impl Case {
                     }
                     _ => unreachable!("the arm's two"),
                 };
-                let reissued =
-                    self.count_audit("SEND_NEVER_LEFT_REISSUED").await > reissued_before;
+                let reissued = self.count_audit("SEND_NEVER_LEFT_REISSUED").await > reissued_before;
                 if let Op::Rounded { receipt, .. } = op {
                     self.rounded_answered(receipt, &ans, reissued);
                 }

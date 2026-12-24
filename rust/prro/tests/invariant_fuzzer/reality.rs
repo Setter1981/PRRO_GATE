@@ -693,11 +693,7 @@ fn plan_doc(
                 wire: None,
             }
         }
-        RKind::Sell
-        | RKind::Return
-        | RKind::ServiceIn
-        | RKind::ServiceOut
-        | RKind::Rounded(_) => {
+        RKind::Sell | RKind::Return | RKind::ServiceIn | RKind::ServiceOut | RKind::Rounded(_) => {
             // #514 — only the shift's opener signs its sales, returns and service cash: anybody
             // else is refused pre-acquire, online and offline, before anything is minted.
             if early_signer_refusal(reg, model, who) {
