@@ -269,10 +269,11 @@ impl Runner {
             let Some(target) = self.target(c::REPORTS_PATH, &secret, timeout) else {
                 return Ok(did);
             };
-            if standing == Standing::Waiting
-                && !self.show_card(&target, level, every, now, &mut did).await?
-            {
-                return Ok(did);
+            if standing == Standing::Waiting {
+                if !self.show_card(&target, level, every, now, &mut did).await? {
+                    return Ok(did);
+                }
+                standing = Standing::Admitted;
             }
             for item in queue::list(&self.handle.queue_dir) {
                 // A level-2 report never leaves once consent is below 2.
@@ -379,10 +380,10 @@ impl Runner {
                 target: "prro::telemetry",
                 "the collector does not know this installation yet: it waits for admission"
             );
+            self.head_refused = None;
+            self.backoff = BACKOFF_START;
+            self.next_send = None;
         }
-        self.head_refused = None;
-        self.backoff = BACKOFF_START;
-        self.next_send = None;
         Ok(())
     }
 

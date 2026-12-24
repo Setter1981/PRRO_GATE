@@ -390,9 +390,10 @@ async fn a_card_the_collector_does_not_take_costs_no_report() {
     let s = stub(WAITING, (400, "too many registers"), ORDINARY).await;
     let g = Gw::new(&s.url, "").await;
     let mut r = g.runner(&s.url, "");
-    for secs in [0, 60, 180, 420] {
+    // The pulse of 300 s is answered `waiting` and does not shorten the backoff.
+    for (secs, tried) in [(0, true), (60, true), (180, true), (300, false), (420, true)] {
         let did = tick(&mut r, secs).await;
-        assert!(did.send_failed && did.set_aside == 0, "{secs}");
+        assert!(did.send_failed == tried && did.set_aside == 0, "{secs}");
     }
     assert_eq!(s.reports(), vec![Got::Card(1); 4]);
     assert_eq!(g.queued(), [1]);
@@ -418,6 +419,23 @@ async fn an_old_collectors_answer_is_a_delivery_as_before() {
     assert_eq!(tick(&mut r, 0).await.delivered, 1);
     assert_eq!(s.reports(), [Got::Card(1), Got::Queue(1)]);
     assert_eq!(g.standing().await, Standing::Admitted);
+}
+
+/// Admitted by the card and `waiting` to the queue in the same breath (a collector restored
+/// from a backup, two of them behind one name): we wait again, and do not repeat every tick.
+#[tokio::test]
+async fn told_to_wait_right_after_being_admitted_it_waits_and_does_not_repeat() {
+    let s = stub(WAITING, ADMITTED, WAITING).await;
+    let g = Gw::new(&s.url, "").await;
+    let mut r = g.runner(&s.url, "");
+    assert_eq!(tick(&mut r, 0).await.delivered, 0);
+    assert_eq!(s.reports(), [Got::Card(1), Got::Queue(1)]);
+    assert_eq!(g.standing().await, Standing::Waiting);
+    for secs in [5, 10, 300] {
+        tick(&mut r, secs).await;
+    }
+    assert_eq!(s.reports(), []);
+    assert_eq!(g.queued(), [1]);
 }
 
 /// Below level 2 a level-2 report is not shown either.

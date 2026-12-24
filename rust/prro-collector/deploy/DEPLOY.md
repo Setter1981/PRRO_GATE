@@ -1,8 +1,9 @@
 # Deploying prro-collector beside an existing site
 
 One binary, one config, one SQLite file. It listens on loopback; the site's web server forwards
-one sub-path (or one host name) to it over TLS. It only observes: its answer to a gateway is the
-`[advice]` from the config, nothing else.
+one sub-path (or one host name) to it over TLS. It only observes: its answer to an admitted
+gateway is the `[advice]` from the config, to one that is not — whether it waits, has just been
+admitted or is refused (§8) — and nothing else.
 
 ## 1. Install
 
@@ -19,7 +20,8 @@ cp deploy/prro-collector.service /etc/systemd/system/ && systemctl daemon-reload
 systemctl enable --now prro-collector
 ```
 
-Enrollment keys (one per customer / site; put it in the gateway's `[telemetry] enrollment_key`):
+A new installation is let in by the list of clients or by hand (§8), or by an enrollment key
+(one per customer / site; put it in the gateway's `[telemetry] enrollment_key`):
 
 ```sh
 sudo -u prro-collector prro-collector issue-key  --config /etc/prro-collector/collector.toml --label "Shop 12"
@@ -59,6 +61,39 @@ ProxyPassReverse /collector/ http://127.0.0.1:8470/collector/
 RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
 LimitRequestBody 2097152
 ```
+
+## 3a. The caller's address, and a Cloudflare tunnel
+
+The limits by address (requests, sign-in failures, new cards of §8) need the caller's real
+address. With `trust_proxy_headers = true` the collector reads `X-Real-IP`, then
+`X-Forwarded-For`, from a loopback peer. That is right only when the web server in front SETS
+`X-Real-IP` itself, as in §2 and §3. Behind a tunnel with no web server between, nobody
+replaces what the caller wrote there: the caller chooses its own address.
+
+For a Cloudflare tunnel put this at the top level of the settings (before the first `[section]`):
+
+```toml
+client_ip_header = "CF-Connecting-IP"
+```
+
+Cloudflare sets this header on every request and replaces the caller's own. With the key set, ONLY
+that header is read, and only from a loopback or trusted peer. A request without it has an
+unknown address: the collector does not fall back to the other two headers, and only the limits
+of all callers together hold it. Without the key everything is as before.
+
+To check it, knock through the public name as a new installation that forges its address (this
+leaves one waiting card, §8, dropped after 30 days):
+
+```sh
+curl -sS https://telemetry.example.org/v1/pulse \
+  -H 'Authorization: Bearer address-check' -H 'X-Prro-Admission: 1' -H 'X-Real-IP: 203.0.113.7' \
+  --json '{"schema_version":1,"install_id":"address-check","seq":1,"sent_at":"2026-01-01T00:00:00Z","version":"0","uptime_s":0,"registers_total":0,"registers_stopped":0,"consent_level":1}'
+sudo -u prro-collector prro-collector installation list --config /etc/prro-collector/collector.toml
+```
+
+The answer is `{"admission":"waiting"}`, and `from` of the card `address-check` must be your own
+public address. `203.0.113.7` — the forged header is still believed, the key is not in effect;
+`?` — `CF-Connecting-IP` does not reach the collector.
 
 ## 4. Disk
 
@@ -143,6 +178,15 @@ Going back to an older binary after a migration has run: it refuses the newer da
   repeat (the same number, a period that is not later) is still dropped. An installation
   whose last period end is not known (NULL) is treated as before until its next accepted
   report.
+
+- `0017_admission` — `installations.admitted_by` (`key` for every row from before),
+  `admission_cards`, `expected_clients` (§8), and two reserved rows of `enrollment_keys` that
+  the installations admitted without a key hang on: they are no keys, `revoke-key` refuses
+  them, and the next issued key's id is higher by two. Additive. **The way back** is the backup
+  made above: with it goes what was received since — reports, cards, list entries,
+  admissions — and an installation admitted in between gets 401 from the older binary until it has a
+  key. An older binary also refuses settings it does not know: take `client_ip_header`,
+  `[admission]` and `[retention] waiting_days` out of the config (keep a copy of the old one).
 
 What the first start after 0006–0008 shows on the existing data: every daily row stays under
 the day it was stored with (the UTC day — there is no data migration; from now on new rows go
@@ -253,3 +297,59 @@ The overview, top to bottom:
 надіслано / прострочено), and the stored morning and evening reports. Without `[telegram]`
 alerts wait there; once a token is set, the ones younger than 24 h are sent and the older ones
 are marked expired, reported in one message.
+
+## 8. Admission of new installations
+
+A gateway that has no enrollment key and says it understands admission (from the version with
+this change on) is not turned away: the collector binds its secret on first use, keeps ONE small card
+of it and answers `waiting`. The card holds the install id, version and platform, the registers'
+fiscal numbers, the businesses' tax numbers and names, the address it came from, when it was seen first and
+last and how often it asked. Nothing else of what it sent is stored. An older gateway without a
+key gets 401 as before.
+
+It is let in by one of three:
+
+- **The list of clients** — a waiting or brand-new installation whose report shows a register of a
+  listed business is admitted in that same request, and the entry's count goes down by one.
+
+  ```sh
+  prro-collector client add    --config … --tax-number 12345678 --label "Кава" --count 2 --until 2027-01-31
+  prro-collector client list   --config …
+  prro-collector client remove --config … --tax-number 12345678
+  ```
+
+  `--count` defaults to 1; without `--until` there is no last day. `add` for a business already on
+  the list sets the entry anew, its count included. When the count is spent the next PC waits.
+- **By hand**, on the page «Допуск» or:
+
+  ```sh
+  prro-collector installation list   --config …
+  prro-collector installation admit  --config … <install id or its beginning>
+  prro-collector installation refuse --config … <install id or its beginning>
+  ```
+
+- **An enrollment key** (§1), as before.
+
+The client's own words to the support service are the install id: the gateway's page «Шлюз» and
+`prro admin telemetry` show it with «Очікує підтвердження службою підтримки». An admitted gateway learns
+it with its next report (15 minutes by default) and then sends all it has queued, oldest first.
+
+**The tax number is what the installation says of itself.** Nobody checks it: whoever knows a
+listed client's number may take its place in the list. So keep the counts exact, use `--until`,
+and look at «Допущено» on the PC's page.
+
+**Refused** is for good: the installation gets 403, empties its queue and stops sending. Neither the
+list nor a person can admit it afterwards; only an enrollment key put into its `prro.toml` can (so a
+mistaken refusal is undone by issuing a key). To cut off an installation already admitted without
+a key: take the client off the list, `delete-installation`, and refuse its card when it comes back.
+
+What holds back a flood of strangers (`[admission]`):
+
+- `new_per_hour` (60) — new cards from all callers together. **This is the real protection.**
+- `new_per_address_per_hour` (10) — the weaker one: a caller may have many addresses, and the
+  address is only as good as the header it comes from (§3a).
+- `max_waiting` (500) — a stranger beyond it gets 429 and leaves no row; a listed client is still
+  admitted, since it needs no waiting place. Refused cards are counted apart.
+- `max_registers` (32) — a report with more is refused; longer texts are cut.
+- `[retention] waiting_days` (30) — a waiting card not seen for that long is dropped. Refused
+  ones stay.

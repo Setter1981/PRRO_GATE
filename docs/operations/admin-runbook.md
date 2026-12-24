@@ -805,6 +805,30 @@ says now.
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
 | `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
+### 6d.5 Reports to the developer: «Очікує підтвердження службою підтримки»
+
+An installation with sending switched on («Надсилання розробнику» on the page «Шлюз», or `prro
+admin telemetry --level 1|2`) and no `[telemetry] enrollment_key` is admitted by the support
+service: at once when the business is on its list of clients, otherwise by a person. Until then
+the page «Шлюз» and `prro admin telemetry` say «Очікує підтвердження службою підтримки» with the
+installation's id — name that id to the support service. This concerns the reports only; selling,
+fiscal documents and updates do not depend on it.
+
+- **Waiting.** Reports are made as usual and kept on this PC, under the usual limits of the queue (the
+  oldest fall off). Every 5 minutes the pulse goes out, and once per report interval the newest
+  report, so that the support service sees which registers these are; of that report it stores
+  only the gateway's version and platform, the registers' numbers and the businesses' tax
+  numbers and names, with the network address and the times it was asked. Once
+  admitted, the queue goes out by itself with the next report, oldest first; nothing is to be
+  done here.
+- **Refused** («Служба підтримки відмовила цьому встановленню…»). The queue is emptied and
+  nothing more is sent, a restart included. To try again: a key from the support service in
+  `[telemetry] enrollment_key`, then a restart of the service. The same key as before the refusal
+  changes nothing.
+- **A key** in `[telemetry] enrollment_key` works as before, without waiting. A wrong key gets 401,
+  as before.
+- A collector older than this change does not know waiting: without a key it refuses.
+
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
 The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,
