@@ -306,7 +306,11 @@ fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_d
 fn p12_knows_each_of_its_cases_by_name() {
     let empty = FaultKind::EmptyAnswer;
     let cases = [
-        ("READ-2", a_sale_in_progress_then(empty, Op::Ticks(1)), false),
+        (
+            "READ-2",
+            a_sale_in_progress_then(empty, Op::Ticks(1)),
+            false,
+        ),
         ("READ-3", a_sale_in_progress_then(empty, Op::Reboot), false),
         ("READ-3, died", a_shift_open_whose_process_died(), true),
         ("READ-5", a_printed_offline_sale(None, None), true),
