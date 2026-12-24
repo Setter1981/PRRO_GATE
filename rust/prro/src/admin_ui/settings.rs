@@ -19,6 +19,7 @@ use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
+use crate::db::repositories::cash_rounding_settings::{self, CashRoundingMode};
 use crate::db::repositories::{
     audit_log, excise_sale_settings, fiscal_number_config, print_settings,
 };
@@ -366,6 +367,13 @@ async fn render(
         Err(e) => return internal_error("cash_carry_settings", &e),
     };
     body.push_str(&cash_carry_section(&base, &csrf, carry));
+
+    // How the cash console rounds a cash receipt.
+    let rounding = match cash_rounding_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(m) => m,
+        Err(e) => return internal_error("cash_rounding_settings", &e),
+    };
+    body.push_str(&cash_rounding_section(&base, &csrf, rounding));
 
     // The sale of excisable goods.
     let excise = match excise_sale_settings::get(&st.inner.main, fiscal_number).await {
@@ -824,6 +832,97 @@ pub(super) async fn cash_carry_post(
                 .await
                 .map_err(|e| cfg_error_text(&e))?;
             Ok(cash_carry_saved(mode))
+        },
+    )
+    .await
+}
+
+/// A rounding mode of the cash console in a few words.
+fn cash_rounding_words(mode: CashRoundingMode) -> &'static str {
+    match mode {
+        CashRoundingMode::Ten => "до 10 копійок",
+        CashRoundingMode::Fifty => "до 50 копійок",
+        CashRoundingMode::None => "не заокруглювати",
+    }
+}
+
+/// The section «Заокруглення готівки» of the register's settings page: the three modes as radio
+/// buttons, each with the coins it is for, the one in force checked.
+pub(super) fn cash_rounding_section(base: &str, csrf: &str, mode: CashRoundingMode) -> String {
+    let choices: String = CashRoundingMode::ALL
+        .into_iter()
+        .map(|m| {
+            format!(
+                "<label><input type=\"radio\" name=\"mode\" value=\"{}\"{}> {} — {}</label>",
+                m.as_cli_str(),
+                if m == mode { " checked" } else { "" },
+                cash_rounding_words(m),
+                match m {
+                    CashRoundingMode::Ten => {
+                        "монети по 10 копійок є, дрібніших немає (1–4 — униз, 5–9 — угору)"
+                    }
+                    CashRoundingMode::Fifty => {
+                        "монет по 10 копійок немає (1–24 і 51–74 — униз, 25–49 і 75–99 — угору)"
+                    }
+                    CashRoundingMode::None => "решту дають до копійки",
+                }
+            )
+        })
+        .collect();
+    format!(
+        "<section class=\"card\" id=\"zaokruhlennia\"><details><summary>\
+         <h2>Заокруглення готівки в касі-консолі</h2><span class=\"now\">{now}</span></summary>\
+         <form method=\"post\" action=\"{base}/zaokruhlennia\" class=\"row-form\">{csrf}\
+         <fieldset><legend>Яка решта є в касі</legend>{choices}</fieldset>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">Діє з наступного чека каси-консолі; касова програма заокруглює свої \
+         чеки сама. Повне повернення заокругленого чека — на суму, яку за ним сплатили. Те саме — \
+         команда <span class=\"mono\">prro admin set-cash-rounding</span>.</p></details></section>",
+        now = cash_rounding_words(mode),
+    )
+}
+
+/// The message after the cash-rounding setting was saved.
+pub(super) fn cash_rounding_saved(mode: CashRoundingMode) -> String {
+    match mode {
+        CashRoundingMode::Ten => {
+            "Каса-консоль заокруглюватиме готівку до 10 копійок. Діє з наступного чека."
+        }
+        CashRoundingMode::Fifty => {
+            "Каса-консоль заокруглюватиме готівку до 50 копійок. Діє з наступного чека."
+        }
+        CashRoundingMode::None => {
+            "Каса-консоль не заокруглюватиме готівку. Діє з наступного чека."
+        }
+    }
+    .to_string()
+}
+
+/// The refusal of a cash-rounding form with no (or an unknown) choice.
+pub(super) const CASH_ROUNDING_NO_CHOICE: &str =
+    "Оберіть, як заокруглювати готівку: до 10 копійок, до 50 копійок чи не заокруглювати.";
+
+/// `POST /kasa/:fn/nalashtuvannia/zaokruhlennia` — `prro admin set-cash-rounding`.
+pub(super) async fn cash_rounding_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let mode = form
+                .get("mode")
+                .and_then(|v| CashRoundingMode::from_cli_str(v))
+                .ok_or_else(|| CASH_ROUNDING_NO_CHOICE.to_string())?;
+            cfg::set_cash_rounding_by(&st.inner.main, &f, mode, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(cash_rounding_saved(mode))
         },
     )
     .await

@@ -51,13 +51,14 @@ use super::settings::{notice, post_guard};
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
+use crate::db::repositories::cash_rounding_settings::{self, CashRoundingMode};
 use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::ui_credentials::UiRole;
 use crate::db::repositories::{
     audit_log, cashier_roles, driver_tax_mapping, fiscal_number_config, node_state, operators,
     print_settings,
 };
-use crate::runtime::ingress::convert::{cash_rounding_of, table_rounding_kop};
+use crate::runtime::ingress::convert::{cash_rounding_of, table_rounding_kop, ten_rounding_kop};
 use crate::runtime::ingress::dto::{
     ArticleCode, CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CanonicalResponse,
     CommandType, FiscalLine, PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
@@ -357,16 +358,24 @@ fn pays_cash(form: &HashMap<String, String>, ctx: &ConsoleCtx) -> bool {
 }
 
 /// Whether a cash receipt of `total` is rounded, and by which rule — the one place that decides
-/// it (`pay_select` tells the cashier the rule). A sale given back whole that was rounded
-/// (`sold_with`) — by what it was, on the table or off it: what was paid is given back. Any other
-/// receipt — by the National Bank's table; `None` — nothing to round, or a total the table would
+/// it (`pay_select` tells the cashier the register's rule). A sale given back whole that was
+/// rounded (`sold_with`) — by what it was, whatever the setting: what was paid is given back. Any
+/// other receipt — by the register's setting. `None` — nothing to round, or a total the rule would
 /// take to nothing (it is issued unrounded).
-fn cash_receipt_rounding(total: u64, sold_with: Option<i64>) -> Option<i64> {
+fn cash_receipt_rounding(
+    mode: CashRoundingMode,
+    total: u64,
+    sold_with: Option<i64>,
+) -> Option<i64> {
     if sold_with.is_some() {
         return sold_with;
     }
     let goods = i64::try_from(total).ok()?;
-    let rounding = table_rounding_kop(goods);
+    let rounding = match mode {
+        CashRoundingMode::Ten => ten_rounding_kop(goods),
+        CashRoundingMode::Fifty => table_rounding_kop(goods),
+        CashRoundingMode::None => return None,
+    };
     (rounding != 0 && goods.checked_add(rounding)? > 0).then_some(rounding)
 }
 
@@ -583,7 +592,7 @@ async fn build_payload(
             }
             let total = total_of(&p.goods)?;
             let paid = if pays_cash(form, ctx) {
-                p.cash_rounding_kopecks = cash_receipt_rounding(total, None);
+                p.cash_rounding_kopecks = cash_receipt_rounding(ctx.cash_rounding, total, None);
                 cash_leg_amount(form, total, p.cash_rounding_kopecks)?
             } else {
                 total
@@ -607,8 +616,9 @@ async fn build_payload(
             p.goods = return_lines(form, &o)?;
             let total = total_of(&p.goods)?;
             if pays_cash(form, ctx) {
+                let sold_with = rounding_given_back(&o, &p.goods);
                 p.cash_rounding_kopecks =
-                    cash_receipt_rounding(total, rounding_given_back(&o, &p.goods));
+                    cash_receipt_rounding(ctx.cash_rounding, total, sold_with);
             }
             let paid = owed(total, p.cash_rounding_kopecks);
             p.payments.push(chosen_payment(form, ctx, paid)?);
@@ -676,6 +686,8 @@ struct ConsoleCtx {
     /// Tax-group choices: (the number a request carries, its label).
     tax_options: Vec<(i64, String)>,
     recent: Vec<RecentGood>,
+    /// How the register rounds a cash receipt of the console.
+    cash_rounding: CashRoundingMode,
 }
 
 /// The console cannot serve this register: why, in Ukrainian.
@@ -787,6 +799,9 @@ async fn load_ctx(
             .collect()
     };
     let recent = recent_goods(st, fiscal_number).await;
+    let cash_rounding = cash_rounding_settings::get(&st.inner.main, fiscal_number)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("cash_rounding_settings", &e)))?;
     Ok(ConsoleCtx {
         write_path,
         driver_id,
@@ -794,6 +809,7 @@ async fn load_ctx(
         pay_forms,
         tax_options,
         recent,
+        cash_rounding,
     })
 }
 
@@ -918,10 +934,14 @@ fn pay_select(ctx: &ConsoleCtx, selected: Option<i64>, op: &str) -> String {
     }
     s.push_str("</select></div>");
     if ctx.pay_forms.iter().any(|f| f.2) {
-        s.push_str(
-            "<p class=\"small wide\">Готівка заокруглюється до 50 копійок за правилом \
-             Національного банку.</p>",
-        );
+        s.push_str(&format!(
+            "<p class=\"small wide\" id=\"rounding-{op}\">{} (налаштування каси).</p>",
+            match ctx.cash_rounding {
+                CashRoundingMode::Ten => "Готівка заокруглюється до 10 копійок",
+                CashRoundingMode::Fifty => "Готівка заокруглюється до 50 копійок",
+                CashRoundingMode::None => "Готівка не заокруглюється",
+            }
+        ));
     }
     s
 }
