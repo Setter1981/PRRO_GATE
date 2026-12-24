@@ -596,9 +596,10 @@ fn p12_a_printed_sale_wrongly_ruled_out_after_a_restart_is_not_refused() {
 }
 
 /// PERSON-7 (GitHub's run of 2026-12-24 on another branch, seed 4d3451e7 of its generator, made
-/// small): a half-open link failed the drain until its back-off was half an hour; the register sells
-/// offline. The person presses "go online" with the link down, and it sells nothing until the
-/// back-off is over.
+/// small): the drain's first document is sent, the question that confirms it gets no answer, and a
+/// half-open link fails the drain until its back-off is half an hour — no document is HELD, so the
+/// button is not refused; the register sells offline. The person presses "go online" with the link
+/// down, and it sells nothing until the back-off is over.
 #[test]
 #[ignore = "PERSON-7: a finding, not fixed"]
 fn person_7_go_online_inside_the_drains_back_off_stops_the_sales() {
@@ -608,6 +609,8 @@ fn person_7_go_online_inside_the_drains_back_off_stops_the_sales() {
         &[
             Op::LinkDown(lane::Down::Refused),
             A_SALE,
+            Op::DropAt { n: 3, took: false },
+            Op::Ticks(1),
             Op::LinkDown(lane::Down::HalfOpen),
             Op::Ticks(35),
             Op::LinkDown(lane::Down::Silent),
@@ -631,12 +634,14 @@ async fn rounds_until_a_sale(then: LinkState, press: bool) -> (Option<usize>, St
     open_online(&mut lane).await;
     lane.link.set(LinkState::Refused);
     sale_done(&mut lane, "offline-1").await;
+    lane.link.drop_at(3, false);
+    lane.ticks(1).await;
     lane.link.set(LinkState::HalfOpen);
     lane.ticks(35).await;
     lane.link.set(then);
     let mut said = vec![format!(
         "link {then:?}, pressed {press}: {}; the drain due: {}",
-        node_mode(lane.db(), &fn_id).await,
+        describe(&lane, &fn_id).await,
         lane.gw().app.drain_due(&fn_id).await
     )];
     if press {
