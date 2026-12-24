@@ -528,9 +528,10 @@ pub enum RecheckRequest {
 ///
 /// - `PROCESSING` — nothing: the reaper leaves the request of a document nobody ruled on open;
 /// - `REJECTED` — to be reopened, only when the REAPER closed it for a document in manual
-///   reconciliation, as it did before it knew an undecided document from a failed one. The row itself holds no reason (`error_text` is written by nobody); the
-///   reaper's audit row, written in the transaction that closes it
-///   (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's state), is what is asked;
+///   reconciliation, as it did before it knew an undecided document from a failed one. The row
+///   itself holds no reason (`error_text` is written by nobody); the reaper's audit row, written in
+///   the transaction that closes it (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's
+///   state), is what is asked;
 /// - `DONE` of a document issued OFFLINE — nothing: the reaper closed it when the receipt was issued
 ///   (`OFFLINE_LOCAL_ACK`), and `stage_finalize` accepts exactly that row; of any other document —
 ///   refused;

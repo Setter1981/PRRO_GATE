@@ -1140,8 +1140,9 @@ async fn replay_cell_done_row_with_an_online_document_sending_stays_ledger_drift
     }
 }
 
-/// Cell: inbox DONE + offline document in manual reconciliation (not a drain state) → still
-/// INBOX_LEDGER_DRIFT, never the OFFLINE_LOCAL_ACK completion.
+/// Cell: inbox DONE + offline document in manual reconciliation nobody ruled on → the first answer
+/// again (the receipt was issued and printed; its delivery waits for a person), no longer
+/// INBOX_LEDGER_DRIFT. The name is the old answer's: the inventory counts tests by name.
 #[tokio::test]
 async fn replay_cell_done_row_with_an_offline_document_in_manual_reconciliation_stays_ledger_drift()
 {
@@ -1157,11 +1158,15 @@ async fn replay_cell_done_row_with_an_offline_document_in_manual_reconciliation_
         None,
     )
     .await;
+    let (number, business_ts) = offline_identity(&app, "offline-1").await;
     match sell_replay_of(&app).await {
-        prro::runtime::ingress::replay::ReplayResolution::Failed(e) => {
-            assert_eq!(e.error_code, "INBOX_LEDGER_DRIFT");
+        prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
+            assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
+            assert_eq!(r.fiscal_id.as_deref(), Some(number.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()));
+            assert!(r.issued_offline);
         }
-        other => panic!("DONE + offline RMR must stay drift: {other:?}"),
+        other => panic!("DONE + undecided offline RMR must answer as issued: {other:?}"),
     }
 }
 
