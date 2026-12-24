@@ -11052,11 +11052,7 @@ async fn px_status(run: &mut Run, rec: &mut PxRec, label: &str) -> Result<(bool,
 
 /// One `lastChk` → (tip, its DI).  The service's tip becomes ours; a message of ours whose
 /// answer did not say so is marked held / not held by it.
-async fn px_last(
-    run: &mut Run,
-    rec: &mut PxRec,
-    label: &str,
-) -> Result<([u8; 32], u32), String> {
+async fn px_last(run: &mut Run, rec: &mut PxRec, label: &str) -> Result<([u8; 32], u32), String> {
     px_quiet(run, rec).await;
     let before = run.rpcs;
     let last = match run.last(label).await {
@@ -11069,7 +11065,9 @@ async fn px_last(
         }
     };
     let (Some(tip), Some(di)) = (last.tip, last.summary.as_ref().and_then(|s| s.di)) else {
-        return Err(format!("lastChk ({label}): the last document cannot be read"));
+        return Err(format!(
+            "lastChk ({label}): the last document cannot be read"
+        ));
     };
     let expected = run.expected_tip;
     run.note(&[
@@ -11077,10 +11075,7 @@ async fn px_last(
         ("label", label.into()),
         ("tip", hex_lower(&tip)),
         ("tip_is", rec.name_of(tip)),
-        (
-            "as_our_answers_imply",
-            (expected == Some(tip)).to_string(),
-        ),
+        ("as_our_answers_imply", (expected == Some(tip)).to_string()),
     ]);
     if let Some(s) = rec.sent.last_mut().filter(|s| s.held != Some(true)) {
         if s.hash == tip {
@@ -11100,12 +11095,7 @@ async fn px_last(
 
 /// Send one signed message, once.  SENDING is logged before it leaves, ANSWER before anything
 /// else happens.
-async fn px_send(
-    run: &mut Run,
-    rec: &mut PxRec,
-    name: &str,
-    b: &Built,
-) -> Result<PxReply, String> {
+async fn px_send(run: &mut Run, rec: &mut PxRec, name: &str, b: &Built) -> Result<PxReply, String> {
     px_quiet(run, rec).await;
     if doc_cap_reached(run.doc_cap, run.docs_sent) {
         let why = format!("document cap reached; NOT sending {name}");
@@ -11122,10 +11112,7 @@ async fn px_send(
             .map(|p| rec.name_of(p))
             .unwrap_or_else(|| "EMPTY".into()),
     ));
-    fields.push((
-        "prev_is_the_tip",
-        (b.prev == run.expected_tip).to_string(),
-    ));
+    fields.push(("prev_is_the_tip", (b.prev == run.expected_tip).to_string()));
     run.note(&fields);
     rec.sent.push(PxSent {
         name: name.into(),
@@ -11297,7 +11284,13 @@ async fn px_codes(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
             rec.name_of(tip)
         ));
     }
-    let spare = rec.codes.iter().skip(1).take(2).cloned().collect::<Vec<_>>();
+    let spare = rec
+        .codes
+        .iter()
+        .skip(1)
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>();
     run.note(&[
         ("event", "CODES".into()),
         ("c1", c1.clone()),
@@ -11482,7 +11475,11 @@ fn e55_plan() -> Vec<(&'static str, &'static str, &'static str)> {
             "key 1",
             "H(R)",
         ),
-        ("END #1, bare <MAC>, no code, DI + 1, now", "key 1", "H(BEGIN #1)"),
+        (
+            "END #1, bare <MAC>, no code, DI + 1, now",
+            "key 1",
+            "H(BEGIN #1)",
+        ),
         (
             "offline BEGIN #2, THE SAME code c1, DI + 1, now - the question",
             "key 1",
@@ -11618,9 +11615,7 @@ async fn e54_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
         PxReply::Accepted { .. } => {
             Ok("UNEXPECTED: an END without a BEGIN was ACCEPTED (the mode after it: state)".into())
         }
-        r @ PxReply::Refused { .. } => {
-            Ok(format!("an END without a BEGIN: {}", px_reply_text(&r)))
-        }
+        r @ PxReply::Refused { .. } => Ok(format!("an END without a BEGIN: {}", px_reply_text(&r))),
         r => Err(format!("{name}: {}", px_reply_text(&r))),
     }
 }
@@ -11859,7 +11854,13 @@ async fn e52_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
         return Err(format!("{name}: refused, yet it is the service's tip"));
     }
     let on_tip = px_online(run, DocKind::ShiftOpen, 0, Some(tip)).await?;
-    px_must(run, rec, "O2 = online SHIFT_OPEN on the service's tip", &on_tip).await?;
+    px_must(
+        run,
+        rec,
+        "O2 = online SHIFT_OPEN on the service's tip",
+        &on_tip,
+    )
+    .await?;
     let z = px_online(run, px_z(run, 0), 1, Some(on_tip.unsigned_sha)).await?;
     px_must(run, rec, "Z2 = online Z without sales on O2", &z).await?;
     Ok(format!(
@@ -14390,10 +14391,7 @@ fn px_left_and_verdict_wording() {
     assert!(cmd.contains("OFFLINE_CODES=c2,c3,"), "{cmd}");
     // A sale's fate.
     assert_eq!(px_sales(&[]), Some(0));
-    assert_eq!(
-        px_sales(&[px_sent("S", "SALE", 1, Some(false))]),
-        Some(0)
-    );
+    assert_eq!(px_sales(&[px_sent("S", "SALE", 1, Some(false))]), Some(0));
     assert_eq!(px_sales(&[px_sent("S", "SALE", 1, Some(true))]), Some(1));
     assert_eq!(px_sales(&[px_sent("S", "SALE", 1, None)]), None);
 }
