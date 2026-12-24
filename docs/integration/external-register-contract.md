@@ -948,7 +948,29 @@
   "document_state": "ACK",
   "sale_total_kopecks": 0,
   "return_total_kopecks": 0,
-  "print": {}
+  "print": {
+    "schema": 1,
+    "kind": "SERVICE_IN",
+    "width_chars": 40,
+    "lines": [
+      "              ІД 12345678               ",
+      "----------------------------------------",
+      "СЛУЖБОВЕ ВНЕСЕННЯ                 500.00",
+      "                              7000000002",
+      "24.12.2026                      10-01-12",
+      "                                  онлайн",
+      "ФН ПРРО                       4000000055",
+      "       С Л У Ж Б О В И Й   Ч Е К        ",
+      "              ТЕСТОВИЙ ЧЕК              ",
+      "               prro_gate                "
+    ],
+    "qr_after_line": null,
+    "check_link": null,
+    "fiscal_id": "7000000002",
+    "issued_offline": false,
+    "issued_at": "2026-12-24T10:01:12",
+    "doc_hash": "f9a50fcdc1523d9a3fb9f1243aabaa129c1eaf370ce7c1d8f6255c2b1818996e"
+  }
 }
 ```
 

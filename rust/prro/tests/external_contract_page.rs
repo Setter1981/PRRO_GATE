@@ -76,19 +76,43 @@ const OUTSIDE_THE_MAP: [(&str, u16); 9] = [
 /// Codes the gateway's source names and the page leaves out, with the reason.
 const LEFT_OUT: [(&str, &str); 16] = [
     ("NOT_IMPLEMENTED", "only the write path stub of tests"),
-    ("Z_SURFACE_NOT_READY", "the Z surface is ready: a compile-time constant"),
-    ("READ_ONLY_COMMAND", "the only read-only command, X_REPORT, is answered before it"),
-    ("UNSUPPORTED_COMMAND_TYPE", "UNSUPPORTED_COMMAND answers first"),
+    (
+        "Z_SURFACE_NOT_READY",
+        "the Z surface is ready: a compile-time constant",
+    ),
+    (
+        "READ_ONLY_COMMAND",
+        "the only read-only command, X_REPORT, is answered before it",
+    ),
+    (
+        "UNSUPPORTED_COMMAND_TYPE",
+        "UNSUPPORTED_COMMAND answers first",
+    ),
     ("OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED", "no producer"),
     ("Z_REPORT_BACKLOG_DRAIN_PENDING", "no producer"),
     ("SHIFT_OPEN_NOT_SUPPORTED", "no producer"),
-    ("OFFLINE_REFUSED", "no producer: the precise codes replaced it"),
-    ("NOT_SIGNABLE", "a command that is not signed never reaches the converter"),
-    ("MISSING_DRIVER_ID", "stamped by the listener on every request"),
-    ("MISSING_BUSINESS_TS", "stamped by the gateway on every request"),
+    (
+        "OFFLINE_REFUSED",
+        "no producer: the precise codes replaced it",
+    ),
+    (
+        "NOT_SIGNABLE",
+        "a command that is not signed never reaches the converter",
+    ),
+    (
+        "MISSING_DRIVER_ID",
+        "stamped by the listener on every request",
+    ),
+    (
+        "MISSING_BUSINESS_TS",
+        "stamped by the gateway on every request",
+    ),
     ("MISSING_TOTAL_FOR_SALE", "`totals` is required"),
     ("UNSUPPORTED_OPERATION", "UNSUPPORTED_COMMAND answers first"),
-    ("Z_CLASS_REQUIRES_AGGREGATION", "the dispatcher sends a Z to its own builder"),
+    (
+        "Z_CLASS_REQUIRES_AGGREGATION",
+        "the dispatcher sends a Z to its own builder",
+    ),
     ("PAYLOAD_HASH_MISMATCH", "a damaged database row"),
     ("INVALID_IDENTITY", "INVALID_CASHIER_ID answers first"),
 ];
@@ -257,7 +281,15 @@ fn parsed((status, text): (u16, String)) -> (u16, Value) {
 }
 
 async fn post(r: &Router, body: &str) -> (u16, Value) {
-    parsed(call(r, "POST", &format!("/v1/ingress/{SOURCE}"), body.to_string()).await)
+    parsed(
+        call(
+            r,
+            "POST",
+            &format!("/v1/ingress/{SOURCE}"),
+            body.to_string(),
+        )
+        .await,
+    )
 }
 
 async fn get(r: &Router, uri: &str) -> (u16, Value) {
@@ -273,7 +305,10 @@ fn with_key(name: &str, key: &str) -> Value {
 
 /// Post the fixtures of `DAY` up to `last` inclusive; every one must be answered 200.
 async fn day_until(r: &Router, last: &str) {
-    let upto = DAY.iter().position(|n| *n == last).expect("a fixture of DAY");
+    let upto = DAY
+        .iter()
+        .position(|n| *n == last)
+        .expect("a fixture of DAY");
     for name in &DAY[..=upto] {
         let (status, v) = post(r, &fixture(name)).await;
         assert_eq!(status, 200, "{name}: {v}");
@@ -364,9 +399,9 @@ fn the_pages_requests_are_the_fixtures() {
         if let Some(name) = b.marker.strip_prefix("request: ") {
             match fixtures.get(name) {
                 None => problems.push(format!("the page's request {name} is not a fixture")),
-                Some(text) if text.trim_end() != b.text => {
-                    problems.push(format!("the page's request {name} is not its fixture's text"))
-                }
+                Some(text) if text.trim_end() != b.text => problems.push(format!(
+                    "the page's request {name} is not its fixture's text"
+                )),
                 Some(_) => {}
             }
             shown.insert(name.to_string());
@@ -414,7 +449,9 @@ fn the_statuses_of_section_7_are_the_gateways() {
             .copied()
             .unwrap_or_else(|| http_status_for_error_code(&code));
         if stated != real {
-            problems.push(format!("{code}: the page says {stated}, the gateway {real}"));
+            problems.push(format!(
+                "{code}: the page says {stated}, the gateway {real}"
+            ));
         }
     }
     none(problems);
@@ -539,7 +576,12 @@ async fn the_print_block_and_the_status_are_as_documented() {
         .map(|i| i["t"].as_str().expect("t"))
         .collect();
     assert!(kinds.contains("text"), "{items}");
-    check(&page, "service-in?print=1&width=40", &real_for_page, &mut problems);
+    check(
+        &page,
+        "service-in?print=1&width=40",
+        &real_for_page,
+        &mut problems,
+    );
 
     let real = get(&r, &format!("/v1/status/{FN}")).await;
     check(&page, "GET /v1/status", &real, &mut problems);
@@ -606,7 +648,9 @@ async fn the_refusals_are_as_documented() {
             || envelope != usual
             || v["config_drift"] != json!(code == "IDEMPOTENCY_CONFLICT")
         {
-            problems.push(format!("{name}: the page says {stated:?}, real {status} {v}"));
+            problems.push(format!(
+                "{name}: the page says {stated:?}, real {status} {v}"
+            ));
         }
         if name == "refusal-empty-goods" {
             check(&page, name, &(*status, v.clone()), &mut problems);
@@ -645,10 +689,7 @@ async fn the_refusals_of_an_address_are_as_documented() {
         ("NO_OPEN_SHIFT", post(&r, &fixture("x-report")).await),
     ];
     let nobody = listener(&s, "4000000099");
-    answers.push((
-        "NO_NODE_STATE",
-        get(&nobody, "/v1/status/4000000099").await,
-    ));
+    answers.push(("NO_NODE_STATE", get(&nobody, "/v1/status/4000000099").await));
     let unknown = unprovisioned_router("4000000099".to_string());
     answers.push(("FN_NOT_PROVISIONED", post(&unknown, &sale).await));
     for (code, (status, v)) in &answers {
@@ -686,7 +727,11 @@ async fn a_repeat_is_the_same_receipt() {
         ("another cashier", other_cashier),
     ] {
         let (status, answer) = post(&r, &body.to_string()).await;
-        assert_eq!((status, &answer["document_id"]), (200, id), "{what}: {answer}");
+        assert_eq!(
+            (status, &answer["document_id"]),
+            (200, id),
+            "{what}: {answer}"
+        );
     }
 
     // The trap the page warns of: goods and payments are what is compared, the command is not.
@@ -704,7 +749,10 @@ async fn a_repeat_is_the_same_receipt() {
 
     // The repeat of a refused conflict changes nothing: the first receipt still answers.
     let (status, v) = post(&r, &fixture("refusal-idempotency-conflict")).await;
-    assert_eq!((status, &v["error_code"]), (409, &json!("IDEMPOTENCY_CONFLICT")));
+    assert_eq!(
+        (status, &v["error_code"]),
+        (409, &json!("IDEMPOTENCY_CONFLICT"))
+    );
     let (status, v) = post(&r, &fixture("sale-cash")).await;
     assert_eq!((status, &v["document_id"]), (200, id));
 }
@@ -720,7 +768,11 @@ async fn a_key_after_a_refusal() {
     assert_eq!(v["error_code"], json!("NO_OPEN_SHIFT"));
     day_until(&r, "sale-cash").await;
     let (status, v) = post(&r, &refused).await;
-    assert_eq!((status, &v["error_code"]), (422, &json!("INBOX_REJECTED")), "{v}");
+    assert_eq!(
+        (status, &v["error_code"]),
+        (422, &json!("INBOX_REJECTED")),
+        "{v}"
+    );
     let mut v: Value = serde_json::from_str(&refused).unwrap();
     v["idempotency_key"] = json!("r-48-again");
     let (status, v) = post(&r, &v.to_string()).await;
@@ -730,12 +782,19 @@ async fn a_key_after_a_refusal() {
     let (_, v) = post(&r, &bad_text).await;
     assert_eq!(v["error_code"], json!("SIGN_INTERNAL"), "{v}");
     let (status, v) = post(&r, &bad_text).await;
-    assert_eq!((status, &v["error_code"]), (422, &json!("INBOX_REJECTED")), "{v}");
+    assert_eq!(
+        (status, &v["error_code"]),
+        (422, &json!("INBOX_REJECTED")),
+        "{v}"
+    );
 
     let (_, v) = post(&r, &fixture("refusal-empty-goods")).await;
     assert_eq!(v["error_code"], json!("EMPTY_GOODS"));
     let (status, v) = post(&r, &with_key("sale-card", "r-12").to_string()).await;
-    assert_eq!(status, 200, "the key of a refusal at the entrance is free: {v}");
+    assert_eq!(
+        status, 200,
+        "the key of a refusal at the entrance is free: {v}"
+    );
 }
 
 /// The table of section 8 "same key, new key or a person": what a repeat answers once the request
@@ -809,7 +868,7 @@ async fn put(db: &sqlx::SqlitePool, key: &str, request: &str, document: &str) {
     assert_eq!((docs.rows_affected(), rows.rows_affected()), (1, 1));
 }
 
-/// An X report is never on record:the same key gives a fresh report, and another command may
+/// An X report is never on record: the same key gives a fresh report, and another command may
 /// take it.
 #[tokio::test]
 async fn an_x_report_keeps_no_key() {
