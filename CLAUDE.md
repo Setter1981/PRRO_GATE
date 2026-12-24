@@ -53,8 +53,12 @@ cargo clippy --workspace --all-targets --features test-support -- -D warnings
 ```
 
 The invariant fuzzer runs inside the required `cargo nextest run -p prro` step; `FUZZ_CASES`
-scales the capstones (PR default 256, nightly 4096). Tests use per-case temp-file SQLite with the
-real migration set applied.
+scales the capstones (PR default 256, nightly 4096). In the pull-request workflows the seed is
+FIXED (`PROPTEST_RNG_SEED` in `rust-prro.yml` and `mutation-diff.yml`): the gate runs the same
+cases every time, so a required check does not redden by chance on an old finding of main's code.
+The random search is the nightly run on the build server (no seed); what it finds goes to the
+tracker and the regression files. A local run has no seed unless you set one. Tests use per-case
+temp-file SQLite with the real migration set applied.
 
 ---
 
