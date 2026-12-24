@@ -16,7 +16,9 @@ mod operator_actions_common;
 use drain_stop_common::*;
 use prro::db::models::enums::FiscalMode;
 use prro::db::repositories::excise_stamp_marks::{self, HeldBy};
-use prro::db::repositories::{chain_seed_transitions, fiscal_documents, node_state, register_views};
+use prro::db::repositories::{
+    chain_seed_transitions, fiscal_documents, node_state, register_views,
+};
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::services::reconciliation::{boot_phase, ReconcileGuard};
@@ -248,7 +250,11 @@ async fn with_a_dead_online_z() -> Gateway {
     g.tax.check_the_chain();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     lose_and_rule_out_online(&g, "Z_REPORT", "online-z", NO_GOODS).await;
-    assert_eq!(projection(pool).await.0, "OPENED", "the shift is open again");
+    assert_eq!(
+        projection(pool).await.0,
+        "OPENED",
+        "the shift is open again"
+    );
     the_rest_of_the_shift_offline_and_ruled_out(&g, true).await;
     assert_eq!(projection(pool).await.0, RMR);
     g
@@ -705,7 +711,10 @@ async fn a_ruled_out_document_holds_neither_the_adoption_nor_the_deregistration(
         adopt.contains("manual reconciliation (here): ok — none"),
         "{adopt}"
     );
-    assert!(leave.contains("manual reconciliation: ok — none"), "{leave}");
+    assert!(
+        leave.contains("manual reconciliation: ok — none"),
+        "{leave}"
+    );
     assert!(
         leave.contains("Z reports: ok — 1 here, every one delivered"),
         "{leave}"

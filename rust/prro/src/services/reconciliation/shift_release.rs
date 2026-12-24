@@ -539,9 +539,8 @@ async fn ruled_out_receipts(
     shift_id: ShiftId,
 ) -> sqlx::Result<Vec<RuledOutReceipt>> {
     // ordering-justified: `lnd` is unique per register — a total order.
-    let rows: Vec<ReceiptRow> =
-        sqlx::query_as(&format!(
-            "SELECT lnd, doc_type, state, offline_fiscal_no, \
+    let rows: Vec<ReceiptRow> = sqlx::query_as(&format!(
+        "SELECT lnd, doc_type, state, offline_fiscal_no, \
                     (SELECT c.dps_code FROM offline_codes c \
                       WHERE c.consumed_by_document_id = fiscal_documents.document_id), \
                     business_ts, total_sum_kop, payload_json \
@@ -549,12 +548,12 @@ async fn ruled_out_receipts(
                AND doc_type NOT IN ('OFFLINE_SESSION_BEGIN','OFFLINE_SESSION_END') \
                AND ( state = 'CANCELLED' OR {} ) \
              ORDER BY lnd",
-            fiscal_documents::RULED_OUT_SQL
-        ))
-        .bind(fiscal_number)
-        .bind(DbShiftId(shift_id))
-        .fetch_all(&mut *conn)
-        .await?;
+        fiscal_documents::RULED_OUT_SQL
+    ))
+    .bind(fiscal_number)
+    .bind(DbShiftId(shift_id))
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(rows
         .into_iter()
         .map(

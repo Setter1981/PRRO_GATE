@@ -908,7 +908,13 @@ mod tests {
         assert_eq!(c.without_end(), 1);
         // A document a person ruled out is not open; the same one undecided is.
         let manual = |lnd, doc_type, ruled_out| {
-            let mut r = row(lnd, doc_type, "REQUIRES_MANUAL_RECONCILIATION", Some(9), None);
+            let mut r = row(
+                lnd,
+                doc_type,
+                "REQUIRES_MANUAL_RECONCILIATION",
+                Some(9),
+                None,
+            );
             r.5 = ruled_out;
             r
         };

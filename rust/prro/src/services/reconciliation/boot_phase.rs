@@ -2323,10 +2323,7 @@ pub(crate) async fn initialise_fresh_node_state_tx(
 /// `REJECTED` / `CANCELLED` / `ABORTED` and a document a person ruled out
 /// (`fiscal_documents::is_ruled_out`). The "nothing in flight" of [`recover_refused_shift_open`]
 /// and [`recover_refused_close`].
-async fn documents_not_settled(
-    tx: &mut WriteTxConn<'_>,
-    fiscal_number: &str,
-) -> sqlx::Result<i64> {
+async fn documents_not_settled(tx: &mut WriteTxConn<'_>, fiscal_number: &str) -> sqlx::Result<i64> {
     sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
            AND state NOT IN ('ACK', 'REJECTED', 'CANCELLED', 'ABORTED') AND NOT {}",
