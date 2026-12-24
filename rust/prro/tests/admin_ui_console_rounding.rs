@@ -166,8 +166,17 @@ async fn golden_what_the_console_does_not_round_is_what_it_was() {
     let to_nothing = c.sale("0,20", "1", "").await;
     let card_back = c.give_back(&card.number, "1", "2").await;
     let cash_back = c.give_back(&exact.number, "1", "1").await;
+    let uneven = c.sale("50,57", "1", "60").await;
     let mut got = String::new();
-    for d in [&card, &exact, &change, &to_nothing, &card_back, &cash_back] {
+    for d in [
+        &card,
+        &exact,
+        &change,
+        &to_nothing,
+        &card_back,
+        &cash_back,
+        &uneven,
+    ] {
         got.push_str(&format!(
             "{}\n{}\n{}\n",
             d.payload,
