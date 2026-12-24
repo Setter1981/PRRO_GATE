@@ -4,7 +4,9 @@
 //! (piece-5a) in a thin axum server per `RestHttp` listener: a
 //! `POST /v1/ingress/:source` ingress route + a read-only
 //! `GET /v1/status/:fn` route (piece-6) + the read-only reprint route
-//! `GET /v1/print/:fn` (receipt printing, slice A), a [`DefaultBodyLimit`], and graceful
+//! `GET /v1/print/:fn` (receipt printing, slice A) + the read-only
+//! `GET /v1/request/:fn?key=…` (what happened to a request, [`request_get`]) — four
+//! routes —, a [`DefaultBodyLimit`], and graceful
 //! shutdown driven by the supervisor's shutdown `watch` (RS-2 piece-5b-i task
 //! set).
 //!
@@ -62,7 +64,7 @@ use tokio::sync::watch;
 use crate::db::models::enums::Protocol;
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{
-    fiscal_documents, fiscal_number_config, node_state, offline_sessions,
+    fiscal_documents, fiscal_number_config, ingress_inbox, node_state, offline_sessions,
 };
 use crate::runtime::bindings::RegistryHandle;
 use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
@@ -70,10 +72,12 @@ use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource,
 
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
-    PrintResponse, StatusResponse, WithPrint, SCHEMA_VERSION,
+    PrintResponse, RequestNotFound, StatusResponse, WithPrint, SCHEMA_VERSION,
 };
 use super::fronts::StatusNotes;
-use super::handler::{handle_command, IngressBody, IngressResponse};
+use super::handler::{
+    handle_command, replay_answer, reserved_key_refusal, IngressBody, IngressResponse,
+};
 use super::seam::WritePathEntry;
 
 /// Max accepted request body.  A fiscal receipt JSON is at most a few KB even
@@ -132,6 +136,7 @@ pub fn router(state: IngressState) -> Router {
         .route("/v1/ingress/:source", post(ingress_post))
         .route("/v1/status/:fn", get(status_get))
         .route("/v1/print/:fn", get(print_get))
+        .route("/v1/request/:fn", get(request_get))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -357,9 +362,14 @@ async fn ingress_post(
 
     // Slice A: the print block only when `print=1` was asked — and only now, after the
     // command has been answered (committed, the register's lease released).
-    match print_asked(&uri) {
+    rendered(&state, resp, &uri).await
+}
+
+/// The HTTP answer: with the print block when the query asks for it ([`print_asked`]).
+async fn rendered(state: &IngressState, resp: IngressResponse, uri: &Uri) -> Response {
+    match print_asked(uri) {
         None => into_axum_response(resp),
-        Some(width) => with_print(&state, resp, width).await,
+        Some(width) => with_print(state, resp, width).await,
     }
 }
 
@@ -582,7 +592,126 @@ async fn status_get(
     }
 }
 
-/// CF1 — the answer of a read-only route (`status`, `print`) asked for another register's
+/// `GET /v1/request/:fn?key=<idempotency key>[&print=1[&width=N]]` — what happened to the request
+/// sent under this key, asked WITHOUT issuing anything (a repeated POST whose first copy never
+/// arrived issues a receipt).
+///
+/// - A request recorded under the key: exactly what a repeat of it would be answered now —
+///   status and body byte for byte, `print=1` honoured alike ([`replay_answer`], the one answer
+///   both share). No payload is compared (there is none), so never a conflict.
+/// - `404 REQUEST_NOT_FOUND`, with the key as the gateway read it in `key`: at this moment the
+///   register holds no request under the key — it never arrived, or it was refused before it was
+///   accepted (a validation refusal records nothing; a refusal that created nothing frees the
+///   key; an X report is never recorded). No receipt was issued under it. A request still on its
+///   way can arrive later: ask once its own connection is closed, and a moment later once more
+///   before giving the sale up.
+/// - `400 BAD_REQUEST_KEY`: `key` missing, empty, given twice, or not percent-encoded UTF-8;
+///   `422 IDEMPOTENCY_KEY_RESERVED` as on the POST; `403 FN_FORBIDDEN`: another register's number.
+///
+/// **The key is percent-decoded only** ([`request_key`]): a space is `%20`, a plus may be sent as
+/// it is or as `%2B`. Other query parameters are ignored, as on the other routes.
+///
+/// Pool-bound reads only: no transaction, no lease, no inbox row, no audit row, no document,
+/// nothing sent anywhere; a refusal it repeats is NOT counted for the problem journal
+/// (`problems::tally` — the POST's answers are).
+///
+/// Trust (D2): the listener is loopback-only and has no token. Knowing a key lets a local program
+/// read that request's answer — the same program could repeat the POST.
+async fn request_get(
+    State(state): State<IngressState>,
+    Path(requested_fn): Path<String>,
+    uri: Uri,
+) -> Response {
+    if requested_fn != state.listener_fn {
+        return fn_forbidden(&state.listener_fn, &requested_fn);
+    }
+    let key = match request_key(uri.query().unwrap_or_default()) {
+        Ok(key) => key,
+        Err(what) => {
+            return adapter_error(StatusCode::BAD_REQUEST, "BAD_REQUEST_KEY", what.to_string())
+        }
+    };
+    let asked_as = request_id_to_string(RequestId::new().as_bytes());
+    if let Some(refusal) = reserved_key_refusal(&key, &asked_as) {
+        return into_axum_response(refusal);
+    }
+    match ingress_inbox::find_by_key(&state.main_pool, &state.listener_fn, &key).await {
+        Ok(Some(row)) => {
+            let answer = replay_answer(&row, &state.main_pool, &asked_as).await;
+            rendered(&state, answer, &uri).await
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(RequestNotFound {
+                answer: CanonicalErrorResponse {
+                    ok: false,
+                    request_id: asked_as,
+                    schema_version: SCHEMA_VERSION.to_string(),
+                    error_code: "REQUEST_NOT_FOUND".to_string(),
+                    error_message: "Запиту з таким ключем немає, чек за ним не видано.".to_string(),
+                    config_drift: false,
+                    other_fiscal_number: None,
+                },
+                key,
+            }),
+        )
+            .into_response(),
+        // Not known is not "not found": the caller must not take it for "no receipt".
+        Err(e) => {
+            tracing::error!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                error = %e,
+                "request lookup by its idempotency key failed"
+            );
+            adapter_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+                "request lookup failed".to_string(),
+            )
+        }
+    }
+}
+
+/// The `key` of a raw query. Percent-decoding ONLY, and strict: form decoding would turn a plus
+/// of a hand-built address (a base64 key) into a space and bad bytes into a replacement
+/// character — a key nobody sent, and a false "no such request".
+fn request_key(query: &str) -> Result<String, &'static str> {
+    let mut given = query.split('&').filter_map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (name == "key").then_some(value)
+    });
+    let key = match (given.next(), given.next()) {
+        (Some(raw), None) => {
+            percent_decoded(raw).ok_or("`key` is not percent-encoded UTF-8 text")?
+        }
+        (None, _) => return Err("`key` is missing"),
+        (Some(_), Some(_)) => return Err("`key` is given more than once"),
+    };
+    if key.is_empty() {
+        return Err("`key` is empty");
+    }
+    Ok(key)
+}
+
+/// `%XX` → the byte, everything else as it is; `None` — a `%` without two hex digits, or bytes
+/// that are not UTF-8.
+fn percent_decoded(raw: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut digit = || char::from(bytes.next()?).to_digit(16);
+        let (high, low) = (digit()?, digit()?);
+        out.push((high * 16 + low) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// CF1 — the answer of a read-only route (`status`, `print`, `request`) asked for another register's
 /// number than the listener's own: `403 FN_FORBIDDEN`.
 fn fn_forbidden(listener_fn: &str, requested_fn: &str) -> Response {
     adapter_error(

@@ -112,7 +112,7 @@ async fn report_text(
         "Цілісність бази під час запуску: пройдена (з пошкодженою базою служба не запускається)"
             .to_string(),
     );
-    out.extend(listener_lines(st));
+    out.extend(listener_lines(st).await?);
     let registers = fiscal_number_config::list_all(&st.inner.main)
         .await
         .map_err(|e| internal_error("fiscal_number_config", &e))?;
@@ -200,18 +200,23 @@ fn backup_lines(backup: Option<&crate::config::BackupCfg>, now: DateTime<Utc>) -
     out
 }
 
-fn listener_lines(st: &AdminUiState) -> Vec<String> {
+async fn listener_lines(st: &AdminUiState) -> Result<Vec<String>, Response> {
     let Some(s) = st.inner.settings.as_ref() else {
-        return vec!["Адреси служби: невідомі (адмінку запущено без налаштувань шлюзу)".into()];
+        return Ok(vec![
+            "Адреси служби: невідомі (адмінку запущено без налаштувань шлюзу)".into(),
+        ]);
     };
     let cfg = &s.config;
+    let set = crate::runtime::page_listeners::load(cfg, &st.inner.main)
+        .await
+        .map_err(|e| internal_error("register_listeners", &e))?;
     let mut out = vec![format!("Адмінка: {}", cfg.admin_ui.listen)];
-    if cfg.listeners.is_empty() {
+    if set.listeners.is_empty() {
         out.push("Слухачі: немає".into());
-        return out;
+        return Ok(out);
     }
     out.push("Слухачі:".into());
-    for l in &cfg.listeners {
+    for l in set.listeners.iter().map(|l| &l.cfg) {
         let kind = match l.kind {
             ListenerKind::RestHttp => "REST (HTTP)",
             ListenerKind::Maria304Tcp => "maria304 (служба його не запускає)",
@@ -222,7 +227,7 @@ fn listener_lines(st: &AdminUiState) -> Vec<String> {
             l.listen_addr, l.port, l.fiscal_number, l.driver_id
         ));
     }
-    out
+    Ok(out)
 }
 
 /// The tax-service address of the register, host only: the one the service's registry uses,
