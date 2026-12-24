@@ -693,7 +693,7 @@ fn a_period_report_without_returns_prints_their_zero_total_a_z_and_an_x_do_not()
         let rule = "-".repeat(usize::from(w.chars()));
         assert_eq!(
             lines[at - 1..at + 3],
-            [&rule, "ПОВЕРНЕНІ", "ЗАГ. СУМА 0.00", &rule],
+            [rule.as_str(), "ПОВЕРНЕНІ", "ЗАГ. СУМА 0.00", rule.as_str()],
             "{lines:#?}"
         );
         assert!(
