@@ -979,10 +979,10 @@ already issued prints under the header it was issued under.
 - «ЧЕКІВ ПРОДАЖУ» — the sale receipts; «ЧЕКІВ ПОВЕРНЕННЯ», inside «ПОВЕРНЕНІ» — the return
   receipts (the period report has no counts).
 - «НЕ ОБКЛАДАЄТЬСЯ ПДВ», right before «ПОДАТОК», of the sales and of the returns, 0.00 too — the
-  turnover of goods that are not subject to VAT: tax groups 8 / 9 / 10 and groups with an excise and
-  no VAT rate. Goods with a VAT rate (0 % included) are not in it, with an excise beside it or not;
-  the cash rounding is not in it either. It is computed when the report is printed, so a Z issued
-  before the line existed prints it as well.
+  turnover of goods on which no VAT is charged. A group with a zero VAT rate is printed as not
+  subject to VAT, whatever its number and whether or not it carries an excise. The cash rounding is
+  not in the line. It is computed when the report is printed, so a Z issued before the line existed
+  prints it as well.
 - «ПОВЕРНЕНІ» prints on a Z and an X only when there were returns; the period report always says
   their total — «ЗАГ. СУМА 0.00» when there were none.
 

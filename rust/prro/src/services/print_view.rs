@@ -960,13 +960,12 @@ fn vat_rate(tx: i64, txpr: &str) -> TaxRate {
     }
 }
 
-/// Whether a report's tax row is a turnover subject to VAT: a group with a VAT rate, 0 % included
-/// (`tx` 2 in the default table), an excise beside the rate or not. Not subject: tax codes
-/// 8 / 9 / 10 ([`vat_rate`]'s wordings), and a group whose only non-zero rate is the levy's —
-/// excise only. The stored row does not tell "VAT 0 % and excise" from "excise only": both are
-/// `TXPR` 0 with a `DTPR`, and the default table means the second by it.
+/// Whether a report's tax row is a turnover subject to VAT: its VAT rate (`TXPR`) is not zero.
+/// Decided by the stored rate alone, never by the group's number or letter, and an excise beside
+/// it changes nothing: a rate of zero means "exempt" in the default table (`Б`, `ГБ`, `ДБ`, `Е`,
+/// `Ж`, `З`), and a business that is not a VAT payer sells in such a group.
 fn is_subject_to_vat(t: &PeriodTax) -> bool {
-    !matches!(t.tx, 8..=10) && (is_nonzero_rate(&t.txpr) || !is_nonzero_rate(&t.dtpr))
+    is_nonzero_rate(&t.txpr)
 }
 
 /// A rate string (`"5.00"`) that is not zero — one that is a levy ([`Levy::of_rate`]).
@@ -1641,6 +1640,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO tax_groups VALUES \
              ('4000000055', 1, 'А', 0.0, 20.0, 0, 0, 1, '2026-12-01'), \
+             ('4000000055', 2, 'Б', 0.0, 0.0, 0, 0, 1, '2026-12-01'), \
              ('4000000055', 5, 'ГБ', 5.0, 0.0, 2, 0, 1, '2026-12-01'), \
              ('4000000055', 7, 'ДБ', 7.5, 0.0, 2, 0, 1, '2026-12-01'), \
              ('4000000055', 9, 'Ж', 0.0, 0.0, 0, 0, 1, '2026-12-01')",
@@ -2024,10 +2024,11 @@ mod tests {
         )
     }
 
-    /// What is in the line and what is not: VAT goods are not (20 %, and a VAT of 0 % without
-    /// an excise), VAT with an excise beside it is not, excise only is, a "without VAT" code is
-    /// — sales and returns each on their own turnover. The bodies are what any stored Z holds:
-    /// one issued before the line existed gives the same figure.
+    /// What is in the line and what is not, by the stored VAT rate alone: goods with a rate are
+    /// not (an excise beside it or not), goods of a zero rate are — «Б», an excise only, a
+    /// "without VAT" code, a register's own group — whatever the group's number; sales and
+    /// returns each on their own turnover. The bodies are what any stored Z holds: one issued
+    /// before the line existed gives the same figure.
     #[tokio::test]
     async fn the_turnover_not_subject_to_vat_leaves_out_every_group_with_a_vat_rate() {
         for (rows, want, what) in [
@@ -2037,9 +2038,27 @@ mod tests {
                 "VAT goods only",
             ),
             (
+                vec![(2, "0.00", "0.00", 0, 500, 100)],
+                (500, Some(100)),
+                "«Б» only: the whole turnover",
+            ),
+            (
+                vec![
+                    (1, "20.00", "0.00", 0, 500, 100),
+                    (2, "0.00", "0.00", 0, 70, 30),
+                ],
+                (70, Some(30)),
+                "«А» and «Б»: the part of «Б»",
+            ),
+            (
                 vec![(1, "0.00", "0.00", 0, 500, 100)],
+                (500, Some(100)),
+                "a register's own zero rate, under any number",
+            ),
+            (
+                vec![(9, "20.00", "0.00", 0, 500, 100)],
                 (0, Some(0)),
-                "a VAT rate of 0 % is a VAT rate",
+                "a register's own rate, under any number",
             ),
             (
                 vec![(1, "20.00", "5.00", 2, 500, 100)],

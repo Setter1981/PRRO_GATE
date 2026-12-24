@@ -33,8 +33,7 @@
 //!   tax row; **`ПОДАТОК` = Σ over the `<TXS>` rows of `TXI + DTI`** — every VAT and every excise
 //!   row printed (the layout crate's "total of the taxes", the rule the 2026-12-15 fix states).
 //!   **`НЕ ОБКЛАДАЄТЬСЯ ПДВ`** = the goods' total before the cash rounding (Σ `<M>` `SMI` + `SMIM`
-//!   − `SMIP`) less the turnover of the `<TXS>` rows with VAT: not groups 8 / 9 / 10, not a row
-//!   whose `TXPR` is zero while its `DTPR` is not (excise only).
+//!   − `SMIP`) less the turnover of the `<TXS>` rows whose `TXPR` is not zero.
 //!   No printed returns section ⇒ every signed returns number is zero. Service cash = Σ `<IO>`
 //!   `SMI` / `SMO`; the advances are `<EPZ EPC EPSM>`, printed iff signed.
 //! - **X** — there is no signed X. It is held against the Z the signer would build from the body
@@ -644,9 +643,7 @@ fn check_section(
     let mut without_vat = total - s.rounding[d];
     for t in &s.taxes {
         tax_total += t.tax[d] + t.excise[d];
-        let zero = |rate: &Option<String>| rate.as_deref().is_none_or(rate_is_zero);
-        let excise_only = zero(&t.txpr) && !zero(&t.dtpr);
-        if ![8, 9, 10].contains(&t.tx) && !excise_only {
+        if !t.txpr.as_deref().is_none_or(rate_is_zero) {
             without_vat -= t.sm[d];
         }
         if t.sm[d] == 0 && t.tax[d] == 0 {
@@ -1247,7 +1244,7 @@ mod tests {
     use prro_print::{ReportPayment, TaxLine};
 
     fn letters() -> BTreeMap<i64, String> {
-        [(5, "ГБ"), (9, "Ж")]
+        [(2, "Б"), (5, "ГБ"), (9, "Ж")]
             .into_iter()
             .map(|(tx, l)| (tx, l.to_string()))
             .collect()
@@ -1397,26 +1394,28 @@ mod tests {
     }
 
     /// The turnover not subject to VAT of a signed Z with VAT goods, VAT with an excise, and a
-    /// cash rounding: only the group without VAT, the rounding in neither direction.
+    /// cash rounding: only the groups of a zero VAT rate, the rounding in neither direction.
     #[test]
     fn print_oracle_takes_the_vat_groups_and_the_rounding_out_of_the_untaxed_turnover() {
         let z = "<Z NO=\"4\"><TXS DTI=\"48\" DTPR=\"5.00\" SMI=\"1208\" SMO=\"0\" TX=\"5\" \
             TXI=\"193\" TXO=\"0\" TXPR=\"20.00\"></TXS><TXS DTPR=\"0.00\" SMI=\"300\" SMO=\"0\" \
-            TX=\"9\" TXI=\"0\" TXO=\"0\" TXPR=\"0.00\"></TXS><M NM=\"Cash\" SMI=\"1510\" \
+            TX=\"9\" TXI=\"0\" TXO=\"0\" TXPR=\"0.00\"></TXS><TXS DTPR=\"0.00\" SMI=\"400\" \
+            SMO=\"0\" TX=\"2\" TXI=\"0\" TXO=\"0\" TXPR=\"0.00\"></TXS><M NM=\"Cash\" SMI=\"1910\" \
             SMIM=\"3\" SMIP=\"5\" SMO=\"0\" T=\"0\"></M><NC NI=\"2\" NO=\"0\"></NC></Z>";
         let signed = signed_report(&elements(z)).expect("the Z reads");
         let pct = |r: &str| TaxRate::Percent(r.into());
         let mut sales = section(
             2,
-            1510,
+            1910,
             vec![
                 row(TaxKind::Vat, "ГБ", pct("20.00"), 1208, 193),
                 row(TaxKind::Vat, "Ж", TaxRate::WithoutVat, 300, 0),
+                row(TaxKind::Vat, "Б", pct("0.00"), 400, 0),
                 row(levy(), "ГБ", pct("5.00"), 1208, 48),
             ],
             241,
         );
-        for (printed, right) in [(300, true), (302, false), (1508, false)] {
+        for (printed, right) in [(700, true), (702, false), (300, false), (1908, false)] {
             sales.not_subject_to_vat_kop = printed;
             let verdict = check_section("teeth", 0, &sales, &signed, true, &letters());
             assert_eq!(verdict.is_ok(), right, "{printed}: {verdict:?}");
