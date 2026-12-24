@@ -947,24 +947,24 @@ async fn the_collector_sends_a_register_offline_once() {
 }
 
 /// Told to wait for the collector's admission, the gateway does not look at a wish beside that
-/// answer: the register stays online and nothing is refused. The same wish in an ordinary answer
-/// is carried out.
+/// answer, nor at one in any answer to its card: the register stays online and nothing is
+/// refused. The same wish in the ordinary answer to a pulse is carried out.
 #[tokio::test]
 async fn a_wish_beside_an_answer_about_admission_is_not_carried_out() {
     let mut r = Reporting::new("").await;
     r.collector.wishes(vec![(FN, 2 * H, "w1")], vec![]);
     let ordinary = r.collector.answer.lock().unwrap().clone();
     *r.collector.answer.lock().unwrap() = ordinary.replacen('{', r#"{"admission":"waiting","#, 1);
-    for _ in 0..2 {
-        r.answered().await;
-    }
+    r.answered().await; // a report
+    r.answered().await; // a card
+    *r.collector.answer.lock().unwrap() = ordinary;
+    r.answered().await; // a card
     assert_eq!(r.mode().await, "ONLINE");
     assert_eq!(r.hold().await, None);
     assert_eq!(r.rows("OPERATOR_ACTION").await.len(), 0);
     assert_eq!(r.refusals().await, [""; 0]);
 
-    *r.collector.answer.lock().unwrap() = ordinary;
-    r.answered().await;
+    r.answered().await; // an hour after the first: a pulse
     assert_eq!(r.mode().await, "OFFLINE");
     assert_eq!(r.hold().await.unwrap().by, "collector");
 }
