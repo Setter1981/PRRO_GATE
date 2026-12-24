@@ -483,11 +483,7 @@ async fn a_rounded_sale_signs_what_the_tax_service_takes() {
     assert_eq!(up.drawer_delta, 5060);
     assert_eq!(
         up.printed,
-        [
-            "СУМА 50.57 грн",
-            "ЗАОКРУГЛЕННЯ 0.03",
-            "ДО СПЛАТИ 50.60 грн"
-        ]
+        ["СУМА 50.57 грн", "ЗАОКРУГЛЕННЯ 0.03", "ДО СПЛАТИ 50.60 грн"]
     );
 
     // Down by 0.01, paid exactly — below the goods' total, and no underpayment.
@@ -767,7 +763,12 @@ async fn a_rounding_without_cash_or_beside_a_card_is_refused() {
         &s,
         &r,
         &rounded(
-            receipt("RETURN", "mixed-ret", 23837, json!([card(3837), cash(20013)])),
+            receipt(
+                "RETURN",
+                "mixed-ret",
+                23837,
+                json!([card(3837), cash(20013)]),
+            ),
             13,
         ),
         "CASH_ROUNDING_WITH_NON_CASH",
@@ -830,7 +831,13 @@ async fn the_refusals_of_a_rounding_answer_in_their_order() {
         // Too large before everything else a rounding is judged by.
         ("1", 20, -51, json!([card(10)]), "CASH_ROUNDING_TOO_LARGE"),
         // No cash before the total.
-        ("2", 20, -21, json!([card(10)]), "CASH_ROUNDING_WITHOUT_CASH"),
+        (
+            "2",
+            20,
+            -21,
+            json!([card(10)]),
+            "CASH_ROUNDING_WITHOUT_CASH",
+        ),
         // A card beside the cash before the total.
         (
             "3",
@@ -935,7 +942,10 @@ async fn a_replay_answers_the_same_and_another_rounding_is_a_conflict() {
     for (what, other) in [
         ("down", cash_sale("sale", 9990, -10, 10050)),
         ("zero", cash_sale("sale", 9990, 0, 10050)),
-        ("absent", receipt("SELL", "sale", 9990, json!([cash(10050)]))),
+        (
+            "absent",
+            receipt("SELL", "sale", 9990, json!([cash(10050)])),
+        ),
     ] {
         let (status, text) = post_text(&r, "", &other).await;
         assert_eq!(status, StatusCode::CONFLICT, "{what}: {text}");
@@ -994,7 +1004,7 @@ struct Line {
 /// and their print, to the kopeck, against this test's own arithmetic.
 #[tokio::test]
 async fn a_shift_adds_up_to_the_kopeck() {
-    const IN_THE_DRAWER: i64 = 100_00;
+    const IN_THE_DRAWER: i64 = 10000;
     let line = |is_return, goods, rounding, cash| Line {
         is_return,
         goods,
@@ -1002,15 +1012,15 @@ async fn a_shift_adds_up_to_the_kopeck() {
         cash,
     };
     let lines = [
-        line(false, 238_37, 13, 240_00),
-        line(false, 50_51, -1, 50_50),
-        line(false, 50_57, -7, 100_00),
-        line(false, 99_90, 10, 100_00),
-        line(false, 99_97, 0, 100_00),
-        line(false, 49_97, 0, 0),
-        line(true, 10_13, -13, 10_00),
-        line(true, 20_46, 4, 20_50),
-        line(true, 5_00, 0, 5_00),
+        line(false, 23837, 13, 24000),
+        line(false, 5051, -1, 5050),
+        line(false, 5057, -7, 10000),
+        line(false, 9990, 10, 10000),
+        line(false, 9997, 0, 10000),
+        line(false, 4997, 0, 0),
+        line(true, 1013, -13, 1000),
+        line(true, 2046, 4, 2050),
+        line(true, 500, 0, 500),
     ];
     let sum = |of: &dyn Fn(&Line) -> i64| lines.iter().map(of).sum::<i64>();
     let sale = |l: &Line| i64::from(!l.is_return);
@@ -1026,12 +1036,12 @@ async fn a_shift_adds_up_to_the_kopeck() {
     let goods_in = sum(&|l| sale(l) * l.goods);
     let goods_out = sum(&|l| (1 - sale(l)) * l.goods);
     // The arithmetic above is not vacuous.
-    assert_eq!((cash_in, cash_out, card_in), (539_47, 35_50, 49_97));
+    assert_eq!((cash_in, cash_out, card_in), (53947, 3550, 4997));
     assert_eq!(
         (sales_down, sales_up, returns_down, returns_up),
         (8, 23, 13, 4)
     );
-    assert_eq!((goods_in, goods_out), (589_29, 35_59));
+    assert_eq!((goods_in, goods_out), (58929, 3559));
     assert_eq!(cash_in + card_in, goods_in - sales_down + sales_up);
 
     let (s, r) = opened().await;
@@ -1170,25 +1180,17 @@ async fn the_ledger_pages_show_the_rounding() {
     let (s, r) = opened().await;
     let plain = issue(&s, &r, &receipt("SELL", "plain", 5000, json!([cash(5000)]))).await;
     let (cookie, _) = sign_in(&s.router).await;
-    let shift_page = |s: &Stand| {
-        let db = s.db().clone();
-        async move {
-            let shift: String =
-                sqlx::query_scalar("SELECT lower(hex(shift_id)) FROM shifts WHERE state = 'OPENED'")
-                    .fetch_one(&db)
-                    .await
-                    .unwrap();
-            format!("/kasa/{FN}/zmina/{shift}")
-        }
-    };
+    let shift: String =
+        sqlx::query_scalar("SELECT lower(hex(shift_id)) FROM shifts WHERE state = 'OPENED'")
+            .fetch_one(s.db())
+            .await
+            .unwrap();
+    let shift = format!("/kasa/{FN}/zmina/{shift}");
     let page = |path: String| {
         let (router, cookie) = (s.router.clone(), cookie.clone());
         async move {
-            let resp = admin_ui_common::send(
-                &router,
-                admin_ui_common::get(&path, Some(cookie.as_str())),
-            )
-            .await;
+            let request = admin_ui_common::get(&path, Some(cookie.as_str()));
+            let resp = admin_ui_common::send(&router, request).await;
             assert_eq!(resp.status, StatusCode::OK, "{path}");
             admin_ui_common::visible_text(&resp.body)
                 .split_whitespace()
@@ -1196,7 +1198,6 @@ async fn the_ledger_pages_show_the_rounding() {
                 .join(" ")
         }
     };
-    let shift = shift_page(&s).await;
     for path in [
         format!("/kasa/{FN}/chek/{}", plain.document_id()),
         shift.clone(),
@@ -1212,7 +1213,8 @@ async fn the_ledger_pages_show_the_rounding() {
         text.contains("Сума 50,51 грн Заокруглення −0,01 грн До сплати 50,50 грн"),
         "{text}"
     );
-    let totals = "Заокруглення (Готівка): продажі — у менший бік 0,01 грн, у більший бік 0,00 грн; \
+    let totals =
+        "Заокруглення (Готівка): продажі — у менший бік 0,01 грн, у більший бік 0,00 грн; \
                   повернення — у менший бік 0,00 грн, у більший бік 0,00 грн";
     let text = page(shift).await;
     assert!(text.contains(totals), "{text}");
@@ -1444,7 +1446,12 @@ async fn golden_a_shift_without_rounding_is_what_it_was() {
     let (s, r) = opened().await;
     post_ok(&r, "", &service_in(50000)).await;
 
-    let change = trace(&s, &r, &receipt("SELL", "change", 9997, json!([cash(10000)]))).await;
+    let change = trace(
+        &s,
+        &r,
+        &receipt("SELL", "change", 9997, json!([cash(10000)])),
+    )
+    .await;
     let mixed = trace(
         &s,
         &r,

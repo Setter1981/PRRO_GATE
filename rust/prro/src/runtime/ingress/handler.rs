@@ -819,11 +819,7 @@ async fn audit_excise_warnings(
 /// kept for whoever asks later. Like the excise warnings: for a request recorded for the first
 /// time, after its outcome, DETACHED from the answer — a failed read or write is logged and the
 /// note is dropped. No document (the request was refused with nothing minted) — no row.
-fn note_rounding_off_table(
-    request_id: [u8; 16],
-    note: serde_json::Value,
-    main_pool: &SqlitePool,
-) {
+fn note_rounding_off_table(request_id: [u8; 16], note: serde_json::Value, main_pool: &SqlitePool) {
     let main_pool = main_pool.clone();
     tokio::spawn(async move {
         let document = match terminal_outcome_by_request_id(&main_pool, &request_id).await {
