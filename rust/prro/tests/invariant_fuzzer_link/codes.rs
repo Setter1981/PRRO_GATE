@@ -4,9 +4,11 @@
 //! the properties P10 and P11.
 //!
 //! **P10 — codes** ([`Case::p10_codes`], after every step): a code is in at most one issued
-//! document; every code a document carries was given to this register by the server; what the server
-//! saw used it gave; the pool holds what arrived, less what a document took, less what an adoption
-//! dropped; a request is made only with the shift `OPENED`.
+//! document; every code a document carries came to this register from the server; what the server
+//! saw used it gave; the gateway's codes are, code by code, what [`Held`] says of the answers that
+//! came back (most of an answer is codes the register already has), the documents and the
+//! adoptions, and its own counts (`inserted`, `deduped`, `free`) are true; no code still free here
+//! is one the server saw used; a request is made only with the shift `OPENED`.
 //!
 //! **P11 — the printed hash** ([`Case::p11_printed_hashes`], after every round and every step): a
 //! document's hash changes only by an `OFFLINE_TAIL_RECHAINED` row that names the old one and the
@@ -195,6 +197,9 @@ const SESSION_OPEN_REFUSAL: &str = "codes: a request refused -16 (the server's s
 const POOL_SHORT: &str = "codes: the pool out inside an offline session, a receipt refused";
 const KILL_IN_RECHAIN: &str = "re-chain: a kill inside the tick that re-chained";
 const KEPT_Z: &str = "re-chain: a kept Z delivered";
+const HELD_AGAIN: &str = "codes: a request returned codes the register already held";
+const SPENT_AGAIN: &str =
+    "codes: a request returned a code the register had spent locally and not delivered";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const CODES_REACH: &[&str] = &[
@@ -213,6 +218,8 @@ pub const CODES_REACH: &[&str] = &[
     "deliver the rest refused: DELIVER_REST_OVER_SESSION_BEGIN",
     "deliver the rest refused: DELIVER_REST_OVER_SHIFT_OPEN",
     "deliver the rest refused: DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT",
+    HELD_AGAIN,
+    SPENT_AGAIN,
 ];
 
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
@@ -321,19 +328,24 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         id: "CODES-5",
         condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
                     the killed call was that register's latest-check question and that the request \
-                    made no send; the link had earlier lost the answer of a codes request of the \
-                    register that the server took or may have taken",
+                    made no send; the register had earlier made a codes request that got no answer, \
+                    by either road: (1) the link lost the answer, the server took the request or may \
+                    have taken it; (2) the request never left, its connection could not be opened",
         admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
         still_demanded: "P6 for a second such row and for any other request's; every replay of the \
                          key answers 422 INBOX_REJECTED; the next request is judged as any",
-        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row",
-        note: "What the row starts: the problem journal records its event type as OUR defect \
-               (problems::classify, the default arm) with no register named (the payload carries \
-               none), and a new such problem wakes the telemetry report (problems/journal.rs, tick); \
-               the maintenance page does not show it (its entity is the request); the node's mode is \
-               not touched (inbox_reaper::apply_reap writes the inbox status and the row). The \
-               question is asked at write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING \
-               only after it, at write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
+        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row, \
+                       codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
+        note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
+               in the way to the question: the gateway records a request that never left as a lost \
+               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: \
+               the problem journal records its event type as OUR defect (problems::classify, the \
+               default arm) with no register named (the payload carries none), and a new such \
+               problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
+               page does not show it (its entity is the request); the node's mode is not touched \
+               (inbox_reaper::apply_reap writes the inbox status and the row). The question is asked at \
+               write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING only after it, at \
+               write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
     },
     CodesFinding {
         id: "REST-1",
@@ -353,9 +365,52 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
 
 // ─── the case's part ──────────────────────────────────────────────────────────────
 
+/// One register's offline codes as the GATEWAY keeps them, mirrored step for step:
+/// - an answer (`offline_sessions::insert_dps_codes_tx`): `INSERT OR IGNORE` against the unique
+///   `(fiscal_number, dps_code)` — a code the register has a row of, USED OR NOT, is skipped (never
+///   made free again); any other is a new row;
+/// - an adoption (`adopt::drop_unused_offline_codes_tx`): the rows no document took are DELETED, so
+///   the next answer brings the same codes back as new rows;
+/// - a code is taken by the document that carries it (`offline_sessions::acquire_code_tx`) and stays
+///   taken whatever becomes of the document, a cancelled one included;
+/// - what it counts as free (`auto_replenish::free_codes`): the rows no document took.
+#[derive(Default)]
+struct Held {
+    rows: HashSet<String>,
+    /// Every code that ever came to the register.
+    came: HashSet<String>,
+    /// The codes its documents carried when last looked at.
+    used: HashSet<String>,
+}
+
+impl Held {
+    /// An answer came back: `(new rows, codes skipped)`.
+    fn store(&mut self, codes: &[String]) -> (usize, usize) {
+        self.came.extend(codes.iter().cloned());
+        let new = (codes.iter())
+            .filter(|c| self.rows.insert((*c).clone()))
+            .count();
+        (new, codes.len() - new)
+    }
+
+    /// The codes no document took (`used`: the documents' codes).
+    fn free(&self, used: &HashSet<String>) -> HashSet<String> {
+        self.rows.difference(used).cloned().collect()
+    }
+
+    /// An adoption: how many it drops.
+    fn drop_free(&mut self, used: &HashSet<String>) -> usize {
+        let had = self.rows.len();
+        self.rows.retain(|c| used.contains(c));
+        had - self.rows.len()
+    }
+}
+
 /// The codes' part of a case's state.
 #[derive(Default)]
 pub struct Codes {
+    /// The registers' offline codes, by register.
+    held: HashMap<usize, Held>,
     /// Every document's hash when last looked at.
     hashes: HashMap<String, String>,
     /// The documents whose bytes left: the digest of the stored signed file.
@@ -364,8 +419,6 @@ pub struct Codes {
     mark: i64,
     /// The re-chained documents not yet seen accepted, and the cause.
     rechained: BTreeMap<String, String>,
-    /// Codes an adoption dropped, by register.
-    dropped: HashMap<usize, i64>,
     /// CODES-2: the register, and how many documents the server had of it.
     unexplained: HashMap<usize, usize>,
     /// CODES-3: the sales the settle made, by register.
@@ -374,6 +427,8 @@ pub struct Codes {
     answer_lost: HashSet<[u8; 32]>,
     /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
     maybe_taken: HashSet<usize>,
+    /// CODES-5, the second road: the registers whose codes request never left.
+    never_left: HashSet<usize>,
     /// CODES-5: did the request just sent die at its question, and the HTTP status it answered.
     died_at_the_question: bool,
     status: Option<u16>,
@@ -458,6 +513,9 @@ impl Case {
             if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
             }
+            if c.fate == Fate::NeverLeft {
+                self.codes.never_left.extend(self.reg_of(&c.fn_id));
+            }
             if c.refused == Some(-16) {
                 self.reach.insert(SESSION_OPEN_REFUSAL);
             }
@@ -486,14 +544,22 @@ impl Case {
             .iter()
             .filter(|e| e.phase.starts_with("pos:"))
             .collect();
+        let lost = self.codes.maybe_taken.contains(&reg);
         self.codes.died_at_the_question = answer.is_none()
-            && self.codes.maybe_taken.contains(&reg)
+            && (lost || self.codes.never_left.contains(&reg))
             && its.iter().all(|e| e.kind != CallKind::Send)
             && its.last().is_some_and(|e| {
                 e.fate == Fate::Killed
                     && e.kind == CallKind::LastChk
                     && e.fn_id.as_ref() == Some(fn_id)
             });
+        if self.codes.died_at_the_question {
+            self.person.count(if lost {
+                "CODES-5: died at the question, a codes answer lost"
+            } else {
+                "CODES-5: died at the question, the codes request never left"
+            });
+        }
     }
 
     /// The request just sent has key `idem`: if it died at the question, it is remembered.
@@ -876,39 +942,27 @@ impl Case {
         if self.reads.is_some() {
             return;
         }
-        for (_, event, _, payload, _) in rows {
-            if event != "REGISTER_ADOPTED_FROM_TAX_SERVICE" {
-                continue;
-            }
-            let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-            let n = p["offline_codes_dropped"]["count"].as_i64().unwrap_or(0);
-            let reg = (0..self.lane.registers.len())
-                .find(|&r| payload.contains(&self.lane.registers[r].fn_id));
-            if let Some(reg) = reg {
-                *self.codes.dropped.entry(reg).or_insert(0) += n;
-            }
-        }
         if let Some(c) = calls.iter().find(|c| c.shift_state != "OPENED") {
             self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
         }
         for reg in 0..self.lane.registers.len() {
             let fn_id = self.lane.registers[reg].fn_id.clone();
-            let arrived = self.lane.link.codes_arrived(&fn_id);
-            let given: HashSet<&String> = arrived.iter().collect();
             let docs = gateway::ledger(self.lane.db(), &fn_id).await;
+            let used: HashSet<String> =
+                docs.iter().filter_map(|d| d.offline_code.clone()).collect();
+            let mut held = self.codes.held.remove(&reg).unwrap_or_default();
+            self.follow_the_codes(&fn_id, &mut held, &used, &docs, rows, calls);
             let mut issued: HashMap<&String, &gateway::LedgerDoc> = HashMap::new();
-            let mut used: HashSet<&String> = HashSet::new();
             for d in &docs {
                 let Some(code) = &d.offline_code else {
                     continue;
                 };
-                if !given.contains(code) {
+                if !held.came.contains(code) {
                     self.fail(
                         P10,
                         format!("{fn_id}: a code the server never gave the register: {d:?}"),
                     );
                 }
-                used.insert(code);
                 if not_issued(&d.state) {
                     continue;
                 }
@@ -919,28 +973,44 @@ impl Case {
                     );
                 }
             }
-            let free: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? \
-                   AND consumed_at IS NULL",
+            let table: Vec<(String, bool)> = sqlx::query_as(
+                "SELECT COALESCE(dps_code, ''), consumed_at IS NULL FROM offline_codes \
+                 WHERE fiscal_number = ?",
             )
             .bind(&fn_id)
-            .fetch_one(self.lane.db())
+            .fetch_all(self.lane.db())
             .await
             .unwrap();
-            let dropped = self.codes.dropped.get(&reg).copied().unwrap_or(0);
-            let want = arrived.len() as i64 - used.len() as i64 - dropped;
-            if free != want {
+            let free: HashSet<String> = (table.iter())
+                .filter(|(_, free)| *free)
+                .map(|(code, _)| code.clone())
+                .collect();
+            let want = held.free(&used);
+            if free != want || table.len() != held.rows.len() {
                 self.fail(
                     P10,
                     format!(
-                        "{fn_id}: {free} free codes, not {want}: {} arrived, {} in documents, \
-                         {dropped} dropped by an adoption",
-                        arrived.len(),
-                        used.len()
+                        "{fn_id}: {} codes in the gateway's table, {} free; by the answers, the \
+                         documents and the adoptions {} and {}; free and should not be: {:?}; \
+                         should be free and are not: {:?}",
+                        table.len(),
+                        free.len(),
+                        held.rows.len(),
+                        want.len(),
+                        free.difference(&want).collect::<Vec<_>>(),
+                        want.difference(&free).collect::<Vec<_>>(),
                     ),
                 );
             }
+            held.used = used;
+            self.codes.held.insert(reg, held);
             let peer = self.lane.link.peer(&fn_id);
+            if let Some(code) = free.intersection(&peer.used_codes()).next() {
+                self.fail(
+                    P10,
+                    format!("{fn_id}: free here, and the server saw it used: {code}"),
+                );
+            }
             let gave: HashSet<String> = peer.issued_codes().into_iter().collect();
             if gave.len() != peer.issued_codes().len() {
                 self.fail(P10, format!("{fn_id}: the server gave one code twice"));
@@ -951,6 +1021,87 @@ impl Case {
                     format!("{fn_id}: the server took a code it never gave: {code}"),
                 );
             }
+        }
+    }
+
+    /// The step's answers and adoptions, in the order the gateway recorded them, over the
+    /// register's codes ([`Held`]); what the gateway says of each is compared. `used`: the codes its
+    /// documents carry now (`held.used`: carried before the step).
+    fn follow_the_codes(
+        &mut self,
+        fn_id: &str,
+        held: &mut Held,
+        used: &HashSet<String>,
+        docs: &[gateway::LedgerDoc],
+        rows: &[AuditRow],
+        calls: &[CodesCall],
+    ) {
+        let mut answers = calls.iter().filter(|c| c.fn_id == fn_id && c.answered());
+        let mut stored = false;
+        for (_, event, _, payload, _) in rows {
+            let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+            match event.as_str() {
+                "OFFLINE_CODES_RECEIVED" if p["fiscal_number"].as_str() == Some(fn_id) => {
+                    let Some(call) = answers.next() else {
+                        self.fail(P10, format!("codes stored, and no answer came: {payload}"));
+                    };
+                    let again = |c: &&String| held.rows.contains(*c);
+                    let spent = (call.codes.iter().filter(again))
+                        .filter(|c| held.used.contains(*c))
+                        .count();
+                    let free = (call.codes.iter().filter(again))
+                        .filter(|c| !used.contains(*c))
+                        .count();
+                    if free > 0 {
+                        self.reach.insert(HELD_AGAIN);
+                    }
+                    if spent > 0 {
+                        self.reach.insert(SPENT_AGAIN);
+                    }
+                    let (new, skipped) = held.store(&call.codes);
+                    if spent > 0 && new == 0 {
+                        self.person
+                            .count("an answer brought no new code, spent ones among it");
+                    }
+                    let says = ["codes_received", "inserted", "deduped"].map(|k| p[k].as_u64());
+                    let want = [call.codes.len(), new, skipped].map(|n| Some(n as u64));
+                    if says != want {
+                        self.fail(
+                            P10,
+                            format!("received, inserted, deduped: {want:?}, the row: {payload}"),
+                        );
+                    }
+                    stored = true;
+                }
+                // Written right after the codes are stored, by the same tick (no register in it).
+                "AUTO_REPLENISH_GRANTED" if std::mem::take(&mut stored) => {
+                    let says = p["free"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let (least, most) = (held.free(used).len(), held.free(&held.used).len());
+                    if !(least..=most).contains(&says) {
+                        self.fail(
+                            P10,
+                            format!("{fn_id}: {least}..={most} codes are free, the row: {payload}"),
+                        );
+                    }
+                }
+                "REGISTER_ADOPTED_FROM_TAX_SERVICE" if payload.contains(fn_id) => {
+                    // Only a RE-adoption drops them (`adopt`, `facts.history`): a register that
+                    // never issued a document keeps what it holds.
+                    let says = p["offline_codes_dropped"]["count"].as_u64();
+                    let want = (docs.iter().any(|d| !not_issued(&d.state)))
+                        .then(|| held.drop_free(used) as u64);
+                    if says != want {
+                        self.fail(
+                            P10,
+                            format!("{fn_id}: an adoption drops {want:?} codes, not {says:?}"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(call) = answers.next() {
+            self.fail(P10, format!("an answer came and was not stored: {call:?}"));
         }
     }
 
@@ -1099,6 +1250,11 @@ impl Case {
         self.codes.mark = self.audit_mark;
         let calls = self.lane.link.take_codes_calls();
         self.look_at_codes_calls(&calls);
+        // The codes the register began with, and those of the prefix's answers.
+        for reg in 0..self.lane.registers.len() {
+            let came = (self.lane.link).codes_arrived(&self.lane.registers[reg].fn_id);
+            self.codes.held.entry(reg).or_default().store(&came);
+        }
         self.p11_printed_hashes(&[]).await;
     }
 }

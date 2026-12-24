@@ -1860,7 +1860,7 @@ async fn the_off_table_note_is_about_the_cash_beside_a_card() {
             "fiscal_document".to_string(),
             got.document_id().to_string(),
             "INFO".to_string(),
-            json!({"goods_kop": 5037, "rounding": -7, "table_rounding": 13}),
+            json!({"goods_kop": 5037, "rounding": -7, "table_rounding": 13, "ten_rounding": 3}),
         )]
     );
 }
