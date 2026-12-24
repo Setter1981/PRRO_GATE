@@ -663,7 +663,9 @@ impl Case {
                     let made = format!("{made:?}");
                     self.fail(
                         "P9 (every stop that needs a person has a remedy that works)",
-                        format!("CODES-3 on r{reg} again behind {request:?}, the sales made: {made}"),
+                        format!(
+                            "CODES-3 on r{reg} again behind {request:?}, the sales made: {made}"
+                        ),
                     );
                 }
             };
@@ -696,8 +698,8 @@ impl Case {
             return false;
         };
         let peer = self.lane.link.peer(fn_id);
-        let taken = (peer.wire_issues().iter())
-            .any(|w| w.document_id.as_ref() == Some(&hold.document_id));
+        let taken =
+            (peer.wire_issues().iter()).any(|w| w.document_id.as_ref() == Some(&hold.document_id));
         let ours_is_the_latest = peer
             .latest_check()
             .and_then(|c| content_hash(&c.data_sign))

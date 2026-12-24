@@ -84,8 +84,8 @@ pub struct Hit {
 impl Hit {
     pub fn text(&self) -> String {
         let terminal = &self.given[self.at];
-        let replay = (self.given.iter().skip(1).last())
-            .map_or("never replayed".to_string(), Given::text);
+        let replay =
+            (self.given.iter().skip(1).last()).map_or("never replayed".to_string(), Given::text);
         format!(
             "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
              {:?}; closed by the inbox reaper: {}; an untruthful ruling on it: {:?}, superseded in \
@@ -366,10 +366,7 @@ impl Case {
                 // By the code of the first terminal answer, and the ruling.
                 Some(k) if !self.p12_unmasked => {
                     let ruling = (hit.wrongly_ruled).map_or(String::new(), |r| format!(", {r}"));
-                    count(
-                        format!("{}: {}{ruling}", k.id, hit.given[hit.at].code),
-                        1,
-                    )
+                    count(format!("{}: {}{ruling}", k.id, hit.given[hit.at].code), 1)
                 }
                 _ => self.fail(P12, hit.text()),
             }

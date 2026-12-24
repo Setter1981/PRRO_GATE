@@ -1530,8 +1530,7 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
         if lane.kills > 0 {
             break;
         }
-        lane.link
-            .on_codes(link::CodesFault::Kill { took: false });
+        lane.link.on_codes(link::CodesFault::Kill { took: false });
         lane.ticks(1).await;
     }
     let mut said = vec![describe(&lane, &fn_id).await];

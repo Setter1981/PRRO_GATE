@@ -144,7 +144,11 @@ fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
 #[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told an older document of the \
             register refuses a sale the tax service took"]
 fn dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind() {
-    reads::run_case_masked(&a_sale_confirmed_with_the_document_before_it(), false, false);
+    reads::run_case_masked(
+        &a_sale_confirmed_with_the_document_before_it(),
+        false,
+        false,
+    );
 }
 
 /// One register: `before`, a sale, `after`.
