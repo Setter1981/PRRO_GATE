@@ -338,8 +338,8 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                        codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
         note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
                in the way to the question: the gateway records a request that never left as a lost \
-               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: the problem journal records its event type as OUR defect \
-               (problems::classify, the default arm) with no register named (the payload carries \
+               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: \
+               the problem journal records its event type as OUR defect (problems::classify, the default arm) with no register named (the payload carries \
                none), and a new such problem wakes the telemetry report (problems/journal.rs, tick); \
                the maintenance page does not show it (its entity is the request); the node's mode is \
                not touched (inbox_reaper::apply_reap writes the inbox status and the row). The \
