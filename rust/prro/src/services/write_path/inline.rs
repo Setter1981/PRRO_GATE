@@ -38,6 +38,7 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
+use crate::runtime::ingress::replay::is_terminally_failed;
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
@@ -412,15 +413,87 @@ async fn resolve_against_ledger(
 /// DB read error / malformed id / Cancelled-lumped)?  A document waiting for a
 /// person's ruling is neither: it resolves to an outcome, not an `Err`.
 ///
-/// Only a terminal verdict may terminalise our inbox lease: marking REJECTED
-/// on unknown truth would let a doc that is durably `Sent` (and later
-/// converges to ACK via the boot SENT-probe) replay as `Failed` — a REJECTED
-/// inbox answers `INBOX_REJECTED` for it (replay.rs), i.e. the gateway would
-/// lie about a fiscalized receipt.
+/// Only a terminal verdict may terminalise our inbox lease: `stage_finalize`
+/// closes the request of a confirmed document only from `PROCESSING`, so a row
+/// marked REJECTED on unknown truth keeps a durably `Sent` document from ever
+/// reaching ACK (`InboxDoneMissing`).
 /// On unknown truth the lease stays PROCESSING: replay answers from the
 /// ledger (202 / Failed honestly), and B1/boot recovery owns convergence.
 fn is_terminal_ledger_verdict(fe: &FiscalError) -> bool {
     matches!(fe, FiscalError::DpsRejected { .. })
+}
+
+/// An INTERNAL error `fe` met at or after the online send: the request is closed as refused only on
+/// a verdict of the ledger, and an error after the document may have left is not one
+/// (bd `PRRO_GATE-3sjt` item 2). `stage_send`'s first transaction writes `SENDING` and authorizes
+/// the one send together, so the document's state says which side of it the error fell on:
+/// - `PREPARED` / `SIGNED` / `ENCRYPTED` — nothing was sent: closed with `fe`, the document aborted
+///   with it ([`terminalise_inbox`]);
+/// - terminal and not issued ([`is_terminally_failed`]) — closed with `fe`;
+/// - anything else — the request stays open and is answered as the document stands
+///   ([`terminal_to_outcome`]);
+/// - the document cannot be read — `fe`, the request stays open.
+///
+/// No wire call; the read is outside any write transaction.
+async fn close_unless_the_document_may_have_left(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    event_type: &'static str,
+    fe: FiscalError,
+) -> Result<FiscalOutcome, FiscalError> {
+    let request_id = row.request_id;
+    let code = code_of(&fe);
+    let document = match fiscal_documents::terminal_outcome_by_request_id(pool, &request_id).await {
+        Ok(Some(o)) => o,
+        unread => {
+            tracing::error!(
+                request_id = %hex_encode_lower(&request_id),
+                event_type,
+                code,
+                read = ?unread.map(|o| o.is_some()),
+                "internal error at the send and the document could not be read; request left open"
+            );
+            return Err(fe);
+        }
+    };
+    let never_sent = matches!(
+        document.state,
+        DocState::Prepared | DocState::Signed | DocState::Encrypted
+    );
+    if never_sent || is_terminally_failed(&document) {
+        terminalise_inbox(pool, row, event_type, code).await?;
+        return Err(fe);
+    }
+    // The one durable trace of the error: nothing else is written for it.  Best effort — the
+    // database may be what failed.
+    let payload = serde_json::json!({
+        "request_id": hex_encode_lower(&request_id),
+        "fiscal_number": row.fiscal_number,
+        "operation_type": row.operation_type,
+        "code": code,
+        "at": event_type,
+        "document_state": document.state.as_str(),
+    })
+    .to_string();
+    let recorded = audit_log::append(
+        pool,
+        "ingress_inbox",
+        &hex_encode_lower(&request_id),
+        "INLINE_ERROR_REQUEST_LEFT_OPEN",
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await;
+    tracing::error!(
+        request_id = %hex_encode_lower(&request_id),
+        event_type,
+        code,
+        document_state = document.state.as_str(),
+        recorded = recorded.is_ok(),
+        "internal error after the document may have left; request left open, the document answers"
+    );
+    terminal_to_outcome(document, request_id)
 }
 
 /// Outcome of the pre-acquire terminalise (the Z/SHIFT_OPEN / BuildReject
@@ -1779,8 +1852,18 @@ async fn run_staged(
                 Ok(o) => o,
                 Err(e) => {
                     let fe = map_send_error(&e, request_id);
-                    terminalise_inbox(pool, row, "INLINE_SEND_ERROR", code_of(&fe)).await?;
-                    return Err(fe);
+                    tracing::error!(
+                        request_id = %hex_encode_lower(&request_id),
+                        error = %format!("{e:#}"),
+                        "inline send failed inside the gateway"
+                    );
+                    return close_unless_the_document_may_have_left(
+                        pool,
+                        row,
+                        "INLINE_SEND_ERROR",
+                        fe,
+                    )
+                    .await;
                 }
             };
             // GOTCHA (arch-planner): `classify_send_outcome` drops `attempt_no`
@@ -2073,23 +2156,20 @@ async fn run_staged(
                                 Err(ConfirmError::StructuralDrift { .. }) => {
                                     // A routing/structural drift (NOT a chain-seed breach):
                                     // the doc stays durably at `Sent`/`Kvt2` (the advance
-                                    // envelopes rolled back). Terminalise the inbox REJECTED
-                                    // + audit — an INTENTIONAL, AUDITED divergence (Sent doc
-                                    // + REJECTED inbox = the breach surface for B1/recon,
-                                    // invariant #8, not silent) — and 500. This inline lane
-                                    // is DORMANT (UnimplementedWritePath-bound in prod).
+                                    // envelopes rolled back) — sent, so our own error is no
+                                    // verdict on it: audited, the request left open, answered
+                                    // as the document stands. No producer reaches this arm.
                                     let fe = FiscalError::Internal {
                                         request_id,
                                         code: codes::REPLAY_LEDGER_DRIFT,
                                     };
-                                    terminalise_inbox(
+                                    close_unless_the_document_may_have_left(
                                         pool,
                                         row,
                                         "INLINE_ADVANCE_DRIFT",
-                                        code_of(&fe),
+                                        fe,
                                     )
-                                    .await?;
-                                    Err(fe)
+                                    .await
                                 }
                                 Err(ConfirmError::Database { .. })
                                 | Err(ConfirmError::Infrastructure { .. }) => {
@@ -4017,10 +4097,11 @@ mod tests {
         );
     }
 
-    /// SW-4 paired negative: the StructuralDrift arm behaves the OLD way —
-    /// `terminalise_inbox` marks the inbox REJECTED (+500) and does NOT touch the
-    /// shift (no RMR escalation). Proves the split is real: only ChainSeedMismatch
-    /// escalates.
+    /// SW-4 paired negative, on the seam itself: `terminalise_inbox` marks the inbox
+    /// REJECTED and does NOT touch the shift (no RMR escalation) — only
+    /// ChainSeedMismatch escalates. (The StructuralDrift arm now comes here only for a
+    /// document that was never sent or not issued:
+    /// `close_unless_the_document_may_have_left`.)
     #[tokio::test]
     async fn structural_drift_terminalises_without_escalation() {
         let pool = sw4_pool().await;
@@ -4172,6 +4253,85 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    /// bd `PRRO_GATE-3sjt` item 2 — an internal error at or after the send closes the request only
+    /// when the document was never sent (it is aborted then) or is terminal and not issued; over
+    /// any other document, and over one that cannot be read, the request stays open.
+    #[tokio::test]
+    async fn an_internal_error_closes_the_request_only_on_a_verdict_of_the_ledger() {
+        const RULED_OUT: &str = "REQUIRES_MANUAL_RECONCILIATION', \
+             chain_superseded_at = 'x";
+        // (the document, the state it is left in, whether the request is closed)
+        for (state, left_in, closed) in [
+            ("PREPARED", "ABORTED", true),
+            ("SIGNED", "ABORTED", true),
+            ("REJECTED", "REJECTED", true),
+            ("CANCELLED", "CANCELLED", true),
+            ("ABORTED", "ABORTED", true),
+            (RULED_OUT, "REQUIRES_MANUAL_RECONCILIATION", true),
+            (
+                "REQUIRES_MANUAL_RECONCILIATION",
+                "REQUIRES_MANUAL_RECONCILIATION",
+                false,
+            ),
+            ("SENDING", "SENDING", false),
+            ("SENT", "SENT", false),
+            ("KVT1", "KVT1", false),
+            ("KVT2", "KVT2", false),
+            ("ERROR_RETRYABLE", "ERROR_RETRYABLE", false),
+            ("ACK", "ACK", false),
+        ] {
+            let pool = sw4_pool().await;
+            let shift = seed_opened_shift_and_node(&pool).await;
+            let request_id = [0x64u8; 16];
+            let row = seed_leased_inbox_with_signed_doc(&pool, request_id, "SELL", shift).await;
+            sqlx::query(&format!("UPDATE fiscal_documents SET state = '{state}'"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let fe = || FiscalError::Internal {
+                request_id,
+                code: codes::SEND_INTERNAL,
+            };
+            let request = || async {
+                sqlx::query_scalar::<_, String>("SELECT status FROM ingress_inbox")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            };
+
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            assert_eq!(
+                doc_state_by_request(&pool, &request_id).await,
+                left_in,
+                "{state}"
+            );
+            if closed {
+                assert_eq!(code_of(&said.unwrap_err()), codes::SEND_INTERNAL, "{state}");
+                assert_eq!(request().await, "REJECTED", "{state}");
+                continue;
+            }
+            assert_eq!(said.unwrap().document_state.as_str(), left_in, "{state}");
+            assert_eq!(request().await, "PROCESSING", "{state}");
+            let recorded: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log \
+                 WHERE event_type = 'INLINE_ERROR_REQUEST_LEFT_OPEN'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(recorded, 1, "{state}");
+
+            // The document cannot be read: the error itself, the request still open.
+            sqlx::query("ALTER TABLE fiscal_documents RENAME TO unreadable")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            assert_eq!(code_of(&said.unwrap_err()), codes::SEND_INTERNAL, "{state}");
+            assert_eq!(request().await, "PROCESSING", "{state}");
+        }
     }
 
     #[tokio::test]

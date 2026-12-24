@@ -624,6 +624,195 @@ async fn a_document_the_recheck_does_not_settle_is_the_administrators() {
     assert!(!page.contains("Перевірити в ДПС ще раз"), "{page}");
 }
 
+// ─── an internal error once the document may have left ───────────────────────
+
+const LEFT_OPEN: &str = "INLINE_ERROR_REQUEST_LEFT_OPEN";
+/// The database refuses the record of the tax service's answer.
+const THE_RECORD_FAILS: &str = "BEFORE UPDATE ON transport_trace";
+/// The answer is recorded; the database refuses to apply it to the document.
+const THE_APPLY_FAILS: &str =
+    "BEFORE UPDATE OF state ON fiscal_documents WHEN OLD.state = 'SENDING'";
+/// The database refuses the send's first transaction: nothing goes to the tax service.
+const THE_INTENT_FAILS: &str = "BEFORE INSERT ON transport_trace";
+
+async fn the_database_fails(pool: &SqlitePool, when: &str) {
+    sqlx::query(&format!(
+        "CREATE TRIGGER the_database_fails {when} \
+         BEGIN SELECT RAISE(ABORT, 'test: the database fails'); END"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn the_database_works(pool: &SqlitePool) {
+    sqlx::query("DROP TRIGGER the_database_fails")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An ONLINE shift with a confirmed sale `older`, and the sale `faulty`, over which the database
+/// failed `when` the send had been made: the answer is not a refusal, the request is open, the
+/// error recorded once; a replay says the same.
+async fn a_sale_the_database_failed_after_the_wire(when: &str, taken: bool) -> Gateway {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "older", CASH_SALE).await;
+    the_database_fails(pool, when).await;
+    if !taken {
+        g.tax.drop_send_in(0);
+    }
+    let sends = g.tax.sends();
+    let first = ask(&g, SELL, "faulty").await;
+    assert_eq!(g.tax.sends(), sends + 1, "fixture: it was sent");
+    assert_eq!(doc_state(pool, "faulty").await, "SENDING", "fixture");
+    assert_eq!(
+        (first.0, first.1["error_code"].as_str()),
+        (202, Some("IN_PROGRESS")),
+        "{when}: {}",
+        first.1
+    );
+    assert_eq!(request_row(pool, "faulty").await.0, "PROCESSING", "{when}");
+    let recorded = audit_rows(pool, LEFT_OPEN).await;
+    assert_eq!(recorded.len(), 1, "{when}: {recorded:?}");
+    assert_eq!(recorded[0].1["code"], "SEND_INTERNAL");
+    assert_eq!(recorded[0].1["document_state"], "SENDING");
+    let again = ask(&g, SELL, "faulty").await;
+    assert_eq!(
+        (again.0, again.1["error_code"].as_str()),
+        (202, Some("IN_PROGRESS"))
+    );
+    assert_eq!(g.tax.sends(), sends + 1, "a replay sends nothing");
+    assert_the_reaper_leaves(pool, "faulty").await;
+    the_database_works(pool).await;
+    g
+}
+
+/// The service starts again, the held resolver and the convergence run: the SAME request is answered
+/// accepted, its one document in the shift's Z.
+async fn assert_the_request_follows_its_document(g: Gateway) {
+    let g = g.restart().await;
+    let pool = g.app.db();
+    let id = hex_of(id_of(pool, "faulty").await);
+    inbox_reaper::sweep_at_start(pool).await.expect("a sweep");
+    let_the_window_pass(pool).await;
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let held = g.app.resolve_held_for_fn(FN, &view).await;
+    eprintln!("TRACE resolver: {held:?}");
+    for _ in 0..3 {
+        tick_online(&g).await;
+    }
+    assert_eq!(doc_state(pool, "faulty").await, "ACK");
+    let (status, accepted) = ask(&g, SELL, "faulty").await;
+    assert_eq!(
+        (status, accepted["ok"].as_bool()),
+        (200, Some(true)),
+        "{accepted}"
+    );
+    assert_eq!(accepted["document_id"], id.as_str(), "the same receipt");
+    let number = server_number(pool, "faulty").await.expect("its number");
+    assert_eq!(accepted["fiscal_id"], number.as_str());
+    assert_eq!(request_row(pool, "faulty").await.0, "DONE");
+    issue_online(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    assert_z_carries(pool, "z", 3000).await;
+    g.tax.assert_nothing_registered_twice();
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// bd `PRRO_GATE-3sjt` item 2: the tax service TOOK the sale and the database failed on its answer —
+/// at the record of it, or at its application to the document. Our own error is no verdict: the
+/// request stays open and follows the document.
+#[tokio::test]
+async fn an_error_after_the_wire_over_a_taken_sale_leaves_its_request_to_the_document() {
+    for when in [THE_RECORD_FAILS, THE_APPLY_FAILS] {
+        let g = a_sale_the_database_failed_after_the_wire(when, true).await;
+        let sends = g.tax.sends();
+        let tax = g.tax.clone();
+        assert_the_request_follows_its_document(g).await;
+        assert_eq!(tax.sends(), sends + 1, "only the Z was sent after it");
+    }
+}
+
+/// …and the tax service had NOT taken it (the request was lost on its way): the stored bytes are sent
+/// again once, the same receipt.
+#[tokio::test]
+async fn an_error_after_the_wire_over_a_lost_sale_leaves_its_request_to_the_document() {
+    let g = a_sale_the_database_failed_after_the_wire(THE_RECORD_FAILS, false).await;
+    let sends = g.tax.sends();
+    let tax = g.tax.clone();
+    assert_the_request_follows_its_document(g).await;
+    assert_eq!(tax.sends(), sends + 2, "the sale again, and the Z");
+}
+
+/// The other side of the boundary: the database fails before the send's intent is written — nothing
+/// was sent. A refusal, as before: the document aborted and the request closed with it, the register
+/// sells on.
+#[tokio::test]
+async fn an_error_before_the_send_closes_the_request_and_aborts_the_document() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    the_database_fails(pool, THE_INTENT_FAILS).await;
+    let sends = g.tax.sends();
+    let (status, body) = ask(&g, SELL, "faulty").await;
+    assert_eq!(
+        (status, body["error_code"].as_str()),
+        (500, Some("SEND_INTERNAL")),
+        "{body}"
+    );
+    assert_eq!(g.tax.sends(), sends, "nothing was sent");
+    assert_eq!(doc_state(pool, "faulty").await, "ABORTED");
+    assert_eq!(request_row(pool, "faulty").await.0, "REJECTED");
+    assert_eq!(audit_rows(pool, LEFT_OPEN).await, vec![]);
+    let (status, body) = ask(&g, SELL, "faulty").await;
+    assert_eq!(
+        (status, body["error_code"].as_str()),
+        (422, Some("INBOX_REJECTED")),
+        "{body}"
+    );
+    the_database_works(pool).await;
+    issue_online(&g, CASHIER_A, SELL, "next", CASH_SALE).await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// A request closed as refused by an earlier version (or by the reaper before a person ruled
+/// "accepted") over a document the ledger holds: the document answers — accepted with its receipt, or
+/// in flight. Only a document that is terminal and was not issued, or no document, leaves the answer
+/// to the row.
+#[tokio::test]
+async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    let first = ask(&g, SELL, "taken").await;
+    assert_eq!(first.0, 200, "fixture: {}", first.1);
+    for status in ["REJECTED", "ERROR"] {
+        set_request_status(pool, "taken", status).await;
+        assert_eq!(ask(&g, SELL, "taken").await, first, "over {status}");
+    }
+    set_request_status(pool, "taken", "REJECTED").await;
+    for (state, answer) in [
+        ("SENDING", (202, Some("IN_PROGRESS"))),
+        ("SENT", (202, Some("IN_PROGRESS"))),
+        ("KVT2", (202, Some("IN_PROGRESS"))),
+        ("REJECTED", (422, Some("INBOX_REJECTED"))),
+        ("ABORTED", (422, Some("INBOX_REJECTED"))),
+        ("CANCELLED", (422, Some("INBOX_REJECTED"))),
+    ] {
+        set_document(pool, "taken", "state", &format!("'{state}'")).await;
+        let (status, body) = ask(&g, SELL, "taken").await;
+        assert_eq!((status, body["error_code"].as_str()), answer, "{state}");
+    }
+}
+
 // ─── the reaper beside a live worker ─────────────────────────────────────────
 
 /// The document moves between the reaper's read (issued offline: its request would be closed DONE) and

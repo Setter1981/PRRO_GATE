@@ -18,7 +18,8 @@
 //!     (`fiscal_documents::is_ruled_out`): UNDECIDED → `202
 //!     AWAITS_OPERATOR_RULING`, or, issued offline, `Completed` with the answer
 //!     given at `OFFLINE_LOCAL_ACK`; ruled out → `Failed`.
-//!   - inbox `REJECTED`/`ERROR` → `Failed` (typed error).
+//!   - inbox `REJECTED`/`ERROR` + no fd / fd terminally failed → `Failed` (typed
+//!     error); + any other fd → the document answers, as for `NEW`/`PROCESSING`.
 //!   - inbox `DONE` → MUST find a terminal-accepted fiscal doc; missing or
 //!     non-accepted (drift) → `Failed` (do NOT trust the inbox alone).
 //!     Exception: an OFFLINE-origin doc in a drain state (SENDING/SENT/KVT1/
@@ -295,12 +296,17 @@ pub async fn resolve_replay(
         )),
         (_, Some(o)) if o.is_ruled_out() => ReplayResolution::Failed(fiscal_rejected(&rid, &o)),
 
-        // Inbox terminally-failed states (acceptance #6).
-        ("REJECTED" | "ERROR", _) => ReplayResolution::Failed(error(
-            &rid,
-            "INBOX_REJECTED",
-            format!("prior submission ended in inbox status {}", replayed.status),
-        )),
+        // Inbox terminally-failed states (acceptance #6) — the row decides only when the ledger
+        // has nothing to say: no document, or one that is terminal and was not issued. A closed
+        // row over any other document (issued, in flight) was closed wrongly: the document answers,
+        // by the open row's arms below.
+        ("REJECTED" | "ERROR", found) if found.as_ref().is_none_or(is_terminally_failed) => {
+            ReplayResolution::Failed(error(
+                &rid,
+                "INBOX_REJECTED",
+                format!("prior submission ended in inbox status {}", replayed.status),
+            ))
+        }
 
         // DONE must be backed by a terminal-accepted fiscal doc.
         ("DONE", Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
@@ -322,8 +328,9 @@ pub async fn resolve_replay(
             },
         )),
 
-        // NEW/PROCESSING: an accepted ledger doc means it IS complete
-        // (incl. OFFLINE_LOCAL_ACK — a client-terminal accepted state).
+        // NEW/PROCESSING (or closed over a live document): an accepted ledger doc
+        // means it IS complete (incl. OFFLINE_LOCAL_ACK — a client-terminal
+        // accepted state).
         (_, Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
 
         // A terminally-failed ledger doc.
