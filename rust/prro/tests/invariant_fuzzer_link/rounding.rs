@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use super::{Ans, Case, Kind, Op};
 use crate::cash_line::{Asked, Memory};
 use crate::gateway::Answer;
-use crate::rounded_request::{self as request, Bits, RoundedReceipt, MIXED_PAYMENT};
+use crate::rounded_request::{self as request, Bits, RoundedReceipt};
 
 // ─── the generator ────────────────────────────────────────────────────────────────
 
@@ -77,18 +77,7 @@ const IN_A_Z: &str = "rounding: a Z over rounded receipts";
 const AGAIN: &str = "rounding: a rounded request again, the same money answered";
 const CONFLICT: &str = "rounding: another rounding under the key, a conflict";
 const FREED: &str = "rounding: a refused request's key taken by the right one";
-/// A card beside the rounded cash: refused, or (see [`MIXED_PAYMENT`]) a receipt like any other.
-const CARD_BESIDE: &str = if MIXED_PAYMENT {
-    "rounding: a receipt rounded in cash beside a card"
-} else {
-    "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
-};
-/// A card above the goods, asked once the card may stand beside the cash.
-const CARD_ABOVE: &str = if MIXED_PAYMENT {
-    "rounding: refused CHANGE_EXCEEDS_CASH"
-} else {
-    CARD_BESIDE
-};
+const CARD_BESIDE: &str = "rounding: a receipt rounded in cash beside a card";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const ROUNDING_REACH: &[&str] = &[
@@ -106,7 +95,7 @@ pub const ROUNDING_REACH: &[&str] = &[
     "rounding: refused CASH_ROUNDING_TOO_LARGE",
     "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
     CARD_BESIDE,
-    CARD_ABOVE,
+    "rounding: refused CHANGE_EXCEEDS_CASH",
     "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
     "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
     "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",

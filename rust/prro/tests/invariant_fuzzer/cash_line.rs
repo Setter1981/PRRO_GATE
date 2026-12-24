@@ -6,13 +6,11 @@
 //! fuzzer and the link lanes (each names this file). It reads the stored signed bytes
 //! (`document_files`, `PAYLOAD_XML`) with its own reader and does its own sums; it reads neither
 //! the gateway's aggregation nor the lanes' models. In detail:
-//! - a receipt ([`receipt`]): one cash leg carries the rounding — `SM − RM = SMB + SMP − SMM`,
+//! - a receipt ([`receipt`]): the largest cash leg carries the rounding —`SM − RM = SMB + SMP − SMM`,
 //!   exactly one of `SMP` / `SMM` (1..=50 kop), `SMB` the goods total less every other leg, the sum
 //!   whole tens above zero —, and the legs together settle the goods total with the rounding; none
 //!   of the three on a receipt that is not rounded, whose legs settle the goods total. (Without
-//!   change `RM` is absent; with change `SM` is the cash handed over. Until
-//!   [`MIXED_PAYMENT`]: no leg but cash beside it, and `SMB` is the goods total even beside another
-//!   cash leg.)
+//!   change `RM` is absent; with change `SM` is the cash handed over.)
 //! - a request ([`as_asked`]): the document it minted carries its goods, its rounding, its money;
 //! - an answer ([`Answered`]): `to_pay = the goods total + the rounding`, `change = paid − to
 //!   pay`; the rounding and `to_pay` absent when nothing was rounded;
@@ -26,8 +24,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::SqlitePool;
-
-use crate::rounded_request::MIXED_PAYMENT;
 
 /// The largest rounding a request may ask for (the oracle's own copy).
 const LARGEST_KOP: i64 = 50;
@@ -201,24 +197,22 @@ pub fn receipt(xml: &[u8]) -> Result<Receipt, String> {
             ))
         }
     };
-    let mut legs = tags.iter().filter(|t| t.name == "M");
-    if !row.is_cash() || !(MIXED_PAYMENT || legs.all(Tag::is_cash)) {
+    let (row_sm, row_rm) = (row.kop("SM")?.unwrap_or(0), row.kop("RM")?.unwrap_or(0));
+    let mut largest_cash = 0;
+    for leg in tags.iter().filter(|t| t.name == "M" && t.is_cash()) {
+        largest_cash = largest_cash.max(leg.kop("SM")?.unwrap_or(0));
+    }
+    if !row.is_cash() || row_sm != largest_cash {
         return Err(format!(
-            "a rounding on a form other than cash, or beside one: {:?}",
+            "a rounding on a leg other than the largest cash one: {:?}",
             out.rows
         ));
     }
     let smb = row
         .kop("SMB")?
         .ok_or_else(|| format!("a rounding without SMB: <{}>", row.text))?;
-    let (row_sm, row_rm) = (row.kop("SM")?.unwrap_or(0), row.kop("RM")?.unwrap_or(0));
-    // What the row is left to settle before rounding: the goods less every other leg (until
-    // MIXED_PAYMENT: the goods, whatever other cash legs there are).
-    let base = if MIXED_PAYMENT {
-        out.goods - (out.paid - row_sm)
-    } else {
-        out.goods
-    };
+    // What the row is left to settle before rounding: the goods less every other leg.
+    let base = out.goods - (out.paid - row_sm);
     out.rounding = match (row.kop("SMP")?, row.kop("SMM")?) {
         (Some(up), None) if (1..=LARGEST_KOP).contains(&up) => up,
         (None, Some(down)) if (1..=LARGEST_KOP).contains(&down) => -down,
@@ -244,7 +238,7 @@ pub fn receipt(xml: &[u8]) -> Result<Receipt, String> {
         ));
     }
     let to_pay = smb + out.rounding;
-    if (MIXED_PAYMENT && row_sm - row_rm != to_pay) || to_pay <= 0 || to_pay % 10 != 0 {
+    if row_sm - row_rm != to_pay || to_pay <= 0 || to_pay % 10 != 0 {
         return Err(format!(
             "SMB + SMP − SMM = {to_pay} is not the row's SM − RM, or not whole tens above zero: \
              <{}>",
@@ -564,7 +558,7 @@ mod tests {
         }
         // A card beside the rounded cash: 60.51 of goods, 10.01 by card, 50.60 for 50.50.
         let mixed = r#"<M NM="K" SM="1001" T="1"><M NM="C" SM="5060" SMB="5050" SMP="10" T="0">"#;
-        assert_eq!(ok(mixed, 6_051).is_ok(), MIXED_PAYMENT);
+        assert_eq!(ok(mixed, 6_051).unwrap().rounding, 10);
         // ... SMB must not be the whole total then.
         let whole = r#"<M NM="K" SM="1001" T="1"><M NM="C" SM="5060" SMB="6051" SMP="10" T="0">"#;
         assert!(ok(whole, 6_051).is_err());

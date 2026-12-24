@@ -23,7 +23,6 @@ use crate::op::{
     DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
     ReturnShape, RoundedReceipt, WireResponse, WrongRounding, DPS_RECOVERY_TIP,
 };
-use crate::rounded_request::MIXED_PAYMENT;
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
 
 /// U1 D3 — model-local FORK of the offline-origin "issued" set.  Deliberately a
@@ -569,27 +568,20 @@ pub fn paid_return_money(shape: ReturnShape) -> Result<ReceiptMoney, &'static st
 /// under this error code, before anything is minted; `cash_on_hand` is the drawer it would read.
 ///
 /// The order of the refusals is the gateway's (`convert.rs`): the command, the size, a cash leg, a
-/// leg that is not cash (until [`MIXED_PAYMENT`]), a sum to pay above zero, whole tens; then the
-/// payments; then — a return — the drawer. With [`MIXED_PAYMENT`] those last two are asked of what
-/// the largest cash leg is left to pay, not of the whole receipt, and a sale's card above its
-/// goods is refused before them.
+/// sale's card above its goods; a sum to pay above zero and whole tens, both asked of what the
+/// largest cash leg is left to pay; then the payments; then — a return — the drawer.
 pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMoney, &'static str> {
     let owed = r.goods_kop + r.rounding_kop;
     // What is handed over: (cash, card).
     let (cash, card) = match r.wrong {
         Some(WrongRounding::WithoutCash) => (0, owed),
-        Some(WrongRounding::WithNonCash) => (owed - 10, 10),
         Some(WrongRounding::TotalNotPositive | WrongRounding::CardAboveGoods) => (10, r.card_kop),
         _ => (owed + r.over_kop - r.card_kop, r.card_kop),
     };
     // The largest cash leg carries the rounding; what it is left to pay before it is the goods less
     // every other leg.
     let largest = r.split_kop.max(cash - r.split_kop);
-    let base = if MIXED_PAYMENT {
-        r.goods_kop - card - (cash - largest)
-    } else {
-        r.goods_kop
-    };
+    let base = r.goods_kop - card - (cash - largest);
     if r.rounding_kop != 0 {
         if r.wrong == Some(WrongRounding::NotSupported) {
             return Err("CASH_ROUNDING_NOT_SUPPORTED");
@@ -599,9 +591,6 @@ pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMon
         }
         if cash == 0 {
             return Err("CASH_ROUNDING_WITHOUT_CASH");
-        }
-        if card != 0 && !MIXED_PAYMENT {
-            return Err("CASH_ROUNDING_WITH_NON_CASH");
         }
         // A card above the whole sale: change no cash can give, as without a rounding.
         if !r.is_return && card > r.goods_kop.max(owed) {

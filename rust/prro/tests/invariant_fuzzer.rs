@@ -13548,9 +13548,7 @@ fn generator_emits_every_rounding_step() {
         }
     }
     eprintln!("TRACE rounding steps drawn: {seen:?}");
-    // (With MIXED_PAYMENT a card beside the cash is one more kind of receipt.)
-    let kinds = 16 + usize::from(rounded_request::MIXED_PAYMENT);
-    assert_eq!(seen.len(), kinds, "every rounding step drawn: {seen:?}");
+    assert_eq!(seen.len(), 17, "every rounding step drawn: {seen:?}");
 }
 
 /// The lanes meet every path of the cash rounding (`FUZZ_CASES` default's worth of the online
@@ -13596,16 +13594,8 @@ fn cash_rounding_meets_its_paths() {
         "rounding: answered with the sum to pay and the change",
         "rounding: refused CASH_ROUNDING_TOO_LARGE",
         "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
-        if rounded_request::MIXED_PAYMENT {
-            "rounding: a receipt rounded in cash beside a card"
-        } else {
-            "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
-        },
-        if rounded_request::MIXED_PAYMENT {
-            "rounding: refused CHANGE_EXCEEDS_CASH"
-        } else {
-            "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
-        },
+        "rounding: a receipt rounded in cash beside a card",
+        "rounding: refused CHANGE_EXCEEDS_CASH",
         "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
         "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
         "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",

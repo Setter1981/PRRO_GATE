@@ -7,15 +7,10 @@ use serde_json::json;
 
 use crate::cash_line::Asked;
 
-/// Is a rounding taken on a receipt paid partly by card (the operator's ruling of 2026-12-24)? The
-/// ONE switch of the generator, the model and P13: off while the gateway refuses it
-/// `CASH_ROUNDING_WITH_NON_CASH`.
-pub const MIXED_PAYMENT: bool = false;
-
 /// One good of `goods_kop` (tax group 1), the client's `rounding_kop` (signed; `0` — none). It is
 /// paid `goods + rounding + over_kop` in all (`over_kop`: change to give): the first `card_kop` by
-/// card, `split_kop` as a cash leg of its own, the rest in one cash leg, the largest — unless
-/// `wrong` says otherwise.
+/// card, `split_kop` as a cash leg of its own, the rest in one cash leg, the largest, which the
+/// rounding is of — unless `wrong` says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundedReceipt {
     pub is_return: bool,
@@ -34,15 +29,13 @@ pub enum WrongRounding {
     TooLarge,
     /// Paid by card alone.
     WithoutCash,
-    /// 10 kopecks by card, the rest in cash (wrong until [`MIXED_PAYMENT`]).
-    WithNonCash,
-    /// A sale's card pays more than its goods, 10 kopecks of cash beside it (asked once
-    /// [`MIXED_PAYMENT`] is on).
+    /// A sale's card pays more than its goods, 10 kopecks of cash beside it.
     CardAboveGoods,
     /// Rounded down to nothing — or nothing left to pay in cash beside the card (10 kopecks of
     /// cash handed over).
     TotalNotPositive,
-    /// The sum to pay in cash is not whole tens of kopecks.
+    /// What the largest cash leg is left to pay is not whole tens of kopecks — while, beside
+    /// another payment, the whole receipt may be.
     NotTenKopecks,
     /// A rounding on service cash-in.
     NotSupported,
@@ -54,7 +47,6 @@ impl WrongRounding {
         match self {
             WrongRounding::TooLarge => "CASH_ROUNDING_TOO_LARGE",
             WrongRounding::WithoutCash => "CASH_ROUNDING_WITHOUT_CASH",
-            WrongRounding::WithNonCash => "CASH_ROUNDING_WITH_NON_CASH",
             WrongRounding::CardAboveGoods => "CHANGE_EXCEEDS_CASH",
             WrongRounding::TotalNotPositive => "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
             WrongRounding::NotTenKopecks => "CASH_ROUNDING_NOT_TEN_KOPECKS",
@@ -149,25 +141,32 @@ fn unlawful_rounding(goods_kop: i64, bits: &mut Bits) -> i64 {
     all[usize::try_from(bits.below(all.len() as u64)).expect("small")]
 }
 
-/// A sale of a kopeck total, paid in cash (where it may be, one in four of them partly by card, any
-/// kopecks): mostly rounded — what is paid in cash, by one of the two lawful rules, now and then by
-/// neither —, one in five not at all; one in four with change, one in six in two cash legs.
+/// A sale of a kopeck total, paid in cash, one in four of them partly by card, one in six in two
+/// cash legs (either of any number of kopecks): mostly rounded — what the largest cash leg pays, by
+/// one of the two lawful rules, now and then by neither —, one in five not at all; one in four with
+/// change.
 pub fn sale(bits: &mut Bits) -> RoundedReceipt {
     let goods_kop = bits.kop(125, 20_124);
-    let card_kop = if MIXED_PAYMENT && bits.below(4) == 0 {
+    let card_kop = if bits.below(4) == 0 {
         bits.kop(1, goods_kop * 2 / 3)
     } else {
         0
     };
     let in_cash = goods_kop - card_kop;
+    // The smaller leg, however the other is rounded.
+    let split_kop = if in_cash >= 300 && bits.below(6) == 0 {
+        bits.kop(1, in_cash / 3)
+    } else {
+        0
+    };
+    let base = in_cash - split_kop;
     let rounding_kop = match bits.below(10) {
         0..=1 => 0,
-        2..=3 => unlawful_rounding(in_cash, bits),
-        _ => lawful_rounding(in_cash, bits),
+        2..=3 => unlawful_rounding(base, bits),
+        _ => lawful_rounding(base, bits),
     };
-    let owed_in_cash = in_cash + rounding_kop;
     let over_kop = if bits.below(4) == 0 {
-        bits.kop(1, owed_in_cash.clamp(2, 5_000) / 2)
+        bits.kop(1, (base + rounding_kop).clamp(2, 5_000) / 2)
     } else {
         0
     };
@@ -176,78 +175,78 @@ pub fn sale(bits: &mut Bits) -> RoundedReceipt {
         goods_kop,
         rounding_kop,
         over_kop,
-        // The smaller leg, of whole coins: the change comes from the larger one.
-        split_kop: if owed_in_cash >= 60 && bits.below(6) == 0 {
-            10 * bits.kop(1, owed_in_cash / 30)
-        } else {
-            0
-        },
+        split_kop,
         card_kop,
         wrong: None,
     }
 }
 
 /// The return of `of` (or, with none, of a sale nobody saw): the whole of it, with its rounding
-/// and its card leg, or a part in cash, rounded by a lawful rule.
+/// and its legs, or a part in one sum of cash, rounded by a lawful rule.
 pub fn return_of(of: Option<RoundedReceipt>, bits: &mut Bits) -> RoundedReceipt {
     let of = of.unwrap_or_else(|| sale(bits));
-    let (goods_kop, rounding_kop, card_kop) = if of.goods_kop < 200 || bits.below(2) == 0 {
-        (of.goods_kop, of.rounding_kop, of.card_kop)
-    } else {
-        let part = bits.kop(75, of.goods_kop - 1);
-        (part, lawful_rounding(part, bits), 0)
-    };
+    if of.goods_kop < 200 || bits.below(2) == 0 {
+        return RoundedReceipt {
+            is_return: true,
+            over_kop: 0,
+            ..of
+        };
+    }
+    let part = bits.kop(75, of.goods_kop - 1);
     RoundedReceipt {
         is_return: true,
-        goods_kop,
-        rounding_kop,
+        goods_kop: part,
+        rounding_kop: lawful_rounding(part, bits),
         over_kop: 0,
         split_kop: 0,
-        card_kop,
+        card_kop: 0,
         wrong: None,
     }
 }
 
-/// A wrong request, each of the six ways alike (with a card beside the cash, where that may be, one
-/// in two of the two ways that can be wrong either way).
+/// A wrong request, each of the six ways alike (the two that can be wrong beside another payment —
+/// one in two of them so).
 pub fn wrong(bits: &mut Bits) -> RoundedReceipt {
     let wrong = [
         WrongRounding::TooLarge,
         WrongRounding::WithoutCash,
-        if MIXED_PAYMENT {
-            WrongRounding::CardAboveGoods
-        } else {
-            WrongRounding::WithNonCash
-        },
+        WrongRounding::CardAboveGoods,
         WrongRounding::TotalNotPositive,
         WrongRounding::NotTenKopecks,
         WrongRounding::NotSupported,
     ][usize::try_from(bits.below(6)).expect("small")];
-    if MIXED_PAYMENT && (wrong == WrongRounding::CardAboveGoods || bits.below(2) == 0) {
-        let is_return = bits.below(3) == 0;
+    if wrong == WrongRounding::CardAboveGoods || bits.below(2) == 0 {
         let goods_kop = bits.kop(20, 200) * 100 + bits.kop(1, 9) + 10 * bits.kop(0, 9);
-        let mixed = |rounding_kop, card_kop| RoundedReceipt {
-            is_return,
+        let beside = RoundedReceipt {
+            is_return: bits.below(3) == 0,
             goods_kop,
-            rounding_kop,
+            rounding_kop: 10,
             over_kop: 0,
             split_kop: 0,
-            card_kop,
+            card_kop: goods_kop,
             wrong: Some(wrong),
         };
         match wrong {
             WrongRounding::CardAboveGoods => {
                 return RoundedReceipt {
                     is_return: false,
-                    ..mixed(10, goods_kop + bits.kop(11, 500))
+                    card_kop: goods_kop + bits.kop(11, 500),
+                    ..beside
                 }
             }
             // The card pays all the goods; the rounding up is all there would be to pay in cash.
-            WrongRounding::TotalNotPositive => return mixed(10, goods_kop),
-            // The whole total rounded to tens, the cash beside the card not.
+            WrongRounding::TotalNotPositive => return beside,
+            // The whole total rounded to tens, the largest cash leg not: beside a card or beside
+            // another cash leg.
             WrongRounding::NotTenKopecks => {
-                let card_kop = 10 * bits.kop(1, 100) + bits.kop(1, 9);
-                return mixed(unlawful_rounding(goods_kop, bits), card_kop);
+                let other = 10 * bits.kop(1, 59) + bits.kop(1, 9);
+                let by_card = bits.below(2) == 0;
+                return RoundedReceipt {
+                    rounding_kop: unlawful_rounding(goods_kop, bits),
+                    card_kop: if by_card { other } else { 0 },
+                    split_kop: if by_card { 0 } else { other },
+                    ..beside
+                };
             }
             _ => {}
         }
@@ -297,7 +296,6 @@ impl RoundedReceipt {
         let rest = to_pay + self.over_kop - self.split_kop - self.card_kop;
         let (card, split, cash) = match self.wrong {
             Some(WrongRounding::WithoutCash) => (to_pay, 0, 0),
-            Some(WrongRounding::WithNonCash) => (10, 0, to_pay - 10),
             Some(WrongRounding::TotalNotPositive | WrongRounding::CardAboveGoods) => {
                 (self.card_kop, 0, 10)
             }
@@ -340,11 +338,15 @@ impl RoundedReceipt {
         }
     }
 
+    /// What a valid one's rounding is of: the goods less the card and the smaller cash leg.
+    pub fn base(&self) -> i64 {
+        self.goods_kop - self.card_kop - self.split_kop
+    }
+
     /// The same receipt with another rounding, one the gateway takes, for the same money when it
     /// covers it — so that nothing but the rounding need differ.
     pub fn otherwise(&self) -> RoundedReceipt {
-        // What the largest cash leg is left to pay before rounding.
-        let base = self.goods_kop - self.card_kop - self.split_kop;
+        let base = self.base();
         let tail = base % 10;
         let rounding_kop = if self.rounding_kop == 0 && tail != 0 {
             // It was not rounded: to the ten below.
