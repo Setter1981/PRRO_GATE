@@ -49,7 +49,10 @@ bash windows/cross-build/build-one.sh vista32 windows/cross-build/vista-shim/str
 ```
 
 Environment (all optional): `PRRO_TARGET_DIR` (build-one) / `PRRO_TARGET_ROOT` (build-kit) —
-cargo's target folders, default `$HOME/targets/cross-build/<platform>`; `PRRO_PROFILE`
+cargo's target folders, default `$HOME/targets/cross-build/<checkout>/<platform>`, one per
+checkout (two checkouts building into one target folder take each other's artifacts: cargo
+names a path package's artifacts by its place in the workspace and judges them fresh by file
+times — never point two checkouts at one folder); `PRRO_PROFILE`
 `release` (default) or `debug`; `PRRO_TOOLCHAIN` — default the channel of
 `rust/rust-toolchain.toml`; `PRRO_CARGO` — default `cargo` on `PATH`, else
 `$HOME/.cargo/bin/cargo`. `RUSTFLAGS` must not be set: the scripts set the target's flags
@@ -59,6 +62,12 @@ The kit is assembled in `<commit>.partial` and renamed to `<commit>` only when e
 is built and checked; an existing `<commit>` is never overwritten. A failure: the rest is still
 built, `FAILED.txt` lists what failed, no `VERSION.txt`, exit 1. A checkout that changed while
 the kit was built is a failure too.
+
+The installers (`../installer`) are the kit's last step, taken when `PRRO_TEE_DLL` names a built
+`PrroWebCheckTee.dll` (nothing here compiles it: it needs a .NET SDK, `../setup/build.sh`) and NSIS 3
+is there (`NSIS_HOME`, default `$HOME/opt/nsis`, else `makensis` on `PATH`):
+`<commit>/prro-setup-<version>-<platform>-test.exe` (never the production one) and beside each a `.txt` of its contents. Without the
+variable the kit is built as before and `VERSION.txt` says there is no installer.
 
 To add a program to the kit: one line in `PROGRAMS` —
 `"<package folder> <cargo package> <binary>"`, e.g. `"rust prro-updater prro-updater"` for a

@@ -145,7 +145,7 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_NO_RULING` | no ruling on the shift | `resolve-operator-pending` first |
 | `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
 | `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
-| `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked | retry when it answers |
+| `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked, or its answer is behind (it named an older document of ours) | retry later |
 | `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
 | `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
 | `SHIFT_RELEASE_DETACHED_SHIFT_PRESENT` | the register has a shift closed offline before the current one and not closed yet (a detached shift) — the current shift is not released while it stays | escalate (support) |
@@ -408,6 +408,8 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register goes back to selling offline and the next due drain tries again (§6e) |
 | `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost, or the document before the undelivered ones was ruled "not accepted — deliver the rest", and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
+| `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
+| `SENT_PROBE_LAST_CHK_BEHIND` | Warning | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run). No action |
 
 ---
 

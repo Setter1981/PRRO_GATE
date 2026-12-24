@@ -83,6 +83,9 @@ The manual procedure, for reference:
    - **OUR OWN CODE REQUEST** (its answer was lost, offline documents were issued
      after it) → `TIP_GUARD_DEFERRED_OWN_REQUEST` (INFO) → no block, the drain
      settles it (admin-runbook §6e).
+   - **THE ANSWER IS BEHIND** (the DPS named an OLDER submitted receipt of this
+     ledger) → `TIP_GUARD_DEFERRED_ANSWER_BEHIND` (WARNING) → no block, the node
+     continues.
    - **STALE** (`TIP_GUARD_STALE_LEDGER`, CRITICAL) → `node_state.mode` is set to
      `BLOCKED` and the node **refuses fiscal commands** — see §3. This is the
      expected outcome if you restored a snapshot that is *behind* the DPS.

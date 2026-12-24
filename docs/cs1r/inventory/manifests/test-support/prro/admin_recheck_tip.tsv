@@ -5,6 +5,7 @@ test-support	prro	prro::admin_recheck_tip	a_second_run_after_a_lift_is_refused	f
 test-support	prro	prro::admin_recheck_tip	a_test_register_on_a_test_gateway_talks_to_the_main_address	false
 test-support	prro	prro::admin_recheck_tip	a_test_register_talks_to_the_test_address	false
 test-support	prro	prro::admin_recheck_tip	a_transport_failure_leaves_the_register_blocked	false
+test-support	prro	prro::admin_recheck_tip	an_answer_that_is_behind_leaves_the_register_blocked_until_the_true_one	false
 test-support	prro	prro::admin_recheck_tip	another_registers_newer_block_does_not_count_for_this_one	false
 test-support	prro	prro::admin_recheck_tip	another_registers_newer_send_block_does_not_count_for_this_one	false
 test-support	prro	prro::admin_recheck_tip	every_writer_of_blocked_has_its_cause_listed	false

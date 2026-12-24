@@ -561,6 +561,37 @@ async fn an_unreachable_tax_service_leaves_the_block_and_the_start_succeeds() {
         .is_empty());
 }
 
+/// The start's recheck is told our OLDER document: the answer is behind, the block stays without a
+/// "kept" row; the next start, told the truth, lifts it.
+#[tokio::test]
+async fn an_answer_that_is_behind_leaves_the_block_for_the_next_start() {
+    let (_dir, app) = register_with_one_ack(true).await;
+    assert_eq!(
+        sell(&app, 2, Ok(ack("SFN-2", vec![]))).await,
+        Some(DocState::Ack)
+    );
+    start_answering(&app, vec![unreadable_check()]).await;
+    assert_eq!(node_mode(app.db()).await, "BLOCKED");
+
+    let calls = start_answering(&app, vec![Ok(ack("SFN-1", vec![]))]).await;
+
+    assert_eq!(calls, 1, "the recheck only; the guard skips a blocked node");
+    assert_eq!(node_mode(app.db()).await, "BLOCKED");
+    assert!(audits(app.db(), "TIP_GUARD_BLOCK_KEPT_AT_BOOT")
+        .await
+        .is_empty());
+    assert!(audits(app.db(), "TIP_GUARD_BLOCK_LIFTED_AT_BOOT")
+        .await
+        .is_empty());
+
+    start_answering(
+        &app,
+        vec![Ok(ack("SFN-2", vec![])), Ok(ack("SFN-2", vec![]))],
+    )
+    .await;
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
 #[tokio::test]
 async fn with_the_guard_switched_off_nothing_is_rechecked() {
     let (_dir, app) = register_with_one_ack(false).await;

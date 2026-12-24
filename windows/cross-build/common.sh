@@ -15,6 +15,14 @@ die() {
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 
+# The default place of cargo's target folders: ONE PER CHECKOUT (its folder's name and a short
+# hash of its full path). Cargo names a path package's artifacts by its place inside the
+# workspace, not by where the checkout is, and judges them fresh by file times — so two
+# checkouts building into one target folder take each other's artifacts: a kit built from one
+# branch linked a crate built a few minutes earlier from another (2026-12-23; it failed to
+# compile, and it need not have).
+default_target_root="$HOME/targets/cross-build/$(basename "$root")-$(printf '%s' "$root" | sha256sum | cut -c1-8)"
+
 toolchain="${PRRO_TOOLCHAIN:-$(awk -F'"' '/^channel *=/ { print $2; exit }' "$root/rust/rust-toolchain.toml")}"
 [ -n "$toolchain" ] || die "no toolchain: set PRRO_TOOLCHAIN or a channel in rust/rust-toolchain.toml"
 

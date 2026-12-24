@@ -80,7 +80,7 @@ pub enum ReleaseRefused {
         expected: String,
         dps_last_chk_id: String,
     },
-    /// P9 — the tax service could not be asked.
+    /// P9 — the tax service could not be asked, or its answer is behind.
     TaxServiceUnavailable { reason: String },
     /// P9 — the register has no submitted document to compare with.
     NoSubmittedTip,
@@ -158,8 +158,7 @@ impl ReleaseRefused {
                  ({expected}) — the shift is not released"
             ),
             Self::TaxServiceUnavailable { reason } => format!(
-                "the tax service could not be asked for its latest check ({reason}) — retry \
-                 when it answers"
+                "our tip could not be checked with the tax service now ({reason}) — retry later"
             ),
             Self::NoSubmittedTip => {
                 "the register has no submitted document — there is no tip to compare".to_string()
@@ -675,6 +674,13 @@ pub async fn release_after_ruling(
             dps_last_chk_id,
             matched_by,
         } => (dps_last_chk_id, matched_by.as_str()),
+        // Not a divergence: the answer is behind and says nothing about our tip — repeat later.
+        TipConsistency::AnswerBehind { .. } => {
+            let refusal = ReleaseRefused::TaxServiceUnavailable {
+                reason: super::tip_block::REASON_ANSWER_BEHIND.to_string(),
+            };
+            return refuse(pool, fiscal_number, requested_by, refusal).await;
+        }
         // Our outstanding code request is not our tip either: the release needs OUR tip confirmed.
         TipConsistency::Diverged { dps_last_chk_id }
         | TipConsistency::OwnOutstandingRequest {
