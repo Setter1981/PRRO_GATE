@@ -18,7 +18,8 @@
 //! **Untruthful rulings** (`PRRO_GATE-tidi`: decided, not built) fail nothing by themselves: a
 //! register whose untruthful ruling the gateway STORED leaves P2–P6 and P9 from that step on (P3,
 //! P4 and P6 too: an answer, a refusal or a Critical row over a ledger a person bent to a lie is
-//! no statement about the gateway); P1, P7 and P8 go on. A refused one leaves nothing
+//! no statement about the gateway); P1, P7, P8 and P12 go on (P12 has a mask of its own for the
+//! document so ruled: [`super::terminal`]). A refused one leaves nothing
 //! behind — P7 proves it — so its register stays. What the gateway did with each is counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
@@ -870,6 +871,9 @@ pub const FAULT_COUNTERS: &[&str] = &[
 pub struct Person {
     /// Registers whose untruthful ruling the gateway stored.
     pub misled: HashSet<usize>,
+    /// Documents the server holds that a STORED untruthful ruling says it does not: the ruling
+    /// (P12's record).
+    pub wrongly_ruled_out: HashMap<String, &'static str>,
     /// Registers a person pressed anything on.
     pressed: HashSet<usize>,
     /// Registers a person sent offline, not seen `ONLINE` since.
@@ -1335,6 +1339,14 @@ impl Case {
                 if *ruling == Ruling::DeliverRest {
                     let window = (mark, self.audit_max().await);
                     self.overruled(reg, &h.document_id, window).await;
+                }
+                if matches!(
+                    ruling,
+                    Ruling::NotAccepted | Ruling::NotAcceptedOffline | Ruling::DeliverRest
+                ) {
+                    self.person
+                        .wrongly_ruled_out
+                        .insert(h.document_id.clone(), ruling.name());
                 }
                 self.person.misled.insert(reg);
                 return said;

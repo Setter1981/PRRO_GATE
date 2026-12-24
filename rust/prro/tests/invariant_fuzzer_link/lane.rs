@@ -783,14 +783,22 @@ pub fn link_cases(fuzz_cases: u32) -> u32 {
 
 /// Run one case on a fresh gateway of `regs` registers.
 pub fn run_case(regs: usize, ops: &[Op]) {
+    run_case_masked(regs, ops, true);
+}
+
+/// `p12_masked`: false — P12 is judged without its masks (the directed tests'). Gives P12's
+/// violations, the masked ones too.
+pub fn run_case_masked(regs: usize, ops: &[Op], p12_masked: bool) -> Vec<terminal::Hit> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
         let mut case = Case::new(regs, ops, None).await;
+        case.p12_unmasked = !p12_masked;
         case.run().await;
-    });
+        case.p12_seen
+    })
 }
 
 pub struct Case {
@@ -2008,6 +2016,8 @@ impl Case {
     async fn final_replays(&mut self) {
         for idx in 0..self.w.reqs.len() {
             if self.person.misled.contains(&self.w.reqs[idx].reg) {
+                // For P12 alone: P3 has left the register.
+                self.p12_ask_again(idx).await;
                 continue;
             }
             self.replay(idx).await;

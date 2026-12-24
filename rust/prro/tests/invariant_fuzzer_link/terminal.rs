@@ -71,6 +71,10 @@ pub struct Hit {
     pub finding: Option<&'static str>,
     /// The inbox reaper wrote that it closed this request over its failed document.
     pub reaped: bool,
+    /// The untruthful "not accepted" ruling the gateway stored on the document, if one was.
+    pub wrongly_ruled: Option<&'static str>,
+    /// Its `chain_superseded_at` is set.
+    pub superseded: bool,
     /// The answers in their order; `at` — the first terminal one.
     pub given: Vec<Given>,
     pub at: usize,
@@ -83,7 +87,8 @@ impl Hit {
             .map_or("never replayed".to_string(), Given::text);
         format!(
             "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
-             {:?}; closed by the inbox reaper: {}); its first answer: {}\nTRACE   the terminal \
+             {:?}; closed by the inbox reaper: {}; an untruthful ruling on it: {:?}, superseded in \
+             the chain: {}); its first answer: {}\nTRACE   the terminal \
              answer (number {} of {}): {}\nTRACE   its last replay: {replay}",
             self.idem,
             self.command,
@@ -92,6 +97,8 @@ impl Hit {
             self.state,
             self.finding,
             self.reaped,
+            self.wrongly_ruled,
+            self.superseded,
             self.given[0].text(),
             self.at + 1,
             self.given.len(),
@@ -165,6 +172,18 @@ pub const P12_KNOWN: &[Known] = &[
                 )
         },
     },
+    Known {
+        id: "an untruthful ruling / PRRO_GATE-dv7n",
+        what: "a person ruled \"not accepted\" over a document the tax service holds, and the \
+               gateway stored it: the replay of its key answers \"terminally failed\". The two \
+               offline rulings mark the document chain_superseded_at; the online one leaves no \
+               mark today — once it gets one, the online half of this condition changes",
+        condition: |hit| {
+            hit.wrongly_ruled
+                .is_some_and(|ruling| hit.superseded == (ruling != "ruling not-accepted"))
+                && over_manual_reconciliation(hit, &REPLAY_422)
+        },
+    },
 ];
 
 /// The replay's refusals of a request whose document has failed.
@@ -181,13 +200,18 @@ fn refused_by_the_inline_confirm(hit: &Hit, told: fn(&ReadEvent) -> bool) -> boo
 }
 
 /// PRRO_GATE-3sjt over `finding`: the lane recorded that the finding sent THIS document to manual
-/// reconciliation, where it stands; the first answer was 202 or done, and every terminal one is a
-/// replay's own, one of `answers` — `INBOX_REJECTED` only with the reaper's row for this request.
+/// reconciliation, and the first answer was 202 or done.
 fn refused_over_manual_reconciliation(hit: &Hit, finding: &str, answers: &[(u16, &str)]) -> bool {
     hit.finding == Some(finding)
-        && hit.state == "REQUIRES_MANUAL_RECONCILIATION"
-        && hit.at > 0
         && matches!(hit.given[0].status, Some(200 | 202))
+        && over_manual_reconciliation(hit, answers)
+}
+
+/// The document stands in manual reconciliation, and every terminal answer is a replay's own, one of
+/// `answers` — `INBOX_REJECTED` only with the reaper's row for this request.
+fn over_manual_reconciliation(hit: &Hit, answers: &[(u16, &str)]) -> bool {
+    hit.state == "REQUIRES_MANUAL_RECONCILIATION"
+        && hit.at > 0
         && (hit.given.iter().filter(|g| g.terminal)).all(|g| {
             (answers.iter()).any(|(status, code)| g.status == Some(*status) && g.code == *code)
                 && (g.code != "INBOX_REJECTED" || hit.reaped)
@@ -243,33 +267,66 @@ impl Case {
         });
     }
 
+    /// The answers request `idx`'s key was given, and its document the server took, if any.
+    async fn p12_request(&self, idx: usize) -> (Vec<Given>, Option<String>) {
+        let q = &self.w.reqs[idx];
+        let given: Vec<Given> = (self.given.iter())
+            .filter(|g| g.idem == q.idem)
+            .cloned()
+            .collect();
+        let fn_id = self.lane.registers[q.reg].fn_id.as_str();
+        let server = self.taken_by_the_server(q.reg);
+        let docs = documents_of(self.lane.db(), fn_id, &q.idem).await;
+        let its = (given.iter().flat_map(|g| g.taken.iter()))
+            .chain(docs.iter().map(|(id, _, _)| id))
+            .find(|id| server.contains(id))
+            .cloned();
+        (given, its)
+    }
+
+    /// The final replay of a request of a misled register, for P12 alone: only if the server took a
+    /// document of it, its answer written down and judged by nothing else.
+    pub(super) async fn p12_ask_again(&mut self, idx: usize) {
+        let Some(document) = self.p12_request(idx).await.1 else {
+            return;
+        };
+        let q = &self.w.reqs[idx];
+        let (reg, command, idem, body) = (q.reg, q.command, q.idem.clone(), q.body.clone());
+        self.send(reg, command, &idem, &body).await;
+        if let (Some(ruling), Some(last)) = (
+            self.person.wrongly_ruled_out.get(&document),
+            self.given.last(),
+        ) {
+            count(
+                format!(
+                    "a document wrongly ruled out, its key asked at the end: {ruling}: {:?} {}",
+                    last.status, last.code
+                ),
+                1,
+            );
+        }
+    }
+
     /// Every violation of P12 in the case so far.
     async fn p12_hits(&self) -> Vec<Hit> {
         let mut hits = Vec::new();
-        for q in &self.w.reqs {
-            let given: Vec<Given> = (self.given.iter())
-                .filter(|g| g.idem == q.idem)
-                .cloned()
-                .collect();
+        for (idx, q) in self.w.reqs.iter().enumerate() {
+            let (given, Some(document)) = self.p12_request(idx).await else {
+                continue;
+            };
             let Some(at) = given.iter().position(|g| g.terminal) else {
                 continue;
             };
             let fn_id = self.lane.registers[q.reg].fn_id.as_str();
-            let server = self.taken_by_the_server(q.reg);
-            let docs = documents_of(self.lane.db(), fn_id, &q.idem).await;
-            let its = (given.iter().flat_map(|g| g.taken.iter()))
-                .chain(docs.iter().map(|(id, _, _)| id))
-                .find(|id| server.contains(id));
-            let Some(document) = its.cloned() else {
-                continue;
-            };
-            let state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
+            let row: Option<(String, bool)> = sqlx::query_as(
+                "SELECT state, chain_superseded_at IS NOT NULL FROM fiscal_documents \
+                 WHERE lower(hex(document_id)) = ?",
             )
             .bind(&document)
             .fetch_optional(self.lane.db())
             .await
             .unwrap();
+            let (state, superseded) = row.unwrap_or_else(|| ("NOT A ROW".into(), false));
             let reaped: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM audit_log a JOIN ingress_inbox i \
                                   ON a.entity_id = lower(hex(i.request_id)) \
@@ -287,8 +344,10 @@ impl Case {
                 idem: q.idem.clone(),
                 command: q.command,
                 finding: (self.reads.as_ref()).and_then(|r| r.finding_over(&document)),
+                wrongly_ruled: self.person.wrongly_ruled_out.get(&document).copied(),
+                superseded,
                 document,
-                state: state.unwrap_or_else(|| "NOT A ROW".into()),
+                state,
                 given,
                 at,
             });
@@ -309,9 +368,13 @@ impl Case {
         for hit in &self.p12_seen {
             let known = P12_KNOWN.iter().find(|k| (k.condition)(hit));
             match known {
-                // By the code of the first terminal answer.
+                // By the code of the first terminal answer, and the ruling.
                 Some(k) if !self.p12_unmasked => {
-                    count(format!("{}: {}", k.id, hit.given[hit.at].code), 1)
+                    let ruling = (hit.wrongly_ruled).map_or(String::new(), |r| format!(", {r}"));
+                    count(
+                        format!("{}: {}{ruling}", k.id, hit.given[hit.at].code),
+                        1,
+                    )
                 }
                 _ => self.fail(P12, hit.text()),
             }
