@@ -407,9 +407,8 @@ async fn a_wish_in_a_pulses_answer_is_taken_up_as_well() {
 /// looked at, not even to be refused; the same wish in an ordinary answer is taken up.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wish_beside_an_answer_about_admission_is_not_taken_up() {
-    let beside = |admission: &str| {
-        format!(r#"{{"admission":"{admission}","update_channel":"pilot"}}"#)
-    };
+    let beside =
+        |admission: &str| format!(r#"{{"admission":"{admission}","update_channel":"pilot"}}"#);
     let mut r = Rig::new(|_| {}).await;
     r.publish("pilot", "0.3.0").await;
     *r.says_to_pulses.lock().unwrap() = beside("waiting");

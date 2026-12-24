@@ -387,11 +387,12 @@ async fn it_starts_on_a_database_from_before_admission_and_on_an_empty_one() {
         let first = prro_collector::state::open_db(&path).await.unwrap();
         first.close().await;
         let pool = prro_collector::state::open_db(&path).await.unwrap();
-        let applied: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let applied: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(applied, (1..=17).collect::<Vec<_>>());
         schemas.push(
             sqlx::query_as("SELECT name, sql FROM sqlite_master ORDER BY name")

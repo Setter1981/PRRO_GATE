@@ -954,8 +954,7 @@ async fn a_wish_beside_an_answer_about_admission_is_not_carried_out() {
     let mut r = Reporting::new("").await;
     r.collector.wishes(vec![(FN, 2 * H, "w1")], vec![]);
     let ordinary = r.collector.answer.lock().unwrap().clone();
-    *r.collector.answer.lock().unwrap() =
-        ordinary.replacen('{', r#"{"admission":"waiting","#, 1);
+    *r.collector.answer.lock().unwrap() = ordinary.replacen('{', r#"{"admission":"waiting","#, 1);
     for _ in 0..2 {
         r.answered().await;
     }
