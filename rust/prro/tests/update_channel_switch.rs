@@ -489,6 +489,36 @@ async fn a_wish_met_by_a_busy_updater_is_not_refused_but_carried_out_later() {
     assert_eq!(r.refusals().await, []);
 }
 
+/// The wait after a refusal that cost a question to the update source is THAT wish's wait. The
+/// collector that corrects itself — another channel wished half a minute later — is answered at
+/// once with that channel's own answer, not held back for a check interval by the refused one.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_wish_is_not_held_back_by_the_wait_of_a_refused_one() {
+    let mut r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    r.collector_answers(&wishes("absent"));
+    r.report_at(0).await;
+    let rows = r.refusals().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["code"], "NOT_PROVEN", "a refusal that waits");
+    assert_eq!(r.channel().await, ("demo".into(), None));
+
+    r.collector_answers(&wishes("pilot"));
+    let said = r.report_at(30).await;
+    assert_eq!(
+        said.channel_refused.map(|refused| refused.channel),
+        Some("absent".to_string()),
+        "this report still says the first wish's refusal"
+    );
+    assert_eq!(
+        r.channel().await,
+        ("pilot".into(), by("collector")),
+        "the other wish was answered with this report's answer"
+    );
+    assert_eq!(r.switches().await.len(), 1);
+    assert_eq!(r.refusals().await.len(), 1);
+}
+
 /// The reports say WHEN the channel was switched and when a request was refused: a moment, to the
 /// second, between just before and just after.
 #[tokio::test(flavor = "multi_thread")]
