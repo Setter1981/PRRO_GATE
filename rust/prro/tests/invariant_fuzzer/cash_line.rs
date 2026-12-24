@@ -7,10 +7,10 @@
 //! (`document_files`, `PAYLOAD_XML`) with its own reader and does its own sums; it reads neither
 //! the gateway's aggregation nor the lanes' models. In detail:
 //! - a receipt ([`receipt`]): the largest cash leg carries the rounding —
-//!   `SM − RM = SMB + SMP − SMM`, exactly one of `SMP` / `SMM` (1..=50 kop), `SMB` the goods total less every other leg, the sum
-//!   whole tens above zero —, and the legs together settle the goods total with the rounding; none
-//!   of the three on a receipt that is not rounded, whose legs settle the goods total. (Without
-//!   change `RM` is absent; with change `SM` is the cash handed over.)
+//!   `SM − RM = SMB + SMP − SMM`, exactly one of `SMP` / `SMM` (1..=50 kop), `SMB` the goods total
+//!   less every other leg, the sum whole tens above zero —, and the legs together settle the goods
+//!   total with the rounding; none of the three on a receipt that is not rounded, whose legs settle
+//!   the goods total. (Without change `RM` is absent; with change `SM` is the cash handed over.)
 //! - a request ([`as_asked`]): the document it minted carries its goods, its rounding, its money;
 //! - an answer ([`Answered`]): `to_pay = the goods total + the rounding`, `change = paid − to
 //!   pay`; the rounding and `to_pay` absent when nothing was rounded;
