@@ -333,13 +333,14 @@ async fn attention(pool: &SqlitePool) -> Vec<String> {
 
 /// Every row of `event` is older by the gap and a second.
 async fn age(pool: &SqlitePool, event: &str) {
-    let done =
-        sqlx::query("UPDATE audit_log SET created_at = datetime(created_at, ?) WHERE event_type = ?")
-            .bind(format!("-{} seconds", HELD_RESEND_MIN_GAP_SECS + 1))
-            .bind(event)
-            .execute(pool)
-            .await
-            .unwrap();
+    let done = sqlx::query(
+        "UPDATE audit_log SET created_at = datetime(created_at, ?) WHERE event_type = ?",
+    )
+    .bind(format!("-{} seconds", HELD_RESEND_MIN_GAP_SECS + 1))
+    .bind(event)
+    .execute(pool)
+    .await
+    .unwrap();
     assert!(done.rows_affected() > 0, "fixture: {event}");
 }
 
@@ -518,7 +519,8 @@ async fn a_live_request_is_an_intent_and_nothing_more() {
         let request = live.call.left()[0].clone();
 
         let second = CodesCall::new(&g, Fate::Granted);
-        let waits = tokio::time::timeout(Duration::from_millis(300), command(&g.app, &second)).await;
+        let waits =
+            tokio::time::timeout(Duration::from_millis(300), command(&g.app, &second)).await;
         assert!(waits.is_err(), "the lease is held through the whole call");
         assert!(second.left().is_empty());
         let other = App::boot(g.cfg.clone()).await;
