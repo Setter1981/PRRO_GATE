@@ -54,7 +54,10 @@ const DAY: [&str; 13] = [
 ];
 
 /// Refusal fixtures that need the shift closed; every other one is posted into the open shift.
-const REFUSED_WITHOUT_SHIFT: [&str; 2] = ["refusal-no-open-shift", "refusal-shift-open-missing-cashier"];
+const REFUSED_WITHOUT_SHIFT: [&str; 2] = [
+    "refusal-no-open-shift",
+    "refusal-shift-open-missing-cashier",
+];
 
 /// Codes the page states whose status does not come from `http_status_for_error_code`: the
 /// server's own answers (`server.rs`, `fronts.rs`) and the request-status route's.
@@ -735,7 +738,78 @@ async fn a_key_after_a_refusal() {
     assert_eq!(status, 200, "the key of a refusal at the entrance is free: {v}");
 }
 
-/// An X report is never on record: the same key gives a fresh report, and another command may
+/// The table of section 8 "same key, new key or a person": what a repeat answers once the request
+/// did not simply end in an issued receipt, and where it names the document's state. The request
+/// and its document are put by hand into the states a lost connection, a person's ruling and the
+/// recovery leave them in.
+#[tokio::test]
+async fn a_repeat_tells_what_became_of_the_receipt() {
+    const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
+    let s = stand_with(false).await;
+    let r = listener(&s, FN);
+    day_until(&r, "sale-cash").await;
+    let sale = fixture("sale-cash");
+    let mut problems = Vec::new();
+    for (request, document, status, code, named) in [
+        ("PROCESSING", "SENDING", 202, "IN_PROGRESS", false),
+        ("PROCESSING", "SENT", 202, "IN_PROGRESS", false),
+        ("PROCESSING", "ERROR_RETRYABLE", 202, "IN_PROGRESS", false),
+        ("PROCESSING", "REJECTED", 422, "FISCAL_REJECTED", true),
+        ("PROCESSING", "ABORTED", 422, "FISCAL_REJECTED", true),
+        ("PROCESSING", "CANCELLED", 422, "FISCAL_REJECTED", true),
+        ("PROCESSING", RMR, 422, "FISCAL_REJECTED", true),
+        ("DONE", "CANCELLED", 500, "INBOX_LEDGER_DRIFT", false),
+        ("DONE", RMR, 500, "INBOX_LEDGER_DRIFT", false),
+        // A closed request says nothing of its document: not that it may be issued either.
+        ("REJECTED", "ABORTED", 422, "INBOX_REJECTED", false),
+        ("REJECTED", "SENT", 422, "INBOX_REJECTED", false),
+        ("REJECTED", RMR, 422, "INBOX_REJECTED", false),
+    ] {
+        put(s.db(), "till1-000003", request, document).await;
+        let (real, v) = post(&r, &sale).await;
+        let ends = v["error_message"]
+            .as_str()
+            .is_some_and(|m| m.ends_with(document));
+        if real != status || v["error_code"] != json!(code) || ends != named {
+            problems.push(format!("{request} over {document}: {real} {v}"));
+        }
+    }
+
+    // The word "manual reconciliation" does not last: the gateway closes such a request itself.
+    put(s.db(), "till1-000003", "PROCESSING", RMR).await;
+    prro::services::reconciliation::inbox_reaper::sweep(s.db(), None)
+        .await
+        .expect("a sweep");
+    let (status, v) = post(&r, &sale).await;
+    assert_eq!(
+        (status, &v["error_code"]),
+        (422, &json!("INBOX_REJECTED")),
+        "{v}"
+    );
+    none(problems);
+}
+
+/// Constructed: the states of the request under `key` and of its document.
+async fn put(db: &sqlx::SqlitePool, key: &str, request: &str, document: &str) {
+    let docs = sqlx::query(
+        "UPDATE fiscal_documents SET state = ? WHERE request_id = \
+         (SELECT request_id FROM ingress_inbox WHERE idempotency_key = ?)",
+    )
+    .bind(document)
+    .bind(key)
+    .execute(db)
+    .await
+    .expect("the document's state");
+    let rows = sqlx::query("UPDATE ingress_inbox SET status = ? WHERE idempotency_key = ?")
+        .bind(request)
+        .bind(key)
+        .execute(db)
+        .await
+        .expect("the request's state");
+    assert_eq!((docs.rows_affected(), rows.rows_affected()), (1, 1));
+}
+
+/// An X report is never on record:the same key gives a fresh report, and another command may
 /// take it.
 #[tokio::test]
 async fn an_x_report_keeps_no_key() {
