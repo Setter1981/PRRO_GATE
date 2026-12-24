@@ -323,11 +323,7 @@ fn p12_knows_each_of_its_cases_by_name() {
             "READ-3 / PRRO_GATE-3sjt",
             "INBOX_REJECTED",
         ),
-        (
-            a_shift_open_whose_process_died(),
-            died,
-            "INBOX_REJECTED",
-        ),
+        (a_shift_open_whose_process_died(), died, "INBOX_REJECTED"),
         (
             a_printed_offline_sale(None, None),
             printed,
