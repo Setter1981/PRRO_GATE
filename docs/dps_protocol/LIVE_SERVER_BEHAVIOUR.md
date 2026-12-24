@@ -45,11 +45,21 @@ called "test register A / B / C".
 | E17 | Out of state: a sale with no shift; a second shift open; a Z with no shift | `-15`; `-2 shift is already open`; `-15` | not checked | `-2` is a generic code whose meaning is in the TEXT (compare E9); routing must read the text |
 | E18 | A code request while an offline session is open | `-16`, no codes | not checked | Codes can be requested only outside an offline session: the pool must be topped up in advance |
 | E26 | Exact copies of one online sale sent at the SAME time on separate connections (2 copies ×7 rounds, 4 copies ×1) | Exactly one copy gets the id in every round; the others: `-3` while the first is being saved, `-12` naming the document's own hash once it is | not checked | Concurrent exact copies cannot register a sale twice either; a `-3` on a copy does not mean "not taken" |
+| E28 | A shift open with an EMPTY previous hash (`<MAC></MAC>`) on a register that already has a chain — what a gateway on a fresh database sends first | `-12`, `store` = the server's tip, `chk` empty; nothing changed at the server | not checked | A gateway on a new database for a register the server already knows cannot start by itself: the register must be adopted from the server first |
+| E27 | Adoption: the server's last document read into an EMPTY gateway database as the chain tip, then a whole shift through the gateway | Shift open, sale and Z accepted; the gateway's local number 1 accepted as the continuation | not checked | Adoption works; the next Z number is taken from the server's last Z |
+| E27b | The same adoption in one step on a database the service never ran on, with a dry run first | Dry run reported what would be adopted without writing; adoption and the shift accepted | not checked | No "start the service once first" step is needed |
+| E29 | A sale paid exactly by two forms (cash + another form), through the gateway | Accepted; the Z carried both forms | not checked | Mixed payment works end to end |
+| E30 | Sales paid MORE than their total (another form 1.20 on 1.00; cash 0.40 + other 0.70 on 1.00; cash 2.00 on 1.00), no change given | All accepted; the Z, whose payment forms (4.30) exceed the turnover (3.00), accepted | not checked | The server does not compare payments with the receipt total: overpayment and change are entirely the software's responsibility |
+| E31–E38 | Cash rounding (the `SMB` / `SMM` / `SMP` / `RM` payment attributes and the Z's `SMIP` / `SMIM` / `SMOP` / `SMOM`) | to be filled after the runs | not checked | to be filled after the runs |
 | E51 | An offline session between shifts: BEGIN with no shift open, then END with nothing between them; then an online shift open | All accepted; after the END the register is online, the shift closed, the END is the tip | not checked | A session left with its BEGIN alone is ended by an END like any other, with no shift open; the next shift opens online |
+| E52 | A codes request built on the document **before** the last accepted one | `-12`, `store` names the server's tip, `chk` the hash sent; the tip did not move | not checked | A codes request is chain-checked like any document; the refusal names both hashes and moves nothing |
+| E54 | An offline-session END with no BEGIN before it | `-5 to online in online mode`; the tip did not move | not checked | The server's idea of the register's mode differs from the gateway's: for the server the register is online already |
+| E55 | A second BEGIN carrying the code of an accepted BEGIN | `-16`, empty text | not checked | A reused code is refused with the same `-16` an online receipt gets while an offline session is open (E12): the cause cannot be told from the code alone |
+| E56 | A sale formed as an offline document (offline number and code) with no session open; then an online Z | The sale: `-5 offline id in online mode`; the Z, built on the shift open, accepted | not checked | An offline document passes only inside a session; the refused sale is not held by the server |
 
 Planned (records are added as they complete): E20 (revoked key), E21 (cash rounding and change
-fields), E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a
-shift older than 24 hours), E25 (an offline session older than 36 hours).
+fields — prepared as E31–E38), E22 (return of an offline receipt), E23 (the protocol's duplicate
+cancellation), E24 (a shift older than 24 hours), E25 (an offline session older than 36 hours).
 
 ## What the server checks and what it does not (test server, 2026-12-12/13)
 
@@ -59,7 +69,12 @@ shift older than 24 hours), E25 (an offline session older than 36 hours).
 - **Does not check:** Z totals and Z number; local numbers (gaps, repeats, order); the document's
   time within ±30 minutes; the role of whoever closes a shift; the order of offline codes; for
   offline documents, how long after the time they carry they were signed and sent (11.4 hours
-  accepted, E3) and how long an offline session stood idle (9.8 hours, E19).
+  accepted, E3) and how long an offline session stood idle (9.8 hours, E19); payments against
+  the receipt total (overpayment with no change, E30), nor a Z's payment forms against its
+  turnover.
+- **Checks the start of the chain too:** an empty previous hash is accepted only for a
+  register's very first document; on a register with history it is refused like any wrong hash
+  (E28).
 
 Everything in the second list is the software's responsibility: the server will not catch a
 wrong Z, a skipped number or a clock that drifted by minutes.
@@ -226,6 +241,60 @@ arrives after it is refused by the chain check exactly as in E0. In `-12`, `stor
 tip and `chk` is the previous hash the refused document presented. Limits of the observation: the
 test server, one register, online sales only, copies released from one process.
 
+### E28 — an empty previous hash on a register with history (2026-12-13)
+Test register A, shift closed, online, last document a Z. One shift open sent exactly as the
+gateway's first document on an empty database: `<MAC></MAC>` empty, local number 0, ServiceChk.
+Answer: `-12 ERROR_BAD_HASH_PREV`, `store` = the server's tip (the same hash `lastChk` gives),
+`chk` empty (the presented hash). Afterwards the shift was still closed and `lastChk` returned
+the same Z with the same id. 7 messages, 1 document.
+
+### E27 — adoption into an empty database, then a shift (2026-12-13)
+A new gateway database for test register A (register and cashier added locally). The register
+was adopted from the server: the gateway read the last document (`lastChk`), took its hash as
+the chain tip, recorded the adoption and set the next Z number to the server's last Z + 1. Then,
+through the gateway's ingress: shift open, a 1.00 UAH cash sale, Z — all accepted. Afterwards
+the shift was closed, the register online; a restart of the service passed the tip check. The
+adopted tip equalled the `store` the server had named in E28. Found on the way: on a database the
+service had never run on, the adoption refused until the service had started once (fixed, E27b).
+
+### E27b — adoption in one step, with a dry run (2026-12-13)
+A new database the service had never run on. The dry run listed every check as passed, read the
+server's last document (envelope and content readable), and said what the tip and the next Z
+number would become, writing nothing. The adoption itself then succeeded, and a shift (open, a
+1.00 UAH cash sale, Z) was accepted with no warning in the service log.
+
+### E29 — two forms of payment on one sale (2026-12-13)
+Through the gateway: shift open; a 1.00 UAH sale paid 0.40 cash + 0.60 by another form (type 1);
+Z. All accepted; the sale carried two payment rows and the Z both forms.
+
+### E30 — payments above the receipt total (2026-12-13)
+Through the gateway, one shift, three 1.00 UAH sales paid: (A) another form 1.20; (B) cash 0.40 +
+another form 0.70; (C) cash 2.00. No change was computed (no `RM`). All three accepted; the Z —
+cash 2.40, other 1.90, i.e. 4.30 of payment forms against 3.00 of turnover — accepted. The server
+checks neither a receipt's payments against its total nor a Z's forms against its turnover. The
+gateway at the time also accepted the overpayment unchanged; that is being corrected on the
+gateway's side.
+
+### E31–E38 — cash rounding (to be filled after the runs)
+Prepared, not run. Each experiment is one shift (open → the documents → Z) on a test register;
+the documents are built by hand in the production builder's shape (the builder cannot write
+`SMB` / `SMM`), the goods carry no tax group (as every experiment sale), and a refused document
+does not stop the shift: the Z is still sent, and a refused Z is followed by a plain correct one.
+- E31: 50.51 paid cash `SM=5050 SMB=5051 SMM=1`; 50.57 paid cash `SM=5060 SMB=5057 SMP=3`; Z
+  with `SMIP=3 SMIM=1`, cash 101.10.
+- E32: the same rows with wrong arithmetic (`SMM=5`; `SM=5040` with `SMB=5051 SMM=1`).
+- E33: 50.51 = another form 30.00 + cash `SM=2050 SMB=2051 SMM=1` (`SMB` = the cash part before
+  rounding; a switch sends 5051 instead).
+- E34: the format's change example: 565.55, 600.00 handed over, `SMB=56555 SMP=5 RM=3440`.
+- E35: a Z with no `SMIM` after a rounded-down sale. E36: a Z with `SMIM=-1`.
+- E37: a rounded-down sale and its rounded return (`SMB=5051 SMM=1`, no `RM`); Z with `SMIM=1
+  SMOM=1`.
+- E38: a receipt whose `<E SM>` differs from its line (150.00 and 50.00 on a 100.00 line).
+- No read of the server's own shift totals exists on the test server (the gRPC service has none;
+  the command API with `RNDSUM` / `NORNDSUM` is production-only).
+
+Results: to be filled after the runs.
+
 ### E51 — an offline session of a BEGIN and an END, between shifts (2026-12-22)
 Shift closed; offline codes requested: served. BEGIN sent with no shift open: accepted. END sent
 right after it, with nothing between them: accepted; the server then reports the register online
@@ -233,6 +302,40 @@ and the shift closed, and the END is the last document. An online shift open aft
 accepted, and its Z without sales: accepted. Not verified: the same with a session opened long ago
 (the BEGIN here was 3 minutes back); an offline shift open, an offline Z and END with no sale,
 inside one session; the production server.
+
+### E52 — a codes request on a stale tip (2026-12-24)
+Test register B, key 1. Online shift open D1 and online Z D2: accepted. A codes request built on
+D1's hash (stale: the tip is D2): refused, `-12`, text
+`ERROR_BAD_HASH_PREV  store <the tip, D2's hash> chk <the hash sent, D1's>`. `lastChk` after it
+still shows D2. The server checks a codes request against the chain like any document and names
+both hashes; the refusal does not move the tip. Not verified: the production server.
+
+### E54 — an END without a BEGIN (2026-12-24)
+Test register B, key 1. One offline-session END built on the tip, with no BEGIN before it:
+refused, `-5`, text `to online in online mode`; the tip did not move. See "The `-5` family" below.
+Not verified: the production server.
+
+### E55 — how a reused offline code is refused (2026-12-24)
+Test register B, key 1. A codes request (size 3) at a closed shift: accepted, 85 codes returned —
+the register's whole unused stock. Offline session BEGIN with code c1: accepted; its END at once:
+accepted. A second BEGIN carrying the same code c1: refused, `-16`, EMPTY text. A reused offline
+code is refused with `-16` and no text — the same code the server gives an online receipt while
+an offline session is open (E12) — so the cause cannot be told from the code alone. Not verified:
+the production server.
+
+### E56 — an offline document outside a session (2026-12-24)
+Test register B, key 1. A codes request: accepted, 84 codes returned, the list starting with the
+SECOND code of E55's list — the first was spent by E55's accepted BEGIN: a code leaves the
+server's stock only with an accepted document. Online shift open: accepted. A sale formed as an
+offline document (offline number and code) with no session open: refused, `-5`, text
+`offline id in online mode`. 310 seconds later an online Z without sales, built on the shift
+open: accepted — the sale was not held. See "The `-5` family" below. Not verified: the production
+server.
+
+### The `-5` family (E12, E54, E56)
+`-5` means "the server's idea of the register's mode differs"; the text says how:
+`go offline in offline mode` — a second BEGIN (E12); `to online in online mode` — an END with no
+session (E54); `offline id in online mode` — an offline document with no session (E56).
 
 ### Side observations
 - A code request for N codes may return many more than N (89 were returned for 6): apparently
