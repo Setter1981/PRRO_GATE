@@ -344,8 +344,8 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
                page does not show it (its entity is the request); the node's mode is not touched \
                (inbox_reaper::apply_reap writes the inbox status and the row). The question is asked at \
- write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING \
-               only after it, at write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
+               write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING only after it, at \
+               write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
     },
     CodesFinding {
         id: "REST-1",
