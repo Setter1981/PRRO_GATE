@@ -43,6 +43,7 @@ use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::{self, IngressState};
 use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+use crate::runtime::page_listeners::PageListeners;
 use crate::runtime::registry_reload::{self, Reloader};
 use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
 use crate::services::offline_sync::auto_replenish;
@@ -506,6 +507,16 @@ where
     let _release = ReleaseFronts(Arc::clone(&fronts));
     let bound_ingress =
         bind_rest_ingress(&app, &write_path, &registry, &live, start_set, &fronts).await?;
+    // The registers a page-made listener may serve at once — the same set `bind_rest_ingress`
+    // serves by.
+    let served_at_start: std::collections::HashSet<String> = match start_set {
+        Some(start_set) => start_set.clone(),
+        None => crate::db::repositories::fiscal_number_config::list_all(app.db())
+            .await?
+            .into_iter()
+            .map(|c| c.fiscal_number)
+            .collect(),
+    };
     // The local admin page (`[admin_ui] enabled = true`): bound with the ingress listeners,
     // before any task runs, so a non-loopback address or a failed bind is a start failure.
     let admin_ui_listener = crate::admin_ui::bind_if_enabled(&app.config().admin_ui)
@@ -752,6 +763,18 @@ where
             }
         }
     }
+    // The listeners made on the settings page (`runtime::page_listeners`), on the same fronts:
+    // bound and served here for the registers of the start; from here on kept in step with
+    // their table by the watch loop and the settings page. One that cannot be served is audited
+    // and tried again — never a start failure.
+    let page_listeners = PageListeners::new(
+        app.clone(),
+        Arc::clone(&fronts),
+        Arc::clone(&write_path),
+        live.clone(),
+        served_at_start.clone(),
+    );
+    page_listeners.sync(&served_at_start).await;
     if let Some((publisher, reloader)) = reload {
         tasks.push(SupervisedTask::runs_until_shutdown(
             "registry-watch",
@@ -761,6 +784,7 @@ where
                 live.clone(),
                 publisher,
                 std::mem::take(&mut waiting),
+                Some(page_listeners.clone()),
                 shutdown_rx.clone(),
             ),
         ));
@@ -849,6 +873,7 @@ where
         .with_updates(updates.clone())
         .with_clock_check(clock_check.clone())
         .with_telemetry(telemetry_handle.clone())
+        .with_page_listeners(page_listeners.clone())
         // The cash console hands its commands to the SAME write path as the REST ingress.
         .with_console(Arc::clone(&write_path));
         tracing::info!(

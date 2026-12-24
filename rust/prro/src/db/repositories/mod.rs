@@ -20,6 +20,7 @@ pub mod outbox;
 pub mod payment_methods;
 pub mod print_settings;
 pub mod profile_bindings;
+pub mod register_listeners;
 pub mod register_views;
 pub mod scheduled_z;
 pub mod shifts;
