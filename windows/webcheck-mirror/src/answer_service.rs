@@ -1657,7 +1657,9 @@ impl Engine {
                 // The gateway has the document and a person decides about it: asking again does not
                 // settle it, and the register sells on meanwhile. 1C is told so in the gateway's
                 // words; the document is left to a person here too, as an unclear one is.
-                return Outcome::Unclear(gateway_fault(&reply.body).unwrap_or_else(Fault::no_answer));
+                return Outcome::Unclear(
+                    gateway_fault(&reply.body).unwrap_or_else(Fault::no_answer),
+                );
             }
             if reply.status == 202 {
                 in_doubt = true;
