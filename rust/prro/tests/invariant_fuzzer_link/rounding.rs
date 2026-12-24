@@ -102,6 +102,7 @@ pub const ROUNDING_REACH: &[&str] = &[
 fn refused_reach(code: &str) -> &'static str {
     ROUNDING_REACH
         .iter()
+        .copied()
         .find(|name| name.strip_prefix("rounding: refused ") == Some(code))
         .expect("each of the six has its counter")
 }
