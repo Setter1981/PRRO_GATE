@@ -967,20 +967,15 @@ async fn a_rounding_of_zero_is_no_rounding() {
 #[tokio::test]
 async fn a_recorded_receipt_is_not_refused_after_its_form_stopped_being_cash() {
     let (s, r) = opened().await;
-    let cmd = cash_sale("sale", 5057, 3, 5060);
-    post_ok(&r, "", &cmd).await;
-    payment_methods::update(s.app.db_secure(), FN, 1, "Готівка", false)
+    add_second_cash_form(&s).await;
+    let by_form_5 = |idem| rounded(receipt("SELL", idem, 5057, json!([form(5, 5060)])), 3);
+    post_ok(&r, "", &by_form_5("sale")).await;
+    payment_methods::update(s.app.db_secure(), FN, 5, "Готівка 2", false)
         .await
         .unwrap();
-    let (status, text) = post_text(&r, "", &cmd).await;
+    let (status, text) = post_text(&r, "", &by_form_5("sale")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
-    refused(
-        &s,
-        &r,
-        &cash_sale("new", 5057, 3, 5060),
-        "CASH_ROUNDING_WITHOUT_CASH",
-    )
-    .await;
+    refused(&s, &r, &by_form_5("new"), "CASH_ROUNDING_WITHOUT_CASH").await;
 }
 
 // ═══ the shift ═══════════════════════════════════════════════════════════════
@@ -1214,7 +1209,7 @@ async fn the_ledger_pages_show_the_rounding() {
     let got = issue(&s, &r, &cash_sale("sale", 5051, -1, 5050)).await;
     let text = page(format!("/kasa/{FN}/chek/{}", got.document_id())).await;
     assert!(
-        text.contains("Сума 50,51 грн Заокруглення -0,01 грн До сплати 50,50 грн"),
+        text.contains("Сума 50,51 грн Заокруглення −0,01 грн До сплати 50,50 грн"),
         "{text}"
     );
     let totals = "Заокруглення (Готівка): продажі — у менший бік 0,01 грн, у більший бік 0,00 грн; \
