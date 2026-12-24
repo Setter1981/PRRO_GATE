@@ -441,9 +441,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
                person (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
         place: "services/reconciliation/held_resolution.rs, needs_a_person / kept",
-        condition: |e, d| {
-            e.caller.starts_with("held ") && matches!(d, Decision::MarkedForAPerson)
-        },
+        condition: |e, d| e.caller.starts_with("held ") && matches!(d, Decision::MarkedForAPerson),
     },
     ReadFinding {
         id: "READ-7",
