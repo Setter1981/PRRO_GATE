@@ -1405,13 +1405,14 @@ mod tests {
             TX=\"9\" TXI=\"0\" TXO=\"0\" TXPR=\"0.00\"></TXS><M NM=\"Cash\" SMI=\"1510\" \
             SMIM=\"3\" SMIP=\"5\" SMO=\"0\" T=\"0\"></M><NC NI=\"2\" NO=\"0\"></NC></Z>";
         let signed = signed_report(&elements(z)).expect("the Z reads");
+        let pct = |r: &str| TaxRate::Percent(r.into());
         let mut sales = section(
             2,
             1510,
             vec![
-                row(TaxKind::Vat, "ГБ", TaxRate::Percent("20.00".into()), 1208, 193),
+                row(TaxKind::Vat, "ГБ", pct("20.00"), 1208, 193),
                 row(TaxKind::Vat, "Ж", TaxRate::WithoutVat, 300, 0),
-                row(levy(), "ГБ", TaxRate::Percent("5.00".into()), 1208, 48),
+                row(levy(), "ГБ", pct("5.00"), 1208, 48),
             ],
             241,
         );

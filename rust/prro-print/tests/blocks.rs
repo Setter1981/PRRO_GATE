@@ -690,15 +690,10 @@ fn a_period_report_without_returns_prints_their_zero_total_a_z_and_an_x_do_not()
             .iter()
             .position(|l| l == "ПОВЕРНЕНІ")
             .unwrap_or_else(|| panic!("the heading: {lines:#?}"));
-        let rule = "-".repeat(w.chars());
+        let rule = "-".repeat(usize::from(w.chars()));
         assert_eq!(
             lines[at - 1..at + 3],
-            [
-                rule.as_str(),
-                "ПОВЕРНЕНІ",
-                "ЗАГ. СУМА 0.00",
-                rule.as_str(),
-            ],
+            [&rule, "ПОВЕРНЕНІ", "ЗАГ. СУМА 0.00", &rule],
             "{lines:#?}"
         );
         assert!(
