@@ -76,11 +76,7 @@ impl Console {
             ("cashier_pin", "2101"),
         ];
         form.extend_from_slice(fields);
-        send(
-            &self.s.router,
-            post(&konsol(op), Some(&self.cookie), &form),
-        )
-        .await
+        send(&self.s.router, post(&konsol(op), Some(&self.cookie), &form)).await
     }
 
     /// The form `op` of the page `query` with a fresh key, which must be issued.
@@ -204,7 +200,10 @@ fn result(body: &str) -> Vec<(String, String)> {
         .skip(1)
         .map(|entry| {
             let (id, rest) = entry.split_once("\">").unwrap();
-            (id.to_string(), rest[..rest.find("</dd>").unwrap()].to_string())
+            (
+                id.to_string(),
+                rest[..rest.find("</dd>").unwrap()].to_string(),
+            )
         })
         .collect()
 }
@@ -303,9 +302,7 @@ async fn cash_received_is_judged_against_the_rounded_sum() {
         ("rounding", "\u{2212}0,01"),
         ("to-pay", "50,50"),
     ]);
-    let r = c
-        .issued("prodazh", "", &sale_form("50,51", "1", ""))
-        .await;
+    let r = c.issued("prodazh", "", &sale_form("50,51", "1", "")).await;
     assert_eq!(result(&r.body), shown);
     assert_eq!(cash_line(&c.last().await.xml), down);
 
@@ -376,7 +373,12 @@ async fn the_registers_setting_rounds_the_next_receipt() {
         c.issued(
             "povernennia",
             &format!("?chek={sold}"),
-            &[("chek", &sold), ("rqty_0", "0"), ("rqty_1", "1"), ("pay", "1")],
+            &[
+                ("chek", &sold),
+                ("rqty_0", "0"),
+                ("rqty_1", "1"),
+                ("pay", "1"),
+            ],
         )
         .await;
         let part = c.last().await;
@@ -419,14 +421,19 @@ async fn to_ten_kopecks_the_change_counts_from_the_sum_to_pay() {
 #[tokio::test]
 async fn what_is_not_rounded_shows_no_rounding() {
     let c = Console::opened().await;
+    let card = r#"<M N="2" NM="Картка" SM="5057" T="1"></M>"#;
+    let half = r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#;
+    let twenty = r#"<M N="2" NM="Готівка" SM="20" T="0"></M>"#;
+    let four = r#"<M N="2" NM="Готівка" SM="4" T="0"></M>"#;
+    let uneven = r#"<M N="2" NM="Готівка" SM="5057" T="0"></M>"#;
     for (mode, price, pay, line) in [
-        ("fifty", "50,57", "2", r#"<M N="2" NM="Картка" SM="5057" T="1"></M>"#),
-        ("fifty", "50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
-        ("fifty", "0,20", "1", r#"<M N="2" NM="Готівка" SM="20" T="0"></M>"#),
-        ("ten", "50,57", "2", r#"<M N="2" NM="Картка" SM="5057" T="1"></M>"#),
-        ("ten", "50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
-        ("ten", "0,04", "1", r#"<M N="2" NM="Готівка" SM="4" T="0"></M>"#),
-        ("none", "50,57", "1", r#"<M N="2" NM="Готівка" SM="5057" T="0"></M>"#),
+        ("fifty", "50,57", "2", card),
+        ("fifty", "50,50", "1", half),
+        ("fifty", "0,20", "1", twenty),
+        ("ten", "50,57", "2", card),
+        ("ten", "50,50", "1", half),
+        ("ten", "0,04", "1", four),
+        ("none", "50,57", "1", uneven),
     ] {
         c.set_rounding(mode).await;
         let r = c.issued("prodazh", "", &sale_form(price, pay, "")).await;
@@ -551,7 +558,10 @@ async fn the_forms_say_how_cash_is_rounded() {
     };
     let query = format!("?chek={}", sale.number);
     for (mode, hint) in [
-        (None, "Готівка заокруглюється до 10 копійок (налаштування каси)."),
+        (
+            None,
+            "Готівка заокруглюється до 10 копійок (налаштування каси).",
+        ),
         (
             Some("fifty"),
             "Готівка заокруглюється до 50 копійок (налаштування каси).",
@@ -579,11 +589,7 @@ async fn the_forms_say_how_cash_is_rounded() {
         .execute(c.s.app.db_secure())
         .await
         .unwrap();
-    assert!(!c
-        .page(&query)
-        .await
-        .body
-        .contains("(налаштування каси)"));
+    assert!(!c.page(&query).await.body.contains("(налаштування каси)"));
 }
 
 // ═══ without a rounding — byte for byte what it was ═════════════════════════

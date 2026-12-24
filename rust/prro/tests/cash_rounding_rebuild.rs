@@ -495,7 +495,7 @@ async fn a_prepared_rounded_receipt_is_signed_at_the_start_as_it_would_have_been
     .await;
     assert!(died.is_err(), "fixture: the signature never came back");
     let being_signed = asked.lock().unwrap().take().unwrap();
-    assert_eq!(being_signed.len(), 1, "fixture: one signature was asked for");
+    assert_eq!(being_signed.len(), 1, "fixture: one signature asked for");
     assert_eq!(doc_state(g.app.db(), "up").await, "PREPARED", "fixture");
 
     // What the dead process left on the disk: the signing that never ends still holds the service's
@@ -527,8 +527,11 @@ async fn a_prepared_rounded_receipt_is_signed_at_the_start_as_it_would_have_been
         .expect("boot reconciliation");
 
     let pool = app.db();
-    assert_eq!(doc_state(pool, "up").await, "ACK");
+    // Taken by the tax service; its confirmation is the next pass's.
+    assert_eq!(doc_state(pool, "up").await, "SENT");
     let sale = docs(pool).await.pop().unwrap();
+    let sent = g.tax.envelopes.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.check_sign, sale.signed);
     assert_eq!(sale.xml, text(being_signed[0].clone()));
     assert_eq!(payment_lines(&sale.xml), CASH_LINES[..1]);
     assert_clean(pool).await;

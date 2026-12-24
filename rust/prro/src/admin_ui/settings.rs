@@ -892,9 +892,7 @@ pub(super) fn cash_rounding_saved(mode: CashRoundingMode) -> String {
         CashRoundingMode::Fifty => {
             "Каса-консоль заокруглюватиме готівку до 50 копійок. Діє з наступного чека."
         }
-        CashRoundingMode::None => {
-            "Каса-консоль не заокруглюватиме готівку. Діє з наступного чека."
-        }
+        CashRoundingMode::None => "Каса-консоль не заокруглюватиме готівку. Діє з наступного чека.",
     }
     .to_string()
 }
