@@ -572,8 +572,8 @@ async fn an_incomplete_header_is_said_and_goes_with_the_header() {
         ((name, None, tax, vat), true, "no address"),
         ((name, Some(""), tax, vat), true, "an empty address"),
         ((name, address, " ", vat), false, "the VAT number only"),
-        ((name, address, " ", None), true, "no tax number at all"),
-        ((name, address, "", Some(" ")), true, "both numbers blank"),
+        ((name, address, " ", None), true, "a blank tax number alone"),
+        ((name, address, "", None), true, "no tax number at all"),
         ((name, address, tax, None), false, "complete again"),
     ];
     for ((name, address, tax, vat), incomplete, what) in cases {
