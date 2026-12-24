@@ -366,7 +366,14 @@ async fn reverse_gives_the_055_ledger_back_and_forward_again_works() {
         .migrations
         .iter()
         .map(|m| m.version)
-        .filter(|v| *v != 56)
+        .filter(|v| *v < 56)
+        .collect();
+    let newest_first: Vec<i64> = set
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| *v >= 56)
+        .rev()
         .collect();
     let outcome = undo_for_target(&path, &target, &set)
         .await
@@ -374,7 +381,7 @@ async fn reverse_gives_the_055_ledger_back_and_forward_again_works() {
     assert_eq!(
         outcome,
         UndoOutcome::Reversed {
-            versions: vec![56],
+            versions: newest_first,
             wal_checkpointed: true
         }
     );

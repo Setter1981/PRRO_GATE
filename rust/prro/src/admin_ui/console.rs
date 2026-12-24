@@ -49,7 +49,6 @@ use super::pin::{self, CheckOutcome, DEFAULT_PIN};
 use super::security::Session;
 use super::settings::{notice, post_guard};
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
-use crate::config::ListenerKind;
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
 use crate::db::repositories::register_views::{self, DocumentView};
@@ -663,20 +662,18 @@ async fn load_ctx(
             )))
         }
     }
-    let Some(listener) = s
-        .config
-        .listeners
-        .iter()
-        .find(|l| l.kind == ListenerKind::RestHttp && l.fiscal_number == fiscal_number)
-    else {
+    let listeners = crate::runtime::page_listeners::load(&s.config, &st.inner.main)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("register_listeners", &e)))?;
+    let Some(listener) = listeners.rest_for(fiscal_number) else {
         return Err(Unavailable::Text(
-            "Каса-консоль надсилає документи тим самим шляхом, що й касова програма, а для цієї \
-             каси в конфігурації шлюзу немає слухача REST (розділ [[listeners]] з type = \
-             \"rest_http\"). Додайте його й перезапустіть службу."
+            "Каса-консоль надсилає документи тим самим шляхом, що й касова програма, а в цієї \
+             каси немає слухача REST. Створіть його на сторінці «Налаштування каси», розділ \
+             «Слухач» — він діятиме одразу."
                 .into(),
         ));
     };
-    let driver_id = DriverId::new(&listener.driver_id).map_err(|e| {
+    let driver_id = DriverId::new(&listener.cfg.driver_id).map_err(|e| {
         tracing::error!(target: "prro::admin_ui", error = %e, "console: driver id");
         Unavailable::Text("Ідентифікатор слухача REST цієї каси недійсний.".into())
     })?;
