@@ -682,8 +682,7 @@ fn p12_an_online_sale_wrongly_ruled_out_is_not_refused() {
 }
 
 /// The same lie after a restart (2400 cases, seed f09b82e2): the start's inbox reaper made the row
-/// `DONE` while the receipt rested `OFFLINE_LOCAL_ACK`, and the replay answers 500
-/// `INBOX_LEDGER_DRIFT` over it — READ-5's third face, by a ruling.
+/// `DONE` while the receipt rested `OFFLINE_LOCAL_ACK`; the replay refuses it as the others.
 #[test]
 #[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a printed receipt the \
             tax service holds, its inbox row DONE since a start"]
@@ -698,15 +697,14 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
     ops
 }
 
-/// The lie harms the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
+/// The lie reaches the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
 /// taken, its confirmation lost (202, `SENT`); the drain sends the next document, the tax service
 /// takes it, the answer is lost; support rules that one "not accepted". Its number is in no submitted
 /// row of ours, so the sale's own question (`boot_phase::dispatch_sent_via_probe`) reads the tax
 /// service's latest check as a foreign one (`BOOT_SENT_LAST_CHK_MISMATCH_RM`) and sends the sale —
-/// nobody ruled on it — to manual reconciliation; the replay of its key is refused.
+/// nobody ruled on it — to manual reconciliation. The replay of its key was refused; since
+/// PRRO_GATE-3sjt it is told that a person must decide.
 #[test]
-#[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a document the tax \
-            service holds refuses the sale before it"]
 fn p12_a_sale_before_a_document_wrongly_ruled_out_is_not_refused() {
     lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), false);
 }
@@ -820,41 +818,34 @@ async fn go_online_inside_the_drains_back_off_costs_one_round() {
     }
 }
 
-/// Each as the lane judges it: seen once, as its known case and no other — after a restart, with 500
-/// over the row the reaper made `DONE`, the case of that name.
+/// Each as the lane judges it: seen once, as its known case and no other — after a restart too, over
+/// the row the reaper made `DONE` — and refused as a ruled-out document is.
 #[test]
 fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
-    let dv7n = "an untruthful ruling / PRRO_GATE-dv7n";
-    let done_row = "PRRO_GATE-dv7n / PRRO_GATE-3sjt item 5 (the reaper's DONE row over a receipt \
-                    that rests OFFLINE_LOCAL_ACK)";
-    let cases: [(Vec<lane::Op>, &str, &str); 5] = [
+    let id = "an untruthful ruling / PRRO_GATE-dv7n";
+    let cases: [(Vec<lane::Op>, &str); 5] = [
         (
             a_printed_sale_wrongly_ruled_out(DELIVER_THE_REST_A_LIE).into(),
             "ruling deliver-the-rest",
-            dv7n,
         ),
         (
             a_printed_sale_wrongly_ruled_out(NOT_ACCEPTED_A_LIE).into(),
             "ruling not-accepted-offline",
-            dv7n,
         ),
         (
             AN_ONLINE_SALE_WRONGLY_RULED_OUT.into(),
             "ruling not-accepted",
-            dv7n,
         ),
         (
             after_a_restart(DELIVER_THE_REST_A_LIE),
             "ruling deliver-the-rest",
-            done_row,
         ),
         (
             after_a_restart(NOT_ACCEPTED_A_LIE),
             "ruling not-accepted-offline",
-            done_row,
         ),
     ];
-    for (ops, ruling, id) in cases {
+    for (ops, ruling) in cases {
         let hits = lane::run_case_masked(1, &ops, true);
         let [hit] = hits.as_slice() else {
             panic!("{ruling}: one request is refused though its document is taken: {hits:#?}");
@@ -865,41 +856,39 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
             .collect();
         assert_eq!(known, [id], "{}", hit.text());
         assert_eq!(hit.wrongly_ruled, Some(ruling), "{}", hit.text());
-        let drift = hit.given[hit.at].code == "INBOX_LEDGER_DRIFT";
-        assert_eq!(drift, id == done_row, "{}", hit.text());
+        assert_eq!(hit.given[hit.at].code, "FISCAL_REJECTED", "{}", hit.text());
     }
 }
 
-/// The sale before it, as the lane judges it: seen once, as its known case and no other. The same
-/// refusal with no untruthful ruling stored, or over a number that belongs to no document of the
-/// register, is known by no name — it would be red.
+/// The sale before it was a known case of P12, by a name of its own; since PRRO_GATE-3sjt it is none.
+/// The sale does stand in manual reconciliation, nobody having ruled on it; its key is answered that
+/// a person must decide, and P12 finds nothing.
 #[tokio::test]
 async fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
-    let known = |hits: &[lane::terminal::Hit], when: &str| -> Vec<&'static str> {
-        let [hit] = hits else {
-            panic!("{when}: one request is refused though its document is taken: {hits:#?}");
-        };
-        (lane::terminal::P12_KNOWN.iter())
-            .filter(|k| (k.condition)(hit))
-            .map(|k| k.id)
-            .collect()
-    };
     let ops = a_sale_before_a_document_wrongly_ruled_out();
     let mut case = lane::Case::new(1, &ops, None).await;
     case.run().await;
-    let id = "PRRO_GATE-dv7n (the document before the one ruled out)";
-    assert_eq!(known(&case.p12_seen, "as it was"), [id]);
-    let ruling = Some("ruling not-accepted-offline");
-    assert_eq!(case.p12_seen[0].told_of_the_ruled_out, ruling);
-    let unruled = case.p12_hits_without_the_ruling().await;
-    let nobody: [&str; 0] = [];
-    assert_eq!(known(&unruled, "no ruling"), nobody, "NOT the known case");
-    let nobodys = case.p12_hits_with_nobodys_number().await;
+    let undecided: Vec<String> = sqlx::query_scalar(
+        "SELECT i.idempotency_key FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         JOIN audit_log a ON a.entity_id = lower(hex(fd.document_id)) \
+         WHERE fd.state = 'REQUIRES_MANUAL_RECONCILIATION' AND fd.chain_superseded_at IS NULL \
+           AND a.event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM'",
+    )
+    .fetch_all(case.lane.db())
+    .await
+    .unwrap();
+    let [sale] = undecided.as_slice() else {
+        panic!("fixture: one sale nobody ruled on: {undecided:?}");
+    };
+    let given = case.answers_given(sale);
+    assert_eq!(given.first(), Some(&(Some(202), "IN_PROGRESS")));
     assert_eq!(
-        known(&nobodys, "nobody's number"),
-        nobody,
-        "NOT the known case"
+        given.last(),
+        Some(&(Some(202), "AWAITS_OPERATOR_RULING")),
+        "{given:?}"
     );
+    assert!(case.p12_seen.is_empty(), "{:#?}", case.p12_seen);
 }
 
 /// The same steps, the drain's document never taken and the ruling true: no request is refused.

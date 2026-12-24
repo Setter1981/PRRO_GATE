@@ -218,31 +218,26 @@ fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-2: the tick is told "no document of this register", once, and sends the sale to
-/// manual reconciliation; from then on the key is refused.
+/// P12 over READ-2, green since PRRO_GATE-3sjt: the tick is told "no document of this register", once,
+/// and sends the sale to manual reconciliation; the key is told that a person must decide.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-2: a finding, not fixed: a sale answered 202 and taken is refused \
-            for good after one \"no document\" to the tick"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_the_tick() {
     let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Ticks(1));
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-3: the same, told to a start.
+/// P12 over READ-3, green since PRRO_GATE-3sjt: the same, told to a start.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a sale answered 202 and taken is refused \
-            for good after one \"no document\" to a start"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_a_start() {
     let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Reboot);
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7): the process dies over a
-/// shift open the tax service took; the start is told "no document", once, and sends it to manual
-/// reconciliation; the POS asks again, as it must after no answer, and is refused for good.
+/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7), green since PRRO_GATE-3sjt:
+/// the process dies over a shift open the tax service took; the start is told "no document", once, and
+/// sends it to manual reconciliation; the POS asks again, as it must after no answer, and was refused
+/// for good.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a shift open whose process died is \
-            refused for good after one \"no document\" to a start"]
 fn p12_a_shift_open_whose_process_died_is_not_refused_after_no_document_was_told_to_a_start() {
     reads::run_case_masked(&a_shift_open_whose_process_died(), true, false);
 }
@@ -298,62 +293,37 @@ fn a_printed_offline_sale(then: Option<Op>, last: Option<Op>) -> ReadsCase {
     }
 }
 
-/// P12 over READ-5: the replay of the printed receipt's key is refused.
+/// P12 over READ-5, green since PRRO_GATE-3sjt: the replay of the printed receipt's key was refused.
 #[test]
-#[ignore = "PRRO_GATE-3sjt item 5 over READ-5: a finding, not fixed: the replay of a printed offline \
-            sale the tax service took is refused after one \"no document\" to the drain"]
 fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_drain() {
     reads::run_case_masked(&a_printed_offline_sale(None, None), true, false);
 }
 
-/// The known cases of P12, as the lanes judge them: each is seen, once, under its own name and with
-/// its own code — a start's reaper closes the row of a failed document (`INBOX_REJECTED`), and
-/// makes that of a resting offline receipt `DONE` (`INBOX_LEDGER_DRIFT` later).
+/// The six cases P12 knew by name in this lane until PRRO_GATE-3sjt was fixed, each refused with its
+/// own code: over an open row, over one the reaper closed, over one it made `DONE` while the receipt
+/// rested offline. None is a case any more: no key is refused, and P12 is asked without its masks.
 #[test]
 fn p12_knows_each_of_its_cases_by_name() {
     let empty = FaultKind::EmptyAnswer;
-    let printed = "READ-5 / PRRO_GATE-3sjt item 5";
-    let died = "READ-3 / PRRO_GATE-3sjt (the process died, no answer)";
     let cases = [
+        ("READ-2", a_sale_in_progress_then(empty, Op::Ticks(1)), false),
+        ("READ-3", a_sale_in_progress_then(empty, Op::Reboot), false),
+        ("READ-3, died", a_shift_open_whose_process_died(), true),
+        ("READ-5", a_printed_offline_sale(None, None), true),
         (
-            a_sale_in_progress_then(empty, Op::Ticks(1)),
-            "READ-2 / PRRO_GATE-3sjt",
-            "FISCAL_REJECTED",
-        ),
-        (
-            a_sale_in_progress_then(empty, Op::Reboot),
-            "READ-3 / PRRO_GATE-3sjt",
-            "INBOX_REJECTED",
-        ),
-        (a_shift_open_whose_process_died(), died, "INBOX_REJECTED"),
-        (
-            a_printed_offline_sale(None, None),
-            printed,
-            "FISCAL_REJECTED",
-        ),
-        (
+            "READ-5, a start after it",
             a_printed_offline_sale(None, Some(Op::Reboot)),
-            printed,
-            "INBOX_REJECTED",
+            true,
         ),
         (
+            "READ-5, a start before it",
             a_printed_offline_sale(Some(Op::Reboot), None),
-            printed,
-            "INBOX_LEDGER_DRIFT",
+            true,
         ),
     ];
-    for (case, id, code) in cases {
-        let hits = reads::run_case_masked(&case, id == printed || id == died, true);
-        let [hit] = hits.as_slice() else {
-            panic!("{id}: one request is refused though its document is taken: {hits:#?}");
-        };
-        let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
-            .filter(|k| (k.condition)(hit))
-            .map(|k| k.id)
-            .collect();
-        assert_eq!(known, [id], "{}", hit.text());
-        assert_eq!(hit.given[hit.at].code, code, "{}", hit.text());
-        assert_eq!(hit.reaped, code == "INBOX_REJECTED", "{}", hit.text());
+    for (name, case, link_too) in cases {
+        let hits = reads::run_case_masked(&case, link_too, false);
+        assert!(hits.is_empty(), "{name}: {hits:#?}");
     }
 }
 

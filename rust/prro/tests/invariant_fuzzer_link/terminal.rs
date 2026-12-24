@@ -17,8 +17,10 @@
 //! refusals ([`FINAL_CODES`]). A refusal that leaves the key open (503 while the register is
 //! stopped: nothing recorded, or the row still in progress) is not one.
 //!
-//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. READ-12 has none:
-//! the one case taken apart came from a late answer, waited out since PRRO_GATE-l78f; a hit is red.
+//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. A document in manual
+//! reconciliation that nobody ruled on has none: its replay answers `202 AWAITS_OPERATOR_RULING`, or
+//! the receipt it was issued as offline (PRRO_GATE-3sjt), whatever finding sent it there; a refusal
+//! over it is red.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -121,103 +123,21 @@ pub struct Known {
 }
 
 /// The known cases (see the module docs).
-pub const P12_KNOWN: &[Known] = &[
-    Known {
-        id: "READ-2 / PRRO_GATE-3sjt",
-        what: "answered 202 (or done), then one empty answer to the convergence's tick sent the \
-               document to manual reconciliation (READ-2), and the replay answers \"terminally \
-               failed\" over it (PRRO_GATE-3sjt: 422 FISCAL_REJECTED; INBOX_REJECTED once the \
-               inbox reaper has closed the row). An answer that names an older document of ours \
-               is waited out (PRRO_GATE-l78f)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-2", &REPLAY_422),
+pub const P12_KNOWN: &[Known] = &[Known {
+    id: "an untruthful ruling / PRRO_GATE-dv7n",
+    what: "a person ruled \"not accepted\" over a document the tax service holds, and the \
+           gateway stored it: the replay of its key answers \"terminally failed\", whatever became \
+           of its inbox row. Each of the three rulings, the online one too, marks the document \
+           chain_superseded_at",
+    condition: |hit| {
+        hit.wrongly_ruled.is_some()
+            && hit.superseded
+            && over_manual_reconciliation(hit, &REPLAY_422)
     },
-    Known {
-        id: "READ-3 / PRRO_GATE-3sjt",
-        what: "the same, the empty answer given to a start (READ-3)",
-        condition: |hit| refused_over_manual_reconciliation(hit, "READ-3", &REPLAY_422),
-    },
-    Known {
-        id: "READ-3 / PRRO_GATE-3sjt (the process died, no answer)",
-        what: "the same over a request whose process died before it answered: the POS asks again, as \
-               it must, and that first answer is the refusal",
-        condition: |hit| {
-            hit.finding == Some("READ-3")
-                && hit.given[0].status.is_none()
-                && over_manual_reconciliation(hit, &REPLAY_422)
-        },
-    },
-    Known {
-        id: "READ-5 / PRRO_GATE-3sjt item 5",
-        what: "an offline receipt, answered 200 OFFLINE_LOCAL_ACK and printed; the drain's replay \
-               confirm was told \"no document\" once and sent it to manual reconciliation \
-               (READ-5). The replay refuses it by how its inbox row stands: 422 FISCAL_REJECTED \
-               over a row in progress, where the offline acknowledgement leaves it; 422 \
-               INBOX_REJECTED once the reaper has closed the row over the failed document; 500 \
-               INBOX_LEDGER_DRIFT over a DONE row — not the acknowledgement's: the reaper wrote \
-               it while the document rested OFFLINE_LOCAL_ACK, or the re-issue of an online send \
-               that never left (inline.rs, close_reissued)",
-        condition: |hit| {
-            hit.given[0].status == Some(200)
-                && hit.given[0].code == "OFFLINE_LOCAL_ACK"
-                && refused_over_manual_reconciliation(
-                    hit,
-                    "READ-5",
-                    &[REPLAY_422[0], REPLAY_422[1], DRIFT_500],
-                )
-        },
-    },
-    Known {
-        id: "an untruthful ruling / PRRO_GATE-dv7n",
-        what: "a person ruled \"not accepted\" over a document the tax service holds, and the \
-               gateway stored it: the replay of its key answers \"terminally failed\". Each of the \
-               three rulings, the online one too, marks the document chain_superseded_at",
-        condition: |hit| {
-            hit.wrongly_ruled.is_some()
-                && hit.superseded
-                && over_manual_reconciliation(hit, &REPLAY_422)
-        },
-    },
-    Known {
-        id: "PRRO_GATE-dv7n / PRRO_GATE-3sjt item 5 (the reaper's DONE row over a receipt that rests \
-             OFFLINE_LOCAL_ACK)",
-        what: "the same by one of the two offline rulings, the inbox row made DONE by a start \
-               before it: the replay answers 500 INBOX_LEDGER_DRIFT",
-        condition: |hit| {
-            (hit.wrongly_ruled).is_some_and(|ruling| ruling != "ruling not-accepted")
-                && hit.superseded
-                && hit.given[hit.at].code == DRIFT_500.1
-                && over_manual_reconciliation(hit, &[REPLAY_422[0], REPLAY_422[1], DRIFT_500])
-        },
-    },
-    Known {
-        id: "PRRO_GATE-dv7n (the document before the one ruled out)",
-        what: "a document nobody ruled on, answered 202 (taken, its confirmation lost): its own \
-               question is told the number of a document of the register wrongly ruled out after \
-               it, which no submitted row of ours carries, so the check is read as a foreign one \
-               and the document goes to manual reconciliation (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
-        condition: |hit| {
-            hit.wrongly_ruled.is_none()
-                && hit.told_of_the_ruled_out.is_some()
-                && !hit.superseded
-                && hit.given[0].status == Some(202)
-                && over_manual_reconciliation(hit, &REPLAY_422)
-        },
-    },
-];
-
-/// The replay's answer over an inbox row `DONE` whose document has failed.
-const DRIFT_500: (u16, &str) = (500, "INBOX_LEDGER_DRIFT");
+}];
 
 /// The replay's refusals of a request whose document has failed.
 const REPLAY_422: [(u16, &str); 2] = [(422, "FISCAL_REJECTED"), (422, "INBOX_REJECTED")];
-
-/// PRRO_GATE-3sjt over `finding`: the lane recorded that the finding sent THIS document to manual
-/// reconciliation, and the first answer was 202 or done.
-fn refused_over_manual_reconciliation(hit: &Hit, finding: &str, answers: &[(u16, &str)]) -> bool {
-    hit.finding == Some(finding)
-        && matches!(hit.given[0].status, Some(200 | 202))
-        && over_manual_reconciliation(hit, answers)
-}
 
 /// The document stands in manual reconciliation, and every terminal answer is a replay's own, one of
 /// `answers` — `INBOX_REJECTED` only with the reaper's row for this request.
@@ -380,27 +300,12 @@ impl Case {
         hits
     }
 
-    /// For a guard test: the finished case judged again as if no untruthful ruling had been stored.
-    pub async fn p12_hits_without_the_ruling(&mut self) -> Vec<Hit> {
-        let kept = std::mem::take(&mut self.person.wrongly_ruled_out);
-        let hits = self.p12_hits().await;
-        self.person.wrongly_ruled_out = kept;
-        hits
-    }
-
-    /// For a guard test: the finished case judged again, the tax service having named a number that
-    /// belongs to no document of the register.
-    pub async fn p12_hits_with_nobodys_number(&mut self) -> Vec<Hit> {
-        let changed = sqlx::query(
-            "UPDATE audit_log SET event_payload_json = \
-                 json_set(event_payload_json, '$.actual_id_from_dps', 'NOBODYS-1') \
-             WHERE event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM'",
-        )
-        .execute(self.lane.db())
-        .await
-        .unwrap();
-        assert_eq!(changed.rows_affected(), 1, "the row of the one document");
-        self.p12_hits().await
+    /// For a guard test: the answers request `idem`'s key was given, in their order: `(status, code)`.
+    pub fn answers_given(&self, idem: &str) -> Vec<(Option<u16>, &str)> {
+        (self.given.iter())
+            .filter(|g| g.idem == idem)
+            .map(|g| (g.status, g.code.as_str()))
+            .collect()
     }
 
     /// P12 — at the end of the case (see the module docs).
