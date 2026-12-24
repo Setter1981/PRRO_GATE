@@ -472,49 +472,38 @@ fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
-/// PERSON-6 (GitHub, the baseline of a mutation shard of #632). A sale goes out over a half-open
-/// link and never arrives; support answers the truth, "not accepted", and the shop goes on selling.
-/// The link goes, a sale and the Z offline, the delivery stops at the session's BEGIN, the truthful
-/// "not accepted (offline)" cancels the Z. The way out is the senior cashier's Z — and it is refused
-/// `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` because of the FIRST sale, which was ruled out long ago:
-/// `shift_release::RULED_OUT_SQL` knows a ruled-out document in manual reconciliation only by its
-/// offline number, and an online one has none. Nothing is left to rule on. Without that first sale
-/// the same steps end well: `a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`.
+/// PERSON-6, fixed (bd `PRRO_GATE-p08e`; GitHub, the baseline of a mutation shard of #632). A sale
+/// goes out over a half-open link and never arrives; support answers the truth, "not accepted", and
+/// the shop goes on selling. The link goes, a sale and the Z offline, the delivery stops at the
+/// session's BEGIN, the truthful "not accepted (offline)" cancels the Z. The way out is the senior
+/// cashier's Z. It was refused `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` because of the FIRST sale,
+/// ruled out long ago: the release knew a ruled-out document only by its offline number, and an
+/// online one has none. Here after every remedy, and through the lane: the settle brings the
+/// register back with the table's remedy, as without that first sale
+/// (`a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`).
 #[test]
-#[ignore = "PERSON-6 (bd PRRO_GATE-p08e): a finding, not fixed"]
 fn person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out() {
-    let (working, trace) = lane::person::after_every_remedy(&a_receipt_then_a_z_ruled_out());
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
-}
-
-fn a_receipt_then_a_z_ruled_out() -> Vec<lane::Op> {
     let mut ops = vec![
         lane::Op::LinkDown(lane::Down::HalfOpen),
         A_SALE,
         TRUTHFUL_RULING,
     ];
     ops.extend(a_z_cancelled_by_a_ruling(2));
-    ops
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    lane::run_case(1, &ops);
 }
 
-/// PERSON-6 through the lane: every button of the table pressed once, each answering its named
-/// refusal, and only then the settle ends for the register. A fix of the product turns this red.
-#[test]
-fn person_6_is_admitted_only_after_every_button_said_its_refusal() {
-    lane::run_case(1, &a_receipt_then_a_z_ruled_out());
-}
-
-/// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
-/// accepted", and the shop goes on selling (the shift is open). The link goes, a sale and the Z
-/// again, offline; the delivery stops at the sale; support answers the truth again, "not accepted
-/// (offline)": the sale is given up, the Z behind it cancelled. Where the shift would go to manual
-/// reconciliation (PERSON-1), here the first Z, given up long ago, passes for the shift's live
-/// closing document (`backlog_drain::dead_anchor_of` leaves out `ABORTED` / `REJECTED` /
-/// `CANCELLED`, not a document ruled out), the drain finishes, and the shift is `CLOSED`, the
+/// PERSON-5, fixed (bd `PRRO_GATE-4j3w`). The day's Z is sent online and never leaves; support
+/// answers the truth, "not accepted", and the shop goes on selling (the shift is open). The link
+/// goes, a sale and the Z again, offline; the delivery stops at the sale; support answers the truth
+/// again, "not accepted (offline)": the sale is given up, the Z behind it cancelled. The first Z,
+/// given up long ago, passed for the shift's live closing document, and the shift was `CLOSED`, the
 /// register `ONLINE`, nobody told — while the tax service has no Z of that shift and holds it open.
-/// A new Z is refused `NO_OPEN_SHIFT`.
+/// Now the shift goes to manual reconciliation as it does without the first Z: this is PERSON-1,
+/// its way out refused by the same name, and the lane admits it as that and nothing else. (The
+/// day PERSON-1 is fixed, the end asserted here changes with it.)
 #[test]
-#[ignore = "PERSON-5: a known finding, not fixed"]
 fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
     use lane::Op;
     let mut ops = vec![
@@ -523,8 +512,15 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
         TRUTHFUL_RULING,
     ];
     ops.extend(a_z_cancelled_by_a_ruling(4));
-    let (working, trace) = lane::person::after_every_remedy(&ops);
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    for ops in [&ops[..], &a_z_cancelled_by_a_ruling(4)] {
+        let (_, trace) = lane::person::after_every_remedy(ops);
+        assert!(
+            trace.contains("the shift: REQUIRES_MANUAL_RECONCILIATION")
+                && trace.contains("Z_REPORT -> 422 SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"),
+            "\nTRACE   {trace}"
+        );
+    }
+    lane::run_case(1, &ops);
 }
 
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is

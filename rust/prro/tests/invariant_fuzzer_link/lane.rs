@@ -687,6 +687,18 @@ pub const REACH: &[&str] = &[
     "G4 entered",
 ];
 
+/// The third cause of an interrupted drain (bd `PRRO_GATE-acif`): the tax service named an older
+/// document of ours about the drain's head. Not in [`REACH`]: this lane's server always answers
+/// with its latest check. `harness_reads_and_link` breaks that answer, and demands it.
+pub const ANSWER_BEHIND: &str = "interrupt: answer_behind";
+
+/// In how many cases of the run `name` was reached.
+pub fn reached(name: &str) -> usize {
+    let guard = STATS.lock().unwrap();
+    let s = guard.as_ref();
+    s.and_then(|s| s.reach.get(name)).copied().unwrap_or(0)
+}
+
 /// Print the lane's statistics (how many cases ran to their end, the reach counters, the settle's
 /// rounds, the provisional list). `asked` — the new cases the harness asked for out of
 /// `fuzz_cases`; the committed regression seeds run besides them. Gives the reach counters at zero,
@@ -717,6 +729,10 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
         };
         eprintln!("TRACE   reach {n:>5}  {name}{mark}");
     }
+    eprintln!(
+        "TRACE   reach {:>5}  {ANSWER_BEHIND}   (not demanded: this lane's server is never behind)",
+        s.reach.get(ANSWER_BEHIND).copied().unwrap_or(0)
+    );
     let count = |name: &str| s.person.get(name).copied().unwrap_or(0);
     for name in person::PERSON_REACH {
         let mark = if count(name) == 0 {
@@ -1515,6 +1531,9 @@ impl Case {
                     Some("held_lastchk_unreachable") => {
                         self.reach.insert("interrupt: held_lastchk_unreachable");
                     }
+                    Some("answer_behind") => {
+                        self.reach.insert(ANSWER_BEHIND);
+                    }
                     _ => {}
                 },
                 "OFFLINE_DRAIN_INTERRUPT_ENDED" => {
@@ -1784,10 +1803,6 @@ impl Case {
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
             return;
         }
-        if refused_code.is_some() && self.closed_without_a_z(reg).await.is_some() {
-            self.findings.insert("PERSON-5");
-            return;
-        }
         let r = &self.w.regs[reg];
         let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
@@ -1837,7 +1852,6 @@ impl Case {
         let mut rounds = 0;
         loop {
             self.one_sale_behind_a_codes_request(rounds).await;
-            self.every_button_refused(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
                 if self.person.misled.contains(&reg)

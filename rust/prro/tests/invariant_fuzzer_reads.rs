@@ -51,7 +51,17 @@ fn harness(
         Ok(())
     });
     eprintln!("TRACE {title}: {:.0} s", started.elapsed().as_secs_f64());
-    let red = reads::print_stats(title, cases, lane::fuzz_cases());
+    let mut red = reads::print_stats(title, cases, lane::fuzz_cases());
+    let behind = lane::reached(lane::ANSWER_BEHIND);
+    eprintln!("TRACE   reach {behind:>5}  {}", lane::ANSWER_BEHIND);
+    // The link lane's rule: a zero is a generator defect from 256 new cases on. (With the link up
+    // for the whole case there is no drain.)
+    if link_too && behind == 0 && cases >= 256 {
+        red.push(format!(
+            "REACH — not reached once in {cases} new cases (a generator defect): {}",
+            lane::ANSWER_BEHIND
+        ));
+    }
     if let Err(e) = result {
         panic!("{title}: {e}");
     }
