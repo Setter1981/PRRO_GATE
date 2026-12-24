@@ -814,13 +814,15 @@ the page «Шлюз» and `prro admin telemetry` say «Очікує підтве
 installation's id — name that id to the support service. This concerns the reports only; selling,
 fiscal documents and updates do not depend on it.
 
-- **Waiting.** Reports are made as usual and kept on this PC, under the usual limits of the queue (the
-  oldest fall off). Every 5 minutes the pulse goes out, and once per report interval the newest
-  report, so that the support service sees which registers these are; of that report it stores
-  only the gateway's version and platform, the registers' numbers and the businesses' tax
-  numbers and names, with the network address and the times it was asked. Once
-  admitted, the queue goes out by itself with the next report, oldest first; nothing is to be
-  done here.
+- **Waiting.** Reports are made as usual, kept on this PC under the usual limits of the queue (the
+  oldest fall off), and not sent. Two things go out: the pulse every 5 minutes and, once per report
+  interval, a small card, so that the support service sees which registers these are — the
+  installation's id, the gateway's version, build and platform, and per register its fiscal
+  number and the business's tax number and name; nothing of problems, documents or cashiers. The
+  page «Що надсилається» shows the card exactly as sent. (If the very first pulse got no answer,
+  the first report may go out before the gateway learns that it waits; the support service keeps
+  the same card of it and nothing else.) Once admitted, the queue goes out by itself within
+  5 minutes, oldest first; nothing is to be done here.
 - **Refused** («Служба підтримки відмовила цьому встановленню…»). The queue is emptied and
   nothing more is sent, a restart included. To try again: a key from the support service in
   `[telemetry] enrollment_key`, then a restart of the service. The same key as before the refusal

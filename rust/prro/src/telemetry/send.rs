@@ -65,8 +65,8 @@ pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
     post_as(target, body, gzip, ADMISSION_ORDINARY).await
 }
 
-/// Show a report for our card at the collector while we wait for admission: it never stores
-/// it, and answers whether we are admitted.
+/// Send our admission card (`body`: a `prro_telemetry_contract::AdmissionCard`, never a report)
+/// while we wait: the collector answers whether we are admitted.
 pub async fn post_card(target: &Target, body: Vec<u8>) -> Sent {
     post_as(target, body, true, ADMISSION_CARD).await
 }

@@ -123,6 +123,72 @@ pub async fn ordinals(pool: &SqlitePool) -> sqlx::Result<Vec<(String, String)>> 
     .await
 }
 
+/// What names a register to a person — the receipt header's business name and tax number, shop
+/// name and address — as they leave this PC (checked, one line each).
+#[derive(Debug, Clone, Default)]
+struct Names {
+    fiscal_number: String,
+    tax_number: Option<String>,
+    org_name: Option<String>,
+    point_name: Option<String>,
+    address: Option<String>,
+}
+
+/// [`Names`] by the stored fiscal number (`fiscal_number_config`, read only): the ONE source of
+/// the report ([`build`]) and of the admission card ([`card`]).
+async fn register_names(pool: &SqlitePool) -> sqlx::Result<BTreeMap<String, Names>> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT fiscal_number, tax_number, org_name, point_name, org_address \
+         FROM fiscal_number_config",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(f, tax, org, point, address)| {
+            let names = Names {
+                fiscal_number: num_token(&f).unwrap_or_default(),
+                tax_number: num_token(&tax),
+                org_name: org.as_deref().and_then(header_text),
+                point_name: point.as_deref().and_then(header_text),
+                address: address.as_deref().and_then(header_text),
+            };
+            (f, names)
+        })
+        .collect())
+}
+
+/// The card an installation that waits for admission sends INSTEAD of its reports: who it is
+/// and whose registers it has, nothing else.
+pub async fn card(pool: &SqlitePool, install_id: &str) -> sqlx::Result<c::AdmissionCard> {
+    let mut names = register_names(pool).await?;
+    let registers = ordinals(pool)
+        .await?
+        .into_iter()
+        .filter_map(|(f, _)| names.remove(&f))
+        .map(|n| c::AdmissionCardRegister {
+            fiscal_number: n.fiscal_number,
+            tax_number: n.tax_number,
+            org_name: n.org_name,
+        })
+        .collect();
+    Ok(c::AdmissionCard {
+        schema_version: c::SCHEMA_VERSION,
+        install_id: install_id.to_string(),
+        version: crate::problems::gateway_version(),
+        build: Some(super::BUILD.to_string()),
+        target: Some(super::TARGET.to_string()),
+        registers,
+    })
+}
+
 pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let h = i.handle;
     let level2 = i.level >= 2;
@@ -145,27 +211,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
 
     // Registers.
     let regs = ordinals(pool).await?;
-    // What names a register to a person — the receipt header's business name and tax number,
-    // shop name and address (`fiscal_number_config`, read only).
-    type Names = (String, Option<String>, Option<String>, Option<String>);
-    let names: BTreeMap<String, Names> = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT fiscal_number, tax_number, org_name, point_name, org_address \
-             FROM fiscal_number_config",
-    )
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|(f, t, o, p, a)| (f, (t, o, p, a)))
-    .collect();
+    let mut names = register_names(pool).await?;
     let ordinal_of: BTreeMap<String, u32> = regs
         .iter()
         .enumerate()
@@ -279,11 +325,10 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 .and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok())
                 .map(|t| t.with_timezone(&Utc))
         };
-        let (tax_number, org_name, point_name, address) =
-            names.get(fiscal_number).cloned().unwrap_or_default();
+        let named = names.remove(fiscal_number).unwrap_or_default();
         registers.push(c::Register {
             ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
-            fiscal_number: num_token(fiscal_number).unwrap_or_default(),
+            fiscal_number: named.fiscal_number,
             mode: if mode == "test" { "test" } else { "production" }.to_string(),
             node_mode: tok(&node_mode),
             shift_state: tok(&shift_state),
@@ -305,10 +350,10 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             shift_opened_at: shift_opened_at.map(rfc3339),
             shift_open_s: shift_opened_at
                 .and_then(|t| u64::try_from((i.now - t).num_seconds()).ok()),
-            tax_number: num_token(&tax_number),
-            org_name: org_name.as_deref().and_then(header_text),
-            point_name: point_name.as_deref().and_then(header_text),
-            address: address.as_deref().and_then(header_text),
+            tax_number: named.tax_number,
+            org_name: named.org_name,
+            point_name: named.point_name,
+            address: named.address,
             detached_shifts: (detached > 0).then(|| u64::try_from(detached).unwrap_or(u64::MAX)),
         });
     }

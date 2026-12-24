@@ -6,12 +6,14 @@
 //! under the write lock: database cap (evict raw / cases, else 503) → key + secret (401) →
 //! a new installation without a key: its card or the list, and an answer about admission alone
 //! ([`crate::admission`]: 202 waiting, 200 admitted, 403 refused, 429) — the request ends here,
-//! nothing of its body is stored → a report shown for the card only by an admitted one: 200
-//! admitted, not stored → a repeat (200, nothing written — a report numbered not above the last accepted one whose
-//! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
+//! nothing of its body is stored → the card of an admitted one: 200 admitted → a repeat (200,
+//! nothing written — a report numbered not above the last accepted one whose period ends later
+//! is no repeat: the gateway's database was restored, [`store::arrival`]) →
 //! the installation's daily quota (429) → one transaction. The answer to an admitted gateway is
-//! only ever the configured [`Advice`]. A refused report is logged with its reason, its number and
-//! the install id's first 8 characters.
+//! only ever the configured [`Advice`]. The header [`crate::admission::Understands::Card`] on
+//! the reports' path says that the body is an [`AdmissionCard`]: read as nothing else, and a
+//! field it does not know (all of a report's own) is 400. A refused report is logged with its
+//! reason, its number and the install id's first 8 characters.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -22,7 +24,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use prro_telemetry_contract::{
-    Admission, AdmissionAnswer, Advice, Pulse, Report, ENROLLMENT_HEADER, SCHEMA_VERSION,
+    Admission, AdmissionAnswer, AdmissionCard, AdmissionCardRegister, Advice, Pulse, Report,
+    ENROLLMENT_HEADER, SCHEMA_VERSION,
 };
 use serde::de::DeserializeOwned;
 
@@ -159,6 +162,8 @@ pub fn advice(st: &AppState) -> Advice {
 enum Kind {
     Pulse,
     Report,
+    /// On the reports' path, by its header.
+    Card,
 }
 
 pub async fn pulse(
@@ -181,7 +186,11 @@ pub async fn report(
     body: Body,
 ) -> Response {
     let mut known = Known::default();
-    match handle(&st, peer, &headers, body, Kind::Report, &mut known).await {
+    let kind = match Understands::of(&headers) {
+        Understands::Card => Kind::Card,
+        Understands::No | Understands::Yes => Kind::Report,
+    };
+    match handle(&st, peer, &headers, body, kind, &mut known).await {
         Ok(taken) => answer(&st, taken),
         Err(r) => {
             log_refused_report(&r, &known);
@@ -198,8 +207,8 @@ async fn read_capped(body: Body, cap: usize, timeout: Duration) -> Result<Vec<u8
     }
 }
 
-fn parse<T: DeserializeOwned>(json: &[u8]) -> Result<T, Refuse> {
-    serde_json::from_slice(json).map_err(|_| Refuse::BadRequest("bad json"))
+fn parse<T: DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(json)
 }
 
 fn schema_ok(v: u32) -> bool {
@@ -224,7 +233,7 @@ async fn handle(
     }
     let (wire_cap, inflated_cap) = match kind {
         Kind::Pulse => (l.max_pulse_bytes, l.max_pulse_bytes),
-        Kind::Report => (l.max_report_wire_bytes, l.max_report_inflated_bytes),
+        Kind::Report | Kind::Card => (l.max_report_wire_bytes, l.max_report_inflated_bytes),
     };
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -248,23 +257,26 @@ async fn handle(
     } else {
         wire.clone()
     };
-    let parsed = match kind {
-        Kind::Pulse => Parsed::Pulse(parse(&json)?),
-        Kind::Report => match serde_json::from_slice::<Report>(&json) {
-            Ok(r) => Parsed::Report(Box::new(r)),
-            Err(e) => {
-                envelope_of(&json, known);
-                known.detail = Some(e.to_string().chars().take(300).collect());
-                return Err(Refuse::BadRequest("bad json"));
-            }
-        },
+    let (read, why) = match kind {
+        Kind::Pulse => (parse(&json).map(Parsed::Pulse), "bad json"),
+        Kind::Report => (
+            parse(&json).map(|r| Parsed::Report(Box::new(r))),
+            "bad json",
+        ),
+        Kind::Card => (parse(&json).map(Parsed::Card), "not an admission card"),
     };
+    let parsed = read.map_err(|e| {
+        envelope_of(&json, known);
+        known.detail = Some(e.to_string().chars().take(300).collect());
+        Refuse::BadRequest(why)
+    })?;
     let (install_id, schema) = match &parsed {
         Parsed::Pulse(p) => (p.install_id.clone(), p.schema_version),
         Parsed::Report(r) => (r.install_id.clone(), r.schema_version),
+        Parsed::Card(c) => (c.install_id.clone(), c.schema_version),
     };
+    known.install = Some(crate::names::short_id(&install_id));
     if let Parsed::Report(r) = &parsed {
-        known.install = Some(crate::names::short_id(&r.install_id));
         known.seq = Some(r.seq);
     }
     if !schema_ok(schema) {
@@ -290,9 +302,8 @@ async fn handle(
         .await
         .map_err(internal)?
         .ok_or(Refuse::Unauthorized)?;
-    let understands = Understands::of(headers);
     if let Identity::Stranger { secret_sha256 } = &identity {
-        if understands == Understands::No {
+        if Understands::of(headers) == Understands::No {
             // An older gateway would take a 202 for a delivery.
             return Err(Refuse::Unauthorized);
         }
@@ -317,8 +328,8 @@ async fn handle(
         tx.commit().await.map_err(internal)?;
         return Ok(Taken::Admission(admission));
     }
-    if kind == Kind::Report && understands == Understands::CardOnly {
-        // Shown to learn whether it is admitted: it is. Its queue brings this report again.
+    if kind == Kind::Card {
+        // Sent to learn whether it is admitted: it is.
         store::ensure_installation(&mut tx, st, &install_id, &identity, now)
             .await
             .map_err(internal)?;
@@ -370,6 +381,7 @@ async fn handle(
                 .await
                 .map_err(internal)?
         }
+        Parsed::Card(_) => {} // answered above
     }
     tx.commit().await.map_err(internal)?;
     Ok(Taken::Ordinary)
@@ -378,6 +390,7 @@ async fn handle(
 enum Parsed {
     Pulse(Pulse),
     Report(Box<Report>),
+    Card(AdmissionCard),
 }
 
 impl Parsed {
@@ -392,7 +405,12 @@ impl Parsed {
             Parsed::Report(r) => Seen {
                 version: &r.gateway.version,
                 platform: r.gateway.target.as_deref(),
-                registers: Some(&r.registers),
+                registers: Some(r.registers.iter().map(AdmissionCardRegister::from).collect()),
+            },
+            Parsed::Card(c) => Seen {
+                version: &c.version,
+                platform: c.target.as_deref(),
+                registers: Some(c.registers.clone()),
             },
         }
     }

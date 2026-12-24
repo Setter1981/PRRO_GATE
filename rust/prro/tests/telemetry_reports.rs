@@ -474,6 +474,70 @@ async fn level_2_adds_the_problem_document_but_never_a_key_or_a_secret() {
     assert_never(&text, &secret);
 }
 
+/// While the installation waits for admission its problem document stays here: what leaves is
+/// the card, at level 2 too.
+#[tokio::test]
+async fn waiting_for_admission_a_level_2_gateway_sends_its_card_and_nothing_of_a_problem() {
+    let s = stub().await;
+    let g = gateway(&s.url, "").await;
+    seed(&g).await;
+    set(&g, 2).await;
+    prro::telemetry::admission::keep(
+        &g.main,
+        prro::telemetry::admission::Standing::Waiting,
+        None,
+    )
+    .await
+    .unwrap();
+    // No answer that could end the waiting.
+    s.status.store(503, Ordering::SeqCst);
+    let mut r = runner(&g);
+    r.tick_at(g.started).await.unwrap();
+
+    let sent = s.take("/v1/reports");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].headers["x-prro-admission"], "card");
+    let (card, v) = report_json(&sent[0]);
+    let queued = queue::list(&g.handle.queue_dir);
+    let report = std::fs::read_to_string(&queued[0].path).unwrap();
+    let sum = SUM_KOP.to_string();
+    for of_the_case in [
+        GOODS,
+        CASHIER_NAME,
+        CASHIER_TIN,
+        sum.as_str(),
+        "<CHECK>",
+        "STAGE_SEND_REJECTED",
+        "REJECTED",
+        "problems",
+        "cases",
+    ] {
+        assert!(report.contains(of_the_case), "{of_the_case}: is queued");
+        assert!(!card.contains(of_the_case), "{of_the_case}: {card}");
+    }
+    let (id, secret) = prro::telemetry::install_identity(&g.main).await.unwrap();
+    assert_never(&card, &secret);
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "schema_version": 1,
+            "install_id": id,
+            "version": prro::problems::gateway_version(),
+            "build": prro::telemetry::BUILD,
+            "target": prro::telemetry::TARGET,
+            "registers": [
+                {"fiscal_number": FN, "tax_number": "12345678", "org_name": "ТОВ Ромашка"}
+            ],
+        })
+    );
+
+    // Known to the collector: the untouched report goes.
+    s.status.store(200, Ordering::SeqCst);
+    let did = r.tick_at(g.started + Duration::minutes(5)).await.unwrap();
+    assert_eq!(did.delivered, 1);
+    assert_eq!(report_json(&s.take("/v1/reports")[1]).0, report);
+}
+
 #[tokio::test]
 async fn level_2_needs_level_1_and_an_address_and_the_switch_keeps_the_guards() {
     let g = gateway("http://127.0.0.1:9", "").await;

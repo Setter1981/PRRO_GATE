@@ -1,5 +1,5 @@
 //! Admission by the collector, the gateway's side: an installation without an enrollment key
-//! waits (its reports stay queued, it shows the newest once per interval), is admitted (the
+//! waits (its reports stay queued, it sends its card once per interval), is admitted (the
 //! queue goes in order), or is refused (it stops and empties the queue).
 //!
 //! The collector is a local stub that answers the bodies both sides agree on
@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use prro::db::models::enums::FiscalMode;
+use prro::db::repositories::fiscal_number_config as fn_repo;
 use prro::telemetry::admission::{self, Standing};
 use prro::telemetry::runner::Runner;
 use prro::telemetry::send::Sent;
@@ -33,7 +35,8 @@ enum Got {
     Pulse,
     /// The report's number.
     Queue(u64),
-    Card(u64),
+    /// Its body is in [`Stub::cards`].
+    Card,
 }
 
 struct Answers {
@@ -47,6 +50,8 @@ struct Answers {
 struct Stub {
     url: String,
     got: Arc<Mutex<Vec<Got>>>,
+    /// Every card's JSON, exactly as sent.
+    cards: Arc<Mutex<Vec<String>>>,
     answers: Arc<Mutex<Answers>>,
 }
 
@@ -73,6 +78,14 @@ fn seq_of(body: &[u8]) -> u64 {
     digits.parse().unwrap()
 }
 
+/// The JSON of a card send: one stored gzip block, and a card in it — nothing more.
+fn card_json(body: &[u8]) -> String {
+    let len = usize::from(u16::from_le_bytes([body[11], body[12]]));
+    let text = String::from_utf8(body[15..15 + len].to_vec()).unwrap();
+    serde_json::from_str::<c::AdmissionCard>(&text).expect("an admission card");
+    text
+}
+
 async fn stub(
     pulse: (u16, &'static str),
     card: (u16, &'static str),
@@ -85,7 +98,8 @@ async fn stub(
         queue,
         first: vec![],
     }));
-    let (g, a) = (got.clone(), answers.clone());
+    let cards = Arc::new(Mutex::new(Vec::new()));
+    let (g, a, all_cards) = (got.clone(), answers.clone(), cards.clone());
     let app = axum::Router::new().fallback(
         move |uri: Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
             let says = headers
@@ -95,10 +109,12 @@ async fn stub(
             let (what, (status, text)) = if uri.path() == c::PULSE_PATH {
                 assert_eq!(says.as_deref(), Some("1"));
                 (Got::Pulse, a.pulse)
+            } else if says.as_deref() == Some("card") {
+                all_cards.lock().unwrap().push(card_json(&body));
+                (Got::Card, a.card)
             } else {
                 let seq = seq_of(&body);
                 match says.as_deref() {
-                    Some("card") => (Got::Card(seq), a.card),
                     Some("1") if a.first.is_empty() => (Got::Queue(seq), a.queue),
                     Some("1") => (Got::Queue(seq), a.first.remove(0)),
                     other => panic!("the admission header: {other:?}"),
@@ -111,7 +127,12 @@ async fn stub(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Stub { url, got, answers }
+    Stub {
+        url,
+        got,
+        cards,
+        answers,
+    }
 }
 
 struct Gw {
@@ -170,14 +191,14 @@ async fn tick(r: &mut Runner, secs: i64) -> prro::telemetry::runner::Did {
 }
 
 #[tokio::test]
-async fn waiting_it_keeps_making_reports_and_shows_the_newest_once_per_interval() {
+async fn waiting_it_keeps_making_reports_and_sends_its_card_once_per_interval() {
     let s = stub(WAITING, WAITING, ORDINARY).await;
     let g = Gw::new(&s.url, "").await;
     let mut r = g.runner(&s.url, "");
     let did = tick(&mut r, 0).await;
     assert_eq!(did.pulse, Some(Sent::Admission(c::Admission::Waiting)));
     assert!(did.queued && did.delivered == 0 && !did.send_failed);
-    assert_eq!(s.reports(), [Got::Card(1)]);
+    assert_eq!(s.reports(), [Got::Card]);
     assert_eq!(g.standing().await, Standing::Waiting);
 
     // Not again inside the interval, a report made soon after a problem included.
@@ -185,22 +206,75 @@ async fn waiting_it_keeps_making_reports_and_shows_the_newest_once_per_interval(
     assert!(tick(&mut r, 120).await.queued);
     tick(&mut r, 300).await;
     assert_eq!(s.reports(), []);
-    // The usual cadence goes on: the newest is shown, all wait.
+    // The usual cadence goes on: a card goes, all reports wait.
     assert!(tick(&mut r, 1020).await.queued);
-    assert_eq!(s.reports(), [Got::Card(3)]);
+    assert_eq!(s.reports(), [Got::Card]);
     assert!(tick(&mut r, 1920).await.queued);
-    assert_eq!(s.reports(), [Got::Card(4)]);
+    assert_eq!(s.reports(), [Got::Card]);
     assert_eq!(g.queued(), [1, 2, 3, 4], "nothing left the queue");
     // What left is on the page, exactly.
-    let shown: c::Report =
-        serde_json::from_slice(&queue::last_sent(&g.handle.queue_dir).unwrap()).unwrap();
-    assert_eq!(shown.seq, 4);
+    assert_eq!(
+        queue::last_sent(&g.handle.queue_dir).unwrap(),
+        s.cards.lock().unwrap()[2].as_bytes()
+    );
 
     // A restart does not forget it.
     let mut r = g.runner(&s.url, "");
     s.set(|a| a.pulse = (503, ""));
     tick(&mut r, 2000).await;
-    assert_eq!(s.reports(), [Got::Card(5)]);
+    assert_eq!(s.reports(), [Got::Card]);
+}
+
+/// The card this gateway sends is the golden one (which the collector's tests read), with this
+/// gateway's id, version, build and platform.
+#[tokio::test]
+async fn the_card_is_the_golden_one_with_this_gateways_registers() {
+    let s = stub(WAITING, WAITING, ORDINARY).await;
+    let g = Gw::new(&s.url, "").await;
+    for (fiscal_number, tax_number, org_name) in [
+        ("4000000001", "12345678", Some(" ТОВ\n«Кава» ")),
+        // Not a number, no name: neither leaves.
+        ("4000000002", "—", None),
+    ] {
+        fn_repo::insert(
+            &g.main,
+            &fn_repo::NewFnConfig {
+                fiscal_number: fiscal_number.into(),
+                tax_number: tax_number.into(),
+                vat_payer_inn: None,
+                fiscal_mode: FiscalMode::Prod,
+                org_name: org_name.map(Into::into),
+                point_name: Some("Кіоск".into()),
+                org_address: Some("вул. Тиха, 1".into()),
+                tsp_enabled: false,
+                offline_enabled: true,
+                national_check_enabled: false,
+                min_offline_codes: 0,
+                max_offline_codes: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tick(&mut g.runner(&s.url, ""), 0).await;
+
+    let mut want: c::AdmissionCard = serde_json::from_str(c::golden::CARD).unwrap();
+    want.install_id = prro::telemetry::install_identity(&g.main).await.unwrap().0;
+    want.version = prro::problems::gateway_version();
+    want.build = Some(prro::telemetry::BUILD.into());
+    want.target = Some(prro::telemetry::TARGET.into());
+    let sent = s.cards.lock().unwrap()[0].clone();
+    assert_eq!(sent, serde_json::to_string(&want).unwrap());
+
+    // The report carries the same values (one source).
+    let item = &queue::list(&g.handle.queue_dir)[0];
+    let report: c::Report = serde_json::from_slice(&std::fs::read(&item.path).unwrap()).unwrap();
+    let of_report: Vec<c::AdmissionCardRegister> =
+        report.registers.iter().map(Into::into).collect();
+    assert_eq!(of_report, want.registers);
+    assert_eq!(report.gateway.version, want.version);
+    assert_eq!(report.gateway.build, want.build);
+    assert_eq!(report.gateway.target, want.target);
 }
 
 #[tokio::test]
@@ -222,31 +296,35 @@ async fn waiting_the_queue_keeps_its_bound_and_drops_the_oldest() {
     );
 }
 
-/// Admitted (by a person, or by the list on seeing the card): the whole queue at once, oldest
-/// first, the shown report included.
+/// Admitted — by the list on seeing the card, or by a person, which the next pulse's ordinary
+/// answer tells: the whole queue at once, oldest first.
 #[tokio::test]
 async fn admitted_it_sends_the_whole_queue_in_order() {
-    let s = stub(WAITING, WAITING, ORDINARY).await;
-    let g = Gw::new(&s.url, "").await;
-    let mut r = g.runner(&s.url, "");
-    tick(&mut r, 0).await;
-    tick(&mut r, 900).await;
-    s.reports();
-    s.set(|a| {
-        a.pulse = ORDINARY;
-        a.card = ADMITTED;
-    });
-    let did = tick(&mut r, 1800).await;
-    assert_eq!(did.delivered, 3);
-    assert_eq!(
-        s.reports(),
-        [Got::Card(3), Got::Queue(1), Got::Queue(2), Got::Queue(3)]
-    );
-    assert!(g.queued().is_empty());
-    assert_eq!(g.standing().await, Standing::Admitted);
-    // From now on as any gateway.
-    assert_eq!(tick(&mut r, 2700).await.delivered, 1);
-    assert_eq!(s.reports(), [Got::Queue(4)]);
+    let queue = [Got::Queue(1), Got::Queue(2), Got::Queue(3)];
+    for (pulse, card, first) in [
+        (WAITING, ADMITTED, vec![Got::Card]),
+        (ORDINARY, WAITING, vec![]),
+    ] {
+        let s = stub(WAITING, WAITING, ORDINARY).await;
+        let g = Gw::new(&s.url, "").await;
+        let mut r = g.runner(&s.url, "");
+        tick(&mut r, 0).await;
+        tick(&mut r, 900).await;
+        s.reports();
+        s.set(|a| {
+            a.pulse = pulse;
+            a.card = card;
+        });
+        let did = tick(&mut r, 1800).await;
+        assert_eq!(did.delivered, 3);
+        assert_eq!(s.reports(), [first, queue.to_vec()].concat());
+        assert!(g.queued().is_empty());
+        assert_eq!(g.standing().await, Standing::Admitted);
+        // From now on as any gateway.
+        s.set(|a| a.pulse = ORDINARY);
+        assert_eq!(tick(&mut r, 2700).await.delivered, 1);
+        assert_eq!(s.reports(), [Got::Queue(4)]);
+    }
 }
 
 /// The answer `admitted` was lost: nothing is lost with it, the next card send gets it again.
@@ -259,9 +337,9 @@ async fn a_lost_admitted_answer_is_asked_for_again_and_no_report_is_lost() {
     assert_eq!(g.queued(), [1]);
     s.set(|a| a.card = ADMITTED);
     tick(&mut r, 30).await;
-    assert_eq!(s.reports(), [Got::Card(1)], "the backoff holds");
+    assert_eq!(s.reports(), [Got::Card], "the backoff holds");
     assert_eq!(tick(&mut r, 60).await.delivered, 1, "and then again");
-    assert_eq!(s.reports(), [Got::Card(1), Got::Queue(1)]);
+    assert_eq!(s.reports(), [Got::Card, Got::Queue(1)]);
 }
 
 /// The pulse got no answer, so the first thing the collector says is said to a queued report.
@@ -277,7 +355,7 @@ async fn an_answer_about_admission_to_a_queued_report_is_no_delivery() {
     assert_eq!(g.queued(), [1]);
     assert_eq!(g.standing().await, Standing::Waiting);
     tick(&mut r, 300).await;
-    assert_eq!(s.reports(), [], "it was the card of this interval");
+    assert_eq!(s.reports(), [], "it has shown our registers: no card yet");
 
     // On the list: admitted by it, and the same report goes again.
     let s = stub((503, ""), WAITING, ORDINARY).await;
@@ -398,7 +476,7 @@ async fn a_card_the_collector_does_not_take_costs_no_report() {
         let did = tick(&mut r, secs).await;
         assert!(did.send_failed == tried && did.set_aside == 0, "{secs}");
     }
-    assert_eq!(s.reports(), vec![Got::Card(1); 4]);
+    assert_eq!(s.reports(), vec![Got::Card; 4]);
     assert_eq!(g.queued(), [1]);
 }
 
@@ -412,16 +490,27 @@ async fn an_old_collectors_answer_is_a_delivery_as_before() {
     assert_eq!(did.delivered, 1);
     assert_eq!(s.reports(), [Got::Queue(1)]);
 
-    // An older collector is back while we wait: it takes the card for a report; we go on.
-    let s = stub(OLD, OLD, OLD).await;
-    let g = Gw::new(&s.url, "").await;
-    admission::keep(&g.main, Standing::Waiting, None)
-        .await
-        .unwrap();
-    let mut r = g.runner(&s.url, "");
-    assert_eq!(tick(&mut r, 0).await.delivered, 1);
-    assert_eq!(s.reports(), [Got::Card(1), Got::Queue(1)]);
-    assert_eq!(g.standing().await, Standing::Admitted);
+    // An older collector is back while we wait, and knows us: its pulse answer says so. It
+    // knows no cards, and its answer to one is no delivery and no admission.
+    for pulse in [OLD, (503, "")] {
+        let s = stub(pulse, OLD, OLD).await;
+        let g = Gw::new(&s.url, "").await;
+        admission::keep(&g.main, Standing::Waiting, None)
+            .await
+            .unwrap();
+        let mut r = g.runner(&s.url, "");
+        let did = tick(&mut r, 0).await;
+        if pulse == OLD {
+            assert_eq!((did.delivered, did.send_failed), (1, false));
+            assert_eq!(s.reports(), [Got::Queue(1)]);
+            assert_eq!(g.standing().await, Standing::Admitted);
+        } else {
+            assert_eq!((did.delivered, did.send_failed), (0, true));
+            assert_eq!(s.reports(), [Got::Card]);
+            assert_eq!(g.queued(), [1]);
+            assert_eq!(g.standing().await, Standing::Waiting);
+        }
+    }
 }
 
 /// Admitted by the card and `waiting` to the queue in the same breath (a collector restored
@@ -432,32 +521,13 @@ async fn told_to_wait_right_after_being_admitted_it_waits_and_does_not_repeat() 
     let g = Gw::new(&s.url, "").await;
     let mut r = g.runner(&s.url, "");
     assert_eq!(tick(&mut r, 0).await.delivered, 0);
-    assert_eq!(s.reports(), [Got::Card(1), Got::Queue(1)]);
+    assert_eq!(s.reports(), [Got::Card, Got::Queue(1)]);
     assert_eq!(g.standing().await, Standing::Waiting);
     for secs in [5, 10, 300] {
         tick(&mut r, secs).await;
     }
     assert_eq!(s.reports(), []);
     assert_eq!(g.queued(), [1]);
-}
-
-/// Below level 2 a level-2 report is not shown either.
-#[tokio::test]
-async fn a_level_2_report_is_not_shown_for_the_card_below_level_2() {
-    let s = stub(WAITING, WAITING, ORDINARY).await;
-    let g = Gw::new(&s.url, "").await;
-    let mut r = g.runner(&s.url, "");
-    queue::push(
-        &g.handle.queue_dir,
-        999_999,
-        2,
-        br#"{"seq": 999999}"#,
-        200,
-        1 << 22,
-    )
-    .unwrap();
-    tick(&mut r, 0).await;
-    assert_eq!(s.reports(), [Got::Card(1)]);
 }
 
 #[tokio::test]

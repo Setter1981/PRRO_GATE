@@ -19,7 +19,7 @@ use std::net::IpAddr;
 
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
-use prro_telemetry_contract::{Register, ADMISSION_CARD, ADMISSION_HEADER};
+use prro_telemetry_contract::{AdmissionCardRegister, ADMISSION_CARD, ADMISSION_HEADER};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
@@ -40,15 +40,15 @@ pub enum Understands {
     /// No header: a gateway from before admission.
     No,
     Yes,
-    /// Yes, and this report is shown for the card only: never stored, whoever sent it.
-    CardOnly,
+    /// Yes, and the body is its card, not a report.
+    Card,
 }
 
 impl Understands {
     pub fn of(headers: &HeaderMap) -> Self {
         match headers.get(ADMISSION_HEADER) {
             None => Self::No,
-            Some(v) if v.as_bytes() == ADMISSION_CARD.as_bytes() => Self::CardOnly,
+            Some(v) if v.as_bytes() == ADMISSION_CARD.as_bytes() => Self::Card,
             Some(_) => Self::Yes,
         }
     }
@@ -73,7 +73,7 @@ pub struct Seen<'a> {
     pub version: &'a str,
     pub platform: Option<&'a str>,
     /// `None` — a pulse: it carries no registers.
-    pub registers: Option<&'a [Register]>,
+    pub registers: Option<Vec<AdmissionCardRegister>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +94,7 @@ fn cut(s: &str, max: usize) -> String {
     truncate(&clean, max).trim_end().to_string()
 }
 
-fn card_of(registers: &[Register]) -> (Vec<CardRegister>, Vec<CardBusiness>) {
+fn card_of(registers: &[AdmissionCardRegister]) -> (Vec<CardRegister>, Vec<CardBusiness>) {
     let mut regs = Vec::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for r in registers {
@@ -147,7 +147,7 @@ async fn reserved_id(conn: &mut SqliteConnection, which: &str) -> sqlx::Result<i
 /// one (not listed, its count ran out, its last day has passed).
 async fn take_from_list(
     conn: &mut SqliteConnection,
-    registers: &[Register],
+    registers: &[AdmissionCardRegister],
     today: &str,
 ) -> sqlx::Result<Option<String>> {
     for r in registers {
@@ -193,7 +193,7 @@ pub async fn stranger(
         touch(conn, install_id, now).await?;
         return Ok(Verdict::Refused);
     }
-    if let Some(registers) = seen.registers {
+    if let Some(registers) = &seen.registers {
         // Before any limit: a listed client takes no waiting place.
         if let Some(tax_number) = take_from_list(conn, registers, &st.local_day(now)).await? {
             let first_seen = drop_card(conn, install_id).await?;
@@ -243,7 +243,7 @@ pub async fn stranger(
         .bind(install_id)
         .execute(&mut *conn)
         .await?;
-    if let Some(registers) = seen.registers {
+    if let Some(registers) = &seen.registers {
         let (regs, businesses) = card_of(registers);
         sqlx::query(
             "UPDATE admission_cards SET registers_json = ?, businesses_json = ? \
@@ -362,7 +362,7 @@ async fn find(pool: &SqlitePool, prefix: &str) -> Done<String> {
 }
 
 /// Let a waiting installation in by hand; its full id. Its gateway learns it, and sends its
-/// queue, with its next report (within its report interval).
+/// queue, with its next pulse or card.
 pub async fn admit(pool: &SqlitePool, silence: &SilenceCfg, prefix: &str) -> Done<String> {
     let id = match find(pool, prefix).await? {
         Ok(id) => id,

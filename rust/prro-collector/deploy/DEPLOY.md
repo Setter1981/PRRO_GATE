@@ -305,12 +305,14 @@ A gateway that has no enrollment key and says it understands admission (from the
 this change on) is not turned away: the collector binds its secret on first use, keeps ONE small card
 of it and answers `waiting`. The card holds the install id, version and platform, the registers'
 fiscal numbers, the businesses' tax numbers and names, the address it came from, when it was seen first and
-last and how often it asked. Nothing else of what it sent is stored. An older gateway without a
-key gets 401 as before.
+last and how often it asked. Nothing else of what it sent is stored. A waiting gateway keeps its
+reports and sends only its pulse and, once per report interval, that card (`POST /v1/reports` with the
+header `X-Prro-Admission: card`); a card send with anything else in it is refused with 400. An older
+gateway without a key gets 401 as before.
 
 It is let in by one of three:
 
-- **The list of clients** — a waiting or brand-new installation whose report shows a register of a
+- **The list of clients** — a waiting or brand-new installation whose card (or report) shows a register of a
   listed business is admitted in that same request, and the entry's count goes down by one.
 
   ```sh
@@ -333,7 +335,7 @@ It is let in by one of three:
 
 The client's own words to the support service are the install id: the gateway's page «Шлюз» and
 `prro admin telemetry` show it with «Очікує підтвердження службою підтримки». An admitted gateway learns
-it with its next report (15 minutes by default) and then sends all it has queued, oldest first.
+it with its next pulse (5 minutes by default) and then sends all it has queued, oldest first.
 
 **The tax number is what the installation says of itself.** Nobody checks it: whoever knows a
 listed client's number may take its place in the list. So keep the counts exact, use `--until`,

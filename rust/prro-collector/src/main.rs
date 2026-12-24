@@ -217,7 +217,7 @@ async fn installation_cmd(cmd: InstallationCmd) -> anyhow::Result<()> {
         InstallationCmd::Admit { config, install_id } => {
             let (cfg, pool) = open(&config).await?;
             let id = or_say(admission::admit(&pool, &cfg.silence, &install_id).await?)?;
-            println!("admitted {id}\n(its gateway learns it with its next report)");
+            println!("admitted {id}\n(its gateway learns it with its next pulse)");
         }
         InstallationCmd::Refuse { config, install_id } => {
             let (_, pool) = open(&config).await?;
@@ -243,7 +243,7 @@ async fn client_cmd(cmd: ClientCmd) -> anyhow::Result<()> {
                 admission::client_add(&pool, &tax_number, &label, count, until.as_deref(), now)
                     .await?,
             )?;
-            println!("ok (a PC of theirs that waits already is admitted with its next report)");
+            println!("ok (a PC of theirs that waits already is admitted with its next card)");
         }
         ClientCmd::List { config } => {
             let (cfg, pool) = open(&config).await?;

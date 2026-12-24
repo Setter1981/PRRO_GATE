@@ -12,10 +12,10 @@
 //! `pulse_seconds`, sent once, never queued, never retried before the next one.
 //!
 //! An installation the collector has not admitted yet ([`admission`]) is told so: WAITING, it
-//! goes on making reports into the bounded queue and sends none of them as a delivery — once
-//! per report interval it only shows the newest ([`send::post_card`]), so that the collector
-//! learns its registers, and nothing leaves the queue because of it. The answer `admitted`
-//! starts the queue at once, oldest first, that report included. REFUSED, it empties the queue
+//! goes on making reports into the bounded queue and sends NONE of them — once per report
+//! interval it sends its card ([`build::card`]: who it is and whose registers it has), so that
+//! the collector learns its registers. The answer `admitted` to the card, or an ordinary answer
+//! to a pulse, starts the queue at once, oldest first. REFUSED, it empties the queue
 //! and makes and sends nothing more until a different enrollment key is configured.
 
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ pub struct Runner {
     /// The report at the head of the queue (its seq) and how many times the collector has
     /// refused it (see [`refuses_the_report`]).
     head_refused: Option<(u64, u32)>,
-    /// When the collector last looked at a report of ours for the card and answered `waiting`.
+    /// When the collector last saw our registers (our card, or a report) and answered `waiting`.
     last_card: Option<DateTime<Utc>>,
 }
 
@@ -191,8 +191,14 @@ impl Runner {
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
-                if let Sent::Delivered(Some(advice)) = &sent {
-                    self.keep_advice(advice).await;
+                if let Sent::Delivered(advice) = &sent {
+                    if let Some(advice) = advice {
+                        self.keep_advice(advice).await;
+                    }
+                    if standing == Standing::Waiting {
+                        // Only an installation the collector knows gets an ordinary answer.
+                        self.admitted(&mut standing).await?;
+                    }
                 }
                 if sent == Sent::Admission(c::Admission::Waiting) {
                     self.wait(&mut standing).await?;
@@ -270,10 +276,11 @@ impl Runner {
                 return Ok(did);
             };
             if standing == Standing::Waiting {
-                if !self.show_card(&target, level, every, now, &mut did).await? {
+                self.send_card(&target, &install_id, every, now, &mut standing, &mut did)
+                    .await?;
+                if standing != Standing::Admitted {
                     return Ok(did);
                 }
-                standing = Standing::Admitted;
             }
             for item in queue::list(&self.handle.queue_dir) {
                 // A level-2 report never leaves once consent is below 2.
@@ -287,12 +294,12 @@ impl Runner {
                 let mut sent = send::post(&target, body.clone(), true).await;
                 if sent == Sent::Admission(c::Admission::Admitted) {
                     // The collector let us in on seeing this very report, and did not store it.
-                    sent = send::post(&target, body, true).await;
+                    sent = send::post(&target, body.clone(), true).await;
                 }
                 match sent {
                     Sent::Admission(c::Admission::Waiting) => {
                         // Not a delivery: the report stays. It has shown our registers.
-                        let _ = queue::shown(&self.handle.queue_dir, &item);
+                        let _ = queue::sent_unqueued(&self.handle.queue_dir, &body);
                         self.last_card = Some(now);
                         self.wait(&mut standing).await?;
                         break;
@@ -401,60 +408,61 @@ impl Runner {
         Ok(())
     }
 
-    /// While waiting: show the newest report, once per report interval (`every`). `true` — we
-    /// are admitted: the queue may go. Nothing leaves the queue here, whatever the answer.
-    async fn show_card(
+    /// The collector knows us now: the queue may go.
+    async fn admitted(&mut self, standing: &mut Standing) -> sqlx::Result<()> {
+        admission::keep(&self.pool, Standing::Admitted, None).await?;
+        *standing = Standing::Admitted;
+        self.last_card = None;
+        self.backoff = BACKOFF_START;
+        self.next_send = None;
+        tracing::info!(target: "prro::telemetry", "the collector admitted this installation");
+        Ok(())
+    }
+
+    /// While waiting: send our card, once per report interval (`every`). No report is read
+    /// here: the queue stays as it is, whatever the answer (a refusal empties it).
+    async fn send_card(
         &mut self,
         target: &Target,
-        level: u8,
+        install_id: &str,
         every: chrono::Duration,
         now: DateTime<Utc>,
+        standing: &mut Standing,
         did: &mut Did,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         if self.last_card.is_some_and(|t| now - t < every) {
-            return Ok(false);
+            return Ok(());
         }
-        let dir = self.handle.queue_dir.clone();
-        let Some(newest) = queue::list(&dir).into_iter().rfind(|q| q.level <= level) else {
-            return Ok(false);
-        };
-        let Ok(body) = std::fs::read(&newest.path) else {
-            return Ok(false);
-        };
-        let sent = send::post_card(target, body).await;
+        let body = serde_json::to_vec(&build::card(&self.pool, install_id).await?)?;
+        let sent = send::post_card(target, body.clone()).await;
         if matches!(
             sent,
             Sent::Admission(c::Admission::Waiting | c::Admission::Admitted)
         ) {
-            let _ = queue::shown(&dir, &newest);
+            let _ = queue::sent_unqueued(&self.handle.queue_dir, &body);
         }
         match sent {
-            // `Delivered`: a collector that knows no cards (an older one is back) took it as a
-            // report; the ordinary road is right for it, and there it is a repeat.
-            Sent::Admission(c::Admission::Admitted) | Sent::Delivered(_) => {
-                admission::keep(&self.pool, Standing::Admitted, None).await?;
-                self.last_card = None;
-                self.backoff = BACKOFF_START;
-                self.next_send = None;
-                tracing::info!(target: "prro::telemetry", "the collector admitted this installation");
-                Ok(true)
-            }
+            Sent::Admission(c::Admission::Admitted) => self.admitted(standing).await?,
             Sent::Admission(c::Admission::Waiting) => {
                 self.last_card = Some(now);
                 self.backoff = BACKOFF_START;
                 self.next_send = None;
-                Ok(false)
             }
             Sent::Admission(c::Admission::Refused) => {
+                *standing = Standing::Refused;
                 self.refused().await?;
-                Ok(false)
             }
-            Sent::Admission(c::Admission::Unknown) | Sent::Refused(_) | Sent::Failed(_) => {
+            // `Delivered` — an answer that is not about admission is no answer to a card (an
+            // older collector gives 400): the pulse says whether it knows us.
+            Sent::Admission(c::Admission::Unknown)
+            | Sent::Delivered(_)
+            | Sent::Refused(_)
+            | Sent::Failed(_) => {
                 did.send_failed = true;
                 self.back_off(now);
-                Ok(false)
             }
         }
+        Ok(())
     }
 
     /// The best-effort last pulse of a graceful stop (`event: "stopping"`): one try, at most

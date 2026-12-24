@@ -58,12 +58,21 @@ async fn show(h: &H, r: &c::Report, says: Says) -> Resp {
     show_as(h, r, says, SECRET, None).await
 }
 
+/// The report itself, or — [`Says::Card`] — the card of the PC that made it.
 async fn show_as(h: &H, r: &c::Report, says: Says, secret: &str, key: Option<&str>) -> Resp {
+    let body = match says {
+        Says::Card => serde_json::to_vec(&card_of(r)),
+        Says::Nothing | Says::Ordinary => serde_json::to_vec(r),
+    };
+    show_body(h, body.unwrap(), says, secret, key).await
+}
+
+async fn show_body(h: &H, body: Vec<u8>, says: Says, secret: &str, key: Option<&str>) -> Resp {
     send(
         h,
         Req {
             path: c::REPORTS_PATH,
-            body: serde_json::to_vec(r).unwrap(),
+            body,
             secret,
             key,
             says,
@@ -71,6 +80,17 @@ async fn show_as(h: &H, r: &c::Report, says: Says, secret: &str, key: Option<&st
         },
     )
     .await
+}
+
+fn card_of(r: &c::Report) -> c::AdmissionCard {
+    c::AdmissionCard {
+        schema_version: c::SCHEMA_VERSION,
+        install_id: r.install_id.clone(),
+        version: r.gateway.version.clone(),
+        build: r.gateway.build.clone(),
+        target: r.gateway.target.clone(),
+        registers: r.registers.iter().map(Into::into).collect(),
+    }
 }
 
 async fn knock(h: &H, id: &str, more: &[(&str, &str)]) -> Resp {
@@ -233,6 +253,90 @@ async fn a_new_installation_without_a_key_waits_as_one_card_and_nothing_else_is_
     assert_eq!(tables_with_rows(&h, &[]).await, Vec::<String>::new());
 }
 
+/// The body the gateway's tests assert it sends.
+#[tokio::test]
+async fn the_golden_card_is_read_and_the_list_matches_by_its_tax_number() {
+    let h = harness(ADVICE).await;
+    let golden = || c::golden::CARD.as_bytes().to_vec();
+    waiting(&show_body(&h, golden(), Says::Card, SECRET, None).await);
+    let card = admission::cards(&h.st.pool, "waiting").await.unwrap()[0].clone();
+    assert_eq!(card.install_id, "c4d00000c4d00000c4d00000c4d00000");
+    assert_eq!(card.version.as_deref(), Some("0.3.0"));
+    assert_eq!(card.platform.as_deref(), Some("x86_64-pc-windows-msvc"));
+    let register = |f: &str, t: &str| admission::CardRegister {
+        fiscal_number: f.into(),
+        tax_number: t.into(),
+    };
+    assert_eq!(
+        card.registers,
+        [register("4000000001", TAX), register("4000000002", "")]
+    );
+    assert_eq!(card.businesses.len(), 1);
+    assert_eq!(card.businesses[0].name, "ТОВ «Кава»");
+
+    client(&h, OTHER_TAX, 1, None).await;
+    waiting(&show_body(&h, golden(), Says::Card, SECRET, None).await);
+    client(&h, TAX, 1, None).await;
+    admitted(&show_body(&h, golden(), Says::Card, SECRET, None).await);
+    assert_eq!(tables_with_rows(&h, &["installations"]).await, vec![""; 0]);
+}
+
+/// Whoever sends it — a stranger, a waiting one, an admitted one, one with a key.
+#[tokio::test]
+async fn a_card_send_that_carries_anything_of_a_report_is_400_and_leaves_no_trace() {
+    let h = harness(ADVICE).await;
+    client(&h, TAX, 5, None).await;
+    let mut r = report_of(ID, 3, TAX);
+    r.consent_level = 2;
+    r.cases = Some(vec![case("a1b2c3d4e5f60718")]);
+    let mut bodies = vec![serde_json::to_value(&r).unwrap()];
+    for (field, value) in [
+        ("seq", serde_json::json!(3)),
+        ("problems", serde_json::json!([])),
+        ("cases", serde_json::to_value(&r.cases).unwrap()),
+    ] {
+        let mut v = serde_json::to_value(card_of(&r)).unwrap();
+        v[field] = value;
+        bodies.push(v);
+    }
+    let mut v = serde_json::to_value(card_of(&r)).unwrap();
+    v["registers"][0]["address"] = "вул. Тиха, 1".into();
+    bodies.push(v);
+
+    let refused_all = |key: Option<String>| {
+        let (h, bodies) = (&h, &bodies);
+        async move {
+            for b in bodies {
+                let body = serde_json::to_vec(b).unwrap();
+                let r = show_body(h, body, Says::Card, SECRET, key.as_deref()).await;
+                assert_eq!(
+                    (r.status, r.body.as_str()),
+                    (StatusCode::BAD_REQUEST, "not an admission card"),
+                    "{b}"
+                );
+            }
+        }
+    };
+    refused_all(None).await;
+    refused_all(Some(h.key.clone())).await;
+    assert_eq!((cards(&h).await, installs(&h).await), (0, 0));
+    waiting(&knock(&h, ID, &[]).await);
+    let before = admission::cards(&h.st.pool, "waiting").await.unwrap();
+    refused_all(None).await;
+    assert_eq!(
+        admission::cards(&h.st.pool, "waiting").await.unwrap(),
+        before
+    );
+    // The twin: the card alone is let in; and then again the same.
+    admitted(&show(&h, &r, Says::Card).await);
+    refused_all(None).await;
+    assert_eq!(tables_with_rows(&h, &["installations"]).await, vec![""; 0]);
+    // And a card is no report.
+    let body = serde_json::to_vec(&card_of(&r)).unwrap();
+    let resp = show_body(&h, body, Says::Ordinary, SECRET, None).await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+}
+
 /// An older gateway would take a 202 for a delivery: without the header it gets what it always
 /// got, and no card is made.
 #[tokio::test]
@@ -326,8 +430,8 @@ async fn an_entry_of_the_list_admits_through_its_last_day_and_not_after() {
     assert_eq!(admission::clients(&h.st.pool).await.unwrap()[0].left, 4);
 }
 
-/// Admitted by hand while its queue holds reports 3-5: the card send of the newest learns it
-/// and is not stored, then the queue goes in order and none of it is late.
+/// Admitted by hand while its queue holds reports 3-5: the card send learns it and leaves
+/// nothing, then the queue goes in order and none of it is late.
 #[tokio::test]
 async fn admitted_by_hand_its_queue_is_stored_in_order_and_nothing_is_late() {
     let h = harness(ADVICE).await;
@@ -572,8 +676,13 @@ async fn an_oversized_card_is_cut_and_one_with_too_many_registers_is_refused() {
     r.registers.push(register(33, "4000000033", "ONLINE"));
     for who in [ID.to_string(), id(1)] {
         r.install_id = who;
-        let resp = show(&h, &r, Says::Ordinary).await;
-        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        for says in [Says::Ordinary, Says::Card] {
+            let resp = show(&h, &r, says).await;
+            assert_eq!(
+                (resp.status, resp.body.as_str()),
+                (StatusCode::BAD_REQUEST, "too many registers")
+            );
+        }
     }
     assert_eq!(cards(&h).await, 1);
     // A listed client with as many is let in: no card is needed.

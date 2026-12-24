@@ -18,8 +18,9 @@
 //!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
 //! * The exception: an answer whose body is an [`AdmissionAnswer`] — a new installation without
 //!   an enrollment key. Whatever its status, it is NOT a delivery and nothing of the request was
-//!   stored: 202 `waiting` — the gateway goes on making reports into its bounded queue and, once
-//!   per report interval, shows its newest one ([`ADMISSION_CARD`]); 200 `admitted` — it sends
+//!   stored: 202 `waiting` — the gateway goes on making reports into its bounded queue, sends
+//!   none of them and, once per report interval, posts its [`AdmissionCard`] to the same address
+//!   ([`ADMISSION_CARD`]); 200 `admitted` — it sends
 //!   its queue; 403 `refused` — it stops and empties the queue. Only a gateway that sends
 //!   [`ADMISSION_HEADER`] gets such an answer.
 //!
@@ -129,10 +130,52 @@ pub const ENROLLMENT_HEADER: &str = "X-Prro-Enrollment";
 pub const ADMISSION_HEADER: &str = "X-Prro-Admission";
 /// [`ADMISSION_HEADER`] on a pulse and on a report sent from the queue.
 pub const ADMISSION_ORDINARY: &str = "1";
-/// [`ADMISSION_HEADER`] on a CARD send: a report a waiting gateway shows so that the collector
-/// learns its registers. Nothing of it is ever stored, the gateway keeps it queued, and the
+/// [`ADMISSION_HEADER`] on a CARD send: the body is an [`AdmissionCard`], never a report. The
 /// answer is always an [`AdmissionAnswer`] — so a lost `admitted` is asked for again.
 pub const ADMISSION_CARD: &str = "card";
+
+/// What a gateway that waits for admission sends instead of its reports: who it is and whose
+/// registers it has. Nothing of problems, documents, cashiers. A field that is not here is an
+/// error: the collector refuses (400) a card that carries anything else, so a field added here
+/// reaches it only after the collector knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCard {
+    pub schema_version: u32,
+    /// [`Report::install_id`].
+    pub install_id: String,
+    /// [`Gateway::version`].
+    pub version: String,
+    /// [`Pulse::build`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// [`Pulse::target`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub registers: Vec<AdmissionCardRegister>,
+}
+
+/// A register on an [`AdmissionCard`]: the same values as the [`Register`] fields of these names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCardRegister {
+    pub fiscal_number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+}
+
+/// What a report shows of a register that a card would show.
+impl From<&Register> for AdmissionCardRegister {
+    fn from(r: &Register) -> Self {
+        Self {
+            fiscal_number: r.fiscal_number.clone(),
+            tax_number: r.tax_number.clone(),
+            org_name: r.org_name.clone(),
+        }
+    }
+}
 
 /// Where a new installation stands with the collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,9 +201,11 @@ pub struct AdmissionAnswer {
     pub admission: Admission,
 }
 
-/// The answer bodies both sides must agree on: the collector's tests assert that it PRODUCES
-/// them, the gateway's that it UNDERSTANDS them.
+/// The bodies both sides must agree on. The answers: the collector's tests assert that it
+/// PRODUCES them, the gateway's that it UNDERSTANDS them; the card — the other way round.
 pub mod golden {
+    /// An [`super::AdmissionCard`]: two registers, the second with a fiscal number only.
+    pub const CARD: &str = r#"{"schema_version":1,"install_id":"c4d00000c4d00000c4d00000c4d00000","version":"0.3.0","build":"0.3.0+0123abcd","target":"x86_64-pc-windows-msvc","registers":[{"fiscal_number":"4000000001","tax_number":"12345678","org_name":"ТОВ «Кава»"},{"fiscal_number":"4000000002"}]}"#;
     /// Status 202.
     pub const WAITING: &str = r#"{"admission":"waiting"}"#;
     /// Status 200.
@@ -637,6 +682,24 @@ pub struct HeartbeatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_the_golden_one_and_takes_no_other_field() {
+        let card: AdmissionCard = serde_json::from_str(golden::CARD).unwrap();
+        assert_eq!(card.registers.len(), 2);
+        assert_eq!(serde_json::to_string(&card).unwrap(), golden::CARD);
+        for (at, more) in [
+            ("{\"schema_version\"", "{\"problems\":[],\"schema_version\""),
+            ("{\"fiscal_number\"", "{\"address\":\"x\",\"fiscal_number\""),
+        ] {
+            let body = golden::CARD.replacen(at, more, 1);
+            assert_ne!(body, golden::CARD);
+            assert!(
+                serde_json::from_str::<AdmissionCard>(&body).is_err(),
+                "{body}"
+            );
+        }
+    }
 
     /// The three admission answers are exactly the golden bodies, both ways; an ordinary answer
     /// (an old collector's included) carries no admission; a value of a newer collector reads.
