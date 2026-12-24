@@ -35,6 +35,8 @@ const LARGEST_KOP: i64 = 50;
 /// `[SMI, SMO, SMIM, SMIP, SMOM, SMOP]`.
 pub type Sums = [i64; 6];
 const SUM_NAMES: [&str; 6] = ["SMI", "SMO", "SMIM", "SMIP", "SMOM", "SMOP"];
+/// The sums per payment form (its class, its name).
+type Forms = BTreeMap<(String, String), Sums>;
 
 /// What the register's documents showed at the steps before this one.
 #[derive(Debug, Default)]
@@ -257,7 +259,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn to_pay(&self) -> i64 {
+    fn to_pay(self) -> i64 {
         self.goods + self.rounding
     }
 
@@ -347,10 +349,8 @@ async fn signed_rows(pool: &SqlitePool, fiscal_number: &str, z: bool) -> Vec<Row
 }
 
 /// The sums of `receipts` per payment form; a form that moved nothing makes no row.
-fn sums<'a>(
-    receipts: impl Iterator<Item = (&'a str, &'a Receipt)>,
-) -> BTreeMap<(String, String), Sums> {
-    let mut out: BTreeMap<(String, String), Sums> = BTreeMap::new();
+fn sums<'a>(receipts: impl Iterator<Item = (&'a str, &'a Receipt)>) -> Forms {
+    let mut out = Forms::new();
     for (doc_type, r) in receipts {
         // The return's columns stand after the sale's: SMO after SMI, SMOM / SMOP after
         // SMIM / SMIP.
@@ -368,8 +368,8 @@ fn sums<'a>(
 }
 
 /// The `<M>` rows of a signed Z: `(per form its six sums, the rows as signed)`.
-fn z_rows(xml: &[u8]) -> Result<(BTreeMap<(String, String), Sums>, Vec<String>), String> {
-    let mut forms = BTreeMap::new();
+fn z_rows(xml: &[u8]) -> Result<(Forms, Vec<String>), String> {
+    let mut forms = Forms::new();
     let mut rows = Vec::new();
     for tag in tags(xml).iter().filter(|t| t.name == "M") {
         let mut s: Sums = [0; 6];
@@ -468,7 +468,7 @@ pub async fn check_x(
     pool: &SqlitePool,
     fiscal_number: &str,
     turnover: &serde_json::Value,
-) ->Result<Sums, String> {
+) -> Result<Sums, String> {
     let shift: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
             .bind(fiscal_number)
