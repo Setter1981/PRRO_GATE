@@ -68,8 +68,9 @@ called "test register A / B / C".
 | E56 | A sale formed as an offline document (offline number and code) with no session open; then an online Z | The sale: `-5 offline id in online mode`; the Z, built on the shift open, accepted | not checked | An offline document passes only inside a session; the refused sale is not held by the server |
 
 Planned (records are added as they complete): E20 (revoked key), E22 (return of
-an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a shift older than 24
-hours), E25 (an offline session older than 36 hours).
+an offline receipt), E24 (a shift older than 24 hours), E25 (an offline session older than 36
+hours). E23 (the protocol's duplicate cancellation, `delLastChk`) is answered by E41, E43, E44 and
+E46.
 
 ## What the server checks and what it does not (test server, 2026-12-12/13)
 
@@ -289,16 +290,16 @@ gateway's side.
 ### E31–E38 — cash rounding (2026-12-13)
 Test register A, key 1, past the gateway: each experiment is one shift (open → the documents →
 Z), the documents built by hand, the goods with no tax group. The fields of a cash payment: `SM`
-the rounded total, `SMB` the total before rounding, `SMM` rounded down by, `SMP` rounded up by;
-in the Z: `SMI` cash in, `SMIM` / `SMIP` the sales' rounding down / up, `SMOM` the returns'
-rounding down. Every document of the eight experiments was accepted.
+the payment's sum: the rounded total, or the cash handed over when there is change (`RM`); `SMB`
+the total before rounding; `SMM` rounded down by; `SMP` rounded up by. In the Z: `SMI` cash
+in, `SMIM` / `SMIP` the sales' rounding down / up, `SMOM` the returns' rounding down. Every document of the eight experiments was accepted.
 - E31, correct rounding: a sale of 50.51 as `SM=5050 SMB=5051 SMM=1`; a sale of 50.57 as
   `SM=5060 SMB=5057 SMP=3`; Z with `SMI=10110 SMIM=1 SMIP=3`.
 - E32, wrong arithmetic on purpose: `SM=5050 SMB=5051 SMM=5`; `SM=5040 SMB=5051 SMM=1`; Z with
   `SMI=10090 SMIM=6`. The server does not check the rounding arithmetic.
 - E33, rounding together with a card: a total of 50.51 as card 30.00 + cash
   `SM=2050 SMB=2051 SMM=1`. The server does not forbid rounding with a non-cash part.
-- E34, the format's own example with change: 565.55, received 600.00,
+- E34, the format's own example with change: 565.55, received 600.00 (`SM=60000`),
   `SMB=56555 SMP=5 RM=3440`; Z with `SMI=56560 SMIP=5`.
 - E35: a rounded sale, then a Z WITHOUT rounding totals. They are not required in a Z.
 - E36: a rounded sale, then a Z with a NEGATIVE `SMIM=-1`. The sign is not checked.
@@ -382,7 +383,8 @@ tops it up to `SIZE`. Not verified: the production server.
 
 ### E48 — an offline Z, then an offline shift open, in one session (2026-12-16)
 Test register B, key 1. Online shift open 1 and an online sale. A codes request (size 6) inside the
-open shift: 100 codes returned (the whole unused stock), and the request became the tip. Offline
+open shift: returned 100 codes — the register's whole unused stock at that time — and the request
+became the tip. Offline
 BEGIN built on the request; an offline sale of shift 1; the OFFLINE Z of shift 1; the OFFLINE shift
 open 2 right after it; an offline sale of shift 2; then the session's END and shift 2's Z. All
 accepted — nine documents besides the codes request. An offline Z followed by an offline shift open
