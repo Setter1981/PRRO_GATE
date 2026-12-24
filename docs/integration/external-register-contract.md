@@ -539,7 +539,44 @@
   "request_id": "019b4f0c2f6a7c31a5d0c1f2e3a4b50c",
   "schema_version": "1.0",
   "fiscal_number": "4000000055",
-  "turnover": {},
+  "turnover": {
+    "payments": [
+      {
+        "name": "Готівка",
+        "type_code": "0",
+        "sum_in_kop": 45200,
+        "sum_out_kop": 3000,
+        "smip": 19,
+        "smom": 13
+      },
+      {
+        "name": "Картка",
+        "type_code": "1",
+        "sum_in_kop": 21000,
+        "sum_out_kop": 0
+      }
+    ],
+    "service_sums": [
+      { "name": "SERVICE_IN", "sum_in_kop": 50000, "sum_out_kop": 0 },
+      { "name": "SERVICE_OUT", "sum_in_kop": 0, "sum_out_kop": 20000 }
+    ],
+    "sell_count": 6,
+    "return_count": 2,
+    "tax_summaries": [
+      {
+        "tx": 1,
+        "txpr": "20.00",
+        "dtpr": "0.00",
+        "smi": 66181,
+        "smo": 3013,
+        "txi": 11030,
+        "txo": 502,
+        "txal": 0,
+        "txty": 0,
+        "tx_short_form": false
+      }
+    ]
+  },
   "cash_on_hand_kop": 72200
 }
 ```
@@ -851,10 +888,10 @@
 
 | Поле | Что это |
 |---|---|
-| `payments` | по формам оплаты: `name`, `type_code` (`"0"` — наличные, `"1"` — безналичные), `sum_in_kop` — продажи, `sum_out_kop` — возвраты |
+| `payments` | по формам оплаты: `name`, `type_code` (`"0"` — наличные, `"1"` — безналичные), `sum_in_kop` — продажи, `sum_out_kop` — возвраты. Округление наличных, поля есть только когда не ноль: `smip` / `smim` — продажи вверх / вниз, `smop` / `smom` — возвраты вверх / вниз |
 | `service_sums` | служебные внесения (`SERVICE_IN`, `sum_in_kop`) и выдачи (`SERVICE_OUT`, `sum_out_kop`) |
 | `sell_count`, `return_count` | число чеков продажи и возврата |
-| `tax_summaries` | по налоговым группам: `tx` — номер группы, `txpr` — ставка НДС, `dtpr` — ставка акциза, `smi` / `smo` — оборот продаж / возвратов, `txi` / `txo` — налог в них |
+| `tax_summaries` | по налоговым группам: `tx` — номер группы, `txpr` — ставка НДС, `dtpr` — ставка акциза, `smi` / `smo` — оборот продаж / возвратов, `txi` / `txo` — налог в них. `txal`, `txty`, `tx_short_form` — служебные, пропускайте |
 
 ### Ответ об отказе
 
@@ -867,7 +904,7 @@
   "request_id": "019b4f0c2f6a7c31a5d0c1f2e3a4b5ff",
   "schema_version": "1.0",
   "error_code": "EMPTY_GOODS",
-  "error_message": "?",
+  "error_message": "SELL/RETURN with empty goods — a fiscal receipt must carry at least one item",
   "config_drift": false
 }
 ```
