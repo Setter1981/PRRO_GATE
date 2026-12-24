@@ -812,7 +812,7 @@ async fn audit_excise_warnings(
 }
 
 /// One INFO audit row `CASH_ROUNDING_OFF_TABLE` beside the document of a receipt whose stated
-/// cash rounding is not the one the National Bank's table gives (`note` —
+/// cash rounding is the one of neither of the National Bank's two rules (`note` —
 /// [`super::convert::cash_rounding_off_table`]): the receipt is issued as asked, the difference is
 /// kept for whoever asks later. Like the excise warnings: for a request recorded for the first
 /// time, after its outcome, DETACHED from the answer — a failed read or write is logged and the

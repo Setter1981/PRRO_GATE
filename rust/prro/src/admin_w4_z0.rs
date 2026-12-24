@@ -157,6 +157,9 @@ pub enum CfgAdminError {
     #[error("admin: --mode must be `carry` or `reset`, got {0:?}")]
     InvalidCashCarryMode(String),
 
+    #[error("admin: --mode must be `ten`, `fifty` or `none`, got {0:?}")]
+    InvalidCashRoundingMode(String),
+
     #[error("admin: --allowed / --whole-bottles must be `yes` or `no`, got {0:?}")]
     InvalidExciseSale(String),
 
@@ -2041,6 +2044,88 @@ pub async fn run_set_cash_carry(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_cash_carry_by(&pools.main, &fn_id, mode, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// The audit event of a change of how a register's cash console rounds a cash receipt.
+pub const CASH_ROUNDING_AUDIT_EVENT: &str = "ADMIN_FN_CASH_ROUNDING_SET";
+
+/// How a register's cash console rounds a cash receipt (the National Bank's resolution № 25 as
+/// amended by № 115): to 10 kopecks (the default; no row = that), by the table to a whole or a half
+/// hryvnia, or not at all. ONE implementation for both entries: `prro admin set-cash-rounding` and
+/// the register's settings page of the admin UI. Applies from the console's NEXT receipt; the
+/// ingress never reads it (a cash-register program states its own rounding). The row and its audit
+/// row (`ADMIN_FN_CASH_ROUNDING_SET`, with the previous mode in force) are written in ONE short
+/// `BEGIN IMMEDIATE` transaction.
+pub async fn set_cash_rounding_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    mode: crate::db::repositories::cash_rounding_settings::CashRoundingMode,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::{audit_log, cash_rounding_settings};
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let previous = cash_rounding_settings::get_stored(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("cash rounding read: {e}")))?;
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "mode": mode.as_cli_str(),
+        "previous": previous
+            .unwrap_or(cash_rounding_settings::CashRoundingMode::DEFAULT)
+            .as_cli_str(),
+        // `false` — the register had no row: the previous mode was the default.
+        "previous_set": previous.is_some(),
+    })
+    .to_string();
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            cash_rounding_settings::upsert(tx, &fiscal_number, mode, &updated_at).await?;
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &fiscal_number,
+                CASH_ROUNDING_AUDIT_EVENT,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("cash rounding write: {e}")))
+}
+
+/// `prro admin set-cash-rounding --mode ten|fifty|none`: a register's setting, so it runs beside a
+/// serving gateway (`admin::open_for_settings`), whose console reads it for its next receipt.
+pub async fn run_set_cash_rounding(
+    cfg: &Path,
+    fn_id: String,
+    mode: &str,
+) -> Result<(), CfgAdminError> {
+    let mode =
+        crate::db::repositories::cash_rounding_settings::CashRoundingMode::from_cli_str(mode)
+            .ok_or_else(|| CfgAdminError::InvalidCashRoundingMode(mode.to_string()))?;
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_cash_rounding_by(&pools.main, &fn_id, mode, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

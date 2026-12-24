@@ -772,5 +772,5 @@ async fn the_settings_page_lists_its_groups_and_each_link_finds_its_card() {
         .map(|s| &s[..s.find('"').unwrap()])
         .collect();
     assert_eq!(listed, cards, "{toc}");
-    assert_eq!(cards.len(), 8, "{cards:?}");
+    assert_eq!(cards.len(), 9, "{cards:?}");
 }

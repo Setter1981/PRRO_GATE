@@ -4,7 +4,7 @@
 //! an integer number of kopecks and every quantity an integer number of thousandths, exactly
 //! as signed — the layout prints them and never recomputes them from each other. The only
 //! arithmetic the layout does is summing the payments of one payment class and the receipt's
-//! `ДО СПЛАТИ` = total + rounding (see [`Receipt::rounding_kop`]).
+//! `ДО СПЛАТИ` (on a return — `СУМА`) = total + rounding (see [`Receipt::rounding_kop`]).
 
 /// A local (Kyiv) calendar date and time, the same value as the signed document's `<TS>`.
 ///
@@ -199,12 +199,13 @@ pub struct Receipt {
     /// Comment lines below the items (incumbent `dn1..dn50`).
     pub comments_below: Vec<String>,
     pub payments: Vec<Payment>,
-    /// Row 20: the receipt total after line adjustments, before rounding (`<E><SM>`).
+    /// Row 20: the receipt total after line adjustments, before rounding (`<E><SM>`). On a
+    /// rounded return it prints as `ПРОМІЖНА СУМА`.
     pub total_kop: i64,
     /// Rows 21–22: one per tax row.
     pub taxes: Vec<TaxLine>,
-    /// Row 23: the rounding, signed — added to the total to give `ДО СПЛАТИ` (negative when
-    /// rounded down). `None` → no rounding row (a receipt that was not rounded).
+    /// Row 23: the rounding, signed — added to the total to give `ДО СПЛАТИ`, on a return `СУМА`
+    /// (negative when rounded down). `None` → no rounding row (a receipt that was not rounded).
     pub rounding_kop: Option<i64>,
     /// Row 25: change handed back for a cash payment. `None` → no row (spec M3).
     pub change_kop: Option<i64>,
