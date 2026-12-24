@@ -405,7 +405,12 @@ impl Parsed {
             Parsed::Report(r) => Seen {
                 version: &r.gateway.version,
                 platform: r.gateway.target.as_deref(),
-                registers: Some(r.registers.iter().map(AdmissionCardRegister::from).collect()),
+                registers: Some(
+                    r.registers
+                        .iter()
+                        .map(AdmissionCardRegister::from)
+                        .collect(),
+                ),
             },
             Parsed::Card(c) => Seen {
                 version: &c.version,

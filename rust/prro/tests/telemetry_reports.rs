@@ -482,13 +482,9 @@ async fn waiting_for_admission_a_level_2_gateway_sends_its_card_and_nothing_of_a
     let g = gateway(&s.url, "").await;
     seed(&g).await;
     set(&g, 2).await;
-    prro::telemetry::admission::keep(
-        &g.main,
-        prro::telemetry::admission::Standing::Waiting,
-        None,
-    )
-    .await
-    .unwrap();
+    prro::telemetry::admission::keep(&g.main, prro::telemetry::admission::Standing::Waiting, None)
+        .await
+        .unwrap();
     // No answer that could end the waiting.
     s.status.store(503, Ordering::SeqCst);
     let mut r = runner(&g);
