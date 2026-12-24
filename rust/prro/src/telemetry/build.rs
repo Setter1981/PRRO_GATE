@@ -189,7 +189,38 @@ pub async fn card(pool: &SqlitePool, install_id: &str) -> sqlx::Result<c::Admiss
     })
 }
 
+/// A register's settings in force, each through the function the product itself asks (no row: its
+/// default). One that could not be read is left out; the report goes without it.
+async fn register_settings(
+    pool: &SqlitePool,
+    h: &TelemetryHandle,
+    fiscal_number: &str,
+) -> c::RegisterSettings {
+    use crate::db::repositories::{cash_carry_settings, excise_sale_settings};
+    let excise = excise_sale_settings::get(pool, fiscal_number).await.ok();
+    let cash = cash_carry_settings::get(pool, fiscal_number).await.ok();
+    c::RegisterSettings {
+        excise_allowed: excise.map(|e| e.allowed),
+        excise_whole_units_only: excise.map(|e| e.whole_units_only),
+        cash_between_shifts: cash.map(|mode| mode.as_db_str().to_string()),
+        offline_limits_lifted: Some(h.offline_limits_lifted),
+        auto_code_request: Some(h.auto_code_request),
+    }
+}
+
+/// [`build_in_loop`] of a report that says neither its pace nor the updates' channel.
 pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
+    build_in_loop(pool, i, None, None).await
+}
+
+/// Build the report; `pace` — the interval between reports in force, as the loop keeps it;
+/// `updates` — what the update controller says of itself.
+pub async fn build_in_loop(
+    pool: &SqlitePool,
+    i: Inputs<'_>,
+    pace: Option<c::ReportPace>,
+    updates: Option<c::Updates>,
+) -> anyhow::Result<Built> {
     let h = i.handle;
     let level2 = i.level >= 2;
     let (install_id, _secret) = super::install_identity(pool).await?;
@@ -219,6 +250,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .collect();
     let mut registers = Vec::new();
     let mut offline_codes = Vec::new();
+    let mut offline_sessions = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
         let node: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT mode, shift_state, current_month_offline_seconds FROM node_state \
@@ -355,7 +387,25 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             point_name: named.point_name,
             address: named.address,
             detached_shifts: (detached > 0).then(|| u64::try_from(detached).unwrap_or(u64::MAX)),
+            settings: Some(register_settings(pool, h, fiscal_number).await),
+            // The cashiers whose keys are loaded; a register without one has no binding.
+            cashiers: h.registry.as_ref().map(|r| {
+                r.current().get(fiscal_number).map_or(0, |b| {
+                    u32::try_from(b.loaded_operator_count()).unwrap_or(u32::MAX)
+                })
+            }),
         });
+        // Its offline sessions with the moments of their stages (read only).
+        offline_sessions.extend(
+            super::offline_sessions::for_register(
+                pool,
+                fiscal_number,
+                u32::try_from(n + 1).unwrap_or(u32::MAX),
+                &period_from,
+                i.now,
+            )
+            .await?,
+        );
     }
 
     // Counters for the period: the documents that reached a final state in it (a final
@@ -665,6 +715,10 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         cases,
         cases_dropped,
         user_reports,
+        offline_sessions,
+        pace,
+        updates,
+        offline_wishes: crate::services::offline_sync::collector_wish::for_report(pool).await?,
     };
     let json = serde_json::to_vec_pretty(&report)?;
     Ok(Built {

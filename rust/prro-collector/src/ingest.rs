@@ -10,7 +10,7 @@
 //! nothing written — a report numbered not above the last accepted one whose period ends later
 //! is no repeat: the gateway's database was restored, [`store::arrival`]) →
 //! the installation's daily quota (429) → one transaction. The answer to an admitted gateway is
-//! only ever the configured [`Advice`]. The header [`crate::admission::Understands::Card`] on
+//! only ever an [`Advice`] ([`advice`]). The header [`crate::admission::Understands::Card`] on
 //! the reports' path says that the body is an [`AdmissionCard`]: read as nothing else, and a
 //! field it does not know (all of a report's own) is 400. A refused report is logged with its
 //! reason, its number and the install id's first 8 characters.
@@ -126,15 +126,15 @@ fn internal(e: impl std::fmt::Display) -> Refuse {
 
 /// How an accepted request is answered.
 enum Taken {
-    /// Delivered: the [`advice`].
-    Ordinary,
+    /// Delivered by this admitted, authenticated installation: the [`advice`] for it.
+    Ordinary(String),
     /// NOT a delivery: nothing of the request was stored but, at most, the card.
     Admission(Admission),
 }
 
-fn answer(st: &AppState, taken: Taken) -> Response {
+async fn answer(st: &AppState, taken: Taken) -> Response {
     match taken {
-        Taken::Ordinary => Json(advice(st)).into_response(),
+        Taken::Ordinary(install_id) => Json(advice(st, &install_id).await).into_response(),
         Taken::Admission(admission) => admission_answer(admission),
     }
 }
@@ -150,11 +150,39 @@ fn admission_answer(admission: Admission) -> Response {
     (status, Json(AdmissionAnswer { admission })).into_response()
 }
 
-/// The only body an admitted gateway ever gets from us.
-pub fn advice(st: &AppState) -> Advice {
+/// The only body an admitted gateway ever gets from us — to a report, a repeated one included, and
+/// to a pulse (to a card: [`admission_answer`]): the configured advice, the more frequent reports
+/// asked of this installation while they last, the update channel wished for it until a report
+/// shows it, and its registers to send offline or to end that for, until a report says it is
+/// done. A wish that cannot be read is left out: what arrived is stored, and the next answer
+/// carries it again.
+async fn advice(st: &AppState, install_id: &str) -> Advice {
+    let report_faster = crate::pace::wish(&st.pool, install_id, st.now())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the report pace cannot be read");
+            None
+        });
+    let update_channel = crate::channel::wish(&st.pool, install_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the wished update channel cannot be read");
+            None
+        });
+    let (forced_offline, return_online) =
+        crate::forced_offline::wishes(&st.pool, install_id, st.now())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "the offline wishes cannot be read");
+                (Vec::new(), Vec::new())
+            });
     Advice {
         latest_version: st.cfg.advice.latest_version.clone(),
         notice: st.cfg.advice.notice.clone(),
+        report_faster,
+        update_channel,
+        forced_offline,
+        return_online,
     }
 }
 
@@ -174,7 +202,7 @@ pub async fn pulse(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Pulse, &mut known).await {
-        Ok(taken) => answer(&st, taken),
+        Ok(taken) => answer(&st, taken).await,
         Err(r) => r.into_response(),
     }
 }
@@ -191,7 +219,7 @@ pub async fn report(
         Understands::No | Understands::Yes => Kind::Report,
     };
     match handle(&st, peer, &headers, body, kind, &mut known).await {
-        Ok(taken) => answer(&st, taken),
+        Ok(taken) => answer(&st, taken).await,
         Err(r) => {
             log_refused_report(&r, &known);
             r.into_response()
@@ -215,6 +243,7 @@ fn schema_ok(v: u32) -> bool {
     v == SCHEMA_VERSION || (SCHEMA_VERSION > 1 && v == SCHEMA_VERSION - 1)
 }
 
+/// Take a pulse, a report or a card in; how it is to be answered.
 async fn handle(
     st: &AppState,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -353,7 +382,7 @@ async fn handle(
                 seen,
             );
             if arrival == store::Arrival::Repeat {
-                return Ok(Taken::Ordinary); // a repeat: delivered before, nothing to write
+                return Ok(Taken::Ordinary(install_id)); // a repeat: delivered before, nothing to write
             }
         }
     }
@@ -384,7 +413,7 @@ async fn handle(
         Parsed::Card(_) => {} // answered above
     }
     tx.commit().await.map_err(internal)?;
-    Ok(Taken::Ordinary)
+    Ok(Taken::Ordinary(install_id))
 }
 
 enum Parsed {

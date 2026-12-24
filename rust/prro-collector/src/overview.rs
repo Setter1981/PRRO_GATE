@@ -7,7 +7,9 @@
 //! 2. the PCs: name, pulse age, last-report age, build and target, each companion (state,
 //!    build, heartbeat age — the recorder inside the cashier's program reads "program closed"
 //!    while it is closed), clock, health (as of its report when that is old; red on a
-//!    mismatch today or yesterday);
+//!    mismatch today or yesterday), the gateway's updates (on or off, the channel, only by the
+//!    button; the release that waits; the last installation), registers working / all, shifts
+//!    compared equal / different;
 //! 3. today and yesterday per PC (the shops' day): documents by type in a final state, how many
 //!    not, refusals and the tax service's error codes;
 //! 4. the comparison with the reference program ([`crate::reports::companion_day`], the same
@@ -256,6 +258,17 @@ pub async fn body(st: &AppState) -> sqlx::Result<String> {
             },
             clock,
             pc_health(st, pc, now, limit, is_stalled, &figures, &days),
+            updates_cell(pc),
+            pc.updates
+                .as_ref()
+                .map(|u| crate::channel::waiting_cell(st, u))
+                .unwrap_or_else(|| "—".into()),
+            pc.updates
+                .as_ref()
+                .map(|u| crate::channel::last_install_cell(st, u))
+                .unwrap_or_else(|| "—".into()),
+            registers_cell(pc, &regs),
+            shifts_cell(pc, &figures, &days),
         ]);
     }
     b.push_str(&table(
@@ -267,6 +280,11 @@ pub async fn body(st: &AppState) -> sqlx::Result<String> {
             "Супутні",
             "Годинник",
             "Стан",
+            "Оновлення",
+            "Чекає на встановлення",
+            "Останнє встановлення",
+            "Каси: працюють / усього",
+            "Зміни: однакові / різні",
         ],
         &rows,
     ));
@@ -472,6 +490,65 @@ pub(crate) fn comparison_cells(k: &Comparison) -> Vec<String> {
                 .join("<br>")
         },
     ]
+}
+
+/// The PC's updates: on or off, the channel's name, "only by the button". `—` — an older gateway:
+/// it does not say, which is not "off".
+fn updates_cell(pc: &Pc) -> String {
+    let Some(u) = &pc.updates else {
+        return "—".into();
+    };
+    let mut lines = vec![crate::channel::switch_cell(u).to_string()];
+    if let Some(channel) = &u.channel {
+        lines.push(format!("канал {}", esc(channel)));
+    }
+    if u.only_by_button == Some(true) {
+        lines.push("лише за кнопкою".into());
+    }
+    lines.join("<br>")
+}
+
+/// The registers of the PC's newest report: those that ever worked / all of them.
+fn registers_cell(pc: &Pc, regs: &[Reg]) -> String {
+    if pc.last_report.is_none() {
+        return "—".into();
+    }
+    let its: Vec<&Reg> = regs
+        .iter()
+        .filter(|r| r.current && r.install_id == pc.id)
+        .collect();
+    format!(
+        "{} / {}",
+        its.iter().filter(|r| r.used()).count(),
+        its.len()
+    )
+}
+
+/// The shifts the PC's companions compared with the reference program, today and yesterday: equal
+/// / different. A day none was compared on is not named.
+fn shifts_cell(
+    pc: &Pc,
+    figures: &BTreeMap<(String, String), Day>,
+    days: &[(&str, &str); 2],
+) -> String {
+    let lines: Vec<String> = days
+        .iter()
+        .filter_map(|(d, words)| {
+            let k = &figures.get(&(pc.id.clone(), d.to_string()))?.comparison;
+            k.shifts.then(|| {
+                format!(
+                    "{words} {} / {}",
+                    k.shifts_equal,
+                    flag(k.shifts_differ, "r")
+                )
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        "—".into()
+    } else {
+        lines.join("<br>")
+    }
 }
 
 /// The PC's health as shown: the stored one (from its newest report) "as of" that report when

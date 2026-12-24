@@ -11,8 +11,8 @@
 //!   once, with its random id ([`Report::install_id`]); the collector trusts on first use
 //!   (binds the secret to the id the first time it sees it). The secret is never in a body.
 //!   `User-Agent: prro-gateway/<version>`. Redirects are not followed.
-//! * Answer: any `2xx` — delivered (the body is not read beyond a small cap and is ignored);
-//!   anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
+//! * Answer: any `2xx` — delivered (the body, read up to a small cap, is an [`Advice`] or
+//!   ignored); anything else — kept and retried with backoff (reports) or forgotten (pulses). A report
 //!   answered with a 4xx other than 408 / 429 three times is set aside on the PC (never sent
 //!   again; counted in [`Process::telemetry_set_aside`]) and the next one goes on — the
 //!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
@@ -28,8 +28,10 @@
 //! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
 //! what its receipt header prints — the business's name and tax number (ЄДРПОУ, or a sole
 //! proprietor's taxpayer number), the shop's name and address, the register's fiscal number;
-//! counts, codes, states (the current shift's opening time and duration included), the
-//! problem journal (with the local and fiscal number of a problem's document), process / host
+//! counts, codes, states (the current shift's opening time and duration included), the moments
+//! of every offline session's stages ([`Report::offline_sessions`]), its settings and HOW MANY
+//! cashiers it has ([`Register::settings`], [`Register::cashiers`]); the gateway's own updates
+//! ([`Report::updates`]), the problem journal (with the local and fiscal number of a problem's document), process / host
 //! figures, crash locations, log call sites. Level 1 NEVER carries receipt content (goods,
 //! prices, sums, payments), XML, cashier names or tax ids, the hostname, or free text from the
 //! gateway's logs and journals. Level 2 —
@@ -96,6 +98,210 @@ pub struct Report {
     /// "Повідомити про проблему" from the admin page, made since the previous report.
     #[serde(default)]
     pub user_reports: Vec<UserReport>,
+    /// The offline sessions of the registers, each with the moments of its stages: every
+    /// session not finished yet, and every one that ended inside the report's period or in the
+    /// 24 hours before the report (a lost report loses nothing). Absent when there is none, and
+    /// from older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_sessions: Vec<OfflineSessionTiming>,
+    /// How often this gateway was making reports when it made this one — what it does, not what
+    /// the collector asked for ([`Advice::report_faster`]). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<ReportPace>,
+    /// The gateway's own updates: the channel they come from. Absent from older senders and from
+    /// a service that runs without its update controller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Updates>,
+    /// What came of the collector's last offline wish for each register that had one. Absent
+    /// when none had, and from older senders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_wishes: Vec<OfflineWishOutcome>,
+}
+
+/// What came of one wish of [`Advice::forced_offline`] / [`Advice::return_online`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineWishOutcome {
+    pub fiscal_number: String,
+    /// The wish's own id, as the collector gave it.
+    pub wish: String,
+    /// `DONE`, or why not: the wish may still be carried out while the collector repeats it.
+    pub code: String,
+    /// When (RFC 3339, UTC).
+    pub at: String,
+}
+
+/// Where a gateway takes its own updates from. No path of the PC, no address of the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// `[updates] enabled`: off — nothing is checked or installed, whatever the channel.
+    pub enabled: bool,
+    /// The channel in force. Absent when the configured address names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// Who chose it: `collector`, `cli`, `admin_ui`. Absent — the config file's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_set_by: Option<String>,
+    /// When they did (RFC 3339, UTC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_set_at: Option<String>,
+    /// The last look at the channel in this run of the gateway: when, and what came of it —
+    /// `checking`, `up_to_date`, `staged`, `waits_second_signature`, `refused`, `not_retried`,
+    /// `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<String>,
+    /// The last request to change the channel that was refused; absent once one succeeds, or the
+    /// collector takes its refused wish back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_refused: Option<ChannelRefused>,
+    /// "Only by the button": a release that is ready is installed by a person's command alone.
+    /// Absent when it could not be read, and from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_by_button: Option<bool>,
+    /// The release downloaded, verified and not installed yet. Absent when there is none, and
+    /// from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<UpdateWaiting>,
+    /// The last installation this gateway tried and finished, however it ended. Absent when there
+    /// was none, while one goes on, and from older senders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_install: Option<UpdateInstall>,
+}
+
+/// A release of the gateway that waits to be installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateWaiting {
+    pub version: String,
+    /// Since when a release has been waiting here (RFC 3339, UTC): a newer release that took the
+    /// place of the one that waited keeps its time. Absent when not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+
+/// One finished attempt to install a release of the gateway.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateInstall {
+    /// The version it was to bring.
+    pub version: String,
+    /// When it ended (RFC 3339, UTC).
+    pub at: String,
+    /// How it ended, in the gateway's own words: `confirmed` (it works), `rolled_back` (it did
+    /// not start or was not healthy: the previous version is back), `not_installed` (given up
+    /// before the program was replaced).
+    pub outcome: String,
+}
+
+/// A refused request to change the update channel: nothing was changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelRefused {
+    /// The channel asked for (at most 32 characters).
+    pub channel: String,
+    /// Who asked: `collector`, `cli`, `admin_ui`.
+    pub by: String,
+    /// `NOT_ALLOWED`, `BAD_NAME`, `NO_SOURCE`, `NO_CHANNEL_IN_ADDRESS`, `NOT_PROVEN`, …
+    pub code: String,
+    /// `NOT_PROVEN`: what the channel's manifest showed, one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub at: String,
+}
+
+/// The pace a report was made under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPace {
+    /// The interval between reports in force, seconds.
+    pub every_s: u32,
+    /// The collector's faster pace: how long it still lasts, seconds. Absent — the gateway's own
+    /// configured interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_s: Option<u32>,
+}
+
+/// One offline session of a register: when each stage of the outage began and ended, as the
+/// gateway's ledger records it. Every moment is RFC 3339, UTC, whole seconds, or ABSENT — a stage
+/// not reached yet, or one the ledger has no row for; never invented. Counts and states only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineSessionTiming {
+    /// The register ([`Register::ordinal`]).
+    pub register_ordinal: u32,
+    /// The session's id (32 hex digits).
+    pub session: String,
+    /// `OPENING`, `OPEN`, `DRAINING`, `CLOSED` or `ABORTED` — now.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// `CLOSED` (the backlog delivered) or `ABORTED`; absent while the session goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_as: Option<String>,
+    /// When the gateway went offline for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_lost_at: Option<String>,
+    /// `auto` (the gateway found the tax service unreachable), `operator` (a command at the PC)
+    /// or `collector` (the collector's, [`Advice::forced_offline`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_offline_by: Option<String>,
+    /// The register is held offline until this moment, whatever the tax service answers: who
+    /// ordered it — `collector`, `cli`, `admin_ui`. Both absent when it is not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<String>,
+    /// The last return probe of the session the tax service did not answer (or answered
+    /// "offline").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_probe_at: Option<String>,
+    /// How many such probes the session had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_failed: Option<u64>,
+    /// The session's first successful return probe. Absent when an operator's command returned
+    /// the register ([`Self::operator_go_online_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_detected_at: Option<String>,
+    /// What first returned the register: `probe` or `operator`. Absent while the session has not
+    /// started returning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_by: Option<String>,
+    /// The operator's first "go online" command of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_go_online_at: Option<String>,
+    /// The first send of a document of the session's backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_started_at: Option<String>,
+    /// The tax service had the whole backlog: the session's END document accepted (or, in a
+    /// closed session without one, its last document).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_finished_at: Option<String>,
+    /// The register back online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_online_at: Option<String>,
+    /// The session's documents now, by type and state (counts only; BEGIN and END included).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<SessionDocCount>,
+    /// How many times the delivery of the backlog was interrupted and the register went back to
+    /// selling offline.
+    #[serde(default)]
+    pub drain_interrupts: u64,
+    /// How many passes over the backlog ended with it not wholly delivered.
+    #[serde(default)]
+    pub drain_passes_partial: u64,
+    /// A document of the session is, or was, held (its outcome had to be found out).
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// How many documents of an offline session are of a type and in a state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDocCount {
+    pub doc_type: String,
+    pub state: String,
+    pub count: u64,
 }
 
 /// An operator's own report of a problem (admin page "Повідомити про проблему").
@@ -108,8 +314,11 @@ pub struct UserReport {
 }
 
 /// The collector's optional answer body to a report or a pulse (small; read up to a cap;
-/// unknown fields ignored). ADVISORY ONLY: the gateway shows it on the admin overview and
-/// does nothing else with it — there are no remote commands.
+/// unknown fields ignored). `latest_version` and `notice` are ADVISORY: the gateway shows them on
+/// the admin overview and does nothing else with them. It acts on these only:
+/// `report_faster` — how often it makes its reports, for a while; `update_channel` — which
+/// channel its own updates come from; `forced_offline` / `return_online` — a register sent
+/// offline for a term, and that term ended early.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advice {
@@ -117,6 +326,70 @@ pub struct Advice {
     pub latest_version: Option<String>,
     #[serde(default)]
     pub notice: Option<String>,
+    /// Make reports more often for a while. Absent — at the gateway's own interval: an answer
+    /// without it ends a faster pace at once. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_faster: Option<ReportFaster>,
+    /// The channel the collector wants this installation's updates to come from, repeated until
+    /// a report shows it ([`Updates::channel`]). The gateway takes it once, if its config allows
+    /// (`[updates] collector_channels`) and the channel's manifest verifies; what installs, and
+    /// when, stays by the gateway's own rules. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<String>,
+    /// Registers to send offline for a term, though the tax service answers (it answers
+    /// wrongly). Each wish is repeated until a report says it is done
+    /// ([`Report::offline_wishes`]) or its term is over, and carried out once. The gateway
+    /// judges it by its own rules — offline codes, the offline limits, its config
+    /// (`[offline] collector_may_force`). An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_offline: Vec<ForcedOffline>,
+    /// Registers the collector holds offline no longer: the gateway asks the tax service again
+    /// by itself, and goes online when it answers. An older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_online: Vec<ReturnOnline>,
+}
+
+/// One register to send offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForcedOffline {
+    pub fiscal_number: String,
+    /// How long, seconds, counted by the collector as it answers — never a time of day.
+    pub for_s: u32,
+    /// The wish's own id: a wish that was done is not done again.
+    pub wish: String,
+}
+
+/// One register whose forced offline ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnOnline {
+    pub fiscal_number: String,
+    pub wish: String,
+}
+
+/// The collector's wish for more frequent reports. The gateway keeps `every_s` between
+/// [`FASTEST_REPORT_S`] and its configured interval and `for_s` within [`LONGEST_FASTER_S`],
+/// holds the wish in memory only and returns to its own interval by itself when it runs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportFaster {
+    /// A report every so many seconds.
+    pub every_s: u32,
+    /// How long it still lasts, seconds, counted by the collector as it answers — never a time
+    /// of day: a PC's clock may be minutes off.
+    pub for_s: u32,
+}
+
+/// The shortest interval between reports a gateway accepts from the collector, seconds.
+pub const FASTEST_REPORT_S: u32 = 30;
+/// The longest a gateway keeps a faster pace after one answer, seconds (24 h).
+pub const LONGEST_FASTER_S: u32 = 24 * 3600;
+
+/// An update channel's name: 1 to 32 of `a-z`, `0-9`, `-`, not beginning with `-`.
+pub fn channel_name_ok(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The request header carrying `[telemetry] enrollment_key` (a key the collector issued; it
@@ -358,6 +631,37 @@ pub struct Register {
     /// outage). Absent when there are none, and from older senders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_shifts: Option<u64>,
+    /// How the register is set up. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RegisterSettings>,
+    /// How many cashiers with a key that is ready to sign the register has — the number only;
+    /// 0: nobody can work on it. Absent when not known, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashiers: Option<u32>,
+}
+
+/// A register's settings that decide what it may do. One that could not be read is absent — never
+/// shown as its default; one never set is sent as the default in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisterSettings {
+    /// "Sale of excisable goods is allowed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excise_allowed: Option<bool>,
+    /// "Sale by whole bottles only": the strict check of excise stamps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excise_whole_units_only: Option<bool>,
+    /// The cash of a closed shift: `CARRY` — carried to the next one, `RESET` — not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_between_shifts: Option<String>,
+    /// The emergency regime: the offline time limits (36 h, 168 h a month) do not stop the
+    /// register. The gateway's own setting, repeated for each of its registers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_limits_lifted: Option<bool>,
+    /// The gateway asks the tax service for offline codes by itself. Its own setting, repeated
+    /// for each of its registers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_code_request: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -971,6 +1275,449 @@ mod tests {
         assert!(read.documents.is_empty());
     }
 
+    /// The offline sessions are additive both ways: an older sender's report reads without them, a
+    /// report without any sends no key, one with them travels as sent, a session with only what
+    /// is always known reads (every later moment absent — and not sent as a key), and the reader
+    /// of before reads the newer report.
+    #[test]
+    fn the_offline_sessions_are_additive_both_ways() {
+        let head = r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null"#;
+        let old: Report = serde_json::from_str(&format!("{head}}}")).unwrap();
+        assert!(old.offline_sessions.is_empty());
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("offline_sessions"));
+
+        let open: OfflineSessionTiming = serde_json::from_str(
+            r#"{"register_ordinal":1,"session":"0a","state":"OPEN",
+                "opened_at":"2026-12-22T09:50:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                open.ended_at.as_deref(),
+                open.probes_failed,
+                open.link_detected_at.as_deref(),
+                open.returned_by.as_deref(),
+                open.documents.len(),
+                open.drain_interrupts,
+                open.drain_passes_partial,
+                open.held
+            ),
+            (None, None, None, None, 0, 0, 0, false)
+        );
+        let text = serde_json::to_string(&open).unwrap();
+        for absent in [
+            "ended_",
+            "link_",
+            "probe",
+            "drain_started",
+            "drain_finished",
+        ] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+
+        let closed = OfflineSessionTiming {
+            state: "CLOSED".into(),
+            ended_at: Some("2026-12-22T09:58:00Z".into()),
+            ended_as: Some("CLOSED".into()),
+            link_detected_at: Some("2026-12-22T09:57:00Z".into()),
+            returned_by: Some("probe".into()),
+            documents: vec![SessionDocCount {
+                doc_type: "SELL".into(),
+                state: "ACK".into(),
+                count: 2,
+            }],
+            drain_interrupts: 1,
+            drain_passes_partial: 2,
+            held: true,
+            ..open.clone()
+        };
+        let new = Report {
+            offline_sessions: vec![closed, open],
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&text).unwrap(), new);
+
+        /// `Report` before the offline sessions (its required fields).
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            seq: u64,
+            install_id: String,
+            #[serde(default)]
+            registers: Vec<Register>,
+        }
+        let read: ReportBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.seq, read.install_id.as_str(), read.registers.len()),
+            (3, "ab", 0)
+        );
+    }
+
+    /// The collector's wish for more frequent reports, and the pace a report says it was made
+    /// under, are additive both ways: an answer without the wish carries no key (it reads as an
+    /// older collector's), an older gateway reads an answer with one, an older collector reads a
+    /// report with a pace, and an older gateway's report reads without it.
+    #[test]
+    fn the_faster_pace_is_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert_eq!(
+            none.report_faster, None,
+            "an older collector never sends it"
+        );
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#,
+            "no wish, no key"
+        );
+        let wish = Advice {
+            report_faster: Some(ReportFaster {
+                every_s: 30,
+                for_s: 7_200,
+            }),
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert!(
+            text.contains(r#""report_faster":{"every_s":30,"for_s":7200}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wish, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            notice: Option<String>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.notice),
+            (Some("0.2.2"), None),
+            "an older gateway reads the answer without the wish"
+        );
+
+        let head = r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null"#;
+        let old: Report = serde_json::from_str(&format!("{head}}}")).unwrap();
+        assert_eq!(old.pace, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"pace\""));
+        for (pace, text) in [
+            (
+                ReportPace {
+                    every_s: 900,
+                    left_s: None,
+                },
+                r#""pace":{"every_s":900}"#,
+            ),
+            (
+                ReportPace {
+                    every_s: 30,
+                    left_s: Some(600),
+                },
+                r#""pace":{"every_s":30,"left_s":600}"#,
+            ),
+        ] {
+            let new = Report {
+                pace: Some(pace),
+                ..old.clone()
+            };
+            let sent = serde_json::to_string(&new).unwrap();
+            assert!(sent.contains(text), "{sent}");
+            assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
+
+            /// `Report` before the pace (its required fields).
+            #[derive(Deserialize)]
+            struct ReportBefore {
+                seq: u64,
+                install_id: String,
+            }
+            let read: ReportBefore = serde_json::from_str(&sent).unwrap();
+            assert_eq!((read.seq, read.install_id.as_str()), (3, "ab"));
+        }
+    }
+
+    /// The channel the collector wishes and what a report says of the updates are additive both
+    /// ways: absent, they send no key; an older gateway reads the answer, an older collector the
+    /// report; a newer reader takes an updates block with only some of its fields.
+    #[test]
+    fn the_update_channel_is_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert_eq!(none.update_channel, None);
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#
+        );
+        let wish = Advice {
+            update_channel: Some("pilot".into()),
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert!(text.contains(r#""update_channel":"pilot""#), "{text}");
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wish, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            report_faster: Option<ReportFaster>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.report_faster),
+            (Some("0.2.2"), None)
+        );
+
+        let old: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.updates, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"updates\""));
+        let new = Report {
+            updates: Some(Updates {
+                enabled: true,
+                channel: Some("demo".into()),
+                channel_refused: Some(ChannelRefused {
+                    channel: "pilot".into(),
+                    by: "collector".into(),
+                    code: "NOT_ALLOWED".into(),
+                    why: None,
+                    at: "2026-12-22T09:59:00Z".into(),
+                }),
+                ..Updates::default()
+            }),
+            ..old
+        };
+        let sent = serde_json::to_string(&new).unwrap();
+        for absent in ["channel_set_by", "last_check", "\"why\""] {
+            assert!(!sent.contains(absent), "{absent}: {sent}");
+        }
+        assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
+
+        /// `Report` before the updates (its required fields).
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            seq: u64,
+            install_id: String,
+        }
+        let read: ReportBefore = serde_json::from_str(&sent).unwrap();
+        assert_eq!((read.seq, read.install_id.as_str()), (3, "ab"));
+
+        let partial: Updates = serde_json::from_str(r#"{"channel":"demo"}"#).unwrap();
+        assert_eq!(partial.channel.as_deref(), Some("demo"));
+        assert!(!partial.enabled && partial.channel_refused.is_none());
+    }
+
+    /// What a report says of the installation of updates — "only by the button", the release that
+    /// waits, how the last installation ended — is additive both ways: an updates block without
+    /// them reads (they are ABSENT, not "off"), sends no key for them, travels as sent with them,
+    /// and the reader of before reads the newer block.
+    #[test]
+    fn the_installation_of_updates_is_additive_both_ways() {
+        let old: Updates = serde_json::from_str(r#"{"enabled":true,"channel":"demo"}"#).unwrap();
+        assert_eq!(
+            (old.only_by_button, &old.waiting, &old.last_install),
+            (None, &None, &None)
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"enabled":true,"channel":"demo"}"#
+        );
+        let new = Updates {
+            only_by_button: Some(false),
+            waiting: Some(UpdateWaiting {
+                version: "0.3.0".into(),
+                since: Some("2026-12-21T09:00:00Z".into()),
+            }),
+            last_install: Some(UpdateInstall {
+                version: "0.2.2".into(),
+                at: "2026-12-20T03:10:00Z".into(),
+                outcome: "confirmed".into(),
+            }),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        for part in [
+            r#""only_by_button":false"#,
+            r#""waiting":{"version":"0.3.0","since":"2026-12-21T09:00:00Z"}"#,
+            r#""last_install":{"version":"0.2.2","at":"2026-12-20T03:10:00Z","outcome":"confirmed"}"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(serde_json::from_str::<Updates>(&text).unwrap(), new);
+
+        // A release that waits since nobody knows when.
+        let waiting: UpdateWaiting = serde_json::from_str(r#"{"version":"0.3.0"}"#).unwrap();
+        assert_eq!(waiting.since, None);
+        assert_eq!(
+            serde_json::to_string(&waiting).unwrap(),
+            r#"{"version":"0.3.0"}"#
+        );
+
+        /// `Updates` before them, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct UpdatesBefore {
+            enabled: bool,
+            channel: Option<String>,
+            last_check: Option<String>,
+            channel_refused: Option<ChannelRefused>,
+        }
+        let read: UpdatesBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.enabled, read.channel.as_deref(), read.last_check),
+            (true, Some("demo"), None)
+        );
+        assert!(read.channel_refused.is_none());
+    }
+
+    /// A register's settings and the number of its cashiers are additive both ways: an older
+    /// sender's register reads without them and sends no key for them; each setting may be absent
+    /// alone; the reader of before reads the newer register.
+    #[test]
+    fn a_registers_settings_and_cashiers_are_additive_both_ways() {
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!((&old.settings, old.cashiers), (&None, None));
+        let text = serde_json::to_string(&old).unwrap();
+        for absent in ["settings", "cashiers"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+        let new = Register {
+            settings: Some(RegisterSettings {
+                excise_allowed: Some(true),
+                excise_whole_units_only: Some(false),
+                cash_between_shifts: Some("CARRY".into()),
+                offline_limits_lifted: Some(false),
+                auto_code_request: Some(true),
+            }),
+            cashiers: Some(0),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        for part in [
+            r#""settings":{"excise_allowed":true,"excise_whole_units_only":false,"cash_between_shifts":"CARRY","offline_limits_lifted":false,"auto_code_request":true}"#,
+            r#""cashiers":0"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(serde_json::from_str::<Register>(&text).unwrap(), new);
+
+        // One that could not be read is absent alone.
+        let some: RegisterSettings =
+            serde_json::from_str(r#"{"cash_between_shifts":"RESET"}"#).unwrap();
+        assert_eq!(some.cash_between_shifts.as_deref(), Some("RESET"));
+        assert_eq!((some.excise_allowed, some.auto_code_request), (None, None));
+        assert_eq!(
+            serde_json::to_string(&some).unwrap(),
+            r#"{"cash_between_shifts":"RESET"}"#
+        );
+
+        /// `Register` before them (the fields a reader cannot do without, and the last one added).
+        #[derive(Deserialize)]
+        struct RegisterBefore {
+            ordinal: u32,
+            fiscal_number: String,
+            #[serde(default)]
+            detached_shifts: Option<u64>,
+        }
+        let read: RegisterBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (
+                read.ordinal,
+                read.fiscal_number.as_str(),
+                read.detached_shifts
+            ),
+            (1, "4000000001", None)
+        );
+    }
+
+    /// The collector's offline wishes, what came of them, and a session's hold are additive both
+    /// ways: absent, they send no key; an older gateway reads the answer.
+    #[test]
+    fn the_offline_wishes_are_additive_both_ways() {
+        let none: Advice =
+            serde_json::from_str(r#"{"latest_version":"0.2.2","notice":null}"#).unwrap();
+        assert!(none.forced_offline.is_empty() && none.return_online.is_empty());
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"latest_version":"0.2.2","notice":null}"#
+        );
+        let wish = Advice {
+            forced_offline: vec![ForcedOffline {
+                fiscal_number: "4000000001".into(),
+                for_s: 7_200,
+                wish: "7".into(),
+            }],
+            return_online: vec![ReturnOnline {
+                fiscal_number: "4000000002".into(),
+                wish: "8".into(),
+            }],
+            ..none
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert_eq!(serde_json::from_str::<Advice>(&text).unwrap(), wish);
+
+        /// `Advice` before the wishes, as it was.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct AdviceBefore {
+            latest_version: Option<String>,
+            update_channel: Option<String>,
+        }
+        let read: AdviceBefore = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (read.latest_version.as_deref(), read.update_channel),
+            (Some("0.2.2"), None)
+        );
+
+        let old: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+            "sent_at":"2026-12-22T10:00:00Z",
+            "period":{"from":"2026-12-22T09:45:00Z","to":"2026-12-22T10:00:00Z"},
+            "gateway":{"version":"0.2.2","git_sha":null,"started_at":"2026-12-22T08:00:00Z",
+                       "uptime_s":7200},"pc_clock":null,
+            "offline_sessions":[{"register_ordinal":1,"session":"cd","state":"OPEN"}]}"#,
+        )
+        .unwrap();
+        assert!(old.offline_wishes.is_empty());
+        assert_eq!(old.offline_sessions[0].held_until, None);
+        let sent = serde_json::to_string(&old).unwrap();
+        for absent in ["offline_wishes", "held_by", "held_until"] {
+            assert!(!sent.contains(absent), "{absent}: {sent}");
+        }
+        let new = Report {
+            offline_wishes: vec![OfflineWishOutcome {
+                fiscal_number: "4000000001".into(),
+                wish: "7".into(),
+                code: "DONE".into(),
+                at: "2026-12-22T09:59:00Z".into(),
+            }],
+            ..old
+        };
+        let sent = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&sent).unwrap(), new);
+    }
+
     /// The count of reports set aside is additive: 0 from an older sender, and the reader of
     /// before reads a newer process line.
     #[test]
@@ -1077,7 +1824,7 @@ mod tests {
             a,
             Advice {
                 latest_version: Some("0.2.0".into()),
-                notice: None
+                ..Advice::default()
             }
         );
         let a: Advice = serde_json::from_str("{}").unwrap();

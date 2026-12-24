@@ -26,12 +26,14 @@ on:
       - "rust/**"
       - "scripts/windows/**"
       - "windows/setup/**"
+      - "windows/installer/**"
       - ".github/workflows/windows-smoke.yml"
   pull_request:
     paths:
       - "rust/**"
       - "scripts/windows/**"
       - "windows/setup/**"
+      - "windows/installer/**"
       - ".github/workflows/windows-smoke.yml"
 
 permissions:
@@ -63,10 +65,10 @@ jobs:
       # stub prro.exe, injected Smart App Control / Defender readings) - before the slow build.
       - name: Kit setup tests (Windows PowerShell 5.1)
         shell: powershell
-        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
+        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/installer-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
       - name: Kit setup tests (pwsh)
         shell: pwsh
-        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
+        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/installer-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
@@ -88,6 +90,19 @@ jobs:
       - name: The kit installs the gateway as a service
         shell: powershell
         run: ./scripts/windows/kit-service-smoke.ps1 -Exe rust/target/debug/prro.exe
+      # The installer (windows/installer) from the prro.exe built above and this checkout's scripts:
+      # the gateway component only - the others need programs this job does not build. A debug
+      # build is large and packs slowly; the runner image has no NSIS.
+      - name: Build the installer
+        shell: bash
+        run: |
+          choco install nsis --version=3.10.0 -y --no-progress
+          mkdir -p "$RUNNER_TEMP/installer-kit"
+          cp rust/target/debug/prro.exe "$RUNNER_TEMP/installer-kit/"
+          bash windows/installer/build.sh --kit "$RUNNER_TEMP/installer-kit" --out "$RUNNER_TEMP/installer" --without answers --without print
+      - name: Installer smoke (silent install, over itself, a refusal, uninstall)
+        shell: powershell
+        run: ./scripts/windows/installer-smoke.ps1 -Installer (Get-Item "$env:RUNNER_TEMP/installer/prro-setup-*.exe").FullName
       # The update smoke needs TEST builds (feature test-support: the test release key
       # switch), in the DEBUG profile — test-support in an optimised build is a compile
       # error by design. Version N is this source; N+1 is the same source with the patch

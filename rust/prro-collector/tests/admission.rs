@@ -4,11 +4,14 @@
 
 mod common;
 
+use std::borrow::Cow;
+
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use common::*;
 use prro_collector::admission::{self, NotDone};
 use prro_collector::gzip::gzip_stored;
+use prro_collector::{channel, forced_offline, pace};
 use prro_telemetry_contract as c;
 
 const ID: &str = "aaaa0000aaaa0000aaaa0000aaaa0000";
@@ -251,6 +254,173 @@ async fn a_new_installation_without_a_key_waits_as_one_card_and_nothing_else_is_
     let after = &admission::cards(&h.st.pool, "waiting").await.unwrap()[0];
     assert_eq!((after.registers.len(), after.times_asked), (1, 4));
     assert_eq!(tables_with_rows(&h, &[]).await, Vec::<String>::new());
+}
+
+/// The fields of an answer, sorted.
+fn fields(r: &Resp) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let mut names: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    names.sort();
+    names
+}
+
+/// The wishes — more frequent reports, another update channel, a register offline or back — go
+/// with the ordinary answers to an admitted installation. An answer about admission carries
+/// `admission` and nothing else: to one that waits, to a refused one, to the request that admits,
+/// and to the card of an installation all of them are wished for.
+#[tokio::test]
+async fn an_answer_about_admission_carries_no_wish_and_nothing_else() {
+    let h = harness(ADVICE).await;
+    let (waits, barred) = (id(8), id(9));
+    waiting(&knock(&h, &waits, &[]).await);
+    waiting(&knock(&h, &barred, &[]).await);
+    refuse(&h, &barred).await.unwrap();
+    let mut r = report_of(ID, 1, TAX);
+    r.registers.push(register(2, "4000000002", "ONLINE"));
+    waiting(&show(&h, &r, Says::Card).await);
+    admit(&h, ID).await.unwrap();
+    ordinary(&show(&h, &r, Says::Ordinary).await);
+
+    // Asked of everyone: of the admitted one alone.
+    let (p, now) = (&h.st.pool, h.now());
+    let all = forced_offline::Which::default();
+    let second = forced_offline::Which {
+        install_id: None,
+        fiscal_number: Some("4000000002"),
+    };
+    assert_eq!(pace::set(p, None, 30, 7_200, now).await.unwrap(), 1);
+    assert_eq!(channel::set(p, None, "pilot", now).await.unwrap(), 1);
+    assert_eq!(forced_offline::force(p, all, 7_200, now).await.unwrap(), 2);
+    assert_eq!(forced_offline::end(p, second, now).await.unwrap(), 1);
+    assert_eq!(pace::set(p, Some(&waits), 30, 600, now).await.unwrap(), 0);
+    assert_eq!(
+        channel::set(p, Some(&barred), "pilot", now).await.unwrap(),
+        0
+    );
+    let every_field = [
+        "forced_offline",
+        "latest_version",
+        "notice",
+        "report_faster",
+        "return_online",
+        "update_channel",
+    ];
+    for told in [
+        knock(&h, ID, &[]).await,
+        show(&h, &r, Says::Ordinary).await, // a repeated report
+    ] {
+        assert_eq!(told.status, StatusCode::OK);
+        assert_eq!(fields(&told), every_field);
+        let a: c::Advice = serde_json::from_str(&told.body).unwrap();
+        assert_eq!(a.report_faster.map(|f| f.every_s), Some(30));
+        assert_eq!(a.update_channel.as_deref(), Some("pilot"));
+        assert_eq!(a.forced_offline[0].fiscal_number, "4000000001");
+        assert_eq!(a.return_online[0].fiscal_number, "4000000002");
+    }
+
+    client(&h, OTHER_TAX, 1, None).await;
+    let of = |who: &str| report_of(who, 1, TAX);
+    let listed = report_of(&id(7), 1, OTHER_TAX);
+    for (is, answer) in [
+        (waiting as fn(&Resp), knock(&h, &waits, &[]).await),
+        (waiting, show(&h, &of(&waits), Says::Ordinary).await),
+        (waiting, show(&h, &of(&waits), Says::Card).await),
+        (refused, knock(&h, &barred, &[]).await),
+        (refused, show(&h, &of(&barred), Says::Ordinary).await),
+        (refused, show(&h, &of(&barred), Says::Card).await),
+        (admitted, show(&h, &listed, Says::Ordinary).await),
+        (admitted, show(&h, &r, Says::Card).await),
+    ] {
+        assert_eq!(fields(&answer), ["admission"], "{}", answer.body);
+        for field in every_field {
+            assert!(!answer.body.contains(field), "{field}: {}", answer.body);
+        }
+        is(&answer);
+    }
+
+    // Admitted, it is wished for like any other, from its first ordinary answer on.
+    admit(&h, &waits).await.unwrap();
+    assert_eq!(pace::set(p, Some(&waits), 30, 600, now).await.unwrap(), 1);
+    let told = knock(&h, &waits, &[]).await;
+    assert_eq!(fields(&told), ["latest_version", "notice", "report_faster"]);
+}
+
+/// The collector starts on a database of the schema before admission (16), whose rows stay, and
+/// on an empty one: the same schema, and the next start changes nothing.
+#[tokio::test]
+async fn it_starts_on_a_database_from_before_admission_and_on_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.sqlite");
+    let now = t("2026-12-14T08:00:00Z");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&old)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        let first: Vec<_> = before
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 16)
+            .cloned()
+            .collect();
+        assert_eq!(first.len(), 16);
+        before.migrations = Cow::Owned(first);
+        before.run(&pool).await.unwrap();
+        for sql in [
+            "INSERT INTO enrollment_keys (id, key_sha256, key_prefix, label, created_at) \
+             VALUES (1, 'k', 'pek_', 'shop', '2026-12-10T08:00:00Z')",
+            "INSERT INTO installations (install_id, secret_sha256, enrollment_key_id, \
+             first_seen_at, last_seen_at) VALUES ('aaaa0000aaaa0000aaaa0000aaaa0000', 's', 1, \
+             '2026-12-10T08:00:00Z', '2026-12-14T07:00:00Z')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        assert_eq!(pace::set(&pool, Some(ID), 30, 600, now).await.unwrap(), 1);
+        channel::set(&pool, Some(ID), "pilot", now).await.unwrap();
+        pool.close().await;
+    }
+
+    let mut schemas: Vec<Vec<(String, Option<String>)>> = Vec::new();
+    for path in [old.clone(), dir.path().join("empty.sqlite")] {
+        let first = prro_collector::state::open_db(&path).await.unwrap();
+        first.close().await;
+        let pool = prro_collector::state::open_db(&path).await.unwrap();
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(applied, (1..=17).collect::<Vec<_>>());
+        schemas.push(
+            sqlx::query_as("SELECT name, sql FROM sqlite_master ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+        );
+        let reserved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM enrollment_keys WHERE key_sha256 LIKE 'reserved:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reserved, 2);
+        let on_the_list = admission::client_add(&pool, TAX, "Кава", 1, None, now).await;
+        assert_eq!(on_the_list.unwrap(), Ok(()));
+        if path == old {
+            let by: String = sqlx::query_scalar("SELECT admitted_by FROM installations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(by, "key");
+            assert!(pace::wish(&pool, ID, now).await.unwrap().is_some());
+            let wished = channel::wish(&pool, ID).await.unwrap();
+            assert_eq!(wished.as_deref(), Some("pilot"));
+        }
+        pool.close().await;
+    }
+    assert_eq!(schemas[0], schemas[1]);
 }
 
 /// The body the gateway's tests assert it sends.

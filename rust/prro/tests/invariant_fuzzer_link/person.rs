@@ -875,9 +875,13 @@ impl Case {
             ),
             Press::GoOffline => plain(
                 "go-offline",
+                // Not held (`for_s: 0`): the lane's person presses the plain "go offline", as
+                // before the hold existed. A press WITH the hold (the button's default) is not
+                // generated yet — the lane's model of the return-online probe knows no hold.
                 ActionRequest::GoOffline {
                     fiscal_number,
                     reason,
+                    for_s: 0,
                 },
             ),
             Press::GoOnline => plain(

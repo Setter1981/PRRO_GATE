@@ -104,13 +104,12 @@ async fn post_as(target: &Target, body: Vec<u8>, gzip: bool, admission: &'static
                     return Sent::Refused(status);
                 }
                 let answer = read_answer(resp, target.max_response_bytes);
+                // First: whatever else stands beside it is not looked at.
                 if let Some(admission) = admission_in(&answer) {
                     return Sent::Admission(admission);
                 }
                 match serde_json::from_slice::<Advice>(&answer) {
-                    Ok(a) => Sent::Delivered(
-                        Some(a).filter(|a| a.latest_version.is_some() || a.notice.is_some()),
-                    ),
+                    Ok(a) => Sent::Delivered(Some(a).filter(|a| *a != Advice::default())),
                     Err(_) => Sent::Unread,
                 }
             }

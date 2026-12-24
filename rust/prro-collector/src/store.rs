@@ -4,7 +4,7 @@
 //! caller's transaction, under the write lock.
 
 use chrono::{DateTime, Timelike, Utc};
-use prro_telemetry_contract::{Pulse, PulseEvent, Report};
+use prro_telemetry_contract::{OfflineSessionTiming, Pulse, PulseEvent, Report};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::alerts;
@@ -419,7 +419,7 @@ pub async fn apply_arrived_report(
         sqlx::query(
             "UPDATE installations SET current_version = ?, current_build = ?, build_target = ?, \
              consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ?, \
-             latest_report_at = ? WHERE install_id = ?",
+             latest_report_at = ?, pace_every_s = ?, pace_left_s = ? WHERE install_id = ?",
         )
         .bind(version)
         .bind(r.gateway.build.as_deref().map(|b| truncate(b, 64)))
@@ -429,9 +429,13 @@ pub async fn apply_arrived_report(
         .bind(serde_json::to_string(&r.process).unwrap_or_default())
         .bind(r.pc_clock.as_ref().map(|c| c.skew_ms))
         .bind(&now_s)
+        .bind(r.pace.map(|p| i64::from(p.every_s)))
+        .bind(r.pace.and_then(|p| p.left_s).map(i64::from))
         .bind(id)
         .execute(&mut *conn)
         .await?;
+        crate::channel::reported(conn, id, r.updates.as_ref(), now).await?;
+        crate::forced_offline::reported(conn, id, &r.offline_wishes, now).await?;
     }
     // The PC's name for this report's alerts — after its host data (a host name) is stored.
     let name = install_name(conn, id).await;
@@ -468,6 +472,20 @@ pub async fn apply_arrived_report(
         );
     }
     if latest {
+        // Whether a row was in the newest report is read from its time (`>= latest_report_at`),
+        // kept to the second: reports sent one after another arrive within one. What the reports
+        // before this one left is made older than it; the rows this one names get its time below.
+        let before = ts(now - chrono::Duration::seconds(1));
+        for sql in [
+            "UPDATE registers SET updated_at = ?1 WHERE install_id = ?2 AND updated_at > ?1",
+            "UPDATE companions SET received_at = ?1 WHERE install_id = ?2 AND received_at > ?1",
+        ] {
+            sqlx::query(sql)
+                .bind(&before)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
         let mut healths = Vec::new();
         for reg in &r.registers {
             // A register that never worked is listed, not judged: not green, not counted.
@@ -488,8 +506,8 @@ pub async fn apply_arrived_report(
                  held_documents, oldest_non_terminal_age_s, key_expires_in_days, health, \
                  health_reasons, stopped_since, updated_at, shift_ever_opened, tax_number, \
                  org_name, point_name, address, shift_opened_at, shift_open_s, \
-                 not_final_documents) \
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 not_final_documents, settings_json, cashiers) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, register_key) DO UPDATE SET \
                  ordinal = excluded.ordinal, \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
@@ -508,7 +526,8 @@ pub async fn apply_arrived_report(
                  point_name = excluded.point_name, address = excluded.address, \
                  shift_opened_at = excluded.shift_opened_at, \
                  shift_open_s = excluded.shift_open_s, \
-                 not_final_documents = excluded.not_final_documents",
+                 not_final_documents = excluded.not_final_documents, \
+                 settings_json = excluded.settings_json, cashiers = excluded.cashiers",
             )
             .bind(id)
             .bind(register_key(&reg.fiscal_number, reg.ordinal))
@@ -537,6 +556,12 @@ pub async fn apply_arrived_report(
                 reg.not_final_documents
                     .map(|n| n.min(i64::MAX as u64) as i64),
             )
+            .bind(
+                reg.settings
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok()),
+            )
+            .bind(reg.cashiers.map(i64::from))
             .execute(&mut *conn)
             .await?;
         }
@@ -590,6 +615,9 @@ pub async fn apply_arrived_report(
         .bind(o.spent.min(i64::MAX as u64) as i64)
         .execute(&mut *conn)
         .await?;
+    }
+    for o in r.offline_sessions.iter().take(1000) {
+        offline_session_seen(conn, r, o, latest, &now_s).await?;
     }
     for (kind, list) in [
         ("refusal", &r.counters.refusals),
@@ -815,6 +843,110 @@ pub async fn apply_arrived_report(
         .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+/// One offline session of a report onto its row (schema 12). A newer report's values replace the
+/// row's, and one it does not carry leaves what is known; a report older than the one the row was
+/// last taken from (it came late) only fills in what is not known. The counts and "held" of a
+/// session only grow.
+async fn offline_session_seen(
+    conn: &mut SqliteConnection,
+    r: &Report,
+    o: &OfflineSessionTiming,
+    latest: bool,
+    now_s: &str,
+) -> sqlx::Result<()> {
+    let id = r.install_id.as_str();
+    let key = report_register_key(r, o.register_ordinal);
+    let session = truncate(&o.session, 64);
+    let reported_at = truncate(&r.sent_at, 64);
+    let row_from: Option<String> = sqlx::query_scalar(
+        "SELECT reported_at FROM offline_sessions \
+         WHERE install_id = ? AND register_key = ? AND session = ?",
+    )
+    .bind(id)
+    .bind(&key)
+    .bind(session)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let newer = latest || row_from.is_none_or(|at| at.as_str() <= reported_at);
+    // What a report may not carry: the reported value first or the known one first.
+    let set = [
+        "opened_at",
+        "ended_at",
+        "ended_as",
+        "link_lost_at",
+        "went_offline_by",
+        "last_failed_probe_at",
+        "probes_failed",
+        "link_detected_at",
+        "returned_by",
+        "operator_go_online_at",
+        "drain_started_at",
+        "drain_finished_at",
+        "node_online_at",
+        "documents_json",
+    ]
+    .map(|col| {
+        if newer {
+            format!("{col} = COALESCE(excluded.{col}, offline_sessions.{col})")
+        } else {
+            format!("{col} = COALESCE(offline_sessions.{col}, excluded.{col})")
+        }
+    })
+    .join(", ");
+    let whole = if newer {
+        // The hold too: a report without one says it is over.
+        "state = excluded.state, reported_at = excluded.reported_at, \
+         held_by = excluded.held_by, held_until = excluded.held_until, "
+    } else {
+        ""
+    };
+    let text = |v: &Option<String>| v.as_deref().map(|t| truncate(t, 64).to_string());
+    let num = |v: u64| v.min(i64::MAX as u64) as i64;
+    sqlx::query(&format!(
+        "INSERT INTO offline_sessions (install_id, register_key, session, state, opened_at, \
+         ended_at, ended_as, link_lost_at, went_offline_by, last_failed_probe_at, \
+         probes_failed, link_detected_at, returned_by, operator_go_online_at, drain_started_at, \
+         drain_finished_at, node_online_at, documents_json, drain_interrupts, \
+         drain_passes_partial, held, held_by, held_until, reported_at, updated_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(install_id, register_key, session) DO UPDATE SET {whole}{set}, \
+         drain_interrupts = MAX(offline_sessions.drain_interrupts, excluded.drain_interrupts), \
+         drain_passes_partial = \
+           MAX(offline_sessions.drain_passes_partial, excluded.drain_passes_partial), \
+         held = MAX(offline_sessions.held, excluded.held), updated_at = excluded.updated_at"
+    ))
+    .bind(id)
+    .bind(&key)
+    .bind(session)
+    .bind(truncate(&o.state, 32))
+    .bind(text(&o.opened_at))
+    .bind(text(&o.ended_at))
+    .bind(text(&o.ended_as))
+    .bind(text(&o.link_lost_at))
+    .bind(text(&o.went_offline_by))
+    .bind(text(&o.last_failed_probe_at))
+    .bind(o.probes_failed.map(num))
+    .bind(text(&o.link_detected_at))
+    .bind(text(&o.returned_by))
+    .bind(text(&o.operator_go_online_at))
+    .bind(text(&o.drain_started_at))
+    .bind(text(&o.drain_finished_at))
+    .bind(text(&o.node_online_at))
+    .bind((!o.documents.is_empty()).then(|| {
+        serde_json::to_string(&o.documents.iter().take(256).collect::<Vec<_>>()).unwrap_or_default()
+    }))
+    .bind(num(o.drain_interrupts))
+    .bind(num(o.drain_passes_partial))
+    .bind(o.held)
+    .bind(text(&o.held_by))
+    .bind(o.held_until.as_deref().and_then(parse_ts).map(ts))
+    .bind(reported_at)
+    .bind(now_s)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

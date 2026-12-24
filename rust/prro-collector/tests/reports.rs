@@ -173,16 +173,20 @@ async fn seed(h: &H) {
     r.gateway.target = Some("x86_64-pc-windows-msvc".into());
     r.counters = c::Counters::default();
     r.registers = vec![open, held, quiet];
-    r.companions = vec![mirror(
-        200,
-        "2026-12-14T12:00:00Z",
-        &[
-            ("match", 5),
-            ("diverged", 0),
-            ("not_mirrored", 1),
-            ("not_mirrored.X", 1),
-        ],
-    )];
+    r.companions = vec![
+        mirror(
+            200,
+            "2026-12-14T12:00:00Z",
+            &[
+                ("match", 5),
+                ("diverged", 0),
+                ("not_mirrored", 1),
+                ("not_mirrored.X", 1),
+            ],
+        ),
+        // The recorder runs on: a report names every companion there is.
+        tee(77, "2026-12-13T06:00:00Z", 145),
+    ];
     post_report(h, &r, SECRET).await;
     set_label(&h.st.pool, A, Some("Кава-ПК")).await.unwrap();
     // B: an older gateway — no names, no tax number.

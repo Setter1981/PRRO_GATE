@@ -1,9 +1,11 @@
 # Deploying prro-collector beside an existing site
 
 One binary, one config, one SQLite file. It listens on loopback; the site's web server forwards
-one sub-path (or one host name) to it over TLS. It only observes: its answer to an admitted
-gateway is the `[advice]` from the config, to one that is not — whether it waits, has just been
-admitted or is refused (§8) — and nothing else.
+one sub-path (or one host name) to it over TLS. It observes: its answer to an admitted gateway is
+the `[advice]` from the config, which the gateway only shows, and — where it was asked for
+(section 6) — a wish for more frequent reports for a while, for another update channel, or for a
+register to go offline for a term. To a gateway that is not admitted: whether it waits, has just
+been admitted or is refused (§8). Nothing else.
 
 ## 1. Install
 
@@ -179,7 +181,24 @@ Going back to an older binary after a migration has run: it refuses the newer da
   repeat (the same number, a period that is not later) is still dropped. An installation
   whose last period end is not known (NULL) is treated as before until its next accepted
   report.
-
+- `0012_offline_sessions` — `offline_sessions`: one row per (installation, register, offline
+  session) with the moments of its stages — opened, link lost, link detected, backlog delivery
+  started and finished, back online, ended — the documents by type and state, how many times the
+  delivery was interrupted, whether a document was held. Each report completes the row; a moment
+  a report does not carry never erases a known one, and a late report only fills in what is not
+  known. NULL — not known. Shown on the PC's page («Офлайн-сесії»), exported whole, kept for
+  `[retention] events_days` after its last report. Additive; empty until a gateway sends them.
+- `0013_report_pace` — `report_pace`: the more frequent reports asked of an installation (every
+  N seconds, until when); on `installations`: `pace_every_s` / `pace_left_s`, the pace its newest
+  report says it was made under (NULL from an older gateway). Additive.
+- `0014_update_channel` — `channel_wishes`: the update channel wished for an installation, how many
+  reports have come since, when one showed it; on `installations`: `updates_json`, what the newest
+  report says of the gateway's updates (NULL from an older gateway). Additive.
+- `0015_offline_wishes` — `offline_wishes`: the last wish for each register to go offline for a term
+  or to end that term, and what the gateway said of it; on `offline_sessions`: `held_by` /
+  `held_until`, the register's hold as the newest report says it. Additive.
+- `0016_register_settings` — on `registers`: `settings_json` (how the register is set up) and
+  `cashiers` (how many with a key), as the newest report says; NULL from an older gateway. Additive.
 - `0017_admission` — `installations.admitted_by` (`key` for every row from before),
   `admission_cards`, `expected_clients` (§8), and two reserved rows of `enrollment_keys` that
   the installations admitted without a key hang on: they are no keys, `revoke-key` refuses
@@ -257,6 +276,61 @@ prro-collector set-chain --config … --tax-number 12345678 --name "Кавова
 prro-collector set-chain --config … --tax-number 12345678 --clear
 ```
 
+**More frequent reports for a while** (`<id>` is the full id; the PC's page has the same form):
+
+```sh
+prro-collector set-pace   --config … --install-id <id> --every 30 --for 2h
+prro-collector set-pace   --config … --all --every 60 --for 30m     # every installation known now
+prro-collector clear-pace --config … --install-id <id>              # or --all
+```
+
+The wish goes with every answer to that PC — to its reports and to its pulses — with the seconds
+left, so the PC takes it up within its pulse period (5 minutes by default) and ends it by itself;
+cancelled, it is back at its own interval after the next answer. A gateway takes no less than 30 s
+and no more than 24 h at a time, and one older than this ignores it: «За останнім звітом» on the
+PC's page says which interval its newest report was made under. The cost: at 30 s a PC sends 2 880
+reports a day instead of 96 — by the figures of section 4 about 9 MB of traffic and 7.5 MB of
+database a day per PC, the raw reports kept `[retention] raw_reports_days` or until `db_max_bytes`
+evicts the oldest ones of ALL the PCs.
+
+Another update channel (or on the PC's page, «Оновлення шлюзу»):
+
+```sh
+prro-collector set-channel   --config … --install-id <id> --channel pilot
+prro-collector set-channel   --config … --all --channel pilot         # every installation known now
+prro-collector clear-channel --config … --install-id <id>             # or --all: while it waits
+```
+
+Publish the release to the channel FIRST, then wish it: the gateway fetches and verifies the
+channel's manifest before it switches, and refuses a channel that has none. The wish is named in
+every answer until a report shows the channel, and never again after: whoever changes the channel on
+the PC later is not overruled. The page: «Канал: demo → pilot (очікує)»; «не виконано» with the
+gateway's reason, or without one after three reports that show another channel (an older gateway
+ignores the wish). A refused wish goes on being named, and the gateway tries it again at its check
+interval, until `clear-channel`. The switch changes where releases come from and nothing else:
+updates off, and "only by the button", stand; the program is never downgraded — a PC moved to a
+channel with an older release waits there for a newer one. To move a PC back, wish its old channel.
+
+**A register offline by command**, when the tax service answers, but wrongly (or on the PC's page,
+«Офлайн за командою»):
+
+```sh
+prro-collector force-offline --config … --register <fiscal number> --for 2h   # one register
+prro-collector force-offline --config … --install-id <id>                     # every register of a PC
+prro-collector force-offline --config … --all --for 30m       # every register; asks for a word
+prro-collector return-online --config … --register <fiscal number>            # or as above
+```
+
+The term (2 hours when none is given, no longest one) runs from the command, not from when the PC
+hears of it: that is with its next pulse or report, up to 5 minutes later. Until it ends the
+register sells offline and does not ask the tax service whether it is back; then it asks by itself,
+and goes online when it is answered. `return-online` ends the term early and does no more than that.
+The gateway may refuse, and says why on the page: no offline codes, the month's offline time spent,
+offline off for the register, a document on its way, a term set by a person at the PC, or
+`[offline] collector_may_force = false` in its config. A refused wish goes on being sent until its
+term is over. The gateway ends a term by itself when its offline limits or the last offline codes
+would stop the sales. An older gateway ignores the wish: «строк минув, не виконано».
+
 ## 7. The overview and the days
 
 Every daily figure belongs to the SHOPS' day, `[alerts] time_zone` (default `Europe/Kyiv`):
@@ -309,6 +383,9 @@ last and how often it asked. Nothing else of what it sent is stored. A waiting g
 reports and sends only its pulse and, once per report interval, that card (`POST /v1/reports` with the
 header `X-Prro-Admission: card`); a card send with anything else in it is refused with 400. An older
 gateway without a key gets 401 as before.
+
+The wishes of section 6 are for admitted installations: the commands and pages do not know a
+waiting or refused one, its answer carries none, and a gateway takes none from such an answer.
 
 It is let in by one of three:
 

@@ -33,6 +33,7 @@ use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTi
 use crate::db::models::enums::DocType;
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
+use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
 use crate::services::reconciliation::operator_completion::DeliverRestRefused;
 
@@ -561,7 +562,7 @@ async fn render(
             any = true;
             body.push_str(&format!(
                 "<details class=\"card\"><summary><h3>Перейти в офлайн</h3></summary><form method=\"post\" \
-                 action=\"{base}/go-offline\" class=\"row-form\">{csrf}{reason_field}\
+                 action=\"{base}/go-offline\" class=\"row-form\">{csrf}{reason_field}{HOLD_FIELD}\
                  <div><button class=\"secondary\" type=\"submit\">Перейти в офлайн…</button></div></form></details>\
                  <details class=\"card\"><summary><h3>Запросити офлайн-коди</h3></summary><form method=\"post\" \
                  action=\"{base}/request-offline-codes\" class=\"row-form\">{csrf}\
@@ -589,6 +590,23 @@ async fn render(
         }
         if matches!(mode_s.as_str(), "OFFLINE" | "GOING_OFFLINE") {
             any = true;
+            let hold = match offline_hold::shown(pool, fiscal_number, chrono::Utc::now()).await {
+                Ok(h) => h,
+                Err(e) => return internal_error("offline hold", &e),
+            };
+            if let Some(hold) = hold {
+                body.push_str(&format!(
+                    "<div class=\"card\"><h3>Офлайн за командою до {}</h3><p>Команду дано: {}. \
+                     До цього часу служба не повертає касу онлайн, навіть коли ДПС відповідає; \
+                     далі спитає ДПС і поверне касу сама. Раніше — якщо вичерпано ліміт офлайну \
+                     або офлайн-коди.</p><form method=\"post\" action=\"{base}/go-offline\" \
+                     class=\"row-form\">{csrf}{reason_field}{HOLD_FIELD}\
+                     <div><button class=\"secondary\" type=\"submit\">Змінити термін…</button></div>\
+                     </form></div>",
+                    html::kyiv(hold.until),
+                    held_by(&hold.by)
+                ));
+            }
             body.push_str(&format!(
                 "<div class=\"card\"><h3>Повернутися онлайн</h3><form method=\"post\" \
                  action=\"{base}/go-online\" class=\"row-form\">{csrf}{reason_field}\
@@ -681,6 +699,28 @@ async fn render(
     .await;
     *resp.status_mut() = status;
     resp
+}
+
+/// The term of a go-offline, as the form asks it: two hours unless changed
+/// ([`offline_hold::DEFAULT_S`]).
+const HOLD_FIELD: &str = "<div><label>На скільки (2h — години, 30m — хвилини)</label>\
+     <input name=\"for\" value=\"2h\" required></div>";
+
+/// The term a go-offline form carries; without the field — the default.
+fn hold_term(form: &HashMap<String, String>) -> Result<u32, String> {
+    match form.get("for") {
+        Some(typed) => offline_hold::parse_term(typed),
+        None => Ok(offline_hold::DEFAULT_S),
+    }
+}
+
+/// Who ordered the offline, in words.
+fn held_by(by: &str) -> &'static str {
+    match by {
+        offline_hold::BY_COLLECTOR => "розробник (збирач звітів)",
+        super::AUDIT_ACTOR => "на цій сторінці",
+        _ => "командою prro admin",
+    }
 }
 
 /// «Прийняти касу заново» — for a register the start's tip guard blocked on a mismatch: what
@@ -782,9 +822,11 @@ fn request_from_form(
         },
         "resume-delivery" => ActionRequest::ResumeDelivery { fiscal_number },
         "retry-delivery" => ActionRequest::RetryDelivery { fiscal_number },
+        // A term that cannot be read is refused before this (`post`).
         "go-offline" => ActionRequest::GoOffline {
             fiscal_number,
             reason: text("reason"),
+            for_s: hold_term(form).unwrap_or(offline_hold::DEFAULT_S),
         },
         "go-online" => ActionRequest::GoOnline {
             fiscal_number,
@@ -828,6 +870,22 @@ pub(super) async fn post(
     let Some(request) = request_from_form(&command, &fiscal_number, &form) else {
         return super::pages::not_found().await;
     };
+    if let (ActionRequest::GoOffline { .. }, Err(msg)) = (&request, hold_term(&form)) {
+        let shown = Shown {
+            tone: Tone::Bad,
+            message: "Вкажіть, на скільки перейти в офлайн: 2h — дві години, 30m — тридцять \
+                      хвилин. Нічого не змінено."
+                .to_string(),
+            cli: vec![format!("prro admin go-offline: --for {msg}")],
+        };
+        return render(
+            &st,
+            &sess,
+            &fiscal_number,
+            Some((StatusCode::BAD_REQUEST, shown)),
+        )
+        .await;
+    }
     let action = match request.parse() {
         Ok(a) => a,
         Err(msg) => {
@@ -1013,14 +1071,16 @@ async fn confirm_page(
             ),
             Vec::new(),
         ),
-        ActionRequest::GoOffline { reason, .. } => (
+        ActionRequest::GoOffline { reason, for_s, .. } => (
             "Перейти в офлайн",
             format!(
                 "Каса перейде в офлайн: чеки підписуватимуться офлайн-кодами і дійдуть до ДПС \
                  пізніше. Офлайн обмежено законом (36 годин поспіль, 168 годин на місяць). \
-                 Причина піде в журнал: «{reason}»."
+                 Термін: {} — весь цей час служба не повертає касу онлайн, навіть коли ДПС \
+                 відповідає; потім поверне сама. Причина піде в журнал: «{reason}».",
+                html::hours_minutes(i64::from(*for_s))
             ),
-            vec![("reason", reason.clone())],
+            vec![("reason", reason.clone()), ("for", format!("{for_s}s"))],
         ),
         ActionRequest::GoOnline { reason, .. } => (
             "Повернутися онлайн",
@@ -1270,10 +1330,17 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             }
             (Tone::Ok, s)
         }
-        ActionOutcome::WentOffline(_) => (
-            Tone::Ok,
-            "Касу переведено в офлайн, відкрито офлайн-сесію.".to_string(),
-        ),
+        ActionOutcome::WentOffline(o) => {
+            let did = if o.hold_replaced {
+                "Каса вже в офлайні за командою: термін змінено."
+            } else {
+                "Касу переведено в офлайн, відкрито офлайн-сесію."
+            };
+            let until = o.hold_until.map_or(String::new(), |t| {
+                format!(" Офлайн триматиметься до {}.", html::kyiv(t))
+            });
+            (Tone::Ok, format!("{did}{until}"))
+        }
         ActionOutcome::WentOnline(_) => (
             Tone::Ok,
             "Каса повертається онлайн: служба дошле офлайн-документи і перейде в онлайн сама."

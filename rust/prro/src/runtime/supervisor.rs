@@ -47,7 +47,8 @@ use crate::runtime::registry_reload::{self, Reloader};
 use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
 use crate::services::offline_sync::auto_replenish;
 use crate::services::offline_sync::drain_interrupt::Cause as DrainInterruptCause;
-use crate::services::offline_sync::return_online_probe::{run_tick_for_fn, TickOutcome};
+use crate::services::offline_sync::offline_hold;
+use crate::services::offline_sync::return_online_probe::TickOutcome;
 use crate::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -523,6 +524,8 @@ where
     // (`update::controller::UpdateController::install_at_start`: it asks for the install, which
     // is a stop of this round).
     if let Some(updates) = app.updates() {
+        // First: which channel it comes from — an address changed in the config drops the switch.
+        updates.take_up_channel(app.db()).await;
         updates.install_at_start(app.db()).await;
     }
     // A stop asked for while the service started (a signal, or that install) is honoured
@@ -712,6 +715,13 @@ where
             ),
         ));
     }
+    // The operator actions that change the ledger (`operator_actions`): ONE runner, shared by
+    // the admin page, the control channel and the collector's offline wishes (telemetry) — the
+    // service's app (its per-register write lease) and the registry in force.
+    let actions = Arc::new(crate::operator_actions::ActionRunner::in_service(
+        app.clone(),
+        live.clone(),
+    ));
     // Telemetry (`telemetry`): sends nothing without the operator's consent AND
     // `[telemetry] url`; without an address the loop is not started at all.
     let telemetry_handle = crate::telemetry::TelemetryHandle::new(
@@ -723,7 +733,9 @@ where
     if app.config().telemetry.url().is_some() {
         let runner =
             crate::telemetry::runner::Runner::new(app.db().clone(), telemetry_handle.clone())
-                .with_clock_check(clock_check.clone());
+                .with_clock_check(clock_check.clone())
+                .with_updates(app.updates().cloned())
+                .with_actions(actions.clone());
         tasks.push(SupervisedTask::runs_until_shutdown(
             "telemetry",
             crate::telemetry::runner::spawn_loop(
@@ -778,13 +790,6 @@ where
     tasks.push(SupervisedTask::graceful(
         "ingress-fronts",
         spawn_fronts_task(Arc::clone(&fronts), own_fronts, shutdown_rx.clone()),
-    ));
-    // The operator actions that change the ledger (`operator_actions`): ONE runner, shared by
-    // the admin page and the control channel — the service's app (its per-register write
-    // lease) and the registry in force.
-    let actions = Arc::new(crate::operator_actions::ActionRunner::in_service(
-        app.clone(),
-        live.clone(),
     ));
     // Self-update: what `install` judges by (this service's write paths, ledger and operator
     // actions), and the loop — only with `[updates] enabled = true`.
@@ -1720,7 +1725,8 @@ pub async fn probe_tick_under_shutdown_for_testing(
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
 ) {
-    probe_tick(app, registry, fn_ids, shutdown).await;
+    let holds = offline_hold::Deadlines::default();
+    probe_tick(app, registry, fn_ids, &holds, shutdown).await;
 }
 
 /// The supervisor's online-convergence pass ([`convergence_tick`], the real one) over `fn_ids`,
@@ -2526,6 +2532,8 @@ fn spawn_probe_loop(
         let codes = app.config().offline.auto_replenish();
         let mut codes_due = auto_replenish::Schedule::starting(std::time::Instant::now());
         let mut codes_memory = auto_replenish::Memory::default();
+        // When the holds of ordered offlines end, by this run's monotonic clock.
+        let holds = offline_hold::Deadlines::default();
         // F1 INVARIANT: this loop must return `Ok(())` ONLY (on watch-exit).
         // A `?`/`return Err(_)` added here would surface as a pre-flip
         // loop-death → CRITICAL audit + process restart.  Per-FN errors are
@@ -2543,7 +2551,7 @@ fn spawn_probe_loop(
                     // The registry in force at this tick, and its registers.
                     let registry = live.current();
                     let fn_ids = registered(&registry);
-                    probe_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
+                    probe_tick(&app, &registry, &fn_ids, &holds, &tick_shutdown).await;
                     // The cashiers' roles ride on this loop: read from the tax service
                     // on its first tick (not at boot — an unreachable service must not
                     // delay the start), then on `RefreshSchedule`'s terms.
@@ -2630,7 +2638,8 @@ fn registered(registry: &BindingsRegistry) -> Vec<String> {
 }
 
 /// One return-online probe pass over all FNs.  Rebuilds `fn_sign` FRESH per FN
-/// then delegates to [`run_tick_for_fn`] (read-only over the wire — flips
+/// then delegates to [`offline_hold::probe_unless_held`] — a register held
+/// offline by a command is passed by, any other is probed (read-only over the wire — flips
 /// `Offline → GoingOnline` on a reachable DPS).  A register it moved is drained
 /// AT ONCE, in this same pass ([`drain_register`]: the backlog flush + final
 /// `GoingOnline → Online`, or back to `Offline`): in `GOING_ONLINE` every sale is
@@ -2643,6 +2652,7 @@ async fn probe_tick(
     app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
+    holds: &offline_hold::Deadlines,
     shutdown: &watch::Receiver<bool>,
 ) {
     for fn_id in fn_ids {
@@ -2673,7 +2683,18 @@ async fn probe_tick(
                 continue;
             }
         };
-        match run_tick_for_fn(app.db(), b.dps.as_ref(), fn_id, &fn_sign).await {
+        match offline_hold::probe_unless_held(
+            app.db(),
+            holds,
+            &crate::services::time_budget::SystemClock,
+            std::time::Instant::now(),
+            app.config().offline.enforcement_toggles(),
+            b.dps.as_ref(),
+            fn_id,
+            &fn_sign,
+        )
+        .await
+        {
             // The probe holds nothing here (its mode flip is one committed transaction, no lock).
             // Not on a shutdown: the next start's drain takes a register left `GOING_ONLINE`.
             Ok(TickOutcome::Success { .. }) if !*shutdown.borrow() => {

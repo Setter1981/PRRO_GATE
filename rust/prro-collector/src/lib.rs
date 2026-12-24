@@ -1,9 +1,11 @@
 //! The PRRO telemetry collector: receives opt-in reports and pulses from gateways, keeps their
 //! aggregates in one SQLite file, shows them on simple pages and alerts to Telegram.
 //!
-//! It OBSERVES. Its only answer to a gateway is the configured [`Advice`] (latest version,
-//! notice); there are no commands to gateways, ever. A new installation without an enrollment
-//! key gets no advice either, only where its admission stands ([`admission`]).
+//! It OBSERVES. Its only answer to an admitted gateway is an [`Advice`]: the configured latest
+//! version and notice, which the gateway only shows, and the wishes it acts on, within its own
+//! limits: more frequent reports for a while ([`pace`]), another update channel ([`channel`]),
+//! and a register sent offline for a term ([`forced_offline`]). A new installation without an
+//! enrollment key gets none of it, only where its admission stands ([`admission`]).
 //!
 //! [`Advice`]: prro_telemetry_contract::Advice
 
@@ -11,8 +13,10 @@ pub mod admission;
 pub mod admission_page;
 pub mod alerts;
 pub mod auth;
+pub mod channel;
 pub mod config;
 pub mod export;
+pub mod forced_offline;
 pub mod gzip;
 pub mod health;
 pub mod ingest;
@@ -20,6 +24,7 @@ pub mod limits;
 pub mod logfile;
 pub mod names;
 pub mod overview;
+pub mod pace;
 pub mod reports;
 pub mod retention;
 pub mod silence;

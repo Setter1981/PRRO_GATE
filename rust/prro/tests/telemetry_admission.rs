@@ -617,6 +617,92 @@ async fn told_to_wait_right_after_being_admitted_it_waits_and_does_not_repeat() 
     assert_eq!(g.queued(), [1]);
 }
 
+const SILENT: (u16, &str) = (503, "");
+/// The collector's wish for a report every 30 s: in an ordinary answer, and beside one about
+/// admission (no collector of ours puts it there).
+const FASTER: (u16, &str) = (200, r#"{"report_faster":{"every_s":30,"for_s":86400}}"#);
+const WAITING_FASTER: (u16, &str) = (
+    202,
+    r#"{"admission":"waiting","report_faster":{"every_s":30,"for_s":86400}}"#,
+);
+const ADMITTED_FASTER: (u16, &str) = (
+    200,
+    r#"{"admission":"admitted","report_faster":{"every_s":30,"for_s":86400}}"#,
+);
+
+/// The loop looks every 5 s, from `from` up to but not at `to`.
+async fn look(r: &mut Runner, from: i64, to: i64) {
+    for secs in (from..to).step_by(5) {
+        tick(r, secs).await;
+    }
+}
+
+/// The collector's faster pace is no road around the waiting: waiting, or not answered yet, the
+/// gateway makes its reports at its own interval and sends none, whatever stands beside the
+/// answer; and an answer to a card brings no pace even when it admits.
+#[tokio::test]
+async fn no_faster_pace_is_taken_with_an_answer_about_admission_or_to_a_card() {
+    for (pulse, card, cards) in [
+        (WAITING_FASTER, WAITING_FASTER, 2),
+        (SILENT, WAITING_FASTER, 2),
+        // Not answered: the card goes at the backoff, 0, 60, 180, 420 and 900 s.
+        (SILENT, SILENT, 5),
+    ] {
+        let s = stub(pulse, card, ORDINARY).await;
+        let g = Gw::new(&s.url, "").await;
+        look(&mut g.runner(&s.url, ""), 0, 905).await;
+        assert_eq!(s.reports(), vec![Got::Card; cards], "{pulse:?} {card:?}");
+        assert_eq!(g.queued(), [1, 2], "{pulse:?} {card:?}: one per 900 s");
+    }
+    for card in [ADMITTED_FASTER, FASTER] {
+        let s = stub(SILENT, card, SILENT).await;
+        let g = Gw::new(&s.url, "").await;
+        let mut r = g.runner(&s.url, "");
+        look(&mut r, 0, 900).await;
+        assert_eq!(s.reports()[..2], [Got::Card, Got::Queue(1)]);
+        assert_eq!(g.standing().await, Standing::Admitted);
+        assert_eq!(g.queued(), [1], "{card:?}: no second report before 900 s");
+        // The twin: the same wish in the answer to a report is taken up.
+        s.set(|a| a.queue = FASTER);
+        look(&mut r, 900, 1000).await;
+        assert!(s.reports().contains(&Got::Queue(4)), "{card:?}");
+    }
+}
+
+/// Told to wait — by the answer to a report or to a pulse — while the faster pace lasts: the pace
+/// is over, and the card goes once per the gateway's own interval, not every 30 s.
+#[tokio::test]
+async fn told_to_wait_the_faster_pace_is_over() {
+    let s = stub(FASTER, WAITING, FASTER).await;
+    let g = Gw::new(&s.url, "").await;
+    let mut r = g.runner(&s.url, "");
+    look(&mut r, 0, 90).await;
+    assert_eq!(s.reports(), [1, 2, 3].map(Got::Queue), "the pace holds");
+    s.set(|a| {
+        a.pulse = SILENT;
+        a.queue = WAITING;
+    });
+    look(&mut r, 90, 990).await;
+    assert_eq!(s.reports(), [Got::Queue(4)], "it was told, and is quiet");
+    assert_eq!(g.queued(), [4]);
+    tick(&mut r, 990).await;
+    assert_eq!(s.reports(), [Got::Card]);
+    assert_eq!(g.queued(), [4, 5]);
+
+    let s = stub(FASTER, WAITING, FASTER).await;
+    let g = Gw::new(&s.url, "").await;
+    let mut r = g.runner(&s.url, "");
+    look(&mut r, 0, 300).await;
+    assert_eq!(s.reports().len(), 10);
+    s.set(|a| a.pulse = WAITING);
+    look(&mut r, 300, 1170).await;
+    assert_eq!(s.reports(), [Got::Card], "told by the pulse at 300 s");
+    assert_eq!(g.queued(), [0u64; 0], "the last report was made at 270 s");
+    look(&mut r, 1170, 1205).await;
+    assert_eq!(s.reports(), [Got::Card]);
+    assert_eq!(g.queued(), [11]);
+}
+
 #[tokio::test]
 async fn the_command_says_that_it_waits_or_is_refused_with_the_install_id() {
     let g = Gw::new("http://127.0.0.1:9", "").await;
