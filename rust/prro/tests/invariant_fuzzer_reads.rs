@@ -230,6 +230,36 @@ fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_
     reads::run_case_masked(&case, false, false);
 }
 
+/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7): the process dies over a
+/// shift open the tax service took; the start is told "no document", once, and sends it to manual
+/// reconciliation; the POS asks again, as it must after no answer, and is refused for good.
+#[test]
+#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a shift open whose process died is \
+            refused for good after one \"no document\" to a start"]
+fn p12_a_shift_open_whose_process_died_is_not_refused_after_no_document_was_told_to_a_start() {
+    reads::run_case_masked(&a_shift_open_whose_process_died(), true, false);
+}
+
+fn a_shift_open_whose_process_died() -> ReadsCase {
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops: vec![
+            Op::RefuseAt { n: 5 },
+            Op::ZReport { reg: 0 },
+            Op::Kill { n: 1, took: true },
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::ReadFault {
+                reg: 0,
+                kind: FaultKind::EmptyAnswer,
+                calls: 1,
+            },
+            Op::Reboot,
+        ],
+    }
+}
+
 /// An offline sale, its receipt printed (answered done), `then`; the drain sends it, the tax service
 /// takes it, the answer to its confirmation is lost; the drain's next pass is told "no document",
 /// once, and sends it to manual reconciliation; `last`.

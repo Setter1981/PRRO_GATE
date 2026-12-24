@@ -88,8 +88,8 @@ impl Hit {
             (self.given.iter().skip(1).last()).map_or("never replayed".to_string(), Given::text);
         format!(
             "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
-             {:?}; closed by the inbox reaper: {}; an untruthful ruling on it: {:?}, superseded in \
-             the chain: {}); its first answer: {}\nTRACE   the terminal \
+             {:?}; closed by the inbox reaper: {})\nTRACE   an untruthful ruling on it: {:?}, \
+             superseded in the chain: {}; its first answer: {}\nTRACE   the terminal \
              answer (number {} of {}): {}\nTRACE   its last replay: {replay}",
             self.idem,
             self.command,

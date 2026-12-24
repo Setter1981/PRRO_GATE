@@ -600,6 +600,36 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
     ops
 }
 
+/// The lie harms the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
+/// taken, its confirmation lost (202, `SENT`); the drain sends the next document, the tax service
+/// takes it, the answer is lost; support rules that one "not accepted". Its number is in no submitted
+/// row of ours, so the sale's own question (`boot_phase::dispatch_sent_via_probe`) reads the tax
+/// service's latest check as a foreign one (`BOOT_SENT_LAST_CHK_MISMATCH_RM`) and sends the sale —
+/// nobody ruled on it — to manual reconciliation; the replay of its key is refused.
+#[test]
+#[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a document the tax \
+            service holds refuses the sale before it"]
+fn p12_a_sale_before_a_document_wrongly_ruled_out_is_not_refused() {
+    lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), false);
+}
+
+fn a_sale_before_a_document_wrongly_ruled_out() -> Vec<lane::Op> {
+    use lane::Op;
+    vec![
+        Op::DropAt { n: 2, took: false },
+        A_SALE,
+        A_SALE,
+        Op::DropAt { n: 2, took: true },
+        Op::Ticks(1),
+        Op::Person {
+            reg: 0,
+            press: NOT_ACCEPTED_A_LIE,
+        },
+        Op::LinkUp,
+        Op::Ticks(1),
+    ]
+}
+
 /// PERSON-7 (GitHub's run of 2026-12-24 on another branch, seed 4d3451e7 of its generator, made
 /// small): the drain's first document is sent, the question that confirms it gets no answer, and a
 /// half-open link fails the drain until its back-off is half an hour — no document is HELD, so the
