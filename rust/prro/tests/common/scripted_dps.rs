@@ -242,6 +242,22 @@ pub struct ServerRules {
     /// Needs the registers' simulated servers to share one [`KeyShiftRegistry`]
     /// ([`PeerLedger::share_key_registry`]).
     pub one_shift_per_key: bool,
+    /// Rule 8 — a code request is answered with the register's WHOLE unused stock, topped up to the
+    /// size asked for ([`PeerLedger::process_code_request`]; off: SIZE fresh codes). The observed
+    /// facts are experiments E42, E45, E47 and E13a of the live TEST server, as this slice was given
+    /// them (`LIVE_SERVER_BEHAVIOUR.md` itself has only the side observation "89 codes for 6 asked"
+    /// and E13):
+    /// - a stock larger than the size comes back whole (size 3, stock 96: all 96);
+    /// - a smaller one is topped up to it (size 100, stock 96: the 96 and 4 new);
+    /// - the same request again gives the identical list;
+    /// - a code of a document the service REFUSED stays in the stock (a refused BEGIN's);
+    /// - a code leaves the stock when a document carrying it is TAKEN (E13a: its second use is
+    ///   refused) — whether or not the register heard so.
+    ///
+    /// AN ASSUMPTION, never tried live: a code the register has spent on an offline document not
+    /// delivered yet is still in the stock — the service returns every code it has not seen used
+    /// (E45, E51), and it cannot have seen an undelivered document.
+    pub unused_code_stock: bool,
 }
 
 impl ServerRules {
@@ -255,9 +271,10 @@ impl ServerRules {
         single_use_codes: false,
         one_signer_per_shift: false,
         one_shift_per_key: false,
+        unused_code_stock: false,
     };
 
-    /// Every rule on — the tax server as the live experiments of 2026-12-12/13 found it.
+    /// Every rule on — the tax server as the live experiments found it.
     pub const REALISTIC: Self = Self {
         shift_state: true,
         offline_session: true,
@@ -267,6 +284,7 @@ impl ServerRules {
         single_use_codes: true,
         one_signer_per_shift: true,
         one_shift_per_key: true,
+        unused_code_stock: true,
     };
 
     /// Does any switched-on rule read the document's signer? Only then is it looked up.
@@ -501,6 +519,13 @@ struct PeerInner {
     /// (no tip move, no latest check, no fiscal id issued) — a planted fault, armed only by
     /// [`PeerLedger::forget_next_acceptance`] (the stop-reason oracle's S2 pin). 0 by default.
     forget_acceptances: usize,
+    /// Fuzzer link lane — every offline code this server gave the register, each once, in the order
+    /// first given: the ones it is told of ([`PeerLedger::gave_codes_before`]) and the ones it
+    /// mints itself ([`PeerLedger::process_code_request`]). Less the codes of the documents it took
+    /// ([`ServerState::used_codes`]) this is the register's unused stock (rule 8).
+    issued_codes: Vec<String>,
+    /// Fuzzer link lane — the counter behind the codes this server mints (never one twice).
+    next_code: u64,
 }
 
 /// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
@@ -543,6 +568,27 @@ impl PeerInner {
         if facts.signer.is_some() {
             s.last_signer = facts.signer.clone();
         }
+    }
+
+    /// Rule 8 — the register's unused stock: every code given and not carried by a document this
+    /// server took, in the order first given.
+    fn unused_stock(&self) -> Vec<String> {
+        (self.issued_codes.iter())
+            .filter(|code| !self.server.used_codes.contains(*code))
+            .cloned()
+            .collect()
+    }
+
+    /// `n` new codes, never one twice.
+    fn mint_codes(&mut self, fiscal_number: &str, n: usize) -> Vec<String> {
+        let minted: Vec<String> = (0..n)
+            .map(|_| {
+                self.next_code += 1;
+                format!("SRV-{fiscal_number}-{}", self.next_code)
+            })
+            .collect();
+        self.issued_codes.extend(minted.iter().cloned());
+        minted
     }
 
     /// The pending code request becomes the latest check, under an id we never learn.
@@ -1029,6 +1075,85 @@ impl PeerLedger {
     /// processed it (`converge_to` / `advance_without_us`).
     pub fn observe_code_request(&self, check_sign: Vec<u8>) {
         self.inner.lock().unwrap().pending_code_request = Some(check_sign);
+    }
+
+    /// Fuzzer link lane — the server ANSWERS a code request from its own state (no scripted queue):
+    /// opt-in, called by a channel that knows the request reached the server, whether or not its
+    /// answer will arrive. `check_sign` is the request's signed envelope (an attached CMS).
+    ///
+    /// - an offline session open: `-16` with no text and no codes (rule 2, E18);
+    /// - the request's `<MAC>` is a tip the server never held, or is empty while it holds a document
+    ///   (rule 5): `-12` naming its tip (the probe of 2026-08-01). A tip it held before is accepted
+    ///   ([N=1], see `seen`);
+    /// - otherwise the request is a check like any other: the tip becomes its content's hash, it is
+    ///   the latest check under an id the register never learns, and the answer carries the
+    ///   register's whole unused stock, topped up to the size it asked for (rule 8,
+    ///   [`ServerRules::unused_code_stock`]); with the rule off, as many fresh codes as it asked for.
+    ///
+    /// A refusal moves nothing. Whether the shift is open is not judged: never tried live.
+    pub fn process_code_request(
+        &self,
+        check_sign: Vec<u8>,
+    ) -> Result<OfflineCodesResponse, DpsError> {
+        let content = prro_crypto::cms::signed_data::extract_econtent(&check_sign)
+            .map_err(|e| DpsError::Internal(format!("server: a code request not signed: {e:?}")))?;
+        let text = String::from_utf8_lossy(&content);
+        let between = |from: &str, to: &str| -> Option<String> {
+            let rest = text.split_once(from)?.1;
+            Some(rest.split_once(to)?.0.to_string())
+        };
+        let mac = between("<MAC>", "</MAC>")
+            .ok_or_else(|| DpsError::Internal("server: a code request with no <MAC>".into()))?;
+        let size: usize = between("SIZE='", "'")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| DpsError::Internal("server: a code request with no SIZE".into()))?;
+        let presented: Option<Vec<u8>> = (!mac.is_empty())
+            .then(|| {
+                (0..mac.len() / 2)
+                    .map(|i| u8::from_str_radix(&mac[i * 2..i * 2 + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+            })
+            .transpose()
+            .map_err(|_| DpsError::Internal("server: a code request's <MAC> is not hex".into()))?;
+        if let Some(refusal) = self.code_request_reject() {
+            return Err(refusal);
+        }
+        if !self.has_seen(presented.as_deref()) {
+            let tip = self.tip().unwrap_or_default();
+            return Err(bad_hash_prev(&tip, presented.as_deref()));
+        }
+        let hash = Sha256::digest(&content).to_vec();
+        let mut g = self.inner.lock().unwrap();
+        g.seen.insert(hash.clone());
+        g.tip = Some(hash);
+        g.pending_code_request = Some(check_sign);
+        g.promote_code_request();
+        let mut codes = if g.rules.unused_code_stock {
+            g.unused_stock()
+        } else {
+            Vec::new()
+        };
+        let short = size.saturating_sub(codes.len());
+        codes.extend(g.mint_codes(&self.fiscal_number, short));
+        Ok(OfflineCodesResponse { codes })
+    }
+
+    /// Fuzzer link lane — the codes the register's pool starts with: given by this server before
+    /// the case.
+    pub fn gave_codes_before(&self, codes: &[String]) {
+        let mut g = self.inner.lock().unwrap();
+        g.issued_codes.extend(codes.iter().cloned());
+    }
+
+    /// Fuzzer link lane — every offline code this server gave the register, in the order first
+    /// given (a code given again is not repeated).
+    pub fn issued_codes(&self) -> Vec<String> {
+        self.inner.lock().unwrap().issued_codes.clone()
+    }
+
+    /// Fuzzer link lane — the offline codes of the documents this server took.
+    pub fn used_codes(&self) -> HashSet<String> {
+        self.inner.lock().unwrap().server.used_codes.clone()
     }
 
     /// Adopt-register tests — the tax service already holds documents this client never sent

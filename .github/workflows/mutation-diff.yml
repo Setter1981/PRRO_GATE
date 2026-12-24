@@ -45,6 +45,12 @@ concurrency:
   group: mutation-diff-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The same seed as `rust-prro.yml` (see the note there): the unmutated baseline and every
+  # mutant are judged on the SAME cases in every shard — a baseline that fails by chance in one
+  # shard fails the whole gate, and a mutant's verdict must not depend on the draw.
+  PROPTEST_RNG_SEED: "20261224"
+
 jobs:
   # TEETH for the gate itself (FW-1). ALWAYS runs — it is seconds, needs no cargo
   # (the fixture stubs it), and it is the thing whose absence let the gate rot:

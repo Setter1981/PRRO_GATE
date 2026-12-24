@@ -41,6 +41,13 @@ env:
   CARGO_TERM_COLOR: always
   # Use the committed `.sqlx/` cache so the build does not need a live DB.
   SQLX_OFFLINE: "true"
+  # The gate is the same cases on every run: proptest takes its seed from here (every `proptest!`
+  # and every `TestRunner::new` of the invariant fuzzer; the committed regression files are
+  # replayed as before). A random seed made a required check redden on an old finding of main's
+  # code in a pull request that did not touch it. The random search is the nightly run on the
+  # build server (`FUZZ_CASES=4096`, no seed) — its findings go to the tracker and into the
+  # regression files, never into a stranger's pull request.
+  PROPTEST_RNG_SEED: "20261224"
 
 jobs:
   # `fmt + clippy (gnu)` (also a REQUIRED merge gate) lives in
