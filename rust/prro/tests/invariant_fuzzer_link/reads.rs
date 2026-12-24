@@ -17,7 +17,8 @@
 //! offline).
 //!
 //! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
-//! and:
+//! its P12 at the end ([`super::lane::terminal`]: no finding of this lane excuses it, its own masks
+//! alone do), and:
 //! - R1 [`Case::reads_judge`] (every distorted question: what its caller did with the answer, up to
 //!   the gateway's next wire call) and [`Case::reads_state`] (the ledger after every step);
 //! - R2 [`Case::reads_after_fresh_answer`] and [`Case::reads_admits_replay`];
@@ -343,6 +344,16 @@ pub fn reads_and_link() -> impl Strategy<Value = ReadsCase> {
 
 /// Run one case on a fresh gateway.
 pub fn run_case(case: &ReadsCase, link_too: bool) {
+    run_case_masked(case, link_too, true);
+}
+
+/// `p12_masked`: false — P12 is judged without its masks (the directed tests'). Gives P12's
+/// violations, the masked ones too.
+pub fn run_case_masked(
+    case: &ReadsCase,
+    link_too: bool,
+    p12_masked: bool,
+) -> Vec<lane::terminal::Hit> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -350,8 +361,10 @@ pub fn run_case(case: &ReadsCase, link_too: bool) {
     rt.block_on(async {
         let reads = Reads::new(case.bare, link_too);
         let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
+        run.unmasked = !p12_masked;
         run.run().await;
-    });
+        run.p12_seen
+    })
 }
 
 // ─── the findings ─────────────────────────────────────────────────────────────────
@@ -602,6 +615,11 @@ impl Reads {
         }
     }
 
+    /// The distorted questions of the last request (P12's record).
+    pub fn last_events(&self) -> &[ReadEvent] {
+        &self.last
+    }
+
     fn mode_taint(&self, reg: usize) -> Option<&Taint> {
         self.taints
             .iter()
@@ -612,6 +630,14 @@ impl Reads {
         self.taints
             .iter()
             .find(|t| t.reg == reg && t.mark == Mark::Shift)
+    }
+
+    /// The finding that left document `id` where it is (P12's record).
+    pub fn finding_over(&self, id: &str) -> Option<&'static str> {
+        self.taints
+            .iter()
+            .find(|t| matches!(&t.mark, Mark::Document(d) if d == id))
+            .map(|t| t.finding)
     }
 
     fn document_taint(&self, id: &str) -> bool {
@@ -1435,6 +1461,7 @@ static RUN: Mutex<Option<Stats>> = Mutex::new(None);
 /// Print the run's numbers and R4's table; give what makes the run red at its end: a fault that
 /// was used and changed nothing (the lane's own defect), a finding under an ordinary fault.
 pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
+    lane::terminal::print_p12();
     let guard = RUN.lock().unwrap();
     let empty = Stats::default();
     let s = guard.as_ref().unwrap_or(&empty);

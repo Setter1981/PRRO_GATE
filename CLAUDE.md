@@ -53,8 +53,12 @@ cargo clippy --workspace --all-targets --features test-support -- -D warnings
 ```
 
 The invariant fuzzer runs inside the required `cargo nextest run -p prro` step; `FUZZ_CASES`
-scales the capstones (PR default 256, nightly 4096). Tests use per-case temp-file SQLite with the
-real migration set applied.
+scales the capstones (PR default 256, nightly 4096). In the pull-request workflows the seed is
+FIXED (`PROPTEST_RNG_SEED` in `rust-prro.yml` and `mutation-diff.yml`): the gate runs the same
+cases every time, so a required check does not redden by chance on an old finding of main's code.
+The random search is the nightly run on the build server (no seed); what it finds goes to the
+tracker and the regression files. A local run has no seed unless you set one. Tests use per-case
+temp-file SQLite with the real migration set applied.
 
 ---
 
@@ -198,6 +202,16 @@ Every mover that leaves no issued document behind writes its witness in the SAME
 The supervisor's return-online probe drains the register it moved to `GOING_ONLINE` in the same
 pass (`supervisor::drain_register`, shared with the drain tick), so an ordinary return has no
 minute of refused sales; a drain tick skipped by the mode gate leaves the back-off as it is.
+
+**A register moved inside the drain's back-off window** (bd `PRRO_GATE-65ft`, fuzzer PERSON-7): the
+App remembers in memory, beside the back-off (`App.inner.interrupted_offline`; a restart clears
+both), the registers its own interrupt sent `OFFLINE`. A scheduled drain tick the window would skip
+that finds such a register in `GOING_ONLINE` (a person's "go online", a hold's completion — whoever
+wrote the row) runs the drain ONCE and uses the mark up: a register must not rest where every sale
+is refused with nobody allowed to drain it. The link still down: the drain is interrupted again, the
+register sells offline, the window is one step longer. A scheduled drain run in its own time clears
+the mark, and a classic hold (never interrupted) never has it: both stay paced by the back-off. The
+probe still leaves a register alone while its drain is not due.
 
 Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
 the projection already holds.

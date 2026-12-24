@@ -133,6 +133,247 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
     }
 }
 
+/// PRRO_GATE-dhll, the smallest case: a sale whose own confirmation is told the document before it.
+fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
+    a_sale_between((FaultKind::Lag(1), 1), Vec::new())
+}
+
+/// Red until PRRO_GATE-dhll is fixed: the tax service took the sale, the cashier is refused (500
+/// `REPLAY_LEDGER_DRIFT`, the key closed) and rings it again. P12 without its masks.
+#[test]
+#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told an older document of the \
+            register refuses a sale the tax service took"]
+fn dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind() {
+    reads::run_case_masked(
+        &a_sale_confirmed_with_the_document_before_it(),
+        false,
+        false,
+    );
+}
+
+/// One register: `before`, a sale, `after`.
+fn a_sale_between(before: (FaultKind, usize), after: Vec<Op>) -> ReadsCase {
+    let mut ops = vec![
+        Op::ReadFault {
+            reg: 0,
+            kind: before.0,
+            calls: before.1,
+        },
+        Op::Doc {
+            reg: 0,
+            kind: Kind::Sale,
+        },
+    ];
+    ops.extend(after);
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops,
+    }
+}
+
+/// P12, READ-1's other half: the inline confirm is told "no document of this register" (OK, an
+/// empty id) about the sale it has just sent. The same answer as dhll's.
+#[test]
+#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told \"no document\" refuses a \
+            sale the tax service took"]
+fn p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document() {
+    reads::run_case_masked(&a_sale_confirmed_with_no_document(), false, false);
+}
+
+fn a_sale_confirmed_with_no_document() -> ReadsCase {
+    a_sale_between((FaultKind::EmptyAnswer, 1), Vec::new())
+}
+
+/// A sale answered 202 over a silent confirmation (an ordinary fault); then one broken answer,
+/// `kind`, given to `asker`.
+fn a_sale_in_progress_then(kind: FaultKind, asker: Op) -> ReadsCase {
+    let broken = Op::ReadFault {
+        reg: 0,
+        kind,
+        calls: 1,
+    };
+    a_sale_between((FaultKind::Silent, 1), vec![broken, asker])
+}
+
+/// P12, green since PRRO_GATE-l78f (it was READ-2 over a late answer): the sale is answered 202; the
+/// convergence's tick is told the document before it, once, and waits.
+#[test]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_the_tick() {
+    let case = a_sale_in_progress_then(FaultKind::Lag(1), Op::Ticks(1));
+    reads::run_case_masked(&case, false, false);
+}
+
+/// The same, the late answer given to a start (it was READ-3).
+#[test]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start() {
+    let case = a_sale_in_progress_then(FaultKind::Lag(1), Op::Reboot);
+    reads::run_case_masked(&case, false, false);
+}
+
+/// P12 over READ-2: the tick is told "no document of this register", once, and sends the sale to
+/// manual reconciliation; from then on the key is refused.
+#[test]
+#[ignore = "PRRO_GATE-3sjt over READ-2: a finding, not fixed: a sale answered 202 and taken is refused \
+            for good after one \"no document\" to the tick"]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_the_tick() {
+    let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Ticks(1));
+    reads::run_case_masked(&case, false, false);
+}
+
+/// P12 over READ-3: the same, told to a start.
+#[test]
+#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a sale answered 202 and taken is refused \
+            for good after one \"no document\" to a start"]
+fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_a_start() {
+    let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Reboot);
+    reads::run_case_masked(&case, false, false);
+}
+
+/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7): the process dies over a
+/// shift open the tax service took; the start is told "no document", once, and sends it to manual
+/// reconciliation; the POS asks again, as it must after no answer, and is refused for good.
+#[test]
+#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a shift open whose process died is \
+            refused for good after one \"no document\" to a start"]
+fn p12_a_shift_open_whose_process_died_is_not_refused_after_no_document_was_told_to_a_start() {
+    reads::run_case_masked(&a_shift_open_whose_process_died(), true, false);
+}
+
+fn a_shift_open_whose_process_died() -> ReadsCase {
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops: vec![
+            Op::RefuseAt { n: 5 },
+            Op::ZReport { reg: 0 },
+            Op::Kill { n: 1, took: true },
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkUp,
+            Op::ReadFault {
+                reg: 0,
+                kind: FaultKind::EmptyAnswer,
+                calls: 1,
+            },
+            Op::Reboot,
+        ],
+    }
+}
+
+/// An offline sale, its receipt printed (answered done), `then`; the drain sends it, the tax service
+/// takes it, the answer to its confirmation is lost; the drain's next pass is told "no document",
+/// once, and sends it to manual reconciliation; `last`.
+fn a_printed_offline_sale(then: Option<Op>, last: Option<Op>) -> ReadsCase {
+    let mut ops = vec![
+        Op::LinkDown(Down::Refused),
+        Op::Doc {
+            reg: 0,
+            kind: Kind::Sale,
+        },
+    ];
+    ops.extend(then);
+    ops.extend([
+        Op::DropAt { n: 5, took: true },
+        Op::Ticks(1),
+        Op::ReadFault {
+            reg: 0,
+            kind: FaultKind::EmptyAnswer,
+            calls: 1,
+        },
+        Op::LinkUp,
+        Op::Ticks(3),
+    ]);
+    ops.extend(last);
+    ReadsCase {
+        regs: 1,
+        bare: false,
+        ops,
+    }
+}
+
+/// P12 over READ-5: the replay of the printed receipt's key is refused.
+#[test]
+#[ignore = "PRRO_GATE-3sjt item 5 over READ-5: a finding, not fixed: the replay of a printed offline \
+            sale the tax service took is refused after one \"no document\" to the drain"]
+fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_drain() {
+    reads::run_case_masked(&a_printed_offline_sale(None, None), true, false);
+}
+
+/// The other known cases of P12, as the lanes judge them: each is seen, once, under its own name and
+/// with its own code — a start's reaper closes the row of a failed document (`INBOX_REJECTED`), and
+/// makes that of a resting offline receipt `DONE` (`INBOX_LEDGER_DRIFT` later).
+#[test]
+fn p12_knows_each_of_its_cases_by_name() {
+    let empty = FaultKind::EmptyAnswer;
+    let printed = "READ-5 / PRRO_GATE-3sjt item 5";
+    let died = "READ-3 / PRRO_GATE-3sjt (the process died, no answer)";
+    let cases = [
+        (
+            a_sale_confirmed_with_no_document(),
+            "PRRO_GATE-dhll (no document)",
+            "REPLAY_LEDGER_DRIFT",
+        ),
+        (
+            a_sale_in_progress_then(empty, Op::Ticks(1)),
+            "READ-2 / PRRO_GATE-3sjt",
+            "FISCAL_REJECTED",
+        ),
+        (
+            a_sale_in_progress_then(empty, Op::Reboot),
+            "READ-3 / PRRO_GATE-3sjt",
+            "INBOX_REJECTED",
+        ),
+        (a_shift_open_whose_process_died(), died, "INBOX_REJECTED"),
+        (
+            a_printed_offline_sale(None, None),
+            printed,
+            "FISCAL_REJECTED",
+        ),
+        (
+            a_printed_offline_sale(None, Some(Op::Reboot)),
+            printed,
+            "INBOX_REJECTED",
+        ),
+        (
+            a_printed_offline_sale(Some(Op::Reboot), None),
+            printed,
+            "INBOX_LEDGER_DRIFT",
+        ),
+    ];
+    for (case, id, code) in cases {
+        let hits = reads::run_case_masked(&case, id == printed || id == died, true);
+        let [hit] = hits.as_slice() else {
+            panic!("{id}: one request is refused though its document is taken: {hits:#?}");
+        };
+        let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
+            .filter(|k| (k.condition)(hit))
+            .map(|k| k.id)
+            .collect();
+        assert_eq!(known, [id], "{}", hit.text());
+        assert_eq!(hit.given[hit.at].code, code, "{}", hit.text());
+        assert_eq!(hit.reaped, code == "INBOX_REJECTED", "{}", hit.text());
+    }
+}
+
+/// The same case as the lanes judge it: P12 sees it, and it is that known case and no other. (It
+/// keeps P12 honest while the test above is ignored; it goes with the fix.)
+#[test]
+fn p12_sees_the_sale_refused_over_a_confirmation_that_is_behind() {
+    let case = a_sale_confirmed_with_the_document_before_it();
+    let hits = reads::run_case_masked(&case, false, true);
+    let [hit] = hits.as_slice() else {
+        panic!("one request is refused though its document is taken: {hits:#?}");
+    };
+    let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
+        .filter(|k| (k.condition)(hit))
+        .map(|k| k.id)
+        .collect();
+    assert_eq!(known, ["PRRO_GATE-dhll"], "{}", hit.text());
+    assert_eq!(hit.given.len(), 2, "the answer and the final replay");
+    assert_eq!(hit.given[1].status, Some(422), "{}", hit.text());
+    assert_eq!(hit.given[1].code, "INBOX_REJECTED");
+}
+
 /// READ-14 (found by `harness_reads_and_link`; made smaller by hand). An offline session's BEGIN was
 /// taken by the tax service and its confirmation lost; the start is told of the check before it. The
 /// BEGIN used to go to manual reconciliation: the return-online probe takes the session for the
