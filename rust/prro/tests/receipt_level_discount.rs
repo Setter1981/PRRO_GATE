@@ -680,6 +680,7 @@ async fn a_sale_is_paid_when_the_goods_less_the_receipt_discount_are_paid() {
         ConvertError::UnderpaymentRefused {
             goods_kop,
             paid_kop,
+            ..
         } => {
             assert_eq!((goods_kop, paid_kop), (13_500, 13_499))
         }
@@ -692,6 +693,7 @@ async fn a_sale_is_paid_when_the_goods_less_the_receipt_discount_are_paid() {
         ConvertError::UnderpaymentRefused {
             goods_kop,
             paid_kop,
+            ..
         } => {
             assert_eq!((goods_kop, paid_kop), (16_500, 16_499))
         }

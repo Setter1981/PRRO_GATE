@@ -134,6 +134,7 @@ async fn a_weighed_line_is_paid_at_its_rounded_price_and_not_a_kopeck_less() {
             err,
             ConvertError::UnderpaymentRefused {
                 goods_kop: 1_639,
+                owed_kop: 1_639,
                 paid_kop: 1_638
             }
         ),

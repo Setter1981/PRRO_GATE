@@ -53,8 +53,12 @@
 //! build time (`xml::z_excise`); [`PeriodTax::dti`] is that same derivation (on the period
 //! report, each Z's summed).
 //!
-//! **Not stored, therefore not printed** (`None` / empty, never invented): cash rounding (the
-//! signer knows `SMP`, the converter never fills it); comments
+//! **Cash rounding** (`ЗАОКРУГЛЕННЯ`, and `ДО СПЛАТИ` on a sale) is the stored `smp` / `smm` of
+//! that same cash leg (the signed `<M SMP>` / `<M SMM>`); `СУМА` stays the total before it. A
+//! report prints the rounding totals of its stored payment rows (the signed Z's `SMIM` / `SMIP` /
+//! `SMOM` / `SMOP`), its sums being after rounding. No rows without rounding.
+//!
+//! **Not stored, therefore not printed** (`None` / empty, never invented): comments
 //! above / below (the converter writes no `header_lines` / `footer_lines`); the unit of
 //! measure; the X report's number and the shift's number (the gateway numbers neither); the
 //! closing cash of a Z whose shift is not `CLOSED` yet (written at the `Closing → Closed` edge
@@ -809,8 +813,9 @@ async fn receipt_of(
         payments: check.payments.iter().map(payment_of).collect(),
         total_kop: check.total_sum,
         taxes,
-        // Not stored (module doc): the converter never fills `SMP`.
-        rounding_kop: None,
+        // The rounding the receipt was signed with (`<M SMP>` / `<M SMM>`); `total_kop` above is
+        // the total before it (`<E SM>`).
+        rounding_kop: rounding_of(&check.payments),
         // The change the converter derived for a sale paid above its total — the signed
         // `<M RM>` of its cash leg; that leg's line shows what was handed over (`<M SM>`).
         change_kop: change_of(&check.payments),
@@ -852,6 +857,16 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
 fn change_of(payments: &[CheckPayment]) -> Option<i64> {
     let change: i64 = payments.iter().filter_map(|p| p.rm).sum();
     (change > 0).then_some(change)
+}
+
+/// «ЗАОКРУГЛЕННЯ»: what the receipt was rounded by — `SMP` up (plus), `SMM` down (minus);
+/// `None` when it was not.
+fn rounding_of(payments: &[CheckPayment]) -> Option<i64> {
+    let rounding: i64 = payments
+        .iter()
+        .map(|p| p.smp.unwrap_or(0) - p.smm.unwrap_or(0))
+        .sum();
+    (rounding != 0).then_some(rounding)
 }
 
 fn payment_of(p: &CheckPayment) -> Payment {
@@ -1185,14 +1200,24 @@ async fn section(
         tax_total_kop = tax_total_kop.checked_add(tax_kop).ok_or_else(overflow)?;
     }
     lines.extend(levies);
+    // The cash rounding of the direction's receipts, over the forms; no row when zero.
+    let (mut down_kop, mut up_kop) = (0i64, 0i64);
+    for p in payments {
+        let (down, up) = match dir {
+            Direction::Sales => (p.smim, p.smip),
+            Direction::Returns => (p.smom, p.smop),
+        };
+        down_kop = down_kop.checked_add(down).ok_or_else(overflow)?;
+        up_kop = up_kop.checked_add(up).ok_or_else(overflow)?;
+    }
     Ok(ReportSection {
         receipt_count,
         payments: report_payments,
         taxes: lines,
         total_kop,
         tax_total_kop,
-        rounding_down_kop: None,
-        rounding_up_kop: None,
+        rounding_down_kop: (down_kop != 0).then_some(down_kop),
+        rounding_up_kop: (up_kop != 0).then_some(up_kop),
     })
 }
 
@@ -1647,6 +1672,7 @@ mod tests {
             name: "Готівка".into(),
             sum_in_kop: sum_in,
             sum_out_kop: sum_out,
+            ..Default::default()
         }
     }
 

@@ -185,6 +185,8 @@ fn build_accepted(request_id: &str, fd: &TerminalOutcome) -> ReplayResolution {
         return_total_kopecks,
         // Filled by `resolve_replay` from the inbox row's payload.
         change_kopecks: None,
+        cash_rounding_kopecks: None,
+        to_pay_kopecks: None,
         // Q4 report_xml on a COMPLETED ZReport/ShiftClose REPLAY is
         // deferred to piece-5/RS-3: it must read the stored Z XML from
         // `document_files` (the SAME kind RS-3 emits in the first-pass
@@ -279,11 +281,15 @@ pub async fn resolve_replay(
             "the submission is still being processed; retry".to_string(),
         )),
     };
-    // The change of a completed sale: read off the inbox row's converted payload — the
-    // SAME bytes the first answer read it from (`handler.rs`), so a replay states it alike.
+    // The change and the cash rounding of a completed receipt: read off the inbox row's
+    // converted payload — the SAME bytes the first answer read them from (`handler.rs`), so a
+    // replay states them alike.
     let resolution = match resolution {
         ReplayResolution::Completed(mut answer) => {
             answer.change_kopecks = super::convert::change_kopecks_of(&replayed.payload_json);
+            let rounding = super::convert::cash_rounding_of(&replayed.payload_json);
+            answer.cash_rounding_kopecks = rounding.map(|r| r.rounding_kop);
+            answer.to_pay_kopecks = rounding.and_then(|r| u64::try_from(r.to_pay_kop).ok());
             ReplayResolution::Completed(answer)
         }
         other => other,

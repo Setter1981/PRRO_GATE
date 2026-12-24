@@ -62,8 +62,8 @@
 //! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
 
 use super::convert::{
-    aggregate_z_payload, change_kopecks_of, convert_to_signer_payload, excise_warnings_of,
-    may_warn_excise, ConvertError,
+    aggregate_z_payload, cash_rounding_of, cash_rounding_off_table, change_kopecks_of,
+    convert_to_signer_payload, excise_warnings_of, may_warn_excise, CashRounding, ConvertError,
 };
 use super::dto::{
     receipt_identity, request_id_to_string, to_canonical_fiscal_command_with_context,
@@ -76,6 +76,7 @@ use super::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
+use crate::db::repositories::fiscal_documents::terminal_outcome_by_request_id;
 use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
 use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
@@ -130,6 +131,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "EMPTY_GOODS"
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
         | "MISSING_ITEM_CODE"
+        | "ARTICLE_CODE_INVALID"
         | "ZERO_QUANTITY_LINE"
         | "VALUE_OVERFLOW"
         | "MISSING_PAYMENT_METHOD"
@@ -216,6 +218,13 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "RETURN_PAYMENTS_MISMATCH"
         // The declared receipt total must be what the goods are charged (pre-inbox).
         | "DECLARED_TOTAL_MISMATCH"
+        // The receipt's cash rounding as stated: its bounds (pre-inbox, row-less).
+        | "CASH_ROUNDING_TOO_LARGE"
+        | "CASH_ROUNDING_WITHOUT_CASH"
+        | "CASH_ROUNDING_WITH_NON_CASH"
+        | "CASH_ROUNDING_TOTAL_NOT_POSITIVE"
+        | "CASH_ROUNDING_NOT_TEN_KOPECKS"
+        | "CASH_ROUNDING_NOT_SUPPORTED"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
@@ -368,6 +377,7 @@ fn mapping_error_code(e: &MappingError) -> &'static str {
 fn convert_error_code(e: &ConvertError) -> &'static str {
     match e {
         ConvertError::MissingItemCode { .. } => "MISSING_ITEM_CODE",
+        ConvertError::ArticleCodeInvalid { .. } => "ARTICLE_CODE_INVALID",
         ConvertError::EmptyGoods => "EMPTY_GOODS",
         ConvertError::ZeroQuantityLine { .. } => "ZERO_QUANTITY_LINE",
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",
@@ -404,9 +414,16 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::ChangeExceedsCash { .. } => "CHANGE_EXCEEDS_CASH",
         ConvertError::ReturnPaymentsMismatch { .. } => "RETURN_PAYMENTS_MISMATCH",
         ConvertError::DeclaredTotalMismatch { .. } => "DECLARED_TOTAL_MISMATCH",
+        ConvertError::CashRoundingTooLarge { .. } => "CASH_ROUNDING_TOO_LARGE",
+        ConvertError::CashRoundingWithoutCash { .. } => "CASH_ROUNDING_WITHOUT_CASH",
+        ConvertError::CashRoundingWithNonCash { .. } => "CASH_ROUNDING_WITH_NON_CASH",
+        ConvertError::CashRoundingTotalNotPositive { .. } => "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+        ConvertError::CashRoundingNotTenKopecks { .. } => "CASH_ROUNDING_NOT_TEN_KOPECKS",
+        ConvertError::CashRoundingNotSupported { .. } => "CASH_ROUNDING_NOT_SUPPORTED",
         ConvertError::NoOpenShiftForZReport { .. } => "NO_OPEN_SHIFT",
         ConvertError::NegativeStoredPaymentSum { .. } => "LEDGER_CORRUPTION",
         ConvertError::CorruptStoredChange { .. } => "LEDGER_CORRUPTION",
+        ConvertError::CorruptStoredRounding { .. } => "LEDGER_CORRUPTION",
         ConvertError::ZReportSumOverflow { .. } => "LEDGER_CORRUPTION",
         ConvertError::UnexpectedShiftReceiptDocType(_) => "LEDGER_CORRUPTION",
         ConvertError::LedgerRead(_) => "LEDGER_READ_FAILED",
@@ -479,6 +496,7 @@ fn build_success(
     command_type: CommandType,
     totals: &Totals,
     change_kopecks: Option<u64>,
+    rounding: Option<CashRounding>,
     fo: &FiscalOutcome,
 ) -> IngressResponse {
     let (sale_total_kopecks, return_total_kopecks) = match command_type {
@@ -509,6 +527,8 @@ fn build_success(
             sale_total_kopecks,
             return_total_kopecks,
             change_kopecks,
+            cash_rounding_kopecks: rounding.map(|r| r.rounding_kop),
+            to_pay_kopecks: rounding.and_then(|r| u64::try_from(r.to_pay_kop).ok()),
             report_xml: fo.report_xml.clone(),
         }),
     }
@@ -793,6 +813,47 @@ async fn audit_excise_warnings(
     }
 }
 
+/// One INFO audit row `CASH_ROUNDING_OFF_TABLE` beside the document of a receipt whose stated
+/// cash rounding is not the one the National Bank's table gives (`note` —
+/// [`super::convert::cash_rounding_off_table`]): the receipt is issued as asked, the difference is
+/// kept for whoever asks later. Like the excise warnings: for a request recorded for the first
+/// time, after its outcome, DETACHED from the answer — a failed read or write is logged and the
+/// note is dropped. No document (the request was refused with nothing minted) — no row.
+fn note_rounding_off_table(
+    request_id: [u8; 16],
+    note: serde_json::Value,
+    main_pool: &SqlitePool,
+) {
+    let main_pool = main_pool.clone();
+    tokio::spawn(async move {
+        let document = match terminal_outcome_by_request_id(&main_pool, &request_id).await {
+            Ok(Some(document)) => document,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(read_err = %e, "cash rounding off the table: document not read");
+                return;
+            }
+        };
+        if let Err(ae) = audit_log::append(
+            &main_pool,
+            "fiscal_document",
+            &document.document_id,
+            "CASH_ROUNDING_OFF_TABLE",
+            Severity::Info,
+            None,
+            Some(&note.to_string()),
+        )
+        .await
+        {
+            tracing::warn!(
+                document_id = %document.document_id,
+                audit_err = %ae,
+                "cash rounding off the table: audit append failed; the receipt is not affected"
+            );
+        }
+    });
+}
+
 /// Handle one ingress command end-to-end (accept → seam → response).
 ///
 /// `listener_fn` / `listener_driver_id` / `protocol` are the per-listener
@@ -920,6 +981,9 @@ async fn handle_command_unobserved(
     // The change the converted receipt gives (`None` for anything but a sale paid above
     // its total) — read off the SAME payload the replay answer reads it from.
     let change_kopecks = change_kopecks_of(&payload_json);
+    // Its cash rounding likewise, and the note when it is not the table's.
+    let rounding = cash_rounding_of(&payload_json);
+    let off_table = cash_rounding_off_table(&payload_json);
 
     // Step 3 — idempotent inbox insert.  A-H1: persist the recovery
     // identity so the row is self-contained for the seam + a crash-recovery
@@ -968,6 +1032,7 @@ async fn handle_command_unobserved(
                     cmd.command_type,
                     &cmd.payload.totals,
                     change_kopecks,
+                    rounding,
                     &fo,
                 ),
                 // In-flight → the SAME `202 IN_PROGRESS` error envelope the
@@ -1289,6 +1354,9 @@ async fn handle_command_unobserved(
     };
     if first_time {
         warn_excise(cmd, listener_fn, main_pool, secure_pool);
+        if let Some(note) = off_table {
+            note_rounding_off_table(request_id, note, main_pool);
+        }
     }
     resp
 }

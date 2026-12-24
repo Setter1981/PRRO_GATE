@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 
 use super::glossary::{self, Tone};
 use super::html::{self, esc, money, RegisterTab};
-use super::ledger::ZTotals;
+use super::ledger::{rounding_line, ZTotals};
 use super::pages::{badge, format_qty, internal_error, now, session, signed_in_page, to_login};
 use super::pin::{self, CheckOutcome, DEFAULT_PIN};
 use super::security::Session;
@@ -59,8 +59,8 @@ use crate::db::repositories::{
     print_settings,
 };
 use crate::runtime::ingress::dto::{
-    CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType, FiscalLine,
-    PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
+    ArticleCode, CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType,
+    FiscalLine, PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
 };
 use crate::runtime::ingress::handler::{handle_command, IngressBody};
 use crate::runtime::ingress::seam::WritePathEntry;
@@ -210,19 +210,16 @@ fn line_sum_kop(price_kop: u64, qty_milli: u64) -> Option<u64> {
 
 /// A product code for a line typed without one: the code the same name had in a recent sale,
 /// else a stable number made from the name (`9xxxxxx` — recognisably the console's).
-fn code_for(name: &str, typed: Option<u64>, recent: &[RecentGood]) -> u64 {
+/// A recent sale's code goes on as it was sold, a text code (`"A-12"`) included.
+fn code_for(name: &str, typed: Option<u64>, recent: &[RecentGood]) -> ArticleCode {
     if let Some(c) = typed {
-        return c;
+        return c.into();
     }
-    if let Some(c) = recent
-        .iter()
-        .find(|g| g.name == name)
-        .and_then(|g| g.code.parse::<u64>().ok())
-    {
-        return c;
+    if let Some(g) = recent.iter().find(|g| g.name == name) {
+        return ArticleCode::of_stored(&g.code);
     }
     let h = Sha256::digest(name.trim().to_lowercase().as_bytes());
-    9_000_000 + u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])) % 1_000_000
+    (9_000_000 + u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])) % 1_000_000).into()
 }
 
 fn field<'a>(form: &'a HashMap<String, String>, name: &str) -> &'a str {
@@ -509,11 +506,8 @@ fn return_lines(form: &HashMap<String, String>, o: &Original) -> Result<Vec<Fisc
                 .and_then(|g| u8::try_from(g).ok())
                 .unwrap_or(0),
             tax_group_2: 0,
-            article_code: Some(
-                it.code
-                    .parse::<u64>()
-                    .map_err(|_| format!("Рядок {n}: код товару в чеку не числовий."))?,
-            ),
+            // The code the sale carries, a text one included.
+            article_code: Some(ArticleCode::of_stored(&it.code)),
             discount: None,
             excise_stamps: it.excise_stamps.clone(),
             barcode: it.barcode.clone(),
@@ -1791,6 +1785,11 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64, print_link
         }
         s.push_str("</tbody></table></div>");
     }
+    for p in &t.payments {
+        if let Some(line) = rounding_line(&p.name, [p.smim, p.smip, p.smom, p.smop]) {
+            s.push_str(&line);
+        }
+    }
     for sv in &t.service_sums {
         s.push_str(&format!(
             "<p class=\"small\">{}: внесено {}, видано {}</p>",
@@ -1867,6 +1866,19 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "CHANGE_EXCEEDS_CASH" => "решта більша, ніж оплачено готівкою (решту дають лише з готівки)",
         "RETURN_PAYMENTS_MISMATCH" => "при поверненні виплачують рівно суму повернення",
         "DECLARED_TOTAL_MISMATCH" => "сума чека не дорівнює сумі товарів",
+        "CASH_ROUNDING_TOO_LARGE" => "заокруглення готівки більше ніж 50 копійок",
+        "CASH_ROUNDING_WITHOUT_CASH" => "заокруглення можливе лише при оплаті готівкою",
+        "CASH_ROUNDING_WITH_NON_CASH" => {
+            "заокруглення при оплаті і готівкою, і карткою не підтримується"
+        }
+        "CASH_ROUNDING_TOTAL_NOT_POSITIVE" => "після заокруглення сума до сплати не більша за нуль",
+        "CASH_ROUNDING_NOT_TEN_KOPECKS" => {
+            "після заокруглення сума до сплати не кратна 10 копійкам"
+        }
+        "CASH_ROUNDING_NOT_SUPPORTED" => "заокруглення буває лише у чеку продажу чи повернення",
+        "ARTICLE_CODE_INVALID" => {
+            "код товару порожній, довший за 64 знаки або має недозволені символи"
+        }
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
         "EXCISE_SALE_NOT_ALLOWED" => "на касі не дозволено продаж підакцизних товарів",
         "EXCISE_UKTZED_REQUIRED" => "для підакцизної групи потрібен код УКТ ЗЕД",
@@ -2112,8 +2124,11 @@ mod tests {
     fn a_derived_code_is_stable_and_a_recent_one_wins() {
         let a = code_for("Хліб", None, &[]);
         assert_eq!(a, code_for(" хліб ", None, &[]));
-        assert!((9_000_000..10_000_000).contains(&a));
-        let recent = vec![RecentGood {
+        assert!(
+            matches!(a, ArticleCode::Number(n) if (9_000_000..10_000_000).contains(&n)),
+            "{a:?}"
+        );
+        let mut recent = vec![RecentGood {
             name: "Хліб".into(),
             code: "42".into(),
             price_kop: 0,
@@ -2121,17 +2136,25 @@ mod tests {
             uktzed: None,
             barcode: None,
         }];
-        assert_eq!(code_for("Хліб", None, &recent), 42);
-        assert_eq!(code_for("Хліб", Some(7), &recent), 7);
+        assert_eq!(code_for("Хліб", None, &recent), 42.into());
+        assert_eq!(code_for("Хліб", Some(7), &recent), 7.into());
+        // A text code goes on as it was sold; "007" is not the number 7.
+        for text in ["А-12", "007"] {
+            recent[0].code = text.into();
+            assert_eq!(
+                code_for("Хліб", None, &recent),
+                ArticleCode::Text(text.into())
+            );
+        }
     }
 
     /// The derived code goes into the fiscal document as the good's code: the same name must
     /// get the same code in every release (pinned values, not the formula again).
     #[test]
     fn a_derived_code_is_pinned_across_releases() {
-        assert_eq!(code_for("Хліб", None, &[]), 9_247_302);
-        assert_eq!(code_for("Горілка", None, &[]), 9_049_746);
-        assert_eq!(code_for("Молоко", None, &[]), 9_932_097);
+        assert_eq!(code_for("Хліб", None, &[]), 9_247_302.into());
+        assert_eq!(code_for("Горілка", None, &[]), 9_049_746.into());
+        assert_eq!(code_for("Молоко", None, &[]), 9_932_097.into());
     }
 
     /// Only digits (and one decimal separator): a sign is not a digit, before or after it.
@@ -2354,6 +2377,13 @@ mod tests {
             "CHANGE_EXCEEDS_CASH",
             "RETURN_PAYMENTS_MISMATCH",
             "DECLARED_TOTAL_MISMATCH",
+            "CASH_ROUNDING_TOO_LARGE",
+            "CASH_ROUNDING_WITHOUT_CASH",
+            "CASH_ROUNDING_WITH_NON_CASH",
+            "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+            "CASH_ROUNDING_NOT_TEN_KOPECKS",
+            "CASH_ROUNDING_NOT_SUPPORTED",
+            "ARTICLE_CODE_INVALID",
             "TAX_GROUP_NOT_ALLOWED",
             "EXCISE_SALE_NOT_ALLOWED",
             "EXCISE_UKTZED_REQUIRED",

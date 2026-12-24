@@ -28,6 +28,12 @@ pub(super) fn encode(s: &str) -> Result<Vec<u8>, XmlBuildError> {
     Ok(out)
 }
 
+/// The first character of `s` that windows-1251 does not have — what [`encode`] refuses —, by the
+/// one table below. `None`: the whole text can be written into a document.
+pub fn first_unmappable(s: &str) -> Option<char> {
+    s.chars().find(|c| encode_char(*c).is_none())
+}
+
 /// Decode a cp1251 byte stream (what [`encode`] produced) back to text — the exact inverse of
 /// the ONE table below, built from it, so the two cannot drift. `None` when a byte is one of
 /// the few cp1251 slots the table leaves undefined (e.g. `0x98`). Read-only callers only (the

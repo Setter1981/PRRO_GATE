@@ -204,7 +204,7 @@ pub struct Receipt {
     /// Rows 21–22: one per tax row.
     pub taxes: Vec<TaxLine>,
     /// Row 23: the rounding, signed — added to the total to give `ДО СПЛАТИ` (negative when
-    /// rounded down). `None` → no rounding row. The gateway cannot supply it yet (spec M3).
+    /// rounded down). `None` → no rounding row (a receipt that was not rounded).
     pub rounding_kop: Option<i64>,
     /// Row 25: change handed back for a cash payment. `None` → no row (spec M3).
     pub change_kop: Option<i64>,

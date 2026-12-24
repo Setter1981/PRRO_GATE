@@ -49,6 +49,7 @@ fn empty_optional_sections_emit_no_txs_io_epz() {
             sum_in: 5000,
             sum_out: 0,
             type_code: "0".into(),
+            ..Default::default()
         }],
         vec![],
         None,
@@ -254,6 +255,7 @@ fn z_report_section_ordering_matches_python() {
             sum_in: 100,
             sum_out: 0,
             type_code: "0".into(),
+            ..Default::default()
         }],
         vec![ZReportServiceSum {
             name: "SERVICE_IN".into(),

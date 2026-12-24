@@ -141,6 +141,15 @@ pub struct CanonicalResponse {
     /// answer is byte-identical to what it was before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_kopecks: Option<u64>,
+    /// The cash rounding of the receipt as the caller stated it (plus — up, minus — down).
+    /// Omitted, with [`to_pay_kopecks`](Self::to_pay_kopecks), when the receipt is not rounded:
+    /// every other answer is byte-identical to what it was before the fields existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_rounding_kopecks: Option<i64>,
+    /// What a rounded receipt is settled for: its goods total plus the rounding (on a return —
+    /// what is paid back). `sale_total_kopecks` / `return_total_kopecks` stay the goods total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_pay_kopecks: Option<u64>,
     /// Q4 — raw Z-report XML for the WebCheck shim's `ReportZ`
     /// (passthrough from RS-3); omitted for every non-Z response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +462,12 @@ pub struct ReceiptPayload {
     /// the reference register software sends (there the point of sale does the spreading).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discount: Option<Discount>,
+    /// The cash rounding of the receipt (SELL / RETURN), kopecks: plus — up, minus — down.
+    /// `totals` stays the goods' total BEFORE rounding; what is owed is that total plus this.
+    /// Absent and `0` are the same receipt. The caller rounds: the gateway checks the bounds
+    /// (`CASH_ROUNDING_…`) and does not enforce the National Bank's table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_rounding_kopecks: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_frames: Vec<RawFrame>,
 }
@@ -475,13 +490,40 @@ pub struct FiscalLine {
     pub tax_group_1: u8,
     pub tax_group_2: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub article_code: Option<u64>,
+    pub article_code: Option<ArticleCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discount: Option<Discount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excise_stamps: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub barcode: Option<String>,
+}
+
+/// The product code of a line: a JSON number (what the first clients send) or a JSON string.
+/// It is written back as it came — never turned from one into the other — and reaches the
+/// receipt (`<P C="…">`) as its text. What a text code may be: `convert::article_code_text`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ArticleCode {
+    Number(u64),
+    Text(String),
+}
+
+impl ArticleCode {
+    /// The code a stored receipt carries, as a request would state it: a number when the text is
+    /// exactly that number (`"101"`), the text itself otherwise (`"007"`, `"A-12"`).
+    pub fn of_stored(code: &str) -> Self {
+        match code.parse::<u64>() {
+            Ok(n) if n.to_string() == code => Self::Number(n),
+            _ => Self::Text(code.to_string()),
+        }
+    }
+}
+
+impl From<u64> for ArticleCode {
+    fn from(n: u64) -> Self {
+        Self::Number(n)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -773,6 +815,8 @@ mod response_tests {
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
             change_kopecks: None,
+            cash_rounding_kopecks: None,
+            to_pay_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -806,6 +850,8 @@ mod response_tests {
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
             change_kopecks: None,
+            cash_rounding_kopecks: None,
+            to_pay_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -927,6 +973,8 @@ mod response_tests {
             sale_total_kopecks: 100,
             return_total_kopecks: 0,
             change_kopecks: None,
+            cash_rounding_kopecks: None,
+            to_pay_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -975,6 +1023,8 @@ mod response_tests {
             sale_total_kopecks: 0,
             return_total_kopecks: 0,
             change_kopecks: None,
+            cash_rounding_kopecks: None,
+            to_pay_kopecks: None,
             report_xml: Some("<ZREP/>".to_string()),
         };
         let json = serde_json::to_string(&r).unwrap();

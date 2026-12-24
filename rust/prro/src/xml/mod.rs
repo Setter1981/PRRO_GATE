@@ -631,9 +631,10 @@ pub enum AdjustmentMode {
 ///
 /// W4-Z1 (2026-05-27) extended the minimal subset (N/NM/SM/T) with
 /// the EPZ acquirer-slip attributes (Python `dps_xml.py:289-301`,
-/// WebCheck `DopTegE()`) + cash-only `RM` (change) + `SMP` (rounding).
+/// WebCheck `DopTegE()`) + cash-only `RM` (change) + `SMB` / `SMM` /
+/// `SMP` (rounding).
 /// Empty `None` → attribute NOT emitted.  Cash payments (T="0") may
-/// carry RM/SMP; non-cash payments (T="1"+) carry EPZ slip attrs.
+/// carry RM/SMB/SMM/SMP; non-cash payments (T="1"+) carry EPZ slip attrs.
 ///
 /// **Optional-attr semantics**: caller MUST normalize empty/absent
 /// string fields to `None`.  `Some("")` emits `KEY=""` and diverges
@@ -682,11 +683,14 @@ pub struct CheckPayment {
     /// ONLY when total paid > total due (the converter, `convert.rs`,
     /// decides the leg and stores `rm`; `SM` stays what was handed over).
     pub rm: Option<i64>,
-    /// `<M SMP=...>`.  Rounding adjustment (kopecks).  Per Python
-    /// `:304-306` emitted ONLY on the FIRST cash payment when
-    /// `receipt.rounding != 0`.  Carries the rounded-off amount
-    /// (positive = customer overpaid by N kopecks rounded to
-    /// hryvnia; negative = underpaid).
+    /// `<M SMB=...>`.  The receipt's total BEFORE its cash rounding
+    /// (kopecks) — on a rounded receipt only, with one of `smm` / `smp`,
+    /// on the cash leg the change comes from (as `rm`).
+    pub smb: Option<i64>,
+    /// `<M SMM=...>`.  Kopecks the total was rounded DOWN by, unsigned.
+    pub smm: Option<i64>,
+    /// `<M SMP=...>`.  Kopecks the total was rounded UP by, unsigned (a
+    /// rounding down is `smm`, never a negative `smp`).
     pub smp: Option<i64>,
 }
 
@@ -787,7 +791,7 @@ pub struct ZReportEpzTotals {
     pub epsm: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ZReportPaymentSum {
     /// `<M NM=...>`.  Payment-type name (`"CASH"`, `"CARD"`, ...).
     pub name: String,
@@ -797,6 +801,16 @@ pub struct ZReportPaymentSum {
     pub sum_out: i64,
     /// `<M T=...>`.  `"0"` cash, `"2"` non-cash.
     pub type_code: String,
+    // The cash rounding of the shift's receipts (kopecks, unsigned).  Each is
+    // emitted only when non-zero.
+    /// `<M SMIM=...>`.  Sales rounded down.
+    pub smim: i64,
+    /// `<M SMIP=...>`.  Sales rounded up.
+    pub smip: i64,
+    /// `<M SMOM=...>`.  Returns rounded down.
+    pub smom: i64,
+    /// `<M SMOP=...>`.  Returns rounded up.
+    pub smop: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1306,6 +1320,8 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
         // &str borrow lives through the tag_attrs call.
         let pf_str = pay.pf.map(|v| v.to_string());
         let rm_str = pay.rm.map(|v| v.to_string());
+        let smb_str = pay.smb.map(|v| v.to_string());
+        let smm_str = pay.smm.map(|v| v.to_string());
         let smp_str = pay.smp.map(|v| v.to_string());
 
         let mut m_attrs: Vec<(&str, &str)> = Vec::with_capacity(12);
@@ -1339,6 +1355,12 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
         }
         if let Some(v) = rm_str.as_deref() {
             m_attrs.push(("RM", v));
+        }
+        if let Some(v) = smb_str.as_deref() {
+            m_attrs.push(("SMB", v));
+        }
+        if let Some(v) = smm_str.as_deref() {
+            m_attrs.push(("SMM", v));
         }
         if let Some(v) = smp_str.as_deref() {
             m_attrs.push(("SMP", v));
@@ -1530,7 +1552,8 @@ fn emit_z_report(p: &ZReportPayload, out: &mut String) -> Result<(), XmlBuildErr
         close(out, "TXS");
     }
 
-    // Z body — per-payment-type <M NM SMI SMO T>.  Python iterates
+    // Z body — per-payment-type <M NM SMI SMIM SMIP SMO SMOM SMOP T>
+    // (the four rounding totals only when non-zero).  Python iterates
     // `sorted(payment_sums.keys())`; we mirror that by sorting the
     // caller-supplied vec by `name` so the wire output is
     // deterministic regardless of caller insertion order.
@@ -1539,16 +1562,25 @@ fn emit_z_report(p: &ZReportPayload, out: &mut String) -> Result<(), XmlBuildErr
     for pay in sorted_payments {
         let smi = pay.sum_in.to_string();
         let smo = pay.sum_out.to_string();
-        tag_attrs(
-            out,
-            "M",
-            &[
-                ("NM", &pay.name),
-                ("SMI", &smi),
-                ("SMO", &smo),
-                ("T", &pay.type_code),
-            ],
+        let rounding = [
+            ("SMIM", pay.smim.to_string()),
+            ("SMIP", pay.smip.to_string()),
+            ("SMOM", pay.smom.to_string()),
+            ("SMOP", pay.smop.to_string()),
+        ];
+        let mut attrs: Vec<(&str, &str)> = vec![
+            ("NM", &pay.name),
+            ("SMI", &smi),
+            ("SMO", &smo),
+            ("T", &pay.type_code),
+        ];
+        attrs.extend(
+            rounding
+                .iter()
+                .filter(|(_, kop)| kop != "0")
+                .map(|(name, kop)| (*name, kop.as_str())),
         );
+        tag_attrs(out, "M", &attrs);
         close(out, "M");
     }
 
@@ -2081,6 +2113,7 @@ mod tests {
                 sum_in: 5000,
                 sum_out: 0,
                 type_code: "0".into(),
+                ..Default::default()
             }],
             service_sums: Vec::new(),
             check_count: ZReportCheckCount {
@@ -2204,12 +2237,14 @@ mod tests {
                     sum_in: 2,
                     sum_out: 0,
                     type_code: "0".into(),
+                    ..Default::default()
                 },
                 ZReportPaymentSum {
                     name: "CARD".into(),
                     sum_in: 1,
                     sum_out: 0,
                     type_code: "2".into(),
+                    ..Default::default()
                 },
             ],
             service_sums: Vec::new(),

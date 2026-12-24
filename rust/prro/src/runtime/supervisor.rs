@@ -1133,7 +1133,7 @@ async fn bind_rest_ingress(
             provisioned,
             "RS-2 ingress listener ready"
         );
-        bound.push((port.activator(), front));
+        bound.push((port.activator().accepting(&app.config().ingress), front));
     }
     Ok(bound)
 }
