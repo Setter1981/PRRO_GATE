@@ -3376,11 +3376,7 @@ fn rounding_word(r: &RoundedReceipt) -> &'static str {
 /// (`handle_command`) and, once taken, the write path. Everything the answer says of the money and
 /// everything the signed document says of it is held to the request (P13); a refused request left
 /// no trace of its key.
-async fn rounded_receipt(
-    ctx: &mut FuzzCtx,
-    r: &RoundedReceipt,
-    script: &DpsScript,
-) -> RealOutcome {
+async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScript) -> RealOutcome {
     ensure_payment_methods(ctx).await;
     ensure_tax_group_1(ctx).await;
     let freed = ctx.rounding.free_key.take();
@@ -3425,7 +3421,11 @@ async fn rounded_receipt(
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-        assert_eq!(rows, 0, "P13: {r:?} refused {} left its key taken", e.error_code);
+        assert_eq!(
+            rows, 0,
+            "P13: {r:?} refused {} left its key taken",
+            e.error_code
+        );
         cover(format!("rounding: refused {}", e.error_code));
         ctx.rounding.free_key = Some(key);
         return RealOutcome::Refused(format!("{} refused: {}", resp.http_status, e.error_code));
@@ -3512,20 +3512,25 @@ async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
         &UnimplementedWritePath,
     ))
     .await;
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
-    )
-    .bind(&last.document_id)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?")
+            .bind(&last.document_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
     let said = match (&resp.body, other) {
         (IngressBody::Error(e), true) if e.error_code == "IDEMPOTENCY_CONFLICT" => {
-            assert_eq!(resp.http_status, 409, "P13: a key taken by another rounding");
+            assert_eq!(
+                resp.http_status, 409,
+                "P13: a key taken by another rounding"
+            );
             "conflict".to_string()
         }
         (IngressBody::Success(answer), false) => {
-            assert_eq!(answer.document_id, last.document_id, "P13: the repeat of {r:?}");
+            assert_eq!(
+                answer.document_id, last.document_id,
+                "P13: the repeat of {r:?}"
+            );
             assert_eq!(
                 crate::cash_line::Answered::of(answer),
                 r.asked().answer(),

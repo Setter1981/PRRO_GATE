@@ -614,7 +614,10 @@ pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMon
             return Err("CASH_ROUNDING_NOT_TEN_KOPECKS");
         }
     }
-    assert_eq!(r.wrong, None, "a wrong request of this family is refused: {r:?}");
+    assert_eq!(
+        r.wrong, None,
+        "a wrong request of this family is refused: {r:?}"
+    );
     if r.is_return && cash + card != owed {
         return Err("RETURN_PAYMENTS_MISMATCH");
     }

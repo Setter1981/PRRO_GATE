@@ -193,7 +193,13 @@ pub fn receipt(xml: &[u8]) -> Result<Receipt, String> {
             };
         }
         [one] => *one,
-        many => return Err(format!("{} legs carry a rounding: {:?}", many.len(), out.rows)),
+        many => {
+            return Err(format!(
+                "{} legs carry a rounding: {:?}",
+                many.len(),
+                out.rows
+            ))
+        }
     };
     let mut legs = tags.iter().filter(|t| t.name == "M");
     if !row.is_cash() || !(MIXED_PAYMENT || legs.all(Tag::is_cash)) {
@@ -376,7 +382,10 @@ fn z_rows(xml: &[u8]) -> Result<(Forms, Vec<String>), String> {
         for (i, name) in SUM_NAMES.iter().enumerate() {
             match tag.kop(name)? {
                 Some(0) if i >= 2 => {
-                    return Err(format!("{name} is written although it is zero: <{}>", tag.text))
+                    return Err(format!(
+                        "{name} is written although it is zero: <{}>",
+                        tag.text
+                    ))
                 }
                 Some(v) => s[i] = v,
                 None if i < 2 => return Err(format!("no {name}: <{}>", tag.text)),
@@ -415,7 +424,10 @@ impl Memory {
         let mut seen = Seen::default();
         let mut receipts: Vec<(Row, Receipt)> = Vec::new();
         for row in signed_rows(pool, fiscal_number, false).await {
-            let label = format!("P13: fn {fiscal_number} {} lnd {} [{}]", row.2, row.1, row.3);
+            let label = format!(
+                "P13: fn {fiscal_number} {} lnd {} [{}]",
+                row.2, row.1, row.3
+            );
             let r = receipt(&row.5).map_err(|e| format!("{label}: {e}"))?;
             let look = self
                 .unchanged(&row.0, &r.rows, &row.5)
@@ -488,14 +500,7 @@ pub async fn check_x(
         .iter()
         .filter(|((class, _), _)| class == "0")
         .fold([0; 6], |acc, (_, s)| cash(acc, s));
-    let keys = [
-        "sum_in_kop",
-        "sum_out_kop",
-        "smim",
-        "smip",
-        "smom",
-        "smop",
-    ];
+    let keys = ["sum_in_kop", "sum_out_kop", "smim", "smip", "smom", "smop"];
     let said = turnover["payments"]
         .as_array()
         .into_iter()
@@ -523,20 +528,33 @@ mod tests {
     #[test]
     fn a_cash_line_is_read_and_its_faults_are_seen() {
         let ok = |legs: &str, goods| receipt(&xml(legs, goods));
-        let r = ok(r#"<M NM="C" RM="150" SM="24000" SMB="23837" SMP="13" T="0">"#, 23_837).unwrap();
-        assert_eq!((r.goods, r.rounding, r.paid, r.change), (23_837, 13, 24_000, 150));
+        let r = ok(
+            r#"<M NM="C" RM="150" SM="24000" SMB="23837" SMP="13" T="0">"#,
+            23_837,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.goods, r.rounding, r.paid, r.change),
+            (23_837, 13, 24_000, 150)
+        );
         ok(r#"<M NM="C" SM="5050" SMB="5051" SMM="1" T="0">"#, 5_051).unwrap();
         ok(r#"<M NM="C" SM="5051" T="0">"#, 5_051).unwrap();
         for (legs, goods) in [
             // The rounding's sign turned round; SMB not the goods; both signs; no SMB; zero.
             (r#"<M NM="C" SM="5050" SMB="5051" SMP="1" T="0">"#, 5_051),
             (r#"<M NM="C" SM="5050" SMB="5050" SMM="1" T="0">"#, 5_051),
-            (r#"<M NM="C" SM="5050" SMB="5051" SMM="2" SMP="1" T="0">"#, 5_051),
+            (
+                r#"<M NM="C" SM="5050" SMB="5051" SMM="2" SMP="1" T="0">"#,
+                5_051,
+            ),
             (r#"<M NM="C" SM="5050" SMM="1" T="0">"#, 5_051),
             (r#"<M NM="C" SM="5050" SMB="5050" SMP="0" T="0">"#, 5_050),
             // Rounded and not said; change off the goods; a card beside it.
             (r#"<M NM="C" SM="5050" T="0">"#, 5_051),
-            (r#"<M NM="C" RM="949" SM="6000" SMB="5051" SMM="1" T="0">"#, 5_051),
+            (
+                r#"<M NM="C" RM="949" SM="6000" SMB="5051" SMM="1" T="0">"#,
+                5_051,
+            ),
             (
                 r#"<M NM="K" SM="50" T="1"><M NM="C" SM="5000" SMB="5051" SMM="1" T="0">"#,
                 5_051,
@@ -554,7 +572,11 @@ mod tests {
 
     #[test]
     fn a_z_row_is_the_sum_of_its_receipts() {
-        let a = receipt(&xml(r#"<M NM="C" SM="5050" SMB="5051" SMM="1" T="0">"#, 5_051)).unwrap();
+        let a = receipt(&xml(
+            r#"<M NM="C" SM="5050" SMB="5051" SMM="1" T="0">"#,
+            5_051,
+        ))
+        .unwrap();
         let b = receipt(&xml(r#"<M NM="C" SM="200" SMB="187" SMP="13" T="0">"#, 187)).unwrap();
         let own = sums([("SELL", &a), ("SELL", &b), ("RETURN", &b)].into_iter());
         let z = |m: &str| z_rows(m.as_bytes()).map(|(forms, _)| forms);

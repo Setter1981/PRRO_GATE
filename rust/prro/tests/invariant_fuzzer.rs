@@ -13643,9 +13643,7 @@ fn a_rounded_shift_signs_its_cash_rows() {
         let z = signed_xml_of(&ctx, "Z_REPORT").await;
         assert_eq!(z.len(), 1);
         assert!(
-            z[0].contains(
-                r#"SMI="28900" SMIM="1" SMIP="13" SMO="5050" SMOM="1" T="0""#
-            ),
+            z[0].contains(r#"SMI="28900" SMIM="1" SMIP="13" SMO="5050" SMOM="1" T="0""#),
             "{}",
             z[0]
         );
