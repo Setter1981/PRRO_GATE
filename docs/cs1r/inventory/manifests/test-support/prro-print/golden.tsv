@@ -5,6 +5,7 @@ test-support	prro-print	prro-print::golden	golden_offline_begin	false
 test-support	prro-print	prro-print::golden	golden_offline_end	false
 test-support	prro-print	prro-print::golden	golden_period_report	false
 test-support	prro-print	prro-print::golden	golden_return	false
+test-support	prro-print	prro-print::golden	golden_return_rounded	false
 test-support	prro-print	prro-print::golden	golden_sale	false
 test-support	prro-print	prro-print::golden	golden_sale_barcode	false
 test-support	prro-print	prro-print::golden	golden_sale_full	false
