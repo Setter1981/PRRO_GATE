@@ -435,7 +435,9 @@ fn rounding_story(bits: &mut Bits, last_sale: &mut Option<RoundedReceipt>) -> Ve
             other: bits.below(2) == 0,
         }],
         12..=13 => vec![sent(wrong(bits)), sent(sale(bits))],
-        14..=16 => vec![sent(return_of(before, bits))],
+        // (Nothing sold yet: one in three of these asks for money the drawer may not have.)
+        14 => vec![sent(return_of(before, bits))],
+        15..=16 if before.is_some() => vec![sent(return_of(before, bits))],
         _ => {
             let r = sale(bits);
             vec![sent(r), sent(return_of(Some(r), bits))]

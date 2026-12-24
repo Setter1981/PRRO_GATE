@@ -68,7 +68,8 @@ pub fn with_rounding(ops: Vec<Op>) -> Vec<Op> {
 
 const ONLINE: &str = "rounding: a rounded receipt answered online";
 const OFFLINE: &str = "rounding: a rounded receipt answered offline";
-const RETURNED: &str = "rounding: a rounded return";
+const RETURNED: &str = "rounding: a rounded return answered online";
+const RETURNED_OFFLINE: &str = "rounding: a rounded return answered offline";
 const CHANGE: &str = "rounding: a rounded sale with change";
 const HELD: &str = "rounding: a rounded receipt held";
 const REISSUED: &str = "rounding: a rounded sale that never left, re-issued offline";
@@ -84,6 +85,7 @@ pub const ROUNDING_REACH: &[&str] = &[
     ONLINE,
     OFFLINE,
     RETURNED,
+    RETURNED_OFFLINE,
     CHANGE,
     HELD,
     REISSUED,
@@ -180,7 +182,11 @@ impl Case {
         if let Ans::Done { offline, .. } = ans {
             self.reach.insert(if *offline { OFFLINE } else { ONLINE });
             if receipt.is_return {
-                self.reach.insert(RETURNED);
+                self.reach.insert(if *offline {
+                    RETURNED_OFFLINE
+                } else {
+                    RETURNED
+                });
             }
             if receipt.over_kop > 0 {
                 self.reach.insert(CHANGE);

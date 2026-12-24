@@ -875,6 +875,7 @@ fn rounding_meets_each_of_its_paths_over_the_link() {
         vec![
             Op::LinkDown(Down::Refused),
             sale(5_051, -1),
+            ask(true, 5_051, -1, 0, None),
             Op::ZReport { reg: 0 },
             Op::LinkUp,
             Op::Ticks(3),

@@ -13568,8 +13568,9 @@ fn cash_rounding_meets_its_paths() {
         let mut runner = TestRunner::deterministic();
         for _ in 0..128 {
             let ops = strat.new_tree(&mut runner).unwrap().current();
-            let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-            let _ = run_harness(&ops, ctx, RefModel::new_offline_open_shift(3)).await;
+            // (Codes enough for a sale and its return, unlike the offline harness's fixture.)
+            let ctx = interp::FuzzCtx::new_offline_open_shift(8).await;
+            let _ = run_harness(&ops, ctx, RefModel::new_offline_open_shift(8)).await;
         }
     });
     let met = interp::coverage();
@@ -13584,6 +13585,8 @@ fn cash_rounding_meets_its_paths() {
         "rounding: SELL down written Offline",
         "rounding: RETURN up written Online",
         "rounding: RETURN down written Online",
+        "rounding: RETURN up written Offline",
+        "rounding: RETURN down written Offline",
         // The National Bank's two lawful rules, and a rounding of neither: all issued.
         "rounding: rule ten",
         "rounding: rule fifty",
