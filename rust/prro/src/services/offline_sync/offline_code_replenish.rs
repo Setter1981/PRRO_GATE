@@ -15,7 +15,8 @@
 //!    Then the INTENT, committed in a short transaction of its own before the call: the
 //!    `OFFLINE_CODES_REQUEST_INTENT` row with the request's hash and the seed it was built on. Not
 //!    written → not sent. A process that dies inside the call leaves the intent without an outcome,
-//!    and the next start makes it the ambiguity of step 7 ([`a_dead_request_is_a_lost_answer`]).
+//!    and the next start — or the next request, whichever comes first — makes it the ambiguity of
+//!    step 7 ([`a_dead_request_is_a_lost_answer`]).
 //! 5. **Outside any DB transaction**: call `channel.ask_offline_codes`.
 //! 6. On DPS success, in **ONE `with_immediate` envelope**:
 //!    `insert_dps_codes_tx` + `update_last_known_xml_sha_tx` to sha256 of the
@@ -1234,6 +1235,16 @@ impl OfflineCodeReplenishService {
         // stale. So it is settled by asking the tax service (`clear_locked`, under this lease,
         // the wire call outside any transaction) BEFORE the request is built — and if it cannot
         // be settled, nothing is built, signed or sent: a refusal, not an error row.
+        //
+        // A request whose process died is one of them (bd PRRO_GATE-ch3j): the manual command with
+        // the service stopped comes here without any start's reconciliation, and an intent without
+        // an outcome would be passed by — this request built on the seed the dead one has moved the
+        // tax service off. Recorded here, before this request's own intent; no live request can be
+        // taken for a dead one, this call holds the lease and the process holds the database.
+        a_dead_request_is_a_lost_answer(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?;
+        mark_from_the_ledger(pool, app.unsettled_codes(), fiscal_number).await;
         let mut seed_now = ns.last_known_unsigned_xml_sha256;
         if let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
             .await

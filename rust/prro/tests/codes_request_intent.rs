@@ -28,6 +28,7 @@ use prro::crypto::session::SigningSession;
 use prro::db::invariant_scan::assert_clean;
 use prro::db::models::enums::Severity;
 use prro::db::repositories::audit_log;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::server::build_status;
 use prro::runtime::supervisor::drain_tick_for_testing;
 use prro::services::offline_sync::auto_replenish::{tick_for_register, Memory, Settings};
@@ -788,5 +789,101 @@ async fn granted_and_not_stored_the_next_start_confirms_the_seed() {
         .unwrap();
     assert_eq!(codes, 0);
     issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    assert_clean(pool).await;
+}
+
+// ─── the next request, before any start's reconciliation ────────────────────────────────────────
+
+/// The process of `g` is gone and another opened its database, reconciling nothing — what the
+/// manual command is with the service stopped.
+async fn opened_by_the_command(mut g: Gateway) -> Gateway {
+    g.app.db().close().await;
+    g.app.db_secure().close().await;
+    let Gateway { app, wp, .. } = g;
+    drop(wp);
+    drop(app);
+    g.app = App::boot(g.cfg.clone()).await.expect("the database");
+    g.wp = Arc::new(InlineWritePath::new(g.app.clone(), g.registry.clone()));
+    g
+}
+
+/// The first request — dead inside its call, or granted and not stored — was taken; `g`'s next
+/// request settles it before it is built: the seed is confirmed late, the new request is built on
+/// it and granted (no `-12`), and the register sells.
+async fn assert_the_next_request_settles(g: Gateway, first: &str) {
+    let pool = g.app.db();
+    let call = CodesCall::new(&g, Fate::Granted);
+    let answer = command(&g.app, &call).await;
+    assert_eq!(answer.expect("granted").codes_received, 3);
+
+    let second = call.left()[0].clone();
+    assert_eq!(
+        story(pool).await,
+        told(&[
+            (INTENT, first),
+            (AMBIGUOUS, first),
+            (CLEARED, first),
+            (INTENT, &second),
+            (RECEIVED, &second),
+        ])
+    );
+    assert_eq!(rows(pool, AMBIGUOUS).await[0]["cause"], "process_died");
+    let cleared = rows(pool, CLEARED).await.remove(0);
+    assert_eq!(cleared["outcome"], "processed");
+    assert_eq!(cleared["trigger"], "before_request");
+    assert_eq!(rows(pool, INTENT).await[1]["built_on"], first);
+    assert_eq!(seed(pool).await, second);
+    assert!(!marked(&g));
+
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    assert_eq!(previous_of(pool, "after").await, second);
+    assert_clean(pool).await;
+}
+
+/// The service died inside the call after the tax service took the request, and the manual command
+/// runs before any start's reconciliation.
+#[tokio::test]
+async fn the_manual_command_before_any_start_settles_the_dead_request_first() {
+    let g = selling().await;
+    let request = Live::start(&g, By::Tick, true).await.dies().await;
+    let g = opened_by_the_command(g).await;
+    assert_the_next_request_settles(g, &request).await;
+}
+
+/// Granted and not stored, in a service that goes on: the next request settles it the same way.
+#[tokio::test]
+async fn granted_and_not_stored_the_next_request_confirms_the_seed() {
+    let g = selling().await;
+    let request = granted_and_not_stored(&g).await;
+    assert_the_next_request_settles(g, &request).await;
+}
+
+/// The next request cannot ask about the dead one: it is refused, nothing leaves — and the register
+/// is marked, so the next online sale asks first.
+#[tokio::test]
+async fn a_dead_request_the_next_one_cannot_settle_marks_the_register() {
+    let g = selling().await;
+    let request = Live::start(&g, By::Tick, true).await.dies().await;
+    let g = opened_by_the_command(g).await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(true);
+    let call = CodesCall::new(&g, Fate::Granted);
+
+    let answer = command(&g.app, &call).await;
+
+    assert!(
+        matches!(answer, Err(ReplenishError::PendingClear { .. })),
+        "{answer:?}"
+    );
+    assert!(call.left().is_empty(), "nothing left");
+    assert_recorded_as_lost(pool, &request, By::Tick).await;
+    assert!(marked(&g));
+
+    g.tax.last_chk_down(false);
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    assert_confirmed_late(&g, &request, "before_document").await;
     assert_clean(pool).await;
 }
