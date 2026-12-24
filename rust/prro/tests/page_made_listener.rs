@@ -17,6 +17,7 @@
 //! * The config file wins, and no row — a clash, an address beyond this computer — stops the
 //!   gateway from starting or is bound.
 //! * The command line beside the service: the same functions, served at the next look.
+//! * The audit row of a moved listener names the register's own earlier address.
 //! * The fronts of the serving process keep a page-made listener across the core's rounds.
 //!
 //! The cashier is written as `prro admin add-operator` leaves him: opening a real key is not
@@ -32,7 +33,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use prro::admin_w4_z0::{run_add_fn_on_port, run_set_listener, AddFnArgs, LISTENER_AUDIT_EVENT};
+use prro::admin_w4_z0::{
+    run_add_fn_on_port, run_set_listener, set_listener_by, AddFnArgs, LISTENER_AUDIT_EVENT,
+};
 use prro::config::AppConfig;
 use prro::crypto::session::SigningSession;
 use prro::db::repositories::register_listeners::{self, RegisterListener};
@@ -956,6 +959,66 @@ async fn the_command_line_beside_the_service_makes_and_moves_a_listener() {
             assert_eq!(stored(&g.app).await, vec![(FN.to_string(), second)]);
         })
         .await;
+}
+
+/// The audit row of a moved listener names the address the register had — its own, with another
+/// register's listener in the table beside it — and the row of the first one says there was none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_listeners_audit_row_names_the_registers_own_earlier_address() {
+    let stand = Stand::new(&[]);
+    let (first, others, second) = (free_port(), free_port(), free_port());
+    let cfg = &stand.cfg;
+    let rows: Vec<String> = stand
+        .at_rest(|app| async move {
+            for fiscal_number in [FN, OTHER_FN] {
+                sqlx::query(
+                    "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+                     VALUES (?, '12345678', 'test')",
+                )
+                .bind(fiscal_number)
+                .execute(app.db())
+                .await
+                .unwrap();
+                prro::runtime::bootstrap::bootstrap_fn_defaults(app.db_secure(), fiscal_number)
+                    .await
+                    .unwrap();
+            }
+            for (fiscal_number, port) in [(FN, first), (OTHER_FN, others), (FN, second)] {
+                let (main, secure) = (app.db(), app.db_secure());
+                let port = Some(port);
+                let addr = set_listener_by(cfg, main, secure, fiscal_number, port, None, None)
+                    .await
+                    .expect("the listener is saved");
+                assert_eq!(Some(addr.port()), port);
+            }
+            sqlx::query_scalar(
+                "SELECT event_payload_json FROM audit_log WHERE entity_type = 'operator' \
+                 AND entity_id = ? AND event_type = ? ORDER BY audit_id",
+            )
+            .bind(FN)
+            .bind(LISTENER_AUDIT_EVENT)
+            .fetch_all(app.db())
+            .await
+            .unwrap()
+        })
+        .await;
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "one row a save: {rows:?}");
+    assert_eq!(rows[0]["address"], at(first).to_string());
+    assert_eq!(
+        rows[0].get("previous"),
+        Some(&serde_json::Value::Null),
+        "there was no listener before the first one"
+    );
+    assert_eq!(rows[1]["address"], at(second).to_string());
+    assert_eq!(
+        rows[1]["previous"],
+        at(first).to_string(),
+        "the register's own earlier address"
+    );
 }
 
 /// The serving process keeps its fronts while the core starts, stops and starts again (a
