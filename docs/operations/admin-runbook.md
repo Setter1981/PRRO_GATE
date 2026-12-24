@@ -962,7 +962,7 @@ gateway at start with the reason. Every source sends the same payload and gets t
 name is a **label that is not stored**: neither the inbox nor the document says which source a
 request came through, and a register's idempotency keys are shared by all of them.
 
-### 6d.7 What the printed reports and the header show
+### 6d.8 What the printed reports and the header show
 
 **The header** of every document and report: the business's name, the point's name, the address,
 then ONE tax number — «ПН» and the VAT number when the register has one, otherwise «ІД» and the tax
