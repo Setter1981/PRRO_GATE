@@ -1727,8 +1727,7 @@ impl Case {
     async fn p13_ask(&self, reg: usize, idem: &str) -> Answer {
         const P13: &str = "P13 (asking about a key issues nothing and tells the truth)";
         let before = self.rows_of_the_ledger().await;
-        let told =
-            gateway::ask_about(self.lane.gw(), &self.lane.registers[reg].fn_id, idem).await;
+        let told = gateway::ask_about(self.lane.gw(), &self.lane.registers[reg].fn_id, idem).await;
         let after = self.rows_of_the_ledger().await;
         if before != after {
             self.fail(

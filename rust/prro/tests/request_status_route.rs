@@ -636,7 +636,13 @@ async fn an_issued_receipt_is_answered_as_its_repeat_with_its_print_block() {
         command("Z_REPORT", "z", totals_only()),
         sale("offline"),
     ];
-    let queries = ["", "print=1", "print=1&width=40", "print=1&width=no", "print=0"];
+    let queries = [
+        "",
+        "print=1",
+        "print=1&width=40",
+        "print=1&width=no",
+        "print=0",
+    ];
     let before = watch.look().await;
     let mut told = Vec::new();
     for cmd in &commands {
@@ -841,7 +847,11 @@ async fn a_missing_or_unreadable_key_is_refused() {
     }
     for (query, answer) in refused {
         assert_eq!(answer.0, StatusCode::BAD_REQUEST, "{query:?}: {answer:?}");
-        assert_eq!(parsed(&answer)["error_code"], "BAD_REQUEST_KEY", "{query:?}");
+        assert_eq!(
+            parsed(&answer)["error_code"],
+            "BAD_REQUEST_KEY",
+            "{query:?}"
+        );
     }
 
     // The gateway's own namespace: refused as the POST refuses it.

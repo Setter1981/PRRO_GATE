@@ -647,8 +647,7 @@ async fn request_get(
                     request_id: asked_as,
                     schema_version: SCHEMA_VERSION.to_string(),
                     error_code: "REQUEST_NOT_FOUND".to_string(),
-                    error_message: "Запиту з таким ключем немає, чек за ним не видано."
-                        .to_string(),
+                    error_message: "Запиту з таким ключем немає, чек за ним не видано.".to_string(),
                     config_drift: false,
                     other_fiscal_number: None,
                 },
