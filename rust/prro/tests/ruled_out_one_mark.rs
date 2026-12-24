@@ -312,37 +312,31 @@ async fn an_undecided_z_is_still_the_shifts_closing_document() {
     the_senior_z_is_refused(&g, "SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT").await;
 }
 
-/// NOT fixed here, pinned as it is: the same day with the BEGIN's answer LOST. Nothing sent the
-/// shift to manual reconciliation before the ruling, and the check that does it after the ruling
-/// ("every closing document of the shift is dead", `backlog_drain::dead_anchor_of`) takes the
-/// ruled-out online Z for a live one: the shift stays closed offline with nothing to deliver.
+/// A KNOWN DEFECT, not fixed here, pinned as it is (older than the mark): the same day with the
+/// BEGIN's answer LOST. Nothing sent the shift to manual reconciliation before the ruling, and the
+/// check that does it after the ruling ("every closing document of the shift is dead",
+/// `backlog_drain::dead_anchor_of`) takes the ruled-out online Z for a live one. The drain then
+/// completes the session and CLOSES the shift, though no Z of it is at the tax service.
+/// The right answer is manual reconciliation, as when the BEGIN is refused
+/// ([`a_ruled_out_online_z_is_not_the_shifts_closing_document`]).
 #[tokio::test]
-async fn pins_a_dead_online_z_hides_the_cancelled_offline_one_from_the_orphan_check() {
+async fn pins_a_dead_online_z_lets_the_drain_close_a_shift_without_a_z() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     lose_and_rule_out_online(&g, "Z_REPORT", "online-z", NO_GOODS).await;
     the_rest_of_the_shift_offline_and_ruled_out(&g, false).await;
-    for _ in 0..3 {
-        let ran = drain_tick(&g).await;
-        eprintln!(
-            "TRACE pinned: {ran:?} mode {} shift {} session {:?}",
-            node_mode(pool).await,
-            projection(pool).await.0,
-            session_states(pool).await
-        );
-    }
-    a_is_senior(&g).await;
-    let z = drive(&g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
-    let g = g.restart().await;
-    let pool = g.app.db();
-    eprintln!(
-        "TRACE pinned after a restart: {z:?} mode {} shift {} session {:?}",
-        node_mode(pool).await,
-        projection(pool).await.0,
-        session_states(pool).await
-    );
     assert_eq!(projection(pool).await.0, CLPD);
+    let ran = drain_tick(&g).await;
+    assert_eq!(projection(pool).await.0, "CLOSED", "{ran:?}");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    let taken: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(taken, 0, "no Z of the shift was taken");
 }
 
 // ─── the mark does not move the chain ────────────────────────────────────────
