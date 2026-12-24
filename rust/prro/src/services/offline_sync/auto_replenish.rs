@@ -242,6 +242,7 @@ pub fn classify(error: &ReplenishError) -> Failure {
         | ReplenishError::PendingClear { .. } => Failure::Skipped,
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
+        | ReplenishError::IntentNotRecorded(_)
         | ReplenishError::NodeStateMissing
         | ReplenishError::Db(_) => Failure::Local,
         // "Your previous hash is not my tip": the request was not processed, but the two

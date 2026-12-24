@@ -12,6 +12,10 @@
 //! 4. **Sign** the XML bytes (ATTACHED CAdES-BES) via `SigningContext` — the
 //!    same provider seam the write-path's `stage_sign` uses; injected in the
 //!    service constructor, NOT constructed inline.
+//!    Then the INTENT, committed in a short transaction of its own before the call: the
+//!    `OFFLINE_CODES_REQUEST_INTENT` row with the request's hash and the seed it was built on. Not
+//!    written → not sent. A process that dies inside the call leaves the intent without an outcome,
+//!    and the next start makes it the ambiguity of step 7 ([`a_dead_request_is_a_lost_answer`]).
 //! 5. **Outside any DB transaction**: call `channel.ask_offline_codes`.
 //! 6. On DPS success, in **ONE `with_immediate` envelope**:
 //!    `insert_dps_codes_tx` + `update_last_known_xml_sha_tx` to sha256 of the
@@ -94,6 +98,13 @@ use crate::transports::dps::t112::T112Error;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
+/// The intent: a code request about to leave (Info, bd `PRRO_GATE-ch3j`), written and committed
+/// BEFORE the wire call — what `SENDING` is for a document. Its payload is everything needed to
+/// recognise the request later: `request_sha256`, `built_on` (`null` = genesis), `accepted_lnd`
+/// (the same three an [`EVENT_CODES_REQUEST_AMBIGUOUS`] row records) and `asked_by` (`automatic` /
+/// `manual`). Every outcome row names the same `request_sha256`; an intent without one is a request
+/// whose process died, and [`a_dead_request_is_a_lost_answer`] is the only reader of it.
+pub const EVENT_CODES_REQUEST_INTENT: &str = "OFFLINE_CODES_REQUEST_INTENT";
 /// Audit event written when the tax service accepted a code request and the codes were stored.
 /// Written on the `node_state` entity of the register, in the SAME transaction that stores the
 /// codes, advances the chain seed and writes the `chain_seed_transitions` witness — so the row
@@ -198,6 +209,14 @@ impl RequestedBy {
             RequestedBy::Service => "service",
         }
     }
+
+    /// `asked_by` of the intent row ([`EVENT_CODES_REQUEST_INTENT`]).
+    fn asked_by(self) -> &'static str {
+        match self {
+            RequestedBy::Operator => "manual",
+            RequestedBy::Service => "automatic",
+        }
+    }
 }
 
 /// Outcome of a successful [`OfflineCodeReplenishService::replenish`] call.
@@ -228,6 +247,9 @@ pub enum ReplenishError {
     T112Build(T112Error),
     /// CAdES-BES signing of the XML bytes failed.
     Sign(CryptoError),
+    /// The request's intent ([`EVENT_CODES_REQUEST_INTENT`]) could not be recorded, so the request
+    /// was NOT sent: nothing left, nothing changed.
+    IntentNotRecorded(anyhow::Error),
     /// DPS returned a server-level error (`status < 0`).  NO codes were
     /// persisted; seed UNCHANGED.
     DpsServer { code: i32, message: String },
@@ -283,6 +305,11 @@ impl std::fmt::Display for ReplenishError {
         match self {
             ReplenishError::T112Build(e) => write!(f, "T=112 build error: {e}"),
             ReplenishError::Sign(e) => write!(f, "CMS sign error: {e}"),
+            ReplenishError::IntentNotRecorded(e) => write!(
+                f,
+                "the code request could not be recorded before sending ({e}), so it was NOT sent: \
+                 nothing changed"
+            ),
             ReplenishError::DpsServer { code, message } => {
                 write!(f, "DPS server error {code}: {message}")
             }
@@ -503,6 +530,77 @@ pub async fn outstanding_ambiguity(
         return Ok(None);
     }
     Ok(Some(ambiguity))
+}
+
+/// A code request whose process died inside the call is the same thing as one whose answer was lost
+/// (bd `PRRO_GATE-ch3j`): every intent of the register with no later outcome row of the SAME request
+/// (`request_sha256`; another request's outcome says nothing about it) gets the
+/// [`EVENT_CODES_REQUEST_AMBIGUOUS`] row the dead process did not live to write — the intent's own
+/// fields and `"cause": "process_died"`. From there [`outstanding_ambiguity`] and everything that
+/// settles it apply as they are; nothing is asked, sent or moved here. That row is itself an outcome
+/// of the intent, so it is written once.
+///
+/// The CALLER holds the register's write lease: a live request holds it from before its intent to
+/// after its outcome, so an intent without an outcome read here is a dead one (and one process works
+/// on a database at a time, `runtime::singleton`). The caller also brings the register's mark in
+/// line afterwards ([`mark_from_the_ledger`]).
+///
+/// The row is younger than the real loss, which can only delay the conclusion "not processed"
+/// ([`NOT_PROCESSED_MIN_GAP_SECS`]), never hasten it.
+pub(crate) async fn a_dead_request_is_a_lost_answer(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<()> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique
+    // and strictly increasing in insertion order, so an outcome is read after its own intent. One
+    // pass over the register's request rows (the journal is never pruned).
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT event_type, event_payload_json FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?, ?, ?, ?) \
+         ORDER BY audit_id",
+    )
+    .bind(fiscal_number)
+    .bind(EVENT_CODES_REQUEST_INTENT)
+    .bind(EVENT_CODES_RECEIVED)
+    .bind(EVENT_CODES_REQUEST_REFUSED)
+    .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
+    .bind(EVENT_CODES_REQUEST_CLEARED)
+    .fetch_all(pool)
+    .await?;
+    let mut without_outcome: Vec<serde_json::Value> = Vec::new();
+    for (event, payload) in rows {
+        let row: serde_json::Value = payload
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or_default();
+        if event == EVENT_CODES_REQUEST_INTENT {
+            without_outcome.push(row);
+        } else {
+            without_outcome.retain(|intent| intent["request_sha256"] != row["request_sha256"]);
+        }
+    }
+    for intent in without_outcome {
+        let row = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "cause": "process_died",
+            "reason": "the process ended inside the request: whether the tax service processed it \
+                       (and moved its chain tip) is unknown",
+            "asked_by": intent["asked_by"],
+            "request_sha256": intent["request_sha256"],
+            "built_on_seed": intent["built_on"],
+            "accepted_lnd": intent["accepted_lnd"],
+        });
+        audit_log::append(
+            pool,
+            "node_state",
+            fiscal_number,
+            EVENT_CODES_REQUEST_AMBIGUOUS,
+            Severity::Critical,
+            None,
+            Some(&row.to_string()),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The refusals a code request meets before the wire, applied to a clear as well: an undelivered
@@ -1208,6 +1306,40 @@ impl OfflineCodeReplenishService {
             id_cancel: String::new(),
         };
 
+        // ── Step 4b: the intent, before the wire (bd PRRO_GATE-ch3j) ──────
+        // The request moves the tax service's chain tip when it is taken. If the process dies
+        // inside the call this row is all that explains the tip afterwards
+        // (`a_dead_request_is_a_lost_answer`), so without it on record nothing is sent. Its own
+        // short transaction, committed before the call (invariant #1); nothing between it and the
+        // call can fail, and every answer of the call writes an outcome row of the same hash.
+        let request_sha256: [u8; 32] = Sha256::digest(request.xml.as_bytes()).into();
+        let intent = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "request_sha256": hex_of(&request_sha256),
+            "built_on": seed_now.as_ref().map(|s| hex_of(s)),
+            "accepted_lnd": accepted_lnd,
+            "asked_by": requested_by.asked_by(),
+        })
+        .to_string();
+        let intent_fn = fiscal_number.to_string();
+        with_immediate(pool, move |tx| {
+            Box::pin(async move {
+                audit_log::append_tx(
+                    tx,
+                    "node_state",
+                    &intent_fn,
+                    EVENT_CODES_REQUEST_INTENT,
+                    Severity::Info,
+                    None,
+                    Some(&intent),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(ReplenishError::IntentNotRecorded)?;
+
         let codes_resp = match dps.ask_offline_codes(envelope).await {
             Ok(r) => r,
             Err(DpsError::Server { code, message }) => {
@@ -1222,6 +1354,7 @@ impl OfflineCodeReplenishService {
                         "dps_code": code,
                         "dps_message": message,
                         "requested_by": requested_by.as_str(),
+                        "request_sha256": hex_of(&request_sha256),
                     }),
                 )
                 .await;
@@ -1319,7 +1452,7 @@ impl OfflineCodeReplenishService {
                 // rather than theoretical.
                 let error = e.to_string();
                 let ambiguity = Ambiguity {
-                    request_sha256: Sha256::digest(request.xml.as_bytes()).into(),
+                    request_sha256,
                     built_on: seed_now,
                     accepted_lnd,
                     // The loss of THIS call: its question is asked inside the gap, so it may
@@ -1396,7 +1529,7 @@ impl OfflineCodeReplenishService {
         // ── Step 6: compute new chain seed ────────────────────────────────
         // C-i live proof (2026-07-07): DPS chain tip econtent == our request
         // XML verbatim; sha256 confirmed against the DPS cabinet.
-        let new_seed: [u8; 32] = Sha256::digest(request.xml.as_bytes()).into();
+        let new_seed: [u8; 32] = request_sha256;
         let new_seed_hex: String = new_seed.iter().map(|b| format!("{b:02x}")).collect();
         let codes = codes_resp.codes;
         let codes_received = codes.len();
@@ -1487,6 +1620,7 @@ impl OfflineCodeReplenishService {
                     "deduped": ins.deduped,
                     "lnd_at_write": next_lnd,
                     "requested_by": requested_by.as_str(),
+                    "request_sha256": hex_of(&new_seed),
                 });
                 audit_log::append_tx(
                     tx,
