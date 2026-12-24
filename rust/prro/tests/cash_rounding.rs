@@ -288,8 +288,9 @@ async fn golden_a_shift_without_rounding_is_what_it_was() {
     let returned = trace(&s, &r, &receipt("RETURN", "ret", 1013, json!([cash(1013)]))).await;
     let x = post_ok(&r, "", &command("X_REPORT", "x", totals_only(0, 0))).await;
     let z = post_ok(&r, "", &command("Z_REPORT", "z", totals_only(0, 0))).await;
-    let (z_payload, _) = document_payload(&s, z["document_id"].as_str().unwrap()).await;
-    let z_xml = without_run_values(z["report_xml"].as_str().expect("report_xml"));
+    let z_id = z["document_id"].as_str().unwrap();
+    let (z_payload, _) = document_payload(&s, z_id).await;
+    let z_xml = without_run_values(&stored_xml(&s, z_id).await);
 
     println!("change = {change:#?}\nmixed = {mixed:#?}\nreturned = {returned:#?}");
     println!("x = {}\nz_payload = {z_payload}\nz_xml = {z_xml}", x["turnover"]);
