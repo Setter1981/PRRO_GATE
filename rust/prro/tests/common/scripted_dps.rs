@@ -255,7 +255,8 @@ pub struct ServerRules {
     ///   refused) — whether or not the register heard so.
     ///
     /// AN ASSUMPTION, never tried live: a code the register has spent on an offline document not
-    /// delivered yet is still in the stock — the service cannot know it is spent.
+    /// delivered yet is still in the stock — the service returns every code it has not seen used
+    /// (E45, E51), and it cannot have seen an undelivered document.
     pub unused_code_stock: bool,
 }
 

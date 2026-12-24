@@ -1975,6 +1975,9 @@ async fn the_codes_of_delivered_receipts_are_made_up_for() {
 /// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
 /// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 1
 /// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with four such codes and six asked for.
+///
+/// The lane does not go red on it: P4 excuses a refusal of a pool too short for the receipt
+/// (`Case::the_pool_is_short`), whatever made it short.
 #[tokio::test]
 #[ignore = "CODES-6: a finding, not fixed"]
 async fn codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good() {
