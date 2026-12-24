@@ -815,6 +815,24 @@ enum AdminCmd {
         min_offline_codes: i64,
         #[arg(long, default_value_t = 0)]
         max_offline_codes: i64,
+        /// The port the cash-register program will reach the register on (this computer only).
+        /// Omit it: the next free port is taken and printed. A register the config file has a
+        /// [[listeners]] entry for keeps that one.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Make a register's listener, or move it to another port: the address the cash-register
+    /// program is given is printed. Not for a register served by a [[listeners]] entry of the
+    /// config file. Runs beside a serving gateway, which serves the new port within seconds and
+    /// only then closes the old one (also on the register's settings page of the admin UI).
+    SetListener {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// 1024 to 65535; omit it to take the next free one.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Change a register's offline settings: may it work offline, and its own minimum /
     /// batch of offline codes (0 — the gateway's `[offline]` numbers). Only the values given
@@ -2022,8 +2040,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 tsp,
                 min_offline_codes,
                 max_offline_codes,
+                port,
             } => w4z0_dispatch(
-                prro::admin_w4_z0::run_add_fn(
+                prro::admin_w4_z0::run_add_fn_on_port(
                     &config,
                     prro::admin_w4_z0::AddFnArgs {
                         fiscal_number,
@@ -2039,9 +2058,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         min_offline_codes,
                         max_offline_codes,
                     },
+                    port,
                 )
                 .await,
                 "add-fn",
+            ),
+            AdminCmd::SetListener {
+                config,
+                fiscal_number,
+                port,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_listener(&config, fiscal_number, port)
+                    .await
+                    .map(|addr| println!("the register's listener: http://{addr}")),
+                "set-listener",
             ),
             AdminCmd::SetOffline {
                 config,

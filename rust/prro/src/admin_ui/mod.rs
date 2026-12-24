@@ -244,6 +244,9 @@ struct Inner {
     clock_check: Option<crate::runtime::clock_check::ClockCheck>,
     /// Telemetry: the consent switch and "Що надсилається"; `None` — not offered.
     telemetry: Option<crate::telemetry::TelemetryHandle>,
+    /// The service's page-made listeners (`runtime::page_listeners`): one made or changed here
+    /// is served at once; `None` — it is only saved, as the command line does.
+    page_listeners: Option<crate::runtime::page_listeners::PageListeners>,
     /// When this state was built — at the service's start (the diagnostics report's uptime).
     started_at: chrono::DateTime<chrono::Utc>,
     /// The longest "Перевірити зв'язок з ДПС" may take ([`crate::services::dps_probe`]).
@@ -295,6 +298,18 @@ impl AdminUiState {
     pub fn with_telemetry(mut self, handle: crate::telemetry::TelemetryHandle) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.telemetry = Some(handle);
+        }
+        self
+    }
+
+    /// Serve the listeners made on this page at once, through the service's own. Call on a
+    /// freshly built state.
+    pub fn with_page_listeners(
+        mut self,
+        listeners: crate::runtime::page_listeners::PageListeners,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.page_listeners = Some(listeners);
         }
         self
     }
@@ -389,6 +404,7 @@ impl AdminUiState {
                 console: None,
                 clock_check: None,
                 telemetry: None,
+                page_listeners: None,
             }),
         }
     }
@@ -471,6 +487,10 @@ pub fn router(state: AdminUiState) -> Router {
         .route(
             "/kasa/:fn/nalashtuvannia/aktsyz",
             post(settings::excise_sale_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/slukhach",
+            post(settings::listener_post),
         )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(

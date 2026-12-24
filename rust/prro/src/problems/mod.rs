@@ -315,6 +315,8 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "REGISTRY_RELOAD_KEPT_OLD_BINDING"
             | "INGRESS_LISTENER_FN_NOT_PROVISIONED"
             | "REGISTER_HAS_NO_LISTENER"
+            // A page-made listener's port is taken by another program, or clashes with the file.
+            | crate::runtime::page_listeners::NOT_SERVING_EVENT
             | "CONFIG_KEY_DEPRECATED_IGNORED"
             | "NODE_STATE_BOOT_STOP_MODE_PRESERVED"
             | "NODE_STATE_BOOT_BLOCKED_PRESERVED"
