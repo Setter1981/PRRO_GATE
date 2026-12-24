@@ -292,7 +292,20 @@ async fn golden_a_shift_without_rounding_is_what_it_was() {
     let (z_payload, _) = document_payload(&s, z_id).await;
     let z_xml = without_run_values(&stored_xml(&s, z_id).await);
 
-    println!("change = {change:#?}\nmixed = {mixed:#?}\nreturned = {returned:#?}");
-    println!("x = {}\nz_payload = {z_payload}\nz_xml = {z_xml}", x["turnover"]);
+    let show = |name: &str, text: &str| {
+        let chars: Vec<char> = text.chars().collect();
+        for (i, part) in chars.chunks(120).enumerate() {
+            println!("TRACE {name} {i} |{}|", part.iter().collect::<String>());
+        }
+    };
+    for (name, t) in [("change", &change), ("mixed", &mixed), ("returned", &returned)] {
+        show(&format!("{name}.payload"), &t.payload);
+        show(&format!("{name}.hash"), &t.hash);
+        show(&format!("{name}.xml"), &t.xml);
+        show(&format!("{name}.answer"), &t.answer);
+    }
+    show("x", &x["turnover"].to_string());
+    show("z_payload", &z_payload);
+    show("z_xml", &z_xml);
     panic!("the goldens are to be taken");
 }
