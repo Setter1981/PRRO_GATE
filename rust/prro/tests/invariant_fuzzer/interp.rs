@@ -55,7 +55,8 @@ use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use crate::common::scripted_dps::{PeerAcceptance, PeerLedger, PeerMismatch, ScriptedDps};
 use crate::common::{det_signing_ctx, drain_test_guard};
 use crate::op::{
-    Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, ReplenishLeaf, Stage, WireResponse,
+    Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, ReplenishLeaf, RoundedReceipt, Stage,
+    WireResponse, WrongRounding,
 };
 
 /// A `(previous_hash, unsigned_xml_sha256)` chain-hash pair as read from a
@@ -332,6 +333,8 @@ pub struct FuzzCtx {
     /// Print oracle — what every sale / return this ctx seeds from now on carries
     /// ([`Op::Basket`]); [`Basket::Plain`] (the untaxed line) until a basket op says otherwise.
     basket: Basket,
+    /// Cash rounding — see [`RoundingDesk`].
+    pub rounding: RoundingDesk,
     /// Peer-tip axis PHASE A (spec `2026-07-31-spec-fuzzer-peer-tip-axis.md`):
     /// the harness's model of the DPS peer's chain tip.  Observes every wire
     /// send and records a mismatch whenever an outgoing document's
@@ -387,6 +390,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -431,6 +435,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -474,6 +479,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -514,6 +520,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -642,6 +649,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -674,6 +682,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -712,6 +721,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -748,6 +758,7 @@ impl FuzzCtx {
             seq: 0,
             last_row: None,
             basket: Basket::Plain,
+            rounding: RoundingDesk::default(),
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -2169,6 +2180,8 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
             ))
         }
         Op::AutoZTick => auto_z_tick(ctx).await,
+        Op::Rounded(receipt, script) => Box::pin(rounded_receipt(ctx, receipt, script)).await,
+        Op::RoundedRepeat { other } => Box::pin(rounded_repeat(ctx, *other)).await,
     }
 }
 
@@ -3260,13 +3273,350 @@ async fn paid_receipt(
     }
 }
 
+/// Cash rounding — what one register's cashier has in hand between the steps.
+#[derive(Default)]
+pub struct RoundingDesk {
+    /// The last [`Op::Rounded`] request that minted its document.
+    last: Option<LastRounded>,
+    /// The key of the last request refused before anything was written: still free, so the next
+    /// request is sent under it.
+    free_key: Option<String>,
+    /// P13 — what the register's signed documents showed so far.
+    pub cash_lines: crate::cash_line::Memory,
+}
+
+struct LastRounded {
+    receipt: RoundedReceipt,
+    key: String,
+    document_id: String,
+}
+
+/// The states in which a receipt counts in its shift's Z and X (the oracle's own copy of the
+/// projection the Z identities use).
+pub const COUNTED: [&str; 2] = ["ACK", "OFFLINE_LOCAL_ACK"];
+
+/// The gateway behind the ingress handler for an [`Op::Rounded`]: the write path on this
+/// register, as every paid receipt drives it, at the case's clock. A refusal frees the key as the
+/// production binding does (`InlineWritePath::fiscalize_attached`).
+struct RoundedDoor<'a> {
+    ctx: &'a FuzzCtx,
+    dps: ScriptedDps,
+    /// The row it was handed and what it answered (a refusal in words).
+    seen: std::sync::Mutex<Option<(InboxRow, SeenOutcome)>>,
+}
+
+type SeenOutcome = Result<prro::runtime::ingress::seam::FiscalOutcome, String>;
+
+#[async_trait::async_trait]
+impl prro::runtime::ingress::seam::WritePathEntry for RoundedDoor<'_> {
+    async fn fiscalize(
+        &self,
+        row: &InboxRow,
+    ) -> Result<
+        prro::runtime::ingress::seam::FiscalOutcome,
+        prro::runtime::ingress::seam::FiscalError,
+    > {
+        let ctx = self.ctx;
+        // The handler stamps the wall clock; a case has a clock of its own.
+        let mut row = row.clone();
+        row.business_ts = Some(ctx.now_ts());
+        row.received_at = ctx.now_ts();
+        let guard = ctx.gate.clone().lock_owned().await;
+        let result = inline::run(
+            &ctx.pool,
+            &ctx.pool_secure,
+            &self.dps,
+            &ctx.sign_ctx,
+            &ctx.fn_sign,
+            &guard,
+            &row,
+            ctx.budget_gate(),
+        )
+        .await;
+        if let Err(refusal) = &result {
+            inline::release_refused_request(&ctx.pool, &row, refusal).await;
+        }
+        drop(guard);
+        let said = match &result {
+            Ok(outcome) => Ok(outcome.clone()),
+            Err(refusal) => Err(format!("{refusal:?}")),
+        };
+        *self.seen.lock().unwrap() = Some((row, said));
+        result
+    }
+}
+
+/// The request of `r` under `key`; `say_zero`: a rounding of zero is written out rather than left
+/// out (the same request). The legs are this module's own (the model keeps its own).
+fn rounded_command(
+    ctx: &FuzzCtx,
+    r: &RoundedReceipt,
+    key: &str,
+    say_zero: bool,
+) -> CanonicalCommand {
+    use serde_json::json;
+    let to_pay = r.goods_kop + r.rounding_kop;
+    let leg = |kind: &str, kop: i64| json!({"type": kind, "amount_kopecks": kop});
+    let payments = match r.wrong {
+        Some(WrongRounding::WithoutCash) => vec![leg("CASHLESS_1", to_pay)],
+        Some(WrongRounding::WithNonCash) => vec![leg("CASHLESS_1", 10), leg("CASH", to_pay - 10)],
+        Some(WrongRounding::TotalNotPositive) => vec![leg("CASH", 10)],
+        _ if r.split_kop > 0 => vec![
+            leg("CASH", r.split_kop),
+            leg("CASH", to_pay + r.over_kop - r.split_kop),
+        ],
+        _ => vec![leg("CASH", to_pay + r.over_kop)],
+    };
+    let (command_type, sale, ret) = match (r.wrong, r.is_return) {
+        (Some(WrongRounding::NotSupported), _) => ("SERVICE_IN", r.goods_kop, 0),
+        (_, true) => ("RETURN", 0, r.goods_kop),
+        (_, false) => ("SELL", r.goods_kop, 0),
+    };
+    let mut payload = json!({
+        "direction": if ret > 0 { "RETURN" } else { "SALE" },
+        "totals": {"sale_kopecks": sale, "return_kopecks": ret},
+    });
+    if command_type != "SERVICE_IN" {
+        payload["goods"] = json!([{
+            "name": "Rounded item", "quantity_milli": 1000, "price_kopecks": r.goods_kop,
+            "tax_group_1": 1, "tax_group_2": 0, "article_code": 1,
+        }]);
+        payload["payments"] = json!(payments);
+    }
+    if r.rounding_kop != 0 || say_zero {
+        payload["cash_rounding_kopecks"] = json!(r.rounding_kop);
+    }
+    serde_json::from_value(json!({
+        "schema_version": "1.0",
+        "fiscal_number": ctx.fn_id(),
+        "command_type": command_type,
+        "idempotency_key": key,
+        "cashier_id": ctx.cashier,
+        "department": null,
+        "return_check_number": null,
+        "payload": payload,
+    }))
+    .expect("parse a rounded receipt")
+}
+
+/// The request of `r` as the oracle P13 knows it (a valid one: all of it cash).
+fn asked(r: &RoundedReceipt) -> crate::cash_line::Asked {
+    crate::cash_line::Asked {
+        is_return: r.is_return,
+        goods: r.goods_kop,
+        rounding: r.rounding_kop,
+        paid: r.goods_kop + r.rounding_kop + r.over_kop,
+    }
+}
+
+/// `up`, `down` or `none` — the coverage label of a rounding.
+fn rounding_word(r: &RoundedReceipt) -> &'static str {
+    match r.rounding_kop.signum() {
+        1 => "up",
+        -1 => "down",
+        _ => "none",
+    }
+}
+
+/// Cash rounding — an [`Op::Rounded`]: the request through the real ingress handler
+/// (`handle_command`) and, once taken, the write path. Everything the answer says of the money and
+/// everything the signed document says of it is held to the request (P13); a refused request left
+/// no trace of its key.
+async fn rounded_receipt(
+    ctx: &mut FuzzCtx,
+    r: &RoundedReceipt,
+    script: &DpsScript,
+) -> RealOutcome {
+    ensure_payment_methods(ctx).await;
+    ensure_tax_group_1(ctx).await;
+    let freed = ctx.rounding.free_key.take();
+    let key = match &freed {
+        Some(key) => key.clone(),
+        None => format!("rounded-{}", ctx.next_idem()),
+    };
+    let what = if r.is_return { "RETURN" } else { "SELL" };
+    let mode = ctx.read_node_mode().await;
+    let begin_before = begin_doc_count(ctx).await;
+    let cmd = rounded_command(ctx, r, &key, r.goods_kop % 2 == 0);
+    let (resp, seen) = {
+        let dps = ctx.new_dps();
+        load_script(&dps, script);
+        let door = RoundedDoor {
+            ctx,
+            dps,
+            seen: std::sync::Mutex::new(None),
+        };
+        let resp = Box::pin(handle_command(
+            &cmd,
+            ctx.fn_id(),
+            prro::db::models::ids::DriverId::new(DRIVER).expect("driver id"),
+            Protocol::Rest,
+            &ctx.pool,
+            &ctx.pool_secure,
+            &door,
+        ))
+        .await;
+        (resp, door.seen.into_inner().unwrap())
+    };
+    let Some((row, result)) = seen else {
+        // Refused in the ingress: nothing is written, so the key is still free.
+        let IngressBody::Error(e) = &resp.body else {
+            panic!("P13: {r:?} never reached the write path and was answered {resp:?}");
+        };
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+        )
+        .bind(ctx.fn_id())
+        .bind(&key)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "P13: {r:?} refused {} left its key taken", e.error_code);
+        cover(format!("rounding: refused {}", e.error_code));
+        ctx.rounding.free_key = Some(key);
+        return RealOutcome::Refused(format!("{} refused: {}", resp.http_status, e.error_code));
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(refusal) => return RealOutcome::Refused(refusal),
+    };
+    let document_id: String = outcome
+        .document_id
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let IngressBody::Success(answer) = &resp.body {
+        assert_eq!(
+            crate::cash_line::Answered::of(answer),
+            asked(r).answer(),
+            "P13: the money of the answer (left) to {r:?}"
+        );
+        cover("rounding: answered with the sum to pay and the change".into());
+    }
+    if let Some(xml) = crate::cash_line::signed_xml(&ctx.pool, &document_id).await {
+        if let Err(e) = crate::cash_line::as_asked(&xml, &asked(r)) {
+            panic!("P13: the signed document of {r:?}: {e}");
+        }
+    }
+    cover(format!(
+        "rounding: {what} {} written {mode:?}",
+        rounding_word(r)
+    ));
+    if r.over_kop > 0 && r.rounding_kop != 0 {
+        cover("rounding: a rounded sale with change".into());
+    }
+    if r.split_kop > 0 && r.rounding_kop != 0 {
+        cover("rounding: a rounded sale in two notes".into());
+    }
+    if freed.is_some() {
+        cover("rounding: a refused request's key taken by the right one".into());
+    }
+    ctx.last_row = Some(row.clone());
+    ctx.rounding.last = Some(LastRounded {
+        receipt: *r,
+        key,
+        document_id,
+    });
+    if begin_doc_count(ctx).await > begin_before {
+        return RealOutcome::Recovered {
+            branch: "b10_lazy_begin_interposed".into(),
+        };
+    }
+    RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
+}
+
+/// The same receipt with another rounding, one the gateway takes, for the same money when it
+/// covers it — so that nothing but the rounding need differ.
+fn rounded_otherwise(r: &RoundedReceipt) -> RoundedReceipt {
+    let rounding_kop = [r.rounding_kop - 10, r.rounding_kop + 10]
+        .into_iter()
+        // A receipt that was not rounded: to the ten below.
+        .map(|other| {
+            if r.rounding_kop == 0 && r.goods_kop % 10 != 0 {
+                -(r.goods_kop % 10)
+            } else {
+                other
+            }
+        })
+        .find(|k| k.abs() <= 50 && r.goods_kop + k > 0)
+        .expect("one of the two is a rounding the gateway takes");
+    let over = r.rounding_kop + r.over_kop - rounding_kop;
+    RoundedReceipt {
+        rounding_kop,
+        over_kop: if r.is_return { 0 } else { over.max(0) },
+        ..*r
+    }
+}
+
+/// Cash rounding — an [`Op::RoundedRepeat`]: the register's last rounded request again under its
+/// key. As it was — answered from what is stored, with the same money; with another rounding —
+/// refused as a conflict, and never as the first. Neither reaches the write path.
+async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
+    let Some(last) = &ctx.rounding.last else {
+        return RealOutcome::Refused("no rounded request to repeat".into());
+    };
+    let r = if other {
+        rounded_otherwise(&last.receipt)
+    } else {
+        last.receipt
+    };
+    // A rounding of zero left out where it was written, and the other way round: the same request.
+    let cmd = rounded_command(ctx, &r, &last.key, last.receipt.goods_kop % 2 != 0);
+    let resp = Box::pin(handle_command(
+        &cmd,
+        ctx.fn_id(),
+        prro::db::models::ids::DriverId::new(DRIVER).expect("driver id"),
+        Protocol::Rest,
+        &ctx.pool,
+        &ctx.pool_secure,
+        &UnimplementedWritePath,
+    ))
+    .await;
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(&last.document_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let said = match (&resp.body, other) {
+        (IngressBody::Error(e), true) if e.error_code == "IDEMPOTENCY_CONFLICT" => {
+            assert_eq!(resp.http_status, 409, "P13: a key taken by another rounding");
+            "conflict".to_string()
+        }
+        (IngressBody::Success(answer), false) => {
+            assert_eq!(answer.document_id, last.document_id, "P13: the repeat of {r:?}");
+            assert_eq!(
+                crate::cash_line::Answered::of(answer),
+                asked(&r).answer(),
+                "P13: the money of the answer (left) to the repeat of {r:?}"
+            );
+            "the same answer".to_string()
+        }
+        // Not settled, or not to be: no money in the answer.
+        (IngressBody::Error(e), false)
+            if e.error_code != "IDEMPOTENCY_CONFLICT" && !COUNTED.contains(&state.as_str()) =>
+        {
+            format!("no document yet: {}", e.error_code)
+        }
+        (body, _) => panic!(
+            "P13: {:?} (its document {state}) sent again as {r:?} was answered {body:?}",
+            last.receipt
+        ),
+    };
+    let said_short = said.split(':').next().unwrap_or_default().to_string();
+    cover(format!("rounding: sent again, {said_short}"));
+    RealOutcome::Refused(format!("sent again: {said}"))
+}
+
 /// Paid receipts / lost answer — how often each new path was met in this process, by label (the
 /// coverage pin `lost_answer_and_paid_receipts_meet_their_paths` reads it; nextest runs every
 /// test in its own process, so a test sees its own counts).
 static COVERAGE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn cover(label: String) {
+pub fn cover(label: String) {
     *COVERAGE.lock().unwrap().entry(label).or_default() += 1;
 }
 

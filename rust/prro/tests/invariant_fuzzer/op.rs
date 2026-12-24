@@ -373,6 +373,48 @@ pub enum Op {
     /// case's clock): a shift at or past 24 h is closed by its Z, online or offline by the node's
     /// mode; otherwise nothing. **Appended LAST**, generated like [`Op::AdvanceClock`].
     AutoZTick,
+    /// Cash rounding — a sale or a return of a kopeck total settled in cash, with the rounding the
+    /// client asks for (`cash_rounding_kopecks`), through the ingress handler itself
+    /// (`handle_command`) and the write path behind it; or a wrong request, refused there. The
+    /// script answers an online one. **Appended LAST**, generated like [`Op::Basket`]: put between
+    /// the drawn steps by a pure function of them (`strategy::with_rounding`).
+    Rounded(RoundedReceipt, DpsScript),
+    /// Cash rounding — the cashier sends the register's last [`Op::Rounded`] request again under
+    /// the same key: as it was, or (`other`) with another rounding. **Appended LAST**.
+    RoundedRepeat {
+        other: bool,
+    },
+}
+
+/// The request of an [`Op::Rounded`]: one good of `goods_kop` (tax group 1), the client's
+/// `rounding_kop` (signed; `0` — none). It is paid in cash, `goods + rounding + over_kop` in all
+/// (`over_kop`: change to give), the first `split_kop` of it as a leg of its own — unless `wrong`
+/// says otherwise. The interpreter and the model each make the legs themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundedReceipt {
+    pub is_return: bool,
+    pub goods_kop: i64,
+    pub rounding_kop: i64,
+    pub over_kop: i64,
+    pub split_kop: i64,
+    pub wrong: Option<WrongRounding>,
+}
+
+/// A wrong rounding request — each is wrong in this one way, everything else fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongRounding {
+    /// More than 50 kopecks.
+    TooLarge,
+    /// Paid by card alone.
+    WithoutCash,
+    /// 10 kopecks by card, the rest in cash.
+    WithNonCash,
+    /// Rounded down to nothing (10 kopecks of cash handed over).
+    TotalNotPositive,
+    /// The sum to pay is not whole tens of kopecks.
+    NotTenKopecks,
+    /// A rounding on service cash-in.
+    NotSupported,
 }
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
@@ -473,7 +515,8 @@ impl Op {
             | Op::OnlineServiceOut(s)
             | Op::OnlineEpz(s)
             | Op::OnlineShiftOpen(s)
-            | Op::OnlineZReport(s) => Some(s),
+            | Op::OnlineZReport(s)
+            | Op::Rounded(_, s) => Some(s),
             _ => None,
         }
     }

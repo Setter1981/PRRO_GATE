@@ -544,6 +544,12 @@ struct StoredPaymentForZ {
     /// The change given from a cash leg (absent when none) — the Z counts the leg net.
     #[serde(default)]
     rm: Option<i64>,
+    /// The receipt's cash rounding, up / down (absent when none): what it is settled for beside
+    /// its goods total.
+    #[serde(default)]
+    smp: Option<i64>,
+    #[serde(default)]
+    smm: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1186,8 +1192,9 @@ struct StoredReceiptPayments {
 /// signed XML and its stored row.  In order (each its own message):
 ///   1. change legality — a `<M RM>` is given only from a cash-class leg (`T="0"`) of a SELL,
 ///      `0 ≤ RM ≤ SM` (change only when that leg covers it);
-///   2. payments = total — when the receipt declares payment legs, `Σ(SM − RM) = <E SM>`
-///      (a receipt with no legs, "cash implied", is exempt);
+///   2. payments = total — when the receipt declares payment legs, `Σ(SM − RM) = <E SM>`, plus the
+///      cash rounding of its legs, `Σ(SMP − SMM)` (a receipt with no legs, "cash implied", is
+///      exempt; what a rounding may be is P13's, `cash_line`);
 ///   3. signed = stored — `<E SM>` is the stored declared total (`total_sum_kop`) and the signed
 ///      legs are the stored legs (`T`, `SM`, `RM`, in order): the Z and the drawer read the
 ///      stored ones;
@@ -1205,9 +1212,11 @@ pub fn check_receipt_arithmetic(
     let mut legs: Vec<(String, i64, Option<i64>)> = Vec::new();
     let mut e_sm: Option<i64> = None;
     let mut lines: i64 = 0;
+    let mut rounding: i64 = 0;
     for tag in &tags {
         match tag.0.as_str() {
             "M" => {
+                rounding += attr_i64(tag, "SMP")?.unwrap_or(0) - attr_i64(tag, "SMM")?.unwrap_or(0);
                 let t = tag.1.get("T").cloned().unwrap_or_default();
                 let sm = attr_i64(tag, "SM")?.unwrap_or(0);
                 legs.push((t, sm, attr_i64(tag, "RM")?));
@@ -1242,11 +1251,11 @@ pub fn check_receipt_arithmetic(
     // 2. payments = total
     if !legs.is_empty() {
         let settled: i64 = legs.iter().map(|(_, sm, rm)| sm - rm.unwrap_or(0)).sum();
-        if settled != e_sm {
+        if settled != e_sm + rounding {
             return Err(Divergence(format!(
                 "receipt identity (payments = total): {label} ({doc_type}) Σ(SM − RM) over its \
-                 {} leg(s) = {settled} ≠ the signed total <E SM> = {e_sm} — the legs {legs:?} \
-                 settle another sum than the receipt states",
+                 {} leg(s) = {settled} ≠ the signed total <E SM> = {e_sm} (cash rounding \
+                 {rounding}) — the legs {legs:?} settle another sum than the receipt states",
                 legs.len()
             )));
         }
@@ -1375,8 +1384,9 @@ pub async fn check_z_number_continuity(
 
 /// Fuzzer slice 1 — Z = TURNOVER (audit row 21): the Z's payment-form rows, summed, are the
 /// shift's turnover as its receipts state it — Σ `sum_in_kop` = Σ the declared totals of the
-/// shift's issued SELLs that declare payment legs, Σ `sum_out_kop` = the same over its RETURNs
-/// (a receipt with no legs, "cash implied", makes no form row and is left out of both sides).
+/// shift's issued SELLs that declare payment legs, each plus its cash rounding (the money that
+/// changed hands), Σ `sum_out_kop` = the same over its RETURNs (a receipt with no legs, "cash
+/// implied", makes no form row and is left out of both sides).
 /// Independent of how the oracle itself aggregates the forms: it compares the Z with the receipts'
 /// own totals, so payment forms that exceed the turnover (E30: change not netted) fail here even
 /// if the per-form aggregation agreed with them.  Pure.
@@ -1403,7 +1413,11 @@ pub fn check_z_turnover(
             Divergence(format!(
                 "Z identity: {label} an issued {doc_type} with payment legs has no declared total"
             ))
-        })?;
+        })? + stored
+            .payments
+            .iter()
+            .map(|p| p.smp.unwrap_or(0) - p.smm.unwrap_or(0))
+            .sum::<i64>();
         match doc_type.as_str() {
             "SELL" => turnover_in += total,
             "RETURN" => turnover_out += total,

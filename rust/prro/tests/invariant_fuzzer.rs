@@ -61,6 +61,10 @@ mod time_model;
 // twice or missing at the tax service (S2), the all-clear settle over the supervisor's real loops.
 #[path = "invariant_fuzzer/stop_oracle.rs"]
 mod stop_oracle;
+// P13 — the cash line (cash rounding): the signed XML of receipts and of the Z, the answers and the
+// X against sums of the oracle's own. Shared with the link lanes.
+#[path = "invariant_fuzzer/cash_line.rs"]
+mod cash_line;
 
 use slice3::S3Op;
 
@@ -6937,7 +6941,11 @@ async fn paid_receipt_checks(
     }
     if matches!(
         op,
-        Op::PaidSell(_) | Op::PaidReturn(_) | Op::OnlineShiftOpen(_) | Op::OfflineShiftOpen
+        Op::PaidSell(_)
+            | Op::PaidReturn(_)
+            | Op::Rounded(..)
+            | Op::OnlineShiftOpen(_)
+            | Op::OfflineShiftOpen
     ) {
         if let Err(d) =
             oracle::check_cash_on_hand(&ctx.pool, ctx.fn_id(), model.drawer_as_read()).await
@@ -6989,6 +6997,27 @@ async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_
              other than the model aggregated from its receipts (right) — (type_code, name, in, \
              out), net of change"
         );
+        // Cash rounding: the four totals of the Z, `[SMIM, SMIP, SMOM, SMOP]`.
+        let rounding: [i64; 4] = ["smim", "smip", "smom", "smop"].map(|k| {
+            let rows = z["payments"].as_array().into_iter().flatten();
+            rows.map(|p| p[k].as_i64().unwrap_or(0)).sum()
+        });
+        let want = model.z_rounding_predicted.get(lnd).copied();
+        assert_eq!(
+            Some(rounding),
+            want,
+            "cash rounding: the Z at lnd {lnd} minted by {what} carries [SMIM, SMIP, SMOM, SMOP] \
+             (left) other than the model's receipts add up to (right)"
+        );
+    }
+}
+
+/// P13 ([`cash_line`]) over every signed receipt and Z of the register, after a step.
+async fn cash_line_check(ctx: &mut interp::FuzzCtx, after: &str) {
+    let (pool, fiscal_number) = (ctx.pool.clone(), ctx.fn_id().to_string());
+    let lines = &mut ctx.rounding.cash_lines;
+    if let Err(e) = Box::pin(lines.check(&pool, &fiscal_number, &interp::COUNTED)).await {
+        panic!("{e} — after {after}");
     }
 }
 
@@ -7007,6 +7036,7 @@ async fn ext_step_checked(
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {step:?}: {}", d.0);
     }
+    cash_line_check(ctx, &format!("{step:?}")).await;
     if let Err(d) = Box::pin(print_oracle::check_after_step(
         &ctx.pool,
         &ctx.pool_secure,
@@ -7436,6 +7466,7 @@ async fn harness_step(
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {op:?}: {}", d.0);
     }
+    cash_line_check(ctx, &format!("{op:?}")).await;
     if let Op::HeldResolve(script) = op {
         held_resolve_checks(ctx, script, hold_before, &real).await;
     }
@@ -7875,9 +7906,19 @@ async fn harness_step(
             // the ledger under the read).  Only the XReport RealOutcome
             // carries a snapshot; a no-open-shift Refused has none to check.
             if let interp::RealOutcome::XReport {
-                cash_on_hand_kop, ..
+                cash_on_hand_kop,
+                turnover_json,
             } = &real
             {
+                // P13 — the X's cash rows against the sums over the signed receipts.
+                let counted = &interp::COUNTED;
+                match cash_line::check_x(&ctx.pool, ctx.fn_id(), turnover_json, counted).await {
+                    Ok(sums) if sums[2..] != [0; 4] => {
+                        interp::cover("rounding: an X over rounded receipts".into());
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("{e} — on {op:?}"),
+                }
                 if let Err(d) =
                     oracle::check_x_report_turnover(*cash_on_hand_kop, model.cash_on_hand())
                 {
@@ -12706,6 +12747,11 @@ fn reality_generator_emits_every_step_and_start() {
                         reality::RKind::ServiceIn => "service in",
                         reality::RKind::ServiceOut => "service out",
                         reality::RKind::Z => "z",
+                        // Cash rounding.
+                        reality::RKind::Rounded(r) if r.wrong.is_some() => "wrong rounding",
+                        reality::RKind::Rounded(r) if r.is_return => "rounded return",
+                        reality::RKind::Rounded(_) => "rounded sale",
+                        reality::RKind::RoundedRepeat { .. } => "rounded request again",
                     }
                 }
                 reality::ROp::GoOffline { .. } => "go offline",
@@ -12717,7 +12763,7 @@ fn reality_generator_emits_every_step_and_start() {
             seen.insert(step);
         }
     }
-    assert_eq!(seen.len(), 14, "every step and start drawn: {seen:?}");
+    assert_eq!(seen.len(), 18, "every step and start drawn: {seen:?}");
 }
 
 /// The generative lane meets what it exists for: within a deterministic batch of cases the
@@ -13440,6 +13486,164 @@ fn lost_answer_and_paid_receipts_meet_their_paths() {
             && count(&|k| k == "paid: refused DeclaredTotalMismatch") >= 1,
         "the lanes met {met:?} (resends {resends}, accepted from lastChk {from_last_chk})"
     );
+}
+
+// ── Cash rounding — P13, the cash line ──────────────────────────────────────────────────────────
+
+/// A sale / return of `goods` kopecks, rounded by `rounding`, `over` kopecks above the sum to pay.
+fn rounded_op(is_return: bool, goods: i64, rounding: i64, over: i64) -> Op {
+    Op::Rounded(
+        op::RoundedReceipt {
+            is_return,
+            goods_kop: goods,
+            rounding_kop: rounding,
+            over_kop: over,
+            split_kop: 0,
+            wrong: None,
+        },
+        DpsScript::ack_path(),
+    )
+}
+
+/// The generator draws every cash-rounding step: a sale rounded up, down and not at all, with
+/// change, in two notes; a return of each; each of the six wrong requests; both repeats.
+#[test]
+fn generator_emits_every_rounding_step() {
+    let mut runner = TestRunner::deterministic();
+    let strat = strategy::op_sequence();
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..256 {
+        for op in strat.new_tree(&mut runner).unwrap().current() {
+            let mut see = |what: String| *seen.entry(what).or_insert(0) += 1;
+            match op {
+                Op::Rounded(r, _) => match r.wrong {
+                    Some(w) => see(format!("wrong {w:?}")),
+                    None => {
+                        let what = if r.is_return { "return" } else { "sale" };
+                        see(format!("{what} {}", r.rounding_kop.signum()));
+                        if r.over_kop > 0 {
+                            see("change".into());
+                        }
+                        if r.split_kop > 0 {
+                            see("two notes".into());
+                        }
+                    }
+                },
+                Op::RoundedRepeat { other } => see(format!("repeat other={other}")),
+                _ => {}
+            }
+        }
+    }
+    eprintln!("TRACE rounding steps drawn: {seen:?}");
+    assert_eq!(seen.len(), 16, "every rounding step drawn: {seen:?}");
+}
+
+/// The lanes meet every path of the cash rounding (`FUZZ_CASES` default's worth of the online
+/// lane, half as many of the offline one): written online and offline, up and down, sold and
+/// returned, with change, in the X; each refusal; the freed key taken; the repeat answered and the
+/// other rounding refused.
+#[test]
+fn cash_rounding_meets_its_paths() {
+    let strat = strategy::op_sequence();
+    s3_rt().block_on(async {
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..256 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let ctx = interp::FuzzCtx::new_online_open_shift().await;
+            let _ = run_harness(&ops, ctx, RefModel::new_online_open_shift()).await;
+        }
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..128 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+            let _ = run_harness(&ops, ctx, RefModel::new_offline_open_shift(3)).await;
+        }
+    });
+    let met = interp::coverage();
+    for (what, n) in met.iter().filter(|(k, _)| k.starts_with("rounding: ")) {
+        eprintln!("TRACE {what} x{n}");
+    }
+    let unmet: Vec<&str> = [
+        "rounding: SELL up written Online",
+        "rounding: SELL down written Online",
+        "rounding: SELL none written Online",
+        "rounding: SELL up written Offline",
+        "rounding: SELL down written Offline",
+        "rounding: RETURN up written Online",
+        "rounding: RETURN down written Online",
+        "rounding: a rounded sale with change",
+        "rounding: a rounded sale in two notes",
+        "rounding: answered with the sum to pay and the change",
+        "rounding: refused CASH_ROUNDING_TOO_LARGE",
+        "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
+        "rounding: refused CASH_ROUNDING_WITH_NON_CASH",
+        "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+        "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
+        "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",
+        "rounding: a refused request's key taken by the right one",
+        "rounding: sent again, the same answer",
+        "rounding: sent again, conflict",
+        "rounding: an X over rounded receipts",
+    ]
+    .into_iter()
+    .filter(|k| met.get(*k).copied().unwrap_or(0) == 0)
+    .collect();
+    assert!(unmet.is_empty(), "never met: {unmet:?}; met {met:?}");
+}
+
+/// The signed cash rows of a rounded shift, online: the sale of 238.37 for 238.50 out of 240, one
+/// rounded down, a return with its rounding, the X, the Z — then the same in words the Z signs.
+#[test]
+fn a_rounded_shift_signs_its_cash_rows() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                rounded_op(false, 23_837, 13, 150),
+                Op::RoundedRepeat { other: false },
+                Op::RoundedRepeat { other: true },
+                rounded_op(false, 5_051, -1, 0),
+                rounded_op(true, 5_051, -1, 0),
+                Op::XReport,
+                Op::OnlineZReport(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let z = signed_xml_of(&ctx, "Z_REPORT").await;
+        assert_eq!(z.len(), 1);
+        assert!(
+            z[0].contains(
+                r#"SMI="28900" SMIM="1" SMIP="13" SMO="5050" SMOM="1" T="0""#
+            ),
+            "{}",
+            z[0]
+        );
+    });
+}
+
+/// The same offline, then delivered: the drain's documents keep their cash rows (P13 holds them
+/// after every step), and the shift's Z carries them.
+#[test]
+fn a_rounded_offline_shift_keeps_its_cash_rows_through_the_drain() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                rounded_op(false, 23_837, 13, 150),
+                rounded_op(false, 5_051, -1, 0),
+                rounded_op(true, 5_051, -1, 0),
+                Op::OfflineZReport,
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::Drain(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_offline_open_shift(8).await,
+            RefModel::new_offline_open_shift(8),
+        )
+        .await;
+        let z = signed_xml_of(&ctx, "Z_REPORT").await;
+        assert_eq!(z.len(), 1);
+        assert!(z[0].contains(r#"SMIP="13""#), "{}", z[0]);
+    });
 }
 
 // ── Print oracle (2026-12-15) — what is printed equals what was signed ──────────────────────────
