@@ -382,8 +382,18 @@ async fn without_a_key_no_report_leaves_before_the_first_answer() {
         (OLD, NONE, vec![queued.clone()], Standing::Admitted),
         (WAITING, NONE, vec![Got::Card], Standing::Waiting),
         (REFUSED, NONE, vec![], Standing::Refused),
-        (NONE, ORDINARY, vec![Got::Card, queued.clone()], Standing::Admitted),
-        (NONE, ADMITTED, vec![Got::Card, queued.clone()], Standing::Admitted),
+        (
+            NONE,
+            ORDINARY,
+            vec![Got::Card, queued.clone()],
+            Standing::Admitted,
+        ),
+        (
+            NONE,
+            ADMITTED,
+            vec![Got::Card, queued.clone()],
+            Standing::Admitted,
+        ),
         (NONE, WAITING, vec![Got::Card], Standing::Waiting),
         (NONE, REFUSED, vec![Got::Card], Standing::Refused),
     ] {
