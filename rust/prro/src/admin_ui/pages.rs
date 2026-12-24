@@ -1016,6 +1016,7 @@ pub(super) async fn register(
         Err(r) => return r,
     };
     let mut body = html::register_head(&fiscal_number, RegisterTab::Overview);
+    body.push_str(&super::settings::listener_trouble(&st, &fiscal_number));
     body.push_str(&card(&view, &names, now));
     // The tax service holds another VAT payer number for the register than its settings
     // (`services::vat_number_check`): said here; nothing is changed by it.

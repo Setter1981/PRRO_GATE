@@ -654,6 +654,161 @@ async fn rule7b_a_seeded_world_holds_the_key_from_the_start() {
     );
 }
 
+// ─── rule 8: a code request gives the whole unused stock (E42, E45, E47, E13a) ─────────────────
+
+/// The signature value stubbed: the CMS around the request is real (the server reads its content).
+struct StubRawSigner;
+impl prro_crypto::cms::RawSigner for StubRawSigner {
+    fn sign_digest(&self, _: &[u8]) -> Result<Vec<u8>, prro_crypto::cms::SignerError> {
+        Ok(vec![0u8; 64])
+    }
+}
+
+/// The server's answer to a request of `size` codes, built as the gateway builds it (its `<MAC>`
+/// the server's own tip) and signed as an attached CMS.
+fn codes_for(s: &Server, size: u32) -> Vec<String> {
+    let mac = s.peer.tip_hex().unwrap_or_default();
+    let request = prro::transports::dps::t112::build_t112_request(
+        s.fn_id,
+        "1234567890",
+        1,
+        size,
+        20_261_224_120_000,
+        &mac,
+    )
+    .unwrap();
+    let signed = prro_crypto::cms::CmsSigner {
+        cert_der: include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer"),
+        signer: &StubRawSigner,
+        profile: prro_crypto::cms::CmsProfile::Dstu4145WithGost34311Pb,
+    }
+    .sign_with(
+        request.xml.as_bytes(),
+        prro_crypto::cms::CmsBuildOptions {
+            attached: true,
+            signing_time: Some(std::time::SystemTime::now()),
+        },
+    )
+    .expect("an attached CMS over the committed test certificate");
+    s.peer
+        .process_code_request(signed.cms_der)
+        .expect("codes given")
+        .codes
+}
+
+/// A server of these rules that gave the register `n` codes before.
+async fn with_a_stock(rules: ServerRules, n: usize) -> (Server, Vec<String>) {
+    let s = Server::new(rules).await;
+    let stock: Vec<String> = (1..=n).map(|i| format!("old-{i}")).collect();
+    s.peer.gave_codes_before(&stock);
+    (s, stock)
+}
+
+#[tokio::test]
+async fn rule8_a_stock_larger_than_the_size_comes_back_whole() {
+    let (s, stock) = with_a_stock(only(|r| r.unused_code_stock = true), 96).await;
+    assert_eq!(codes_for(&s, 3), stock);
+}
+
+#[tokio::test]
+async fn rule8_a_stock_smaller_than_the_size_is_topped_up_to_it() {
+    let (s, stock) = with_a_stock(only(|r| r.unused_code_stock = true), 96).await;
+    let given = codes_for(&s, 100);
+    assert_eq!(given[..96], stock[..]);
+    let distinct: std::collections::HashSet<&String> = given.iter().collect();
+    assert_eq!((given.len(), distinct.len()), (100, 100), "{given:?}");
+}
+
+#[tokio::test]
+async fn rule8_the_same_request_again_gives_the_identical_list() {
+    let (s, _) = with_a_stock(only(|r| r.unused_code_stock = true), 5).await;
+    let first = codes_for(&s, 8);
+    assert_eq!(first.len(), 8);
+    assert_eq!(codes_for(&s, 8), first);
+    // A smaller one gives the whole stock, the codes minted for the first among them.
+    assert_eq!(codes_for(&s, 3), first);
+    assert_eq!(
+        s.peer.issued_codes(),
+        first,
+        "a code given again is one code"
+    );
+}
+
+#[tokio::test]
+async fn rule8_a_code_of_a_refused_document_stays_in_the_stock() {
+    let (s, stock) = with_a_stock(
+        only(|r| {
+            r.unused_code_stock = true;
+            r.chain_check = true;
+        }),
+        3,
+    )
+    .await;
+    assert_eq!(
+        reply(s.send(doc("SHIFT_OPEN", None, 1)).await),
+        Accepted,
+        "the open"
+    );
+    let begin = doc("OFFLINE_SESSION_BEGIN", Some(0x77), 2).code("old-1");
+    assert_eq!(
+        reply(s.send(begin).await),
+        refused(
+            -12,
+            &format!("ERROR_BAD_HASH_PREV  store {} chk {}", hex(1), hex(0x77))
+        )
+    );
+    assert_eq!(codes_for(&s, 3), stock);
+}
+
+#[tokio::test]
+async fn rule8_a_code_leaves_the_stock_when_a_document_with_it_is_taken() {
+    let (s, stock) = with_a_stock(
+        only(|r| {
+            r.unused_code_stock = true;
+            r.single_use_codes = true;
+        }),
+        5,
+    )
+    .await;
+    let send_with_a_lost_answer = |d: Doc, truth: PeerAcceptance| {
+        let s = &s;
+        async move {
+            s.put_sending(d).await;
+            let stub = s.stub();
+            stub.push_send_with_peer(Err(DpsError::Transport("answer lost".into())), truth);
+            reply(stub.send_chk(envelope(FN_A, d.code)).await)
+        }
+    };
+    let begin = doc("OFFLINE_SESSION_BEGIN", None, 1).code("old-1");
+    assert_eq!(reply(s.send(begin).await), Accepted);
+    // Taken, the register does not know; and lost on the way, not taken.
+    let taken = doc("SELL", Some(1), 2).code("old-2");
+    assert_eq!(
+        send_with_a_lost_answer(taken, PeerAcceptance::Took).await,
+        Reply::Held
+    );
+    let lost = doc("SELL", Some(2), 3).code("old-3");
+    assert_eq!(
+        send_with_a_lost_answer(lost, PeerAcceptance::NotTook).await,
+        Reply::Held
+    );
+    // E13a: the used code again.
+    assert_eq!(
+        reply(s.send(doc("SELL", Some(2), 4).code("old-1")).await),
+        refused(-16, "")
+    );
+    assert_eq!(codes_for(&s, 1), stock[2..]);
+}
+
+#[tokio::test]
+async fn rule8_off_gives_as_many_fresh_codes_as_asked_for() {
+    let (s, stock) = with_a_stock(ServerRules::OFF, 2).await;
+    let (first, second) = (codes_for(&s, 3), codes_for(&s, 3));
+    let all: std::collections::HashSet<&String> =
+        stock.iter().chain(&first).chain(&second).collect();
+    assert_eq!((first.len(), second.len(), all.len()), (3, 3, 8));
+}
+
 // ─── the reply discipline: a held leaf stays held, and the server did not take the document ────
 
 #[tokio::test]

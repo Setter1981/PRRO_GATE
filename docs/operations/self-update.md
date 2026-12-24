@@ -263,7 +263,10 @@ quiet for a normal release; nothing in flight for any):
 The listeners (`[[listeners]]`, `rest_http`) are bound ONCE by the serving process — right
 after the start-up side of the update (step (f) below), before the core starts — and kept for
 the life of the process, across an install that changed nothing (`runtime::ingress::fronts`,
-`update::serve`). So the port answers from that moment on, never a refused connection:
+`update::serve`). So the port answers from that moment on, never a refused connection. A listener
+made on the settings page (`admin-runbook.md` §6d.5) is in the database, so it is bound right after
+the core has opened it: at a start its port refuses connections until then, and from there on it
+answers like the others:
 
 | when | every route (`POST /v1/ingress/:source`, `GET /v1/status/:fn`, `GET /v1/print/:fn`, any other) |
 |---|---|

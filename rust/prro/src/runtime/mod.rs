@@ -10,6 +10,7 @@ pub mod fn_gate;
 pub mod ingress;
 pub mod key_loader;
 pub mod outgress;
+pub mod page_listeners;
 pub mod registry_reload;
 pub mod service;
 pub mod singleton;
