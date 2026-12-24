@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Force -Path $kit, $data | Out-Null
 # As build.sh ships them: a byte-order mark and CRLF, or PowerShell 5.1 reads the Russian
 # text as ANSI.
 $bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1')) {
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'rig-mode.ps1')) {
     $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
     $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
     [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)

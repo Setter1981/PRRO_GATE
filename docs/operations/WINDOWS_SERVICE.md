@@ -7,7 +7,8 @@ a diagnosis) `prro serve` stays as it was.
 
 ## Install
 
-From an **administrator's** command prompt:
+The installer (`windows-installer.md`) does this by itself, under the kit's service name
+`PrroRehearsalGateway`, and updates it in place. By hand, from an **administrator's** command prompt:
 
 ```
 prro.exe service install --config C:\prro\prro.toml
@@ -94,6 +95,4 @@ not touched.
 
 ## Not there yet
 
-- An installer (a setup program that puts the files in place and calls the commands above).
-- Upgrade in place (today: stop, replace `prro.exe`, start).
 - Running under an account other than the system account.
