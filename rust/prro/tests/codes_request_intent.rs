@@ -344,7 +344,16 @@ async fn age(pool: &SqlitePool, event: &str) {
     assert!(done.rows_affected() > 0, "fixture: {event}");
 }
 
-/// The one row the start wrote for the dead request `request`, made `by`.
+/// The journal takes no row of `event`.
+async fn refuse_rows(pool: &SqlitePool, event: &str) {
+    let trigger = format!(
+        "CREATE TRIGGER test_no_row BEFORE INSERT ON audit_log WHEN NEW.event_type = '{event}' \
+         BEGIN SELECT RAISE(ABORT, 'test: refused'); END"
+    );
+    sqlx::query(&trigger).execute(pool).await.unwrap();
+}
+
+/// The one row written for the dead request `request`, made `by`.
 async fn assert_recorded_as_lost(pool: &SqlitePool, request: &str, by: By) {
     let intents = rows(pool, INTENT).await;
     let lost = rows(pool, AMBIGUOUS).await;
@@ -772,6 +781,7 @@ async fn granted_and_not_stored(g: &Gateway) -> String {
         .unwrap();
     let request = call.left()[0].clone();
     assert_eq!(story(pool).await, told(&[(INTENT, &request)]));
+    assert!(marked(g), "the register is marked");
     request
 }
 
@@ -792,6 +802,114 @@ async fn granted_and_not_stored_the_next_start_confirms_the_seed() {
     assert_eq!(codes, 0);
     issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
     assert_clean(pool).await;
+}
+
+// ─── the service lives on without the outcome on record ────────────────────────────────────────
+
+/// Granted and not stored, and the next thing is an ONLINE sale: the register is marked, the sale's
+/// own step records the dead intent, settles it — no codes — and the sale is accepted, no `-12`.
+#[tokio::test]
+async fn granted_and_not_stored_the_next_online_sale_settles_it_first() {
+    let g = selling().await;
+    let request = granted_and_not_stored(&g).await;
+    let pool = g.app.db();
+
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+
+    assert_eq!(previous_of(pool, "after").await, request);
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        story(pool).await,
+        told(&[
+            (INTENT, &request),
+            (AMBIGUOUS, &request),
+            (CLEARED, &request)
+        ])
+    );
+    assert_recorded_as_lost(pool, &request, By::Command).await;
+    assert_confirmed_late(&g, &request, "before_document").await;
+    let codes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM offline_codes")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(codes, 0);
+    g.tax.assert_nothing_registered_twice();
+    assert_clean(pool).await;
+}
+
+/// The same, and the next thing is an OFFLINE sale: it asks nobody, but the dead intent is on record
+/// as a lost answer, so the drain re-chains the tail and delivers it.
+#[tokio::test]
+async fn granted_and_not_stored_an_offline_sale_leaves_it_to_the_drain() {
+    let g = selling().await;
+    let request = granted_and_not_stored(&g).await;
+    let pool = g.app.db();
+    go_offline(&g, 20).await;
+    issue(&g, CASHIER_A, "SELL", "offline", CASH_SALE).await;
+    assert_recorded_as_lost(pool, &request, By::Command).await;
+
+    link_back(&g).await;
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(doc_state(pool, "offline").await, "ACK");
+    assert_confirmed_late(&g, &request, "before_drain").await;
+    assert_clean(pool).await;
+}
+
+/// A refusal whose row could not be written marks the register too: the next sale records the
+/// request; the tax service did not take it, so the sale is simply accepted.
+#[tokio::test]
+async fn a_refusal_that_could_not_be_recorded_marks_the_register() {
+    let g = selling().await;
+    let pool = g.app.db();
+    refuse_rows(pool, REFUSED).await;
+    let call = CodesCall::new(&g, Fate::Refused(-8));
+    let answer = command(&g.app, &call).await;
+    assert!(
+        matches!(answer, Err(ReplenishError::DpsServer { code: -8, .. })),
+        "{answer:?}"
+    );
+    let request = call.left()[0].clone();
+    assert_eq!(story(pool).await, told(&[(INTENT, &request)]));
+    assert!(marked(&g));
+
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+
+    assert_recorded_as_lost(pool, &request, By::Command).await;
+    assert!(witnesses(pool).await.is_empty());
+    assert!(!outstanding(pool).await);
+    assert_clean(pool).await;
+}
+
+/// The conversion itself cannot write: the step never refuses the document, and the register stays
+/// marked for the next one. (The tax service did not take this request, so the sale is accepted.)
+#[tokio::test]
+async fn a_conversion_that_cannot_write_lets_the_sale_go_and_keeps_the_mark() {
+    let g = selling().await;
+    let pool = g.app.db();
+    let request = Live::start(&g, By::Tick, false).await.dies().await;
+    refuse_rows(pool, AMBIGUOUS).await;
+    g.app.unsettled_codes().set(FN);
+
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+
+    assert_eq!(story(pool).await, told(&[(INTENT, &request)]));
+    assert!(marked(&g));
+}
+
+/// An unmarked register does not look for a dead request before a document: the intent stays as it
+/// is. (Crafted: a dead call in a process that lives on; the tax service did not take it.)
+#[tokio::test]
+async fn an_unmarked_register_does_not_look_before_a_document() {
+    let g = selling().await;
+    let pool = g.app.db();
+    let request = Live::start(&g, By::Tick, false).await.dies().await;
+    assert!(!marked(&g));
+
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+
+    assert_eq!(story(pool).await, told(&[(INTENT, &request)]));
 }
 
 // ─── the next request, before any start's reconciliation ────────────────────────────────────────

@@ -1077,7 +1077,16 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   `OWN_OUTSTANDING_REQUEST`, to `GOING_ONLINE` — the drain goes on from there;
 - the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
   hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
-  version carries neither and waits for nothing.
+  version carries neither and waits for nothing;
+- the same row with `"cause": "process_died"`: the request left and its outcome never got on record —
+  the service ended inside the call (a power cut, a kill), or it lived on but the database refused
+  the write (the codes of a granted request could not be stored: they are not lost, the next request
+  brings them). Every request leaves `OFFLINE_CODES_REQUEST_INTENT` (Info) before it is sent; an
+  intent with no later row of the same `request_sha256` is such a request. The row is written by
+  whichever comes first — the next start, the next code request, or, when the service lived on, the
+  next document — so its time is NOT the time of the loss: that is the intent's. Nobody has to act:
+  it is settled as any lost answer above. If the service had not ended, look for why the database
+  refused the write (disk space, the service's log).
 
 ---
 

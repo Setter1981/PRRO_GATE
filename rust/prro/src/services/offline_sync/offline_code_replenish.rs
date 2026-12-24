@@ -16,7 +16,8 @@
 //!    `OFFLINE_CODES_REQUEST_INTENT` row with the request's hash and the seed it was built on. Not
 //!    written → not sent. A process that dies inside the call leaves the intent without an outcome,
 //!    and the next start — or the next request, whichever comes first — makes it the ambiguity of
-//!    step 7 ([`a_dead_request_is_a_lost_answer`]).
+//!    step 7 ([`a_dead_request_is_a_lost_answer`]). So does the next document when the process
+//!    lives on but could not record the outcome: the register is marked in memory.
 //! 5. **Outside any DB transaction**: call `channel.ask_offline_codes`.
 //! 6. On DPS success, in **ONE `with_immediate` envelope**:
 //!    `insert_dps_codes_tx` + `update_last_known_xml_sha_tx` to sha256 of the
@@ -166,15 +167,15 @@ enum Question<'a> {
 /// entity. A plain append: these paths store nothing, so there is no transaction to join.
 /// A failed append is logged and does NOT change the returned error — callers (the automatic
 /// request's stop logic) classify on that error, and a refusal must not turn into a local
-/// failure because its evidence row could not be written.
+/// failure because its evidence row could not be written. Returns whether the row is on record.
 async fn record_unaccepted(
     pool: &sqlx::SqlitePool,
     fiscal_number: &str,
     event_type: &str,
     severity: Severity,
     payload: serde_json::Value,
-) {
-    if let Err(error) = audit_log::append(
+) -> bool {
+    let recorded = audit_log::append(
         pool,
         "node_state",
         fiscal_number,
@@ -183,8 +184,8 @@ async fn record_unaccepted(
         None,
         Some(&payload.to_string()),
     )
-    .await
-    {
+    .await;
+    if let Err(error) = &recorded {
         tracing::warn!(
             fiscal_number,
             event_type,
@@ -192,6 +193,7 @@ async fn record_unaccepted(
             "could not record {event_type} for register {fiscal_number}"
         );
     }
+    recorded.is_ok()
 }
 
 /// Who asked for the codes; recorded as `requested_by` in [`EVENT_CODES_RECEIVED`].
@@ -583,8 +585,9 @@ pub(crate) async fn a_dead_request_is_a_lost_answer(
         let row = serde_json::json!({
             "fiscal_number": fiscal_number,
             "cause": "process_died",
-            "reason": "the process ended inside the request: whether the tax service processed it \
-                       (and moved its chain tip) is unknown",
+            "reason": "the request was sent and no outcome of it is on record (the process ended \
+                       inside it, or could not write): whether the tax service processed it (and \
+                       moved its chain tip) is unknown",
             "asked_by": intent["asked_by"],
             "request_sha256": intent["request_sha256"],
             "built_on_seed": intent["built_on"],
@@ -924,9 +927,11 @@ pub async fn clear_ambiguity(
 /// register's write lease the caller holds (never taken here a second time), before anything of the
 /// document exists.
 ///
-/// The ledger first: nothing outstanding ([`outstanding_ambiguity`]) → the mark is cleared,
-/// nothing asked. A register that is not `ONLINE` issues nothing online now → nothing asked, the
-/// mark stays for the next online document. Otherwise the clear's own rule and preconditions
+/// The ledger first: a request that left without an outcome on record becomes a lost answer
+/// ([`a_dead_request_is_a_lost_answer`]) — for an offline document too, so that the drain finds it.
+/// Then: nothing outstanding ([`outstanding_ambiguity`]) → the mark is cleared, nothing asked. A
+/// register that is not `ONLINE` issues nothing online now → nothing asked, the mark stays for the
+/// next online document. Otherwise the clear's own rule and preconditions
 /// ([`refuse_before_the_wire`], [`clear_locked`]): the question outside any transaction (invariant
 /// #1), the writes in the clear's own short transaction.
 ///
@@ -940,6 +945,11 @@ pub(crate) async fn settle_before_document(
     fiscal_number: &str,
 ) {
     let settled: Result<Option<ClearOutcome>, ReplenishError> = async {
+        // The mark may stand for a request that left and whose outcome this process could not
+        // record: its intent is all there is of it, and without this the read below finds nothing.
+        a_dead_request_is_a_lost_answer(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?;
         let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
             .await
             .map_err(ReplenishError::Db)?
@@ -1355,7 +1365,7 @@ impl OfflineCodeReplenishService {
             Ok(r) => r,
             Err(DpsError::Server { code, message }) => {
                 // Step 7 (server reject): NO persist, NO seed advance.
-                record_unaccepted(
+                let recorded = record_unaccepted(
                     pool,
                     fiscal_number,
                     EVENT_CODES_REQUEST_REFUSED,
@@ -1369,6 +1379,10 @@ impl OfflineCodeReplenishService {
                     }),
                 )
                 .await;
+                if !recorded {
+                    // No outcome on record: see the storing transaction below.
+                    app.unsettled_codes().set(fiscal_number);
+                }
                 return Err(ReplenishError::DpsServer { code, message });
             }
             Err(e) => {
@@ -1649,7 +1663,13 @@ impl OfflineCodeReplenishService {
             })
         })
         .await
-        .map_err(ReplenishError::Internal)?;
+        .map_err(|error| {
+            // Granted and not stored: the tax service's tip moved, ours did not, and the intent
+            // has no outcome on record. In memory only (the database has just failed): the next
+            // online document records the dead intent and asks first (`settle_before_document`).
+            app.unsettled_codes().set(fiscal_number);
+            ReplenishError::Internal(error)
+        })?;
 
         Ok(ReplenishSummary {
             codes_received,
