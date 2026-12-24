@@ -632,6 +632,8 @@ pub struct RegW {
     /// (`GOING_ONLINE`, the classic stop put back): P4 gives it [`K`] of them, as after the link
     /// changed.
     rounds_since_press: Option<usize>,
+    /// The last press that changed the register's mode was a "go online" that said done (PERSON-7).
+    sent_online: bool,
 }
 
 /// The lane's witness (see the module docs).
@@ -786,16 +788,16 @@ pub fn run_case(regs: usize, ops: &[Op]) {
     run_case_masked(regs, ops, true);
 }
 
-/// `p12_masked`: false — P12 is judged without its masks (the directed tests'). Gives P12's
-/// violations, the masked ones too.
-pub fn run_case_masked(regs: usize, ops: &[Op], p12_masked: bool) -> Vec<terminal::Hit> {
+/// `masked`: false — P12 and P4's PERSON-7 are judged without their masks (the directed tests').
+/// Gives P12's violations, the masked ones too.
+pub fn run_case_masked(regs: usize, ops: &[Op], masked: bool) -> Vec<terminal::Hit> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
         let mut case = Case::new(regs, ops, None).await;
-        case.p12_unmasked = !p12_masked;
+        case.unmasked = !masked;
         case.run().await;
         case.p12_seen
     })
@@ -825,8 +827,8 @@ pub struct Case {
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
     given: Vec<terminal::Given>,
-    /// P12 judged without its masks (the directed tests').
-    pub p12_unmasked: bool,
+    /// P12 and P4's PERSON-7 judged without their masks (the directed tests').
+    pub unmasked: bool,
     /// The violations P12 judged at the end of the case.
     pub p12_seen: Vec<terminal::Hit>,
 }
@@ -859,6 +861,7 @@ impl Case {
                         halfopen_rounds: 0,
                         halfopen_backlog: false,
                         rounds_since_press: None,
+                        sent_online: false,
                     };
                     n
                 ],
@@ -881,7 +884,7 @@ impl Case {
             codes: Codes::default(),
             asked: "",
             given: Vec::new(),
-            p12_unmasked: false,
+            unmasked: false,
             p12_seen: Vec::new(),
         };
         let elsewhere: BTreeSet<usize> = ops
@@ -1790,6 +1793,20 @@ impl Case {
         let r = &self.w.regs[reg];
         let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
+        // PERSON-7: "go online" inside the drain's back-off — until the drain is due, no longer.
+        if demanded
+            && !self.unmasked
+            && refused_code == Some("NODE_GOING_ONLINE")
+            && r.sent_online
+            && !(self.lane.gw().app)
+                .drain_due(&self.lane.registers[reg].fn_id)
+                .await
+        {
+            self.findings.insert(person::PERSON_7);
+            self.person
+                .count("PERSON-7: a document refused, the drain not due yet");
+            return;
+        }
         if demanded {
             // What production recorded about the register's holds, newest first.
             let recent: Vec<String> = sqlx::query_scalar(

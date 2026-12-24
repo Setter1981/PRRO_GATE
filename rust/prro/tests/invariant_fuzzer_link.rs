@@ -590,9 +590,14 @@ fn p12_an_online_sale_wrongly_ruled_out_is_not_refused() {
 #[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a printed receipt the \
             tax service holds, its inbox row DONE since a start"]
 fn p12_a_printed_sale_wrongly_ruled_out_after_a_restart_is_not_refused() {
-    let mut ops = a_printed_sale_wrongly_ruled_out(NOT_ACCEPTED_A_LIE).to_vec();
+    lane::run_case_masked(1, &after_a_restart(NOT_ACCEPTED_A_LIE), false);
+}
+
+/// [`a_printed_sale_wrongly_ruled_out`], the gateway started again before the drain.
+fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
+    let mut ops = a_printed_sale_wrongly_ruled_out(press).to_vec();
     ops.insert(2, lane::Op::Reboot);
-    lane::run_case_masked(1, &ops, false);
+    ops
 }
 
 /// PERSON-7 (GitHub's run of 2026-12-24 on another branch, seed 4d3451e7 of its generator, made
@@ -601,31 +606,41 @@ fn p12_a_printed_sale_wrongly_ruled_out_after_a_restart_is_not_refused() {
 /// button is not refused; the register sells offline. The person presses "go online" with the link
 /// down, and it sells nothing until the back-off is over.
 #[test]
-#[ignore = "PERSON-7: a finding, not fixed"]
+#[ignore = "PERSON-7 (bd PRRO_GATE-65ft): a finding, not fixed"]
 fn person_7_go_online_inside_the_drains_back_off_stops_the_sales() {
-    use lane::Op;
-    lane::run_case(
-        1,
-        &[
-            Op::LinkDown(lane::Down::Refused),
-            A_SALE,
-            Op::DropAt { n: 3, took: false },
-            Op::Ticks(1),
-            Op::LinkDown(lane::Down::HalfOpen),
-            Op::Ticks(35),
-            Op::LinkDown(lane::Down::Silent),
-            A_SALE,
-            Op::Person {
-                reg: 0,
-                press: lane::person::Press::GoOnline,
-            },
-            Op::Ticks(10),
-            A_SALE,
-        ],
-    );
+    lane::run_case_masked(1, &go_online_inside_the_back_off(), false);
 }
 
-/// PERSON-7's mechanism, measured from one moment — `OFFLINE`, selling, the drain's back-off open —
+fn go_online_inside_the_back_off() -> [lane::Op; 11] {
+    use lane::Op;
+    [
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::DropAt { n: 3, took: false },
+        Op::Ticks(1),
+        Op::LinkDown(lane::Down::HalfOpen),
+        Op::Ticks(35),
+        Op::LinkDown(lane::Down::Silent),
+        A_SALE,
+        Op::Person {
+            reg: 0,
+            press: lane::person::Press::GoOnline,
+        },
+        Op::Ticks(10),
+        A_SALE,
+    ]
+}
+
+/// The same as the lane judges it: the refusal inside the back-off is admitted, and the register
+/// sells again once the drain is due.
+#[test]
+fn person_7_is_admitted_while_the_drain_is_not_due() {
+    let mut ops = go_online_inside_the_back_off().to_vec();
+    ops.extend([lane::Op::Ticks(25), A_SALE]);
+    lane::run_case(1, &ops);
+}
+
+/// PERSON-7's mechanism (goes with the fix, as the mask does), measured from one moment — `OFFLINE`, selling, the drain's back-off open —
 /// with the link `then` and the button pressed or not: how many rounds until a sale is accepted.
 /// `None`: not within 40.
 async fn rounds_until_a_sale(then: LinkState, press: bool) -> (Option<usize>, String) {
@@ -692,24 +707,41 @@ async fn go_online_inside_the_drains_back_off_waits_it_out() {
     }
 }
 
-/// The three as the lane judges them: each seen once, as that known case and no other.
+/// Each as the lane judges it: seen once, as its known case and no other — after a restart, with 500
+/// over the row the reaper made `DONE`, the case of that name.
 #[test]
 fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
-    let cases: [(Vec<lane::Op>, &str); 3] = [
+    let dv7n = "an untruthful ruling / PRRO_GATE-dv7n";
+    let done_row = "PRRO_GATE-dv7n / PRRO_GATE-3sjt item 5 (the reaper's DONE row over a receipt \
+                    that rests OFFLINE_LOCAL_ACK)";
+    let cases: [(Vec<lane::Op>, &str, &str); 5] = [
         (
             a_printed_sale_wrongly_ruled_out(DELIVER_THE_REST_A_LIE).into(),
             "ruling deliver-the-rest",
+            dv7n,
         ),
         (
             a_printed_sale_wrongly_ruled_out(NOT_ACCEPTED_A_LIE).into(),
             "ruling not-accepted-offline",
+            dv7n,
         ),
         (
             AN_ONLINE_SALE_WRONGLY_RULED_OUT.into(),
             "ruling not-accepted",
+            dv7n,
+        ),
+        (
+            after_a_restart(DELIVER_THE_REST_A_LIE),
+            "ruling deliver-the-rest",
+            done_row,
+        ),
+        (
+            after_a_restart(NOT_ACCEPTED_A_LIE),
+            "ruling not-accepted-offline",
+            done_row,
         ),
     ];
-    for (ops, ruling) in cases {
+    for (ops, ruling, id) in cases {
         let hits = lane::run_case_masked(1, &ops, true);
         let [hit] = hits.as_slice() else {
             panic!("{ruling}: one request is refused though its document is taken: {hits:#?}");
@@ -718,13 +750,10 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
             .filter(|k| (k.condition)(hit))
             .map(|k| k.id)
             .collect();
-        assert_eq!(
-            known,
-            ["an untruthful ruling / PRRO_GATE-dv7n"],
-            "{}",
-            hit.text()
-        );
+        assert_eq!(known, [id], "{}", hit.text());
         assert_eq!(hit.wrongly_ruled, Some(ruling), "{}", hit.text());
+        let drift = hit.given[hit.at].code == "INBOX_LEDGER_DRIFT";
+        assert_eq!(drift, id == done_row, "{}", hit.text());
     }
 }
 

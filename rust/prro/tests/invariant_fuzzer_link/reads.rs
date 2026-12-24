@@ -361,7 +361,7 @@ pub fn run_case_masked(
     rt.block_on(async {
         let reads = Reads::new(case.bare, link_too);
         let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
-        run.p12_unmasked = !p12_masked;
+        run.unmasked = !p12_masked;
         run.run().await;
         run.p12_seen
     })

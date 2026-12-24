@@ -742,7 +742,19 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
         admitted: "as PERSON-1",
         reproduction: "person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out",
     },
+    PersonFinding {
+        id: PERSON_7,
+        condition: "a document is refused NODE_GOING_ONLINE, the last press that changed the \
+                    register's mode was a go-online that said done, and App::drain_due is false: the \
+                    button took a selling OFFLINE register where it does not sell, inside the \
+                    drain's back-off (the return-online probe waits for the drain, \
+                    admin::go_online_inner does not ask)",
+        admitted: "P4: that refusal, while the drain is not due; P5 whole",
+        reproduction: "person_7_go_online_inside_the_drains_back_off_stops_the_sales",
+    },
 ];
+
+pub const PERSON_7: &str = "PERSON-7 / PRRO_GATE-65ft";
 
 /// What each button of the table answers in PERSON-6 (one of the names); another answer is red.
 const REFUSED_IN_PERSON_6: &[(Press, &[&str])] = &[
@@ -1358,8 +1370,11 @@ impl Case {
         self.witness_after_a_press(reg, &action, said, resolved.as_ref(), &cohort)
             .await;
         // Whatever took the mode out of selling was the press: the register gets P4's K rounds.
-        if mode_before != mode_after && !matches!(mode_after.as_str(), "ONLINE" | "OFFLINE") {
-            self.w.regs[reg].rounds_since_press = Some(0);
+        if mode_before != mode_after {
+            self.w.regs[reg].sent_online = action.name == "go-online" && said == Some(Said::Done);
+            if !matches!(mode_after.as_str(), "ONLINE" | "OFFLINE") {
+                self.w.regs[reg].rounds_since_press = Some(0);
+            }
         }
         said
     }

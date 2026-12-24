@@ -163,7 +163,7 @@ pub const P12_KNOWN: &[Known] = &[
                 && refused_over_manual_reconciliation(
                     hit,
                     "READ-5",
-                    &[REPLAY_422[0], REPLAY_422[1], (500, "INBOX_LEDGER_DRIFT")],
+                    &[REPLAY_422[0], REPLAY_422[1], DRIFT_500],
                 )
         },
     },
@@ -179,7 +179,22 @@ pub const P12_KNOWN: &[Known] = &[
                 && over_manual_reconciliation(hit, &REPLAY_422)
         },
     },
+    Known {
+        id: "PRRO_GATE-dv7n / PRRO_GATE-3sjt item 5 (the reaper's DONE row over a receipt that rests \
+             OFFLINE_LOCAL_ACK)",
+        what: "the same by one of the two offline rulings, the inbox row made DONE by a start \
+               before it: the replay answers 500 INBOX_LEDGER_DRIFT",
+        condition: |hit| {
+            (hit.wrongly_ruled).is_some_and(|ruling| ruling != "ruling not-accepted")
+                && hit.superseded
+                && hit.given[hit.at].code == DRIFT_500.1
+                && over_manual_reconciliation(hit, &[REPLAY_422[0], REPLAY_422[1], DRIFT_500])
+        },
+    },
 ];
+
+/// The replay's answer over an inbox row `DONE` whose document has failed.
+const DRIFT_500: (u16, &str) = (500, "INBOX_LEDGER_DRIFT");
 
 /// The replay's refusals of a request whose document has failed.
 const REPLAY_422: [(u16, &str); 2] = [(422, "FISCAL_REJECTED"), (422, "INBOX_REJECTED")];
@@ -364,7 +379,7 @@ impl Case {
             let known = P12_KNOWN.iter().find(|k| (k.condition)(hit));
             match known {
                 // By the code of the first terminal answer, and the ruling.
-                Some(k) if !self.p12_unmasked => {
+                Some(k) if !self.unmasked => {
                     let ruling = (hit.wrongly_ruled).map_or(String::new(), |r| format!(", {r}"));
                     count(format!("{}: {}{ruling}", k.id, hit.given[hit.at].code), 1)
                 }
