@@ -169,12 +169,11 @@ pub const P12_KNOWN: &[Known] = &[
     Known {
         id: "an untruthful ruling / PRRO_GATE-dv7n",
         what: "a person ruled \"not accepted\" over a document the tax service holds, and the \
-               gateway stored it: the replay of its key answers \"terminally failed\". The two \
-               offline rulings mark the document chain_superseded_at; the online one leaves no \
-               mark today — once it gets one, the online half of this condition changes",
+               gateway stored it: the replay of its key answers \"terminally failed\". Each of the \
+               three rulings, the online one too, marks the document chain_superseded_at",
         condition: |hit| {
-            hit.wrongly_ruled
-                .is_some_and(|ruling| hit.superseded == (ruling != "ruling not-accepted"))
+            hit.wrongly_ruled.is_some()
+                && hit.superseded
                 && over_manual_reconciliation(hit, &REPLAY_422)
         },
     },
