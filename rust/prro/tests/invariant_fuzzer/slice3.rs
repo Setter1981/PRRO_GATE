@@ -395,7 +395,7 @@ impl S3Model {
                         | DocState::Kvt2
                         | DocState::ErrorRetryable
                 ) || (**st == DocState::RequiresManualReconciliation
-                    && !self.superseded.contains(lnd)
+                    && !model.ruled_out_lnds.contains(lnd)
                     && self.sfn_lnds.contains(lnd))
             })
             .map(|(lnd, st)| (*lnd, *st))

@@ -1271,6 +1271,7 @@ impl Case {
             self.reach.insert("... and its Replay");
         }
         let before = self.w.reqs[idx].ans.clone();
+        self.p3_undecided_is_never_refused(idx, &ans).await;
         if self.reads_admits_replay(idx, &ans).await {
             return;
         }
@@ -1541,6 +1542,40 @@ impl Case {
                 }
                 last = doc.lnd;
             }
+        }
+    }
+
+    /// P3 on a replay whose document waits for a person (manual reconciliation nobody ruled on,
+    /// `fiscal_documents::is_undecided`): it is never answered refused — `202
+    /// AWAITS_OPERATOR_RULING`, or the accepted answer of a receipt issued offline. No finding
+    /// admits it, whatever sent the document there.
+    async fn p3_undecided_is_never_refused(&self, idx: usize, ans: &Ans) {
+        let req = &self.w.reqs[idx];
+        let Ans::Refused(code) = ans else {
+            return;
+        };
+        let undecided: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fiscal_documents fd \
+             JOIN ingress_inbox i ON i.request_id = fd.request_id \
+             WHERE fd.fiscal_number = ?1 AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+               AND fd.chain_superseded_at IS NULL \
+               AND (i.idempotency_key = ?2 OR i.idempotency_key IN ( \
+                    SELECT 'offline-reissue-' || lower(hex(i2.request_id)) FROM ingress_inbox i2 \
+                    WHERE i2.idempotency_key = ?2))",
+        )
+        .bind(&self.lane.registers[req.reg].fn_id)
+        .bind(&req.idem)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
+        if undecided > 0 {
+            self.fail(
+                "P3 (an answer is the truth)",
+                format!(
+                    "the replay of {} is refused ({code}) over a document nobody ruled on",
+                    req.idem
+                ),
+            );
         }
     }
 
