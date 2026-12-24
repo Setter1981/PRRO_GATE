@@ -20,7 +20,8 @@
 use std::ops::{Deref, DerefMut};
 
 use futures::future::BoxFuture;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::pool::PoolConnection;
+use sqlx::{Sqlite, SqliteConnection, SqlitePool};
 
 tokio::task_local! {
     /// Marker scope active while a `with_immediate` BEGIN IMMEDIATE
@@ -131,13 +132,49 @@ impl<'a> DerefMut for WriteTxConn<'a> {
     }
 }
 
+/// The pooled connection of one `with_immediate` transaction: dropped before the transaction was
+/// SEEN to end, it is closed instead of going back to the pool (SQLite rolls an open transaction
+/// back when its connection closes). The pool itself only pings a returned connection, so one
+/// returned with an open transaction would hold the write lock against every later writer.
+///
+/// Not sqlx's `begin_with("BEGIN IMMEDIATE")`: for a custom statement sqlx 0.8.6 awaits once
+/// more (`lock_handle`) between the acknowledged BEGIN and the `Transaction` whose drop rolls
+/// back; a future dropped at that await leaves the transaction open.
+struct TxConnection {
+    conn: PoolConnection<Sqlite>,
+    /// COMMIT or ROLLBACK answered Ok.
+    ended: bool,
+}
+
+impl Drop for TxConnection {
+    fn drop(&mut self) {
+        if !self.ended {
+            // Only a flag: the pool closes the connection in a task of its own, after the
+            // statement in flight, and keeps the connection's place until it is closed.
+            self.conn.close_on_drop();
+        }
+    }
+}
+
+/// Run `f` inside `BEGIN IMMEDIATE` … `COMMIT` (`ROLLBACK` when it fails).
+///
+/// **Cancellation.** The future may be dropped at any await (a client that hung up, a timeout):
+/// no open transaction goes back to the pool. Dropped before the COMMIT was sent, nothing of `f`
+/// is stored. Dropped while the COMMIT is in flight, the transaction may or may not have been
+/// committed — the uncertainty of a process killed there; the caller is not told which.
 pub async fn with_immediate<R, F>(pool: &SqlitePool, f: F) -> anyhow::Result<R>
 where
     F: for<'c> FnOnce(&'c mut WriteTxConn<'c>) -> BoxFuture<'c, anyhow::Result<R>> + Send,
     R: Send,
 {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    // Guarded before the BEGIN is sent: SQLite carries out a BEGIN whose future is gone.
+    let mut tx = TxConnection {
+        conn: pool.acquire().await?,
+        ended: false,
+    };
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *tx.conn)
+        .await?;
     // Wrap the closure body in `IN_WITH_IMMEDIATE.scope(...)` so the
     // M3a W3 hybrid runtime guard (per ADR-M3-A3 / W0-2 §3.6) sees the
     // marker scope active throughout the closure's polling.  Substrate
@@ -145,7 +182,7 @@ where
     // via helper-of-helper indirection) `debug_assert!` against this
     // scope at their entry and panic in debug / test builds.
     //
-    // The `WriteTxConn::new(&mut conn)` lives inside the scope so the
+    // The `WriteTxConn::new(&mut tx.conn)` lives inside the scope so the
     // borrow ends at the scope close (before the COMMIT/ROLLBACK
     // statements below) — same lifetime hygiene as the W2 inner-block
     // shape it replaces.
@@ -155,13 +192,14 @@ where
     // COMMIT succeeded, outside the transaction (a rolled-back body pulses nothing).
     let (result, shift_closed) =
         crate::db::ledger_signal::marking(IN_WITH_IMMEDIATE.scope((), async {
-            let mut wt = WriteTxConn::new(&mut conn);
+            let mut wt = WriteTxConn::new(&mut tx.conn);
             f(&mut wt).await
         }))
         .await;
     match result {
-        Ok(r) => match sqlx::query("COMMIT").execute(&mut *conn).await {
+        Ok(r) => match sqlx::query("COMMIT").execute(&mut *tx.conn).await {
             Ok(_) => {
+                tx.ended = true;
                 if shift_closed {
                     crate::db::ledger_signal::pulse();
                 }
@@ -172,13 +210,13 @@ where
                 // an explicit ROLLBACK the connection would return to the
                 // pool with the transaction still open, poisoning the next
                 // acquire.  Best-effort rollback; surface the COMMIT error.
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                tx.ended = sqlx::query("ROLLBACK").execute(&mut *tx.conn).await.is_ok();
                 Err(commit_err.into())
             }
         },
         Err(e) => {
             // Closure failed; best-effort rollback, surface the original.
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            tx.ended = sqlx::query("ROLLBACK").execute(&mut *tx.conn).await.is_ok();
             Err(e)
         }
     }
