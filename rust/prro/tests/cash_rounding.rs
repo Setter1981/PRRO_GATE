@@ -250,6 +250,16 @@ struct Trace {
     answer: String,
 }
 
+/// A [`Trace`] as it was recorded.
+fn golden(payload: &str, hash: &str, xml: &str, answer: &str) -> Trace {
+    Trace {
+        payload: payload.to_string(),
+        hash: hash.to_string(),
+        xml: xml.to_string(),
+        answer: answer.to_string(),
+    }
+}
+
 /// Issue `cmd` and read its [`Trace`]; the inbox row and the document carry one payload.
 async fn trace(s: &Stand, r: &Router, cmd: &Value) -> Trace {
     let (status, text) = post_text(r, "", cmd).await;
@@ -292,20 +302,39 @@ async fn golden_a_shift_without_rounding_is_what_it_was() {
     let (z_payload, _) = document_payload(&s, z_id).await;
     let z_xml = without_run_values(&stored_xml(&s, z_id).await);
 
-    let show = |name: &str, text: &str| {
-        let chars: Vec<char> = text.chars().collect();
-        for (i, part) in chars.chunks(120).enumerate() {
-            println!("TRACE {name} {i} |{}|", part.iter().collect::<String>());
-        }
-    };
-    for (name, t) in [("change", &change), ("mixed", &mixed), ("returned", &returned)] {
-        show(&format!("{name}.payload"), &t.payload);
-        show(&format!("{name}.hash"), &t.hash);
-        show(&format!("{name}.xml"), &t.xml);
-        show(&format!("{name}.answer"), &t.answer);
-    }
-    show("x", &x["turnover"].to_string());
-    show("z_payload", &z_payload);
-    show("z_xml", &z_xml);
-    panic!("the goldens are to be taken");
+    assert_eq!(
+        change,
+        golden(
+            r#"{"items":[{"code":"101","name":"Товар","price_kop":9997,"quantity_thousandths":1000,"sum_kop":9997,"tax_group_1":1}],"payments":[{"name":"Готівка","rm":3,"sum_kop":10000,"type_code":"0"}]}"#,
+            "4ebb83936a1842008406429bda5cf4c2700f7daf44e4924b66a50d3eb14ed286",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="3" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Товар" PRC="9997" Q="1000" SM="9997" TX="1"></P><M N="2" NM="Готівка" RM="3" SM="10000" T="0"></M><E FN="4000000055" N="3" NO="3" SM="9997" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="1666" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+            r#"{"ok":true,"request_id":"@","schema_version":"1.0","document_id":"@","fiscal_id":"7000000002","fiscal_ts":"@","issued_offline":false,"document_state":"ACK","sale_total_kopecks":9997,"return_total_kopecks":0,"change_kopecks":3}"#,
+        )
+    );
+    assert_eq!(
+        mixed,
+        golden(
+            r#"{"items":[{"code":"101","name":"Товар","price_kop":23837,"quantity_thousandths":1000,"sum_kop":23837,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":20000,"type_code":"0"},{"name":"Картка","sum_kop":3837,"type_code":"1"}]}"#,
+            "5603fec41162d07af542e0e37abfdfbb7d5bc0087d685c34375663738f4cac75",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="4" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="0"><P C="101" N="1" NM="Товар" PRC="23837" Q="1000" SM="23837" TX="1"></P><M N="2" NM="Готівка" SM="20000" T="0"></M><M N="3" NM="Картка" SM="3837" T="1"></M><E FN="4000000055" N="4" NO="4" SM="23837" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="3973" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+            r#"{"ok":true,"request_id":"@","schema_version":"1.0","document_id":"@","fiscal_id":"7000000003","fiscal_ts":"@","issued_offline":false,"document_state":"ACK","sale_total_kopecks":23837,"return_total_kopecks":0}"#,
+        )
+    );
+    assert_eq!(
+        returned,
+        golden(
+            r#"{"items":[{"code":"101","name":"Товар","price_kop":1013,"quantity_thousandths":1000,"sum_kop":1013,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":1013,"type_code":"0"}]}"#,
+            "62a915a41c78f6fa2affcdaf771cb2311514293c0e43ea6d63e08a51a0643f82",
+            r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="5" FN="4000000055" TN="12345678" V="1" ZN="0"><C T="1"><P C="101" N="1" NM="Товар" PRC="1013" Q="1000" SM="1013" TX="1"></P><M N="2" NM="Готівка" SM="1013" T="0"></M><E FN="4000000055" N="3" NO="5" SM="1013" TS="@"><TX DTPR="0.00" DTSM="0" TX="1" TXAL="0" TXPR="20.00" TXSM="169" TXTY="0"></TX></E></C><TS>@</TS></DAT><MAC>@</MAC></RQ>"#,
+            r#"{"ok":true,"request_id":"@","schema_version":"1.0","document_id":"@","fiscal_id":"7000000004","fiscal_ts":"@","issued_offline":false,"document_state":"ACK","sale_total_kopecks":0,"return_total_kopecks":1013}"#,
+        )
+    );
+    // The X's turnover and the Z's stored payload are one text: the same aggregation.
+    let turnover = r#"{"payments":[{"name":"Готівка","sum_in_kop":29997,"sum_out_kop":1013,"type_code":"0"},{"name":"Картка","sum_in_kop":3837,"sum_out_kop":0,"type_code":"1"}],"return_count":1,"sell_count":2,"service_sums":[{"name":"SERVICE_IN","sum_in_kop":50000,"sum_out_kop":0}],"tax_summaries":[{"dtpr":"0.00","smi":33834,"smo":1013,"tx":1,"tx_short_form":false,"txal":0,"txi":5639,"txo":169,"txpr":"20.00","txty":0}]}"#;
+    assert_eq!(x["turnover"].to_string(), turnover);
+    assert_eq!(z_payload, turnover);
+    assert_eq!(
+        z_xml,
+        r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="6" FN="4000000055" TN="12345678" V="1" ZN="1"><Z NO="1"><TXS DTPR="0.00" SMI="33834" SMO="1013" TS="@" TX="1" TXAL="0" TXI="5639" TXO="169" TXPR="20.00" TXTY="0"></TXS><M NM="Готівка" SMI="29997" SMO="1013" T="0"></M><M NM="Картка" SMI="3837" SMO="0" T="1"></M><IO NM="ГОТІВКА" SMI="50000" SMO="0" T="0"></IO><NC NI="2" NO="1"></NC></Z><TS>@</TS></DAT><MAC>@</MAC></RQ>"#
+    );
 }
