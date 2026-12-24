@@ -16,7 +16,10 @@
 //! interval it sends its card ([`build::card`]: who it is and whose registers it has), so that
 //! the collector learns its registers. The answer `admitted` to the card, or an ordinary answer
 //! to a pulse, starts the queue at once, oldest first. REFUSED, it empties the queue
-//! and makes and sends nothing more until a different enrollment key is configured.
+//! and makes and sends nothing more until a different enrollment key is configured. An
+//! installation without an enrollment key that the collector has not answered yet
+//! ([`Standing::Unanswered`], kept across restarts) does as a waiting one: no report leaves
+//! before the first answer.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -191,14 +194,17 @@ impl Runner {
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
-                if let Sent::Delivered(advice) = &sent {
-                    if let Some(advice) = advice {
-                        self.keep_advice(advice).await;
-                    }
-                    if standing == Standing::Waiting {
+                if let Sent::Delivered(Some(advice)) = &sent {
+                    self.keep_advice(advice).await;
+                }
+                if standing != Standing::Admitted
+                    && matches!(
+                        sent,
                         // Only an installation the collector knows gets an ordinary answer.
-                        self.admitted(&mut standing).await?;
-                    }
+                        Sent::Delivered(_) | Sent::Admission(c::Admission::Admitted)
+                    )
+                {
+                    self.admitted(&mut standing).await?;
                 }
                 if sent == Sent::Admission(c::Admission::Waiting) {
                     self.wait(&mut standing).await?;
@@ -269,13 +275,13 @@ impl Runner {
             did.queued = true;
         }
 
-        // Deliver the queue — while waiting for admission, first ask whether we are admitted.
+        // Deliver the queue — only when admitted; else first ask whether we are.
         if self.next_send.is_none_or(|t| now >= t) {
             let timeout = Duration::from_secs(cfg.clamped_timeout_seconds());
             let Some(target) = self.target(c::REPORTS_PATH, &secret, timeout) else {
                 return Ok(did);
             };
-            if standing == Standing::Waiting {
+            if standing != Standing::Admitted {
                 self.send_card(&target, &install_id, every, now, &mut standing, &mut did)
                     .await?;
                 if standing != Standing::Admitted {
@@ -295,6 +301,9 @@ impl Runner {
                 if sent == Sent::Admission(c::Admission::Admitted) {
                     // The collector let us in on seeing this very report, and did not store it.
                     sent = send::post(&target, body.clone(), true).await;
+                }
+                if sent == Sent::Unread {
+                    sent = Sent::Delivered(None); // for a report the status decides
                 }
                 match sent {
                     Sent::Admission(c::Admission::Waiting) => {
@@ -358,7 +367,7 @@ impl Runner {
                         self.backoff = BACKOFF_START;
                         self.next_send = None;
                     }
-                    Sent::Refused(_) | Sent::Failed(_) => {
+                    Sent::Unread | Sent::Refused(_) | Sent::Failed(_) => {
                         did.send_failed = true;
                         self.next_send = Some(
                             now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
@@ -419,7 +428,7 @@ impl Runner {
         Ok(())
     }
 
-    /// While waiting: send our card, once per report interval (`every`). No report is read
+    /// While not admitted: send our card, once per report interval (`every`). No report is read
     /// here: the queue stays as it is, whatever the answer (a refusal empties it).
     async fn send_card(
         &mut self,
@@ -443,7 +452,12 @@ impl Runner {
         }
         match sent {
             Sent::Admission(c::Admission::Admitted) => self.admitted(standing).await?,
+            // An ordinary answer, and the first of all: the collector has answered.
+            Sent::Delivered(_) if *standing == Standing::Unanswered => {
+                self.admitted(standing).await?;
+            }
             Sent::Admission(c::Admission::Waiting) => {
+                self.wait(standing).await?;
                 self.last_card = Some(now);
                 self.backoff = BACKOFF_START;
                 self.next_send = None;
@@ -452,10 +466,11 @@ impl Runner {
                 *standing = Standing::Refused;
                 self.refused().await?;
             }
-            // `Delivered` — an answer that is not about admission is no answer to a card (an
-            // older collector gives 400): the pulse says whether it knows us.
+            // `Delivered` while waiting — an answer that is not about admission is no answer to
+            // a card (an older collector gives 400): the pulse says whether it knows us.
             Sent::Admission(c::Admission::Unknown)
             | Sent::Delivered(_)
+            | Sent::Unread
             | Sent::Refused(_)
             | Sent::Failed(_) => {
                 did.send_failed = true;

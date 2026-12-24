@@ -162,6 +162,15 @@ struct Gw {
 }
 
 async fn gateway(url: &str, extra_cfg: &str) -> Gw {
+    gateway_keyed(
+        url,
+        &format!("enrollment_key = \"ENROLL-KEY-5\"\n{extra_cfg}"),
+    )
+    .await
+}
+
+/// `extra_cfg`: the enrollment key too, if any.
+async fn gateway_keyed(url: &str, extra_cfg: &str) -> Gw {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("main.db");
     let sdb = dir.path().join("secure.db");
@@ -170,7 +179,7 @@ async fn gateway(url: &str, extra_cfg: &str) -> Gw {
     let cfg = prro::config::AppConfig::from_toml(&format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
          secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
-         [telemetry]\nurl = \"{url}\"\nenrollment_key = \"ENROLL-KEY-5\"\n{extra_cfg}\n",
+         [telemetry]\nurl = \"{url}\"\n{extra_cfg}\n",
         db.display(),
         sdb.display()
     ))
@@ -532,6 +541,73 @@ async fn waiting_for_admission_a_level_2_gateway_sends_its_card_and_nothing_of_a
     let did = r.tick_at(g.started + Duration::minutes(5)).await.unwrap();
     assert_eq!(did.delivered, 1);
     assert_eq!(report_json(&s.take("/v1/reports")[1]).0, report);
+}
+
+/// A new installation without a key, at level 2 and with a problem document, whose collector
+/// does not answer: no byte of a report leaves, over restarts too. With a key — as ever.
+#[tokio::test]
+async fn before_the_first_answer_nothing_of_a_problem_leaves_without_a_key() {
+    let s = stub().await;
+    s.status.store(503, Ordering::SeqCst);
+    let g = gateway_keyed(&s.url, "").await;
+    seed(&g).await;
+    set(&g, 2).await;
+    let mut r = runner(&g);
+    for minutes in [0, 1, 5, 15] {
+        r.tick_at(g.started + Duration::minutes(minutes))
+            .await
+            .unwrap();
+    }
+    for minutes in [16, 17] {
+        runner(&g)
+            .tick_at(g.started + Duration::minutes(minutes))
+            .await
+            .unwrap();
+    }
+
+    let all = s.got.lock().unwrap().clone();
+    assert!(all.iter().any(|q| q.path == "/v1/pulse"));
+    assert!(all.iter().any(|q| q.path == "/v1/reports"));
+    for q in &all {
+        // Stored gzip: the text would be in it as it is.
+        let bytes = String::from_utf8_lossy(&q.body);
+        for of_the_case in [GOODS, CASHIER_NAME, CASHIER_TIN, "<CHECK>", "\"seq\": "] {
+            assert!(
+                !bytes.contains(of_the_case),
+                "{of_the_case} to {}: {bytes}",
+                q.path
+            );
+        }
+        if q.path == "/v1/reports" {
+            assert_eq!(q.headers["x-prro-admission"], "card");
+        }
+    }
+    let queued = queue::list(&g.handle.queue_dir);
+    assert_eq!(queued.len(), 4);
+    let first = std::fs::read_to_string(&queued[0].path).unwrap();
+    assert!(first.contains(GOODS), "there was something to leak");
+
+    // The first answer: all of them go.
+    s.status.store(200, Ordering::SeqCst);
+    let did = runner(&g)
+        .tick_at(g.started + Duration::minutes(18))
+        .await
+        .unwrap();
+    assert_eq!(did.delivered, 5);
+    let sent = s.take("/v1/reports");
+    assert_eq!(report_json(&sent[sent.len() - 5]).0, first);
+
+    // With a key the first report is tried at once, whatever the pulse got.
+    let s = stub().await;
+    s.status.store(503, Ordering::SeqCst);
+    let g = gateway(&s.url, "").await;
+    seed(&g).await;
+    set(&g, 2).await;
+    runner(&g).tick_at(g.started).await.unwrap();
+    let sent = s.take("/v1/reports");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].headers["x-prro-admission"], "1");
+    assert!(report_json(&sent[0]).0.contains(GOODS));
 }
 
 #[tokio::test]

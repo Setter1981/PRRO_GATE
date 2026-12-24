@@ -819,10 +819,9 @@ fiscal documents and updates do not depend on it.
   interval, a small card, so that the support service sees which registers these are — the
   installation's id, the gateway's version, build and platform, and per register its fiscal
   number and the business's tax number and name; nothing of problems, documents or cashiers. The
-  page «Що надсилається» shows the card exactly as sent. (If the very first pulse got no answer,
-  the first report may go out before the gateway learns that it waits; the support service keeps
-  the same card of it and nothing else.) Once admitted, the queue goes out by itself within
-  5 minutes, oldest first; nothing is to be done here.
+  page «Що надсилається» shows the card exactly as sent. The same holds, also across restarts,
+  before the support service has answered this installation for the first time. Once admitted,
+  the queue goes out by itself within 5 minutes, oldest first; nothing is to be done here.
 - **Refused** («Служба підтримки відмовила цьому встановленню…»). The queue is emptied and
   nothing more is sent, a restart included. To try again: a key from the support service in
   `[telemetry] enrollment_key`, then a restart of the service. The same key as before the refusal

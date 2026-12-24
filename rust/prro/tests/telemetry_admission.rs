@@ -184,6 +184,12 @@ impl Gw {
     async fn standing(&self) -> Standing {
         admission::standing(&self.main, None).await.unwrap()
     }
+
+    /// As if the collector had answered so before.
+    async fn stands(self, standing: Standing) -> Self {
+        admission::keep(&self.main, standing, None).await.unwrap();
+        self
+    }
 }
 
 async fn tick(r: &mut Runner, secs: i64) -> prro::telemetry::runner::Did {
@@ -342,12 +348,86 @@ async fn a_lost_admitted_answer_is_asked_for_again_and_no_report_is_lost() {
     assert_eq!(s.reports(), [Got::Card, Got::Queue(1)]);
 }
 
+/// Without a key no report leaves before the collector's first answer, however often the
+/// gateway starts; whether an answer is one is decided by its words, not by its status.
+#[tokio::test]
+async fn without_a_key_no_report_leaves_before_the_first_answer() {
+    const NONE: (u16, &str) = (503, "");
+    const NOT_OURS: (u16, &str) = (200, "<html>sign in to the network</html>");
+    const ODD: (u16, &str) = (200, r#"{"admission":"on_holiday"}"#);
+    for (pulse, card) in [
+        (NONE, NONE),
+        (NOT_OURS, NOT_OURS),
+        (ODD, ODD),
+        ((401, "unauthorized"), (401, "unauthorized")),
+    ] {
+        let s = stub(pulse, card, ORDINARY).await;
+        let g = Gw::new(&s.url, "").await;
+        assert_eq!(g.standing().await, Standing::Unanswered);
+        let mut r = g.runner(&s.url, "");
+        assert!(tick(&mut r, 0).await.send_failed);
+        tick(&mut r, 900).await;
+        for restart in [1000, 1100] {
+            tick(&mut g.runner(&s.url, ""), restart).await;
+        }
+        assert_eq!(s.reports(), vec![Got::Card; 4], "{pulse:?}");
+        assert_eq!(g.queued(), [1, 2, 3, 4], "{pulse:?}");
+        assert_eq!(g.standing().await, Standing::Unanswered, "{pulse:?}");
+    }
+
+    // The first answer, to the pulse or to the card.
+    let queued = Got::Queue(1);
+    for (pulse, card, sent, standing) in [
+        (ORDINARY, NONE, vec![queued.clone()], Standing::Admitted),
+        (OLD, NONE, vec![queued.clone()], Standing::Admitted),
+        (WAITING, NONE, vec![Got::Card], Standing::Waiting),
+        (REFUSED, NONE, vec![], Standing::Refused),
+        (NONE, ORDINARY, vec![Got::Card, queued.clone()], Standing::Admitted),
+        (NONE, ADMITTED, vec![Got::Card, queued.clone()], Standing::Admitted),
+        (NONE, WAITING, vec![Got::Card], Standing::Waiting),
+        (NONE, REFUSED, vec![Got::Card], Standing::Refused),
+    ] {
+        let s = stub(pulse, card, ORDINARY).await;
+        let g = Gw::new(&s.url, "").await;
+        tick(&mut g.runner(&s.url, ""), 0).await;
+        assert_eq!(s.reports(), sent, "{pulse:?} {card:?}");
+        assert_eq!(g.standing().await, standing, "{pulse:?} {card:?}");
+        if standing == Standing::Admitted {
+            // Known from now on, over a restart and an outage too. For a report the status
+            // decides, as ever.
+            s.set(|a| {
+                a.pulse = NONE;
+                a.queue = NOT_OURS;
+            });
+            let did = tick(&mut g.runner(&s.url, ""), 900).await;
+            assert_eq!(did.delivered, 1);
+            assert_eq!(s.reports(), [Got::Queue(2)]);
+        }
+    }
+}
+
+/// With a key nothing waits for a first answer.
+#[tokio::test]
+async fn with_a_key_the_queue_goes_without_a_first_answer() {
+    let s = stub((503, ""), WAITING, ORDINARY).await;
+    let key = "enrollment_key = \"KEY-1\"";
+    let g = Gw::new(&s.url, key).await;
+    assert_eq!(tick(&mut g.runner(&s.url, key), 0).await.delivered, 1);
+    assert_eq!(s.reports(), [Got::Queue(1)]);
+    // A blank one is no key.
+    let blank = "enrollment_key = \" \"";
+    let g = Gw::new(&s.url, blank).await;
+    s.set(|a| a.card = (503, ""));
+    tick(&mut g.runner(&s.url, blank), 0).await;
+    assert_eq!(s.reports(), [Got::Card]);
+}
+
 /// The pulse got no answer, so the first thing the collector says is said to a queued report.
 #[tokio::test]
 async fn an_answer_about_admission_to_a_queued_report_is_no_delivery() {
     let s = stub((503, ""), WAITING, ORDINARY).await;
     s.set(|a| a.first = vec![WAITING]);
-    let g = Gw::new(&s.url, "").await;
+    let g = Gw::new(&s.url, "").await.stands(Standing::Admitted).await;
     let mut r = g.runner(&s.url, "");
     let did = tick(&mut r, 0).await;
     assert_eq!((did.delivered, did.set_aside), (0, 0));
@@ -360,7 +440,7 @@ async fn an_answer_about_admission_to_a_queued_report_is_no_delivery() {
     // On the list: admitted by it, and the same report goes again.
     let s = stub((503, ""), WAITING, ORDINARY).await;
     s.set(|a| a.first = vec![ADMITTED]);
-    let g = Gw::new(&s.url, "").await;
+    let g = Gw::new(&s.url, "").await.stands(Standing::Admitted).await;
     let mut r = g.runner(&s.url, "");
     assert_eq!(tick(&mut r, 0).await.delivered, 1);
     assert_eq!(s.reports(), [Got::Queue(1), Got::Queue(1)]);
@@ -425,12 +505,12 @@ async fn refused_it_empties_the_queue_and_sends_nothing_until_another_key_is_con
 async fn a_refusal_is_taken_from_any_send() {
     for (card, queued) in [(REFUSED, ORDINARY), (WAITING, REFUSED)] {
         let s = stub((503, ""), card, queued).await;
-        let g = Gw::new(&s.url, "").await;
-        if card == REFUSED {
-            admission::keep(&g.main, Standing::Waiting, None)
-                .await
-                .unwrap();
-        }
+        let before = if card == REFUSED {
+            Standing::Waiting
+        } else {
+            Standing::Admitted
+        };
+        let g = Gw::new(&s.url, "").await.stands(before).await;
         let mut r = g.runner(&s.url, "");
         let did = tick(&mut r, 0).await;
         assert_eq!((did.delivered, did.set_aside), (0, 0));
@@ -449,7 +529,7 @@ async fn a_401_or_another_403_is_what_it_was() {
         (403, c::golden::WAITING),
     ] {
         let s = stub(answer, WAITING, answer).await;
-        let g = Gw::new(&s.url, "").await;
+        let g = Gw::new(&s.url, "").await.stands(Standing::Admitted).await;
         let mut r = g.runner(&s.url, "");
         let did = tick(&mut r, 0).await;
         assert_eq!(did.pulse, Some(Sent::Refused(answer.0)));
@@ -494,10 +574,7 @@ async fn an_old_collectors_answer_is_a_delivery_as_before() {
     // knows no cards, and its answer to one is no delivery and no admission.
     for pulse in [OLD, (503, "")] {
         let s = stub(pulse, OLD, OLD).await;
-        let g = Gw::new(&s.url, "").await;
-        admission::keep(&g.main, Standing::Waiting, None)
-            .await
-            .unwrap();
+        let g = Gw::new(&s.url, "").await.stands(Standing::Waiting).await;
         let mut r = g.runner(&s.url, "");
         let did = tick(&mut r, 0).await;
         if pulse == OLD {

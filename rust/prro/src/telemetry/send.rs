@@ -37,6 +37,9 @@ pub fn join(base: &str, path: &str) -> String {
 pub enum Sent {
     /// 2xx — with the collector's advice, when its answer carried one.
     Delivered(Option<Advice>),
+    /// 2xx with a body that is not a collector's: delivered as far as a status can tell, but
+    /// it does not count as the collector's first answer.
+    Unread,
     /// The answer is about admission (2xx, or 403 `refused`): NOT a delivery, whatever the
     /// status — the collector stored nothing of the body.
     Admission(Admission),
@@ -104,10 +107,12 @@ async fn post_as(target: &Target, body: Vec<u8>, gzip: bool, admission: &'static
                 if let Some(admission) = admission_in(&answer) {
                     return Sent::Admission(admission);
                 }
-                let advice = serde_json::from_slice::<Advice>(&answer)
-                    .ok()
-                    .filter(|a| a.latest_version.is_some() || a.notice.is_some());
-                Sent::Delivered(advice)
+                match serde_json::from_slice::<Advice>(&answer) {
+                    Ok(a) => Sent::Delivered(
+                        Some(a).filter(|a| a.latest_version.is_some() || a.notice.is_some()),
+                    ),
+                    Err(_) => Sent::Unread,
+                }
             }
             Err(ureq::Error::Status(status, resp)) => {
                 if status == 403
