@@ -540,15 +540,15 @@ async fn with_the_limits_lifted_a_receipt_without_a_spare_offline_code_is_refuse
     prro::admin::go_offline(app.db(), FN, "net drop")
         .await
         .expect("GO_OFFLINE");
-    seed_codes(app.db(), 3).await;
+    seed_codes(app.db(), 4).await;
     set_session_opened_at(app.db(), "2026-07-06T00:00:00Z").await; // 36.5 h — past the limit
 
-    // The BEGIN and the first receipt take two codes; one is left — the Z's.
+    // The BEGIN and the first receipt take two codes; two are left — the close's.
     let first = drive(&*wp, app.db(), sell("idem-er-codes-1"))
         .await
         .expect("the first receipt");
     assert_eq!(first.document_state, DocState::OfflineLocalAck);
-    assert_eq!(free_codes(app.db()).await, 1);
+    assert_eq!(free_codes(app.db()).await, 2);
 
     let docs_before = docs(app.db()).await;
     let code = refused(drive(&*wp, app.db(), sell("idem-er-codes-2")).await);
@@ -557,7 +557,7 @@ async fn with_the_limits_lifted_a_receipt_without_a_spare_offline_code_is_refuse
         "no spare offline code: refused, whatever the time limits"
     );
     assert_eq!(docs(app.db()).await, docs_before, "nothing minted");
-    assert_eq!(free_codes(app.db()).await, 1, "no code taken");
+    assert_eq!(free_codes(app.db()).await, 2, "no code taken");
 
     // The close path still has its code.
     let z = drive(
@@ -568,7 +568,7 @@ async fn with_the_limits_lifted_a_receipt_without_a_spare_offline_code_is_refuse
     .await
     .expect("the offline Z");
     assert_eq!(z.document_state, DocState::OfflineLocalAck);
-    assert_eq!(free_codes(app.db()).await, 0);
+    assert_eq!(free_codes(app.db()).await, 1);
 }
 
 /// An empty pool before the session's first document: the first receipt is refused and nothing

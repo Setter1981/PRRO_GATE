@@ -647,8 +647,8 @@ async fn a_begin_pending_refusal_frees_the_key_and_the_sale_is_issued_once_codes
 }
 
 /// Offline with two codes, the BEGIN not yet issued: the sale's code would starve the close
-/// (BEGIN + Z) — `503 OFFLINE_CODE_RESERVE_HELD`, twice; once more codes arrive the same key is
-/// the sale.
+/// (BEGIN + Z + a next session's BEGIN) — `503 OFFLINE_CODE_RESERVE_HELD`, twice; once more codes
+/// arrive the same key is the sale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_reserve_refusal_frees_the_key_and_the_sale_is_issued_once_codes_arrive() {
     let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
@@ -668,9 +668,10 @@ async fn a_close_reserve_refusal_frees_the_key_and_the_sale_is_issued_once_codes
 }
 
 /// Offline with no shift and two codes, the BEGIN not yet issued: the shift open would leave its
-/// Z no code (BEGIN + open + Z = 3) — `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, twice, the answer
-/// naming the codes held and needed; nothing minted (no BEGIN either), no code drawn. One code
-/// more arrives: the same key opens the shift (operator's decision 2, 2026-12-20).
+/// close too few (BEGIN + open + Z + a next session's BEGIN = 4) — `503
+/// OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, twice, the answer naming the codes held and needed; nothing
+/// minted (no BEGIN either), no code drawn. Two codes more arrive: the same key opens the shift
+/// (operator's decision 2, 2026-12-20).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_codes_too_few_for_the_shift_refusal_frees_the_key_and_the_open_is_issued_once_codes_arrive(
 ) {
@@ -702,12 +703,49 @@ async fn a_codes_too_few_for_the_shift_refusal_frees_the_key_and_the_open_is_iss
         .unwrap_or("")
         .to_string();
     assert!(
-        message.contains("holds 2 offline code") && message.contains("needs 3"),
+        message.contains("holds 2 offline code") && message.contains("needs 4"),
         "the answer says how many codes there are and how many the open needs: {told:?}"
     );
 
-    reg.seed_codes("SHIFT-B", 1).await;
+    reg.seed_codes("SHIFT-B", 2).await;
     served_once_then_replayed(&reg, &body, "SHIFT_OPEN").await;
+    assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 1);
+    reg.stop().await;
+}
+
+/// Offline with one code, the BEGIN not yet issued: the Z would open its session and have no code
+/// of its own — `503 OFFLINE_CODES_TOO_FEW_TO_CLOSE`, twice, the answer saying the two numbers;
+/// nothing minted, no code drawn. One code more arrives: the same key is the Z (PRRO_GATE-03el).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codes_too_few_to_close_refusal_frees_the_key_and_the_z_is_issued_once_a_code_arrives() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    reg.go_offline().await;
+    reg.seed_codes("CLOSE-A", 1).await;
+    let body = command_body("Z_REPORT", "idem-few-to-close");
+    refused_twice_and_the_key_is_free(
+        &reg,
+        &body,
+        "idem-few-to-close",
+        503,
+        "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
+    )
+    .await;
+    assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 0, "no BEGIN");
+    assert_eq!(reg.docs("Z_REPORT").await, 0, "no Z");
+    let told = reg.post(&body).await;
+    let message = told
+        .body
+        .get("error_message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        message.contains("офлайн-кодів 1, потрібно 2"),
+        "the answer says how many codes there are and how many the close needs: {told:?}"
+    );
+
+    reg.seed_codes("CLOSE-B", 1).await;
+    served_once_then_replayed(&reg, &body, "Z_REPORT").await;
     assert_eq!(reg.docs("OFFLINE_SESSION_BEGIN").await, 1);
     reg.stop().await;
 }

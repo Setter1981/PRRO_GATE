@@ -258,74 +258,122 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
-/// Pins TODAY's behaviour (1024 cases on 06087626, seed 4729d7bc): the register has ONE free offline
-/// code and no offline session yet, the link goes down, the cashier closes the shift. The gateway
-/// spends the code on the session's BEGIN and then refuses the Z for want of a code: nothing the
-/// cashier asked for is issued, and the BEGIN is in delivery.
-#[tokio::test]
-async fn a_z_refused_over_an_empty_pool_leaves_a_begin_to_deliver() {
-    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
-    let fn_id = lane.fns()[0].clone();
-    open_online(&mut lane).await;
+/// Three sales offline — a fourth is refused, the reserve holds the last two codes — and the link
+/// comes back, its request for codes lost: two codes left, the session closed.
+async fn an_outage_sold_down_to_the_reserve(lane: &mut Lane, fn_id: &str) {
+    open_online(lane).await;
     lane.link.set(LinkState::Refused);
-    for n in 1..=4 {
-        sale_done(&mut lane, &format!("offline-{n}")).await;
+    for n in 1..=3 {
+        sale_done(lane, &format!("offline-{n}")).await;
     }
+    let refused = lane
+        .pos(0, "SELL", "offline-4", CASH_SALE)
+        .await
+        .expect("no kill");
+    assert_eq!(refused.code, "OFFLINE_CODE_RESERVE_HELD", "{refused:?}");
+    assert_eq!(codes_of(lane, fn_id).await.1, 2);
+}
+
+/// The link back for two rounds, the automatic request for codes lost, the pool not refilled.
+async fn back_without_a_refill(lane: &mut Lane, fn_id: &str, unused: i64) {
     lane.link.set(LinkState::Up);
     lane.link.on_codes(link::CodesFault::Drop { took: false });
     assert!(lane.ticks(2).await);
-    let mut seen = vec![describe(&lane, &fn_id).await];
-    assert_eq!(
-        codes_of(&lane, &fn_id).await.1,
-        1,
-        "\nTRACE {}",
-        seen.join("\nTRACE ")
-    );
     lane.link.set(LinkState::Up);
-    let a = sale_done(&mut lane, "online").await;
-    assert_eq!(a.code, "ACK", "{a:?}");
+    let now = describe(lane, fn_id).await;
+    assert_eq!(node_mode(lane.db(), fn_id).await, "ONLINE", "{now}");
+    assert_eq!(codes_of(lane, fn_id).await.1, unused, "{now}");
+}
+
+/// PRRO_GATE-03el, the reserve: an outage sold down to the reserve, the link back without a Z and
+/// without a refill, a second outage. Its sale is refused with nothing minted; its Z closes the
+/// shift, the session's BEGIN and itself on the two codes kept.
+#[tokio::test]
+async fn a_second_outage_after_selling_to_the_reserve_still_closes_the_shift() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    an_outage_sold_down_to_the_reserve(&mut lane, &fn_id).await;
+    back_without_a_refill(&mut lane, &fn_id, 2).await;
+    let before = describe(&lane, &fn_id).await;
 
     lane.link.set(LinkState::Refused);
+    let sale = lane
+        .pos(0, "SELL", "second-outage", CASH_SALE)
+        .await
+        .expect("no kill");
+    assert_eq!(sale.code, "OFFLINE_CODE_RESERVE_HELD", "{sale:?}");
+    assert_eq!(
+        describe(&lane, &fn_id).await,
+        before.replace("ONLINE", "OFFLINE"),
+        "no BEGIN minted for it"
+    );
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 2, "no code taken");
+
     let z = lane
         .pos(0, "Z_REPORT", "z", NO_GOODS)
         .await
         .expect("no kill");
-    seen.push(format!("the Z: {z:?}; {}", describe(&lane, &fn_id).await));
-    assert_eq!(
-        z.code,
-        "OFFLINE_LIFECYCLE_POOL_EMPTY",
-        "\nTRACE {}",
-        seen.join("\nTRACE ")
-    );
-    let last = ledger(lane.db(), &fn_id).await.pop().expect("documents");
-    assert_eq!(
-        (last.doc_type.as_str(), last.state.as_str()),
-        ("OFFLINE_SESSION_BEGIN", "OFFLINE_LOCAL_ACK"),
-        "\nTRACE {}",
-        seen.join("\nTRACE ")
-    );
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(z.code, "OFFLINE_LOCAL_ACK", "{z:?}\nTRACE {now}");
     assert_eq!(codes_of(&lane, &fn_id).await.1, 0);
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(10).await);
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE", "{now}");
+    clean(&lane, "back").await;
+    server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
+}
+
+/// PRRO_GATE-03el, the count before the BEGIN (1024 cases on 06087626, seed 4729d7bc). One free
+/// offline code — an outage sold down to the reserve and closed by its Z — and no refill; the next
+/// shift opened online, the link goes down, the cashier closes the shift. The code is not enough for
+/// the session's BEGIN and the Z: refused by name, nothing minted, nothing to deliver. The link
+/// back, the same request closes the shift.
+#[tokio::test]
+async fn a_z_over_one_code_is_refused_by_name_and_leaves_nothing_to_deliver() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    an_outage_sold_down_to_the_reserve(&mut lane, &fn_id).await;
+    let z = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
+    assert!(z.as_ref().is_some_and(|z| z.done()), "{z:?}");
+    back_without_a_refill(&mut lane, &fn_id, 1).await;
+    let open = lane.pos(0, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    assert!(open.as_ref().is_some_and(|a| a.code == "ACK"), "{open:?}");
+    let before = describe(&lane, &fn_id).await;
+
+    lane.link.set(LinkState::Refused);
+    let z = lane
+        .pos(0, "Z_REPORT", "z-2", NO_GOODS)
+        .await
+        .expect("no kill");
+    assert_eq!(
+        (z.status, z.code.as_str()),
+        (503, "OFFLINE_CODES_TOO_FEW_TO_CLOSE"),
+        "{z:?}"
+    );
+    assert_eq!(
+        describe(&lane, &fn_id).await,
+        before.replace("ONLINE", "OFFLINE"),
+        "nothing minted, nothing to deliver"
+    );
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 1, "no code taken");
 
     lane.link.set(LinkState::Up);
-    for round in 1..=20 {
-        assert!(lane.ticks(1).await);
-        seen.push(format!("round {round}: {}", describe(&lane, &fn_id).await));
-    }
-    eprintln!("TRACE {}", seen.join("\nTRACE "));
-    assert_eq!(
-        node_mode(lane.db(), &fn_id).await,
-        "ONLINE",
-        "\nTRACE {}",
-        seen.join("\nTRACE ")
-    );
+    assert!(lane.ticks(1).await);
+    let z = lane
+        .pos(0, "Z_REPORT", "z-2", NO_GOODS)
+        .await
+        .expect("no kill");
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(z.code, "ACK", "the same request: {z:?}\nTRACE {now}");
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE", "{now}");
     clean(&lane, "back").await;
 }
 
-/// The same through the lane: its witness does not know the BEGIN such a Z left, and demands that
-/// the register sell at once.
+/// The same through the lane (PRRO_GATE-03el): the Z refused over one free code left nothing in
+/// delivery, so the witness demands that the register sell at once — a drop at the second call of
+/// each round finds nothing to hold.
 #[test]
-#[ignore = "a finding of the lane, reported, not ruled on: a Z refused over an empty pool left a \
-            BEGIN in delivery and the witness does not know it (sibling of PRRO_GATE-12fx)"]
 fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
     use lane::Op;
     let drop = Op::DropAt { n: 2, took: false };
@@ -338,7 +386,7 @@ fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
             A_SALE,
             A_SALE,
             A_SALE,
-            A_SALE,
+            Op::ZReport { reg: 0 },
             Op::LinkUp,
             Op::OnCodes {
                 fault: codes_lost,
@@ -346,7 +394,7 @@ fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
             },
             Op::Ticks(2),
             Op::LinkUp,
-            A_SALE,
+            Op::ShiftOpen { reg: 0 },
             Op::LinkDown(lane::Down::Refused),
             Op::ZReport { reg: 0 },
             drop.clone(),
@@ -2101,8 +2149,8 @@ async fn the_codes_of_delivered_receipts_are_made_up_for() {
 /// good (`offline_codes.consumed_at` never goes back) and unused at the tax service. Every request
 /// returns them, they count towards the size asked for, and the gateway skips them as codes it has
 /// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
-/// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 1
-/// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with four such codes and six asked for.
+/// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 0
+/// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with three such codes and six asked for.
 ///
 /// The lane does not go red on it: P4 excuses a refusal of a pool too short for the receipt
 /// (`Case::the_pool_is_short`), whatever made it short.

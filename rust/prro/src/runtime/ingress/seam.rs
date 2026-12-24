@@ -211,8 +211,8 @@ pub enum FiscalError {
 
     /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted (operator's
     /// decision 2 of 2026-12-20): after the open takes its own offline code — and the session
-    /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the code the
-    /// shift's Z needs. The close reserve every offline document inside a shift is held to
+    /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the codes the
+    /// shift's close needs: its Z's, and the BEGIN's of a next session. The close reserve every offline document inside a shift is held to
     /// (`inline::enforce_offline_close_reserve`), with the same notion of a usable code.
     /// `free_codes` — the usable codes the register holds; `codes_needed` — what the open needs.
     /// → `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, retryable like `OFFLINE_CODE_RESERVE_HELD`: the
@@ -222,6 +222,22 @@ pub enum FiscalError {
          request_id={request_id:02x?}"
     )]
     OfflineCodesTooFewForShift {
+        request_id: [u8; 16],
+        free_codes: i64,
+        codes_needed: i64,
+    },
+
+    /// An OFFLINE `Z_REPORT` / `SHIFT_CLOSE` refused locally, row-less, before anything is minted
+    /// (bd `PRRO_GATE-03el`): it would be its offline session's first document, and the register
+    /// does not hold both codes that takes — the session BEGIN's and its own
+    /// (`inline::ensure_offline_session_begin`). → `503 OFFLINE_CODES_TOO_FEW_TO_CLOSE`,
+    /// retryable: the refusal frees the request's key, and the same request is carried out once
+    /// the link is back or codes arrive.
+    #[error(
+        "offline shift close refused: {free_codes} offline codes held, {codes_needed} needed; \
+         request_id={request_id:02x?}"
+    )]
+    OfflineCodesTooFewToClose {
         request_id: [u8; 16],
         free_codes: i64,
         codes_needed: i64,

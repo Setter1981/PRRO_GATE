@@ -1563,14 +1563,15 @@ async fn run_staged(
     // mint AND before stage_acquire mints any row/lnd, refuse an ORDINARY offline
     // op (every document that takes a code inside the shift — SELL/RETURN/service
     // cash/EPZ …) when granting its code would starve the codes the shift
-    // needs to CLOSE offline (the lazy BEGIN, if not yet issued, + the offline Z).
+    // needs to CLOSE offline (the lazy BEGIN, if not yet issued, + the offline Z + the
+    // BEGIN of a NEXT session, should the link return and drop again before the Z).
     // A row-less, pool-less, fail-closed 503 (mirrors ensure_offline_session_begin
     // below).  Close-path ops (offline Z / BEGIN / END) bypass by doc-type — they
     // always draw the reserve.  Placed HERE (not deeper at acquire) so a refused
     // SELL does NOT even trigger its lazy-BEGIN mint, keeping the pool intact for
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
     // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
-    // decision 2 of 2026-12-20): it must leave the code of its own shift's Z.
+    // decision 2 of 2026-12-20): it must leave the codes of its own shift's close.
     enforce_offline_close_reserve(pool, row, doc_type, beside_closing).await?;
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
@@ -2613,7 +2614,7 @@ async fn cashier_shift_open_elsewhere(
 /// the shift or carry the session, which draw the reserve itself (`ZReport`, `ShiftClose`,
 /// `OfflineSessionBegin`, `OfflineSessionEnd` — the lazy BEGIN's own sub-drive re-enters
 /// `run_staged` as `OfflineSessionBegin`). `ShiftOpen` is held too (operator's decision 2 of
-/// 2026-12-20, PRRO_GATE-eww): an offline open must leave the code of the Z of the shift it
+/// 2026-12-20, PRRO_GATE-eww): an offline open must leave the codes of the close of the shift it
 /// opens — it is judged against THAT shift, see [`owes_an_offline_z`]. A doc type added later is
 /// held by default — the safe side.
 fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
@@ -2653,22 +2654,27 @@ fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing:
 /// an offline code inside the shift — SELL / RETURN / SERVICE_IN / SERVICE_OUT /
 /// CASH_ADVANCE_EPZ …) fail-closed PRE-MINT when granting its pool code would leave fewer free
 /// codes than the shift needs to be CLOSED offline — and, by the same formula, an offline
-/// SHIFT_OPEN that would leave the shift it opens no code for its Z (operator's decision 2 of
-/// 2026-12-20, PRRO_GATE-eww; refused [`FiscalError::OfflineCodesTooFewForShift`], which names
-/// the codes held and needed).  The dynamic legal reserve (per contract):
+/// SHIFT_OPEN that would leave the shift it opens fewer codes than its close needs (operator's
+/// decision 2 of 2026-12-20, PRRO_GATE-eww; refused
+/// [`FiscalError::OfflineCodesTooFewForShift`], which names the codes held and needed).  The
+/// dynamic legal reserve:
 ///
 /// ```text
-///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
+///   reserve = (this session's BEGIN missing ? 1 : 0) + 1 (the offline Z)
+///             + 1 (the BEGIN of a next session)
 ///   admit an ordinary offline document  ⟺  free_codes >= 1 + reserve
 /// ```
 ///
 /// The `1 +` is the op's OWN code.  The BEGIN term is complementary across the
 /// admit-cost / close-cost sides (admitting the op mints the BEGIN, so it is
-/// present thereafter and does not need reserving twice) — the reduced form
-/// above is exactly the contract's `required_codes_to_close` (arch adjudication
-/// 2026-07-10).  Example pins: pool=2 + BEGIN-missing + Z-needed → need
-/// `1+2=3 > 2` → REFUSE; pool=1 + BEGIN-present + Z-needed → need `1+1=2 > 1` →
-/// REFUSE; pool=3 + BEGIN-missing + Z-needed → `3 >= 3` → ADMIT.
+/// present thereafter and does not need reserving twice) — arch adjudication
+/// 2026-07-10.  The last term (bd `PRRO_GATE-03el`): the codes are the shift's, not the
+/// session's.  The link may return without a Z and drop again: the next outage is a new session,
+/// whose BEGIN takes a code before the Z can (the END is issued online and takes none), so with
+/// one code left the shift could not be closed offline.  A third outage without a refill is not
+/// reserved for — there [`ensure_offline_session_begin`]'s own count refuses the Z by name.
+/// Example pins: pool=3 + BEGIN-missing → need `1+3=4 > 3` → REFUSE; pool=4 → ADMIT, two codes
+/// left; pool=2 + BEGIN-present → need `1+2=3 > 2` → REFUSE; pool=3 → ADMIT.
 ///
 /// SCOPE (bypass = fall through to the normal flow, admit):
 ///   - doc-type: [`held_to_offline_close_reserve`].  Close-path ops
@@ -2751,7 +2757,7 @@ async fn enforce_offline_close_reserve(
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
             // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
-            // the BEGIN seam's `has_code` probe (kept in lockstep on purpose).
+            // the BEGIN seam's own count (kept in lockstep on purpose).
             let free: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM offline_codes \
                  WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
@@ -2802,7 +2808,8 @@ async fn enforce_offline_close_reserve(
     if free_codes == 0 && !begin_present {
         return Ok(());
     }
-    let reserve = i64::from(!begin_present) + 1; // (BEGIN missing?1:0) + Z(1, shift owes a Z here)
+    // (BEGIN missing?1:0) + Z(1, the shift owes a Z here) + the BEGIN of a next session(1)
+    let reserve = i64::from(!begin_present) + 1 + 1;
     let need = 1 + reserve; // this op's own code + the close-reserve
     if free_codes < need {
         // The same reserve; a SHIFT_OPEN's refusal names the codes held and needed.
@@ -3064,21 +3071,21 @@ async fn ensure_offline_session_begin(
     // double-mint.  Still gated on an active OPEN session (nothing to bracket
     // otherwise).  INV-1 static-scan: INLINE closure, captures hoisted.
     let fn_owned = fiscal_number.to_string();
-    // Returns `Some((session_id, begin_state, pool_has_code))` when an active OPEN
-    // session exists, else `None`.  `pool_has_code` is the pre-mint fail-closed
-    // guard: an empty pool must refuse the BEGIN BEFORE minting one (else we'd
-    // mint a bare BEGIN that immediately aborts — needless doc churn; the pre-B10
-    // offline shift-lifecycle refusal was clean pre-mint).
-    // `pool_has_code` is also `false` while the register's S7-2 fence is up (an in-flight
-    // delivery reservation): the BEGIN's sign would be refused its code by that very fence
-    // (`stage_sign`) and the BEGIN would rest ABORTED — one of the few attempts its session has
+    // Returns `Some((session_id, begin_state, free_codes, fenced, begin_held_offline))` when an
+    // active OPEN session exists, else `None`.  `free_codes` is the pre-mint fail-closed guard
+    // (bd `PRRO_GATE-03el`): a BEGIN is minted only when the pool holds its code AND the code of
+    // the document that triggers it — else the last code would go to a BEGIN alone, the document
+    // refused behind it, and a session holding nothing but its BEGIN left in delivery.
+    // `fenced` — the register's S7-2 fence is up (an in-flight delivery reservation): the
+    // BEGIN's sign would be refused its code by that very fence (`stage_sign`) and the BEGIN
+    // would rest ABORTED — one of the few attempts its session has
     // (`internal_attempts::MAX_ATTEMPTS`). Same pre-mint refusal, nothing minted (S3-F2).
     // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
     // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
     // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
     // OFFLINE_LOCAL_ACK, the seed advanced): `begin_held_offline`, the documents after it chain
     // as always.
-    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool, bool)>;
+    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, i64, bool, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Require an active OPEN session (the doc would defer at offline-ack
@@ -3091,12 +3098,12 @@ async fn ensure_offline_session_begin(
             let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
             // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
-            let has_code: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL LIMIT 1",
+            let free_codes: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM offline_codes \
+                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
             )
             .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
+            .fetch_one(&mut **tx)
             .await?;
             let fenced =
                 crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
@@ -3123,7 +3130,8 @@ async fn ensure_offline_session_begin(
             Ok(Some((
                 session_id,
                 st,
-                has_code.is_some() && !fenced,
+                free_codes,
+                fenced,
                 begin_held_offline,
             )))
         })
@@ -3134,11 +3142,17 @@ async fn ensure_offline_session_begin(
         code: codes::ACQUIRE_INTERNAL,
     })?;
 
-    let Some((session_id, begin_state, pool_has_code, begin_held_offline)) = probe else {
+    let Some((session_id, begin_state, free_codes, fenced, begin_held_offline)) = probe else {
         // No active OPEN session → nothing to bracket yet.  The doc proceeds;
         // offline-ack defers it (NoActiveSession) per the established asymmetry.
         return Ok(());
     };
+    // The BEGIN's code + the triggering document's: every document that reaches here takes one at
+    // signing (`stage_sign::resolve_offline_dps_code`, whatever its type).  For the documents the
+    // close reserve does not hold — the Z and the shift close — this is the only count there is
+    // (bd `PRRO_GATE-03el`).
+    let codes_needed: i64 = 1 + 1;
+    let codes_too_few = free_codes < codes_needed;
 
     match begin_state {
         // Issued (or drained): the seed already advanced — proceed.
@@ -3159,13 +3173,20 @@ async fn ensure_offline_session_begin(
             | DocState::RequiresManualReconciliation,
         )
         | None
-            if !pool_has_code =>
+            if fenced || codes_too_few =>
         {
-            // Pre-mint fail-closed: an empty code pool refuses the first offline
-            // doc RETRYABLE (503) WITHOUT minting a bare BEGIN that would only
-            // abort — the operator seeds codes (seed-codes / T=112) and retries.
-            // Keeps the empty-pool case clean (no aborted-BEGIN churn), matching
-            // the pre-B10 offline shift-lifecycle pre-mint refusal spirit.
+            // Pre-mint fail-closed: too few codes for the BEGIN and the document
+            // behind it refuse the session's first doc RETRYABLE (503), nothing
+            // minted and no code taken — the operator seeds codes (seed-codes /
+            // T=112) or the link returns, and the same request is carried out.
+            // The refusal of a document that closes the shift names the numbers.
+            if !fenced && matches!(command.doc_type, DocType::ZReport | DocType::ShiftClose) {
+                return Err(FiscalError::OfflineCodesTooFewToClose {
+                    request_id,
+                    free_codes,
+                    codes_needed,
+                });
+            }
             Err(FiscalError::OfflineRefused {
                 request_id,
                 code: codes::OFFLINE_SESSION_BEGIN_PENDING,

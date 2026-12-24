@@ -103,19 +103,26 @@ pub(crate) mod codes {
     /// T2 (RULING 3.5) — an ORDINARY offline op (SELL/RETURN) was refused
     /// fail-closed PRE-MINT because granting its code would starve the dynamic
     /// legal close-reserve (the codes reserved so the shift can always be closed
-    /// offline: the lazy DocType=9 BEGIN, if not yet issued, plus the offline Z).
+    /// offline: the lazy DocType=9 BEGIN, if not yet issued, plus the offline Z, plus
+    /// the BEGIN of a next session).
     /// RETRYABLE 503: the operator seeds more codes (seed-codes / T=112) and the
     /// SAME op retries.  Close-path ops (offline Z, the BEGIN mint, the DocType=10
     /// END) are NEVER blocked by this gate — they always draw the reserve.
     /// Invariant: «a shift is NEVER wedged un-closable for lack of a code».
     pub const OFFLINE_CODE_RESERVE_HELD: &str = "OFFLINE_CODE_RESERVE_HELD";
     /// An OFFLINE `SHIFT_OPEN` refused fail-closed PRE-MINT (before its lazy BEGIN) because,
-    /// after its own code and the BEGIN's (when not issued yet), the register would hold no code
-    /// for the shift's Z — the same close reserve as `OFFLINE_CODE_RESERVE_HELD`, the same 503
-    /// and the same retry (operator's decision 2 of 2026-12-20). Carried by its own variant,
+    /// after its own code and the BEGIN's (when not issued yet), the register would not hold the
+    /// codes of the shift's close (its Z, and the BEGIN of a next session) — the same close
+    /// reserve as `OFFLINE_CODE_RESERVE_HELD`, the same 503 and the same retry (operator's
+    /// decision 2 of 2026-12-20). Carried by its own variant,
     /// `FiscalError::OfflineCodesTooFewForShift`, so the answer can name the codes held and
     /// needed.
     pub const OFFLINE_CODES_TOO_FEW_FOR_SHIFT: &str = "OFFLINE_CODES_TOO_FEW_FOR_SHIFT";
+    /// An OFFLINE `Z_REPORT` / `SHIFT_CLOSE` refused fail-closed PRE-MINT: it would be its
+    /// session's first document and the register does not hold the BEGIN's code and its own
+    /// (bd `PRRO_GATE-03el`). The same 503 and retry as `OFFLINE_SESSION_BEGIN_PENDING`. Carried
+    /// by its own variant, `FiscalError::OfflineCodesTooFewToClose`, which names the numbers.
+    pub const OFFLINE_CODES_TOO_FEW_TO_CLOSE: &str = "OFFLINE_CODES_TOO_FEW_TO_CLOSE";
     /// The tax service could not be reached for a register that is ONLINE, and the
     /// register may not work offline right now (shift not open / offline not enabled /
     /// no offline code / monthly limit used up), so it was NOT moved offline
@@ -255,6 +262,7 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED",
         FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE",
         FiscalError::OfflineCodesTooFewForShift { .. } => codes::OFFLINE_CODES_TOO_FEW_FOR_SHIFT,
+        FiscalError::OfflineCodesTooFewToClose { .. } => codes::OFFLINE_CODES_TOO_FEW_TO_CLOSE,
         FiscalError::SignFailure { .. } => "SIGN_FAILED",
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY",
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED",
@@ -538,6 +546,7 @@ mod tests {
             codes::WRITE_GATE_SIBLING_PENDING,
             codes::OFFLINE_SESSION_BEGIN_PENDING,
             codes::OFFLINE_CODES_TOO_FEW_FOR_SHIFT,
+            codes::OFFLINE_CODES_TOO_FEW_TO_CLOSE,
         ] {
             assert_eq!(http(c), 503, "{c} must route to 503 (OfflineRefused)");
         }

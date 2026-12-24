@@ -55,7 +55,7 @@
 //! `NoAnswer`, as a death is.
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition, and
-//! `PRRO_GATE-12fx` and `PRRO_GATE-03el`, production behaviours the witness mirrors until they are
+//! `PRRO_GATE-12fx`, a production behaviour the witness mirrors until it is
 //! fixed. The lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each
 //! test prints the reach counters and the settle's distribution.
 //!
@@ -452,26 +452,11 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P4: K rounds to sell again, as for any register with something in delivery",
         still_demanded: "P4 from K rounds on; P5; P6",
     },
-    Gap {
-        id: "PRRO_GATE-03el",
-        decision: "today's production behaviour, to be fixed: a Z is not held to the close \
-                   reserve, so over ONE free code and no BEGIN yet the BEGIN gate \
-                   (inline::ensure_offline_session_begin) spends the code on the session's BEGIN \
-                   and the Z is then refused for want of one; this row and its rule in \
-                   witness_after_answer are REMOVED with the fix",
-        condition: "a fresh Z_REPORT answered OFFLINE_LIFECYCLE_POOL_EMPTY with the link not Up",
-        admitted: "P4: K rounds to sell again, as for any register with something in delivery",
-        still_demanded: "P4 from K rounds on; P5; P6",
-    },
 ];
 
 /// The line [`print_stats`] counts the cases of `PRRO_GATE-12fx` under (see [`KNOWN_GAPS`]).
 const BEGIN_OF_A_REFUSED_OPEN: &str =
     "PRRO_GATE-12fx: a shift open refused SHIFT_ALREADY_OPEN with the link down left a BEGIN";
-
-/// The same for `PRRO_GATE-03el`.
-const BEGIN_OF_A_REFUSED_Z: &str =
-    "PRRO_GATE-03el: a Z refused OFFLINE_LIFECYCLE_POOL_EMPTY with the link down left a BEGIN";
 
 /// The register's unresolved reservation and its document.
 #[derive(Debug, Clone)]
@@ -732,9 +717,6 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
     // First: a log cut short keeps them.
     for (what, n) in &s.findings {
         eprintln!("TRACE   masked {n:>5}  {what}");
-    }
-    if !s.findings.contains_key(BEGIN_OF_A_REFUSED_Z) {
-        eprintln!("TRACE   masked     0  {BEGIN_OF_A_REFUSED_Z}   (not demanded)");
     }
     let mut not_reached = Vec::new();
     for name in REACH.iter().chain(codes::CODES_REACH) {
@@ -1140,17 +1122,6 @@ impl Case {
             {
                 r.in_delivery = true;
                 self.findings.insert(BEGIN_OF_A_REFUSED_OPEN);
-            }
-            // PRRO_GATE-03el (see [`KNOWN_GAPS`]): the same, the last free code spent on the BEGIN
-            // before the Z is refused for want of one — REMOVED with the fix.
-            Ans::Refused(code)
-                if fresh
-                    && link_down
-                    && command == "Z_REPORT"
-                    && code == "OFFLINE_LIFECYCLE_POOL_EMPTY" =>
-            {
-                r.in_delivery = true;
-                self.findings.insert(BEGIN_OF_A_REFUSED_Z);
             }
             Ans::Done { offline, .. } => {
                 match command {

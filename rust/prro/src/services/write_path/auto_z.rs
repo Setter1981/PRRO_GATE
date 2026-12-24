@@ -469,6 +469,9 @@ fn fiscal_error_code(e: &FiscalError) -> String {
         FiscalError::OfflineCodesTooFewForShift { .. } => {
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT".to_string()
         }
+        FiscalError::OfflineCodesTooFewToClose { .. } => {
+            "OFFLINE_CODES_TOO_FEW_TO_CLOSE".to_string()
+        }
         FiscalError::SignFailure { .. } => "SIGN_FAILED".to_string(),
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY".to_string(),
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED".to_string(),
@@ -514,6 +517,14 @@ mod tests {
                     codes_needed: 3,
                 },
                 "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
+            ),
+            (
+                FiscalError::OfflineCodesTooFewToClose {
+                    request_id,
+                    free_codes: 1,
+                    codes_needed: 2,
+                },
+                "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             ),
             (
                 FiscalError::ZSurfaceNotReady { request_id },

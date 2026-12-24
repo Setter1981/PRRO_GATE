@@ -1825,7 +1825,7 @@ mod directed {
     #[test]
     fn all_clear_probe_and_drain_deliver_an_offline_backlog() {
         rt().block_on(async {
-            let mut ctx = FuzzCtx::new_offline_open_shift(3).await;
+            let mut ctx = FuzzCtx::new_offline_open_shift(4).await;
             let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
             assert_eq!(
                 ctx.read_node_mode().await,
