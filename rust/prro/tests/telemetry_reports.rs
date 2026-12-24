@@ -435,6 +435,10 @@ async fn level_1_carries_numbers_never_content_or_cashier_data_and_the_page_show
     let (id, _) = prro::telemetry::install_identity(&g.main).await.unwrap();
     assert!(page.contains(&id), "the installation id is shown");
     assert!(!page.contains(&secret), "the secret never is");
+    // Level 2 sends the document before the one with a problem too, and the page says so.
+    let page = unescape(&page);
+    assert!(page.contains("попередній документ каси, теж повністю, навіть якщо він без проблем"));
+    assert!(!page.contains("не надсилаються ніколи"));
 }
 
 #[tokio::test]
