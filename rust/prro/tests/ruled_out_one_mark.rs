@@ -48,6 +48,12 @@ async fn press(g: &Gateway, action: ActionRequest) -> ActionReport {
 
 /// The person's ruling on the resting hold, pressed on the admin page; the oracle is clean after it.
 async fn rule(g: &Gateway, resolution: &str) {
+    resolve(g, resolution).await;
+    clean(g.app.db()).await;
+}
+
+/// The ruling alone.
+async fn resolve(g: &Gateway, resolution: &str) {
     let_the_window_pass(g.app.db()).await;
     let report = press(
         g,
@@ -61,7 +67,6 @@ async fn rule(g: &Gateway, resolution: &str) {
     )
     .await;
     assert_eq!(report.exit_code, 0, "{report:?}");
-    clean(g.app.db()).await;
 }
 
 /// Issue `command` online; its send is lost on the way: the document held, the register stopped.
@@ -186,6 +191,15 @@ async fn a_day(g: &Gateway) {
 /// accepted": the sale and the Z behind it are cancelled.
 async fn the_rest_of_the_shift_offline_and_ruled_out(g: &Gateway, refused: bool) {
     let pool = g.app.db();
+    the_rest_of_the_shift_offline(g, refused).await;
+    rule(g, "not-accepted-offline").await;
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(doc_state(pool, "offline-sell").await, "CANCELLED");
+    assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+}
+
+/// …up to the ruling: the drain stopped on the BEGIN.
+async fn the_rest_of_the_shift_offline(g: &Gateway, refused: bool) {
     go_offline(g, 10).await;
     issue(g, CASHIER_A, "SELL", "offline-sell", CASH_SALE).await;
     issue(g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
@@ -196,10 +210,6 @@ async fn the_rest_of_the_shift_offline_and_ruled_out(g: &Gateway, refused: bool)
         g.tax.drop_send_in(0);
     }
     stop(g).await;
-    rule(g, "not-accepted-offline").await;
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
-    assert_eq!(doc_state(pool, "offline-sell").await, "CANCELLED");
-    assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
 }
 
 /// The senior cashier's Z closed the shift: the register ONLINE, the dead session aborted, the next
@@ -318,31 +328,67 @@ async fn an_undecided_z_is_still_the_shifts_closing_document() {
     the_senior_z_is_refused(&g, "SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT").await;
 }
 
-/// A KNOWN DEFECT, not fixed here, pinned as it is (older than the mark): the same day with the
-/// BEGIN's answer LOST. Nothing sent the shift to manual reconciliation before the ruling, and the
-/// check that does it after the ruling ("every closing document of the shift is dead",
-/// `backlog_drain::dead_anchor_of`) takes the ruled-out online Z for a live one. The drain then
-/// completes the session and CLOSES the shift, though no Z of it is at the tax service.
-/// The right answer is manual reconciliation, as when the BEGIN is refused
-/// ([`a_ruled_out_online_z_is_not_the_shifts_closing_document`]).
+/// Shifts recorded CLOSED though no Z of them is accepted by the tax service.
+async fn closed_without_a_z(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM shifts s WHERE s.state = 'CLOSED' AND NOT EXISTS \
+           (SELECT 1 FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
+            AND fd.doc_type = 'Z_REPORT' AND fd.state = 'ACK')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// bd PRRO_GATE-4j3w: the same day with the BEGIN's answer LOST — nothing sent the shift to manual
+/// reconciliation before the ruling. The check that does it after the ruling ("every closing
+/// document of the shift is dead", `backlog_drain::dead_anchor_of`) took the ruled-out online Z for
+/// a live one, and the drain closed the shift though no Z of it was at the tax service. Now the
+/// shift goes to manual reconciliation, no later pass closes it, and the senior cashier's Z does.
 #[tokio::test]
 async fn pins_a_dead_online_z_lets_the_drain_close_a_shift_without_a_z() {
+    let g = gateway(Seam::Closed).await;
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    lose_and_rule_out_online(&g, "Z_REPORT", "online-z", NO_GOODS).await;
+    the_rest_of_the_shift_offline_and_ruled_out(&g, false).await;
+    assert_eq!(projection(g.app.db()).await.0, RMR);
+    let _ = drain_tick(&g).await;
+    let g = g.restart().await;
+    let pool = g.app.db();
+    let _ = drain_tick(&g).await;
+    assert_eq!(projection(pool).await.0, RMR);
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(closed_without_a_z(pool).await, 0);
+    clean(pool).await;
+    the_senior_z_closes_the_shift(&g).await;
+    assert_eq!(closed_without_a_z(pool).await, 0);
+}
+
+/// …and its twin: the earlier online Z rests in manual reconciliation with the tax service's number
+/// and NO mark — issued, unconfirmed, nobody ruled on it. It may be at the tax service: a live
+/// closing document, and the shift goes the way it went before.
+#[tokio::test]
+async fn an_issued_unconfirmed_z_is_a_live_closing_document() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     lose_and_rule_out_online(&g, "Z_REPORT", "online-z", NO_GOODS).await;
-    the_rest_of_the_shift_offline_and_ruled_out(&g, false).await;
-    assert_eq!(projection(pool).await.0, CLPD);
-    let ran = drain_tick(&g).await;
-    assert_eq!(projection(pool).await.0, "CLOSED", "{ran:?}");
-    assert_eq!(node_mode(pool).await, "ONLINE");
-    let taken: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'",
+    the_rest_of_the_shift_offline(&g, false).await;
+    // (Its Z number moves out of the live offline Z's way.)
+    sqlx::query(
+        "UPDATE fiscal_documents SET chain_superseded_at = NULL, server_fiscal_no = 'SFN-Z', \
+             z_report_number = 100 \
+         WHERE state = 'REQUIRES_MANUAL_RECONCILIATION' AND doc_type = 'Z_REPORT'",
     )
-    .fetch_one(pool)
+    .execute(pool)
     .await
     .unwrap();
-    assert_eq!(taken, 0, "no Z of the shift was taken");
+    resolve(&g, "not-accepted-offline").await;
+    assert_eq!(doc_state(pool, "offline-z").await, "CANCELLED");
+    assert_eq!(projection(pool).await.0, CLPD, "not an orphan");
+    let ran = drain_tick(&g).await;
+    assert_eq!(projection(pool).await.0, "CLOSED", "{ran:?}");
 }
 
 // ─── the mark does not move the chain ────────────────────────────────────────

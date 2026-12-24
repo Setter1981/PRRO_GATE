@@ -2185,8 +2185,10 @@ impl RefModel {
     /// applies it after a completed ruling (the predicate the ledger oracle calls
     /// `OrphanedPendingDrainShift`): a shift resting in `OpenedLocalPendingDrain` /
     /// `ClosingLocalPendingDrain` whose anchor documents — SHIFT_OPEN for OLPD, SHIFT_CLOSE /
-    /// Z_REPORT for CLPD — are ALL dead (`ABORTED` / `REJECTED` / `CANCELLED`), or absent, can
-    /// never drain out of that state and is escalated to `RequiresManualReconciliation`.
+    /// Z_REPORT for CLPD — are ALL dead (`ABORTED` / `REJECTED` / `CANCELLED`, or ruled out:
+    /// `ruled_out_lnds`, filled by the ruling itself), or absent, can never drain out of that
+    /// state and is escalated to `RequiresManualReconciliation`. A document in manual
+    /// reconciliation nobody ruled out is live.
     ///
     /// "Of this shift" is read off the lnds: the current shift began at the latest SHIFT_OPEN
     /// (a pending-drain shift admits no further open), so its closing documents are the
@@ -2205,12 +2207,13 @@ impl RefModel {
             _ => return,
         };
         let live = anchors.iter().any(|lnd| {
-            self.docs.get(lnd).is_some_and(|state| {
-                !matches!(
-                    state,
-                    DocState::Aborted | DocState::Rejected | DocState::Cancelled
-                )
-            })
+            !self.ruled_out_lnds.contains(lnd)
+                && self.docs.get(lnd).is_some_and(|state| {
+                    !matches!(
+                        state,
+                        DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                    )
+                })
         });
         if !live {
             self.shift_state = ShiftState::RequiresManualReconciliation;

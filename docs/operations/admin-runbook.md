@@ -361,6 +361,14 @@ Rule so only when the tax service really does not have the document. An online d
 `not-accepted` by a version before this one carries no mark: it goes on being shown and counted as
 waiting for a person («не прийнято — потрібна людина»), and nothing marks it afterwards.
 
+**A Z ruled `not-accepted` online by an earlier version, its shift still open after the update.** Such a
+Z has no mark, so the check "is every closing document of the shift dead" still takes it for a live
+one. If that same shift is then closed offline and its offline Z is cancelled by a
+`not-accepted-offline` ruling, the shift is not sent to manual reconciliation: the drain finishes and
+the shift is shown `CLOSED` though the tax service has no Z of it. Before such a shift is closed
+offline, or if it is found `CLOSED` this way, escalate; do not correct the row by hand. A Z ruled by
+this version or a later one is not exposed.
+
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
 latest document first. Already ours — the document is recorded as accepted with the tax service's
 number, nothing is sent. The one before ours (for the register's first document: no document at
