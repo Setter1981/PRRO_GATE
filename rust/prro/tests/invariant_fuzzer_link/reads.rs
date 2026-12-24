@@ -30,9 +30,10 @@
 //!
 //! **The findings** ([`KNOWN_READ_FINDINGS`]) — each under the narrowest condition that holds where
 //! it was seen; whatever follows from one is admitted by a [`Taint`] naming the register's mode,
-//! the document, the shift or the request it left behind, and by nothing else. An entry marked
-//! `ordinary` is a RED: it is counted instead of ending the run at its first case, and the run
-//! fails at its end if one was seen (there is none now: READ-8 and READ-9 are fixed).
+//! the document or the shift it left behind, and by nothing else. An entry marked `ordinary` is a
+//! RED: it is counted instead of ending the run at its first case, and the run fails at its end if
+//! one was seen (there is none now: READ-8 and READ-9 are fixed). READ-1 and READ-11 (the request
+//! refused over its own confirmation, its document at `KVT2` for good) are fixed: PRRO_GATE-dhll.
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
