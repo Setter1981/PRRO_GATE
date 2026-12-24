@@ -640,7 +640,7 @@ async fn boot_reconciliation(app: &App, registry: &BindingsRegistry) -> Result<(
     let runtime = ReconciliationRuntime::with_resolver(resolver);
     let summary = app.reconcile_pending_with(runtime).await;
     if summary.is_ok() {
-        let _ = prro::services::reconciliation::inbox_reaper::sweep(app.db(), None).await;
+        let _ = prro::services::reconciliation::inbox_reaper::sweep_at_start(app.db()).await;
     }
     summary.map(|_| ()).map_err(|e| format!("{e:?}"))
 }

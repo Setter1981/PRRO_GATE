@@ -439,11 +439,11 @@ where
     }
 
     // RS-3 inbox-reaper — BOOT SWEEP (after reconcile, BEFORE bind/serve).  No
-    // live fiscalize can race it here, so it runs with NO age-gate (min_age =
-    // None): every stale NEW/PROCESSING row is converged to a terminal inbox
-    // status (terminalise-only, D-R1) so a replay answers honestly instead of a
+    // live fiscalize can race it here, so it runs with NO age-gate: every stale
+    // NEW/PROCESSING row is converged to a terminal inbox status
+    // (terminalise-only, D-R1) so a replay answers honestly instead of a
     // 202-forever.  Non-fatal: a sweep error is logged; the runtime tick retries.
-    match crate::services::reconciliation::inbox_reaper::sweep(app.db(), None).await {
+    match crate::services::reconciliation::inbox_reaper::sweep_at_start(app.db()).await {
         Ok(reaped) => tracing::info!(
             target: "prro::runtime::supervisor",
             ?reaped,
