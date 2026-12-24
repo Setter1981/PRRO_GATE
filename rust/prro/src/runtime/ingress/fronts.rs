@@ -567,3 +567,45 @@ fn spawn_server(bound: Bound, shared: Arc<Shared>, stop: watch::Receiver<bool>) 
         shared.changed.notify_waiters();
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FN: &str = "4000000001";
+
+    fn put(fronts: &ListenerFronts) {
+        let listener = bind_page_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fronts.put_page_listener(FN, addr, listener);
+        let port = fronts.page_port(FN).unwrap();
+        assert_eq!(port.addr, addr);
+        port.slot.send_replace(Some(Router::new()));
+    }
+
+    /// A replaced listener is kept while its server still holds its slot — so a stopping core
+    /// is let go of by it too — and forgotten once that server ended; which is no death.
+    #[tokio::test]
+    async fn a_replaced_listener_is_released_with_the_rest_and_forgotten_once_it_ended() {
+        let fronts = ListenerFronts::bind(&[], None, None).await.unwrap();
+        fronts.open();
+        // No server ran in between: this test's thread is the runtime's only one.
+        (0..3).for_each(|_| put(&fronts));
+        assert_eq!(lock(&fronts.pages).replaced.len(), 2);
+        assert_eq!(lock(&fronts.servers).len(), 3);
+        fronts.release();
+        {
+            let pages = lock(&fronts.pages);
+            for p in pages.serving.iter().chain(&pages.replaced) {
+                assert!(p.port.slot.borrow().is_none(), "{}", p.port.name);
+            }
+        }
+
+        while fronts.shared.lock().servers_live > 1 {
+            tokio::task::yield_now().await;
+        }
+        put(&fronts);
+        assert_eq!(lock(&fronts.pages).replaced.len(), 1);
+        assert!(!fronts.shared.lock().died);
+    }
+}

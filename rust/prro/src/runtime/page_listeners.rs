@@ -518,3 +518,101 @@ impl PageListeners {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FN: &str = "4000000001";
+    const OTHER: &str = "4000000002";
+
+    /// The settings page at 18090, the control channel at 18091; `more` — further tables.
+    fn config(enabled: bool, more: &str) -> AppConfig {
+        AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"main.db\"\n\
+             secure_db_path = \"secure.db\"\n\n[admin_ui]\nenabled = {enabled}\n\
+             listen = \"127.0.0.1:18090\"\n\n[control]\nenabled = {enabled}\n\
+             listen = \"127.0.0.1:18091\"\n{more}"
+        ))
+        .unwrap()
+    }
+
+    fn listener(kind: &str, port: u16) -> String {
+        format!(
+            "\n[[listeners]]\ntype = \"{kind}\"\nport = {port}\ndriver_id = \"drv\"\n\
+             fn = \"{OTHER}\"\nlisten_addr = \"127.0.0.1\"\n"
+        )
+    }
+
+    fn row(fiscal_number: &str, kind: &str, port: u16) -> RegisterListener {
+        RegisterListener {
+            fiscal_number: fiscal_number.into(),
+            kind: kind.into(),
+            listen_addr: "127.0.0.1".into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn a_port_somebody_has_clashes_and_the_registers_own_does_not() {
+        let cfg = config(true, &listener("maria304_tcp", 18082));
+        let rows = [
+            row(OTHER, KIND_REST_HTTP, 18081),
+            row(FN, KIND_REST_HTTP, 18083),
+        ];
+        let of_other = |port| Clash::PortOfRegister {
+            port,
+            fiscal_number: OTHER.into(),
+        };
+        for (port, expected) in [
+            (18081, Some(of_other(18081))),
+            (18082, Some(of_other(18082))),
+            (18083, None),
+            (18090, Some(Clash::PortOfGateway(18090))),
+            (18091, Some(Clash::PortOfGateway(18091))),
+            (18092, None),
+        ] {
+            assert_eq!(clash(&cfg, &rows, FN, port), expected, "{port}");
+        }
+        for port in [18090, 18091] {
+            assert_eq!(clash(&config(false, ""), &[], FN, port), None, "{port}");
+        }
+    }
+
+    #[test]
+    fn a_row_of_an_unknown_kind_is_skipped_and_the_rest_are_served() {
+        let rows = [
+            row(OTHER, "maria304_tcp", 18081),
+            row(FN, KIND_REST_HTTP, 18082),
+        ];
+        let set = effective(&config(true, ""), &rows);
+        let unknown = Clash::UnknownKind("maria304_tcp".into());
+        assert_eq!(set.skipped, vec![(rows[0].clone(), unknown)]);
+        assert!(set.rest_for(OTHER).is_none());
+        let served = set.rest_for(FN).expect("served");
+        assert!(served.page_made);
+        assert_eq!(served.address(), "127.0.0.1:18082");
+        assert_eq!(served.cfg.driver_id, "pos-4000000001");
+    }
+
+    /// The lowest port a person may name, and the first one tried when the highest port in use
+    /// leaves none after it.
+    #[tokio::test]
+    async fn the_ends_of_the_range() {
+        let cfg = config(true, "");
+        let below = reserve(&cfg, &[], FN, Some(1023));
+        assert!(matches!(below, Err(NoPort::OutOfRange(1023))), "{below:?}");
+        let lowest = reserve(&cfg, &[], FN, Some(1024));
+        assert!(
+            matches!(lowest, Ok(_) | Err(NoPort::Busy { .. })),
+            "{lowest:?}"
+        );
+
+        let last = [row(OTHER, KIND_REST_HTTP, 65535)];
+        match reserve(&cfg, &last, FN, None) {
+            Ok(reserved) => assert!((18080..18110).contains(&reserved.addr.port())),
+            Err(NoPort::NoneFree { first, .. }) => assert_eq!(first, 18080),
+            other => panic!("{other:?}"),
+        }
+    }
+}
