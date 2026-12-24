@@ -85,6 +85,8 @@ pub enum LastChkReply {
     Undecodable,
     /// The latest check's true number, and signed data that is not a signed envelope.
     Unopenable,
+    /// The check with this number (its signed data is not a signed envelope).
+    Named(&'static str),
 }
 
 /// The answers that tell nothing about what the tax service holds: `-3` and `-4` are the service
@@ -125,6 +127,7 @@ impl LastChkReply {
             Self::Coded(code) => last_chk_answer(code, "", Vec::new()),
             Self::Undecodable => last_chk_answer(0, "", Vec::new()),
             Self::Unopenable => last_chk_answer(1, latest_id, vec![0x5A; 96]),
+            Self::Named(id) => last_chk_answer(1, id, vec![0x5A; 96]),
         }
     }
 }
@@ -136,6 +139,8 @@ pub struct TaxService {
     last_sign: Mutex<Option<Vec<u8>>>,
     previous: Mutex<Option<Latest>>,
     lag_once: AtomicBool,
+    /// The `lastChk` with this number (0-based, every one counted) lags, once.
+    lag_at: Mutex<Option<usize>>,
     reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
     drop_send: Mutex<Option<usize>>,
@@ -189,6 +194,7 @@ impl TaxService {
             last_sign: Mutex::new(None),
             previous: Mutex::new(None),
             lag_once: AtomicBool::new(false),
+            lag_at: Mutex::new(None),
             reject_send: Mutex::new(None),
             lose_answer: Mutex::new(None),
             drop_send: Mutex::new(None),
@@ -283,6 +289,10 @@ impl TaxService {
     /// The next `lastChk` answers what it answered before the last acceptance (once).
     pub fn lag_once(&self) {
         self.lag_once.store(true, Ordering::SeqCst);
+    }
+    /// The same of the `lastChk` asked `ahead` questions from now (0 = the next one).
+    pub fn lag_in(&self, ahead: usize) {
+        *self.lag_at.lock().unwrap() = Some(self.last_chks() + ahead);
     }
     /// The link is cut `ahead` sends from now (or back, with `None`): while cut, every send goes
     /// to a real gRPC channel at `relay`, whose connection the relay closes before the TLS
@@ -531,7 +541,9 @@ impl DpsChannel for TaxService {
         if self.last_chk_none.load(Ordering::SeqCst) {
             return Err(DpsError::NotFound);
         }
-        let (id, sign) = match self.lag_once.swap(false, Ordering::SeqCst) {
+        let lags = self.lag_once.swap(false, Ordering::SeqCst)
+            || *self.lag_at.lock().unwrap() == Some(asked);
+        let (id, sign) = match lags {
             true => self
                 .previous
                 .lock()

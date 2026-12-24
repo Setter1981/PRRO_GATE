@@ -17,6 +17,8 @@ pub mod dispatch;
 pub mod error_routing;
 pub mod inline;
 pub(crate) mod inline_map;
+/// The attempts of the gateway's own requests (the automatic Z, the offline session's BEGIN).
+pub(crate) mod internal_attempts;
 pub mod key_validity;
 
 pub use auto_z::{run_auto_z_if_over_limit, AutoZOutcome};

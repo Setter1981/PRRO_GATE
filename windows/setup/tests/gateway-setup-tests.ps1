@@ -113,7 +113,7 @@ $ospusIni = @('[OSPUS]', 'Server=acsk.example.invalid', 'KeyPass=secret-one', 'p
 
 # The kit's scripts as build.sh ships them: a byte-order mark and CRLF.
 $bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'setup.ps1', 'mapping.ps1')) {
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'rig-mode.ps1', 'setup.ps1', 'mapping.ps1')) {
     $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
     $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
     [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)
@@ -124,6 +124,7 @@ foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig
 $stubText = @(
     '@echo off'
     '>>"%~dp0prro-calls.log" echo %*'
+    'if "%~1"=="version" echo prro 0.0.1+0a1b2c3d (x86_64-pc-windows-gnu)'
     'if not "%~2"=="add-operator" exit /b 0'
     'if not "%~3"=="--help" exit /b 0'
     'if defined FAKE_PRRO_NO_IMPORT exit /b 0'
@@ -151,7 +152,7 @@ $importStubText = @(
 [IO.File]::WriteAllText($importStub, $importStubText + "`r`n", [Text.Encoding]::ASCII)
 
 $savedEnv = @{}
-foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS')) {
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS', 'PRRO_RIG_TELEMETRY_URL', 'PRRO_RIG_UPDATES_URL')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
@@ -159,6 +160,8 @@ $env:PRRO_RIG_GATEWAY_EXE = $stub
 $env:PRRO_RIG_IMPORT_EXE = $importStub
 $env:PRRO_WEBCHECK_TEE_SPOOL = Join-Path $work 'spool'
 $env:PRRO_RIG_DPS_ENDPOINT = $null
+$env:PRRO_RIG_TELEMETRY_URL = $null
+$env:PRRO_RIG_UPDATES_URL = $null
 $env:FAKE_PRRO_NO_IMPORT = $null
 $env:FAKE_PRRO_IMPORT_FAIL = $null
 # The kit's default listener ports: a rehearsal gateway already running on this PC may hold them.
@@ -235,14 +238,16 @@ function Test-AdminUi([string]$toml, [int]$port) {
 $testKey = 'pek_kit_test_only_0001'
 $defaultTelemetryUrl = 'https://telemetry.omela.pp.ua'
 $defaultManifestUrl = 'https://updates.omela.pp.ua/gateway/windows-x64/manifest.json'
-function Test-SiteSections([string]$toml, [string]$telemetryUrl, [string]$key, [string]$manifestUrl) {
+# A new gateway (GatewayInstall) updates from the stable channel of the build it was given.
+$stableManifestUrl = 'https://updates.omela.pp.ua/channels/stable/x86_64-pc-windows-gnu/manifest.json'
+function Test-SiteSections([string]$toml, [string]$telemetryUrl, [string]$key, [string]$manifestUrl, [string]$enabled = 'false') {
     $telemetry = Get-TomlSection $toml 'telemetry'
     $updates = Get-TomlSection $toml 'updates'
     if ($telemetryUrl) { $ok = $telemetry -match ('(?m)^url = "' + [regex]::Escape($telemetryUrl) + '"$') }
     else { $ok = -not ($toml -match '(?m)^\[telemetry\]') }
     if ($key) { $ok = $ok -and $telemetry -match ('(?m)^enrollment_key = "' + [regex]::Escape($key) + '"$') }
     else { $ok = $ok -and $toml -notmatch 'enrollment_key' }
-    if ($manifestUrl) { $ok = $ok -and $updates -match '(?m)^enabled = false$' -and $updates -notmatch '(?m)^enabled = true' -and $updates -match ('(?m)^manifest_url = "' + [regex]::Escape($manifestUrl) + '"$') }
+    if ($manifestUrl) { $ok = $ok -and $updates -match "(?m)^enabled = $enabled$" -and [regex]::Matches($updates, '(?m)^enabled\b').Count -eq 1 -and $updates -match ('(?m)^manifest_url = "' + [regex]::Escape($manifestUrl) + '"$') }
     else { $ok = $ok -and -not ($toml -match '(?m)^\[updates\]') }
     return [bool]$ok
 }
@@ -297,7 +302,7 @@ try {
     . (Join-Path $kit 'rig-webcheck.ps1')
 
     Write-Host 'The kit scripts parse'
-    foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'setup.ps1', 'mapping.ps1')) {
+    foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'rig-mode.ps1', 'setup.ps1', 'mapping.ps1')) {
         $tokens = $null
         $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $kit $name), [ref]$tokens, [ref]$errors)
@@ -674,6 +679,103 @@ try {
     Check 'no service installed (the gateway was not called)' ($run.calls.Count -eq 0)
     if ($run.code -ne 0) { Show-Output $run }
     Remove-Answers
+
+    # ---- the gateway with no registers, as a service (what the installer calls) ----------------
+    Write-Host 'GatewayInstall: no registers, no questions; the settings page is what it waits for'
+    $noService = @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall'
+    Check '-DryRun: exit 0, names the page and the test server, writes nothing, asks only the version' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/' -and $run.out.Contains('cabinet.tax.gov.ua:9443') -and -not (Test-Path -LiteralPath $run.data) -and ($run.calls -join '|') -eq 'version') "exit=$($run.code) $($run.calls -join ' | ')"
+    if ($run.code -ne 0) { Show-Output $run }
+    $shown = $run.out -replace "`r`n", "`n"
+    Check '-DryRun shows the settings: reports to the collector without a key, updates ON from the stable channel of this build' (Test-SiteSections $shown $defaultTelemetryUrl '' $stableManifestUrl 'true')
+    $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = $noService.PRRO_RIG_SERVICE_NAME; PRRO_RIG_TELEMETRY_URL = 'https://127.0.0.1:9/t'; PRRO_RIG_UPDATES_URL = 'https://127.0.0.1:9/m.json' } 'GatewayInstall'
+    Check 'the test addresses replace both (what the smoke uses)' (Test-SiteSections ($run.out -replace "`r`n", "`n") 'https://127.0.0.1:9/t' '' 'https://127.0.0.1:9/m.json' 'true')
+    $run = Invoke-Setup '-DryRun -Reports 3' @() $noService 'GatewayInstall'
+    # Not the exit code: the parameter is refused before the script runs, and -Command goes on to `exit`.
+    Check 'a level of reports that does not exist: the action does not run' ($run.calls.Count -eq 0 -and -not $run.out.Contains('[telemetry]'))
+
+    # ---- the production kit: by its TEXT only. No gateway set up for production is ever started by a
+    # test: prro.exe is the stand-in here, and the action itself refuses to run under a test.
+    Write-Host 'The production kit (kit-mode.txt): what it would write, and what it refuses'
+    $marker = Join-Path $kit 'kit-mode.txt'
+    $testToml = ($shown.Substring($shown.IndexOf('app_name = '))).Trim()
+    # "Tut vstanovleno testovyi shliuz. Boiovyi stavytsia okremo, na chystu bazu." / "Tut vstanovleno boiovyi shliuz."
+    $testIsHere = Cyr '0422 0443 0442 0020 0432 0441 0442 0430 043d 043e 0432 043b 0435 043d 043e 0020 0442 0435 0441 0442 043e 0432 0438 0439 0020 0448 043b 044e 0437 002e 0020 0411 043e 0439 043e 0432 0438 0439 0020 0441 0442 0430 0432 0438 0442 044c 0441 044f 0020 043e 043a 0440 0435 043c 043e 002c 0020 043d 0430 0020 0447 0438 0441 0442 0443 0020 0431 0430 0437 0443 002e'
+    $productionIsHere = Cyr '0422 0443 0442 0020 0432 0441 0442 0430 043d 043e 0432 043b 0435 043d 043e 0020 0431 043e 0439 043e 0432 0438 0439 0020 0448 043b 044e 0437 002e'
+    $hereToml = { param($folder, $address)
+        New-Item -ItemType Directory -Force -Path (Join-Path $folder 'gateway') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $folder 'gateway\prro.toml'), "[supervisor.dps]`nendpoint = `"$address`"`n")
+    }
+    try {
+        [IO.File]::WriteAllText($marker, "production`r`n")
+        $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = $noService.PRRO_RIG_SERVICE_NAME; PRRO_RIG_DPS_ENDPOINT = 'http://127.0.0.1:9' } 'GatewayInstall'
+        $would = $run.out -replace "`r`n", "`n"
+        Check 'settings: the production address, whatever PRRO_RIG_DPS_ENDPOINT says; nothing written' ($run.code -eq 0 -and (Get-TomlSection $would 'supervisor.dps') -match '(?m)^endpoint = "https://prro\.tax\.gov\.ua:443"$' -and -not $would.Contains('cabinet.tax.gov.ua') -and -not (Test-Path -LiteralPath $run.data)) "exit=$($run.code)"
+        if ($run.code -ne 0) { Show-Output $run }
+        $productionToml = if ($would.Contains('app_name = ')) { ($would.Substring($would.IndexOf('app_name = '))).Trim() } else { '' }
+        $port = '(?m)^listen = "127\.0\.0\.1:84\d\d"$'
+        Check 'and nothing else differs from the test settings' (($productionToml.Replace('https://prro.tax.gov.ua:443', 'https://cabinet.tax.gov.ua:9443') -replace $port, 'listen') -ceq ($testToml -replace $port, 'listen'))
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall'
+        Check 'run for real under a test: refused by the test''s own variables, nothing written, no call' ($run.code -ne 0 -and $run.out.Contains('PRRO_RIG_DATA') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code) $($run.calls -join ' | ')"
+        foreach ($action in @('GatewaySetup', 'GatewayAddRegister', 'MirrorStart', 'AutostartOn')) {
+            $run = Invoke-Setup '' @() $noService $action
+            Check "$action (the parallel run): not in a production kit" ($run.code -ne 0 -and $run.out.Contains($action) -and $run.out.Contains('production') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+        }
+        $there = Join-Path $work 'a-test-gateway'
+        & $hereToml $there 'https://cabinet.tax.gov.ua:9443'
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $there
+        Check 'over a test gateway: refused, in the words agreed' ($run.code -ne 0 -and $run.out.Contains($testIsHere) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+
+        [IO.File]::WriteAllText($marker, "test`r`n")
+        $there = Join-Path $work 'a-production-gateway'
+        & $hereToml $there 'https://prro.tax.gov.ua:443'
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $there
+        Check 'a test kit over a production gateway: refused' ($run.code -ne 0 -and $run.out.Contains($productionIsHere) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall'
+        Check 'a kit marked test is the kit without a marker' ($run.code -eq 0 -and $run.out.Contains('cabinet.tax.gov.ua:9443') -and -not $run.out.Contains('prro.tax.gov.ua'))
+        [IO.File]::WriteAllText($marker, 'something')
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall'
+        Check 'a marker that says neither: refused' ($run.code -ne 0 -and $run.out.Contains('kit-mode.txt') -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    }
+    finally { Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue }
+
+    $held = Start-Holding @(8443..8452)
+    try { $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' } finally { Stop-Holding $held }
+    Check '8443-8452 all held: refused naming the ports, nothing written' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    if (-not $isAdmin) {
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall'
+        Check 'without an administrator: refused naming gateway-install.cmd, nothing written' ($run.code -ne 0 -and $run.out.Contains('gateway-install.cmd') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+        Write-Host '  skip  the writes need an administrator (CI runs them)'
+    }
+    else {
+        # The stub "installs" no service, so the start fails: what is written before it is the check
+        # here; the whole action against the real prro.exe is scripts/windows/installer-smoke.ps1.
+        $run = Invoke-Setup '-Reports 1 -UpdatesByButton' @() $noService 'GatewayInstall'
+        $empty = $run.data
+        # "ne zastosovano": the person's choice did not get as far as the gateway - said, not lost silently.
+        Check 'the choice of reports and updates that was not applied is named' ($run.out.Contains((Cyr '043d 0435 0020 0437 0430 0441 0442 043e 0441 043e 0432 0430 043d 043e')))
+        $emptyToml = Join-Path $empty 'gateway\prro.toml'
+        $written = if (Test-Path -LiteralPath $emptyToml) { [IO.File]::ReadAllText($emptyToml) } else { '' }
+        Check 'the service that is not there is a failure (exit 1), after migrate and service install' ($run.code -eq 1 -and $run.calls.Count -eq 3 -and $run.calls[0] -eq 'version' -and $run.calls[1] -match '^migrate --config prro\.toml' -and $run.calls[2] -match '^service install --config ') "exit=$($run.code) $($run.calls -join ' | ')"
+        Check 'prro.toml: no listener, the test server, the page on, offline codes, updates from stable, the limits stay' (($written -ne '') -and $written -notmatch '\[\[listeners\]\]' -and (Get-TomlSection $written 'supervisor.dps') -match '(?m)^endpoint = "https://cabinet\.tax\.gov\.ua:9443"$' -and (Get-TomlSection $written 'admin_ui') -match '(?m)^enabled = true$' -and (Test-AutoCodes $written) -and (Test-CommandUrl $written) -and (Test-SiteSections $written $defaultTelemetryUrl '' $stableManifestUrl 'true') -and $written.Contains('emergency_regime = false'))
+        $mapping = Get-RigMapping ([IO.File]::ReadAllText((Join-Path $empty 'rehearsal.settings.json')) | ConvertFrom-Json)
+        $record = Join-Path $empty 'gateway\installed-mode.txt'
+        Check 'the mode of the first installation is recorded: test' ((Test-Path -LiteralPath $record) -and [IO.File]::ReadAllText($record).Trim() -ceq 'test')
+        Check 'the mapping file is there and empty' (@($mapping.registers).Count -eq 0 -and @($mapping.cashiers).Count -eq 0 -and @($mapping.pay_forms).Count -eq 0)
+        $status = Invoke-Setup '' @() $noService 'Status' $empty
+        Check 'the status of a gateway with no registers runs' ($status.code -eq 0) "exit=$($status.code)"
+        if ($status.code -ne 0) { Show-Output $status }
+
+        # Over settings that are there already (an update, a service taken off): not a byte changed.
+        $own = $written.Replace("`n[supervisor]`n", "`n# the person's own line`n[supervisor]`n").Replace("`n", "`r`n")
+        [IO.File]::WriteAllText($emptyToml, $own)
+        $run = Invoke-Setup '-Reports 2 -UpdatesByButton' @() $noService 'GatewayInstall' $empty
+        Check 'settings already there: left as they are, no migrate, no level or switch set, the service installed' ([IO.File]::ReadAllText($emptyToml) -eq $own -and $run.calls.Count -eq 1 -and $run.calls[0] -match '^service install ') "exit=$($run.code) $($run.calls -join ' | ')"
+        $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $empty
+        Check 'the page''s address is read from settings saved with CRLF' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/') "exit=$($run.code)"
+        if ($run.code -ne 0) { Show-Output $run }
+    }
 
     # ---- the emergency regime: lift the 36 h / 168 h offline limits (owner's ruling 2026-12-16)
     Write-Host 'Emergency regime: one answers-file key or one question, in the summary and in prro.toml'

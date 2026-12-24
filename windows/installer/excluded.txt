@@ -1,0 +1,27 @@
+# Files of a kit folder the installer leaves out: <file or pattern>  # <why>.
+# Everything of the folder that is not named here IS packaged (build.sh prints and compares both lists).
+
+# the mirror: the parallel run's replay of what 1C told WebCheck
+# (prro-webcheck-mirror.exe itself IS packaged: the same program is the service that answers 1C)
+mirror-start.cmd             # starts the mirror
+autostart-on.cmd             # starts the mirror at sign-in
+autostart-off.cmd            # undoes it
+journal.cmd                  # counts of the mirror's comparison journal
+
+# Maria-304
+maria304-mirror.exe          # replay for Maria-304
+maria304-tap.exe             # recorder of a Maria-304
+maria-tap*                   # its scripts
+
+# reconcile, summary, trials
+reconcile.cmd                # WebCheck's Z beside the gateway's
+summary.cmd                  # counts of the recorded calls
+*-trial.cmd                  # trials, run from an unpacked kit
+*-trial.ps1
+
+# the kit's own installation: replaced by this installer (both refuse a folder without the files above)
+setup.cmd                    # puts the recorder between 1C and WebCheck
+setup-files-only.cmd         # copies the kit
+
+# never into an installer: the developer's answers name registers and tax numbers
+gateway-answers.json

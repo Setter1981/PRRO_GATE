@@ -323,7 +323,11 @@ async fn converge_one_doc(
         .await?
         {
             ConfirmDrainOutcome::Advanced => summary.acked_from_kvt1 += 1,
-            ConfirmDrainOutcome::HoldFnDrain { .. } => summary.held_kvt1 += 1,
+            // An answer that is behind (the tax service named one of our own OLDER taken documents)
+            // is a hold too: the document stays `KVT1`, recorded, and is asked about again on the
+            // next pass, as the SENT probe does.
+            ConfirmDrainOutcome::HoldFnDrain { .. }
+            | ConfirmDrainOutcome::AnswerBehindHeld { .. } => summary.held_kvt1 += 1,
             ConfirmDrainOutcome::SupersededHeld => {
                 // The newer check may prove this document held (a newer element of our own
                 // chain): then it completes with the KVT1 evidence it already has, instead of
