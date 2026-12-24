@@ -218,8 +218,32 @@ the probe's arm — one Warning `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` per document
 journal classes it and `TIP_GUARD_DEFERRED_ANSWER_BEHIND` as the tax service's; a new problem of the
 first kind wakes the reporter, and the watchdog's `DOC_STUCK` skips only a `SENT` document that
 already has that row. It is a sign only: no transition, no limit (operator's decision 2026-12-23).
-Open: the drain's confirm does not know this answer (`KVT2_CONFIRM_STRUCTURAL_DRIFT`, bd
-`PRRO_GATE-acif`), and a person has no ruling on a document that waits for good (bd `PRRO_GATE-r2vs`).
+The drain's confirm knows this answer too (bd `PRRO_GATE-acif`): where the classifier found a
+mismatch, `kvt2_confirm::ask_lastchk_about` reads the ledger by the same rule →
+`Kvt2ConfirmOutcome::AnswerBehind` → `ConfirmDrainOutcome::AnswerBehindHeld`: the document waits
+where it is, the same rows are written (`boot_phase::append_answer_behind_rows_tx`),
+`consecutive_holds` is NOT incremented (a late answer never walks a document to the prolonged-hold
+row or the stop), this tick's drain stops and the next one asks again. The online sale's own
+confirmation right after its send refuses nothing (bd `PRRO_GATE-dhll`): the `Sending → Sent` CAS
+has issued the document, the question only tries to fetch the receipt early, so an answer that does
+not name the document — behind, empty (`INLINE_CONFIRM_EMPTY_ANSWER`, Warning) or another number
+(`INLINE_CONFIRM_DRIFT`, Error) — is recorded and nothing more: the document stays `SENT`, its
+request open, and the online convergence settles it. Open: a person has no ruling on a document
+that waits for good (bd `PRRO_GATE-r2vs`).
+
+**The gateway's own requests** — the automatic Z of a shift (`auto_z`) and the BEGIN of an offline
+session (`inline`) — have no cash program to send them again under a new key, so each is made in
+attempts (`services/write_path/internal_attempts.rs`, bd `PRRO_GATE-3sjt` items 3–4): the purpose's
+first key, then `<key>#2`, `<key>#3`, … The ordinal is read from the ledger (the lowest with neither
+a request row nor a document), never from memory, so a crash in the middle of an attempt meets the
+same attempt again. A new attempt is made only when the previous one can no longer produce a
+document: it has none (refused, or left open by a process that died — closed in the next attempt's
+transaction, `INTERNAL_REQUEST_LEFT_OPEN_CLOSED`), or its document is never owed (`ABORTED`,
+`CANCELLED`, `REJECTED` without the tax service's number, manual reconciliation with
+`chain_superseded_at`). Otherwise the previous attempt STANDS — issued, on its way, held or not
+decided yet — and no second document may exist. The gateway makes at most five attempts of one
+purpose by itself (`MAX_ATTEMPTS`), then `AUTO_Z_ATTEMPTS_EXHAUSTED` /
+`OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED`.
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is
