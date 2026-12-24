@@ -551,6 +551,9 @@ async fn a_live_request_is_an_intent_and_nothing_more() {
                 "built_on": built_on,
                 "accepted_lnd": accepted,
                 "asked_by": by.recorded(),
+                "wanted": 10,
+                "asked": 10,
+                "dead_codes": 0,
             })
         );
         assert!(!outstanding(pool).await);

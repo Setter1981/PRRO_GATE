@@ -1009,6 +1009,14 @@ minimum — it asks again when its free codes fall to it — so size the MINIMUM
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
   the code. A minimum above what one request brings needs several requests while online.
 
+A code printed on a receipt that will never be delivered (ruled «not accepted», or cancelled behind
+such a one) is never used again, but the tax service keeps returning it in every answer, inside the
+number asked for. So every request, manual or automatic, asks for the usable codes wanted plus these
+dead ones, at most 2000 (`wanted`, `dead_codes` and `asked` in the request's journal rows). When even
+2000 would leave the register at or below its minimum, the service asks for nothing by itself and
+writes one warning, `OFFLINE_CODES_POOL_CANNOT_BE_FILLED`, until the numbers change — lower the
+minimum.
+
 **A code request whose answer was lost** (manual or automatic). A code request is a link of the
 tax service's chain: if it processed the request and the answer was lost, its tip is the request
 while the register's chain is not, and the next document would earn `-12`. Nobody has to act:

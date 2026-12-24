@@ -39,6 +39,7 @@ use crate::app::App;
 use crate::db::models::enums::{NodeMode, Severity, ShiftState};
 use crate::db::repositories::{
     audit_log, delivery_reservation, fiscal_documents, fiscal_number_config, node_state,
+    offline_sessions,
 };
 use crate::services::offline_sync::auto_entry::DpsReachability;
 use crate::services::offline_sync::offline_code_replenish::{
@@ -66,6 +67,10 @@ pub const EVENT_AMBIGUOUS: &str = "AUTO_REPLENISH_AMBIGUOUS";
 pub const EVENT_FORK_SUSPECTED: &str = "AUTO_REPLENISH_FORK_SUSPECTED";
 /// A later accepted document lifted a stop.
 pub const EVENT_RESUMED: &str = "AUTO_REPLENISH_RESUMED";
+/// The largest request there is would leave the pool at or below the threshold
+/// ([`Why::DeadCodesFillTheRequest`]): not asked. Not a stop — the numbers are looked at again
+/// every pass, and the row is written again only when they have changed.
+pub const EVENT_POOL_CANNOT_BE_FILLED: &str = "OFFLINE_CODES_POOL_CANNOT_BE_FILLED";
 
 /// The tax service's "your previous hash is not my tip".
 const ERROR_BAD_HASH_PREV: i32 = -12;
@@ -105,6 +110,9 @@ pub struct Facts {
     pub fence_active: bool,
     /// Codes a sale could take right now.
     pub free_codes: i64,
+    /// Codes spent on documents the tax service will never be given: it returns them in every
+    /// answer, inside the size asked for (`offline_sessions::codes_spent_never_delivered`).
+    pub dead_codes: i64,
     /// The register's own threshold; `0` — use the general one.
     pub register_min: i64,
     /// The register's own batch; `0` — use the general one.
@@ -126,6 +134,10 @@ pub enum Why {
     EnoughCodes,
     /// A batch no larger than the threshold would be asked for again on every pass.
     BatchNotAboveThreshold,
+    /// So many codes are spent on documents the tax service will never be given that even a
+    /// request of [`BATCH_CAP`] leaves the pool at or below the threshold: it would be asked for
+    /// again on every pass ([`EVENT_POOL_CANNOT_BE_FILLED`]).
+    DeadCodesFillTheRequest,
     /// An earlier request's lost answer is not settled yet and could not be settled now
     /// (`offline_code_replenish::outstanding_ambiguity`); the register rests for the back-off.
     PendingClear,
@@ -147,7 +159,8 @@ pub fn threshold(settings: &Settings, register_min: i64) -> i64 {
     }
 }
 
-/// Ask for codes now?
+/// Ask for codes now? `size` is the stock of usable codes wanted; the replenish service adds the
+/// dead ones to it.
 pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
     if !settings.enabled {
         return Decision::No(Why::Disabled);
@@ -186,6 +199,9 @@ pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
     .min(BATCH_CAP);
     if batch <= threshold {
         return Decision::No(Why::BatchNotAboveThreshold);
+    }
+    if BATCH_CAP - facts.dead_codes <= threshold {
+        return Decision::No(Why::DeadCodesFillTheRequest);
     }
     Decision::Request { size: batch as u32 }
 }
@@ -337,12 +353,12 @@ async fn free_codes(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<i64>
     .await
 }
 
-/// The latest row of the automation for a register: its event and the accepted-document
-/// number recorded in it.
+/// The latest row of the automation for a register: its event and its payload (`null` when it has
+/// none that can be read).
 async fn latest_row(
     pool: &SqlitePool,
     fiscal_number: &str,
-) -> sqlx::Result<Option<(String, Option<i64>)>> {
+) -> sqlx::Result<Option<(String, serde_json::Value)>> {
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT -
     // unique and strictly increasing in insertion order, so "the latest row" has exactly
     // one winner and it is the row written last.
@@ -356,11 +372,16 @@ async fn latest_row(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(event, payload)| {
-        let accepted = payload
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|value| value.get("accepted_lnd").and_then(|v| v.as_i64()));
-        (event, accepted)
+        let payload = payload
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        (event, payload)
     }))
+}
+
+/// The accepted-document number recorded in a row of the automation.
+fn recorded_lnd(payload: &serde_json::Value) -> Option<i64> {
+    payload.get("accepted_lnd").and_then(|v| v.as_i64())
 }
 
 /// The register's latest row stops the automation. A lost answer ([`EVENT_AMBIGUOUS`]) does not:
@@ -374,13 +395,13 @@ fn is_stop(event: &str) -> bool {
 /// Stopped while the latest row is a stop AND no document newer than the one recorded in
 /// it has been accepted since.
 pub async fn is_stopped(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
-    let Some((event, recorded)) = latest_row(pool, fiscal_number).await? else {
+    let Some((event, payload)) = latest_row(pool, fiscal_number).await? else {
         return Ok(false);
     };
     if !is_stop(&event) {
         return Ok(false);
     }
-    Ok(accepted_lnd(pool, fiscal_number).await? <= recorded)
+    Ok(accepted_lnd(pool, fiscal_number).await? <= recorded_lnd(&payload))
 }
 
 async fn note(
@@ -427,10 +448,11 @@ pub async fn tick_for_register(
     let Ok(Some(node)) = node_state::get(pool, fiscal_number).await else {
         return Outcome::NotReady;
     };
-    let (Ok(undrained), Ok(fence_active), Ok(free), Ok(accepted), Ok(latest)) = (
+    let (Ok(undrained), Ok(fence_active), Ok(free), Ok(dead_codes), Ok(accepted), Ok(latest)) = (
         fiscal_documents::count_undrained_diverging_offline_docs(pool, fiscal_number).await,
         delivery_reservation::fn_fence_active_pool(pool, fiscal_number).await,
         free_codes(pool, fiscal_number).await,
+        offline_sessions::codes_spent_never_delivered(pool, fiscal_number).await,
         accepted_lnd(pool, fiscal_number).await,
         latest_row(pool, fiscal_number).await,
     ) else {
@@ -439,9 +461,9 @@ pub async fn tick_for_register(
 
     // A stop, and whether a later accepted document has lifted it.
     let mut stopped = false;
-    if let Some((event, recorded)) = latest {
-        if is_stop(&event) {
-            if accepted > recorded {
+    if let Some((event, payload)) = &latest {
+        if is_stop(event) {
+            if accepted > recorded_lnd(payload) {
                 let lifted = note(
                     pool,
                     fiscal_number,
@@ -465,6 +487,7 @@ pub async fn tick_for_register(
         undrained,
         fence_active,
         free_codes: free,
+        dead_codes,
         register_min: register.min_offline_codes,
         register_max: register.max_offline_codes,
         stopped,
@@ -508,7 +531,32 @@ pub async fn tick_for_register(
 
     let size = match decide(settings, &facts) {
         Decision::Request { size } => size,
-        Decision::No(why) => return Outcome::NotAsked(why),
+        Decision::No(why) => {
+            if why == Why::DeadCodesFillTheRequest {
+                // One row while the numbers stand: nothing of the automation is written between two
+                // passes that both end here, so an unchanged state has this very row as the latest.
+                // Never over a stop: a stopped register is answered `Stopped`.
+                let numbers = serde_json::json!({
+                    "dead_codes": dead_codes,
+                    "cap": BATCH_CAP,
+                    "threshold": threshold(settings, register.min_offline_codes),
+                });
+                let on_record = latest.is_some_and(|(event, payload)| {
+                    event == EVENT_POOL_CANNOT_BE_FILLED && payload == numbers
+                });
+                if !on_record {
+                    let _ = note(
+                        pool,
+                        fiscal_number,
+                        EVENT_POOL_CANNOT_BE_FILLED,
+                        Severity::Warning,
+                        numbers,
+                    )
+                    .await;
+                }
+            }
+            return Outcome::NotAsked(why);
+        }
     };
 
     // A service that is plainly not there is not asked: a refused connection must not

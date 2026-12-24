@@ -8,7 +8,9 @@
 //!    SELLs (a seed race = chain fork).
 //! 2. Read `node_state.last_known_unsigned_xml_sha256` → `mac_hex` (empty
 //!    string if None / genesis).
-//! 3. Build the T=112 request XML via `t112::build_t112_request`.
+//! 3. Build the T=112 request XML via `t112::build_t112_request` — for the usable codes wanted
+//!    PLUS those spent on documents the tax service will never be given (its answer tops up the
+//!    whole unused stock, they included), at most [`BATCH_CAP`]. The one place of that sum.
 //! 4. **Sign** the XML bytes (ATTACHED CAdES-BES) via `SigningContext` — the
 //!    same provider seam the write-path's `stage_sign` uses; injected in the
 //!    service constructor, NOT constructed inline.
@@ -91,6 +93,7 @@ use crate::db::repositories::{
 };
 use crate::db::tx::with_immediate;
 use crate::runtime::fn_gate::UnsettledCodesMarks;
+use crate::services::offline_sync::auto_replenish::BATCH_CAP;
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
@@ -104,8 +107,11 @@ use crate::transports::dps::t112::T112Error;
 /// BEFORE the wire call — what `SENDING` is for a document. Its payload is everything needed to
 /// recognise the request later: `request_sha256`, `built_on` (`null` = genesis), `accepted_lnd`
 /// (the same three an [`EVENT_CODES_REQUEST_AMBIGUOUS`] row records) and `asked_by` (`automatic` /
-/// `manual`). Every outcome row names the same `request_sha256`; an intent without one is a request
-/// whose process died, and [`a_dead_request_is_a_lost_answer`] is the only reader of it.
+/// `manual`). Beside them, for a person, here and in the request's own outcome row: `wanted` (the
+/// usable codes the caller asked for), `dead_codes`
+/// (`offline_sessions::codes_spent_never_delivered`) and `asked` (the size sent). Every outcome row
+/// names the same `request_sha256`; an intent without one is a request whose process died, and
+/// [`a_dead_request_is_a_lost_answer`] is the only reader of it.
 pub const EVENT_CODES_REQUEST_INTENT: &str = "OFFLINE_CODES_REQUEST_INTENT";
 /// Audit event written when the tax service accepted a code request and the codes were stored.
 /// Written on the `node_state` entity of the register, in the SAME transaction that stores the
@@ -1140,7 +1146,9 @@ impl OfflineCodeReplenishService {
     /// * `fiscal_number` — FN string (e.g. `"4000162280"`)
     /// * `tn` — tax number string (e.g. `"13667753"`)
     /// * `di` — document index (1-based; usually 1 for the first batch)
-    /// * `size` — codes to request (0 → `T112Build` error; >2000 → clamped)
+    /// * `size` — the stock of USABLE codes wanted (0 → `T112Build` error). The request asks for
+    ///   that many plus the codes spent on documents the tax service will never be given
+    ///   (`offline_sessions::codes_spent_never_delivered`), at most [`BATCH_CAP`]
     pub async fn replenish(
         &self,
         fiscal_number: &str,
@@ -1292,12 +1300,25 @@ impl OfflineCodeReplenishService {
             .await
             .map_err(ReplenishError::Db)?;
 
+        // ── Step 2d: how many to ask for (bd PRRO_GATE-3ckw) ──────────────
+        // The tax service tops the register's whole unused stock up TO the size asked for, and the
+        // codes on documents it will never be given stay in that stock: they are asked for on top
+        // of the `size` usable ones wanted. Read under the lease of Step 1, outside any
+        // transaction. Zero stays zero: the builder refuses it.
+        let dead_codes = offline_sessions::codes_spent_never_delivered(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?;
+        let asked = match size {
+            0 => 0,
+            wanted => (i64::from(wanted) + dead_codes).min(BATCH_CAP) as u32,
+        };
+
         // ── Step 3: build T=112 request XML ──────────────────────────────
         let request = t112::build_t112_request(
             fiscal_number,
             tn,
             di,
-            size,
+            asked,
             t112::kyiv_comp_date_now(),
             &mac_hex,
         )
@@ -1342,6 +1363,9 @@ impl OfflineCodeReplenishService {
             "built_on": seed_now.as_ref().map(|s| hex_of(s)),
             "accepted_lnd": accepted_lnd,
             "asked_by": requested_by.asked_by(),
+            "wanted": size,
+            "asked": asked,
+            "dead_codes": dead_codes,
         })
         .to_string();
         let intent_fn = fiscal_number.to_string();
@@ -1378,6 +1402,9 @@ impl OfflineCodeReplenishService {
                         "dps_message": message,
                         "requested_by": requested_by.as_str(),
                         "request_sha256": hex_of(&request_sha256),
+                        "wanted": size,
+                        "asked": asked,
+                        "dead_codes": dead_codes,
                     }),
                 )
                 .await;
@@ -1500,6 +1527,9 @@ impl OfflineCodeReplenishService {
                         "request_sha256": hex_of(&ambiguity.request_sha256),
                         "built_on_seed": ambiguity.built_on.as_ref().map(|s| hex_of(s)),
                         "accepted_lnd": ambiguity.accepted_lnd,
+                        "wanted": size,
+                        "asked": asked,
+                        "dead_codes": dead_codes,
                     }),
                 )
                 .await;
@@ -1648,6 +1678,9 @@ impl OfflineCodeReplenishService {
                     "lnd_at_write": next_lnd,
                     "requested_by": requested_by.as_str(),
                     "request_sha256": hex_of(&new_seed),
+                    "wanted": size,
+                    "asked": asked,
+                    "dead_codes": dead_codes,
                 });
                 audit_log::append_tx(
                     tx,

@@ -42,7 +42,7 @@
 
 use crate::db::models::enums::OfflineSessionState;
 use crate::db::models::ids::{DocumentId, OfflineSessionId};
-use crate::db::repositories::fiscal_documents::TransitionOutcome;
+use crate::db::repositories::fiscal_documents::{TransitionOutcome, NEVER_OWED_SQL, RULED_OUT_SQL};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbDocumentId, DbOfflineSessionId, DbOfflineSessionState};
 use sqlx::SqlitePool;
@@ -783,4 +783,47 @@ pub async fn insert_dps_codes_tx(
     }
 
     Ok(InsertedSummary { inserted, deduped })
+}
+
+/// How many codes the tax service issued to the register are spent here on a document it will
+/// never be given (bd `PRRO_GATE-3ckw`).
+///
+/// The tax service answers a code request with the register's WHOLE stock of codes it has not seen
+/// used, topped up to the size asked for. A code on a dead document stays in that stock for ever,
+/// comes back in every answer, and brings nothing ([`insert_dps_codes_tx`] skips it: the row is
+/// here). It is never given back to the pool either — it is printed on a customer's paper — so a
+/// request has to be larger by this many (`OfflineCodeReplenishService::replenish_signed_by`).
+///
+/// "Dead" is the table at [`fiscal_documents::is_ruled_out`]: never owed, or ruled out. Counting a
+/// few too many only asks for a few codes more; missing some is the defect, a pool that shrinks for
+/// good. Which way the doubtful ones lean:
+///
+/// - `REJECTED` without a server number: counted — the tax service refused it, the code is unused
+///   there. WITH a server number: not counted — it took the document, and the code with it;
+/// - `REQUIRES_MANUAL_RECONCILIATION` nobody has ruled on: NOT counted — the tax service may hold
+///   it. The ruling itself makes it countable, so a miss lasts until then;
+/// - still to be delivered (`OFFLINE_LOCAL_ACK`, `SENDING` … `KVT2`, `ERROR_RETRYABLE`): NOT
+///   counted — delivered, it uses its code up;
+/// - `ACK`: not counted — used up. A consumed code that names no document: not counted — nothing
+///   says what became of it.
+///
+/// A register seeded with ordinals only (`dps_code` NULL) has none: the tax service never issued
+/// them.
+///
+/// [`fiscal_documents::is_ruled_out`]: crate::db::repositories::fiscal_documents::is_ruled_out
+pub async fn codes_spent_never_delivered(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM offline_codes \
+         WHERE fiscal_number = ? AND dps_code IS NOT NULL \
+           AND consumed_by_document_id IN ( \
+               SELECT document_id FROM fiscal_documents \
+               WHERE fiscal_number = ? AND ({NEVER_OWED_SQL} OR {RULED_OUT_SQL}))"
+    ))
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await
 }
