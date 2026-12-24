@@ -197,6 +197,10 @@ struct Inner {
     backoff_state: tokio::sync::Mutex<
         std::collections::HashMap<String, crate::services::offline_sync::backoff::BackoffState>,
     >,
+    /// bd `PRRO_GATE-65ft` — the registers this process's own interrupt sent `OFFLINE`
+    /// ([`App::interrupt_drain`]) and no scheduled drain has run for since. In memory beside
+    /// `backoff_state`: a restart clears both. Read by [`App::take_moved_since_interrupt`].
+    interrupted_offline: tokio::sync::Mutex<std::collections::HashSet<String>>,
     /// **RS-3 A4 (2026-06-08)** — the per-`fiscal_number` runtime
     /// serialization gate.  The live write-path worker (A2) and the
     /// stale-`PROCESSING` reaper (B1) hold this across the WHOLE per-FN
@@ -416,6 +420,7 @@ impl App {
                 singleton,
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                interrupted_offline: tokio::sync::Mutex::new(std::collections::HashSet::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 unsettled_codes: Default::default(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
@@ -1144,7 +1149,12 @@ impl App {
     /// 1. Pre-call: check backoff window for `fiscal_number` — if
     ///    `Instant::now() < state.next_eligible` → return
     ///    `ScheduledDrainOutcome::SkippedBackoff { next_eligible }`
-    ///    без invoking drain (saves DPS wire-call + log noise).
+    ///    без invoking drain (saves DPS wire-call + log noise).  One
+    ///    exception (bd `PRRO_GATE-65ft`): a register our own interrupt
+    ///    sent `OFFLINE` and somebody has moved to `GOING_ONLINE` since is
+    ///    drained ONCE inside the window — it must not rest where every
+    ///    sale is refused with nobody allowed to drain it
+    ///    ([`Self::take_moved_since_interrupt`]).
     /// 2. Post-call: inspect [`DrainSummary`] для Hold-class outcomes
     ///    (held_at_kvt1 + held_at_sent + er_redrive_queued > 0, or the
     ///    drain looked and may send nothing) — if
@@ -1198,12 +1208,26 @@ impl App {
 
         let now = Instant::now();
         // Pre-call backoff check: short-held lock during HashMap read.
-        {
+        let window_until = {
             let map = self.inner.backoff_state.lock().await;
-            if let Some(until) = backoff::check_eligibility(&map, fiscal_number, now) {
-                return Ok(ScheduledDrainOutcome::SkippedBackoff {
-                    next_eligible: until,
-                });
+            backoff::check_eligibility(&map, fiscal_number, now)
+        };
+        match window_until {
+            Some(until) => {
+                if !self.take_moved_since_interrupt(fiscal_number).await? {
+                    return Ok(ScheduledDrainOutcome::SkippedBackoff {
+                        next_eligible: until,
+                    });
+                }
+            }
+            // A run in its own time: the interrupt before it is over. Left in the set, it would let
+            // the NEXT window — a hold's of this very run — be passed over once.
+            None => {
+                self.inner
+                    .interrupted_offline
+                    .lock()
+                    .await
+                    .remove(fiscal_number);
             }
         }
 
@@ -1243,6 +1267,37 @@ impl App {
         }
 
         Ok(ScheduledDrainOutcome::Ran(summary))
+    }
+
+    /// bd `PRRO_GATE-65ft` — asked only of a scheduled drain its back-off window would skip: did
+    /// our own interrupt send `fiscal_number` `OFFLINE`, and has somebody moved it to
+    /// `GOING_ONLINE` since (a person's "go online", a hold's completion — whoever wrote the row;
+    /// the probe never does inside the window)? `true` uses the mark up: one drain per
+    /// interrupt. The mark is read BEFORE the mode: it is set after the interrupt's transaction, so
+    /// a `GOING_ONLINE` read here is a move made after the interrupt, never the mode before it.
+    /// One pool read, outside any transaction; none for a register without the mark.
+    async fn take_moved_since_interrupt(&self, fiscal_number: &str) -> Result<bool, BootError> {
+        if !self
+            .inner
+            .interrupted_offline
+            .lock()
+            .await
+            .contains(fiscal_number)
+        {
+            return Ok(false);
+        }
+        let node = crate::db::repositories::node_state::get(self.db(), fiscal_number)
+            .await
+            .map_err(BootError::Database)?;
+        if node.map(|n| n.mode) != Some(crate::db::models::enums::NodeMode::GoingOnline) {
+            return Ok(false);
+        }
+        Ok(self
+            .inner
+            .interrupted_offline
+            .lock()
+            .await
+            .remove(fiscal_number))
     }
 
     /// B1 v1 — run one online-convergence tick for `fiscal_number` UNDER the A4
@@ -1296,7 +1351,8 @@ impl App {
     /// under the App reconcile mutex the drain runs under, taken FIRST — the one order: no path
     /// takes the reconcile mutex while holding a register's lease (the mutex is taken only by the
     /// boot reconciliation, `bring_up_fn` (before the reload takes any lease), the drain entries
-    /// and here). No wire call.
+    /// and here). No wire call. An interrupt carried out marks the register for
+    /// [`Self::take_moved_since_interrupt`], whatever its cause, still under the lease.
     pub async fn interrupt_drain(
         &self,
         fiscal_number: &str,
@@ -1308,17 +1364,22 @@ impl App {
         >,
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
-        match cause {
+        let _recon = match cause {
             Cause::LastChkUnreachable | Cause::AnswerBehind | Cause::NothingMayBeSent => {
-                let _recon = self.inner.reconcile_mutex.lock().await;
-                let _gate = self.acquire_fn_gate(fiscal_number).await;
-                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
+                Some(self.inner.reconcile_mutex.lock().await)
             }
-            Cause::HeldLastChkUnreachable => {
-                let _gate = self.acquire_fn_gate(fiscal_number).await;
-                drain_interrupt::interrupt(self.db(), fiscal_number, cause).await
-            }
+            Cause::HeldLastChkUnreachable => None,
+        };
+        let _gate = self.acquire_fn_gate(fiscal_number).await;
+        let outcome = drain_interrupt::interrupt(self.db(), fiscal_number, cause).await?;
+        if outcome.is_ok() {
+            self.inner
+                .interrupted_offline
+                .lock()
+                .await
+                .insert(fiscal_number.to_string());
         }
+        Ok(outcome)
     }
 
     /// Integration tests: `elapsed` passes for `fiscal_number`'s drain back-off — its next

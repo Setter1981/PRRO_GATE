@@ -199,6 +199,16 @@ The supervisor's return-online probe drains the register it moved to `GOING_ONLI
 pass (`supervisor::drain_register`, shared with the drain tick), so an ordinary return has no
 minute of refused sales; a drain tick skipped by the mode gate leaves the back-off as it is.
 
+**A register moved inside the drain's back-off window** (bd `PRRO_GATE-65ft`, fuzzer PERSON-7): the
+App remembers in memory, beside the back-off (`App.inner.interrupted_offline`; a restart clears
+both), the registers its own interrupt sent `OFFLINE`. A scheduled drain tick the window would skip
+that finds such a register in `GOING_ONLINE` (a person's "go online", a hold's completion — whoever
+wrote the row) runs the drain ONCE and uses the mark up: a register must not rest where every sale
+is refused with nobody allowed to drain it. The link still down: the drain is interrupted again, the
+register sells offline, the window is one step longer. A scheduled drain run in its own time clears
+the mark, and a classic hold (never interrupted) never has it: both stay paced by the back-off. The
+probe still leaves a register alone while its drain is not due.
+
 Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
 the projection already holds.
 
