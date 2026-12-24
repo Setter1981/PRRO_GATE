@@ -13,7 +13,9 @@ use crate::health::{cmp_versions, install_health, register_health, register_used
 use crate::state::AppState;
 use crate::util::{client_local_day, parse_ts, truncate, ts};
 
-/// Bind a new installation (trust on first use). Nothing for a known one.
+/// Bind a new installation that came with a live key (trust on first use); its card, waiting or
+/// refused, goes. Nothing for a known one — and nothing for one without a key, which only
+/// [`crate::admission`] lets in.
 pub async fn ensure_installation(
     conn: &mut SqliteConnection,
     st: &AppState,
@@ -26,24 +28,58 @@ pub async fn ensure_installation(
         secret_sha256,
     } = identity
     {
-        let s = &st.cfg.silence;
-        sqlx::query(
-            "INSERT INTO installations (install_id, secret_sha256, enrollment_key_id, \
-             first_seen_at, last_seen_at, time_zone, quiet_from, quiet_to) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        let first_seen = crate::admission::drop_card(conn, install_id).await?;
+        insert_installation(
+            conn,
+            &st.cfg.silence,
+            NewInstallation {
+                install_id,
+                secret_sha256,
+                key_id: *key_id,
+                admitted_by: "key",
+                first_seen_at: &first_seen.unwrap_or_else(|| ts(now)),
+                last_seen_at: &ts(now),
+            },
         )
-        .bind(install_id)
-        .bind(secret_sha256)
-        .bind(key_id)
-        .bind(ts(now))
-        .bind(ts(now))
-        .bind(&s.default_time_zone)
-        .bind(&s.default_quiet_from)
-        .bind(&s.default_quiet_to)
-        .execute(&mut *conn)
         .await?;
         tracing::info!(install_id, key_id, "new installation enrolled");
     }
+    Ok(())
+}
+
+/// A row of `installations` to be.
+pub struct NewInstallation<'a> {
+    pub install_id: &'a str,
+    pub secret_sha256: &'a str,
+    pub key_id: i64,
+    /// `key`, `list` or `hand`.
+    pub admitted_by: &'a str,
+    pub first_seen_at: &'a str,
+    pub last_seen_at: &'a str,
+}
+
+/// The one place an installation is let in.
+pub async fn insert_installation(
+    conn: &mut SqliteConnection,
+    silence: &crate::config::SilenceCfg,
+    i: NewInstallation<'_>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO installations (install_id, secret_sha256, enrollment_key_id, admitted_by, \
+         first_seen_at, last_seen_at, time_zone, quiet_from, quiet_to) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(i.install_id)
+    .bind(i.secret_sha256)
+    .bind(i.key_id)
+    .bind(i.admitted_by)
+    .bind(i.first_seen_at)
+    .bind(i.last_seen_at)
+    .bind(&silence.default_time_zone)
+    .bind(&silence.default_quiet_from)
+    .bind(&silence.default_quiet_to)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -990,6 +1026,11 @@ pub async fn set_label(
     Ok(n.rows_affected() > 0)
 }
 
+/// The form of a business's tax number: `[0-9A-Za-z-]{1,32}`.
+pub fn tax_number_ok(t: &str) -> bool {
+    (1..=32).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Put a business (its tax number) into a chain (`None` / blank — out of any chain). A chain
 /// belongs to the business: deleting an installation leaves it. `false` — not a tax number
 /// (`[0-9A-Za-z-]{1,32}`), or nothing to clear.
@@ -1000,7 +1041,7 @@ pub async fn set_chain(
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     let t = tax_number.trim();
-    if t.is_empty() || t.len() > 32 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !tax_number_ok(t) {
         return Ok(false);
     }
     let name = name

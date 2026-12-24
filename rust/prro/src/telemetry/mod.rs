@@ -20,8 +20,11 @@
 //! queue ([`queue`]) and sends the queue oldest first with backoff, hard timeouts, a cap on
 //! the answer, no redirects ([`send`]); a pulse every `pulse_seconds`, never queued. Nothing
 //! runs without consent AND `[telemetry] url` (there is no default address); turning consent
-//! off purges the queue. Nothing on the fiscal path reads or waits on any of this.
+//! off purges the queue. An installation without an enrollment key may have to wait for the
+//! collector's admission, or be refused ([`admission`]). Nothing on the fiscal path reads or
+//! waits on any of this.
 
+pub mod admission;
 pub mod build;
 pub mod build_id;
 pub mod companions;

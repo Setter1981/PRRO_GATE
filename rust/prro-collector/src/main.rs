@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, Subcommand};
 use prro_collector::config::Config;
 use prro_collector::state::{self, DiskProbe, SystemClock};
-use prro_collector::{auth, export, logfile, router, spawn_loops, store, web};
+use prro_collector::{admission, auth, export, logfile, router, spawn_loops, store, web};
 
 #[derive(Parser)]
 #[command(
@@ -103,11 +103,175 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// New installations that wait without an enrollment key: list, admit, refuse.
+    Installation {
+        #[command(subcommand)]
+        cmd: InstallationCmd,
+    },
+    /// The clients whose new installations are admitted without a person.
+    Client {
+        #[command(subcommand)]
+        cmd: ClientCmd,
+    },
     /// Read a password from standard input and print the `ui.password_hash` line for it.
     HashPassword {
         #[arg(long, default_value_t = 310_000)]
         iterations: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum InstallationCmd {
+    /// The installations that wait, and the refused ones.
+    List {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Admit a waiting installation by hand.
+    Admit {
+        #[arg(long)]
+        config: PathBuf,
+        /// The install id, or its beginning (at least 4 characters).
+        install_id: String,
+    },
+    /// Refuse a waiting installation for good: only an enrollment key lets it in afterwards.
+    Refuse {
+        #[arg(long)]
+        config: PathBuf,
+        /// The install id, or its beginning (at least 4 characters).
+        install_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientCmd {
+    /// Put a client on the list, or set the entry anew (the count starts again).
+    Add {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tax_number: String,
+        #[arg(long)]
+        label: String,
+        /// How many more installations to admit.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// The last day it admits (YYYY-MM-DD); without it there is none.
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// The list, with what is left of each count.
+    List {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Take a client off the list (the installations admitted by it stay).
+    Remove {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tax_number: String,
+    },
+}
+
+/// The admission functions' own reason as the command's error.
+fn or_say<T>(r: Result<T, admission::NotDone>) -> anyhow::Result<T> {
+    r.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn print_cards(title: &str, cards: &[admission::Card]) {
+    println!("{title}: {}", cards.len());
+    for c in cards {
+        let regs: Vec<&str> = c
+            .registers
+            .iter()
+            .map(|r| r.fiscal_number.as_str())
+            .collect();
+        let businesses: Vec<String> = c
+            .businesses
+            .iter()
+            .map(|b| format!("{} {}", b.tax_number, b.name))
+            .collect();
+        println!(
+            "{}  {} {}  registers [{}]  businesses [{}]  first {}  last {}  asked {}  from {}",
+            c.install_id,
+            c.version.as_deref().unwrap_or("?"),
+            c.platform.as_deref().unwrap_or("?"),
+            regs.join(", "),
+            businesses.join("; "),
+            c.first_seen_at,
+            c.last_seen_at,
+            c.times_asked,
+            c.address.as_deref().unwrap_or("?"),
+        );
+    }
+}
+
+async fn installation_cmd(cmd: InstallationCmd) -> anyhow::Result<()> {
+    match cmd {
+        InstallationCmd::List { config } => {
+            let (_, pool) = open(&config).await?;
+            print_cards("waiting", &admission::cards(&pool, "waiting").await?);
+            print_cards("refused", &admission::cards(&pool, "refused").await?);
+        }
+        InstallationCmd::Admit { config, install_id } => {
+            let (cfg, pool) = open(&config).await?;
+            let id = or_say(admission::admit(&pool, &cfg.silence, &install_id).await?)?;
+            println!("admitted {id}\n(its gateway learns it with its next report)");
+        }
+        InstallationCmd::Refuse { config, install_id } => {
+            let (_, pool) = open(&config).await?;
+            let id = or_say(admission::refuse(&pool, &install_id, chrono::Utc::now()).await?)?;
+            println!("refused {id}");
+        }
+    }
+    Ok(())
+}
+
+async fn client_cmd(cmd: ClientCmd) -> anyhow::Result<()> {
+    match cmd {
+        ClientCmd::Add {
+            config,
+            tax_number,
+            label,
+            count,
+            until,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let now = chrono::Utc::now();
+            or_say(
+                admission::client_add(&pool, &tax_number, &label, count, until.as_deref(), now)
+                    .await?,
+            )?;
+            println!("ok (a PC of theirs that waits already is admitted with its next report)");
+        }
+        ClientCmd::List { config } => {
+            let (cfg, pool) = open(&config).await?;
+            let today =
+                prro_collector::util::local_day(chrono::Utc::now(), store::tz_of(&cfg.alerts.time_zone));
+            for c in admission::clients(&pool).await? {
+                let state = match c.state(&today) {
+                    admission::ClientState::Open => "open",
+                    admission::ClientState::Spent => "SPENT: the next PC waits",
+                    admission::ClientState::Over => "OVER: the next PC waits",
+                };
+                println!(
+                    "{}  {}  left {} of {}  until {}  {state}",
+                    c.tax_number,
+                    c.label,
+                    c.left,
+                    c.may_admit,
+                    c.until.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+        ClientCmd::Remove { config, tax_number } => {
+            let (_, pool) = open(&config).await?;
+            or_say(admission::client_remove(&pool, &tax_number).await?)?;
+            println!("removed");
+        }
+    }
+    Ok(())
 }
 
 fn init_logging(cfg: &Config) -> anyhow::Result<()> {
@@ -189,6 +353,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::RevokeKey { config, key } => {
             let (_, pool) = open(&config).await?;
+            if let Some(label) = auth::reserved_row(&pool, &key).await? {
+                anyhow::bail!(
+                    "{key} is no key but the reserved row \"{label}\": revoking it would cut off \
+                     every installation admitted that way (one installation: delete-installation)"
+                );
+            }
             anyhow::ensure!(
                 auth::revoke_key(&pool, &key, chrono::Utc::now()).await?,
                 "no such live key"
@@ -274,6 +444,8 @@ async fn main() -> anyhow::Result<()> {
             );
             println!("deleted");
         }
+        Cmd::Installation { cmd } => installation_cmd(cmd).await?,
+        Cmd::Client { cmd } => client_cmd(cmd).await?,
         Cmd::HashPassword { iterations } => {
             eprintln!("password (one line on standard input):");
             let mut line = String::new();

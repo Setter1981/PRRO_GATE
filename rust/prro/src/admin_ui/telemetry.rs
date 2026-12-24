@@ -70,13 +70,44 @@ pub(super) async fn section(st: &AdminUiState, csrf: &str) -> String {
          Розширена діагностика: документи з проблемою повністю (лише разом із першим)</label></p>\
          <p><button type=\"submit\"{disabled}>Зберегти</button> \
          <a href=\"/shliuz/shcho-nadsylaietsia\">Що надсилається</a></p></form>\
-         <p class=\"small\">Зараз: {now}.</p></div>",
+         <p class=\"small\">Зараз: {now}.</p>{standing}</div>",
         csrf = esc(csrf),
         c1 = checked(level >= 1),
         c2 = checked(level >= 2),
         now = esc(consent::level_words(level)),
+        standing = standing_html(st, t, level).await,
     ));
     body
+}
+
+/// Waiting for the collector's admission, or refused by it — with the id to name to the
+/// support service. Nothing when admitted or when sending is off.
+async fn standing_html(
+    st: &AdminUiState,
+    t: &crate::telemetry::TelemetryHandle,
+    level: u8,
+) -> String {
+    use crate::telemetry::admission;
+    if level == 0 {
+        return String::new();
+    }
+    let key = t.cfg.enrollment_key.as_deref();
+    let words = admission::standing(&st.inner.main, key)
+        .await
+        .ok()
+        .and_then(admission::words);
+    let (Some(words), Ok((id, _))) = (
+        words,
+        crate::telemetry::install_identity(&st.inner.main).await,
+    ) else {
+        return String::new();
+    };
+    format!(
+        "<p id=\"telemetry-standing\"><b>{}</b></p><p>Ідентифікатор встановлення: \
+         <span class=\"mono\">{}</span></p>",
+        esc(words),
+        esc(&id)
+    )
 }
 
 /// `POST /shliuz/telemetriia`.

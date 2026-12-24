@@ -1,6 +1,7 @@
 //! Who may post: an enrollment key we issued (not revoked) and the installation's own secret —
 //! trusted on first use (bound to the install id), then it must match. Only SHA-256 hashes of
-//! keys and secrets are stored; secrets are compared in constant time.
+//! keys and secrets are stored; secrets are compared in constant time. A new installation
+//! without a key goes by [`crate::admission`].
 
 use chrono::{DateTime, Utc};
 use sqlx::{Row, SqliteConnection, SqlitePool};
@@ -14,7 +15,15 @@ pub enum Identity {
     Known,
     /// A new installation with a valid enrollment key: bind this secret to it.
     New { key_id: i64, secret_sha256: String },
+    /// A new installation without a key: refused, or — when its gateway understands admission —
+    /// it waits ([`crate::admission`]). If it has a card, its secret matched the card's.
+    Stranger { secret_sha256: String },
 }
+
+/// The two rows of `enrollment_keys` that stand for "admitted without a key": what
+/// `key_sha256` holds for them (never a SHA-256, so no key matches).
+pub const RESERVED_LIST: &str = "reserved:list";
+pub const RESERVED_HAND: &str = "reserved:hand";
 
 /// Install ids are the gateway's random hex; accept a tolerant, safe alphabet.
 pub fn valid_install_id(id: &str) -> bool {
@@ -80,10 +89,26 @@ pub async fn authenticate(
             }
             Ok(Some(Identity::Known))
         }
-        None => Ok(header_key.map(|key_id| Identity::New {
-            key_id,
-            secret_sha256: presented,
-        })),
+        None => {
+            // Waiting or refused: the secret was bound when its card was made.
+            let bound: Option<String> =
+                sqlx::query_scalar("SELECT secret_sha256 FROM admission_cards WHERE install_id = ?")
+                    .bind(install_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if bound.is_some_and(|b| !ct_eq(b.as_bytes(), presented.as_bytes())) {
+                return Ok(None);
+            }
+            Ok(Some(match header_key {
+                Some(key_id) => Identity::New {
+                    key_id,
+                    secret_sha256: presented,
+                },
+                None => Identity::Stranger {
+                    secret_sha256: presented,
+                },
+            }))
+        }
     }
 }
 
@@ -107,8 +132,25 @@ pub async fn issue_key(
     Ok((id, key))
 }
 
-/// Revoke by id (`"7"`) or by the key itself. `false` — no such live key.
+/// The label of the reserved row `which` names by its id — `None` for a real key.
+pub async fn reserved_row(pool: &SqlitePool, which: &str) -> sqlx::Result<Option<String>> {
+    let Ok(id) = which.trim().parse::<i64>() else {
+        return Ok(None);
+    };
+    sqlx::query_scalar("SELECT label FROM enrollment_keys WHERE id = ? AND key_sha256 IN (?, ?)")
+        .bind(id)
+        .bind(RESERVED_LIST)
+        .bind(RESERVED_HAND)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Revoke by id (`"7"`) or by the key itself. `false` — no such live key (a reserved row is
+/// none: revoking it would cut off every installation admitted that way).
 pub async fn revoke_key(pool: &SqlitePool, which: &str, now: DateTime<Utc>) -> sqlx::Result<bool> {
+    if reserved_row(pool, which).await?.is_some() {
+        return Ok(false);
+    }
     let n = match which.parse::<i64>() {
         Ok(id) => {
             sqlx::query(

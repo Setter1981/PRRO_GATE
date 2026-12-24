@@ -2,10 +2,13 @@
 //! aggregates in one SQLite file, shows them on simple pages and alerts to Telegram.
 //!
 //! It OBSERVES. Its only answer to a gateway is the configured [`Advice`] (latest version,
-//! notice); there are no commands to gateways, ever.
+//! notice); there are no commands to gateways, ever. A new installation without an enrollment
+//! key gets no advice either, only where its admission stands ([`admission`]).
 //!
 //! [`Advice`]: prro_telemetry_contract::Advice
 
+pub mod admission;
+pub mod admission_page;
 pub mod alerts;
 pub mod auth;
 pub mod config;

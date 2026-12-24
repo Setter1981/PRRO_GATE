@@ -4,10 +4,13 @@
 //! per-address rate (429) → free-disk guard (503) → declared size (413) → body read with a cap
 //! and a timeout (413 / 408) → gunzip with a cap (413 / 415 / 400) → JSON + schema (400) →
 //! under the write lock: database cap (evict raw / cases, else 503) → key + secret (401) →
-//! a repeat (200, nothing written — a report numbered not above the last accepted one whose
+//! a new installation without a key: its card or the list, and an answer about admission alone
+//! ([`crate::admission`]: 202 waiting, 200 admitted, 403 refused, 429) — the request ends here,
+//! nothing of its body is stored → a report shown for the card only by an admitted one: 200
+//! admitted, not stored → a repeat (200, nothing written — a report numbered not above the last accepted one whose
 //! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
-//! the installation's daily quota (429) → one transaction. The answer to a gateway is only
-//! ever the configured [`Advice`]. A refused report is logged with its reason, its number and
+//! the installation's daily quota (429) → one transaction. The answer to an admitted gateway is
+//! only ever the configured [`Advice`]. A refused report is logged with its reason, its number and
 //! the install id's first 8 characters.
 
 use std::net::SocketAddr;
@@ -18,10 +21,13 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use prro_telemetry_contract::{Advice, Pulse, Report, ENROLLMENT_HEADER, SCHEMA_VERSION};
+use prro_telemetry_contract::{
+    Admission, AdmissionAnswer, Advice, Pulse, Report, ENROLLMENT_HEADER, SCHEMA_VERSION,
+};
 use serde::de::DeserializeOwned;
 
-use crate::auth::{authenticate, bearer, valid_install_id};
+use crate::admission::{self, Seen, Understands, Verdict};
+use crate::auth::{authenticate, bearer, valid_install_id, Identity};
 use crate::gzip::{gunzip_stored, GzError};
 use crate::limits::{client_ip, disk_ok, ip_allowed, make_room, take_daily_quota};
 use crate::state::{AppState, Shared};
@@ -115,7 +121,33 @@ fn internal(e: impl std::fmt::Display) -> Refuse {
     Refuse::Internal
 }
 
-/// The only body a gateway ever gets from us.
+/// How an accepted request is answered.
+enum Taken {
+    /// Delivered: the [`advice`].
+    Ordinary,
+    /// NOT a delivery: nothing of the request was stored but, at most, the card.
+    Admission(Admission),
+}
+
+fn answer(st: &AppState, taken: Taken) -> Response {
+    match taken {
+        Taken::Ordinary => Json(advice(st)).into_response(),
+        Taken::Admission(admission) => admission_answer(admission),
+    }
+}
+
+/// The answer about admission: `admission` alone, by its own type — whatever the advice
+/// carries, an installation that is not admitted gets none of it.
+fn admission_answer(admission: Admission) -> Response {
+    let status = match admission {
+        Admission::Waiting => StatusCode::ACCEPTED,
+        Admission::Refused => StatusCode::FORBIDDEN,
+        Admission::Admitted | Admission::Unknown => StatusCode::OK,
+    };
+    (status, Json(AdmissionAnswer { admission })).into_response()
+}
+
+/// The only body an admitted gateway ever gets from us.
 pub fn advice(st: &AppState) -> Advice {
     Advice {
         latest_version: st.cfg.advice.latest_version.clone(),
@@ -137,7 +169,7 @@ pub async fn pulse(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Pulse, &mut known).await {
-        Ok(()) => Json(advice(&st)).into_response(),
+        Ok(taken) => answer(&st, taken),
         Err(r) => r.into_response(),
     }
 }
@@ -150,7 +182,7 @@ pub async fn report(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Report, &mut known).await {
-        Ok(()) => Json(advice(&st)).into_response(),
+        Ok(taken) => answer(&st, taken),
         Err(r) => {
             log_refused_report(&r, &known);
             r.into_response()
@@ -181,9 +213,10 @@ async fn handle(
     body: Body,
     kind: Kind,
     known: &mut Known,
-) -> Result<(), Refuse> {
+) -> Result<Taken, Refuse> {
     let l = &st.cfg.limits;
-    if !ip_allowed(st, client_ip(st, peer.map(|c| c.0), headers)) {
+    let address = client_ip(st, peer.map(|c| c.0), headers);
+    if !ip_allowed(st, address) {
         return Err(Refuse::TooMany);
     }
     if !disk_ok(st) {
@@ -257,9 +290,44 @@ async fn handle(
         .await
         .map_err(internal)?
         .ok_or(Refuse::Unauthorized)?;
+    let understands = Understands::of(headers);
+    if let Identity::Stranger { secret_sha256 } = &identity {
+        if understands == Understands::No {
+            // An older gateway would take a 202 for a delivery.
+            return Err(Refuse::Unauthorized);
+        }
+        let verdict = admission::stranger(
+            &mut tx,
+            st,
+            &install_id,
+            secret_sha256,
+            parsed.seen(),
+            address,
+            now,
+        )
+        .await
+        .map_err(internal)?;
+        let admission = match verdict {
+            Verdict::Waiting => Admission::Waiting,
+            Verdict::Admitted => Admission::Admitted,
+            Verdict::Refused => Admission::Refused,
+            Verdict::Later => return Err(Refuse::TooMany),
+            Verdict::TooManyRegisters => return Err(Refuse::BadRequest("too many registers")),
+        };
+        tx.commit().await.map_err(internal)?;
+        return Ok(Taken::Admission(admission));
+    }
+    if kind == Kind::Report && understands == Understands::CardOnly {
+        // Shown to learn whether it is admitted: it is. Its queue brings this report again.
+        store::ensure_installation(&mut tx, st, &install_id, &identity, now)
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        return Ok(Taken::Admission(Admission::Admitted));
+    }
     let mut arrival = store::Arrival::New;
     if let Parsed::Report(r) = &parsed {
-        if identity == crate::auth::Identity::Known {
+        if identity == Identity::Known {
             let (last_seq, last_period_to) = store::last_report(&mut tx, &install_id)
                 .await
                 .map_err(internal)?;
@@ -274,7 +342,7 @@ async fn handle(
                 seen,
             );
             if arrival == store::Arrival::Repeat {
-                return Ok(()); // a repeat: delivered before, nothing to write
+                return Ok(Taken::Ordinary); // a repeat: delivered before, nothing to write
             }
         }
     }
@@ -304,10 +372,28 @@ async fn handle(
         }
     }
     tx.commit().await.map_err(internal)?;
-    Ok(())
+    Ok(Taken::Ordinary)
 }
 
 enum Parsed {
     Pulse(Pulse),
     Report(Box<Report>),
+}
+
+impl Parsed {
+    /// All that admission looks at.
+    fn seen(&self) -> Seen<'_> {
+        match self {
+            Parsed::Pulse(p) => Seen {
+                version: &p.version,
+                platform: p.target.as_deref(),
+                registers: None,
+            },
+            Parsed::Report(r) => Seen {
+                version: &r.gateway.version,
+                platform: r.gateway.target.as_deref(),
+                registers: Some(&r.registers),
+            },
+        }
+    }
 }

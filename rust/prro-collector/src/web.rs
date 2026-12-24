@@ -39,7 +39,8 @@ pub fn routes(base: &str) -> Router<Shared> {
         .route(&p("/alerts"), get(alerts_page))
         .route(&p("/search"), get(search))
         .route(&p("/login"), get(login_page).post(login))
-        .route(&p("/logout"), post(logout));
+        .route(&p("/logout"), post(logout))
+        .merge(crate::admission_page::routes(base));
     if base.is_empty() {
         r
     } else {
@@ -177,13 +178,13 @@ td,th{border:1px solid #ccc;padding:3px 6px;text-align:left;vertical-align:top}t
 .m{color:#777}pre{white-space:pre-wrap;word-break:break-all;background:#fff;border:1px solid #ccc;padding:6px;max-height:400px;overflow:auto}\
 form.i{display:inline}input,select,textarea{font:inherit}.err{color:#a00}";
 
-fn page(st: &AppState, title: &str, csrf: Option<&str>, body: &str) -> Response {
+pub(crate) fn page(st: &AppState, title: &str, csrf: Option<&str>, body: &str) -> Response {
     let b = esc(&st.cfg.base_path);
     let nav = match csrf {
         Some(token) => format!(
             "<a href=\"{b}/\">Огляд</a><a href=\"{b}/problems\">Проблеми</a>\
              <a href=\"{b}/crashes\">Падіння</a><a href=\"{b}/versions\">Версії</a>\
-             <a href=\"{b}/alerts\">Сповіщення</a>\
+             <a href=\"{b}/alerts\">Сповіщення</a><a href=\"{b}/admission\">Допуск</a>\
              <form class=\"i\" method=\"get\" action=\"{b}/search\"><input name=\"q\" placeholder=\"ФН або id установки\"></form>\
              <form class=\"i\" method=\"post\" action=\"{b}/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <button>Вийти</button></form>",
@@ -219,7 +220,7 @@ fn page(st: &AppState, title: &str, csrf: Option<&str>, body: &str) -> Response 
     resp
 }
 
-fn server_error(e: impl std::fmt::Display) -> Response {
+pub(crate) fn server_error(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "page failed");
     (StatusCode::INTERNAL_SERVER_ERROR, "помилка").into_response()
 }
@@ -238,7 +239,7 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The session's CSRF token, or a redirect to the login page.
-fn session(st: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> {
+pub(crate) fn session(st: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> {
     let now = st.now();
     let token = cookie_value(headers);
     let mut sessions = st.sessions.lock().unwrap();
@@ -251,11 +252,11 @@ fn session(st: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> 
     }
 }
 
-fn csrf_ok(expected: &str, got: &str) -> bool {
+pub(crate) fn csrf_ok(expected: &str, got: &str) -> bool {
     ct_eq(expected.as_bytes(), got.as_bytes())
 }
 
-fn forbidden() -> Response {
+pub(crate) fn forbidden() -> Response {
     (StatusCode::FORBIDDEN, "CSRF").into_response()
 }
 
@@ -504,7 +505,8 @@ async fn installation_body(
         "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
          health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
          host_json, process_json, last_report_at, current_build, build_target, \
-         pulse_clock_skew_ms, latest_report_at FROM installations WHERE install_id = ?",
+         pulse_clock_skew_ms, latest_report_at, admitted_by \
+         FROM installations WHERE install_id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -531,6 +533,7 @@ async fn installation_body(
         &[
             "Id",
             "Вперше",
+            "Допущено",
             "Остання активність",
             "Останній звіт",
             "Версія",
@@ -544,6 +547,12 @@ async fn installation_body(
         &[vec![
             esc(id),
             when(st, &s(&i, 1)),
+            match s(&i, 19).as_deref() {
+                Some("list") => "за списком клієнтів",
+                Some("hand") => "вручну",
+                _ => "ключем",
+            }
+            .to_string(),
             when(st, &s(&i, 2)),
             when(st, &s(&i, 14)),
             opt(&s(&i, 3)),

@@ -10,12 +10,17 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use crate::state::AppState;
 
 /// The client's address: the direct peer, or — when it is the local web server and the config
-/// trusts it — `X-Real-IP` / the last `X-Forwarded-For` entry.
+/// trusts it — the header named by `client_ip_header`, or, with none named, `X-Real-IP` / the
+/// last `X-Forwarded-For` entry. `None` — not known: a named header is missing or no address
+/// (the others are never read instead: the caller may have written them).
 pub fn client_ip(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<IpAddr> {
     let peer_ip = peer.map(|p| p.ip());
     let from_proxy = st.cfg.trust_proxy_headers && peer_ip.is_none_or(|ip| ip.is_loopback());
     if from_proxy {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(named) = &st.cfg.client_ip_header {
+            return header(named).and_then(|v| v.trim().parse().ok());
+        }
         if let Some(ip) = header("x-real-ip").and_then(|v| v.trim().parse().ok()) {
             return Some(ip);
         }

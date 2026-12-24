@@ -18,6 +18,13 @@ database = "/var/lib/prro-collector/collector.sqlite"
 # lock-out.
 trust_proxy_headers = true
 
+# The ONE header that carries the client's address behind the proxy. Set it to a header the proxy
+# writes itself on every request and never passes on from the caller; then only it is read, and a
+# request without it has no known address (the limits of all addresses together hold it). Not set:
+# X-Real-IP, then the last X-Forwarded-For — right for the nginx / Apache blocks in DEPLOY.md.
+# Behind a Cloudflare tunnel nobody writes X-Real-IP, so a caller could: set
+# client_ip_header = "CF-Connecting-IP"
+
 [advice]
 # The ONLY thing the collector ever tells a gateway (shown on its admin page; never acted on).
 # latest_version = "0.2.0"
@@ -40,7 +47,17 @@ ip_requests_per_minute = 60             # per client address (ingest + login), s
 ip_burst = 120                          # … with this burst (a gateway draining its queue)
 cases_max_bytes = 268435456             # all level-2 cases together (oldest go first)
 
+[admission]
+# New installations without an enrollment key wait on the page «Допуск» as one small card each.
+# A client on the list (prro-collector client add) is held back by none of these.
+max_waiting = 500                       # cards waiting at once (refused ones not counted) → 429
+new_per_hour = 60                       # new cards per hour from everybody: the real protection
+new_per_address_per_hour = 10           # … from one known address: the weaker one (addresses are
+                                        # cheap; see client_ip_header)
+max_registers = 32                      # a card with more registers is refused
+
 [retention]
+waiting_days = 30                       # a waiting card not seen this long goes; a refused one stays
 raw_reports_days = 30
 cases_days = 90
 receipts_days = 120                     # (install, seq) receipts that make reports idempotent

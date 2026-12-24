@@ -1,11 +1,15 @@
 //! One POST to the collector: hard timeouts, no redirects, a capped answer, the gateway's
-//! User-Agent, `Authorization: Bearer <install secret>`, the enrollment key in its header.
+//! User-Agent, `Authorization: Bearer <install secret>`, the enrollment key in its header, and
+//! the header that says this gateway understands an answer about admission.
 //! Run on a blocking thread; the caller never waits past `timeout`.
 
 use std::io::Read;
 use std::time::Duration;
 
-use prro_telemetry_contract::{Advice, ENROLLMENT_HEADER};
+use prro_telemetry_contract::{
+    Admission, AdmissionAnswer, Advice, ADMISSION_CARD, ADMISSION_HEADER, ADMISSION_ORDINARY,
+    ENROLLMENT_HEADER,
+};
 
 /// What the gateway calls itself to the collector.
 pub fn user_agent() -> String {
@@ -33,14 +37,34 @@ pub fn join(base: &str, path: &str) -> String {
 pub enum Sent {
     /// 2xx — with the collector's advice, when its answer carried one.
     Delivered(Option<Advice>),
+    /// The answer is about admission (2xx, or 403 `refused`): NOT a delivery, whatever the
+    /// status — the collector stored nothing of the body.
+    Admission(Admission),
     /// Another status.
     Refused(u16),
     /// No answer (connection, time, read).
     Failed(String),
 }
 
+/// The answer's body, up to `cap` bytes.
+fn read_answer(resp: ureq::Response, cap: u64) -> Vec<u8> {
+    let mut answer = Vec::new();
+    let _ = resp.into_reader().take(cap).read_to_end(&mut answer);
+    answer
+}
+
 /// POST `body` (gzipped when `gzip`) as JSON.
 pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
+    post_as(target, body, gzip, ADMISSION_ORDINARY).await
+}
+
+/// Show a report for our card at the collector while we wait for admission: it never stores
+/// it, and answers whether we are admitted.
+pub async fn post_card(target: &Target, body: Vec<u8>) -> Sent {
+    post_as(target, body, true, ADMISSION_CARD).await
+}
+
+async fn post_as(target: &Target, body: Vec<u8>, gzip: bool, admission: &'static str) -> Sent {
     let target = target.clone();
     let task = tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
@@ -52,6 +76,7 @@ pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
         let mut req = agent
             .post(&target.url)
             .set("Content-Type", "application/json")
+            .set(ADMISSION_HEADER, admission)
             .set("Authorization", &format!("Bearer {}", target.secret));
         if let Some(key) = target.enrollment_key.as_deref().filter(|k| !k.is_empty()) {
             req = req.set(ENROLLMENT_HEADER, key);
@@ -68,17 +93,24 @@ pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
                 if !(200..300).contains(&status) {
                     return Sent::Refused(status);
                 }
-                let mut answer = Vec::new();
-                let _ = resp
-                    .into_reader()
-                    .take(target.max_response_bytes)
-                    .read_to_end(&mut answer);
+                let answer = read_answer(resp, target.max_response_bytes);
+                if let Some(admission) = AdmissionAnswer::read(&answer) {
+                    return Sent::Admission(admission);
+                }
                 let advice = serde_json::from_slice::<Advice>(&answer)
                     .ok()
                     .filter(|a| a.latest_version.is_some() || a.notice.is_some());
                 Sent::Delivered(advice)
             }
-            Err(ureq::Error::Status(status, _)) => Sent::Refused(status),
+            Err(ureq::Error::Status(status, resp)) => {
+                if status == 403
+                    && AdmissionAnswer::read(&read_answer(resp, target.max_response_bytes))
+                        == Some(Admission::Refused)
+                {
+                    return Sent::Admission(Admission::Refused);
+                }
+                Sent::Refused(status)
+            }
             Err(ureq::Error::Transport(e)) => Sent::Failed(e.kind().to_string()),
         }
     });
