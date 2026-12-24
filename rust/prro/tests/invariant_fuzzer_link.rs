@@ -1973,8 +1973,8 @@ async fn the_codes_of_delivered_receipts_are_made_up_for() {
 /// good (`offline_codes.consumed_at` never goes back) and unused at the tax service. Every request
 /// returns them, they count towards the size asked for, and the gateway skips them as codes it has
 /// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
-/// pool shrinks with every ruling, and nothing makes up for it: the next outage sells less, and
-/// with as many such codes as one request asks for — nothing, ever.
+/// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 1
+/// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with four such codes and six asked for.
 #[tokio::test]
 #[ignore = "CODES-6: a finding, not fixed"]
 async fn codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good() {

@@ -727,7 +727,11 @@ async fn rule8_the_same_request_again_gives_the_identical_list() {
     assert_eq!(codes_for(&s, 8), first);
     // A smaller one gives the whole stock, the codes minted for the first among them.
     assert_eq!(codes_for(&s, 3), first);
-    assert_eq!(s.peer.issued_codes(), first, "a code given again is one code");
+    assert_eq!(
+        s.peer.issued_codes(),
+        first,
+        "a code given again is one code"
+    );
 }
 
 #[tokio::test]
