@@ -339,11 +339,12 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
                in the way to the question: the gateway records a request that never left as a lost \
                answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: \
-               the problem journal records its event type as OUR defect (problems::classify, the default arm) with no register named (the payload carries \
-               none), and a new such problem wakes the telemetry report (problems/journal.rs, tick); \
-               the maintenance page does not show it (its entity is the request); the node's mode is \
-               not touched (inbox_reaper::apply_reap writes the inbox status and the row). The \
-               question is asked at write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING \
+               the problem journal records its event type as OUR defect (problems::classify, the \
+               default arm) with no register named (the payload carries none), and a new such \
+               problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
+               page does not show it (its entity is the request); the node's mode is not touched \
+               (inbox_reaper::apply_reap writes the inbox status and the row). The question is asked at \
+ write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING \
                only after it, at write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
     },
     CodesFinding {
