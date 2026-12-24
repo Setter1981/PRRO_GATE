@@ -57,9 +57,10 @@ use crate::db::repositories::{
     audit_log, cashier_roles, driver_tax_mapping, fiscal_number_config, node_state, operators,
     print_settings,
 };
+use crate::runtime::ingress::convert::{cash_rounding_of, table_rounding_kop};
 use crate::runtime::ingress::dto::{
-    ArticleCode, CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType,
-    FiscalLine, PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
+    ArticleCode, CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CanonicalResponse,
+    CommandType, FiscalLine, PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
 };
 use crate::runtime::ingress::handler::{handle_command, IngressBody};
 use crate::runtime::ingress::seam::WritePathEntry;
@@ -346,31 +347,72 @@ fn chosen_payment(
         .ok_or_else(|| "Оберіть форму оплати.".to_string())
 }
 
-/// What a sale's payment leg carries: the total, or — for a cash form with «Отримано
-/// готівкою» filled — what the customer handed over (the write path derives the change from
-/// it). The field is ignored for a non-cash form. Less than the total is refused here: an
-/// ordinary typo, not worth a trip to the write path.
-fn sale_leg_amount(
-    form: &HashMap<String, String>,
-    ctx: &ConsoleCtx,
-    total: u64,
-) -> Result<u64, String> {
-    let received = field(form, "received");
-    let cash = field(form, "pay")
+/// Is the payment form chosen on `form` a cash one?
+fn pays_cash(form: &HashMap<String, String>, ctx: &ConsoleCtx) -> bool {
+    field(form, "pay")
         .parse::<i64>()
         .ok()
         .and_then(|p| ctx.pay_forms.iter().find(|f| f.0 == p))
-        .is_some_and(|f| f.2);
-    if !cash || received.is_empty() {
-        return Ok(total);
+        .is_some_and(|f| f.2)
+}
+
+/// Whether a cash receipt of `total` is rounded, and by which rule — the one place that decides
+/// it (`pay_select` tells the cashier the rule). A sale given back whole that was rounded
+/// (`sold_with`) — by what it was, on the table or off it: what was paid is given back. Any other
+/// receipt — by the National Bank's table; `None` — nothing to round, or a total the table would
+/// take to nothing (it is issued unrounded).
+fn cash_receipt_rounding(total: u64, sold_with: Option<i64>) -> Option<i64> {
+    if sold_with.is_some() {
+        return sold_with;
+    }
+    let goods = i64::try_from(total).ok()?;
+    let rounding = table_rounding_kop(goods);
+    (rounding != 0 && goods.checked_add(rounding)? > 0).then_some(rounding)
+}
+
+/// What the sale `o` was rounded by, when `lines` give back the whole of it.
+fn rounding_given_back(o: &Original, lines: &[FiscalLine]) -> Option<i64> {
+    // `return_lines` goes over the sale's items in order and leaves out those not returned.
+    let whole = lines.len() == o.sale.items.len()
+        && lines
+            .iter()
+            .zip(&o.sale.items)
+            .all(|(l, it)| i64::try_from(l.quantity_milli) == Ok(it.quantity_thousandths));
+    whole
+        .then(|| cash_rounding_of(&o.doc.payload_json))
+        .flatten()
+        .map(|r| r.rounding_kop)
+}
+
+/// What is owed for goods of `total` after `rounding`.
+fn owed(total: u64, rounding: Option<i64>) -> u64 {
+    total.saturating_add_signed(rounding.unwrap_or(0))
+}
+
+/// What a sale's cash leg carries: what is owed, or — with «Отримано готівкою» filled — what the
+/// customer handed over (the write path derives the change from it). Less than is owed is refused
+/// here: an ordinary typo, not worth a trip to the write path.
+fn cash_leg_amount(
+    form: &HashMap<String, String>,
+    total: u64,
+    rounding: Option<i64>,
+) -> Result<u64, String> {
+    let owed = owed(total, rounding);
+    let received = field(form, "received");
+    if received.is_empty() {
+        return Ok(owed);
     }
     let received = parse_fixed(received, 2).ok_or_else(|| {
         "Отримано готівкою — сума в гривнях, наприклад 500 або 120,50.".to_string()
     })?;
-    if received < total {
+    if received < owed {
+        let what = match rounding {
+            Some(_) => "до сплати після заокруглення",
+            None => "сума чека",
+        };
         return Err(format!(
-            "Отримано готівкою менше, ніж сума чека ({}).",
-            money(i64::try_from(total).unwrap_or(i64::MAX))
+            "Отримано готівкою менше, ніж {what} ({}).",
+            money(i64::try_from(owed).unwrap_or(i64::MAX))
         ));
     }
     Ok(received)
@@ -540,7 +582,12 @@ async fn build_payload(
                 return Err("Додайте хоча б один товар.".into());
             }
             let total = total_of(&p.goods)?;
-            let paid = sale_leg_amount(form, ctx, total)?;
+            let paid = if pays_cash(form, ctx) {
+                p.cash_rounding_kopecks = cash_receipt_rounding(total, None);
+                cash_leg_amount(form, total, p.cash_rounding_kopecks)?
+            } else {
+                total
+            };
             p.payments.push(chosen_payment(form, ctx, paid)?);
             p.totals.sale_kopecks = total;
         }
@@ -559,7 +606,12 @@ async fn build_payload(
             p.direction = ReceiptDirection::Return;
             p.goods = return_lines(form, &o)?;
             let total = total_of(&p.goods)?;
-            p.payments.push(chosen_payment(form, ctx, total)?);
+            if pays_cash(form, ctx) {
+                p.cash_rounding_kopecks =
+                    cash_receipt_rounding(total, rounding_given_back(&o, &p.goods));
+            }
+            let paid = owed(total, p.cash_rounding_kopecks);
+            p.payments.push(chosen_payment(form, ctx, paid)?);
             p.totals.return_kopecks = total;
             return Ok((p, Some(o.number)));
         }
@@ -844,6 +896,8 @@ fn form_open(fiscal_number: &str, op: ConsoleOp, csrf: &str, key: &str) -> Strin
     )
 }
 
+/// The payment forms of a sale or a return and, where cash is one of them, the line on how cash
+/// is rounded.
 fn pay_select(ctx: &ConsoleCtx, selected: Option<i64>, op: &str) -> String {
     let mut s = format!("<div><label for=\"pay-{op}\">Форма оплати</label><select id=\"pay-{op}\" name=\"pay\" required>");
     for (i, name, cash) in &ctx.pay_forms {
@@ -863,6 +917,12 @@ fn pay_select(ctx: &ConsoleCtx, selected: Option<i64>, op: &str) -> String {
         ));
     }
     s.push_str("</select></div>");
+    if ctx.pay_forms.iter().any(|f| f.2) {
+        s.push_str(
+            "<p class=\"small wide\">Готівка заокруглюється до 50 копійок за правилом \
+             Національного банку.</p>",
+        );
+    }
     s
 }
 
@@ -1570,7 +1630,7 @@ pub(super) async fn post(
                     op,
                     &r.document_id,
                     seen_before,
-                    r.change_kopecks,
+                    &settlement_html(op, &r),
                 )
                 .await,
             );
@@ -1634,27 +1694,39 @@ async fn audit(st: &AdminUiState, fiscal_number: &str, payload: serde_json::Valu
     }
 }
 
-/// The change to give, as the write path's answer states it (`change_kopecks`): a `Решта`
-/// entry of the result's list, beside `Сума` — nothing when there is none.
-fn change_html(change_kop: Option<u64>) -> String {
-    change_kop
-        .map(|c| {
-            format!(
-                "<dt>Решта</dt><dd class=\"num\" id=\"change\">{}</dd>",
-                esc(&money(i64::try_from(c).unwrap_or(i64::MAX)))
-            )
-        })
-        .unwrap_or_default()
+/// How the receipt is settled, as the write path's answer states it: the cash rounding with the
+/// sum to pay (on a return — the sum given back), and the change. Entries of the result's list
+/// after `Сума`; nothing for what the answer does not carry.
+fn settlement_html(op: ConsoleOp, r: &CanonicalResponse) -> String {
+    let to_pay = if op == ConsoleOp::Return {
+        "Повернуто покупцю"
+    } else {
+        "До сплати"
+    };
+    let kop = |k: u64| i64::try_from(k).unwrap_or(i64::MAX);
+    [
+        ("Заокруглення", "rounding", r.cash_rounding_kopecks),
+        (to_pay, "to-pay", r.to_pay_kopecks.map(kop)),
+        ("Решта", "change", r.change_kopecks.map(kop)),
+    ]
+    .into_iter()
+    .filter_map(|(label, id, sum)| {
+        let sum = esc(&money(sum?));
+        Some(format!(
+            "<dt>{label}</dt><dd class=\"num\" id=\"{id}\">{sum}</dd>"
+        ))
+    })
+    .collect()
 }
 
-/// The issued document, as the ledger holds it, and the change the answer states.
+/// The issued document, as the ledger holds it, and how it is settled ([`settlement_html`]).
 async fn result_html(
     st: &AdminUiState,
     fiscal_number: &str,
     op: ConsoleOp,
     document_hex: &str,
     repeated: bool,
-    change_kop: Option<u64>,
+    settlement: &str,
 ) -> String {
     let f = esc(fiscal_number);
     let doc = unhex16(document_hex);
@@ -1673,15 +1745,14 @@ async fn result_html(
             Tone::Warn,
         ));
     }
-    let change = change_html(change_kop);
     let Some(d) = view else {
         s.push_str(&format!(
             "<h2>{} — прийнято</h2>{}<p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
             esc(op.title()),
-            if change.is_empty() {
+            if settlement.is_empty() {
                 String::new()
             } else {
-                format!("<dl>{change}</dl>")
+                format!("<dl>{settlement}</dl>")
             },
             esc(document_hex)
         ));
@@ -1713,7 +1784,7 @@ async fn result_html(
             esc(&money(t))
         ));
     }
-    s.push_str(&change);
+    s.push_str(settlement);
     s.push_str(&format!(
         "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p>{}</section>",
         esc(document_hex),

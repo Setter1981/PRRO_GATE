@@ -54,7 +54,8 @@
 //! report, each Z's summed).
 //!
 //! **Cash rounding** (`ЗАОКРУГЛЕННЯ`, and `ДО СПЛАТИ` on a sale) is the stored `smp` / `smm` of
-//! that same cash leg (the signed `<M SMP>` / `<M SMM>`); `СУМА` stays the total before it. A
+//! that same cash leg (the signed `<M SMP>` / `<M SMM>`); a sale's `СУМА` stays the total before
+//! it, a rounded return's is the sum handed out (the total before it prints as `ПРОМІЖНА СУМА`). A
 //! report prints the rounding totals of its stored payment rows (the signed Z's `SMIM` / `SMIP` /
 //! `SMOM` / `SMOP`), its sums being after rounding. No rows without rounding.
 //!

@@ -310,7 +310,13 @@ fn printed(answer: &Value, labels: &[&str]) -> Vec<String> {
 }
 
 /// A receipt's money lines.
-const RECEIPT_TOTALS: &[&str] = &["СУМА ", "ЗАОКРУГЛЕННЯ", "ДО СПЛАТИ", "РЕШТА"];
+const RECEIPT_TOTALS: &[&str] = &[
+    "ПРОМІЖНА СУМА",
+    "СУМА ",
+    "ЗАОКРУГЛЕННЯ",
+    "ДО СПЛАТИ",
+    "РЕШТА",
+];
 /// A report's rounding lines: the sales' (down, up), then the returns'.
 const REPORT_ROUNDING: &[&str] = &["ЗАОК."];
 
@@ -576,9 +582,19 @@ async fn a_rounded_return_pays_back_the_rounded_sum() {
     assert_eq!(down.answer["cash_rounding_kopecks"], -13);
     assert_eq!(down.answer["to_pay_kopecks"], 1000);
     assert_eq!(down.drawer_delta, -1000);
-    // The return's print has no «ДО СПЛАТИ»: what was given back is its payment line.
-    assert_eq!(down.printed, ["СУМА 10.13 грн", "ЗАОКРУГЛЕННЯ -0.13"]);
+    // A return's «СУМА» is what was handed out (ФКЧ-2 row 19); no «ДО СПЛАТИ».
+    assert_eq!(
+        down.printed,
+        [
+            "ПРОМІЖНА СУМА 10.13 грн",
+            "ЗАОКРУГЛЕННЯ -0.13",
+            "СУМА 10.00 грн"
+        ]
+    );
     assert_eq!(printed(&down.answer, &["ГОТІВКА"]), ["ГОТІВКА 10.00 грн"]);
+    // The reprint route prints the same.
+    let uri = format!("/v1/print/{FN}?doc={}&width=40", down.document_id());
+    assert_eq!(get_ok(&r, &uri).await["print"], down.answer["print"]);
 
     let up = issue(&s, &r, &cash_return("up", 2046, 4, 2050)).await;
     assert!(

@@ -13,6 +13,10 @@ mod console_stand;
 
 use admin_ui_common::{get, post, send, visible_text, Resp};
 use console_stand::*;
+use prro::db::models::enums::Protocol;
+use prro::db::models::ids::DriverId;
+use prro::runtime::ingress::dto::CanonicalCommand;
+use prro::runtime::ingress::handler::{handle_command, IngressBody};
 
 // ── the console ─────────────────────────────────────────────────────────────
 
@@ -149,6 +153,279 @@ fn without_run_values(xml: &str) -> String {
         out.replace_range(from..close, "@");
     }
     out
+}
+
+/// The one `<M …></M>` line of a receipt.
+fn cash_line(xml: &str) -> &str {
+    let at = xml.find("<M ").expect("a payment line");
+    assert_eq!(xml.matches("<M ").count(), 1, "{xml}");
+    &xml[at..at + xml[at..].find("</M>").expect("</M>") + "</M>".len()]
+}
+
+/// The money entries of the result on a console page, `(id, sum)` as shown.
+fn result(body: &str) -> Vec<(String, String)> {
+    let at = body.find("id=\"result\"").expect("a result");
+    let block = &body[at..at + body[at..].find("</section>").unwrap()];
+    block
+        .split("<dd class=\"num\" id=\"")
+        .skip(1)
+        .map(|entry| {
+            let (id, rest) = entry.split_once("\">").unwrap();
+            (id.to_string(), rest[..rest.find("</dd>").unwrap()].to_string())
+        })
+        .collect()
+}
+
+/// `(id, sum)` pairs as [`result`] gives them; the sums without their currency.
+fn entries(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(id, sum)| (id.to_string(), format!("{sum}\u{a0}грн")))
+        .collect()
+}
+
+/// A sale by the point-of-sale program through the ingress core: two goods, 30.00 and 20.57, in
+/// cash, rounded by 0.03 up — off the table, which takes 50.57 down to 50.50. Its fiscal number.
+async fn sale_off_the_table(c: &Console, key: &str) -> String {
+    let cmd: CanonicalCommand = serde_json::from_value(serde_json::json!({
+        "schema_version": "1.0",
+        "fiscal_number": FN,
+        "command_type": "SELL",
+        "idempotency_key": key,
+        "cashier_id": OPENER,
+        "department": null,
+        "return_check_number": null,
+        "payload": {
+            "direction": "SALE",
+            "goods": [
+                {"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 3000,
+                 "tax_group_1": 1, "tax_group_2": 0, "article_code": 101},
+                {"name": "Молоко", "quantity_milli": 1000, "price_kopecks": 2057,
+                 "tax_group_1": 1, "tax_group_2": 0, "article_code": 102}
+            ],
+            "payments": [{"type": "CASH", "amount_kopecks": 5060}],
+            "totals": {"sale_kopecks": 5057, "return_kopecks": 0},
+            "cash_rounding_kopecks": 3
+        }
+    }))
+    .expect("the wire command");
+    let resp = handle_command(
+        &cmd,
+        FN,
+        DriverId::new(DRIVER).unwrap(),
+        Protocol::Rest,
+        c.s.app.db(),
+        c.s.app.db_secure(),
+        c.s.write_path.as_ref(),
+    )
+    .await;
+    assert!(matches!(resp.body, IngressBody::Success(_)), "{resp:?}");
+    c.last().await.number
+}
+
+// ═══ a sale ══════════════════════════════════════════════════════════════════
+
+/// 238.37 with 240.00 handed over: rounded up by 0.13, 238.50 to pay, 1.50 back — on the result, on
+/// a replay of the same form, and in the signed receipt.
+#[tokio::test]
+async fn a_cash_sale_is_rounded_and_the_change_counts_from_the_sum_to_pay() {
+    let c = Console::opened().await;
+    let key = form_field(&c.page("").await.body, &konsol("prodazh"), "idem");
+    let form = sale_form("238,37", "1", "240");
+    let r = c.submit("prodazh", &key, &form).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    let shown = entries(&[
+        ("total", "238,37"),
+        ("rounding", "0,13"),
+        ("to-pay", "238,50"),
+        ("change", "1,50"),
+    ]);
+    assert_eq!(result(&r.body), shown);
+    let words = visible_text(&r.body);
+    assert!(words.contains("Заокруглення"), "{words}");
+    assert!(words.contains("До сплати"), "{words}");
+    let sale = c.last().await;
+    assert_eq!(
+        cash_line(&sale.xml),
+        r#"<M N="2" NM="Готівка" RM="150" SM="24000" SMB="23837" SMP="13" T="0"></M>"#
+    );
+    assert!(sale.xml.contains(r#" SM="23837" TS=""#), "{}", sale.xml);
+
+    let again = c.submit("prodazh", &key, &form).await;
+    assert_eq!(result(&again.body), shown, "the same form answers the same");
+    assert_eq!(docs_of(c.s.db(), "SELL").await, 1);
+    prro::db::invariant_scan::assert_clean(c.s.db()).await;
+}
+
+/// 50.51: nothing typed — 50.50 is paid; 50.40 typed — refused by the page naming 50.50, nothing
+/// recorded; 50.50 typed under the same key — issued without change.
+#[tokio::test]
+async fn cash_received_is_judged_against_the_rounded_sum() {
+    let c = Console::opened().await;
+    let down = r#"<M N="2" NM="Готівка" SM="5050" SMB="5051" SMM="1" T="0"></M>"#;
+    let shown = entries(&[
+        ("total", "50,51"),
+        ("rounding", "\u{2212}0,01"),
+        ("to-pay", "50,50"),
+    ]);
+    let r = c
+        .issued("prodazh", "", &sale_form("50,51", "1", ""))
+        .await;
+    assert_eq!(result(&r.body), shown);
+    assert_eq!(cash_line(&c.last().await.xml), down);
+
+    let key = form_field(&r.body, &konsol("prodazh"), "idem");
+    let short = c
+        .submit("prodazh", &key, &sale_form("50,51", "1", "50,40"))
+        .await;
+    assert_eq!(short.status.as_u16(), 400);
+    let words = visible_text(&short.body);
+    assert!(
+        words.contains(
+            "Отримано готівкою менше, ніж до сплати після заокруглення (50,50\u{a0}грн)."
+        ),
+        "{words}"
+    );
+    assert_eq!(docs_of(c.s.db(), "SELL").await, 1, "nothing issued");
+    assert_eq!(form_field(&short.body, &konsol("prodazh"), "idem"), key);
+
+    let r = c
+        .submit("prodazh", &key, &sale_form("50,51", "1", "50,50"))
+        .await;
+    assert_eq!(result(&r.body), shown);
+    assert_eq!(cash_line(&c.last().await.xml), down);
+}
+
+/// A card sale, a cash total that is a multiple of 50 kopecks and one of 0.20 (the table would take
+/// it to nothing) are not rounded, nor does the result speak of a rounding.
+#[tokio::test]
+async fn what_is_not_rounded_shows_no_rounding() {
+    let c = Console::opened().await;
+    for (price, pay, line) in [
+        ("50,51", "2", r#"<M N="2" NM="Картка" SM="5051" T="1"></M>"#),
+        ("50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
+        ("0,20", "1", r#"<M N="2" NM="Готівка" SM="20" T="0"></M>"#),
+    ] {
+        let r = c.issued("prodazh", "", &sale_form(price, pay, "")).await;
+        assert_eq!(result(&r.body), entries(&[("total", price)]));
+        let sale = c.last().await;
+        assert_eq!(cash_line(&sale.xml), line);
+        // Nor is its return.
+        let back = c.give_back(&sale.number, "1", pay).await;
+        assert_eq!(cash_line(&back.xml), line);
+    }
+}
+
+// ═══ a return ════════════════════════════════════════════════════════════════
+
+/// A sale of 50.57 rounded by its program 0.03 up, off the table. The whole of it given back in
+/// cash: 50.60, as it was paid. A part of it — a line, or every line with less of one — is rounded
+/// by the table. To a card nothing is rounded.
+#[tokio::test]
+async fn a_whole_return_gives_back_what_was_paid_and_a_part_goes_by_the_table() {
+    let c = Console::opened().await;
+    // The drawer holds more than any of the returns takes.
+    c.sale("500", "1", "").await;
+    let number = sale_off_the_table(&c, "1c-off-table").await;
+    for (qty, pay, line, shown) in [
+        (
+            ["1", "1"],
+            "1",
+            r#"SM="5060" SMB="5057" SMP="3" T="0""#,
+            entries(&[
+                ("total", "50,57"),
+                ("rounding", "0,03"),
+                ("to-pay", "50,60"),
+            ]),
+        ),
+        (
+            ["0", "1"],
+            "1",
+            r#"SM="2050" SMB="2057" SMM="7" T="0""#,
+            entries(&[
+                ("total", "20,57"),
+                ("rounding", "\u{2212}0,07"),
+                ("to-pay", "20,50"),
+            ]),
+        ),
+        (
+            ["0,5", "1"],
+            "1",
+            r#"SM="3550" SMB="3557" SMM="7" T="0""#,
+            entries(&[
+                ("total", "35,57"),
+                ("rounding", "\u{2212}0,07"),
+                ("to-pay", "35,50"),
+            ]),
+        ),
+        (
+            ["1", "1"],
+            "2",
+            r#"SM="5057" T="1""#,
+            entries(&[("total", "50,57")]),
+        ),
+    ] {
+        let fields = [
+            ("chek", number.as_str()),
+            ("rqty_0", qty[0]),
+            ("rqty_1", qty[1]),
+            ("pay", pay),
+        ];
+        let r = c
+            .issued("povernennia", &format!("?chek={number}"), &fields)
+            .await;
+        assert_eq!(result(&r.body), shown, "{qty:?} {pay}");
+        let words = visible_text(&r.body);
+        assert_eq!(words.contains("Повернуто покупцю"), pay == "1", "{words}");
+        let back = c.last().await;
+        assert!(back.xml.contains(r#"<C T="1">"#), "{}", back.xml);
+        assert!(cash_line(&back.xml).contains(line), "{}", back.xml);
+    }
+    prro::db::invariant_scan::assert_clean(c.s.db()).await;
+}
+
+/// The whole of a sale the console itself rounded comes back as it was paid; a sale paid by card
+/// and given back in cash was not rounded, so its return goes by the table.
+#[tokio::test]
+async fn a_whole_return_of_a_console_sale() {
+    let c = Console::opened().await;
+    let rounded = r#"SM="23850" SMB="23837" SMP="13" T="0""#;
+    let sale = c.sale("238,37", "1", "240").await;
+    let back = c.give_back(&sale.number, "1", "1").await;
+    assert!(cash_line(&back.xml).contains(rounded), "{}", back.xml);
+    c.sale("500", "1", "").await;
+    let by_card = c.sale("238,37", "2", "").await;
+    let back = c.give_back(&by_card.number, "1", "1").await;
+    assert!(cash_line(&back.xml).contains(rounded), "{}", back.xml);
+}
+
+// ═══ the forms ═══════════════════════════════════════════════════════════════
+
+/// The sale and the return form say how cash is rounded, once each; a register with no cash form
+/// says nothing of it.
+#[tokio::test]
+async fn the_forms_say_how_cash_is_rounded() {
+    const HINT: &str = "Готівка заокруглюється до 50 копійок за правилом Національного банку.";
+    let c = Console::opened().await;
+    let sale = c.sale("50,51", "1", "").await;
+    let form = |body: &str, op: &str| {
+        let at = body
+            .find(&format!("action=\"{}\"", konsol(op)))
+            .expect("the form");
+        body[at..at + body[at..].find("</form>").unwrap()].to_string()
+    };
+    let query = format!("?chek={}", sale.number);
+    let page = c.page(&query).await.body;
+    assert_eq!(page.matches(HINT).count(), 2);
+    assert!(form(&page, "prodazh").contains(HINT));
+    assert!(form(&page, "povernennia").contains(HINT));
+
+    sqlx::query("UPDATE payment_methods SET is_active = 0 WHERE fn = ? AND pay_index = 1")
+        .bind(FN)
+        .execute(c.s.app.db_secure())
+        .await
+        .unwrap();
+    assert!(!c.page(&query).await.body.contains(HINT));
 }
 
 // ═══ without a rounding — byte for byte what it was ═════════════════════════

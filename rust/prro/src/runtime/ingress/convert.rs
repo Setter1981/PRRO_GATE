@@ -1521,7 +1521,9 @@ async fn refuse_cash_rounding(
 
 /// What the National Bank's table (resolution № 115, since 2025-10-01) rounds a cash total by,
 /// by its last two digits: 1-24 down to 00, 25-49 up to 50, 51-74 down to 50, 75-99 up to 100.
-fn table_rounding_kop(goods_kop: i64) -> i64 {
+/// The one table: the note on a rounding off it reads it, and so does the cash console, which as
+/// the caller computes the rounding of its own receipts.
+pub(crate) fn table_rounding_kop(goods_kop: i64) -> i64 {
     match goods_kop.rem_euclid(100) {
         d @ 1..=24 => -d,
         d @ 25..=74 => 50 - d,

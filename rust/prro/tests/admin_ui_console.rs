@@ -71,6 +71,8 @@ const SALE: &[(&str, &str)] = &[
 ];
 /// 2 × 25,50 + 2 × 199,99.
 const SALE_TOTAL: i64 = 45_098;
+/// Paid in cash: rounded to 451,00.
+const SALE_ROUNDING: i64 = 2;
 
 /// The same sale as the point-of-sale program sends it.
 fn sale_from_1c(key: &str) -> CanonicalCommand {
@@ -91,8 +93,9 @@ fn sale_from_1c(key: &str) -> CanonicalCommand {
                  "price_kopecks": 19999, "tax_group_1": 1, "tax_group_2": 0,
                  "article_code": 102, "excise_stamps": ["ABCD000001", "ABCD000002"]}
             ],
-            "payments": [{"type": "CASH", "amount_kopecks": SALE_TOTAL}],
-            "totals": {"sale_kopecks": SALE_TOTAL, "return_kopecks": 0}
+            "payments": [{"type": "CASH", "amount_kopecks": SALE_TOTAL + SALE_ROUNDING}],
+            "totals": {"sale_kopecks": SALE_TOTAL, "return_kopecks": 0},
+            "cash_rounding_kopecks": SALE_ROUNDING
         }
     }))
     .expect("the 1C wire command")

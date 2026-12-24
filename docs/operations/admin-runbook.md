@@ -681,9 +681,10 @@ shows the issued document's own numbers (local number, fiscal number or offline 
 - **One document per form.** A form carries its own key; sending it twice (double click, browser
   resubmit) shows the document already issued and issues nothing.
 - **Cash received.** «Отримано готівкою» on the sale form: what the customer handed over when
-  paying in cash. Empty — the cash leg is the total, no change; filled — the leg is that amount
-  and the write path gives the change, shown as «Решта» on the result (and on the document page
-  beside the cash leg). Less than the total is refused by the page. Ignored for a non-cash form.
+  paying in cash. Empty — the cash leg is the sum to pay (the total, rounded as §6d.6 says), no
+  change; filled — the leg is that amount and the write path gives the change, shown as «Решта» on
+  the result (and on the document page beside the cash leg). Less than the sum to pay is refused by
+  the page. Ignored for a non-cash form.
 - **Barcode.** «Штрихкод» on each sale line (optional): sent as typed (trimmed) as the item's
   barcode — the receipt prints it as «ШК …», the document page shows it beside the UKTZED code,
   «Нещодавні товари» lists it. The page checks nothing in it (the write path has no rule for it
@@ -854,12 +855,16 @@ or with 0, a receipt is what it always was, a cash total that is no multiple of 
 - What is owed is the goods' total plus the rounding: the change, the underpayment, the exact sum of
   a return, the limit on a cash settlement and the drawer all count it. The goods' total, the
   declared total, the taxes and the turnover in the Z stay without it.
-- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; the receipt prints «СУМА» (before
-  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» — a return prints no «ДО СПЛАТИ», the sum given back is
-  its payment line («ГОТІВКА»); X, Z and the period report show the totals rounded down and up, of
-  sales and of returns, when they are not zero.
-- The cash console never rounds. A return issued there for a rounded sale gives back the goods'
-  total, not what was paid.
+- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; a sale prints «СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ»; a rounded return prints «ПРОМІЖНА СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «СУМА» — the money handed out, as the return form asks (order No. 13,
+  form ФКЧ-2, row 19); X, Z and the period report show the totals rounded down and up, of sales and
+  of returns, when they are not zero.
+- The cash console is such a calling program: it rounds a cash sale and a cash return to 50 kopecks
+  by the National Bank's table (a total of 1–24 kopecks is left as it is), a non-cash one never. A
+  cash return of a WHOLE rounded sale is rounded as that sale was, by the table or not — the customer
+  gets back what was paid; a return of a part, or of a sale that was not rounded, is rounded by the
+  table. The result shows «Заокруглення» and «До сплати» (on a return — «Повернуто покупцю»).
 
 Refused before anything is minted (422), in this order, after the declared total's check:
 

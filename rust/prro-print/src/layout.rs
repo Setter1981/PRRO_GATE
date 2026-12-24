@@ -481,23 +481,36 @@ fn receipt_doc(
     // Rows 18–19.
     receipt_payments(out, &r.payments, is_return);
     out.push(PrintItem::Separator);
-    // Row 20 (ФКЧ-2 row 19).
-    out.push(PrintItem::split_bold(
-        lbl::TOTAL,
-        with_currency(r.total_kop),
-    ));
+    let after_rounding = r.total_kop + r.rounding_kop.unwrap_or(0);
+    // Row 20: a sale's total before rounding. ФКЧ-2 row 19: what a return hands out — after
+    // rounding, the goods' total and the rounding standing above it as its interim calculation
+    // (section I point 5; the form has no row for them).
+    let total = if is_return {
+        if let Some(rnd) = r.rounding_kop {
+            out.push(PrintItem::split(
+                lbl::INTERIM_TOTAL,
+                with_currency(r.total_kop),
+            ));
+            out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
+        }
+        after_rounding
+    } else {
+        r.total_kop
+    };
+    out.push(PrintItem::split_bold(lbl::TOTAL, with_currency(total)));
     // Rows 21–22.
     for t in &r.taxes {
         out.push(PrintItem::split(tax_label(t), money(t.tax_kop)));
     }
-    // Row 23: rounding, when the view carries it.
-    if let Some(rnd) = r.rounding_kop {
-        out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
-    }
-    // Row 24: always on a sale (ФКЧ-2 has no such row).
+    // Rows 23 (when the view carries a rounding) and 24 (always): a sale only.
     if !is_return {
-        let to_pay = r.total_kop + r.rounding_kop.unwrap_or(0);
-        out.push(PrintItem::split_bold(lbl::TO_PAY, with_currency(to_pay)));
+        if let Some(rnd) = r.rounding_kop {
+            out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
+        }
+        out.push(PrintItem::split_bold(
+            lbl::TO_PAY,
+            with_currency(after_rounding),
+        ));
     }
     // Row 25: change for a cash payment, when the view carries it.
     if let Some(change) = r.change_kop {
