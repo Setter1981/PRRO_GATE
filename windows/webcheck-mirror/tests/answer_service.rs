@@ -904,6 +904,36 @@ fn a_refusal_that_does_not_prove_it_was_not_issued_is_kept_for_a_person() {
     assert_eq!(service.sell("1.00")["ret"], true);
 }
 
+/// A document waiting for a person's ruling: asked about once, 1C is told so in the gateway's words
+/// (never "outcome not known, repeat it"), it is left to a person, and the register sells on — also
+/// when the document had been "in progress" before and held the register.
+#[test]
+fn a_document_waiting_for_a_ruling_is_told_as_it_is_and_blocks_nothing() {
+    let waits = Say::Refuse(202, "AWAITS_OPERATOR_RULING");
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service) = ready(folder.path());
+    gateway.says(&[waits.clone(), Say::Issued]);
+    assert_eq!(
+        service.sell("1.00")["error"]["text"],
+        "відмова (AWAITS_OPERATOR_RULING)"
+    );
+    let keys = gateway.keys();
+    assert_eq!(keys.len(), 1, "asked once");
+    let state = service.state();
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(state["orphans"][0]["key"], keys[0]);
+    assert_eq!(state["orphans"][0]["outcome"], "unknown");
+    assert_eq!(service.sell("2.00")["ret"], true);
+
+    let folder = tempfile::tempdir().unwrap();
+    let (gateway, mut service, key) = with_held(folder.path());
+    gateway.says(&[waits, Say::Issued]);
+    assert_eq!(service.sell("2.00")["ret"], true);
+    let state = service.state();
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(state["orphans"][0]["key"], key);
+}
+
 // ── a person's way out ──────────────────────────────────────────────────────
 
 #[test]

@@ -41,7 +41,7 @@ use crate::answer::{
 };
 use crate::heartbeat::{self, kind, rfc3339_utc, Heartbeat, ANSWER_COMPONENT};
 use crate::printing::{self, Paper, Printer};
-use crate::run::{busy_wait, is_gateway_busy};
+use crate::run::{awaits_a_person, busy_wait, is_gateway_busy};
 use crate::service::{refused as service_refused, StopSignal, EXIT_NOT_STARTED, EXIT_REFUSED};
 use crate::translate::{Config, ADD_IN_CALL};
 
@@ -1653,6 +1653,12 @@ impl Engine {
             // How long may be slept so that one more question still gets its answer.
             let room = left(until).saturating_sub(self.timing.least);
             let ask_again = !once && !room.is_zero();
+            if awaits_a_person(&reply) {
+                // The gateway has the document and a person decides about it: asking again does not
+                // settle it, and the register sells on meanwhile. 1C is told so in the gateway's
+                // words; the document is left to a person here too, as an unclear one is.
+                return Outcome::Unclear(gateway_fault(&reply.body).unwrap_or_else(Fault::no_answer));
+            }
             if reply.status == 202 {
                 in_doubt = true;
                 // With no answer lost under this key before, this one is about the request just
