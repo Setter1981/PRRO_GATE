@@ -576,8 +576,9 @@ async fn a_rounded_return_pays_back_the_rounded_sum() {
     assert_eq!(down.answer["cash_rounding_kopecks"], -13);
     assert_eq!(down.answer["to_pay_kopecks"], 1000);
     assert_eq!(down.drawer_delta, -1000);
-    // The return's form (ФКЧ-2) has no «ДО СПЛАТИ» row.
+    // The return's print has no «ДО СПЛАТИ»: what was given back is its payment line.
     assert_eq!(down.printed, ["СУМА 10.13 грн", "ЗАОКРУГЛЕННЯ -0.13"]);
+    assert_eq!(printed(&down.answer, &["ГОТІВКА"]), ["ГОТІВКА 10.00 грн"]);
 
     let up = issue(&s, &r, &cash_return("up", 2046, 4, 2050)).await;
     assert!(

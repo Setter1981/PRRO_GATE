@@ -816,9 +816,9 @@ or with 0, a receipt is what it always was, a cash total that is no multiple of 
   a return, the limit on a cash settlement and the drawer all count it. The goods' total, the
   declared total, the taxes and the turnover in the Z stay without it.
 - The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; the receipt prints «СУМА» (before
-  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» (the return's form has no «ДО СПЛАТИ»); X, Z and the
-  period report show the totals rounded down and up, of sales and of returns, when they are not
-  zero.
+  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» — a return prints no «ДО СПЛАТИ», the sum given back is
+  its payment line («ГОТІВКА»); X, Z and the period report show the totals rounded down and up, of
+  sales and of returns, when they are not zero.
 - The cash console never rounds. A return issued there for a rounded sale gives back the goods'
   total, not what was paid.
 
