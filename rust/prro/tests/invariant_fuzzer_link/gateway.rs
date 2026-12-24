@@ -218,8 +218,11 @@ pub struct Answer {
     pub status: u16,
     /// The document's state on a success, the error code otherwise.
     pub code: String,
+    /// Of a success, and of `AWAITS_OPERATOR_RULING` / a Z report that waits for a person.
     pub document_id: Option<String>,
     pub fiscal_id: Option<String>,
+    /// The tax service's number of the document that waits for a person.
+    pub server_fiscal_no: Option<String>,
     pub message: String,
 }
 
@@ -727,13 +730,15 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
             code: cr.document_state,
             document_id: Some(cr.document_id),
             fiscal_id: cr.fiscal_id,
+            server_fiscal_no: None,
             message: String::new(),
         },
         IngressBody::Error(er) => Answer {
             status: resp.http_status,
             code: er.error_code,
-            document_id: None,
+            document_id: er.document_id,
             fiscal_id: None,
+            server_fiscal_no: er.server_fiscal_no,
             message: er.error_message,
         },
         IngressBody::XReport(_) => unreachable!("no X-report in this lane"),
@@ -771,6 +776,7 @@ pub async fn ask_about(gw: &Gw, fn_id: &str, idem: &str) -> Answer {
             .unwrap_or_default(),
         document_id: text("document_id"),
         fiscal_id: text("fiscal_id"),
+        server_fiscal_no: text("server_fiscal_no"),
         message: text("error_message").unwrap_or_default(),
     }
 }
