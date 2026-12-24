@@ -228,8 +228,34 @@ confirmation right after its send refuses nothing (bd `PRRO_GATE-dhll`): the `Se
 has issued the document, the question only tries to fetch the receipt early, so an answer that does
 not name the document — behind, empty (`INLINE_CONFIRM_EMPTY_ANSWER`, Warning) or another number
 (`INLINE_CONFIRM_DRIFT`, Error) — is recorded and nothing more: the document stays `SENT`, its
-request open, and the online convergence settles it. Open: a person has no ruling on a document
-that waits for good (bd `PRRO_GATE-r2vs`).
+request open, and the online convergence settles it. Open: a person has no action on a document
+that WAITS `SENT` for good; one the probe sent to manual reconciliation has the recheck below.
+
+**«Перевірити в ДПС ще раз»** (`services/reconciliation/document_recheck.rs`, `prro admin
+recheck-document` and the maintenance page; operator's decision 2026-12-23, bd `PRRO_GATE-r2vs`): a
+document the `SENT` probe sent to manual reconciliation (an empty answer, a check that is not ours,
+"not found") is asked about AGAIN through the same probe — the action decides nothing itself and
+sends nothing. One transaction makes the operator-only move back to `SENT`
+(`fiscal_documents::return_probe_escalated_to_sent_tx` — an operator-only edge out of
+`REQUIRES_MANUAL_RECONCILIATION`, for a probe's escalation only, never after a person's ruling), reopens the document's request if the inbox reaper closed it, and writes
+`OPERATOR_DOCUMENT_RECHECK_REQUESTED`; then, outside any transaction, the convergence tick's own
+arms ask (a document of an offline session is left to the drain). A document never leaves manual
+reconciliation without the question being put or a pass that is going to put it: refused on a
+stopped register, for an online document of a register that is not `ONLINE`, and while the
+register's current shift is in manual reconciliation. A reopened request was answered "rejected" to
+its client: confirmed now, the answer says a receipt rung again meanwhile is a second real one.
+
+**Ruled out / undecided** (step A; bd `PRRO_GATE-4j3w`): a document is *ruled out* when it is
+`REQUIRES_MANUAL_RECONCILIATION` with `chain_superseded_at` — a person ruled it "not accepted",
+online or offline; without the mark it is *undecided* and waits for a person. ONE definition,
+`fiscal_documents::is_ruled_out` / `is_undecided` (and their SQL constants); derived, never stored.
+An online `NotAccepted` ruling stamps the mark in its own transaction and returns the Z number to
+the counter; the chain does not move; the shift is open again and its next Z — an automatic one
+included (a new attempt, see the gateway's own requests) — carries that number. The orphan check
+(`backlog_drain::dead_anchor_of`) and the ledger oracle (`invariant_scan`) count a ruled-out opening
+or closing document as dead, an undecided one as live: a shift whose closing documents are all dead
+goes to manual reconciliation, never `CLOSED`. Online rulings made before this version carry no mark
+and stay undecided (no backfill — operator's decision 2026-12-24).
 
 **The gateway's own requests** — the automatic Z of a shift (`auto_z`) and the BEGIN of an offline
 session (`inline`) — have no cash program to send them again under a new key, so each is made in
