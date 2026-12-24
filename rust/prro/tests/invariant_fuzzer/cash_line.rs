@@ -467,8 +467,9 @@ enum Look {
 pub async fn check_x(
     pool: &SqlitePool,
     fiscal_number: &str,
-    turnover: &serde_json::Value,
+    turnover: &str,
 ) -> Result<Sums, String> {
+    let turnover: serde_json::Value = serde_json::from_str(turnover).expect("the X's body");
     let shift: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
             .bind(fiscal_number)
