@@ -277,7 +277,7 @@ pub struct CanonicalErrorResponse {
     /// CONSUMER NOTE — `error_code == "IN_PROGRESS"` (HTTP 202) is the ONE
     /// non-terminal value: the receipt is still being fiscalized (a replay of
     /// an in-flight key), NOT rejected.  A blocking client (the WebCheck COM
-    /// shim) MUST re-poll (`GET /v1/status/:fn` or a bounded re-POST) rather
+    /// shim) MUST re-poll (`GET /v1/request/:fn?key=…` or a bounded re-POST) rather
     /// than surface it to the cashier as a failure — it switches on the HTTP
     /// status (202 = retry), not just `ok:false`.  Every OTHER `error_code`
     /// here is terminal for this submission.
@@ -292,6 +292,15 @@ pub struct CanonicalErrorResponse {
     /// still open, as the tax service named it.  Absent from the JSON otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_fiscal_number: Option<String>,
+}
+
+/// `GET /v1/request/:fn` — `404 REQUEST_NOT_FOUND`: the error envelope, then the key as the
+/// gateway read it from the query, so that a caller that encoded it wrongly sees the difference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestNotFound {
+    #[serde(flatten)]
+    pub answer: CanonicalErrorResponse,
+    pub key: String,
 }
 
 /// RS-2 piece-6 — read-only status envelope for `GET /v1/status/:fn` (the

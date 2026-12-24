@@ -72,7 +72,7 @@ the print service (`print-contract`, `print-service`), and the contract crates (
 
 **Request flow (all paths under `rust/prro/src/`):**
 ```
-runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn, GET /v1/print/:fn
+runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn, GET /v1/print/:fn, GET /v1/request/:fn
   → runtime/ingress/{preflight,convert,handler}.rs  ← validate + normalize to the canonical command
   → db/repositories/ingress_inbox.rs                ← idempotent inbox row (NEW/PROCESSING/DONE/…)
   → services/write_path/inline.rs                   ← drives the stages, single-writer per fiscal_number
@@ -232,8 +232,13 @@ Open: a tax service that stays behind for good leaves the document `SENT` withou
 no `crypto.provider` key in `config/mod.rs`; `prro_sidecar` is a separate binary, not the gateway's
 signing path.
 
-**Health endpoints:** the gateway's ingress router serves exactly three routes —
-`POST /v1/ingress/:source`, `GET /v1/status/:fn` and the read-only reprint route `GET /v1/print/:fn`
+**Health endpoints:** the gateway's ingress router serves exactly four routes —
+`POST /v1/ingress/:source`, `GET /v1/status/:fn`, the read-only reprint route `GET /v1/print/:fn`
+and the read-only `GET /v1/request/:fn?key=…` (what a repeat of the request with that idempotency
+key would be answered now, built by the same function as the POST's replay answer; `404
+REQUEST_NOT_FOUND` = no request under the key — a POST still on its way may arrive after it, so a
+caller asks once the lost connection is closed; it takes no lease, issues and writes nothing, and
+an X report is never on record)
 (`runtime/ingress/server.rs`; `?print=1` on the POST adds the print block). `/health/live` and
 `/health/ready` exist only in the **`prro_sidecar`** binary; `/health/startup` and `/metrics` are NOT
 implemented anywhere in Rust.
