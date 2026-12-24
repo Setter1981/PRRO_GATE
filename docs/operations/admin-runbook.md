@@ -805,6 +805,59 @@ says now.
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
 | `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
+### 6d.5 Cash rounding, a text article code and the accepted sources (the ingress contract)
+
+**Cash rounding.** A sale or a return may state `cash_rounding_kopecks` in its payload: signed
+kopecks, above zero — the customer pays more than the goods come to, below — less. The calling
+program computes it; the gateway checks it, signs it and never rounds by itself. Without the field,
+or with 0, a receipt is what it always was, a cash total that is no multiple of 10 kopecks included.
+
+- What is owed is the goods' total plus the rounding: the change, the underpayment, the exact sum of
+  a return, the limit on a cash settlement and the drawer all count it. The goods' total, the
+  declared total, the taxes and the turnover in the Z stay without it.
+- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; the receipt prints «СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» (the return's form has no «ДО СПЛАТИ»); X, Z and the
+  period report show the totals rounded down and up, of sales and of returns, when they are not
+  zero.
+- The cash console never rounds. A return issued there for a rounded sale gives back the goods'
+  total, not what was paid.
+
+Refused before anything is minted (422), in this order, after the declared total's check:
+
+| Code | Refused |
+|------|---------|
+| `CASH_ROUNDING_TOO_LARGE` | more than 50 kopecks either way |
+| `CASH_ROUNDING_WITHOUT_CASH` | no cash payment on the receipt |
+| `CASH_ROUNDING_WITH_NON_CASH` | a non-cash payment beside the cash |
+| `CASH_ROUNDING_TOTAL_NOT_POSITIVE` | nothing left to pay |
+| `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded total is no multiple of 10 kopecks |
+| `CASH_ROUNDING_NOT_SUPPORTED` | a rounding on a command that is neither a sale nor a return |
+
+The National Bank's table (to a whole or a half hryvnia) is not enforced. A receipt rounded otherwise
+is issued and noted once, on its document:
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is not the table's (`goods_kop`, `rounding`, `table_rounding`). Not written when the table would take the total to zero. |
+
+**Article code.** `article_code` of a line is a number or text (`"А-12"`, `"007"`), signed and
+printed exactly as given; `101` and `"101"` are the same code. Blank text, more than 64 characters,
+a control character or one that is not in windows-1251 is refused `ARTICLE_CODE_INVALID` (422).
+
+**Accepted sources.** `<source>` of `POST /v1/ingress/<source>` is one of the names listed in the
+configuration, any other answers `404 UNKNOWN_SOURCE`:
+
+```toml
+[ingress]
+sources = ["webcheck", "pos-b"]   # default: ["webcheck"]
+```
+
+The list replaces the default — keep `webcheck` in it if a program uses it. A name is lower-case
+Latin letters, digits, `-` and `_`, at most 32 characters; a bad name or an empty list stops the
+gateway at start with the reason. Every source sends the same payload and gets the same answers. The
+name is a **label that is not stored**: neither the inbox nor the document says which source a
+request came through, and a register's idempotency keys are shared by all of them.
+
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
 The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,

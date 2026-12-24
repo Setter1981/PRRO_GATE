@@ -34,7 +34,7 @@
 //!   * <P> extras — barcode CD, UKTZED CZD, TX/TX1 tax groups, <CA>
 //!     excise children, per-item <D>/<S> via `adjustments: Vec`.
 //!   * <M> extras — EPZ slip attrs (PA/PB/PC/PD/PE/PF/PSNM/RRN) +
-//!     cash-only RM/SMP.
+//!     cash-only RM/SMB/SMM/SMP.
 //!   * Check-level <D TR="1"> / <S TR="1"> with auto-tracked
 //!     `p_item_numbers` driving <NI> children (caller may override
 //!     with an explicit subset for POS-precomputed cases).
