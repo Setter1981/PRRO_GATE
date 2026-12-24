@@ -224,6 +224,11 @@ pub(crate) mod codes {
     // STOP-O3-1 fix (a) — pre-mint offline shift-lifecycle refusals (503).
     pub const OFFLINE_LIFECYCLE_NO_SESSION: &str = "OFFLINE_LIFECYCLE_NO_SESSION";
     pub const OFFLINE_LIFECYCLE_POOL_EMPTY: &str = "OFFLINE_LIFECYCLE_POOL_EMPTY";
+    /// Not carried by a `FiscalError`: the ingress's own 202 answer for a request whose document
+    /// rests in manual reconciliation with nobody having ruled on it
+    /// (`fiscal_documents::is_undecided`) — the first answer and every replay
+    /// (`replay::awaits_ruling`). The request is not closed: a person decides.
+    pub const AWAITS_OPERATOR_RULING: &str = "AWAITS_OPERATOR_RULING";
     /// Replay-resolve of a doc in the non-issued terminal `Aborted` (a refusal
     /// landed there).  The original refusal reason is not stored on the row, so
     /// the replay surfaces a generic refusal (`OfflineRefused`/503).
@@ -541,6 +546,7 @@ mod tests {
         ] {
             assert_eq!(http(c), 503, "{c} must route to 503 (OfflineRefused)");
         }
+        assert_eq!(http(codes::AWAITS_OPERATOR_RULING), 202);
         for c in [
             codes::SHIFT_MANUAL_RECON,
             codes::SHIFT_IN_ERROR,

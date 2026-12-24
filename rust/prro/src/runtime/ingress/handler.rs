@@ -71,12 +71,15 @@ use super::dto::{
     XReportPayload, SCHEMA_VERSION,
 };
 use super::policy::{classify_command, CommandClass};
-use super::replay::{conflict_response, resolve_replay, ReplayResolution};
+use super::replay::{awaits_ruling, conflict_response, resolve_replay, ReplayResolution};
 use super::seam::{FiscalError, FiscalOutcome, WritePathEntry};
+use crate::admin_ui::glossary;
 use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
+use crate::db::repositories::fiscal_documents::{self, UndecidedDocument};
 use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::db::repositories::node_state;
 use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
 
@@ -110,6 +113,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         "IDEMPOTENCY_CONFLICT" => 409,
         // still-processing replay — a "retry", not a terminal failure.
         "IN_PROGRESS" => 202,
+        // The document rests in manual reconciliation and nobody ruled on it: not refused, not
+        // settled either; a person decides (`replay::awaits_ruling`).
+        "AWAITS_OPERATOR_RULING" => 202,
         // RS-3 unwired — distinct, retriable, NOT a 2xx phantom success.
         "NOT_IMPLEMENTED" => 501,
         // client/control errors → 422 (unprocessable) / 400 (malformed).
@@ -329,8 +335,63 @@ fn err(request_id_hex: &str, error_code: &str, message: String) -> IngressRespon
             error_message: message,
             config_drift: false,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         }),
     }
+}
+
+/// The refusal of a Z report whose shift still has unsettled receipts (`Z_QUIESCENCE_PENDING`). When
+/// one of them waits for a PERSON (`fiscal_documents::undecided_documents`), the text names every such
+/// document and what to do, and the first is carried in its own fields; else — the receipts settle by
+/// themselves — the plain text. Read-only, after the refusal: a failed read leaves the plain text.
+async fn z_quiescence_pending(
+    request_id_hex: &str,
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+) -> IngressResponse {
+    let code = codes::Z_QUIESCENCE_PENDING;
+    let mut resp = err(
+        request_id_hex,
+        code,
+        format!("node refused fiscalization ({code})"),
+    );
+    let shift = match node_state::get(main_pool, fiscal_number).await {
+        Ok(ns) => ns.and_then(|ns| ns.current_shift_id),
+        Err(_) => None,
+    };
+    let waiting: Vec<UndecidedDocument> =
+        fiscal_documents::undecided_documents(main_pool, fiscal_number)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.blocks_z_report() && shift.is_some() && d.shift_id == shift)
+            .collect();
+    if let (Some(first), IngressBody::Error(e)) = (waiting.first(), &mut resp.body) {
+        e.error_message = waiting
+            .iter()
+            .map(z_waits_for)
+            .collect::<Vec<_>>()
+            .join(" ");
+        e.document_id = Some(request_id_to_string(first.document_id.as_bytes()));
+        e.server_fiscal_no = first.server_fiscal_no.clone();
+    }
+    resp
+}
+
+/// One document the Z report waits for: which, and what settles it.
+fn z_waits_for(d: &UndecidedDocument) -> String {
+    let number = d
+        .server_fiscal_no
+        .clone()
+        .unwrap_or_else(|| d.lnd.to_string());
+    let kind = glossary::doc_type(d.doc_type.as_str()).unwrap_or(d.doc_type.as_str());
+    let action = if d.probe_escalated {
+        "Натисніть «Перевірити в ДПС ще раз» на сторінці «Обслуговування»."
+    } else {
+        "Зверніться до адміністратора."
+    };
+    format!("Z-звіт не прийнято: документ № {number} ({kind}) очікує рішення. {action}")
 }
 
 /// Wrap a pre-built error envelope (from the replay resolver / conflict),
@@ -439,6 +500,11 @@ enum OutcomeDisposition {
     /// re-polls).  Keeping first-pass and replay on ONE 202 shape is the
     /// parity the DTO promises.
     InProgress,
+    /// `RequiresManualReconciliation`: nobody ruled on the document yet (the
+    /// seam's contract — a ruled-out one is `Err`).  → `202
+    /// AWAITS_OPERATOR_RULING`, or the accepted answer for a receipt issued
+    /// offline, as the replay path answers both.
+    AwaitsRuling,
     /// A terminal FAILURE state via `Ok` — a seam contract breach (failures
     /// must be `Err(FiscalError)`) → the caller audits + 500s it.
     Breach,
@@ -457,9 +523,9 @@ fn classify_outcome(state: DocState) -> OutcomeDisposition {
         | DocState::Kvt1
         | DocState::Kvt2
         | DocState::ErrorRetryable => OutcomeDisposition::InProgress,
+        DocState::RequiresManualReconciliation => OutcomeDisposition::AwaitsRuling,
         DocState::Rejected
         | DocState::Cancelled
-        | DocState::RequiresManualReconciliation
         // Aborted is a non-issued terminal FAILURE — a refusal always returns
         // Err(FiscalError), so an Aborted document_state on an Ok outcome is a
         // seam-contract breach (same class as Rejected/Cancelled).
@@ -982,6 +1048,23 @@ async fn handle_command_unobserved(
                     "IN_PROGRESS",
                     "the submission is still being processed; retry".to_string(),
                 ),
+                // A receipt issued offline is issued whatever is decided about its delivery: the
+                // same accepted answer as the replay's.
+                OutcomeDisposition::AwaitsRuling if fo.offline.is_some() => build_success(
+                    &rid_hex,
+                    cmd.command_type,
+                    &cmd.payload.totals,
+                    change_kopecks,
+                    &FiscalOutcome {
+                        document_state: DocState::OfflineLocalAck,
+                        ..fo
+                    },
+                ),
+                OutcomeDisposition::AwaitsRuling => wrap_error(awaits_ruling(
+                    &rid_hex,
+                    &request_id_to_string(fo.document_id.as_bytes()),
+                    fo.fiscal_id.as_deref(),
+                )),
                 // A terminal FAILURE state via `Ok` is a seam contract breach
                 // (failures must be `Err(FiscalError)`).  Audit + 500 rather
                 // than mint a phantom 200/202 success.
@@ -1185,6 +1268,9 @@ async fn handle_command_unobserved(
                         "DPS rejected the receipt".to_string(),
                     ),
                 },
+                FiscalError::OfflineRefused { code, .. } if code == codes::Z_QUIESCENCE_PENDING => {
+                    z_quiescence_pending(&rid_hex, main_pool, listener_fn).await
+                }
                 // M1 — the precise node-mode `code` IS the error_code (all → 503).
                 FiscalError::OfflineRefused { code, .. } => err(
                     &rid_hex,
@@ -2445,7 +2531,12 @@ mod tests {
                 "{s:?} is in-flight → 202 IN_PROGRESS"
             );
         }
-        for s in [Rejected, Cancelled, RequiresManualReconciliation] {
+        // Nobody ruled on it yet (a ruled-out document is `Err`): neither done nor failed.
+        assert_eq!(
+            classify_outcome(RequiresManualReconciliation),
+            OutcomeDisposition::AwaitsRuling
+        );
+        for s in [Rejected, Cancelled] {
             assert_eq!(
                 classify_outcome(s),
                 OutcomeDisposition::Breach,

@@ -9,9 +9,9 @@
 //!
 //! 1. one `with_immediate`: the operator-only move back to `SENT`
 //!    ([`fiscal_documents::return_probe_escalated_to_sent_tx`]), the document's request reopened if
-//!    the inbox reaper has closed it ([`ingress_inbox::reopen_reaped_request_tx`]: `stage_finalize`
-//!    completes a document only with its request open), and the audit row
-//!    [`DOCUMENT_RECHECK_REQUESTED_EVENT`];
+//!    the inbox reaper of an earlier version has closed it
+//!    ([`ingress_inbox::reopen_reaped_request_tx`]: `stage_finalize` completes a document only with
+//!    its request open), and the audit row [`DOCUMENT_RECHECK_REQUESTED_EVENT`];
 //! 2. outside any transaction: `online_convergence::converge_document` — the convergence tick's own
 //!    arms. A document of an OFFLINE SESSION is not taken that way: the drain owns it (with the
 //!    return-online probe), under another lock, and it asks while it delivers the session;
@@ -29,9 +29,11 @@
 //! `GOING_OFFLINE`; in `STOP_MODE`, `BLOCKED` and `CRYPTO_DEGRADED` nothing asks until the register
 //! is returned to work. A document of an offline session is asked about by the drain.
 //!
-//! **A reopened request** was answered "rejected" to its client. It answers "accepted" only once the
-//! document is confirmed; not confirmed again, the reaper closes it as before. A sale rung again in
-//! the meantime is a second real receipt: [`SECOND_RECEIPT_WARNING`].
+//! **The request of a document nobody ruled on stays open** (the reaper leaves it, the client is told
+//! `AWAITS_OPERATOR_RULING`), so there is as a rule nothing to reopen. **A reopened request** is one
+//! an earlier version closed "rejected" and answered so to its client. It answers "accepted" only
+//! once the document is confirmed; not confirmed again, it stays open as any other. A sale rung
+//! again in the meantime is a second real receipt: [`SECOND_RECEIPT_WARNING`].
 //!
 //! The action never touches the node's mode. The probe does, on its not-found road
 //! (`sent_not_found`): a repeated "not found" stops the register again, as the first did.

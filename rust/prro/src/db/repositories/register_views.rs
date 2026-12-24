@@ -9,7 +9,7 @@
 use sqlx::SqlitePool;
 
 use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
-use super::fiscal_documents::ruled_out_sql;
+use super::fiscal_documents::{ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL};
 use crate::db::models::enums::Severity;
 
 /// The register's current shift: who opened it and when.
@@ -214,6 +214,10 @@ pub struct HeldOfflineDocument {
 /// offline-issued document of the SAME offline session at a HIGHER local number than a
 /// document the ruling took out (`fiscal_documents::is_ruled_out`; one ruled out ONLINE is of no
 /// offline session).
+///
+/// NOT listed: a document in manual reconciliation that nobody ruled on and that has a tax-service
+/// number (`fiscal_documents::UNDECIDED_WITH_NUMBER_SQL`) — the tax service answered its send and may
+/// hold it, so issued again it would be a second receipt. It waits for a person.
 pub async fn held_offline_documents(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -223,7 +227,8 @@ pub async fn held_offline_documents(
                 fd.total_sum_kop, fd.payload_json, fd.state = 'CANCELLED' \
          FROM fiscal_documents fd \
          WHERE fd.fiscal_number = ?1 AND fd.offline_fiscal_no IS NOT NULL \
-           AND (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND ((fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                 AND NOT {UNDECIDED_WITH_NUMBER_SQL}) \
                 OR (fd.state = 'CANCELLED' AND EXISTS ( \
                       SELECT 1 FROM fiscal_documents h \
                        WHERE h.fiscal_number = fd.fiscal_number \

@@ -894,15 +894,24 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftPendingRow {
 /// scoped to the current shift + SELL/RETURN only:
 ///   PREPARED, SIGNED, ENCRYPTED, SENDING, SENT, KVT1, KVT2, ERROR_RETRYABLE.
 /// Issued (`ACK` / `OFFLINE_LOCAL_ACK`) are NOT pending — they are what the
-/// aggregate counts. Terminal non-issued (`REJECTED` / `CANCELLED` /
-/// `REQUIRES_MANUAL_RECONCILIATION`) are NOT pending — they neither block
-/// nor count. Read-only (`fetch_all`), runtime `query_as`, NO write-tx.
+/// aggregate counts. Terminal non-issued (`REJECTED` / `CANCELLED`) are NOT
+/// pending — they neither block nor count.
+///
+/// **In manual reconciliation** the document's standing decides ([`is_ruled_out`]'s table):
+/// - UNDECIDED with a tax-service number — BLOCKS, whatever its origin
+///   ([`UNDECIDED_WITH_NUMBER_SQL`]): the tax service answered its send, so it may hold it, and the
+///   Z neither counts it nor may leave it out. A person settles it first (`recheck-document`, a
+///   ruling);
+/// - undecided without a number — does not block and is not counted, as before;
+/// - RULED OUT — does not block and is not counted: the tax service does not have it.
+///
+/// Read-only (`fetch_all`), runtime `query_as`, NO write-tx.
 pub async fn list_shift_pending_receipts_for_z_quiescence(
     pool: &SqlitePool,
     fn_id: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<Vec<(DocumentId, DocState)>> {
-    let rows = sqlx::query_as::<_, ShiftPendingRow>(
+    let rows = sqlx::query_as::<_, ShiftPendingRow>(&format!(
         "SELECT document_id, state \
          FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
@@ -910,19 +919,10 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
            AND ( \
                  state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT', \
                            'KVT1','KVT2','ERROR_RETRYABLE') \
-                 OR ( \
-                   /* A.3 / C10 (design v3 §9.3 ruling): a post-SENT online RMR \
-                      doc is ISSUED-BUT-UNCONFIRMED (lnd consumed, sfn set, seed \
-                      advanced) — DPS may still hold it, so Z-quiescence MUST \
-                      BLOCK on it rather than close the shift over it.  Aggregation \
-                      is unchanged (counts only ACK/OFFLINE_LOCAL_ACK = confirmed). */ \
-                   state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                   AND offline_fiscal_no IS NULL \
-                   AND server_fiscal_no IS NOT NULL AND server_fiscal_no != '' \
-                 ) \
+                 OR {UNDECIDED_WITH_NUMBER_SQL} \
                ) \
-         ORDER BY lnd",
-    )
+         ORDER BY lnd"
+    ))
     .bind(fn_id)
     .bind(DbShiftId(shift_id))
     .fetch_all(pool)
@@ -969,6 +969,21 @@ pub struct TerminalOutcome {
     /// as the request's `id_offline`.  Never `offline_fiscal_no` — that is our ordinal of the
     /// consumed code, a number nobody outside the gateway knows.  `None` for an online receipt.
     pub offline_code: Option<String>,
+    /// `chain_superseded_at IS NOT NULL` — the mark of a person's "not accepted" ruling. Read
+    /// through [`TerminalOutcome::is_undecided`] / [`TerminalOutcome::is_ruled_out`].
+    pub chain_superseded: bool,
+}
+
+impl TerminalOutcome {
+    /// The document waits for a person's ruling ([`is_undecided`]): nobody is told it failed.
+    pub fn is_undecided(&self) -> bool {
+        is_undecided(self.state.as_str(), self.chain_superseded)
+    }
+
+    /// A person ruled the document "not accepted" ([`is_ruled_out`]): it failed.
+    pub fn is_ruled_out(&self) -> bool {
+        is_ruled_out(self.state.as_str(), self.chain_superseded)
+    }
 }
 
 // Manual `FromRow` (CS-1b): `state` / `doc_type` are the pure (sqlx-free)
@@ -989,6 +1004,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TerminalOutcome {
             business_ts: row.try_get("business_ts")?,
             issued_offline: row.try_get("issued_offline")?,
             offline_code: row.try_get("offline_code")?,
+            chain_superseded: row.try_get("chain_superseded")?,
         })
     }
 }
@@ -1059,7 +1075,8 @@ where
         "SELECT lower(hex(document_id)) AS document_id, \
                 state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop, \
                 business_ts, offline_fiscal_no IS NOT NULL AS issued_offline, \
-                NULLIF(offline_dps_code, '') AS offline_code \
+                NULLIF(offline_dps_code, '') AS offline_code, \
+                chain_superseded_at IS NOT NULL AS chain_superseded \
          FROM fiscal_documents \
          WHERE request_id = ? \
          LIMIT 1",
@@ -1461,11 +1478,9 @@ pub struct ProbeEscalatedDocument {
 impl ProbeEscalatedDocument {
     /// Whether the register refuses the Z report of the shift while this document rests in manual
     /// reconciliation — [`list_shift_pending_receipts_for_z_quiescence`]'s own condition for that
-    /// state: a receipt issued ONLINE that has its server number.
+    /// state: an undecided receipt that has its server number, issued online or offline.
     pub fn blocks_z_report(&self) -> bool {
-        is_z_quiescence_receipt(self.doc_type)
-            && self.offline_fiscal_no.is_none()
-            && self.server_fiscal_no.is_some()
+        is_z_quiescence_receipt(self.doc_type) && self.server_fiscal_no.is_some()
     }
 }
 
@@ -1553,6 +1568,69 @@ where
             },
             escalated_at: r.8,
         })
+        .collect())
+}
+
+/// A document in manual reconciliation nobody ruled on ([`undecided_documents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub doc_type: DocType,
+    /// The number its send was answered with, if it was.
+    pub server_fiscal_no: Option<String>,
+    pub shift_id: Option<ShiftId>,
+    /// The `SENT` probe sent it there ([`probe_escalated_documents`]): the recheck may settle it.
+    /// Otherwise the administrator does.
+    pub probe_escalated: bool,
+}
+
+impl UndecidedDocument {
+    /// Whether the Z report of the document's shift waits for it —
+    /// [`list_shift_pending_receipts_for_z_quiescence`]'s own condition for an undecided document.
+    pub fn blocks_z_report(&self) -> bool {
+        is_z_quiescence_receipt(self.doc_type) && self.server_fiscal_no.is_some()
+    }
+}
+
+/// The undecided documents of `fiscal_number` ([`is_undecided`]), by `lnd`, with what a person needs
+/// to act on them: the refusal of a Z report and the maintenance page name them. Pool reads only.
+pub async fn undecided_documents(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<UndecidedDocument>> {
+    type Row = (
+        DbDocumentId,
+        i64,
+        DbDocType,
+        Option<String>,
+        Option<DbShiftId>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT document_id, lnd, doc_type, NULLIF(server_fiscal_no, ''), shift_id \
+         FROM fiscal_documents \
+         WHERE fiscal_number = ? AND {UNDECIDED_SQL} \
+         ORDER BY lnd"
+    ))
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let probe = probe_escalated_documents(pool, fiscal_number).await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, lnd, doc_type, server_fiscal_no, shift_id)| UndecidedDocument {
+                document_id: document_id.0,
+                lnd,
+                doc_type: doc_type.0,
+                server_fiscal_no,
+                shift_id: shift_id.map(|s| s.0),
+                probe_escalated: probe.iter().any(|p| p.document_id == document_id.0),
+            },
+        )
         .collect())
 }
 
@@ -1781,6 +1859,14 @@ pub(crate) const RULED_OUT_SQL: &str = ruled_out_sql!("");
 /// [`is_undecided`] over the bare columns of `fiscal_documents`.
 pub(crate) const UNDECIDED_SQL: &str =
     "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL)";
+
+/// [`is_undecided`] with a tax-service number, over the bare columns of `fiscal_documents`: the tax
+/// service answered the document's send, so it may hold it. The shift's Z waits for such a receipt
+/// ([`list_shift_pending_receipts_for_z_quiescence`]) and nobody is told to issue it again
+/// (`register_views::held_offline_documents`).
+pub(crate) const UNDECIDED_WITH_NUMBER_SQL: &str =
+    "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL \
+      AND COALESCE(server_fiscal_no, '') != '')";
 
 /// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
 pub(crate) const NEVER_OWED_SQL: &str = "(state IN ('CANCELLED','ABORTED') \

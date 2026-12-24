@@ -526,9 +526,9 @@ pub enum RecheckRequest {
 
 /// What the recheck of `document_id` must do with its request row. Reads only.
 ///
-/// - `PROCESSING` (the reaper has not come yet) — nothing;
+/// - `PROCESSING` — nothing: the reaper leaves the request of a document nobody ruled on open;
 /// - `REJECTED` — to be reopened, only when the REAPER closed it for a document in manual
-///   reconciliation. The row itself holds no reason (`error_text` is written by nobody); the
+///   reconciliation, as it did before it knew an undecided document from a failed one. The row itself holds no reason (`error_text` is written by nobody); the
 ///   reaper's audit row, written in the transaction that closes it
 ///   (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's state), is what is asked;
 /// - `DONE` of a document issued OFFLINE — nothing: the reaper closed it when the receipt was issued
@@ -578,7 +578,7 @@ pub async fn recheck_request(
 ///
 /// Guarded on the state and the document's id; WHO closed the row is the caller's check
 /// ([`recheck_request`]). `processed_at` is now: the reaper's age gate starts again. Should the
-/// document return to manual reconciliation, the reaper closes the row as it closed it before.
+/// document return to manual reconciliation, the row stays open until a person rules on it.
 /// Returns `true` — exactly this row was reopened; `false` — nothing was written.
 pub async fn reopen_reaped_request_tx(
     tx: &mut WriteTxConn<'_>,

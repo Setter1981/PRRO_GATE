@@ -696,6 +696,8 @@ fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
         error_message: format!("nothing printed: {}", e.code()),
         config_drift: false,
         other_fiscal_number: None,
+        document_id: None,
+        server_fiscal_no: None,
     };
     let wrapped = WithPrint {
         answer: &body,
@@ -998,6 +1000,8 @@ pub(super) fn adapter_error(
         error_message,
         config_drift: false,
         other_fiscal_number: None,
+        document_id: None,
+        server_fiscal_no: None,
     };
     (status, Json(body)).into_response()
 }

@@ -33,7 +33,7 @@ use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::DocType;
 use crate::db::repositories::fiscal_documents::{
-    self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation,
+    self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
@@ -258,8 +258,14 @@ async fn not_confirmed_lines(
     csrf: &str,
     key_loaded: Option<bool>,
 ) -> sqlx::Result<String> {
+    // The receipts the Z report waits for that the recheck does not settle: which, and who does.
+    let mut out: String = fiscal_documents::undecided_documents(pool, fiscal_number)
+        .await?
+        .iter()
+        .filter(|d| d.blocks_z_report() && !d.probe_escalated)
+        .map(awaits_administrator_line)
+        .collect();
     let mut conn = pool.acquire().await?;
-    let mut out = String::new();
     for d in fiscal_documents::probe_escalated_documents(&mut *conn, fiscal_number).await? {
         out.push_str(&not_confirmed_line(&d));
         let has_key = key_loaded.unwrap_or(true);
@@ -286,6 +292,19 @@ async fn not_confirmed_lines(
         }
     }
     Ok(out)
+}
+
+/// A receipt the shift's Z report waits for that no action of this page settles.
+fn awaits_administrator_line(d: &UndecidedDocument) -> String {
+    format!(
+        "<p>Документ № {} ({}) очікує рішення. Z-звіт каса не прийме, доки його немає. \
+         Зверніться до адміністратора.</p>",
+        esc(&d
+            .server_fiscal_no
+            .clone()
+            .unwrap_or_else(|| d.lnd.to_string())),
+        esc(&doc_word(d.doc_type.as_str())),
+    )
 }
 
 /// One such document: its number, when the tax service did not confirm it, what it answered, and

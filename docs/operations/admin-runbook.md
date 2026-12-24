@@ -441,8 +441,12 @@ for its latest document, it did not show this one: it named no document at all (
 документів каси немає»), named one that is not ours («ДПС назвала останнім інший документ (№ …)»), or
 did not find any («ДПС не знайшла документ» — the register is stopped as well). The document is in
 manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
-service cash or a cash advance issued online the shift's Z report is refused until the document is
-confirmed; the page says so for such a document only.
+service cash or a cash advance, issued online or offline, the shift's Z report is refused
+(`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
+such a document only, and the refusal itself names the document and what to do. Another receipt with a
+tax-service number waiting in manual reconciliation (an offline one whose delivery was refused) holds
+the Z report the same way: the page then says «Документ № … (…) очікує рішення … Зверніться до
+адміністратора.»
 
 **What to do**: «Перевірити в ДПС ще раз» on the maintenance page, or
 
@@ -460,16 +464,22 @@ question again. Nothing is sent, the document is not re-signed or renumbered. Th
 | «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
 | «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
 
-**The request behind the document.** A document waits in manual reconciliation while its request is
-closed "rejected" — at every start of the service, or once the request is fifteen minutes old — so
-the client (1C, the till) had been answered "rejected" for that request. The recheck reopens it: once
-the document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in
-the shift's totals. **A sale rung again in the meantime is a second real receipt**: the tax service
-holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
+**The request behind the document.** While nobody has ruled on a document in manual reconciliation its
+request stays open, and the client (1C, the till) asking for it is answered HTTP 202 with the code
+`AWAITS_OPERATOR_RULING`, the document's id, its tax-service number and the text «Документ очікує
+рішення адміністратора. Повторно не пробивайте.» — never "rejected". For a receipt issued OFFLINE the
+client gets the accepted answer it got when the receipt was issued: the customer holds it. Once the
+document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in the
+shift's totals; once it is ruled "not accepted", the request answers 422 and is closed. Nothing has to
+be done to the request itself.
+
+*A document escalated by an earlier version*: that version closed the request "rejected" while the
+document waited, so the client had been told so. The recheck reopens such a request. **A sale rung
+again in the meantime is a second real receipt**: the tax service holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
 підтвердила документ.», and the command prints on a second line: «Якщо цей чек після відмови пробивали
 повторно, у ДПС два чеки: за потреби оформіть повернення.» A Z report, a shift opening or an offline
 session's start / end gets the first sentence only. Not
-confirmed again, the request is closed "rejected" as before. The sentence comes with "confirmed" only:
+confirmed again, the request stays open and waits with the document. The sentence comes with "confirmed" only:
 after `NOT_YET` look yourself whether the sale was rung again (`request_reopened` in the audit row
 below).
 

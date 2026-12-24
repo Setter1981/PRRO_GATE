@@ -291,7 +291,9 @@ fn hex32_to_document_id(s: &str) -> Option<DocumentId> {
 /// `document_state` contract —
 ///   - `Ack` / `OfflineLocalAck` (terminal SUCCESS) → `FiscalOutcome` (200);
 ///   - `Rejected` (terminal FAILURE) → `DpsRejected` (422);
-///   - `RequiresManualReconciliation` → `Internal` (`SHIFT_MANUAL_RECON`, 500);
+///   - `RequiresManualReconciliation` — by its standing (`fiscal_documents::is_ruled_out`): nobody
+///     ruled on it → `FiscalOutcome` (202 AWAITS_OPERATOR_RULING; never a refusal, the request
+///     stays open for the ruling), ruled out → `DpsRejected` (422);
 ///   - `Cancelled` / a malformed `document_id` → `Internal`
 ///     (`REPLAY_LEDGER_DRIFT`, 500);
 ///   - anything else (in-flight: Prepared/Signed/…/Sent/Kvt1/Kvt2/
@@ -305,6 +307,7 @@ fn terminal_to_outcome(
         code: codes::REPLAY_LEDGER_DRIFT,
     })?;
     let offline = OfflineIssue::from_ledger(&o);
+    let ruled_out = o.is_ruled_out();
     match o.state {
         DocState::Ack | DocState::OfflineLocalAck => Ok(FiscalOutcome {
             document_id,
@@ -318,9 +321,9 @@ fn terminal_to_outcome(
             request_id,
             server_refusal: None,
         }),
-        DocState::RequiresManualReconciliation => Err(FiscalError::Internal {
+        DocState::RequiresManualReconciliation if ruled_out => Err(FiscalError::DpsRejected {
             request_id,
-            code: codes::SHIFT_MANUAL_RECON,
+            server_refusal: None,
         }),
         DocState::Cancelled => Err(FiscalError::Internal {
             request_id,
@@ -337,7 +340,9 @@ fn terminal_to_outcome(
         // EXPLICITLY enumerated (review OCF-4): a future DocState variant
         // must be deliberately classified here — a new TERMINAL state
         // silently mapping to 202-in-flight would be a fiscal-truth bug.
-        DocState::Prepared
+        // `RequiresManualReconciliation` here is undecided (ruled out: above).
+        DocState::RequiresManualReconciliation
+        | DocState::Prepared
         | DocState::Signed
         | DocState::Encrypted
         | DocState::Sending
@@ -403,22 +408,19 @@ async fn resolve_against_ledger(
 }
 
 /// Is a ledger-resolve `Err` a TERMINAL VERDICT (the ledger POSITIVELY says
-/// the receipt terminally failed / needs manual recon) — vs an UNKNOWN-truth
-/// drift (no doc row / DB read error / malformed id / Cancelled-lumped)?
+/// the receipt terminally failed) — vs an UNKNOWN-truth drift (no doc row /
+/// DB read error / malformed id / Cancelled-lumped)?  A document waiting for a
+/// person's ruling is neither: it resolves to an outcome, not an `Err`.
 ///
 /// Only a terminal verdict may terminalise our inbox lease: marking REJECTED
 /// on unknown truth would let a doc that is durably `Sent` (and later
-/// converges to ACK via the boot SENT-probe) replay as `Failed` — the
-/// REJECTED inbox short-circuits `replay::resolve_replay` BEFORE the ledger
-/// join (replay.rs), i.e. the gateway would lie about a fiscalized receipt.
+/// converges to ACK via the boot SENT-probe) replay as `Failed` — a REJECTED
+/// inbox answers `INBOX_REJECTED` for it (replay.rs), i.e. the gateway would
+/// lie about a fiscalized receipt.
 /// On unknown truth the lease stays PROCESSING: replay answers from the
 /// ledger (202 / Failed honestly), and B1/boot recovery owns convergence.
 fn is_terminal_ledger_verdict(fe: &FiscalError) -> bool {
-    match fe {
-        FiscalError::DpsRejected { .. } => true,
-        FiscalError::Internal { code, .. } => *code == codes::SHIFT_MANUAL_RECON,
-        _ => false,
-    }
+    matches!(fe, FiscalError::DpsRejected { .. })
 }
 
 /// Outcome of the pre-acquire terminalise (the Z/SHIFT_OPEN / BuildReject
@@ -2295,7 +2297,7 @@ async fn reissue_never_left(
             // leaves an ISSUED receipt behind a failed answer. The re-issue's own document decides
             // — an issued one is the request's answer, never a refusal.
             match fiscal_documents::terminal_outcome_of_request(pool, &derived_id).await {
-                Ok(Some(o)) if is_issued_reissue(o.state) => {
+                Ok(Some(o)) if is_issued_reissue(&o) => {
                     let outcome = terminal_to_outcome(o, request_id)?;
                     close_reissued(pool, row, aborted, derived_id, outcome.document_id).await;
                     return Ok(outcome);
@@ -2331,11 +2333,13 @@ async fn reissue_never_left(
     }
 }
 
-/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`) or on its way
-/// through the drain — the same states the replay answers as completed.
-fn is_issued_reissue(state: DocState) -> bool {
-    crate::runtime::ingress::replay::is_accepted(state)
-        || crate::runtime::ingress::replay::is_offline_drain_state(state)
+/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`), on its way through the
+/// drain, or waiting for a person's ruling about its delivery — the same documents the replay
+/// answers as completed.
+fn is_issued_reissue(o: &TerminalOutcome) -> bool {
+    crate::runtime::ingress::replay::is_accepted(o.state)
+        || crate::runtime::ingress::replay::is_offline_drain_state(o.state)
+        || o.is_undecided()
 }
 
 /// Close the original request of a send that never left: its inbox row `DONE`, audited
@@ -3724,6 +3728,7 @@ mod tests {
             business_ts: "2026-12-12T09:00:00+00:00".to_string(),
             issued_offline: false,
             offline_code: None,
+            chain_superseded: false,
         }
     }
 
@@ -3793,18 +3798,25 @@ mod tests {
         assert!(matches!(e, FiscalError::DpsRejected { .. }));
     }
 
-    /// RequiresManualReconciliation → Internal(SHIFT_MANUAL_RECON) (500).
+    /// RequiresManualReconciliation by its standing: nobody ruled on it → an outcome carrying the
+    /// document and its number (202), never an error; ruled out → DpsRejected (422).
     #[test]
     fn terminal_manual_recon_is_internal_manual_recon() {
-        let e = terminal_to_outcome(term(DocState::RequiresManualReconciliation, None), RID)
-            .unwrap_err();
-        assert!(
-            matches!(e, FiscalError::Internal { code, .. } if code == codes::SHIFT_MANUAL_RECON)
-        );
+        let undecided = term(DocState::RequiresManualReconciliation, Some("DPS-FN-9"));
+        let ruled_out = TerminalOutcome {
+            chain_superseded: true,
+            ..undecided.clone()
+        };
+        let r = terminal_to_outcome(undecided, RID).expect("undecided is not a failure");
+        assert_eq!(r.document_state, DocState::RequiresManualReconciliation);
+        assert_eq!(r.fiscal_id.as_deref(), Some("DPS-FN-9"));
+        let e = terminal_to_outcome(ruled_out, RID).unwrap_err();
+        assert!(matches!(e, FiscalError::DpsRejected { .. }));
+        assert!(is_terminal_ledger_verdict(&e));
     }
 
     /// The terminalise-on-resolver-Err discriminator: ONLY a positive
-    /// terminal verdict (DpsRejected / manual-recon) may terminalise our
+    /// terminal verdict (DpsRejected) may terminalise our
     /// lease; unknown-truth drift must NOT (a doc still converging to ACK
     /// via boot recovery would otherwise replay as a false `Failed`).
     #[test]
@@ -3814,7 +3826,8 @@ mod tests {
             request_id: RID2,
             server_refusal: None,
         }));
-        assert!(is_terminal_ledger_verdict(&FiscalError::Internal {
+        // The SHIFT waits for a person: says nothing about this request's document.
+        assert!(!is_terminal_ledger_verdict(&FiscalError::Internal {
             request_id: RID2,
             code: codes::SHIFT_MANUAL_RECON,
         }));

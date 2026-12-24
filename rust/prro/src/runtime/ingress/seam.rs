@@ -79,8 +79,12 @@ pub struct FiscalOutcome {
     /// `OfflineLocalAck` → 200) or an in-flight state (`Sending` / `Sent` /
     /// `Kvt1` / `Kvt2` / `ErrorRetryable` / …) the receipt is persisted at
     /// while being driven to DPS → the handler renders `202 IN_PROGRESS` and
-    /// the client polls/replays for the terminal answer.  A terminal FAILURE
-    /// state never arrives here — those are `Err(FiscalError)`.
+    /// the client polls/replays for the terminal answer.  Or
+    /// `RequiresManualReconciliation`, ONLY of a document nobody ruled on
+    /// (`fiscal_documents::is_undecided`): not a failure — the handler answers
+    /// `202 AWAITS_OPERATOR_RULING`, or, for a receipt issued offline
+    /// (`offline` is `Some`), the accepted answer it already gave.  A terminal
+    /// FAILURE state never arrives here — those are `Err(FiscalError)`.
     pub document_state: DocState,
     /// Q4 — raw Z-report XML for WebCheck, produced at RS-3's
     /// sign/build-artifact boundary.  PASSTHROUGH only: RS-2 never builds
@@ -139,7 +143,9 @@ pub struct ServerRefusal {
 /// that auto-offlines is a SUCCESS, not an error — it returns
 /// `Ok(FiscalOutcome { document_state: OfflineLocalAck, fiscal_id: None, … })`
 /// (200 + OFFLINE_LOCAL_ACK), NEVER `Err`.  A still-in-flight send is also a
-/// success (`Ok` with a non-terminal `document_state` → 202 IN_PROGRESS).
+/// success (`Ok` with a non-terminal `document_state` → 202 IN_PROGRESS), and so
+/// is a document waiting for a person's ruling (`Ok` with
+/// `RequiresManualReconciliation` → 202 AWAITS_OPERATOR_RULING).
 /// Only a hard, TERMINAL refusal (shift-not-open, sign failure, DPS reject,
 /// offline-refused) is `Err`.  `replay.rs` encodes the same asymmetry
 /// (OfflineLocalAck is an ACCEPTED replay state; OfflineRefusal is Failed) —

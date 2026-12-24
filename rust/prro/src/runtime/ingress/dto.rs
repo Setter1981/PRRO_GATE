@@ -274,13 +274,19 @@ pub struct CanonicalErrorResponse {
     /// Stable machine code (e.g. `PAYLOAD_SCHEMA`, `FN_MISMATCH`,
     /// `NOT_IMPLEMENTED`, `IDEMPOTENCY_CONFLICT`).
     ///
-    /// CONSUMER NOTE — `error_code == "IN_PROGRESS"` (HTTP 202) is the ONE
-    /// non-terminal value: the receipt is still being fiscalized (a replay of
-    /// an in-flight key), NOT rejected.  A blocking client (the WebCheck COM
-    /// shim) MUST re-poll (`GET /v1/status/:fn` or a bounded re-POST) rather
-    /// than surface it to the cashier as a failure — it switches on the HTTP
-    /// status (202 = retry), not just `ok:false`.  Every OTHER `error_code`
-    /// here is terminal for this submission.
+    /// CONSUMER NOTE — two values are not terminal, both HTTP 202: the receipt
+    /// is NOT rejected.
+    ///   - `"IN_PROGRESS"`: still being fiscalized (a replay of an in-flight
+    ///     key).  A blocking client (the WebCheck COM shim) MUST re-poll
+    ///     (`GET /v1/status/:fn` or a bounded re-POST) rather than surface it
+    ///     to the cashier as a failure.
+    ///   - `"AWAITS_OPERATOR_RULING"`: the document waits for a person
+    ///     (`document_id`, and `server_fiscal_no` when it has one).  Polling
+    ///     does not settle it: show `error_message` to the cashier and do NOT
+    ///     ring the receipt again; the same request asked later is answered
+    ///     with what the person decided.
+    ///
+    /// Every OTHER `error_code` here is terminal for this submission.
     pub error_code: String,
     pub error_message: String,
     /// MED-2 — `true` when an idempotency `Conflict` stems from an
@@ -292,6 +298,15 @@ pub struct CanonicalErrorResponse {
     /// still open, as the tax service named it.  Absent from the JSON otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_fiscal_number: Option<String>,
+    /// The gateway's id of the document a person has to settle: `AWAITS_OPERATOR_RULING` — the
+    /// request's own; `Z_QUIESCENCE_PENDING` — the (first) one the Z report waits for, when it
+    /// waits for a person.  Absent from the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    /// The tax service's number of `document_id`'s document, when it has one.  Not
+    /// `fiscal_id`: a success answer's field, and this answer is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_fiscal_no: Option<String>,
 }
 
 /// RS-2 piece-6 — read-only status envelope for `GET /v1/status/:fn` (the
@@ -1001,12 +1016,13 @@ mod response_tests {
             error_message: "write-path not yet implemented".to_string(),
             config_drift: false,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         };
         let json = serde_json::to_string(&e).unwrap();
-        assert!(
-            !json.contains("other_fiscal_number"),
-            "absent when None: {json}"
-        );
+        for absent in ["other_fiscal_number", "document_id", "server_fiscal_no"] {
+            assert!(!json.contains(absent), "{absent} absent when None: {json}");
+        }
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""error_code":"NOT_IMPLEMENTED""#));
         assert!(json.contains(r#""error_message":"#));
@@ -1025,6 +1041,8 @@ mod response_tests {
             error_message: "payload hash differs".to_string(),
             config_drift: true,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(

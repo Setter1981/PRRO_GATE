@@ -23,7 +23,9 @@
 //!
 //! **D-R3 — SSOT classification.** Each row's doc is classified with the SAME
 //! [`is_accepted`] / [`is_terminally_failed`] fns `resolve_replay` uses — the
-//! reaper and replay cannot diverge by construction.
+//! reaper and replay cannot diverge by construction. A document in manual
+//! reconciliation failed only once a person ruled it out; until then its request
+//! stays open (`summary.in_flight_skipped`), as an in-flight document's does.
 //!
 //! **Age-gate.** The boot sweep passes `min_age = None` — it runs AFTER boot
 //! reconciliation and BEFORE `bind_rest_ingress`/`serve`, so no live fiscalize
@@ -32,8 +34,8 @@
 //! live in-flight fiscalize (leased seconds ago, doc not yet minted) is never
 //! reaped mid-flight. The per-row CAS guard (`WHERE status = <prior>`) makes a
 //! lost race a clean no-op, and so does the document's state read again in the
-//! same transaction: a document the operator's recheck has just put back to
-//! `SENT` (`document_recheck`) keeps its request open.
+//! same transaction: a document no longer in the state it was judged by is left
+//! to the next pass.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -68,7 +70,8 @@ pub struct ReaperSummary {
     pub accepted_converged_done: usize,
     /// row + terminally-failed doc → `REJECTED` (Warning).
     pub failed_terminalised: usize,
-    /// row + IN-FLIGHT doc → UNTOUCHED (recon owns the doc; zero writes).
+    /// row + IN-FLIGHT doc, or one waiting for a person's ruling → UNTOUCHED
+    /// (recon / the person owns the doc; zero writes).
     pub in_flight_skipped: usize,
     /// Nothing was written — the row's status, or its document's state, changed
     /// under us (a live worker won the race).  No-op, not an error.
@@ -129,7 +132,9 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
             // IN-FLIGHT (neither accepted nor terminally-failed) → UNTOUCHED.
             // Recon owns the doc; a terminalise here would lie (a durably-`Sent`
             // doc must NOT replay as failed).  ZERO writes — load-bearing.
-            Some(o) if !is_accepted(o.state) && !is_terminally_failed(o.state) => {
+            // So is an UNDECIDED document (manual reconciliation nobody ruled on):
+            // its request waits for the person's ruling, however old it is.
+            Some(o) if !is_accepted(o.state) && !is_terminally_failed(o) => {
                 summary.in_flight_skipped += 1;
                 continue;
             }
@@ -141,7 +146,7 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
                 severity: Severity::Warning,
                 doc_state: Some(o.state),
             },
-            // Terminally-failed doc → REJECTED.
+            // Terminally-failed doc (a ruled-out one included) → REJECTED.
             Some(o) => ReapAction {
                 to_done: false,
                 event: "INBOX_REAPER_FAILED_DOC_TERMINALISED",
