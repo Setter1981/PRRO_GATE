@@ -358,7 +358,8 @@ is not among the documents that need a person (`manual_reconciliation` and `atte
 Z (§3.3), nor `adopt-register`, nor `check-before-deregistration`, nor the start's recoveries. The
 chain does not move: such a document was never part of it. A receipt is rung again; its excise stamps
 are free for that. A Z's number goes back to the counter in the ruling itself (`z_numbers_given_back`
-in the `OPERATOR_COMPLETION` row) and the shift, open again, closes with a new Z that carries it.
+in the `OPERATOR_COMPLETION` row) and the shift, open again, closes with a new Z that carries it (an
+automatic or scheduled Z is made again by the next tick).
 Rule so only when the tax service really does not have the document. An online document ruled
 `not-accepted` by a version before this one carries no mark: it goes on being shown and counted as
 waiting for a person («не прийнято — потрібна людина»), and nothing marks it afterwards.
@@ -368,7 +369,8 @@ Z has no mark, so the check "is every closing document of the shift dead" still 
 one. If that same shift is then closed offline and its offline Z is cancelled by a
 `not-accepted-offline` ruling, the shift is not sent to manual reconciliation: the drain finishes and
 the shift is shown `CLOSED` though the tax service has no Z of it. Before such a shift is closed
-offline, or if it is found `CLOSED` this way, escalate; do not correct the row by hand. A Z ruled by
+offline, or if it is found `CLOSED` this way, escalate; do not correct the row by hand. If that Z was
+the automatic one, the gateway does not make another for the shift: a cashier closes it. A Z ruled by
 this version or a later one is not exposed.
 
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
