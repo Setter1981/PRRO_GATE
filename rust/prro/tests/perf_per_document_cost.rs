@@ -869,7 +869,8 @@ async fn no_statement_on_the_per_document_path_reads_the_whole_ledger() {
     stand.z_report().await;
     stand.shift_open().await;
     stmts.extend(stop_recording());
-    stand.go_offline(4).await;
+    // The BEGIN, two sales, and the two codes the close reserve keeps (PRRO_GATE-03el).
+    stand.go_offline(5).await;
     start_recording();
     stand.sell().await;
     stand.sell().await;
