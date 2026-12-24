@@ -1656,11 +1656,11 @@ async fn the_rounding_beside_a_card_is_judged_by_the_cash() {
 
     // The card pays all of it: nothing to round, whatever cash is handed over.
     for (idem, by_card, rounding) in [
-        ("all", 10037, 3),       // nothing before rounding
-        ("over", 10040, 3),      // below nothing before rounding, nothing after it
-        ("rescued", 10040, 13),  // below nothing before rounding, 0.10 after it
-        ("rounded", 10030, -7),  // 0.07 before rounding, nothing after it
-        ("below", 10030, -17),   // 0.07 before rounding, below nothing after it
+        ("all", 10037, 3),      // nothing before rounding
+        ("over", 10040, 3),     // below nothing before rounding, nothing after it
+        ("rescued", 10040, 13), // below nothing before rounding, 0.10 after it
+        ("rounded", 10030, -7), // 0.07 before rounding, nothing after it
+        ("below", 10030, -17),  // 0.07 before rounding, below nothing after it
     ] {
         let text = refused(
             &s,
