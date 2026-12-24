@@ -268,7 +268,7 @@ async fn a_z_refused_over_an_empty_pool_leaves_a_begin_to_deliver() {
     let fn_id = lane.fns()[0].clone();
     open_online(&mut lane).await;
     lane.link.set(LinkState::Refused);
-    for n in 1..=3 {
+    for n in 1..=4 {
         sale_done(&mut lane, &format!("offline-{n}")).await;
     }
     lane.link.set(LinkState::Up);
@@ -335,6 +335,7 @@ fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
         &[
             Op::Codes(gateway::Pool::Few),
             Op::LinkDown(lane::Down::Refused),
+            A_SALE,
             A_SALE,
             A_SALE,
             A_SALE,
