@@ -858,10 +858,16 @@ times.
 | `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
 | `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
 | `403 FN_FORBIDDEN` | Another register's number: each address answers for its own register. |
-| `500 INTERNAL`, `503 …`, no answer | Nothing is known. NOT "no receipt": ask again. |
+| any `500`, any `503`, no answer | Unknown. NOT "no receipt": ask again (`500 INBOX_LEDGER_DRIFT` — support). |
+| `404` without the code `REQUEST_NOT_FOUND` | Unknown: this gateway does not have the route (below). |
 
+- **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
+  than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
+  and no `Content-Type`. Read that as "unknown", never as "no request".
+- **`202` is not an outcome:** the request is still being processed; ask again until another answer.
 - **Percent-encode the key.** A space is `%20`; a plus may be sent as it is or as `%2B`. After a
-  `404` compare `key` in the answer with the key you sent.
+  `404 REQUEST_NOT_FOUND` compare `key` in the answer with the key you sent: if they differ, the
+  answer is about another key.
 - **A request still on its way can arrive after a `404`.** Ask once the program's own connection
   of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
 - An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
