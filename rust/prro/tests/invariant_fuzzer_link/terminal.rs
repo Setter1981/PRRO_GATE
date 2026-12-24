@@ -17,8 +17,8 @@
 //! refusals ([`FINAL_CODES`]). A refusal that leaves the key open (503 while the register is
 //! stopped: nothing recorded, or the row still in progress) is not one.
 //!
-//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. READ-12 has none: its
-//! three cases in a thousand came from late answers, waited out since PRRO_GATE-l78f; a hit is red.
+//! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. READ-12 has none:
+//! the one case taken apart came from a late answer, waited out since PRRO_GATE-l78f; a hit is red.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
