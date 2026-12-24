@@ -83,14 +83,19 @@ function Wait-Until([int]$seconds, [scriptblock]$done) {
     return [bool](& $done)
 }
 function Get-Left { return (@(Get-ChildItem -LiteralPath $programs -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' ') }
-# The Start menu's shortcut that starts the uninstaller ('' - there is none).
-function Get-UninstallShortcut {
+# What the Start menu's shortcuts start: name -> target. Each is read from a copy with a Latin name:
+# WScript.Shell opens a shortcut by an ANSI path, and on a Windows whose code page has no Cyrillic
+# (CI's runner) it finds nothing at ours and gives an empty target, without an error.
+function Get-MenuTargets {
     $shell = New-Object -ComObject WScript.Shell
+    $copy = Join-Path ([IO.Path]::GetTempPath()) ('prro-smoke-' + [Guid]::NewGuid().ToString('N') + '.lnk')
+    $targets = @{}
     foreach ($link in @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')) {
-        $target = $shell.CreateShortcut($link.FullName).TargetPath
-        if ($target -like '*\uninstall-prro.exe') { return $target }
+        Copy-Item -LiteralPath $link.FullName -Destination $copy -Force
+        $targets[$link.BaseName] = [string]$shell.CreateShortcut($copy).TargetPath
     }
-    return ''
+    if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy }
+    return $targets
 }
 function Test-Removed {
     Check 'the service is gone' ((Get-State) -eq 'none') (Get-State)
@@ -175,7 +180,10 @@ try {
     # result is what is left and the last line of its log.
     Write-Host 'Uninstallation as Windows runs it (the command in the list of installed programs)'
     $entry = Get-ItemProperty -LiteralPath $uninstallKey
-    Check 'the silent command is the person''s one with /S, the Start menu''s shortcut the same program' ($entry.QuietUninstallString -ceq "$($entry.UninstallString) /S" -and $entry.UninstallString -ceq "`"$programs\uninstall-prro.exe`"" -and (Get-UninstallShortcut) -eq "$programs\uninstall-prro.exe") "$($entry.QuietUninstallString); $(Get-UninstallShortcut)"
+    Check 'the silent command is the person''s one with /S' ($entry.QuietUninstallString -ceq "$($entry.UninstallString) /S" -and $entry.UninstallString -ceq "`"$programs\uninstall-prro.exe`"") "$($entry.UninstallString); $($entry.QuietUninstallString)"
+    $targets = Get-MenuTargets
+    $remove = -join @(0x412, 0x438, 0x434, 0x430, 0x43B, 0x438, 0x442, 0x438 | ForEach-Object { [char]$_ })   # Vydalyty
+    Check 'the Start menu''s shortcut to remove it starts the same program' ($targets[$remove] -eq "$programs\uninstall-prro.exe") (@($targets.Keys | ForEach-Object { "$_ -> '$($targets[$_])'" }) -join '; ')
     Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"$($entry.QuietUninstallString)`"" -WindowStyle Hidden
     $gone = Wait-Until 180 { -not (Test-Path -LiteralPath $programs) -or (Read-Text $uninstallLog).Contains($failedWord) }
     Check 'it finished, with nothing left of the program''s folder' ($gone -and -not (Test-Path -LiteralPath $programs)) (Get-Left)
