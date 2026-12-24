@@ -43,7 +43,9 @@ use prro::runtime::bindings::{
 use prro::runtime::coding::Coding;
 use prro::runtime::ingress::fronts::{FixedRefusal, ListenerFronts};
 use prro::runtime::ingress::server::FN_NOT_PROVISIONED;
-use prro::runtime::page_listeners::{bind_before_the_core, NOT_SERVING_EVENT, RECOVERED_EVENT};
+use prro::runtime::page_listeners::{
+    bind_before_the_core, CANDIDATES, NOT_SERVING_EVENT, RECOVERED_EVENT,
+};
 use prro::runtime::registry_reload::{fingerprint, Reloader};
 use prro::runtime::singleton::acquire_serving;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -157,25 +159,56 @@ impl OperatorKeyLoader for Keys {
 
 // ─── ports ─────────────────────────────────────────────────────────────────
 
+//
+// Every port a test uses, or lets the gateway walk over, is reserved in the kernel for the
+// life of the process before anything binds it — so the tests cannot meet, as threads of one
+// process (`cargo test`) or as processes side by side (nextest). `free_port` alone is not
+// enough for a walk: its socket keeps the kernel from handing the port out, but not an explicit
+// `SO_REUSEADDR` bind — the gateway's, `occupy`'s — made by a test that only knows a port
+// near it.
+
 /// A loopback port reserved for this test process: bound with `SO_REUSEADDR`, never listening —
-/// the kernel gives it to nobody else, the gateway's own bind succeeds on it.
+/// the kernel gives it to nobody else, the gateway's own bind succeeds on it. Nothing may be
+/// assumed about the ports around it ([`free_ports_from`]).
 fn free_port() -> u16 {
-    loop {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        std::mem::forget(socket);
-        // Room for the ports after it.
-        if port < 65_000 {
-            return port;
-        }
-    }
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::mem::forget(socket);
+    port
 }
 
-/// Another program listening on `port`; `None` — something already does.
-fn occupy(port: u16) -> Option<std::net::TcpListener> {
-    std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+/// The gateway's walk: the port of a listener and the [`CANDIDATES`] after it.
+const WALK: u16 = CANDIDATES as u16 + 1;
+
+/// The first of [`WALK`] ports in a row, all reserved for this test process. Each is bound
+/// WITHOUT `SO_REUSEADDR`, which fails when anybody at all has the port — a [`free_port`] or a
+/// row of another test included — and only then opened to the gateway's bind, as a
+/// [`free_port`] is.
+fn free_ports_from() -> u16 {
+    let reserve = |port: u16| {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(false).unwrap();
+        socket.bind(at(port)).ok()?;
+        Some(socket)
+    };
+    for first in (20_000..32_000).step_by(WALK.into()) {
+        let row: Option<Vec<_>> = (first..first + WALK).map(reserve).collect();
+        if let Some(row) = row {
+            for socket in row {
+                socket.set_reuseaddr(true).unwrap();
+                std::mem::forget(socket);
+            }
+            return first;
+        }
+    }
+    panic!("no {WALK} free ports in a row");
+}
+
+/// Another program listening on `port`, one of this test's own.
+fn occupy(port: u16) -> std::net::TcpListener {
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("reserved for this test")
 }
 
 fn at(port: u16) -> SocketAddr {
@@ -584,7 +617,7 @@ async fn a_register_added_on_the_page_is_served_at_once_and_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_port_the_next_free_one_is_taken_past_a_busy_one_and_its_socket_kept() {
-    let base = free_port();
+    let base = free_ports_from();
     let stand = Stand::new(&[(OTHER_FN, base)]);
     let _busy = occupy(base + 1);
     stand
@@ -597,9 +630,10 @@ async fn without_a_port_the_next_free_one_is_taken_past_a_busy_one_and_its_socke
                 panic!("one listener: {rows:?}")
             };
             assert_eq!(fiscal_number, FN);
-            assert!(
-                (base + 2..=base + 20).contains(port),
-                "after the highest port in use and past the busy one: {port}, from {base}"
+            assert_eq!(
+                *port,
+                base + 2,
+                "after the highest port in use ({base}) and past the busy one"
             );
             assert!(
                 added.body.contains(&format!("http://127.0.0.1:{port}")),
@@ -615,9 +649,9 @@ async fn without_a_port_the_next_free_one_is_taken_past_a_busy_one_and_its_socke
 
 #[tokio::test(flavor = "multi_thread")]
 async fn when_no_port_is_free_the_register_is_added_and_the_page_says_why_it_has_no_listener() {
-    let base = free_port();
+    let base = free_ports_from();
     let stand = Stand::new(&[(OTHER_FN, base)]);
-    let busy: Vec<_> = (base + 1..=base + 20).map(occupy).collect();
+    let busy: Vec<_> = (base + 1..base + WALK).map(occupy).collect();
     let later = free_port();
     let dir = stand.dir.path();
     stand
@@ -653,7 +687,7 @@ async fn when_no_port_is_free_the_register_is_added_and_the_page_says_why_it_has
 async fn a_typed_port_that_is_busy_is_refused_and_nothing_is_saved() {
     let stand = Stand::new(&[]);
     let port = free_port();
-    let _busy = occupy(port).expect("ours");
+    let _busy = occupy(port);
     stand
         .serving(OFTEN, None, |g| async move {
             let page = g.sign_in().await;
@@ -682,7 +716,8 @@ async fn a_saved_port_busy_at_the_start_leaves_the_register_up_and_another_port_
     let stand = Stand::new(&[]);
     let (port, other) = (free_port(), free_port());
     installed_with(&stand, port).await;
-    let _busy = occupy(port).expect("freed by the stop");
+    // Freed by the stop.
+    let _busy = occupy(port);
     stand
         .serving(OFTEN, None, |g| async move {
             let page = g.sign_in().await;
@@ -713,7 +748,8 @@ async fn a_saved_port_is_served_again_by_itself_once_it_is_free() {
     let stand = Stand::new(&[]);
     let port = free_port();
     installed_with(&stand, port).await;
-    let busy = occupy(port).expect("freed by the stop");
+    // Freed by the stop.
+    let busy = occupy(port);
     stand
         .serving(OFTEN, None, |g| async move {
             until("said", || async {
@@ -774,7 +810,7 @@ async fn a_new_port_that_cannot_be_bound_leaves_the_old_one_serving() {
     let stand = Stand::new(&[]);
     let (old, new) = (free_port(), free_port());
     installed_with(&stand, old).await;
-    let busy = occupy(new).expect("ours");
+    let busy = occupy(new);
     stand
         .serving(OFTEN, None, |g| async move {
             g.served_at(old).await;
