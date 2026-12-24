@@ -40,8 +40,10 @@
 //! resumes the task's panic in the caller): nothing of the dead process runs after that call.
 //!
 //! **The request for offline codes** is answered by the server from its own state
-//! (`PeerLedger::process_code_request`): fresh codes, as many as asked for, and the server's tip
-//! moves exactly when the request reached it, whether or not the answer comes back. The three marks
+//! (`PeerLedger::process_code_request`): the register's whole unused stock, topped up to the size
+//! asked for (`ServerRules::unused_code_stock`) — so an answer mostly repeats codes the register
+//! has — and the server's tip moves exactly when the request reached it, whether or not the answer
+//! comes back. The three marks
 //! above count it as any call; [`LinkChannel::on_codes`] sets them on the NEXT codes request,
 //! whichever call that is ([`CodesFault`]). Every request is logged ([`CodesCall`]).
 //!
@@ -147,6 +149,8 @@ pub struct CodesCall {
     pub refused: Option<i32>,
     /// How many codes the server gave.
     pub given: usize,
+    /// The codes it gave, whether or not they came back to the register.
+    pub codes: Vec<String>,
     /// The hash of the request's signed content.
     pub hash: Option<[u8; 32]>,
     /// `node_state.shift_state` of the register when it was asked.
@@ -157,6 +161,11 @@ impl CodesCall {
     /// The server processed it and the register did not learn so.
     pub fn taken_unanswered(&self) -> bool {
         self.reached && self.refused.is_none() && self.fate != Fate::Served
+    }
+
+    /// The codes came back to the register.
+    pub fn answered(&self) -> bool {
+        self.fate == Fate::Served && self.refused.is_none()
     }
 }
 
@@ -302,7 +311,8 @@ impl LinkChannel {
         of.extend(codes.iter().cloned());
     }
 
-    /// The codes the register has been given, in order (one whose answer was lost is not here).
+    /// The codes the register has been given, answer after answer (one whose answer was lost is not
+    /// here): a code comes as often as an answer carried it.
     pub fn codes_arrived(&self, fn_id: &str) -> Vec<String> {
         let arrived = self.codes_arrived.lock().unwrap();
         arrived.get(fn_id).cloned().unwrap_or_default()
@@ -846,6 +856,10 @@ impl DpsChannel for LinkChannel {
             given: match &answered {
                 Some(Ok(answer)) => answer.codes.len(),
                 _ => 0,
+            },
+            codes: match &answered {
+                Some(Ok(answer)) => answer.codes.clone(),
+                _ => Vec::new(),
             },
             hash,
             shift_state,
