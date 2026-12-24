@@ -860,11 +860,37 @@ or with 0, a receipt is what it always was, a cash total that is no multiple of 
   rounding), «ЗАОКРУГЛЕННЯ» and «СУМА» — the money handed out, as the return form asks (order No. 13,
   form ФКЧ-2, row 19); X, Z and the period report show the totals rounded down and up, of sales and
   of returns, when they are not zero.
-- The cash console is such a calling program: it rounds a cash sale and a cash return to 50 kopecks
-  by the National Bank's table (a total of 1–24 kopecks is left as it is), a non-cash one never. A
-  cash return of a WHOLE rounded sale is rounded as that sale was, by the table or not — the customer
-  gets back what was paid; a return of a part, or of a sale that was not rounded, is rounded by the
-  table. The result shows «Заокруглення» and «До сплати» (on a return — «Повернуто покупцю»).
+- The cash console is such a calling program; the register's setting below says how it rounds. A
+  non-cash receipt is never rounded, a total the rule would take to zero is left as it is. A cash
+  return of a WHOLE rounded sale is rounded as that sale was, whatever the setting — the customer
+  gets back what was paid; a return of a part, or of a sale that was not rounded, goes by the
+  setting. The result shows «Заокруглення» and «До сплати» (on a return — «Повернуто покупцю»).
+
+**How the cash console rounds, per register.** The National Bank's resolution No. 25 of 15.03.2018
+(as amended by No. 115 of 08.09.2025) has two rules, by the coins the till has:
+
+| `--mode` | When | Rule |
+|----------|------|------|
+| `ten` (the default, also for every existing register) | no coins under 10 kopecks (point 4) | to 10 kopecks: an ending of 1–4 down, 5–9 up |
+| `fifty` | no 10-kopeck coins either (point 4-1, since 01.10.2025) | to 50 kopecks: 1–24 down to 00, 25–49 up to 50, 51–74 down to 50, 75–99 up to 00 |
+| `none` | the till has small coins | the console sends no rounding |
+
+Set it on the register's «Налаштування» page («Заокруглення готівки в касі-консолі») or:
+
+```bash
+prro admin set-cash-rounding --config <cfg> --fn <FN> --mode ten|fifty|none
+```
+
+Stored in the main DB (`cash_rounding_settings`, migration 059; no row = `ten`); runs beside a
+serving gateway and applies from the console's **next receipt**, an open shift or not. It governs
+the console **only**: a cash-register program states the rounding of its own receipts. Going back to
+a program without 059 drops the table — such a program's console does not round.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_CASH_ROUNDING_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
+
+**What the gateway refuses and notes**, whoever computed the rounding.
 
 Refused before anything is minted (422), in this order, after the declared total's check:
 
@@ -877,12 +903,12 @@ Refused before anything is minted (422), in this order, after the declared total
 | `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded total is no multiple of 10 kopecks |
 | `CASH_ROUNDING_NOT_SUPPORTED` | a rounding on a command that is neither a sale nor a return |
 
-The National Bank's table (to a whole or a half hryvnia) is not enforced. A receipt rounded otherwise
-is issued and noted once, on its document:
+Neither of the National Bank's two rules is enforced. A receipt rounded by neither is issued and noted
+once, on its document:
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
-| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is not the table's (`goods_kop`, `rounding`, `table_rounding`). Not written when the table would take the total to zero. |
+| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is neither to 10 kopecks nor by the table (`goods_kop`, `rounding`; what the two rules give — `ten_rounding`, `table_rounding`). Not written when the table would take the total to zero. |
 
 **Article code.** `article_code` of a line is a number or text (`"А-12"`, `"007"`), signed and
 printed exactly as given; `101` and `"101"` are the same code. Blank text, more than 64 characters,

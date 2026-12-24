@@ -1,11 +1,13 @@
-//! Admin web UI, the cash console — cash rounded to 50 kopecks by the National Bank's rule.
+//! Admin web UI, the cash console — cash rounded by the register's setting: to 10 kopecks (no
+//! setting made: that), to 50, or not at all.
 //!
 //! Through the admin router against the stub tax service and the ONE production write path
 //! (`tests/console_stand`).
 //!
 //! What the console issues WITHOUT a rounding — a card receipt, a cash total that is a multiple
-//! of 50 kopecks, a cash total the rule takes to nothing — is pinned by a golden taken from the
-//! code before the console rounded (`golden_…`): not a byte of it changes.
+//! of 50 kopecks, a cash total the rule takes to nothing, any receipt of a register that does not
+//! round — is pinned by a golden taken from the code before the console rounded (`golden_…`): not
+//! a byte of it changes.
 
 mod admin_ui_common;
 mod common;
@@ -34,6 +36,27 @@ impl Console {
         let c = Self { s, cookie, csrf };
         c.issued("vidkryty-zminu", "", &[]).await;
         c
+    }
+
+    /// [`Self::opened`] on a register that rounds by `mode`.
+    async fn rounding(mode: &str) -> Self {
+        let c = Self::opened().await;
+        c.set_rounding(mode).await;
+        c
+    }
+
+    /// The setting changed on the register's settings page.
+    async fn set_rounding(&self, mode: &str) {
+        let r = send(
+            &self.s.router,
+            post(
+                &format!("/kasa/{FN}/nalashtuvannia/zaokruhlennia"),
+                Some(&self.cookie),
+                &[("csrf", &self.csrf), ("mode", mode)],
+            ),
+        )
+        .await;
+        assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     }
 
     /// The console page, with the query `query`.
@@ -185,7 +208,8 @@ fn entries(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// A sale by the point-of-sale program through the ingress core: two goods, 30.00 and 20.57, in
-/// cash, rounded by 0.03 up — off the table, which takes 50.57 down to 50.50. Its fiscal number.
+/// cash, rounded by 0.03 up — to 10 kopecks, not by the table, which takes 50.57 down to 50.50. Its
+/// fiscal number.
 async fn sale_off_the_table(c: &Console, key: &str) -> String {
     let cmd: CanonicalCommand = serde_json::from_value(serde_json::json!({
         "schema_version": "1.0",
@@ -225,11 +249,11 @@ async fn sale_off_the_table(c: &Console, key: &str) -> String {
 
 // ═══ a sale ══════════════════════════════════════════════════════════════════
 
-/// 238.37 with 240.00 handed over: rounded up by 0.13, 238.50 to pay, 1.50 back — on the result, on
-/// a replay of the same form, and in the signed receipt.
+/// To 50 kopecks, 238.37 with 240.00 handed over: rounded up by 0.13, 238.50 to pay, 1.50 back — on
+/// the result, on a replay of the same form, and in the signed receipt.
 #[tokio::test]
 async fn a_cash_sale_is_rounded_and_the_change_counts_from_the_sum_to_pay() {
-    let c = Console::opened().await;
+    let c = Console::rounding("fifty").await;
     let key = form_field(&c.page("").await.body, &konsol("prodazh"), "idem");
     let form = sale_form("238,37", "1", "240");
     let r = c.submit("prodazh", &key, &form).await;
@@ -257,8 +281,9 @@ async fn a_cash_sale_is_rounded_and_the_change_counts_from_the_sum_to_pay() {
     prro::db::invariant_scan::assert_clean(c.s.db()).await;
 }
 
-/// 50.51: nothing typed — 50.50 is paid; 50.40 typed — refused by the page naming 50.50, nothing
-/// recorded; 50.50 typed under the same key — issued without change.
+/// 50.51 (50.50 by either rule; no setting made here): nothing typed — 50.50 is paid; 50.40 typed —
+/// refused by the page naming 50.50, nothing recorded; 50.50 typed under the same key — issued
+/// without change.
 #[tokio::test]
 async fn cash_received_is_judged_against_the_rounded_sum() {
     let c = Console::opened().await;
@@ -296,16 +321,104 @@ async fn cash_received_is_judged_against_the_rounded_sum() {
     assert_eq!(cash_line(&c.last().await.xml), down);
 }
 
-/// A card sale, a cash total that is a multiple of 50 kopecks and one of 0.20 (the table would take
-/// it to nothing) are not rounded, nor does the result speak of a rounding.
+/// Each choice on a sale of 50.35 and on a cash return of one line (20.57) of a rounded sale: to 10
+/// kopecks where nothing was ever set, by the table, not at all, and to 10 kopecks again — the
+/// setting changed with the shift open is the next receipt's.
+#[tokio::test]
+async fn the_registers_setting_rounds_the_next_receipt() {
+    let c = Console::opened().await;
+    c.sale("500", "1", "").await;
+    let sold = sale_off_the_table(&c, "1c-rounded").await;
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM cash_rounding_settings")
+            .fetch_one(c.s.db())
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 0, "no register has a row of its own");
+    for (mode, sale_line, part_line) in [
+        (
+            None,
+            r#"SM="5040" SMB="5035" SMP="5" T="0""#,
+            r#"SM="2060" SMB="2057" SMP="3" T="0""#,
+        ),
+        (
+            Some("fifty"),
+            r#"SM="5050" SMB="5035" SMP="15" T="0""#,
+            r#"SM="2050" SMB="2057" SMM="7" T="0""#,
+        ),
+        (
+            Some("none"),
+            r#"NM="Готівка" SM="5035" T="0""#,
+            r#"NM="Готівка" SM="2057" T="0""#,
+        ),
+        (
+            Some("ten"),
+            r#"SM="5040" SMB="5035" SMP="5" T="0""#,
+            r#"SM="2060" SMB="2057" SMP="3" T="0""#,
+        ),
+    ] {
+        if let Some(mode) = mode {
+            c.set_rounding(mode).await;
+        }
+        let sale = c.sale("50,35", "1", "").await;
+        assert!(cash_line(&sale.xml).contains(sale_line), "{}", sale.xml);
+        c.issued(
+            "povernennia",
+            &format!("?chek={sold}"),
+            &[("chek", &sold), ("rqty_0", "0"), ("rqty_1", "1"), ("pay", "1")],
+        )
+        .await;
+        let part = c.last().await;
+        assert!(cash_line(&part.xml).contains(part_line), "{}", part.xml);
+    }
+    assert_eq!(rows().await, 1);
+    prro::db::invariant_scan::assert_clean(c.s.db()).await;
+}
+
+/// To 10 kopecks: the change counts from the rounded sum; an ending of 1-4 goes down.
+#[tokio::test]
+async fn to_ten_kopecks_the_change_counts_from_the_sum_to_pay() {
+    let c = Console::opened().await;
+    let r = c
+        .issued("prodazh", "", &sale_form("238,37", "1", "240"))
+        .await;
+    assert_eq!(
+        result(&r.body),
+        entries(&[
+            ("total", "238,37"),
+            ("rounding", "0,03"),
+            ("to-pay", "238,40"),
+            ("change", "1,60"),
+        ])
+    );
+    let r = c.issued("prodazh", "", &sale_form("10,34", "1", "")).await;
+    assert_eq!(
+        result(&r.body),
+        entries(&[
+            ("total", "10,34"),
+            ("rounding", "\u{2212}0,04"),
+            ("to-pay", "10,30"),
+        ])
+    );
+}
+
+/// A card sale, a cash total that is a multiple of 50 kopecks and one its rule would take to
+/// nothing are not rounded, nor does the result speak of a rounding; a register that does not round
+/// rounds no cash total.
 #[tokio::test]
 async fn what_is_not_rounded_shows_no_rounding() {
     let c = Console::opened().await;
-    for (price, pay, line) in [
-        ("50,51", "2", r#"<M N="2" NM="Картка" SM="5051" T="1"></M>"#),
-        ("50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
-        ("0,20", "1", r#"<M N="2" NM="Готівка" SM="20" T="0"></M>"#),
+    for (mode, price, pay, line) in [
+        ("fifty", "50,57", "2", r#"<M N="2" NM="Картка" SM="5057" T="1"></M>"#),
+        ("fifty", "50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
+        ("fifty", "0,20", "1", r#"<M N="2" NM="Готівка" SM="20" T="0"></M>"#),
+        ("ten", "50,57", "2", r#"<M N="2" NM="Картка" SM="5057" T="1"></M>"#),
+        ("ten", "50,50", "1", r#"<M N="2" NM="Готівка" SM="5050" T="0"></M>"#),
+        ("ten", "0,04", "1", r#"<M N="2" NM="Готівка" SM="4" T="0"></M>"#),
+        ("none", "50,57", "1", r#"<M N="2" NM="Готівка" SM="5057" T="0"></M>"#),
     ] {
+        c.set_rounding(mode).await;
         let r = c.issued("prodazh", "", &sale_form(price, pay, "")).await;
         assert_eq!(result(&r.body), entries(&[("total", price)]));
         let sale = c.last().await;
@@ -318,12 +431,12 @@ async fn what_is_not_rounded_shows_no_rounding() {
 
 // ═══ a return ════════════════════════════════════════════════════════════════
 
-/// A sale of 50.57 rounded by its program 0.03 up, off the table. The whole of it given back in
-/// cash: 50.60, as it was paid. A part of it — a line, or every line with less of one — is rounded
-/// by the table. To a card nothing is rounded.
+/// A sale of 50.57 rounded by its program 0.03 up, on a register whose console rounds by the
+/// table. The whole of it given back in cash: 50.60, as it was paid. A part of it — a line, or every
+/// line with less of one — is rounded by the table. To a card nothing is rounded.
 #[tokio::test]
 async fn a_whole_return_gives_back_what_was_paid_and_a_part_goes_by_the_table() {
-    let c = Console::opened().await;
+    let c = Console::rounding("fifty").await;
     // The drawer holds more than any of the returns takes.
     c.sale("500", "1", "").await;
     let number = sale_off_the_table(&c, "1c-off-table").await;
@@ -384,28 +497,40 @@ async fn a_whole_return_gives_back_what_was_paid_and_a_part_goes_by_the_table() 
     prro::db::invariant_scan::assert_clean(c.s.db()).await;
 }
 
-/// The whole of a sale the console itself rounded comes back as it was paid; a sale paid by card
-/// and given back in cash was not rounded, so its return goes by the table.
+/// The whole of a sale the console itself rounded comes back as it was paid, whatever the setting is
+/// by then; a sale paid by card and given back in cash was not rounded, so its return goes by the
+/// setting.
 #[tokio::test]
 async fn a_whole_return_of_a_console_sale() {
-    let c = Console::opened().await;
-    let rounded = r#"SM="23850" SMB="23837" SMP="13" T="0""#;
-    let sale = c.sale("238,37", "1", "240").await;
-    let back = c.give_back(&sale.number, "1", "1").await;
-    assert!(cash_line(&back.xml).contains(rounded), "{}", back.xml);
+    let c = Console::rounding("fifty").await;
     c.sale("500", "1", "").await;
+    let sale = c.sale("238,37", "1", "240").await;
     let by_card = c.sale("238,37", "2", "").await;
-    let back = c.give_back(&by_card.number, "1", "1").await;
-    assert!(cash_line(&back.xml).contains(rounded), "{}", back.xml);
+    let as_paid = r#"SM="23850" SMB="23837" SMP="13" T="0""#;
+    for (mode, of_the_card_sale) in [
+        ("fifty", as_paid),
+        ("ten", r#"SM="23840" SMB="23837" SMP="3" T="0""#),
+        ("none", r#"NM="Готівка" SM="23837" T="0""#),
+    ] {
+        c.set_rounding(mode).await;
+        c.sale("500", "1", "").await;
+        let back = c.give_back(&sale.number, "1", "1").await;
+        assert!(cash_line(&back.xml).contains(as_paid), "{}", back.xml);
+        let back = c.give_back(&by_card.number, "1", "1").await;
+        assert!(
+            cash_line(&back.xml).contains(of_the_card_sale),
+            "{}",
+            back.xml
+        );
+    }
 }
 
 // ═══ the forms ═══════════════════════════════════════════════════════════════
 
-/// The sale and the return form say how cash is rounded, once each; a register with no cash form
-/// says nothing of it.
+/// The sale and the return form say how the register rounds cash, once each; a register with no
+/// cash form says nothing of it.
 #[tokio::test]
 async fn the_forms_say_how_cash_is_rounded() {
-    const HINT: &str = "Готівка заокруглюється до 50 копійок за правилом Національного банку.";
     let c = Console::opened().await;
     let sale = c.sale("50,51", "1", "").await;
     let form = |body: &str, op: &str| {
@@ -415,17 +540,40 @@ async fn the_forms_say_how_cash_is_rounded() {
         body[at..at + body[at..].find("</form>").unwrap()].to_string()
     };
     let query = format!("?chek={}", sale.number);
-    let page = c.page(&query).await.body;
-    assert_eq!(page.matches(HINT).count(), 2);
-    assert!(form(&page, "prodazh").contains(HINT));
-    assert!(form(&page, "povernennia").contains(HINT));
+    for (mode, hint) in [
+        (None, "Готівка заокруглюється до 10 копійок (налаштування каси)."),
+        (
+            Some("fifty"),
+            "Готівка заокруглюється до 50 копійок (налаштування каси).",
+        ),
+        (
+            Some("none"),
+            "Готівка не заокруглюється (налаштування каси).",
+        ),
+        (
+            Some("ten"),
+            "Готівка заокруглюється до 10 копійок (налаштування каси).",
+        ),
+    ] {
+        if let Some(mode) = mode {
+            c.set_rounding(mode).await;
+        }
+        let page = c.page(&query).await.body;
+        assert_eq!(page.matches("(налаштування каси)").count(), 2, "{mode:?}");
+        assert!(form(&page, "prodazh").contains(hint), "{mode:?}");
+        assert!(form(&page, "povernennia").contains(hint), "{mode:?}");
+    }
 
     sqlx::query("UPDATE payment_methods SET is_active = 0 WHERE fn = ? AND pay_index = 1")
         .bind(FN)
         .execute(c.s.app.db_secure())
         .await
         .unwrap();
-    assert!(!c.page(&query).await.body.contains(HINT));
+    assert!(!c
+        .page(&query)
+        .await
+        .body
+        .contains("(налаштування каси)"));
 }
 
 // ═══ without a rounding — byte for byte what it was ═════════════════════════
