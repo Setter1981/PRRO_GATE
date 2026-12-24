@@ -258,6 +258,107 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
+/// Pins TODAY's behaviour (1024 cases on 06087626, seed 4729d7bc): the register has ONE free offline
+/// code and no offline session yet, the link goes down, the cashier closes the shift. The gateway
+/// spends the code on the session's BEGIN and then refuses the Z for want of a code: nothing the
+/// cashier asked for is issued, and the BEGIN is in delivery.
+#[tokio::test]
+async fn a_z_refused_over_an_empty_pool_leaves_a_begin_to_deliver() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    for n in 1..=3 {
+        sale_done(&mut lane, &format!("offline-{n}")).await;
+    }
+    lane.link.set(LinkState::Up);
+    lane.link.on_codes(link::CodesFault::Drop { took: false });
+    assert!(lane.ticks(2).await);
+    let mut seen = vec![describe(&lane, &fn_id).await];
+    assert_eq!(
+        codes_of(&lane, &fn_id).await.1,
+        1,
+        "\nTRACE {}",
+        seen.join("\nTRACE ")
+    );
+    lane.link.set(LinkState::Up);
+    let a = sale_done(&mut lane, "online").await;
+    assert_eq!(a.code, "ACK", "{a:?}");
+
+    lane.link.set(LinkState::Refused);
+    let z = lane
+        .pos(0, "Z_REPORT", "z", NO_GOODS)
+        .await
+        .expect("no kill");
+    seen.push(format!("the Z: {z:?}; {}", describe(&lane, &fn_id).await));
+    assert_eq!(
+        z.code,
+        "OFFLINE_LIFECYCLE_POOL_EMPTY",
+        "\nTRACE {}",
+        seen.join("\nTRACE ")
+    );
+    let last = ledger(lane.db(), &fn_id).await.pop().expect("documents");
+    assert_eq!(
+        (last.doc_type.as_str(), last.state.as_str()),
+        ("OFFLINE_SESSION_BEGIN", "OFFLINE_LOCAL_ACK"),
+        "\nTRACE {}",
+        seen.join("\nTRACE ")
+    );
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 0);
+
+    lane.link.set(LinkState::Up);
+    for round in 1..=20 {
+        assert!(lane.ticks(1).await);
+        seen.push(format!("round {round}: {}", describe(&lane, &fn_id).await));
+    }
+    eprintln!("TRACE {}", seen.join("\nTRACE "));
+    assert_eq!(
+        node_mode(lane.db(), &fn_id).await,
+        "ONLINE",
+        "\nTRACE {}",
+        seen.join("\nTRACE ")
+    );
+    clean(&lane, "back").await;
+}
+
+/// The same through the lane: its witness does not know the BEGIN such a Z left, and demands that
+/// the register sell at once.
+#[test]
+#[ignore = "a finding of the lane, reported, not ruled on: a Z refused over an empty pool left a \
+            BEGIN in delivery and the witness does not know it (sibling of PRRO_GATE-12fx)"]
+fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
+    use lane::Op;
+    let drop = Op::DropAt { n: 2, took: false };
+    let codes_lost = link::CodesFault::Drop { took: false };
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            A_SALE,
+            A_SALE,
+            Op::LinkUp,
+            Op::OnCodes {
+                fault: codes_lost,
+                down: false,
+            },
+            Op::Ticks(2),
+            Op::LinkUp,
+            A_SALE,
+            Op::LinkDown(lane::Down::Refused),
+            Op::ZReport { reg: 0 },
+            drop.clone(),
+            Op::Ticks(4),
+            drop.clone(),
+            Op::Ticks(4),
+            drop,
+            Op::Ticks(4),
+            A_SALE,
+        ],
+    );
+}
+
 /// Night run 2026-12-22 (seeds dbf0646d…, 1eca948b…): with the shift closed and the link down a
 /// shift open is refused; the program asks the SAME request again, its answer is lost (202), and
 /// the gateway finishes the opening by itself. The witness must know the shift may have moved.
