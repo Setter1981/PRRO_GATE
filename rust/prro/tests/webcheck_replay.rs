@@ -650,11 +650,7 @@ async fn replay(fx: &Fixture) -> (Expected, Observed) {
     // PRRO_GATE-03el), left unused here; the drain sends `driven.len() + 2` docs
     // (BEGIN + content + END).
     let boundary_docs = if offline { 2 } else { 0 };
-    let codes = if offline {
-        driven.len() as i64 + 3
-    } else {
-        0
-    };
+    let codes = if offline { driven.len() as i64 + 3 } else { 0 };
     let mode = if offline {
         NodeMode::Offline
     } else {

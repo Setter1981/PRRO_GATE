@@ -212,7 +212,8 @@ pub enum FiscalError {
     /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted (operator's
     /// decision 2 of 2026-12-20): after the open takes its own offline code — and the session
     /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the codes the
-    /// shift's close needs: its Z's, and the BEGIN's of a next session. The close reserve every offline document inside a shift is held to
+    /// shift's close needs: its Z's, and the BEGIN's of a next session. The close reserve every
+    /// offline document inside a shift is held to
     /// (`inline::enforce_offline_close_reserve`), with the same notion of a usable code.
     /// `free_codes` — the usable codes the register holds; `codes_needed` — what the open needs.
     /// → `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, retryable like `OFFLINE_CODE_RESERVE_HELD`: the
