@@ -1566,8 +1566,7 @@ async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
 /// CODES-5 by a second road (1024 cases of `harness_link_multi_fn` on ffa36242, seed c84a0de8): the
 /// codes request never LEFT — its connection could not be opened — and the gateway takes that for a
 /// lost answer as well (`offline_code_replenish`, `OFFLINE_CODES_REQUEST_AMBIGUOUS`), so the next
-/// online sale asks the question first, and the PC dies there. The lane goes red on it (P6):
-/// CODES-5's condition speaks of a request the server took or may have taken.
+/// online sale asks the question first, and the PC dies there.
 #[tokio::test]
 #[ignore = "CODES-5 (bd PRRO_GATE-dc34), after a request that never left: a finding, not fixed"]
 async fn codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row() {
@@ -1591,6 +1590,16 @@ async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells(
 /// admitted, the killed request excused, its replay refused by name, a new sale judged as any.
 #[test]
 fn codes_5_is_admitted_once_and_its_replay_is_refused_by_name() {
+    codes_5_through_the_lane(link::CodesFault::Drop { took: true });
+}
+
+/// The same by the second road: the codes request never left.
+#[test]
+fn codes_5_after_a_request_that_never_left_is_admitted_once_and_its_replay_is_refused_by_name() {
+    codes_5_through_the_lane(link::CodesFault::Refuse);
+}
+
+fn codes_5_through_the_lane(fault: link::CodesFault) {
     use lane::Op;
     lane::run_case(
         1,
@@ -1599,10 +1608,7 @@ fn codes_5_is_admitted_once_and_its_replay_is_refused_by_name() {
             Op::LinkDown(lane::Down::Refused),
             A_SALE,
             Op::LinkUp,
-            Op::OnCodes {
-                fault: link::CodesFault::Drop { took: true },
-                down: false,
-            },
+            Op::OnCodes { fault, down: false },
             Op::Ticks(6),
             Op::LinkDown(lane::Down::HalfOpen),
             Op::Kill { n: 1, took: false },

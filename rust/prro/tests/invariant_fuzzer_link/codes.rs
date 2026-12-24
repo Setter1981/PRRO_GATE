@@ -328,13 +328,17 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         id: "CODES-5",
         condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
                     the killed call was that register's latest-check question and that the request \
-                    made no send; the link had earlier lost the answer of a codes request of the \
-                    register that the server took or may have taken",
+                    made no send; the register had earlier made a codes request that got no answer, \
+                    by either road: (1) the link lost the answer, the server took the request or may \
+                    have taken it; (2) the request never left, its connection could not be opened",
         admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
         still_demanded: "P6 for a second such row and for any other request's; every replay of the \
                          key answers 422 INBOX_REJECTED; the next request is judged as any",
-        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row",
-        note: "What the row starts: the problem journal records its event type as OUR defect \
+        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row, \
+                       codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
+        note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
+               in the way to the question: the gateway records a request that never left as a lost \
+               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: the problem journal records its event type as OUR defect \
                (problems::classify, the default arm) with no register named (the payload carries \
                none), and a new such problem wakes the telemetry report (problems/journal.rs, tick); \
                the maintenance page does not show it (its entity is the request); the node's mode is \
@@ -422,6 +426,8 @@ pub struct Codes {
     answer_lost: HashSet<[u8; 32]>,
     /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
     maybe_taken: HashSet<usize>,
+    /// CODES-5, the second road: the registers whose codes request never left.
+    never_left: HashSet<usize>,
     /// CODES-5: did the request just sent die at its question, and the HTTP status it answered.
     died_at_the_question: bool,
     status: Option<u16>,
@@ -506,6 +512,9 @@ impl Case {
             if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
             }
+            if c.fate == Fate::NeverLeft {
+                self.codes.never_left.extend(self.reg_of(&c.fn_id));
+            }
             if c.refused == Some(-16) {
                 self.reach.insert(SESSION_OPEN_REFUSAL);
             }
@@ -534,14 +543,22 @@ impl Case {
             .iter()
             .filter(|e| e.phase.starts_with("pos:"))
             .collect();
+        let lost = self.codes.maybe_taken.contains(&reg);
         self.codes.died_at_the_question = answer.is_none()
-            && self.codes.maybe_taken.contains(&reg)
+            && (lost || self.codes.never_left.contains(&reg))
             && its.iter().all(|e| e.kind != CallKind::Send)
             && its.last().is_some_and(|e| {
                 e.fate == Fate::Killed
                     && e.kind == CallKind::LastChk
                     && e.fn_id.as_ref() == Some(fn_id)
             });
+        if self.codes.died_at_the_question {
+            self.person.count(if lost {
+                "CODES-5: died at the question, a codes answer lost"
+            } else {
+                "CODES-5: died at the question, the codes request never left"
+            });
+        }
     }
 
     /// The request just sent has key `idem`: if it died at the question, it is remembered.
