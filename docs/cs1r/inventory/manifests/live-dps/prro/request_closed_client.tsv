@@ -1,0 +1,4 @@
+live-dps	prro	prro::request_closed_client	a_client_that_leaves_during_the_insert_does_not_stop_another_register	false
+live-dps	prro	prro::request_closed_client	probe_a_client_that_leaves_during_the_insert_does_not_stop_the_writers	false
+live-dps	prro	prro::request_closed_client	probe_a_dropped_write_transaction_is_rolled_back	false
+live-dps	prro	prro::request_closed_client	probe_clients_that_leave_at_any_moment_do_not_stop_the_writers	false

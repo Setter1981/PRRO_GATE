@@ -1,0 +1,8 @@
+test-support	prro	prro::tx_cancelled	a_cancelled_close_pulses_nothing	false
+test-support	prro	prro::tx_cancelled	an_ended_transaction_keeps_its_connection_and_a_dropped_one_closes_it	false
+test-support	prro	prro::tx_cancelled	dropped_at_every_await_in_turn	false
+test-support	prro	prro::tx_cancelled	dropped_inside_the_body	false
+test-support	prro	prro::tx_cancelled	dropped_while_the_begin_waits_for_the_write_lock	false
+test-support	prro	prro::tx_cancelled	dropped_while_waiting_for_a_connection_of_the_pool	false
+test-support	prro	prro::tx_cancelled	dropped_with_the_commit_in_flight	false
+test-support	prro	prro::tx_cancelled	dropped_with_the_rollback_in_flight	false
