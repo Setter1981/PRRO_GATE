@@ -221,7 +221,6 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // The receipt's cash rounding as stated: its bounds (pre-inbox, row-less).
         | "CASH_ROUNDING_TOO_LARGE"
         | "CASH_ROUNDING_WITHOUT_CASH"
-        | "CASH_ROUNDING_WITH_NON_CASH"
         | "CASH_ROUNDING_TOTAL_NOT_POSITIVE"
         | "CASH_ROUNDING_NOT_TEN_KOPECKS"
         | "CASH_ROUNDING_NOT_SUPPORTED"
@@ -416,7 +415,6 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::DeclaredTotalMismatch { .. } => "DECLARED_TOTAL_MISMATCH",
         ConvertError::CashRoundingTooLarge { .. } => "CASH_ROUNDING_TOO_LARGE",
         ConvertError::CashRoundingWithoutCash { .. } => "CASH_ROUNDING_WITHOUT_CASH",
-        ConvertError::CashRoundingWithNonCash { .. } => "CASH_ROUNDING_WITH_NON_CASH",
         ConvertError::CashRoundingTotalNotPositive { .. } => "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
         ConvertError::CashRoundingNotTenKopecks { .. } => "CASH_ROUNDING_NOT_TEN_KOPECKS",
         ConvertError::CashRoundingNotSupported { .. } => "CASH_ROUNDING_NOT_SUPPORTED",

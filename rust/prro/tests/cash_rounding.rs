@@ -633,7 +633,9 @@ async fn an_underpayment_is_judged_against_the_rounded_total() {
 }
 
 /// The rounding stands on the leg the change comes from: the largest cash leg, the earliest on a
-/// tie — change or not. Several cash forms are all cash.
+/// tie — change or not. Several cash forms are all cash. The leg carries what IT pays of the
+/// receipt before rounding (the goods less the other leg), so its row adds up by itself: what was
+/// handed over less the change is `smb` rounded.
 #[tokio::test]
 async fn the_rounding_stands_on_the_largest_cash_leg() {
     let (s, r) = opened().await;
@@ -651,8 +653,23 @@ async fn the_rounding_stands_on_the_largest_cash_leg() {
         larger.stored,
         json!([
             {"name": "Готівка", "sum_kop": 4000, "type_code": "0"},
-            {"name": "Готівка 2", "smb": 10007, "smp": 3, "sum_kop": 6010, "type_code": "0"},
+            {"name": "Готівка 2", "smb": 6007, "smp": 3, "sum_kop": 6010, "type_code": "0"},
         ])
+    );
+    assert_eq!(larger.answer["to_pay_kopecks"], 10010);
+    assert_eq!(
+        elements(&larger.xml, "M"),
+        [
+            el(&[("N", "2"), ("NM", "Готівка"), ("SM", "4000"), ("T", "0")]),
+            el(&[
+                ("N", "3"),
+                ("NM", "Готівка 2"),
+                ("SM", "6010"),
+                ("SMB", "6007"),
+                ("SMP", "3"),
+                ("T", "0")
+            ]),
+        ]
     );
     let tie = issue(
         &s,
@@ -666,11 +683,22 @@ async fn the_rounding_stands_on_the_largest_cash_leg() {
     assert_eq!(
         tie.stored,
         json!([
-            {"name": "Готівка", "rm": 2000, "smb": 10007, "smm": 7, "sum_kop": 6000,
+            {"name": "Готівка", "rm": 2000, "smb": 4007, "smm": 7, "sum_kop": 6000,
              "type_code": "0"},
             {"name": "Готівка 2", "sum_kop": 6000, "type_code": "0"},
         ])
     );
+    // The other cash leg is given as it is: what is left for the carrier must be in coins.
+    refused(
+        &s,
+        &r,
+        &rounded(
+            receipt("SELL", "coins", 10007, json!([cash(4003), form(5, 6007)])),
+            3,
+        ),
+        "CASH_ROUNDING_NOT_TEN_KOPECKS",
+    )
+    .await;
     let z = close_shift(&s, &r, "z").await;
     assert_eq!(
         z.rows,
@@ -725,8 +753,9 @@ async fn fifty_kopecks_is_the_most() {
     }
 }
 
-/// Only cash is rounded: a receipt paid by card alone, by nothing at all, or by cash and card
-/// together is refused, a return as a sale.
+/// Only cash is rounded: a receipt paid by card alone or by nothing at all is refused; beside a
+/// card the rounding is judged by the cash alone, so one that would bring the TOTAL to a multiple
+/// of 10 kopecks and not the cash is refused, on a sale and on a return.
 #[tokio::test]
 async fn a_rounding_without_cash_or_beside_a_card_is_refused() {
     let (s, r) = opened().await;
@@ -753,12 +782,13 @@ async fn a_rounding_without_cash_or_beside_a_card_is_refused() {
             receipt("SELL", "mixed", 23837, json!([cash(20013), card(3837)])),
             13,
         ),
-        "CASH_ROUNDING_WITH_NON_CASH",
+        "CASH_ROUNDING_NOT_TEN_KOPECKS",
     )
     .await;
     assert_eq!(
         text,
-        "заокруглення 13 коп. разом із безготівковою оплатою 3837 коп. не приймається"
+        "товари 23837 коп., інші оплати 3837 коп., заокруглення 13 коп.: до сплати готівкою \
+         20013 коп. — не кратно 10 коп."
     );
     refused(
         &s,
@@ -772,7 +802,7 @@ async fn a_rounding_without_cash_or_beside_a_card_is_refused() {
             ),
             13,
         ),
-        "CASH_ROUNDING_WITH_NON_CASH",
+        "CASH_ROUNDING_NOT_TEN_KOPECKS",
     )
     .await;
 }
@@ -839,13 +869,13 @@ async fn the_refusals_of_a_rounding_answer_in_their_order() {
             json!([card(10)]),
             "CASH_ROUNDING_WITHOUT_CASH",
         ),
-        // A card beside the cash before the total.
+        // Beside a card: nothing left to pay in cash before no multiple of ten.
         (
             "3",
             20,
             -21,
             json!([card(10), cash(10)]),
-            "CASH_ROUNDING_WITH_NON_CASH",
+            "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
         ),
         // Below zero before no multiple of ten.
         (
@@ -1258,11 +1288,8 @@ async fn a_corrupt_stored_rounding_fails_closed() {
 
 // ═══ offline ═════════════════════════════════════════════════════════════════
 
-/// Offline a rounded receipt is signed, answered and printed alike, and the drain sends the
-/// signed document unchanged.
-#[tokio::test]
-async fn an_offline_rounded_sale_drains_unchanged() {
-    let (s, r) = opened().await;
+/// Put the register offline, with codes to issue under.
+async fn go_offline(s: &Stand) {
     let codes: Vec<String> = (0..20).map(|i| format!("cOde-{i:02}_x")).collect();
     prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
         .await
@@ -1270,27 +1297,11 @@ async fn an_offline_rounded_sale_drains_unchanged() {
     prro::admin::go_offline(s.db(), FN, "tax service unreachable")
         .await
         .expect("GO_OFFLINE");
-    let got = issue(&s, &r, &cash_sale("sale", 23837, 13, 24000)).await;
-    assert_eq!(got.answer["issued_offline"], true, "{}", got.answer);
-    assert_eq!(got.answer["cash_rounding_kopecks"], 13);
-    assert_eq!(got.answer["to_pay_kopecks"], 23850);
-    assert_eq!(got.answer["change_kopecks"], 150);
-    assert_eq!(
-        elements(&got.xml, "M"),
-        [el(&[
-            ("N", "2"),
-            ("NM", "Готівка"),
-            ("RM", "150"),
-            ("SM", "24000"),
-            ("SMB", "23837"),
-            ("SMP", "13"),
-            ("T", "0"),
-        ])]
-    );
-    assert_eq!(got.drawer_delta, 23850);
-    assert_eq!(got.printed[1], "ЗАОКРУГЛЕННЯ 0.13");
+}
 
-    // The link is back: the probe, then drain ticks until ONLINE.
+/// The link is back: the probe, then drain ticks until ONLINE. The receipt `got` is accepted
+/// with the bytes it was signed with offline.
+async fn delivered_unchanged(s: &Stand, got: &Issued) {
     let b = s.registry.get(FN).expect("binding");
     let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
     return_online_probe::run_tick_for_fn(s.db(), b.dps.as_ref(), FN, &fn_sign)
@@ -1312,7 +1323,7 @@ async fn an_offline_rounded_sale_drains_unchanged() {
         }
     }
     assert_eq!(count(s.db(), online).await, 1, "back online");
-    assert_eq!(stored_xml(&s, got.document_id()).await, got.xml);
+    assert_eq!(stored_xml(s, got.document_id()).await, got.xml);
     let state: String =
         sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?")
             .bind(got.document_id())
@@ -1320,6 +1331,35 @@ async fn an_offline_rounded_sale_drains_unchanged() {
             .await
             .unwrap();
     assert_eq!(state, "ACK");
+}
+
+/// Offline a rounded receipt is signed, answered and printed alike, and the drain sends the
+/// signed document unchanged.
+#[tokio::test]
+async fn an_offline_rounded_sale_drains_unchanged() {
+    let (s, r) = opened().await;
+    go_offline(&s).await;
+    let got = issue(&s, &r, &cash_sale("sale", 23837, 13, 24000)).await;
+    assert_eq!(got.answer["issued_offline"], true, "{}", got.answer);
+    assert_eq!(got.answer["cash_rounding_kopecks"], 13);
+    assert_eq!(got.answer["to_pay_kopecks"], 23850);
+    assert_eq!(got.answer["change_kopecks"], 150);
+    assert_eq!(
+        elements(&got.xml, "M"),
+        [el(&[
+            ("N", "2"),
+            ("NM", "Готівка"),
+            ("RM", "150"),
+            ("SM", "24000"),
+            ("SMB", "23837"),
+            ("SMP", "13"),
+            ("T", "0"),
+        ])]
+    );
+    assert_eq!(got.drawer_delta, 23850);
+    assert_eq!(got.printed[1], "ЗАОКРУГЛЕННЯ 0.13");
+
+    delivered_unchanged(&s, &got).await;
     let z = close_shift(&s, &r, "z").await;
     assert_eq!(
         z.rows,
@@ -1396,6 +1436,412 @@ async fn a_rounding_off_the_table_is_issued_and_noted_once() {
     post_ok(&r, "", &cash_sale("off-1", 5057, 3, 5060)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(off_table_notes(&s).await, expected);
+}
+
+// ═══ partly in cash ══════════════════════════════════════════════════════════
+
+/// A receipt of `price` rounded by `rounding`, paid by card `by_card` and in cash `in_cash`, in
+/// that order.
+fn split(kind: &str, idem: &str, price: u64, rounding: i64, by_card: u64, in_cash: u64) -> Value {
+    rounded(
+        receipt(kind, idem, price, json!([card(by_card), cash(in_cash)])),
+        rounding,
+    )
+}
+
+/// The one cash row (`<M T="0">`) of a receipt's XML adds up by itself: what was handed over less
+/// the change is the part of the receipt it pays, rounded.
+fn assert_the_cash_row_adds_up(xml: &str) {
+    let rows = elements(xml, "M");
+    let cash_rows: Vec<_> = rows.iter().filter(|m| m["T"] == "0").collect();
+    assert_eq!(cash_rows.len(), 1, "{xml}");
+    let kop = |name: &str| cash_rows[0].get(name).map_or(0, |v| v.parse().unwrap());
+    let handed_over: i64 = kop("SM");
+    assert_eq!(
+        handed_over - kop("RM"),
+        kop("SMB") + kop("SMP") - kop("SMM"),
+        "{xml}"
+    );
+}
+
+/// A sale of 100.37, 50.00 of it by card: the 50.37 left is what the cash row states and what is
+/// rounded; the card's row is a card's row; the total to pay is the goods' total rounded.
+#[tokio::test]
+async fn a_sale_paid_partly_by_card_rounds_its_cash() {
+    let (s, r) = opened().await;
+    let card_row = el(&[("N", "2"), ("NM", "Картка"), ("SM", "5000"), ("T", "1")]);
+
+    // Up by 0.03, the cash given exactly.
+    let up = issue(&s, &r, &split("SELL", "up", 10037, 3, 5000, 5040)).await;
+    assert_eq!(
+        up.stored,
+        json!([
+            {"name": "Картка", "sum_kop": 5000, "type_code": "1"},
+            {"name": "Готівка", "smb": 5037, "smp": 3, "sum_kop": 5040, "type_code": "0"},
+        ])
+    );
+    assert_eq!(
+        elements(&up.xml, "M"),
+        [
+            card_row.clone(),
+            el(&[
+                ("N", "3"),
+                ("NM", "Готівка"),
+                ("SM", "5040"),
+                ("SMB", "5037"),
+                ("SMP", "3"),
+                ("T", "0"),
+            ]),
+        ]
+    );
+    assert_the_cash_row_adds_up(&up.xml);
+    assert_eq!(elements(&up.xml, "E")[0]["SM"], "10037");
+    assert_eq!(elements(&up.xml, "TX")[0]["TXSM"], "1673", "100.37 / 6");
+    assert_eq!(up.answer["sale_total_kopecks"], 10037);
+    assert_eq!(up.answer["cash_rounding_kopecks"], 3);
+    assert_eq!(up.answer["to_pay_kopecks"], 10040);
+    assert!(up.answer.get("change_kopecks").is_none(), "{}", up.answer);
+    assert_eq!(up.drawer_delta, 5040);
+    assert_eq!(
+        up.printed,
+        [
+            "СУМА 100.37 грн",
+            "ЗАОКРУГЛЕННЯ 0.03",
+            "ДО СПЛАТИ 100.40 грн"
+        ]
+    );
+    assert_eq!(
+        printed(&up.answer, &["ГОТІВКА", "БЕЗГОТІВКОВА"]),
+        ["ГОТІВКА 50.40 грн", "БЕЗГОТІВКОВА 50.00 грн"]
+    );
+
+    // The same with 60.00 handed over: the change is 9.60, from the cash.
+    let change = issue(&s, &r, &split("SELL", "change", 10037, 3, 5000, 6000)).await;
+    assert_eq!(
+        elements(&change.xml, "M"),
+        [
+            card_row.clone(),
+            el(&[
+                ("N", "3"),
+                ("NM", "Готівка"),
+                ("RM", "960"),
+                ("SM", "6000"),
+                ("SMB", "5037"),
+                ("SMP", "3"),
+                ("T", "0"),
+            ]),
+        ]
+    );
+    assert_the_cash_row_adds_up(&change.xml);
+    assert_eq!(change.answer["change_kopecks"], 960);
+    assert_eq!(change.answer["to_pay_kopecks"], 10040);
+    assert_eq!(change.drawer_delta, 5040);
+    assert_eq!(
+        change.printed,
+        [
+            "СУМА 100.37 грн",
+            "ЗАОКРУГЛЕННЯ 0.03",
+            "ДО СПЛАТИ 100.40 грн",
+            "РЕШТА 9.60 грн"
+        ]
+    );
+    assert_eq!(
+        printed(&change.answer, &["ГОТІВКА", "БЕЗГОТІВКОВА"]),
+        ["ГОТІВКА 60.00 грн", "БЕЗГОТІВКОВА 50.00 грн"]
+    );
+
+    // By the National Bank's table: 50.37 to 50.50. And down: 50.37 to 50.30.
+    for (idem, rounding, in_cash, rounded_by) in [
+        ("half", 13, 5050, ("SMP", "13")),
+        ("down", -7, 5030, ("SMM", "7")),
+    ] {
+        let got = issue(&s, &r, &split("SELL", idem, 10037, rounding, 5000, in_cash)).await;
+        assert_eq!(
+            elements(&got.xml, "M"),
+            [
+                card_row.clone(),
+                el(&[
+                    ("N", "3"),
+                    ("NM", "Готівка"),
+                    ("SM", &in_cash.to_string()),
+                    ("SMB", "5037"),
+                    rounded_by,
+                    ("T", "0"),
+                ]),
+            ]
+        );
+        assert_the_cash_row_adds_up(&got.xml);
+        assert_eq!(got.answer["to_pay_kopecks"], 5000 + in_cash);
+        assert_eq!(got.drawer_delta, i64::try_from(in_cash).unwrap());
+    }
+    assert_clean(&s).await;
+}
+
+/// A return is given back form by form: the card's part as it is, the cash rounded, exactly.
+#[tokio::test]
+async fn a_return_paid_partly_by_card_gives_back_the_rounded_cash() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(5050)).await;
+    // More cash than the drawer has, after rounding.
+    refused(
+        &s,
+        &r,
+        &split("RETURN", "floor", 10057, 3, 5000, 5060),
+        "CASH_INSUFFICIENT",
+    )
+    .await;
+    // One kopeck more by card is another cash sum: 50.50 before rounding, no coin for it after.
+    refused(
+        &s,
+        &r,
+        &split("RETURN", "card", 10051, -1, 5001, 5049),
+        "CASH_ROUNDING_NOT_TEN_KOPECKS",
+    )
+    .await;
+    // The cash unrounded, or less than what is owed.
+    for (idem, in_cash) in [("more", 5051), ("less", 5040)] {
+        refused(
+            &s,
+            &r,
+            &split("RETURN", idem, 10051, -1, 5000, in_cash),
+            "RETURN_PAYMENTS_MISMATCH",
+        )
+        .await;
+    }
+    let got = issue(&s, &r, &split("RETURN", "ret", 10051, -1, 5000, 5050)).await;
+    assert!(got.xml.contains(r#"<C T="1">"#), "{}", got.xml);
+    assert_eq!(
+        elements(&got.xml, "M"),
+        [
+            el(&[("N", "2"), ("NM", "Картка"), ("SM", "5000"), ("T", "1")]),
+            el(&[
+                ("N", "3"),
+                ("NM", "Готівка"),
+                ("SM", "5050"),
+                ("SMB", "5051"),
+                ("SMM", "1"),
+                ("T", "0"),
+            ]),
+        ]
+    );
+    assert_the_cash_row_adds_up(&got.xml);
+    assert_eq!(elements(&got.xml, "E")[0]["SM"], "10051");
+    assert_eq!(got.answer["return_total_kopecks"], 10051);
+    assert_eq!(got.answer["cash_rounding_kopecks"], -1);
+    assert_eq!(got.answer["to_pay_kopecks"], 10050);
+    assert_eq!(got.drawer_delta, -5050);
+    assert_eq!(drawer(&s).await, 0);
+    assert_clean(&s).await;
+}
+
+/// The refusals of a receipt paid partly in cash: judged by the cash, not by the total.
+#[tokio::test]
+async fn the_rounding_beside_a_card_is_judged_by_the_cash() {
+    let (s, r) = opened().await;
+    // 100.37 rounds to 100.40, but the cash left after 50.13 by card to 50.27.
+    let text = refused(
+        &s,
+        &r,
+        &split("SELL", "coins", 10037, 3, 5013, 5027),
+        "CASH_ROUNDING_NOT_TEN_KOPECKS",
+    )
+    .await;
+    assert_eq!(
+        text,
+        "товари 10037 коп., інші оплати 5013 коп., заокруглення 3 коп.: до сплати готівкою 5027 \
+         коп. — не кратно 10 коп."
+    );
+    // The other way round: the total is no multiple of ten, the cash is.
+    issue(&s, &r, &split("SELL", "cash", 10037, 6, 5013, 5030)).await;
+
+    // The card pays all of it: nothing to round, whatever cash is handed over.
+    for (idem, by_card, rounding) in [
+        ("all", 10037, 3),       // nothing before rounding
+        ("over", 10040, 3),      // below nothing before rounding, nothing after it
+        ("rescued", 10040, 13),  // below nothing before rounding, 0.10 after it
+        ("rounded", 10030, -7),  // 0.07 before rounding, nothing after it
+        ("below", 10030, -17),   // 0.07 before rounding, below nothing after it
+    ] {
+        let text = refused(
+            &s,
+            &r,
+            &split("SELL", idem, 10037, rounding, by_card, 1000),
+            "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+        )
+        .await;
+        assert!(text.contains("має бути більше нуля"), "{text}");
+    }
+    // More by card than the goods come to: refused by the name it has without a rounding.
+    let above = split("SELL", "above", 10037, 3, 11000, 1000);
+    refused(&s, &r, &above, "CHANGE_EXCEEDS_CASH").await;
+    refused(&s, &r, &rounded(above, 0), "CHANGE_EXCEEDS_CASH").await;
+
+    // 0.10 short of 100.40.
+    let text = refused(
+        &s,
+        &r,
+        &split("SELL", "short", 10037, 3, 5000, 5030),
+        "UNDERPAYMENT_REFUSED",
+    )
+    .await;
+    assert!(text.contains("10040"), "what is owed: {text}");
+}
+
+/// The limit on a cash settlement counts the cash owed after rounding, not the card beside it
+/// and not the banknotes.
+#[tokio::test]
+async fn the_cash_cap_counts_the_rounded_cash_beside_a_card() {
+    let (s, r) = opened().await;
+    // The cash left is 49 999.95: up to 50 000.00 it is above the limit.
+    refused(
+        &s,
+        &r,
+        &split("SELL", "up", 5_999_995, 5, 1_000_000, 5_000_000),
+        "CASH_CAP_EXCEEDED",
+    )
+    .await;
+    // Down to 49 999.90 it is below it, and 0.10 of the 50 000.00 is change.
+    let got = issue(
+        &s,
+        &r,
+        &split("SELL", "down", 5_999_995, -5, 1_000_000, 5_000_000),
+    )
+    .await;
+    assert_eq!(got.answer["change_kopecks"], 10);
+    assert_eq!(got.drawer_delta, 4_999_990);
+}
+
+/// The same request answers the same; the same key with the money split otherwise is another
+/// request.
+#[tokio::test]
+async fn a_replay_of_a_split_receipt_answers_the_same_and_another_split_is_a_conflict() {
+    let (s, r) = opened().await;
+    let cmd = split("SELL", "sale", 10037, 3, 5000, 6000);
+    let first = post_ok(&r, "?print=1&width=40", &cmd).await;
+    let documents = count_all(&s, "fiscal_documents").await;
+    assert_eq!(post_ok(&r, "?print=1&width=40", &cmd).await, first);
+    for (what, other) in [
+        ("split", split("SELL", "sale", 10037, 3, 4000, 7000)),
+        ("rounding", split("SELL", "sale", 10037, 13, 5000, 6000)),
+        ("all cash", cash_sale("sale", 10037, 3, 11000)),
+    ] {
+        let (status, text) = post_text(&r, "", &other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{what}: {text}");
+        assert!(text.contains("IDEMPOTENCY_CONFLICT"), "{what}: {text}");
+    }
+    assert_eq!(count_all(&s, "fiscal_documents").await, documents);
+}
+
+/// What is rounded depends on which form is cash, a setting: an issued receipt asked about again
+/// after its form stopped being cash is not told it was refused.
+#[tokio::test]
+async fn a_recorded_split_receipt_is_not_refused_after_its_form_stopped_being_cash() {
+    let (s, r) = opened().await;
+    add_second_cash_form(&s).await;
+    let cmd = |idem| {
+        let payments = json!([card(5017), form(5, 5030)]);
+        rounded(receipt("SELL", idem, 10037, payments), 10)
+    };
+    post_ok(&r, "", &cmd("sale")).await;
+    payment_methods::update(s.app.db_secure(), FN, 5, "Готівка 2", false)
+        .await
+        .unwrap();
+    let (status, text) = post_text(&r, "", &cmd("sale")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    refused(&s, &r, &cmd("new"), "CASH_ROUNDING_WITHOUT_CASH").await;
+}
+
+/// The Z of a shift of receipts paid partly in cash: the cash row counts the cash as settled and
+/// each rounding once, the card's row the card; the drawer agrees.
+#[tokio::test]
+async fn the_z_counts_the_rounded_cash_of_split_receipts() {
+    let (s, r) = opened().await;
+    for cmd in [
+        split("SELL", "sale-up", 10037, 3, 5000, 6000), // 50.40 of the 60.00
+        split("SELL", "sale-down", 10051, -1, 5000, 5050),
+        split("RETURN", "return-down", 5051, -1, 3000, 2050),
+        split("RETURN", "return-up", 2046, 4, 1000, 1050),
+    ] {
+        post_ok(&r, "", &cmd).await;
+    }
+    let x = post_ok(&r, "", &command("X_REPORT", "x", totals_only(0, 0))).await;
+    assert_eq!(
+        x["turnover"]["payments"],
+        json!([
+            {"name": "Готівка", "sum_in_kop": 5040 + 5050, "sum_out_kop": 2050 + 1050,
+             "type_code": "0", "smim": 1, "smip": 3, "smom": 1, "smop": 4},
+            {"name": "Картка", "sum_in_kop": 10000, "sum_out_kop": 4000, "type_code": "1"},
+        ])
+    );
+    assert_eq!(drawer(&s).await, 6990);
+    let z = close_shift(&s, &r, "z").await;
+    assert_eq!(
+        z.rows,
+        [
+            el(&[
+                ("NM", "Готівка"),
+                ("SMI", "10090"),
+                ("SMIM", "1"),
+                ("SMIP", "3"),
+                ("SMO", "3100"),
+                ("SMOM", "1"),
+                ("SMOP", "4"),
+                ("T", "0"),
+            ]),
+            el(&[
+                ("NM", "Картка"),
+                ("SMI", "10000"),
+                ("SMO", "4000"),
+                ("T", "1"),
+            ]),
+        ]
+    );
+    assert_eq!(z.turnover["SMI"], "20088", "the goods', before rounding");
+    assert_eq!(z.turnover["SMO"], "7097");
+    assert_eq!(z.closing_cash, 6990);
+}
+
+/// Offline too: signed alike, and the drain sends the signed document unchanged.
+#[tokio::test]
+async fn an_offline_split_rounded_sale_drains_unchanged() {
+    let (s, r) = opened().await;
+    go_offline(&s).await;
+    let got = issue(&s, &r, &split("SELL", "sale", 10037, 3, 5000, 6000)).await;
+    assert_eq!(got.answer["issued_offline"], true, "{}", got.answer);
+    assert_eq!(got.answer["to_pay_kopecks"], 10040);
+    assert_eq!(got.answer["change_kopecks"], 960);
+    assert_eq!(elements(&got.xml, "M")[1]["SMB"], "5037");
+    assert_the_cash_row_adds_up(&got.xml);
+    delivered_unchanged(&s, &got).await;
+    let z = close_shift(&s, &r, "z").await;
+    assert_eq!(z.rows[0]["SMI"], "5040");
+    assert_eq!(z.rows[0]["SMIP"], "3");
+}
+
+/// The note on an unusual rounding is about the cash that was rounded: 50.37 to 50.50 is by the
+/// National Bank's table (by the goods' total, 100.60, it would not be); 50.37 to 50.30 is by no
+/// rule, and the note names the 50.37.
+#[tokio::test]
+async fn the_off_table_note_is_about_the_cash_beside_a_card() {
+    let (s, r) = opened().await;
+    issue(&s, &r, &split("SELL", "table", 10060, 13, 5023, 5050)).await;
+    let got = issue(&s, &r, &split("SELL", "off", 10037, -7, 5000, 5030)).await;
+    for _ in 0..200 {
+        if !off_table_notes(&s).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        off_table_notes(&s).await,
+        [(
+            "fiscal_document".to_string(),
+            got.document_id().to_string(),
+            "INFO".to_string(),
+            json!({"goods_kop": 5037, "rounding": -7, "table_rounding": 13}),
+        )]
+    );
 }
 
 // ═══ without the field — byte for byte what it was before the field existed ══
