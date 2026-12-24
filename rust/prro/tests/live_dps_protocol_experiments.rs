@@ -39,6 +39,7 @@
 //! | `PRRO_LIVE_EXPERIMENT_E5_SALES` | no | E5 only: sales to send, 1..=10, default 5 |
 //! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODE` | E2, one of the two | an UNUSED offline code the register already holds |
 //! | `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST` | E2, one of the two | `1` = no code given: E2 first requests ONE code (T=112, `SIZE='1'`) |
+//! | the same | E52, E55, E56 | must be `1`: each sends ONE request (SIZE 3); codes given in the environment are not used |
 //! | `PRRO_LIVE_EXPERIMENT_Z_SUM_KOP` / `_Z_SELL_COUNT` | cleanup only | totals of the shift being closed |
 //! | `PRRO_LIVE_EXPERIMENT_KEY2_PATH` / `_KEY2_PASS` | E9, E9b, E11, E40, E50 | the second cashier's key (password never logged) |
 //! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6, E50, E51 | unused offline codes, comma-separated (E3a/E4/E6/E51: or the code request; E50: nine, never the code request; E51: three) |
@@ -10746,6 +10747,1130 @@ async fn live_e51_finish_open_session() {
     );
 }
 
+// ─── E52, E54, E55, E56 — what the four share ───────────────────────────────
+//
+// One sender ([`px_send`]) and two readers ([`px_status`], [`px_last`]) through which every
+// message of these four goes after the preflight.  They write a SENDING line before a document
+// leaves and an ANSWER line after it, keep the service's numeric code and text as they came, and
+// hold the rule "after an answer that is not an acceptance NOTHING is sent, not even a read, for
+// 310 s".  Nothing is repeated and there is no loop over the wire.
+
+/// The silence after any answer that is not an acceptance (the service's request limiter).
+const PX_QUIET_SECS: u64 = 310;
+/// `SIZE` of the codes request (the service may return more: its whole unused pool).
+const PX_CODES_SIZE: u32 = 3;
+/// The pause after a codes request, E51's: a BEGIN dated 3 minutes back is still after it.
+const PX_AFTER_REQUEST_SECS: u64 = E51_BACK_MIN as u64 * 60 + 5;
+/// [`Built::kind`] of a codes request.
+const PX_REQUEST: &str = "T112_ASK_CODES";
+/// The final read: `statusRro` + `lastChk`.
+const PX_FINAL_RPCS: u32 = 2;
+
+/// E55: preflight, request + `lastChk`, BEGIN #1, END, BEGIN #2, its END (only if BEGIN #2 is
+/// accepted), final read.
+const E55_CAP: u32 = PREFLIGHT_RPCS + CODE_REQUEST_RPCS + 4 + PX_FINAL_RPCS;
+/// Messages of E55 that are not reads, the request included.
+const E55_DOC_CAP: u32 = 5;
+/// E54: preflight, the END, final read.
+const E54_CAP: u32 = PREFLIGHT_RPCS + 1 + PX_FINAL_RPCS;
+const E54_DOC_CAP: u32 = 1;
+/// E56: preflight, request + `lastChk`, shift open, the sale, `statusRro` + `lastChk`, Z, final
+/// read.
+const E56_CAP: u32 = PREFLIGHT_RPCS + CODE_REQUEST_RPCS + 2 + 2 + 1 + PX_FINAL_RPCS;
+const E56_DOC_CAP: u32 = 4;
+/// E52, worst case (the stale request accepted, the shift open on the request refused):
+/// preflight, D1, D2, request + `lastChk`, shift open refused, `lastChk`, shift open, Z, final
+/// read.
+const E52_CAP: u32 = PREFLIGHT_RPCS + 2 + CODE_REQUEST_RPCS + 1 + 1 + 1 + 1 + PX_FINAL_RPCS;
+const E52_DOC_CAP: u32 = 6;
+
+/// The answer to one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PxReply {
+    Accepted {
+        id: String,
+        codes: Vec<String>,
+    },
+    /// The service answered with a status code; `text` is its text, untouched.
+    Refused {
+        code: i32,
+        text: String,
+    },
+    /// No answer that can be read (transport, decode).
+    Unreadable(String),
+}
+
+/// Unlike [`answer_of`], keeps the numeric code of EVERY status the service answered: the
+/// gateway's client reports `-1` / `-13` / `-14` and `-4` as errors of their own, the first
+/// three with the status name put before the text (taken off again here).
+fn px_refusal(e: DpsError) -> PxReply {
+    let own_text = |m: String| {
+        [
+            "ERROR_VEREFY: ",
+            "ERROR_NOT_REGISTERED_RRO: ",
+            "ERROR_NOT_REGISTERED_SIGNER: ",
+        ]
+        .iter()
+        .find_map(|p| m.strip_prefix(p).map(str::to_string))
+        .unwrap_or(m)
+    };
+    match e {
+        DpsError::Server { code, message } | DpsError::Indeterminate { code, message, .. } => {
+            PxReply::Refused {
+                code,
+                text: message,
+            }
+        }
+        DpsError::Authorization { code, message, .. } => PxReply::Refused {
+            code,
+            text: own_text(message),
+        },
+        other => PxReply::Unreadable(format!("{other:?}")),
+    }
+}
+
+/// `-3` (not saved) and `-4` (unknown; also the limiter) do not say whether the document was
+/// taken (E26): only the service's last document does.
+fn px_says_nothing(code: i32) -> bool {
+    matches!(code, -3 | -4)
+}
+
+fn px_reply_text(r: &PxReply) -> String {
+    match r {
+        PxReply::Accepted { .. } => "ACCEPTED".into(),
+        PxReply::Refused { code, text } => format!(
+            "REFUSED code {code} text [{text}]{}",
+            if px_says_nothing(*code) {
+                " (this code does not say whether it was taken: see the final tip)"
+            } else {
+                ""
+            }
+        ),
+        PxReply::Unreadable(e) => format!("NO READABLE ANSWER [{e}]"),
+    }
+}
+
+/// The service's text with nothing lost to the log's one-line quoting ([`kv`] turns a double
+/// quote into a single one and a line break into a blank).
+fn px_exact(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\u0022")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Every 64-digit hash in a text with the word before it (`store`, `chk`).
+fn px_hashes_in(text: &str) -> Vec<(String, [u8; 32])> {
+    let mut out = Vec::new();
+    let mut word = "";
+    for token in text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        match hash_checked(Some(token)) {
+            Ok(h) => out.push((word.to_string(), h)),
+            Err(_) => word = token,
+        }
+    }
+    out
+}
+
+/// What is left of the silence `since` a refusal.
+fn px_quiet_left(since: Duration) -> Duration {
+    Duration::from_secs(PX_QUIET_SECS).saturating_sub(since)
+}
+
+/// One message sent (recorded before it leaves).
+#[derive(Debug, Clone)]
+struct PxSent {
+    /// "D1 = online SHIFT_OPEN (h1)" — also the name of its hash in the log.
+    name: String,
+    kind: &'static str,
+    hash: [u8; 32],
+    code: Option<String>,
+    /// `None` = no answer was recorded.
+    reply: Option<PxReply>,
+    /// Whether the service holds it: by the answer, or by its last document.
+    held: Option<bool>,
+}
+
+#[derive(Default)]
+struct PxRec {
+    preflight_tip: Option<[u8; 32]>,
+    codes: Vec<String>,
+    sent: Vec<PxSent>,
+    /// When the last answer that is not an acceptance came; nothing leaves for 310 s after it.
+    quiet_from: Option<std::time::Instant>,
+    /// A shift open was sent and is neither clearly refused nor closed again.
+    shift_may_be_open: bool,
+    /// A closing of that shift was already tried: never a second time.
+    closing_tried: bool,
+}
+
+/// What a hash is, in words.
+fn px_hash_name(preflight_tip: Option<[u8; 32]>, sent: &[PxSent], h: [u8; 32]) -> String {
+    match sent.iter().rev().find(|s| s.hash == h) {
+        Some(s) => s.name.clone(),
+        None if preflight_tip == Some(h) => "h0 = the service's tip at the preflight".into(),
+        None => "NOT a document of this run, nor the tip before it".into(),
+    }
+}
+
+impl PxRec {
+    fn name_of(&self, h: [u8; 32]) -> String {
+        px_hash_name(self.preflight_tip, &self.sent, h)
+    }
+
+    /// The hashes a refusal's text names, each with what it is.
+    fn hashes_named(&self, text: &str) -> String {
+        let named: Vec<String> = px_hashes_in(text)
+            .into_iter()
+            .map(|(word, h)| format!("{word} {} = [{}]", hex_lower(&h), self.name_of(h)))
+            .collect();
+        if named.is_empty() {
+            "no hash".into()
+        } else {
+            named.join(" | ")
+        }
+    }
+
+    /// Codes that were never put on the wire (a refused document's code is not offered again).
+    fn unused_codes(&self) -> Vec<String> {
+        self.codes
+            .iter()
+            .filter(|c| !self.sent.iter().any(|s| s.code.as_ref() == Some(*c)))
+            .take(PX_CODES_SIZE as usize)
+            .cloned()
+            .collect()
+    }
+}
+
+/// What the service's last document says about closing the shift of this run.
+#[derive(Debug, PartialEq, Eq)]
+enum PxClose {
+    /// A shift of ours is open; its Z counts this many 1.00 sales.
+    Z { sales: u32 },
+    /// The last document is not one a shift stays open after.
+    NoShift,
+    /// The last document is not one our answers explain: nothing is sent.
+    Stop,
+}
+
+/// `expected` = the tip our accepted answers imply.  The service's tip must be that, or the last
+/// message we sent (one whose answer did not say "accepted" but which was taken).
+fn px_close_plan(tip: [u8; 32], expected: Option<[u8; 32]>, sent: &[PxSent]) -> PxClose {
+    if expected != Some(tip) && sent.last().map(|s| s.hash) != Some(tip) {
+        return PxClose::Stop;
+    }
+    match sent.iter().rev().find(|s| s.hash == tip).map(|s| s.kind) {
+        Some("SHIFT_OPEN") => PxClose::Z { sales: 0 },
+        Some("SALE") => PxClose::Z { sales: 1 },
+        _ => PxClose::NoShift,
+    }
+}
+
+/// 1.00 sales in the shift; `None` = a sale's fate is not known.
+fn px_sales(sent: &[PxSent]) -> Option<u32> {
+    let sales: Vec<_> = sent.iter().filter(|s| s.kind == "SALE").collect();
+    if sales.iter().any(|s| s.held.is_none()) {
+        return None;
+    }
+    Some(sales.iter().filter(|s| s.held == Some(true)).count() as u32)
+}
+
+/// [`e51_by_hand`] with the sale E56 may leave in the shift.
+fn px_by_hand(
+    state: Option<(bool, bool)>,
+    z_no: u32,
+    unused: &[String],
+    sales: Option<u32>,
+) -> Option<(String, String)> {
+    let (what, command) = e51_by_hand(state, z_no, unused)?;
+    let totals = |n: u32| {
+        format!(
+            "{ENV_Z_SUM_KOP}={} {ENV_Z_SELL_COUNT}={n}",
+            SALE_SUM_KOP * i64::from(n)
+        )
+    };
+    Some(match sales {
+        Some(0) => (what, command),
+        Some(n) => (
+            what.replace("no sale in it", &format!("{n} sale(s) of 1.00 in it")),
+            command.replace(&totals(0), &totals(n)),
+        ),
+        None => (
+            what.replace("no sale in it", "ONE sale of 1.00 MAY be in it"),
+            format!(
+                "{command}; if the service's last document is that sale, {} instead of {}",
+                totals(1),
+                totals(0)
+            ),
+        ),
+    })
+}
+
+/// The VERDICT's `result`: the words "register CLOSED" only for a register the final read showed
+/// with the shift closed and online.
+fn px_result(finding: &str, state: Option<(bool, bool)>) -> String {
+    if state == Some((false, true)) {
+        format!("{finding}; register CLOSED")
+    } else {
+        format!("{finding}; the register is NOT confirmed closed and online: see the LEFT line")
+    }
+}
+
+/// Wait out the silence after the last refusal, if any of it is left.
+async fn px_quiet(run: &mut Run, rec: &mut PxRec) {
+    let Some(from) = rec.quiet_from.take() else {
+        return;
+    };
+    let left = px_quiet_left(from.elapsed());
+    if !left.is_zero() {
+        px_pause(run, left, "nothing is sent for 310 s after the last answer").await;
+    }
+}
+
+async fn px_pause(run: &mut Run, d: Duration, why: &str) {
+    run.note(&[
+        ("event", "PAUSE".into()),
+        ("seconds", d.as_secs().to_string()),
+        ("why", why.into()),
+    ]);
+    tokio::time::sleep(d).await;
+}
+
+/// One `statusRro` → (shift open, online).
+async fn px_status(run: &mut Run, rec: &mut PxRec, label: &str) -> Result<(bool, bool), String> {
+    px_quiet(run, rec).await;
+    let before = run.rpcs;
+    let r = run.status(label).await;
+    if r.is_err() && run.rpcs > before {
+        rec.quiet_from = Some(std::time::Instant::now());
+    }
+    r.map(|s| (s.open_shift, s.online))
+}
+
+/// One `lastChk` → (tip, its DI).  The service's tip becomes ours; a message of ours whose
+/// answer did not say so is marked held / not held by it.
+async fn px_last(
+    run: &mut Run,
+    rec: &mut PxRec,
+    label: &str,
+) -> Result<([u8; 32], u32), String> {
+    px_quiet(run, rec).await;
+    let before = run.rpcs;
+    let last = match run.last(label).await {
+        Ok(l) => l,
+        Err(e) => {
+            if run.rpcs > before {
+                rec.quiet_from = Some(std::time::Instant::now());
+            }
+            return Err(format!("lastChk ({label}): {e}"));
+        }
+    };
+    let (Some(tip), Some(di)) = (last.tip, last.summary.as_ref().and_then(|s| s.di)) else {
+        return Err(format!("lastChk ({label}): the last document cannot be read"));
+    };
+    let expected = run.expected_tip;
+    run.note(&[
+        ("event", "TIP".into()),
+        ("label", label.into()),
+        ("tip", hex_lower(&tip)),
+        ("tip_is", rec.name_of(tip)),
+        (
+            "as_our_answers_imply",
+            (expected == Some(tip)).to_string(),
+        ),
+    ]);
+    if let Some(s) = rec.sent.last_mut().filter(|s| s.held != Some(true)) {
+        if s.hash == tip {
+            s.held = Some(true);
+            if s.kind == "Z_REPORT" {
+                run.z_number += 1;
+                rec.shift_may_be_open = false;
+            }
+        } else if expected == Some(tip) {
+            s.held = Some(false);
+        }
+    }
+    run.expected_tip = Some(tip);
+    run.server_last_di = Some(di);
+    Ok((tip, di))
+}
+
+/// Send one signed message, once.  SENDING is logged before it leaves, ANSWER before anything
+/// else happens.
+async fn px_send(
+    run: &mut Run,
+    rec: &mut PxRec,
+    name: &str,
+    b: &Built,
+) -> Result<PxReply, String> {
+    px_quiet(run, rec).await;
+    if doc_cap_reached(run.doc_cap, run.docs_sent) {
+        let why = format!("document cap reached; NOT sending {name}");
+        run.note(&[("event", "CAP_REACHED".into()), ("detail", why.clone())]);
+        return Err(why);
+    }
+    run.take_rpc(b.kind)?;
+    run.docs_sent += 1;
+    let mut fields = send_fields(name, b);
+    fields[0] = ("event", "SENDING".into());
+    fields.push((
+        "prev_is",
+        b.prev
+            .map(|p| rec.name_of(p))
+            .unwrap_or_else(|| "EMPTY".into()),
+    ));
+    fields.push((
+        "prev_is_the_tip",
+        (b.prev == run.expected_tip).to_string(),
+    ));
+    run.note(&fields);
+    rec.sent.push(PxSent {
+        name: name.into(),
+        kind: b.kind,
+        hash: b.unsigned_sha,
+        code: b.mac_id.clone(),
+        reply: None,
+        held: None,
+    });
+    match b.kind {
+        "SHIFT_OPEN" => {
+            rec.shift_may_be_open = true;
+            rec.closing_tried = false;
+        }
+        "Z_REPORT" => rec.closing_tried = true,
+        _ => {}
+    }
+    // Stands if anything below ends abnormally.
+    rec.quiet_from = Some(std::time::Instant::now());
+    let envelope = b.envelope.clone();
+    let (reply, diag) = if b.kind == PX_REQUEST {
+        let r = run.channel()?.ask_offline_codes(envelope).await;
+        let reply = match r {
+            Ok(r) => PxReply::Accepted {
+                id: String::new(),
+                codes: r.codes,
+            },
+            Err(e) => px_refusal(e),
+        };
+        (reply, String::new())
+    } else {
+        let (r, observation) = run.channel()?.send_chk_observed(envelope).await;
+        let reply = match r {
+            Ok(ack) => PxReply::Accepted {
+                id: ack.id,
+                codes: Vec::new(),
+            },
+            Err(e) => px_refusal(e),
+        };
+        (reply, format!("{:?}", observation.diagnostics()))
+    };
+    let mut fields: Vec<(&str, String)> = vec![
+        ("event", "ANSWER".into()),
+        ("to", name.into()),
+        ("type", b.kind.into()),
+    ];
+    match &reply {
+        PxReply::Accepted { id, codes } => {
+            fields.push(("answer", "ACCEPTED".into()));
+            fields.push(("id", id.clone()));
+            if b.kind == PX_REQUEST {
+                fields.push(("codes", code_sample(codes)));
+            }
+        }
+        PxReply::Refused { code, text } => {
+            fields.push(("answer", "REFUSED".into()));
+            fields.push(("code", code.to_string()));
+            fields.push(("text", text.clone()));
+            fields.push(("text_exact", px_exact(text)));
+            fields.push(("hashes_named", rec.hashes_named(text)));
+        }
+        PxReply::Unreadable(e) => {
+            fields.push(("answer", "UNREADABLE".into()));
+            fields.push(("error", e.clone()));
+        }
+    }
+    fields.push(("diag", diag));
+    run.note(&fields);
+    let held = match &reply {
+        PxReply::Accepted { codes, .. } => {
+            rec.quiet_from = None;
+            run.expected_tip = Some(b.unsigned_sha);
+            run.last_accepted_di = Some(b.di);
+            if b.kind == PX_REQUEST {
+                rec.codes = codes.clone();
+            }
+            if b.kind == "Z_REPORT" {
+                run.z_number += 1;
+                rec.shift_may_be_open = false;
+            }
+            Some(true)
+        }
+        PxReply::Refused { code, .. } if !px_says_nothing(*code) => {
+            if b.kind == "SHIFT_OPEN" {
+                rec.shift_may_be_open = false;
+            }
+            Some(false)
+        }
+        _ => None,
+    };
+    if held != Some(true) {
+        rec.quiet_from = Some(std::time::Instant::now());
+    }
+    if let Some(s) = rec.sent.last_mut() {
+        s.reply = Some(reply.clone());
+        s.held = held;
+    }
+    Ok(reply)
+}
+
+/// A message that has to be accepted for the experiment to go on.
+async fn px_must(run: &mut Run, rec: &mut PxRec, name: &str, b: &Built) -> Result<(), String> {
+    match px_send(run, rec, name, b).await? {
+        PxReply::Accepted { .. } => Ok(()),
+        other => Err(format!("{name}: {}", px_reply_text(&other))),
+    }
+}
+
+/// Build and sign the codes request (production `t112::build_t112_request`).  Local only.
+async fn px_request(run: &Run, di: u32, prev: Option<[u8; 32]>) -> Result<Built, String> {
+    use prro::transports::dps::t112::{build_t112_request, kyiv_comp_date_now};
+    let req = build_t112_request(
+        &run.fiscal_number,
+        &run.tn,
+        di,
+        PX_CODES_SIZE,
+        kyiv_comp_date_now(),
+        &hex_opt(prev),
+    )
+    .map_err(|e| e.to_string())?;
+    run.sign(
+        PX_REQUEST,
+        req.xml.into_bytes(),
+        di,
+        di as i32,
+        prev,
+        DpsCheckType::ServiceChk,
+        None,
+        None,
+        req.comp_date,
+    )
+    .await
+}
+
+/// An online document of `kind`, now.  Local only.
+async fn px_online(
+    run: &Run,
+    kind: DocKind,
+    di: u32,
+    prev: Option<[u8; 32]>,
+) -> Result<Built, String> {
+    run.build_doc(kind, di, chrono::Utc::now(), prev, None)
+        .await
+}
+
+fn px_z(run: &Run, sales: u32) -> DocKind {
+    DocKind::Z {
+        z_no: run.z_number,
+        sum_kop: SALE_SUM_KOP * i64::from(sales),
+        sell_count: sales,
+    }
+}
+
+/// The codes request at the closed shift on the service's tip, the `lastChk` that must then show
+/// the request itself, and the pause.  Returns the first code.
+async fn px_codes(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
+    let di = run.server_last_di.ok_or("the service's last DI unknown")? + 1;
+    let request = px_request(run, di, run.expected_tip).await?;
+    px_must(run, rec, "R = codes request (hR)", &request).await?;
+    let c1 = rec
+        .codes
+        .first()
+        .cloned()
+        .ok_or("the codes request was answered with no code")?;
+    let (tip, _) = px_last(run, rec, "after the codes request").await?;
+    if tip != request.unsigned_sha {
+        return Err(format!(
+            "after the accepted codes request the tip is not the request but [{}]",
+            rec.name_of(tip)
+        ));
+    }
+    let spare = rec.codes.iter().skip(1).take(2).cloned().collect::<Vec<_>>();
+    run.note(&[
+        ("event", "CODES".into()),
+        ("c1", c1.clone()),
+        ("next_two", spare.join(",")),
+    ]);
+    px_pause(
+        run,
+        Duration::from_secs(PX_AFTER_REQUEST_SECS),
+        "so the next document is dated after the request",
+    )
+    .await;
+    Ok(c1)
+}
+
+/// Close the shift of this run: one `lastChk`, one Z on the tip it shows, never a second try.
+/// `Ok(false)` = the service's last document shows no shift of ours open; nothing sent.
+async fn px_close_shift(run: &mut Run, rec: &mut PxRec) -> Result<bool, String> {
+    rec.closing_tried = true;
+    let expected = run.expected_tip;
+    let (tip, di) = px_last(run, rec, "before the closing Z").await?;
+    match px_close_plan(tip, expected, &rec.sent) {
+        PxClose::Stop => Err(format!(
+            "no Z sent: the service's last document is [{}], which our answers do not explain",
+            rec.name_of(tip)
+        )),
+        PxClose::NoShift => {
+            rec.shift_may_be_open = false;
+            Ok(false)
+        }
+        PxClose::Z { sales } => {
+            let z = px_online(run, px_z(run, sales), di + 1, Some(tip)).await?;
+            let name = format!("closing Z = online Z, {sales} sale(s)");
+            px_must(run, rec, &name, &z).await.map(|()| true)
+        }
+    }
+}
+
+/// Arm, refuse without the codes-request switch where one is sent, connect (START with the cap),
+/// preflight (shift closed, online, tip readable — else REFUSED and nothing sent), log the plan.
+async fn px_start(
+    name: &'static str,
+    (cap, doc_cap): (u32, u32),
+    plan: &[(&str, &str, &str)],
+    requests_codes: bool,
+) -> Option<(Run, PxRec)> {
+    let mut run = Run::arm(name)?;
+    if requests_codes && env(ENV_ALLOW_CODE_REQUEST).as_deref() != Some("1") {
+        panic!(
+            "{name} REFUSED before any message: it sends one codes request (SIZE \
+             {PX_CODES_SIZE}); set {ENV_ALLOW_CODE_REQUEST}=1"
+        );
+    }
+    run.doc_cap = Some(doc_cap);
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    note_plan(&mut run, "PLAN", plan);
+    let rec = PxRec {
+        preflight_tip: run.expected_tip,
+        ..PxRec::default()
+    };
+    Some((run, rec))
+}
+
+/// The closing Z if a shift may still be open and none was tried, the final read, LEFT (after a
+/// stop, or when the register is not closed and online), and VERDICT as the last line.
+async fn px_finish(
+    mut run: Run,
+    mut rec: PxRec,
+    experiment: &str,
+    body: Result<Result<String, String>, Box<dyn std::any::Any + Send>>,
+) {
+    let (finding, stopped) = match body {
+        Ok(Ok(f)) => (f, false),
+        Ok(Err(e)) => (format!("STOPPED: {e}"), true),
+        Err(_) => ("STOPPED: the test's own code panicked".to_string(), true),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", finding.clone())]);
+    if rec.shift_may_be_open && !rec.closing_tried {
+        let r = px_close_shift(&mut run, &mut rec).await;
+        run.note(&[
+            ("event", "CLEANUP".into()),
+            (
+                "outcome",
+                match r {
+                    Ok(true) => "the shift was closed by its Z".into(),
+                    Ok(false) => "no shift of ours is open; nothing sent".into(),
+                    Err(e) => e,
+                },
+            ),
+        ]);
+    }
+    let state = px_status(&mut run, &mut rec, "final").await.ok();
+    let tip = px_last(&mut run, &mut rec, "final").await.ok();
+    let tip_is = tip
+        .map(|(t, _)| rec.name_of(t))
+        .unwrap_or_else(|| "UNREAD".into());
+    let state_text = state
+        .map(|(open, online)| e51_state_text(open, online))
+        .unwrap_or_else(|| "UNKNOWN".into());
+    let clean = state == Some((false, true));
+    if stopped || !clean {
+        let (what, by_hand) = px_by_hand(
+            state,
+            run.z_number,
+            &rec.unused_codes(),
+            px_sales(&rec.sent),
+        )
+        .unwrap_or_else(|| {
+            (
+                "nothing open: shift closed, register online".into(),
+                "nothing to do".into(),
+            )
+        });
+        run.note(&[
+            ("event", "LEFT".into()),
+            ("left", what),
+            ("by_hand", by_hand),
+            ("state", state_text.clone()),
+            ("tip", tip.map(|(t, _)| hex_lower(&t)).unwrap_or_default()),
+            ("tip_is", tip_is.clone()),
+            (
+                "tip_di",
+                tip.map(|(_, di)| di.to_string()).unwrap_or_default(),
+            ),
+            ("z_number", run.z_number.to_string()),
+            ("unused_codes", rec.unused_codes().join(",")),
+        ]);
+    }
+    let answers = rec
+        .sent
+        .iter()
+        .map(|s| {
+            let reply = s
+                .reply
+                .as_ref()
+                .map(px_reply_text)
+                .unwrap_or_else(|| "NO ANSWER RECORDED".into());
+            format!("{}: {reply}", s.name)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    run.note(&[
+        ("event", "VERDICT".into()),
+        ("experiment", experiment.into()),
+        ("result", px_result(&finding, state)),
+        ("state", state_text),
+        ("final_tip_is", tip_is),
+        ("answers", answers),
+        // Needed by the next run when the service's last document is not a Z.
+        ("next_z_number", run.z_number.to_string()),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        ("documents_sent", run.docs_sent.to_string()),
+    ]);
+    assert!(
+        clean,
+        "{experiment}: the register is NOT confirmed closed and online — see the LEFT line; {finding}"
+    );
+    assert!(!stopped, "{experiment}: {finding}");
+}
+
+/// A plan line of a read.
+const fn px_read(what: &'static str) -> (&'static str, &'static str, &'static str) {
+    (what, "key 1 (read)", "-")
+}
+
+const PX_PLAN_REQUEST: (&str, &str, &str) = (
+    "codes request R (T=112, SIZE 3) at the closed shift, DI = the service's last + 1",
+    "key 1 (code request)",
+    "the service's tip",
+);
+
+// ─── E55 — what the service answers to a second use of an offline code ──────
+
+fn e55_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        px_read("statusRro (preflight: shift closed, online)"),
+        px_read("lastChk (preflight: the tip)"),
+        PX_PLAN_REQUEST,
+        px_read("lastChk (must show R); then a pause of 185 s"),
+        (
+            "offline BEGIN #1, code c1, DI = R's + 1, <TS> = now - 3 min",
+            "key 1",
+            "H(R)",
+        ),
+        ("END #1, bare <MAC>, no code, DI + 1, now", "key 1", "H(BEGIN #1)"),
+        (
+            "offline BEGIN #2, THE SAME code c1, DI + 1, now - the question",
+            "key 1",
+            "H(END #1)",
+        ),
+        (
+            "END #2, bare <MAC>, DI + 1, now - ONLY if BEGIN #2 is accepted",
+            "key 1",
+            "H(BEGIN #2)",
+        ),
+        px_read("statusRro (final; 310 s after a refusal)"),
+        px_read("lastChk (final)"),
+    ]
+}
+
+/// **E55 — the exact answer to a second use of an offline code** (E13 saw it refused; the code
+/// and the text were not recorded).  Key 1 only; no shift is ever opened.
+///
+/// Messages ([`e55_plan`]; 9 expected, cap 10, 5 of them not reads): preflight; the codes request
+/// on the tip and `lastChk`; 185 s; BEGIN #1 (c1), its END at once; BEGIN #2 with c1 again on
+/// that END — everything else about it valid (E51's shape, dated now as in E6); 310 s; final
+/// read.  BEGIN #2 accepted: its END, then the final read.
+///
+/// Stops — nothing more but the final read — when the request, BEGIN #1 or an END is not
+/// accepted, or the request is not the tip after it.  A session then left open is NOT ended here:
+/// the LEFT line names it and the command (`live_e51_finish_open_session`).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e55_reused_code_refusal_detail() {
+    let Some((mut run, mut rec)) = px_start(
+        "live_e55_reused_code_refusal_detail",
+        (E55_CAP, E55_DOC_CAP),
+        &e55_plan(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let body = AssertUnwindSafe(e55_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    px_finish(run, rec, "E55", body).await;
+}
+
+async fn e55_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
+    let c1 = px_codes(run, rec).await?;
+    let di = run.server_last_di.ok_or("the request's DI unknown")? + 1;
+    let now = chrono::Utc::now();
+    let last_ts = run.last_read.as_ref().and_then(|(_, _, s)| s.ts.clone());
+    let begin_at = e51_begin_checked(now, last_ts.as_deref())?;
+    let tip = run.expected_tip;
+    let begin1 = run
+        .build_doc(DocKind::Begin, di, begin_at, tip, Some(c1.clone()))
+        .await?;
+    let end1 = run
+        .build_doc(DocKind::End, di + 1, now, Some(begin1.unsigned_sha), None)
+        .await?;
+    px_must(run, rec, "B1 = offline BEGIN #1 with code c1", &begin1).await?;
+    px_must(run, rec, "E1 = END of session #1", &end1).await?;
+    let begin2 = run
+        .build_doc(
+            DocKind::Begin,
+            di + 2,
+            chrono::Utc::now(),
+            Some(end1.unsigned_sha),
+            Some(c1),
+        )
+        .await?;
+    let name = "B2 = offline BEGIN #2 with THE SAME code c1";
+    match px_send(run, rec, name, &begin2).await? {
+        PxReply::Accepted { .. } => {
+            let end2 = px_online(run, DocKind::End, di + 3, Some(begin2.unsigned_sha)).await?;
+            px_must(run, rec, "E2 = END of session #2", &end2).await?;
+            Ok("UNEXPECTED: a BEGIN with an already used code was ACCEPTED (its END too)".into())
+        }
+        r @ PxReply::Refused { .. } => Ok(format!(
+            "a BEGIN with an already used code: {}",
+            px_reply_text(&r)
+        )),
+        r => Err(format!("{name}: {}", px_reply_text(&r))),
+    }
+}
+
+// ─── E54 — an offline-session END with no BEGIN ─────────────────────────────
+
+fn e54_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        px_read("statusRro (preflight: shift closed, online)"),
+        px_read("lastChk (preflight: the tip)"),
+        (
+            "offline-session END, bare <MAC>, no code, DI = the service's last + 1, now - no BEGIN before it",
+            "key 1",
+            "the service's tip",
+        ),
+        px_read("statusRro (final; 310 s after a refusal, at once after an acceptance)"),
+        px_read("lastChk (final)"),
+    ]
+}
+
+/// **E54 — an offline-session END with no BEGIN before it.**  Key 1; no codes are needed: an END
+/// carries neither a code nor anything else from its BEGIN — `<C T="110">`, a local number, the
+/// time, a bare `<MAC>` with the previous hash ([`doc_xml`], exactly E51's).
+///
+/// Messages ([`e54_plan`]; always 5, cap 5, one document): preflight; the END on the tip; final
+/// read — the mode the service shows — 310 s later after a refusal, at once after an acceptance.
+/// Nothing else is ever sent, whatever the answer; a register then left offline is named by the
+/// LEFT line.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e54_end_without_begin() {
+    let Some((mut run, mut rec)) = px_start(
+        "live_e54_end_without_begin",
+        (E54_CAP, E54_DOC_CAP),
+        &e54_plan(),
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let body = AssertUnwindSafe(e54_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    px_finish(run, rec, "E54", body).await;
+}
+
+async fn e54_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
+    let di = run.server_last_di.ok_or("the service's last DI unknown")? + 1;
+    let end = px_online(run, DocKind::End, di, run.expected_tip).await?;
+    let name = "E = offline-session END without a BEGIN";
+    match px_send(run, rec, name, &end).await? {
+        PxReply::Accepted { .. } => {
+            Ok("UNEXPECTED: an END without a BEGIN was ACCEPTED (the mode after it: state)".into())
+        }
+        r @ PxReply::Refused { .. } => {
+            Ok(format!("an END without a BEGIN: {}", px_reply_text(&r)))
+        }
+        r => Err(format!("{name}: {}", px_reply_text(&r))),
+    }
+}
+
+// ─── E56 — an offline document when no offline session exists ───────────────
+
+fn e56_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        px_read("statusRro (preflight: shift closed, online)"),
+        px_read("lastChk (preflight: the tip)"),
+        PX_PLAN_REQUEST,
+        px_read("lastChk (must show R); then a pause of 185 s"),
+        ("online SHIFT_OPEN, DI 0, now", "key 1", "H(R)"),
+        (
+            "sale of 1.00 formed as an OFFLINE document (code c1), DI 1, now, no BEGIN - the question",
+            "key 1",
+            "H(SHIFT_OPEN)",
+        ),
+        px_read("after 310 s: statusRro (the shift open, the register online?)"),
+        px_read("lastChk (is the sale held?)"),
+        (
+            "online Z on that tip: no sales, or the 1.00 sale if the service holds it",
+            "key 1",
+            "the service's tip: H(SHIFT_OPEN), or H(the sale)",
+        ),
+        px_read("statusRro (final)"),
+        px_read("lastChk (final)"),
+    ]
+}
+
+/// **E56 — an offline-coded sale while no offline session exists.**  Key 1.
+///
+/// Messages ([`e56_plan`]; always 11, cap 11, 4 of them not reads): preflight; the codes request
+/// on the tip and `lastChk`; 185 s; ONLINE shift open; ONE sale with the code in `<MAC ID>` and
+/// `id_offline`, as E6 / E13 form one, although no BEGIN was sent; 310 s whatever the answer;
+/// `statusRro`, `lastChk`; the ONLINE Z on the tip the service shows — without sales if that is
+/// the shift open, counting the 1.00 sale if it is the sale; final read.
+///
+/// Stops: the request or the shift open not accepted (an unclear shift open that the service
+/// turns out to hold is closed by its Z after the pause); after the sale the service reports the
+/// register offline or no shift — then no Z is sent, and the LEFT line names what is open and the
+/// command (`live_close_leftover_shift`).  A Z not accepted is never tried again.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e56_offline_document_outside_a_session() {
+    let Some((mut run, mut rec)) = px_start(
+        "live_e56_offline_document_outside_a_session",
+        (E56_CAP, E56_DOC_CAP),
+        &e56_plan(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let body = AssertUnwindSafe(e56_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    px_finish(run, rec, "E56", body).await;
+}
+
+async fn e56_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
+    let c1 = px_codes(run, rec).await?;
+    let open = px_online(run, DocKind::ShiftOpen, 0, run.expected_tip).await?;
+    px_must(run, rec, "O = online SHIFT_OPEN", &open).await?;
+    let sale = run
+        .build_doc(
+            DocKind::Sale,
+            1,
+            chrono::Utc::now(),
+            Some(open.unsigned_sha),
+            Some(c1),
+        )
+        .await?;
+    let name = "S = offline-coded sale with no session";
+    let reply = px_send(run, rec, name, &sale).await?;
+    // The 310 s are kept after an acceptance too.
+    rec.quiet_from = Some(std::time::Instant::now());
+    let (shift_open, online) = match px_status(run, rec, "after the sale").await {
+        Ok(s) => s,
+        Err(e) => {
+            rec.closing_tried = true;
+            return Err(format!("statusRro after the sale: {e}; no Z sent"));
+        }
+    };
+    if !shift_open || !online {
+        rec.closing_tried = true;
+        return Err(format!(
+            "after the sale ({}) the service reports {}; no Z sent",
+            px_reply_text(&reply),
+            e51_state_text(shift_open, online)
+        ));
+    }
+    if !px_close_shift(run, rec).await? {
+        return Err("the last document shows no shift of ours open; no Z sent".into());
+    }
+    let held = match px_sales(&rec.sent) {
+        Some(0) => "NOT held; the Z has no sales",
+        _ => "HELD; the Z counts it",
+    };
+    let text = format!(
+        "an offline-coded sale outside a session: {} - by the tip it is {held}",
+        px_reply_text(&reply)
+    );
+    match reply {
+        PxReply::Accepted { .. } => Ok(format!("UNEXPECTED: {text}")),
+        PxReply::Refused { .. } => Ok(text),
+        PxReply::Unreadable(_) => Err(text),
+    }
+}
+
+// ─── E52 — a codes request built on an earlier document of ours ─────────────
+
+fn e52_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        px_read("statusRro (preflight: shift closed, online)"),
+        px_read("lastChk (preflight: the tip h0)"),
+        ("D1 = online SHIFT_OPEN, DI 0, now", "key 1", "h0"),
+        ("D2 = online Z, no sales, DI 1, now", "key 1", "h1 = H(D1)"),
+        (
+            "codes request R (T=112, SIZE 3), DI 2, now - the question",
+            "key 1 (code request)",
+            "h1 - STALE on purpose, the tip is h2 = H(D2)",
+        ),
+        px_read("lastChk (what is the tip now; 310 s after a refusal, which ends the run here)"),
+        (
+            "R accepted: online SHIFT_OPEN, DI 0, now",
+            "key 1",
+            "hR = H(R)",
+        ),
+        px_read("only if that is refused: 310 s, lastChk"),
+        (
+            "only then: online SHIFT_OPEN, DI 0, now",
+            "key 1",
+            "the service's tip",
+        ),
+        (
+            "online Z, no sales, DI 1, now, for whichever shift opened",
+            "key 1",
+            "H(that SHIFT_OPEN)",
+        ),
+        px_read("statusRro (final)"),
+        px_read("lastChk (final)"),
+    ]
+}
+
+/// **E52 — is a codes request built on an EARLIER document of ours taken, and what is the tip
+/// after it?**  Key 1.
+///
+/// Messages ([`e52_plan`]; cap 12, 6 of them not reads): preflight (h0); online shift open D1 on
+/// h0; online Z without sales D2 on h1; the codes request on h1, stale; `lastChk`.
+/// * Refused (8 in all): the refusal's code, text and the hashes it names, each compared with
+///   h0 / h1 / h2; 310 s; `lastChk`; nothing more but the final read.
+/// * Accepted, the shift open on hR accepted (10 in all): its Z; final read.
+/// * Accepted, the shift open on hR refused (12 in all): 310 s; `lastChk`; a shift open on the
+///   tip the service reports; its Z; final read.
+///
+/// Stops — a shift that may be open is closed by one `lastChk` + one Z after the pause — on any
+/// other answer: D1 / D2 not accepted, `-3` / `-4` or no readable answer to the request or to a
+/// shift open, a tip that is neither R nor D2.  A Z not accepted is never tried again.  The final
+/// read asks `statusRro` first: in the one longest stop (the second shift open unclear) the cap
+/// leaves no message for its `lastChk`.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e52_codes_request_on_a_stale_tip() {
+    let Some((mut run, mut rec)) = px_start(
+        "live_e52_codes_request_on_a_stale_tip",
+        (E52_CAP, E52_DOC_CAP),
+        &e52_plan(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let body = AssertUnwindSafe(e52_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    px_finish(run, rec, "E52", body).await;
+}
+
+async fn e52_body(run: &mut Run, rec: &mut PxRec) -> Result<String, String> {
+    let d1 = px_online(run, DocKind::ShiftOpen, 0, run.expected_tip).await?;
+    px_must(run, rec, "h1 = D1, online SHIFT_OPEN", &d1).await?;
+    let d2 = px_online(run, px_z(run, 0), 1, Some(d1.unsigned_sha)).await?;
+    px_must(run, rec, "h2 = D2, online Z without sales", &d2).await?;
+    let request = px_request(run, 2, Some(d1.unsigned_sha)).await?;
+    let name = "hR = R, codes request on the STALE h1";
+    let reply = px_send(run, rec, name, &request).await?;
+    match &reply {
+        PxReply::Accepted { .. } => {}
+        PxReply::Refused { code, text } => {
+            let named = rec.hashes_named(text);
+            let (tip, _) = px_last(run, rec, "after the refused request").await?;
+            let out = format!(
+                "a codes request on a stale tip: {}; the text names {named}; the tip after it is \
+                 [{}]",
+                px_reply_text(&reply),
+                rec.name_of(tip)
+            );
+            return if px_says_nothing(*code) {
+                Err(out)
+            } else {
+                Ok(out)
+            };
+        }
+        PxReply::Unreadable(_) => return Err(format!("{name}: {}", px_reply_text(&reply))),
+    }
+    let (tip, _) = px_last(run, rec, "after the accepted request").await?;
+    let tip_after = rec.name_of(tip);
+    if tip != request.unsigned_sha && tip != d2.unsigned_sha {
+        return Err(format!(
+            "the stale request was accepted and the tip is neither it nor D2 but [{tip_after}]"
+        ));
+    }
+    let on_request = px_online(run, DocKind::ShiftOpen, 0, Some(request.unsigned_sha)).await?;
+    let name = "O1 = online SHIFT_OPEN on hR";
+    let reply = px_send(run, rec, name, &on_request).await?;
+    let named = match &reply {
+        PxReply::Accepted { .. } => {
+            let z = px_online(run, px_z(run, 0), 1, Some(on_request.unsigned_sha)).await?;
+            px_must(run, rec, "Z1 = online Z without sales on O1", &z).await?;
+            return Ok(format!(
+                "request on a stale tip accepted; the service re-based on it (lastChk after it: \
+                 [{tip_after}])"
+            ));
+        }
+        PxReply::Refused { code, text } if !px_says_nothing(*code) => rec.hashes_named(text),
+        _ => return Err(format!("{name}: {}", px_reply_text(&reply))),
+    };
+    let (tip, _) = px_last(run, rec, "after the refused shift open on hR").await?;
+    let wanted = rec.name_of(tip);
+    if tip == on_request.unsigned_sha {
+        // Refused by the answer, yet the last document: the closing reads and closes it.
+        rec.shift_may_be_open = true;
+        return Err(format!("{name}: refused, yet it is the service's tip"));
+    }
+    let on_tip = px_online(run, DocKind::ShiftOpen, 0, Some(tip)).await?;
+    px_must(run, rec, "O2 = online SHIFT_OPEN on the service's tip", &on_tip).await?;
+    let z = px_online(run, px_z(run, 0), 1, Some(on_tip.unsigned_sha)).await?;
+    px_must(run, rec, "Z2 = online Z without sales on O2", &z).await?;
+    Ok(format!(
+        "request on a stale tip accepted (lastChk after it: [{tip_after}]), but a shift open on \
+         hR: {}; its text names {named}; the hash the service wanted, proven by the accepted \
+         shift open on it: {} = [{wanted}]",
+        px_reply_text(&reply),
+        hex_lower(&tip)
+    ))
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -13119,4 +14244,156 @@ fn e51_outcomes_unused_codes_and_the_line_by_hand() {
         cmd.contains("live_e51_finish_open_session") && cmd.contains("live_close_leftover_shift"),
         "{cmd}"
     );
+}
+
+#[test]
+fn px_plans_name_every_message_of_the_caps() {
+    assert_eq!((E55_CAP, E55_DOC_CAP), (10, 5));
+    assert_eq!((E54_CAP, E54_DOC_CAP), (5, 1));
+    assert_eq!((E56_CAP, E56_DOC_CAP), (11, 4));
+    assert_eq!((E52_CAP, E52_DOC_CAP), (12, 6));
+    for (plan, cap, docs) in [
+        (e55_plan(), E55_CAP, E55_DOC_CAP),
+        (e54_plan(), E54_CAP, E54_DOC_CAP),
+        (e56_plan(), E56_CAP, E56_DOC_CAP),
+        (e52_plan(), E52_CAP, E52_DOC_CAP),
+    ] {
+        assert_eq!(plan.len() as u32, cap);
+        let reads = plan.iter().filter(|m| m.1 == "key 1 (read)").count() as u32;
+        assert_eq!(cap - reads, docs);
+    }
+    assert_eq!(PX_AFTER_REQUEST_SECS, 185);
+}
+
+#[test]
+fn px_refusals_keep_the_code_and_the_text() {
+    use prro::transports::dps::error::AuthorizationKind;
+    let refused = |code, text: &str| PxReply::Refused {
+        code,
+        text: text.into(),
+    };
+    assert_eq!(
+        px_refusal(DpsError::Server {
+            code: -16,
+            message: "a \"b\"".into()
+        }),
+        refused(-16, "a \"b\"")
+    );
+    // The client puts the status name before the text of these three; the log must not.
+    assert_eq!(
+        px_refusal(DpsError::Authorization {
+            code: -1,
+            kind: AuthorizationKind::DocumentReject,
+            message: "ERROR_VEREFY: bad sign".into(),
+        }),
+        refused(-1, "bad sign")
+    );
+    assert!(matches!(
+        px_refusal(DpsError::Decode("x".into())),
+        PxReply::Unreadable(_)
+    ));
+    assert!(px_says_nothing(-3) && px_says_nothing(-4) && !px_says_nothing(-12));
+    assert_eq!(px_exact("a \"b\"\nc\\"), "a \\u0022b\\u0022\\nc\\\\");
+    assert_eq!(px_quiet_left(Duration::from_secs(10)).as_secs(), 300);
+    assert!(px_quiet_left(Duration::from_secs(311)).is_zero());
+}
+
+fn px_sent(name: &str, kind: &'static str, hash: u8, held: Option<bool>) -> PxSent {
+    PxSent {
+        name: name.into(),
+        kind,
+        hash: [hash; 32],
+        code: None,
+        reply: None,
+        held,
+    }
+}
+
+#[test]
+fn px_hashes_of_a_refusal_are_named() {
+    let rec = PxRec {
+        preflight_tip: Some([0; 32]),
+        sent: vec![px_sent("h1 = D1", "SHIFT_OPEN", 1, Some(true))],
+        ..PxRec::default()
+    };
+    let text = format!(
+        "ERROR_BAD_HASH_PREV store {} chk {}",
+        hex_lower(&[1; 32]),
+        hex_lower(&[9; 32])
+    );
+    let named = rec.hashes_named(&text);
+    assert!(named.starts_with("store 0101"), "{named}");
+    assert!(named.contains("= [h1 = D1] | chk 0909"), "{named}");
+    assert!(named.ends_with("[NOT a document of this run, nor the tip before it]"));
+    assert_eq!(rec.hashes_named("store  chk "), "no hash");
+    assert!(rec.name_of([0; 32]).starts_with("h0"));
+}
+
+#[test]
+fn px_a_z_only_on_an_explained_tip() {
+    let open = px_sent("O", "SHIFT_OPEN", 1, Some(true));
+    let sale = px_sent("S", "SALE", 2, None);
+    let (h0, h1, h2) = ([0; 32], [1; 32], [2; 32]);
+    let both = [open.clone(), sale];
+    // The sale refused or unclear: by the tip it is not held, or it is.
+    assert_eq!(px_close_plan(h1, Some(h1), &both), PxClose::Z { sales: 0 });
+    assert_eq!(px_close_plan(h2, Some(h1), &both), PxClose::Z { sales: 1 });
+    // The sale accepted, yet the tip is the document before it; or a foreign tip.
+    assert_eq!(px_close_plan(h1, Some(h2), &both), PxClose::Stop);
+    assert_eq!(px_close_plan([7; 32], Some(h1), &both), PxClose::Stop);
+    // An unclear shift open: not held, held.
+    let unclear = [px_sent("O", "SHIFT_OPEN", 1, None)];
+    assert_eq!(px_close_plan(h0, Some(h0), &unclear), PxClose::NoShift);
+    assert_eq!(
+        px_close_plan(h1, Some(h0), &unclear),
+        PxClose::Z { sales: 0 }
+    );
+    let closed = [open, px_sent("Z", "Z_REPORT", 3, Some(true))];
+    assert_eq!(
+        px_close_plan([3; 32], Some([3; 32]), &closed),
+        PxClose::NoShift
+    );
+}
+
+#[test]
+fn px_left_and_verdict_wording() {
+    let clean = Some((false, true));
+    assert_eq!(px_result("f", clean), "f; register CLOSED");
+    for state in [None, Some((true, true)), Some((false, false))] {
+        assert!(!px_result("f", state).contains("register CLOSED"));
+        assert!(!px_result("STOPPED: x", state).contains("register CLOSED"));
+    }
+    assert_eq!(px_by_hand(clean, 9, &[], Some(0)), None);
+    let open = Some((true, true));
+    let (what, cmd) = px_by_hand(open, 9, &[], Some(1)).unwrap();
+    assert!(what.contains("1 sale(s) of 1.00 in it"), "{what}");
+    assert!(
+        cmd.contains("PRRO_LIVE_EXPERIMENT_Z_SUM_KOP=100 PRRO_LIVE_EXPERIMENT_Z_SELL_COUNT=1"),
+        "{cmd}"
+    );
+    let (what, cmd) = px_by_hand(open, 9, &[], None).unwrap();
+    assert!(what.contains("MAY be in it"), "{what}");
+    assert!(
+        cmd.contains("_Z_SUM_KOP=0 ") && cmd.contains("_Z_SUM_KOP=100 "),
+        "{cmd}"
+    );
+    // A session left open with no shift: E51's finish, with the codes never sent.
+    let mut rec = PxRec {
+        codes: ["c1", "c2", "c3", "c4", "c5"].map(String::from).to_vec(),
+        sent: vec![px_sent("B1", "OFFLINE_BEGIN", 1, Some(true))],
+        ..PxRec::default()
+    };
+    rec.sent[0].code = Some("c1".into());
+    assert_eq!(rec.unused_codes(), ["c2", "c3", "c4"]);
+    let (_, cmd) = px_by_hand(Some((false, false)), 9, &rec.unused_codes(), Some(0)).unwrap();
+    assert!(cmd.contains("live_e51_finish_open_session"), "{cmd}");
+    assert!(cmd.contains("OFFLINE_CODES=c2,c3,"), "{cmd}");
+    // A sale's fate.
+    assert_eq!(px_sales(&[]), Some(0));
+    assert_eq!(
+        px_sales(&[px_sent("S", "SALE", 1, Some(false))]),
+        Some(0)
+    );
+    assert_eq!(px_sales(&[px_sent("S", "SALE", 1, Some(true))]), Some(1));
+    assert_eq!(px_sales(&[px_sent("S", "SALE", 1, None)]), None);
 }
