@@ -83,6 +83,12 @@ const CARD_BESIDE: &str = if MIXED_PAYMENT {
 } else {
     "rounding: refused CASH_ROUNDING_WITH_NON_CASH"
 };
+/// A card above the goods, asked once the card may stand beside the cash.
+const CARD_ABOVE: &str = if MIXED_PAYMENT {
+    "rounding: refused CHANGE_EXCEEDS_CASH"
+} else {
+    CARD_BESIDE
+};
 
 /// Demanded as the lane's [`super::REACH`].
 pub const ROUNDING_REACH: &[&str] = &[
@@ -100,6 +106,7 @@ pub const ROUNDING_REACH: &[&str] = &[
     "rounding: refused CASH_ROUNDING_TOO_LARGE",
     "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
     CARD_BESIDE,
+    CARD_ABOVE,
     "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
     "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
     "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",

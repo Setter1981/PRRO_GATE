@@ -36,6 +36,9 @@ pub enum WrongRounding {
     WithoutCash,
     /// 10 kopecks by card, the rest in cash (wrong until [`MIXED_PAYMENT`]).
     WithNonCash,
+    /// A sale's card pays more than its goods, 10 kopecks of cash beside it (asked once
+    /// [`MIXED_PAYMENT`] is on).
+    CardAboveGoods,
     /// Rounded down to nothing — or nothing left to pay in cash beside the card (10 kopecks of
     /// cash handed over).
     TotalNotPositive,
@@ -52,6 +55,7 @@ impl WrongRounding {
             WrongRounding::TooLarge => "CASH_ROUNDING_TOO_LARGE",
             WrongRounding::WithoutCash => "CASH_ROUNDING_WITHOUT_CASH",
             WrongRounding::WithNonCash => "CASH_ROUNDING_WITH_NON_CASH",
+            WrongRounding::CardAboveGoods => "CHANGE_EXCEEDS_CASH",
             WrongRounding::TotalNotPositive => "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
             WrongRounding::NotTenKopecks => "CASH_ROUNDING_NOT_TEN_KOPECKS",
             WrongRounding::NotSupported => "CASH_ROUNDING_NOT_SUPPORTED",
@@ -204,21 +208,22 @@ pub fn return_of(of: Option<RoundedReceipt>, bits: &mut Bits) -> RoundedReceipt 
     }
 }
 
-/// A wrong request, each of the ways alike (with a card beside the cash, where that may be, one in
-/// two of the two ways it can be wrong in).
+/// A wrong request, each of the six ways alike (with a card beside the cash, where that may be, one
+/// in two of the two ways that can be wrong either way).
 pub fn wrong(bits: &mut Bits) -> RoundedReceipt {
-    let mut ways = vec![
+    let wrong = [
         WrongRounding::TooLarge,
         WrongRounding::WithoutCash,
+        if MIXED_PAYMENT {
+            WrongRounding::CardAboveGoods
+        } else {
+            WrongRounding::WithNonCash
+        },
         WrongRounding::TotalNotPositive,
         WrongRounding::NotTenKopecks,
         WrongRounding::NotSupported,
-    ];
-    if !MIXED_PAYMENT {
-        ways.push(WrongRounding::WithNonCash);
-    }
-    let wrong = ways[usize::try_from(bits.below(ways.len() as u64)).expect("small")];
-    if MIXED_PAYMENT && bits.below(2) == 0 {
+    ][usize::try_from(bits.below(6)).expect("small")];
+    if MIXED_PAYMENT && (wrong == WrongRounding::CardAboveGoods || bits.below(2) == 0) {
         let is_return = bits.below(3) == 0;
         let goods_kop = bits.kop(20, 200) * 100 + bits.kop(1, 9) + 10 * bits.kop(0, 9);
         let mixed = |rounding_kop, card_kop| RoundedReceipt {
@@ -231,6 +236,12 @@ pub fn wrong(bits: &mut Bits) -> RoundedReceipt {
             wrong: Some(wrong),
         };
         match wrong {
+            WrongRounding::CardAboveGoods => {
+                return RoundedReceipt {
+                    is_return: false,
+                    ..mixed(10, goods_kop + bits.kop(11, 500))
+                }
+            }
             // The card pays all the goods; the rounding up is all there would be to pay in cash.
             WrongRounding::TotalNotPositive => return mixed(10, goods_kop),
             // The whole total rounded to tens, the cash beside the card not.
@@ -287,7 +298,9 @@ impl RoundedReceipt {
         let (card, split, cash) = match self.wrong {
             Some(WrongRounding::WithoutCash) => (to_pay, 0, 0),
             Some(WrongRounding::WithNonCash) => (10, 0, to_pay - 10),
-            Some(WrongRounding::TotalNotPositive) => (self.card_kop, 0, 10),
+            Some(WrongRounding::TotalNotPositive | WrongRounding::CardAboveGoods) => {
+                (self.card_kop, 0, 10)
+            }
             _ => (self.card_kop, self.split_kop, rest),
         };
         let payments: Vec<_> = [("CASHLESS_1", card), ("CASH", split), ("CASH", cash)]

@@ -863,6 +863,12 @@ fn rounding_meets_each_of_its_paths_over_the_link() {
             } else {
                 wrong(WrongRounding::WithNonCash, 2_007, 3)
             },
+            if MIXED_PAYMENT {
+                let above = Some(WrongRounding::CardAboveGoods);
+                paid(false, 2_007, 10, 0, 2_100, above)
+            } else {
+                wrong(WrongRounding::WithNonCash, 2_007, 3)
+            },
             wrong(WrongRounding::TotalNotPositive, 37, -37),
             wrong(WrongRounding::NotTenKopecks, 2_007, 4),
             wrong(WrongRounding::NotSupported, 2_007, 3),
