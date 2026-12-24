@@ -1004,8 +1004,10 @@ pub(crate) async fn settle_before_document(
 
 /// Bring the register's in-memory mark in line with the ledger: marked exactly when an ambiguity is
 /// outstanding. For the start (the mark does not survive a restart) and for a settle that holds the
-/// pool only. Asks nobody. A ledger that could not be read marks the register: worth asking, and
-/// the step reads the ledger again.
+/// pool only. Asks nobody. The caller puts a dead intent on record first
+/// ([`a_dead_request_is_a_lost_answer`], under the register's lease — which the start does not hold
+/// here): this read does not see one and would clear the mark that stands for it. A ledger that
+/// could not be read marks the register: worth asking, and the step reads the ledger again.
 pub(crate) async fn mark_from_the_ledger(
     pool: &SqlitePool,
     marks: &UnsettledCodesMarks,

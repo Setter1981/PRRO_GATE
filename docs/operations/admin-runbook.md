@@ -1084,9 +1084,9 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   brings them). Every request leaves `OFFLINE_CODES_REQUEST_INTENT` (Info) before it is sent; an
   intent with no later row of the same `request_sha256` is such a request. The row is written by
   whichever comes first — the next start, the next code request, or, when the service lived on, the
-  next document — so its time is NOT the time of the loss: that is the intent's. Nobody has to act:
-  it is settled as any lost answer above. If the service had not ended, look for why the database
-  refused the write (disk space, the service's log).
+  next document or a «Перевірити в ДПС» — so its time is NOT the time of the loss: that is the
+  intent's. Nobody has to act: it is settled as any lost answer above. If the service had not ended,
+  look for why the database refused the write (disk space, the service's log).
 
 ---
 

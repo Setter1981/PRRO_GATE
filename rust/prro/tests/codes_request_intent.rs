@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use drain_stop_common::*;
+use prro::admin::AdminError;
 use prro::app::App;
 use prro::crypto::errors::{CryptoError, SignKind};
 use prro::crypto::provider::{
@@ -28,6 +29,7 @@ use prro::crypto::session::SigningSession;
 use prro::db::invariant_scan::assert_clean;
 use prro::db::models::enums::Severity;
 use prro::db::repositories::audit_log;
+use prro::operator_actions::OperatorAction;
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::server::build_status;
 use prro::runtime::supervisor::drain_tick_for_testing;
@@ -834,6 +836,34 @@ async fn granted_and_not_stored_the_next_online_sale_settles_it_first() {
         .unwrap();
     assert_eq!(codes, 0);
     g.tax.assert_nothing_registered_twice();
+    assert_clean(pool).await;
+}
+
+/// The same, and a person rechecks the tip before the sale (refused: the register is not blocked).
+/// The recheck brings the mark in line with the ledger, so the dead intent is on record first: the
+/// mark survives, and the sale settles the request before it is signed.
+#[tokio::test]
+async fn granted_and_not_stored_a_tip_recheck_does_not_lose_the_mark() {
+    let g = selling().await;
+    let request = granted_and_not_stored(&g).await;
+    let pool = g.app.db();
+
+    let recheck = OperatorAction::RecheckTip {
+        fiscal_number: FN.to_string(),
+    };
+    let answer = runner(&g).execute(&recheck, None).await;
+    assert!(
+        matches!(answer, Err(AdminError::NotBlocked { .. })),
+        "the register is not blocked"
+    );
+    assert!(marked(&g), "the mark survives the recheck");
+    assert_recorded_as_lost(pool, &request, By::Command).await;
+
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+
+    assert_eq!(previous_of(pool, "after").await, request);
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_confirmed_late(&g, &request, "before_document").await;
     assert_clean(pool).await;
 }
 
