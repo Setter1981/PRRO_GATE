@@ -583,6 +583,110 @@ fn p12_an_online_sale_wrongly_ruled_out_is_not_refused() {
     lane::run_case_masked(1, &AN_ONLINE_SALE_WRONGLY_RULED_OUT, false);
 }
 
+/// The same lie after a restart (2400 cases, seed f09b82e2): the start's inbox reaper made the row
+/// `DONE` while the receipt rested `OFFLINE_LOCAL_ACK`, and the replay answers 500
+/// `INBOX_LEDGER_DRIFT` over it — READ-5's third face, by a ruling.
+#[test]
+#[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a printed receipt the \
+            tax service holds, its inbox row DONE since a start"]
+fn p12_a_printed_sale_wrongly_ruled_out_after_a_restart_is_not_refused() {
+    let mut ops = a_printed_sale_wrongly_ruled_out(NOT_ACCEPTED_A_LIE).to_vec();
+    ops.insert(2, lane::Op::Reboot);
+    lane::run_case_masked(1, &ops, false);
+}
+
+/// PERSON-7 (GitHub's run of 2026-12-24 on another branch, seed 4d3451e7 of its generator, made
+/// small): a half-open link failed the drain until its back-off was half an hour; the register sells
+/// offline. The person presses "go online" with the link down, and it sells nothing until the
+/// back-off is over.
+#[test]
+#[ignore = "PERSON-7: a finding, not fixed"]
+fn person_7_go_online_inside_the_drains_back_off_stops_the_sales() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::LinkDown(lane::Down::HalfOpen),
+            Op::Ticks(35),
+            Op::LinkDown(lane::Down::Silent),
+            A_SALE,
+            Op::Person {
+                reg: 0,
+                press: lane::person::Press::GoOnline,
+            },
+            Op::Ticks(10),
+            A_SALE,
+        ],
+    );
+}
+
+/// PERSON-7's mechanism, measured from one moment — `OFFLINE`, selling, the drain's back-off open —
+/// with the link `then` and the button pressed or not: how many rounds until a sale is accepted.
+/// `None`: not within 40.
+async fn rounds_until_a_sale(then: LinkState, press: bool) -> (Option<usize>, String) {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::Refused);
+    sale_done(&mut lane, "offline-1").await;
+    lane.link.set(LinkState::HalfOpen);
+    lane.ticks(35).await;
+    lane.link.set(then);
+    let mut said = vec![format!(
+        "link {then:?}, pressed {press}: {}; the drain due: {}",
+        node_mode(lane.db(), &fn_id).await,
+        lane.gw().app.drain_due(&fn_id).await
+    )];
+    if press {
+        let pressed = lane
+            .press(prro::operator_actions::ActionRequest::GoOnline {
+                fiscal_number: fn_id.clone(),
+                reason: "the link is back".into(),
+            })
+            .await;
+        said.push(pressed.map(|p| p.report).unwrap_or_default());
+    }
+    for round in 0..=40 {
+        let a = lane
+            .pos(0, "SELL", &format!("sale-{round}"), CASH_SALE)
+            .await
+            .expect("no kill");
+        said.push(format!(
+            "round {round}: {} {}, {}, the drain due: {}",
+            a.status,
+            a.code,
+            node_mode(lane.db(), &fn_id).await,
+            lane.gw().app.drain_due(&fn_id).await
+        ));
+        if a.done() {
+            return (Some(round), said.join("\nTRACE   "));
+        }
+        assert_eq!(a.code, "NODE_GOING_ONLINE", "{}", said.join("\nTRACE   "));
+        lane.ticks(1).await;
+    }
+    (None, said.join("\nTRACE   "))
+}
+
+/// Without the press the register sells at once, the link down or back; with it, only when the
+/// back-off is over — the return-online probe waits for it (`supervisor::probe_tick`, `drain_due`),
+/// `admin::go_online_inner` does not ask. With the link BACK it is the same.
+#[tokio::test]
+async fn go_online_inside_the_drains_back_off_waits_it_out() {
+    for then in [LinkState::Refused, LinkState::Up] {
+        // The control: the same moment, no press.
+        let (rounds, story) = rounds_until_a_sale(then, false).await;
+        assert_eq!(rounds, Some(0), "\nTRACE   {story}");
+        let (rounds, story) = rounds_until_a_sale(then, true).await;
+        eprintln!("TRACE PERSON-7: {rounds:?} rounds\nTRACE   {story}");
+        assert!(
+            rounds.is_some_and(|n| (20..=30).contains(&n)),
+            "{rounds:?}\nTRACE   {story}"
+        );
+    }
+}
+
 /// The three as the lane judges them: each seen once, as that known case and no other.
 #[test]
 fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
