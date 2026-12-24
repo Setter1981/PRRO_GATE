@@ -683,9 +683,11 @@ pub struct CheckPayment {
     /// ONLY when total paid > total due (the converter, `convert.rs`,
     /// decides the leg and stores `rm`; `SM` stays what was handed over).
     pub rm: Option<i64>,
-    /// `<M SMB=...>`.  The receipt's total BEFORE its cash rounding
-    /// (kopecks) — on a rounded receipt only, with one of `smm` / `smp`,
-    /// on the cash leg the change comes from (as `rm`).
+    /// `<M SMB=...>`.  The part of the receipt's total this leg pays,
+    /// BEFORE the cash rounding (kopecks): the whole total when it is the
+    /// only payment, else the total less the other payments — on a
+    /// rounded receipt only, with one of `smm` / `smp`, on the cash leg
+    /// the change comes from (as `rm`): `SM − RM = SMB + SMP − SMM`.
     pub smb: Option<i64>,
     /// `<M SMM=...>`.  Kopecks the total was rounded DOWN by, unsigned.
     pub smm: Option<i64>,

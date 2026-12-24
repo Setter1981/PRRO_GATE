@@ -858,6 +858,10 @@ or with 0, a receipt is what it always was, a cash total that is no multiple of 
   rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» — a return prints no «ДО СПЛАТИ», the sum given back is
   its payment line («ГОТІВКА»); X, Z and the period report show the totals rounded down and up, of
   sales and of returns, when they are not zero.
+- On a receipt paid partly in cash only the cash is rounded: the goods' total less the other
+  payments (100.37 with 50.00 by card — 50.37 rounded to 50.40, 100.40 to pay in all); that part is
+  what the checks below, the signed `SMB` and the note's `goods_kop` are about. A receipt paid by two
+  cash forms is treated likewise: the larger one carries the rounding, the other counts as given.
 - The cash console never rounds. A return issued there for a rounded sale gives back the goods'
   total, not what was paid.
 
@@ -867,9 +871,8 @@ Refused before anything is minted (422), in this order, after the declared total
 |------|---------|
 | `CASH_ROUNDING_TOO_LARGE` | more than 50 kopecks either way |
 | `CASH_ROUNDING_WITHOUT_CASH` | no cash payment on the receipt |
-| `CASH_ROUNDING_WITH_NON_CASH` | a non-cash payment beside the cash |
-| `CASH_ROUNDING_TOTAL_NOT_POSITIVE` | nothing left to pay |
-| `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded total is no multiple of 10 kopecks |
+| `CASH_ROUNDING_TOTAL_NOT_POSITIVE` | nothing left to pay in cash, before the rounding or after it (a sale's non-cash payments above the goods' total are refused `CHANGE_EXCEEDS_CASH` before this) |
+| `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded cash is no multiple of 10 kopecks |
 | `CASH_ROUNDING_NOT_SUPPORTED` | a rounding on a command that is neither a sale nor a return |
 
 The National Bank's table (to a whole or a half hryvnia) is not enforced. A receipt rounded otherwise

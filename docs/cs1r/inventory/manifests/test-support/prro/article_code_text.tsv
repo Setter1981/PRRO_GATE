@@ -1,0 +1,3 @@
+test-support	prro	prro::article_code_text	a_number_is_what_it_was_and_its_text_is_the_same_request	false
+test-support	prro	prro::article_code_text	a_text_code_is_signed_and_printed_as_given	false
+test-support	prro	prro::article_code_text	a_text_that_cannot_be_a_code_is_refused	false

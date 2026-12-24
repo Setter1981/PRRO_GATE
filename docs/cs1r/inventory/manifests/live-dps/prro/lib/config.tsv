@@ -13,6 +13,7 @@ live-dps	prro	prro	config::tests::rs2_loopback_guard_ignores_non_rest_http_liste
 live-dps	prro	prro	config::tests::rs2_loopback_guard_refuses_unspecified_and_routable	false
 live-dps	prro	prro	config::tests::rs2_loopback_guard_rejects_hostname_fail_closed	false
 live-dps	prro	prro	config::tests::shutdown_grace_clamps_and_defaults_in_range	false
+live-dps	prro	prro	config::tests::source_names_are_a_list_and_a_bad_one_is_refused_at_load	false
 live-dps	prro	prro	config::tests::supervisor_absent_defaults_disabled_and_boots	false
 live-dps	prro	prro	config::tests::supervisor_disabled_ignores_set_endpoint	false
 live-dps	prro	prro	config::tests::supervisor_enabled_with_endpoint_resolves	false
