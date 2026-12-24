@@ -864,6 +864,7 @@ times.
   `404` compare `key` in the answer with the key you sent.
 - **A request still on its way can arrive after a `404`.** Ask once the program's own connection
   of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
+- An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
 - The key belongs to the register, whatever the source in the `POST`'s address.
 - The address answers only on this computer and has no password (decision D2): a local program that
   knows a key can read that request's answer — the same program could repeat the `POST`.

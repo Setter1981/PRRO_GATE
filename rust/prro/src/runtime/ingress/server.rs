@@ -602,8 +602,9 @@ async fn status_get(
 /// - `404 REQUEST_NOT_FOUND`, with the key as the gateway read it in `key`: at this moment the
 ///   register holds no request under the key — it never arrived, or it was refused before it was
 ///   accepted (a validation refusal records nothing; a refusal that created nothing frees the
-///   key). No receipt was issued under it. A request still on its way can arrive later: ask once
-///   its own connection is closed, and a moment later once more before giving the sale up.
+///   key; an X report is never recorded). No receipt was issued under it. A request still on its
+///   way can arrive later: ask once its own connection is closed, and a moment later once more
+///   before giving the sale up.
 /// - `400 BAD_REQUEST_KEY`: `key` missing, empty, given twice, or not percent-encoded UTF-8;
 ///   `422 IDEMPOTENCY_KEY_RESERVED` as on the POST; `403 FN_FORBIDDEN`: another register's number.
 ///
