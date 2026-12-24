@@ -226,13 +226,14 @@ async fn dropped_with_the_rollback_in_flight() {
     assert!(in_flight > 0, "no ROLLBACK was caught in flight");
 }
 
-/// No contention: the future dropped at its first wait, its second, and so on to the end.
+/// No contention: the future dropped at its first wait, its second, and so on past the last. How
+/// many waits a run has varies (an answer may be there already), hence the rounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_at_every_await_in_turn() {
     let mut l = ledger().await;
-    for round in 0..5 {
-        let mut cut = 0;
-        loop {
+    let mut deepest = 0;
+    for round in 0..10 {
+        for cut in 0..6 {
             let mut waits = 0;
             let write = with_immediate(&l.pool, |tx| {
                 Box::pin(async move {
@@ -247,15 +248,13 @@ async fn dropped_at_every_await_in_turn() {
             .await;
             l.assert_writers_are_free(&format!("round {round}, wait {cut}"))
                 .await;
-            if let Some(ended) = ended {
-                ended.unwrap();
-                break;
+            match ended {
+                Some(ended) => ended.unwrap(),
+                None => deepest = deepest.max(cut),
             }
-            cut += 1;
         }
-        // The BEGIN, two statements, the COMMIT.
-        assert!(cut >= 4, "round {round}: only {cut} waits");
     }
+    assert!(deepest >= 2, "never dropped past wait {deepest}");
 }
 
 /// A pool of ONE connection, marked by a temporary table: the mark is there while the pool still
