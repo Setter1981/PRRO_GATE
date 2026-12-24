@@ -82,13 +82,14 @@ A component already on the PC is ticked and cannot be cleared: it is updated wit
 | box | at first | what it sets |
 |---|---|---|
 | Надсилати статистику та помилки | ticked | consent level 1: `prro admin telemetry --level 1` |
-| Надсилати розширену діагностику | not ticked | level 2; only together with the first box |
+| Надсилати розширену діагностику | ticked | level 2: `--level 2`; only together with the first box. **Carries whole receipts**: every document with a problem (goods, prices, amounts, payments, the cashier's name and tax number, the XML) and, for a problem of the tax service, the ledger or the watchdog, the register's previous document too, even a good one |
 | Оновлювати тільки по кнопці | not ticked | `prro admin update auto off` |
 
 Neither of the first two — level 0, nothing is sent. They are the gateway's own switches, the same as on
 its page «Шлюз», set by its own commands once the settings page answers; if one cannot be set, the
-installer says which and ends with exit 2 (the gateway works). What the boxes start with is two lines at
-the top of `setup.nsi`.
+installer says which and ends with exit 2 (the gateway works). What the boxes start with is the
+operator's decision (2026-12-24, both report boxes: convenient for support), two lines at the top of
+`setup.nsi`. A silent installation without `/REPORTS` sends nothing.
 
 **Over settings that are there already** (`prro.toml`) the page is not shown and nothing of this is
 changed; the components page says so.

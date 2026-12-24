@@ -19,7 +19,7 @@ Unicode true
 !define PRODUCT "ПРРО шлюз"
 ; What the page «Оновлення і звіти» starts with (0 / 1 / 2 and 0 / 1). A silent installation starts
 ; with 0: nobody saw the page.
-!define REPORTS_DEFAULT 1
+!define REPORTS_DEFAULT 2
 !define BUTTONONLY_DEFAULT 0
 ; Test or production: chosen at the build, never here. In the window's title of every page, in the
 ; pages' headers, in the list of installed programs and in the log.
@@ -345,7 +345,8 @@ SectionEnd
 ; The page «Оновлення і звіти», only where no gateway is set up yet. The two levels are the gateway's
 ; own (rust/prro/src/telemetry/consent.rs); what they send is quoted, shortened, from its page
 ; «Що надсилається» (rust/prro/src/admin_ui/telemetry.rs, LEVEL1_SENDS .. NEVER_SENT): change it there
-; first, then here.
+; first, then here. The register's previous document goes with a problem one whole, a good receipt too
+; (rust/prro/src/telemetry/build.rs, build_case), so "ordinary receipts are never sent" is not said here.
 Function ChoicesPage
   ${If} $Existing != ""
     Abort
@@ -356,17 +357,17 @@ Function ChoicesPage
   Pop $0
   ${NSD_CreateCheckbox} 0 0 100% 10u "Надсилати статистику та помилки"
   Pop $BoxReports
-  ${NSD_CreateLabel} 12u 11u 288u 41u "Надсилається: назва і податковий номер підприємства (для ФОП - номер облікової картки), назва та адреса торгової точки, номери кас, стан кас, лічильники документів і помилок, журнал проблем, відомості про комп'ютер. Не надсилається: вміст чеків (товари, ціни, суми, оплати), XML документів, ім'я та податковий номер касира."
+  ${NSD_CreateLabel} 12u 11u 288u 41u "Надсилається: назва і податковий номер підприємства (для ФОП - номер облікової картки), назва та адреса торгової точки, номери кас, стан кас, лічильники документів і помилок, журнал проблем, відомості про комп'ютер. Сама ця позначка не надсилає: вміст чеків (товари, ціни, суми, оплати), XML документів, ім'я та податковий номер касира."
   Pop $0
   ${NSD_CreateCheckbox} 0 54u 100% 10u "Надсилати розширену діагностику"
   Pop $BoxExtended
-  ${NSD_CreateLabel} 12u 65u 288u 33u "Для документів з проблемою (не для кожного чека) - команда каси повністю (товари, ціни, суми, оплати, ім'я та податковий номер касира), XML документа, тексти помилок, ім'я комп'ютера. Звичайні чеки без проблем не надсилаються ніколи."
+  ${NSD_CreateLabel} 12u 65u 288u 41u "Чеки та інші документи з проблемою - повністю: товари, ціни, суми, оплати, ім'я та податковий номер касира, XML, відповіді податкової; разом із ними - попередній документ каси, теж повністю, навіть якщо він без проблем. Також тексти аварій і помилок, ім'я комп'ютера, текст вашого «Повідомити про проблему». Решта чеків не надсилається."
   Pop $0
-  ${NSD_CreateLabel} 0 99u 100% 9u "Ніколи, на жодному рівні: особисті ключі, паролі ключів, файли ключів, PIN."
+  ${NSD_CreateLabel} 0 107u 100% 9u "Ніколи, на жодному рівні: особисті ключі, паролі ключів, файли ключів, PIN."
   Pop $0
-  ${NSD_CreateCheckbox} 0 112u 100% 10u "Оновлювати тільки по кнопці"
+  ${NSD_CreateCheckbox} 0 119u 100% 10u "Оновлювати тільки по кнопці"
   Pop $BoxButton
-  ${NSD_CreateLabel} 12u 123u 288u 17u "Нова версія завантажиться, але встановиться, лише коли ви натиснете кнопку на сторінці «Шлюз». Без позначки шлюз оновлюється сам."
+  ${NSD_CreateLabel} 12u 130u 288u 9u "Кнопка - на сторінці «Шлюз». Без цієї позначки шлюз оновлюється сам."
   Pop $0
   ${If} $ReportsLevel >= 1
     ${NSD_Check} $BoxReports
