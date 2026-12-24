@@ -13,8 +13,9 @@ use proptest::prelude::*;
 
 use crate::op::{
     Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
-    ReturnShape, RoundedReceipt, Stage, WireResponse, WrongRounding,
+    ReturnShape, Stage, WireResponse,
 };
+use crate::rounded_request::{Bits, RoundedReceipt};
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
 /// intentionally EXCLUDED — the timeout SCENARIO is realized via `Crash`
@@ -411,159 +412,15 @@ pub fn with_time<T: std::fmt::Debug>(steps: Vec<T>, time_step: impl Fn(&T, Op) -
 /// about one per case.
 const ROUNDING_PERCENT: u64 = 18;
 
-/// Numbers read off one hash: a splitmix64 stream, so a step's amounts do not repeat its choice.
-pub struct Bits(u64);
-
-impl Bits {
-    /// The stream of step `i` of the case whose steps read `case`.
-    pub fn of(salt: &str, case: &str, i: usize) -> Self {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in salt.bytes().chain(case.bytes()).chain(i.to_le_bytes()) {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Self(h)
-    }
-
-    /// A number of `0..n`.
-    pub fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % n
-    }
-
-    /// A number of `lo..=hi`.
-    fn kop(&mut self, lo: i64, hi: i64) -> i64 {
-        lo + i64::try_from(self.below(u64::try_from(hi - lo + 1).expect("ordered"))).expect("fits")
-    }
-}
-
-/// The rounding the National Bank's table gives a total (what a till asks for by itself): to the
-/// nearest 50 kopecks. The gateway does not demand it.
-fn table_rounding(goods_kop: i64) -> i64 {
-    let tail = goods_kop % 100;
-    match tail {
-        1..=24 => -tail,
-        25..=74 => 50 - tail,
-        75..=99 => 100 - tail,
-        _ => 0,
-    }
-}
-
-/// Another rounding the gateway takes: whole tens to pay, at most 50 kopecks, not the table's.
-fn off_table_rounding(goods_kop: i64, bits: &mut Bits) -> i64 {
-    let down = -(goods_kop % 10);
-    let all: Vec<i64> = (-5..=5)
-        .map(|k| down + 10 * k)
-        .filter(|r| *r != 0 && r.abs() <= 50 && goods_kop + r > 0)
-        .filter(|r| *r != table_rounding(goods_kop))
-        .collect();
-    all[usize::try_from(bits.below(all.len() as u64)).expect("small")]
-}
-
-/// A sale of a kopeck total, paid in cash: mostly rounded (by the table, now and then off it), one
-/// in five not at all; one in four with change, one in six in two notes.
-fn rounded_sale(bits: &mut Bits) -> RoundedReceipt {
-    let goods_kop = bits.kop(125, 20_124);
-    let rounding_kop = match bits.below(10) {
-        0..=1 => 0,
-        2..=3 => off_table_rounding(goods_kop, bits),
-        _ => table_rounding(goods_kop),
-    };
-    let owed = goods_kop + rounding_kop;
-    let over_kop = if bits.below(4) == 0 {
-        bits.kop(1, owed.min(5_000) / 2)
-    } else {
-        0
-    };
-    RoundedReceipt {
-        is_return: false,
-        goods_kop,
-        rounding_kop,
-        over_kop,
-        // The change comes from the larger note, so the smaller is at most half.
-        split_kop: if bits.below(6) == 0 {
-            bits.kop(1, owed / 3)
-        } else {
-            0
-        },
-        wrong: None,
-    }
-}
-
-/// The return of `sale` (or, with none, of a sale nobody saw): the whole of it, with its
-/// rounding, or a part, rounded by the table.
-fn return_of(sale: Option<RoundedReceipt>, bits: &mut Bits) -> RoundedReceipt {
-    let sale = sale.unwrap_or_else(|| rounded_sale(bits));
-    let (goods_kop, rounding_kop) = if sale.goods_kop < 200 || bits.below(2) == 0 {
-        (sale.goods_kop, sale.rounding_kop)
-    } else {
-        let part = bits.kop(75, sale.goods_kop - 1);
-        (part, table_rounding(part))
-    };
-    RoundedReceipt {
-        is_return: true,
-        goods_kop,
-        rounding_kop,
-        over_kop: 0,
-        split_kop: 0,
-        wrong: None,
-    }
-}
-
-/// A wrong request, each of the six ways alike.
-fn wrong_rounding(bits: &mut Bits) -> RoundedReceipt {
-    let wrong = [
-        WrongRounding::TooLarge,
-        WrongRounding::WithoutCash,
-        WrongRounding::WithNonCash,
-        WrongRounding::TotalNotPositive,
-        WrongRounding::NotTenKopecks,
-        WrongRounding::NotSupported,
-    ][bits.below(6) as usize];
-    let goods_kop = match wrong {
-        WrongRounding::TotalNotPositive => bits.kop(1, 50),
-        _ => bits.kop(20, 200) * 100 + bits.kop(1, 9) + 10 * bits.kop(0, 9),
-    };
-    let rounding_kop = match wrong {
-        WrongRounding::TooLarge => {
-            let down = -(goods_kop % 10);
-            if bits.below(2) == 0 {
-                down - 50
-            } else {
-                down + 60
-            }
-        }
-        WrongRounding::TotalNotPositive => -goods_kop,
-        WrongRounding::NotTenKopecks => {
-            let r = off_table_rounding(goods_kop, bits);
-            if r > 0 {
-                r - 1
-            } else {
-                r + 1
-            }
-        }
-        _ => off_table_rounding(goods_kop, bits),
-    };
-    RoundedReceipt {
-        is_return: wrong != WrongRounding::NotSupported && bits.below(3) == 0,
-        goods_kop,
-        // One kopeck off a rounding of one kopeck is none at all: take two.
-        rounding_kop: if rounding_kop == 0 { 2 } else { rounding_kop },
-        over_kop: 0,
-        split_kop: 0,
-        wrong: Some(wrong),
-    }
-}
-
 /// The cash-rounding steps put before one step: a sale, a return of the register's last one, a
 /// wrong request and the same sent again right, a request sent twice.
 fn rounding_story(bits: &mut Bits, last_sale: &mut Option<RoundedReceipt>) -> Vec<Op> {
+    use crate::rounded_request::{return_of, wrong};
     let sent = |r| Op::Rounded(r, DpsScript::ack_path());
+    // (The register's last sale before this story.)
+    let before = *last_sale;
     let mut sale = |bits: &mut Bits| {
-        let r = rounded_sale(bits);
+        let r = crate::rounded_request::sale(bits);
         *last_sale = Some(r);
         r
     };
@@ -577,8 +434,8 @@ fn rounding_story(bits: &mut Bits, last_sale: &mut Option<RoundedReceipt>) -> Ve
         10..=11 => vec![Op::RoundedRepeat {
             other: bits.below(2) == 0,
         }],
-        12..=13 => vec![sent(wrong_rounding(bits)), sent(sale(bits))],
-        14..=16 => vec![sent(return_of(*last_sale, bits))],
+        12..=13 => vec![sent(wrong(bits)), sent(sale(bits))],
+        14..=16 => vec![sent(return_of(before, bits))],
         _ => {
             let r = sale(bits);
             vec![sent(r), sent(return_of(Some(r), bits))]

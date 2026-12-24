@@ -11,6 +11,12 @@ mod admin_ui_common;
 mod common;
 mod drain_stop_common;
 
+// P13, the cash line, and the cashier's rounded requests: shared with the main fuzzer.
+#[path = "invariant_fuzzer/cash_line.rs"]
+mod cash_line;
+#[path = "invariant_fuzzer/rounded_request.rs"]
+mod rounded_request;
+
 #[path = "invariant_fuzzer_link/gateway.rs"]
 mod gateway;
 #[path = "invariant_fuzzer_link/lane.rs"]

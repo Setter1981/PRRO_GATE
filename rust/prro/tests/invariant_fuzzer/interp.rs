@@ -56,7 +56,7 @@ use crate::common::scripted_dps::{PeerAcceptance, PeerLedger, PeerMismatch, Scri
 use crate::common::{det_signing_ctx, drain_test_guard};
 use crate::op::{
     Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, ReplenishLeaf, RoundedReceipt, Stage,
-    WireResponse, WrongRounding,
+    WireResponse,
 };
 
 /// A `(previous_hash, unsigned_xml_sha256)` chain-hash pair as read from a
@@ -3291,10 +3291,6 @@ struct LastRounded {
     document_id: String,
 }
 
-/// The states in which a receipt counts in its shift's Z and X (the oracle's own copy of the
-/// projection the Z identities use).
-pub const COUNTED: [&str; 2] = ["ACK", "OFFLINE_LOCAL_ACK"];
-
 /// The gateway behind the ingress handler for an [`Op::Rounded`]: the write path on this
 /// register, as every paid receipt drives it, at the case's clock. A refusal frees the key as the
 /// production binding does (`InlineWritePath::fiscalize_attached`).
@@ -3346,47 +3342,15 @@ impl prro::runtime::ingress::seam::WritePathEntry for RoundedDoor<'_> {
     }
 }
 
-/// The request of `r` under `key`; `say_zero`: a rounding of zero is written out rather than left
-/// out (the same request). The legs are this module's own (the model keeps its own).
+/// The request of `r` under `key` (`say_zero`: see [`RoundedReceipt::wire`]).
 fn rounded_command(
     ctx: &FuzzCtx,
     r: &RoundedReceipt,
     key: &str,
     say_zero: bool,
 ) -> CanonicalCommand {
-    use serde_json::json;
-    let to_pay = r.goods_kop + r.rounding_kop;
-    let leg = |kind: &str, kop: i64| json!({"type": kind, "amount_kopecks": kop});
-    let payments = match r.wrong {
-        Some(WrongRounding::WithoutCash) => vec![leg("CASHLESS_1", to_pay)],
-        Some(WrongRounding::WithNonCash) => vec![leg("CASHLESS_1", 10), leg("CASH", to_pay - 10)],
-        Some(WrongRounding::TotalNotPositive) => vec![leg("CASH", 10)],
-        _ if r.split_kop > 0 => vec![
-            leg("CASH", r.split_kop),
-            leg("CASH", to_pay + r.over_kop - r.split_kop),
-        ],
-        _ => vec![leg("CASH", to_pay + r.over_kop)],
-    };
-    let (command_type, sale, ret) = match (r.wrong, r.is_return) {
-        (Some(WrongRounding::NotSupported), _) => ("SERVICE_IN", r.goods_kop, 0),
-        (_, true) => ("RETURN", 0, r.goods_kop),
-        (_, false) => ("SELL", r.goods_kop, 0),
-    };
-    let mut payload = json!({
-        "direction": if ret > 0 { "RETURN" } else { "SALE" },
-        "totals": {"sale_kopecks": sale, "return_kopecks": ret},
-    });
-    if command_type != "SERVICE_IN" {
-        payload["goods"] = json!([{
-            "name": "Rounded item", "quantity_milli": 1000, "price_kopecks": r.goods_kop,
-            "tax_group_1": 1, "tax_group_2": 0, "article_code": 1,
-        }]);
-        payload["payments"] = json!(payments);
-    }
-    if r.rounding_kop != 0 || say_zero {
-        payload["cash_rounding_kopecks"] = json!(r.rounding_kop);
-    }
-    serde_json::from_value(json!({
+    let (command_type, payload) = r.wire(say_zero);
+    serde_json::from_value(serde_json::json!({
         "schema_version": "1.0",
         "fiscal_number": ctx.fn_id(),
         "command_type": command_type,
@@ -3397,16 +3361,6 @@ fn rounded_command(
         "payload": payload,
     }))
     .expect("parse a rounded receipt")
-}
-
-/// The request of `r` as the oracle P13 knows it (a valid one: all of it cash).
-fn asked(r: &RoundedReceipt) -> crate::cash_line::Asked {
-    crate::cash_line::Asked {
-        is_return: r.is_return,
-        goods: r.goods_kop,
-        rounding: r.rounding_kop,
-        paid: r.goods_kop + r.rounding_kop + r.over_kop,
-    }
 }
 
 /// `up`, `down` or `none` — the coverage label of a rounding.
@@ -3489,13 +3443,13 @@ async fn rounded_receipt(
     if let IngressBody::Success(answer) = &resp.body {
         assert_eq!(
             crate::cash_line::Answered::of(answer),
-            asked(r).answer(),
+            r.asked().answer(),
             "P13: the money of the answer (left) to {r:?}"
         );
         cover("rounding: answered with the sum to pay and the change".into());
     }
     if let Some(xml) = crate::cash_line::signed_xml(&ctx.pool, &document_id).await {
-        if let Err(e) = crate::cash_line::as_asked(&xml, &asked(r)) {
+        if let Err(e) = crate::cash_line::as_asked(&xml, &r.asked()) {
             panic!("P13: the signed document of {r:?}: {e}");
         }
     }
@@ -3503,6 +3457,10 @@ async fn rounded_receipt(
         "rounding: {what} {} written {mode:?}",
         rounding_word(r)
     ));
+    if r.rounding_kop != 0 {
+        let rule = crate::rounded_request::rounding_rule(r.goods_kop, r.rounding_kop);
+        cover(format!("rounding: rule {rule}"));
+    }
     if r.over_kop > 0 && r.rounding_kop != 0 {
         cover("rounding: a rounded sale with change".into());
     }
@@ -3526,29 +3484,6 @@ async fn rounded_receipt(
     RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
 }
 
-/// The same receipt with another rounding, one the gateway takes, for the same money when it
-/// covers it — so that nothing but the rounding need differ.
-fn rounded_otherwise(r: &RoundedReceipt) -> RoundedReceipt {
-    let rounding_kop = [r.rounding_kop - 10, r.rounding_kop + 10]
-        .into_iter()
-        // A receipt that was not rounded: to the ten below.
-        .map(|other| {
-            if r.rounding_kop == 0 && r.goods_kop % 10 != 0 {
-                -(r.goods_kop % 10)
-            } else {
-                other
-            }
-        })
-        .find(|k| k.abs() <= 50 && r.goods_kop + k > 0)
-        .expect("one of the two is a rounding the gateway takes");
-    let over = r.rounding_kop + r.over_kop - rounding_kop;
-    RoundedReceipt {
-        rounding_kop,
-        over_kop: if r.is_return { 0 } else { over.max(0) },
-        ..*r
-    }
-}
-
 /// Cash rounding — an [`Op::RoundedRepeat`]: the register's last rounded request again under its
 /// key. As it was — answered from what is stored, with the same money; with another rounding —
 /// refused as a conflict, and never as the first. Neither reaches the write path.
@@ -3557,7 +3492,7 @@ async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
         return RealOutcome::Refused("no rounded request to repeat".into());
     };
     let r = if other {
-        rounded_otherwise(&last.receipt)
+        last.receipt.otherwise()
     } else {
         last.receipt
     };
@@ -3589,14 +3524,15 @@ async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
             assert_eq!(answer.document_id, last.document_id, "P13: the repeat of {r:?}");
             assert_eq!(
                 crate::cash_line::Answered::of(answer),
-                asked(&r).answer(),
+                r.asked().answer(),
                 "P13: the money of the answer (left) to the repeat of {r:?}"
             );
             "the same answer".to_string()
         }
         // Not settled, or not to be: no money in the answer.
         (IngressBody::Error(e), false)
-            if e.error_code != "IDEMPOTENCY_CONFLICT" && !COUNTED.contains(&state.as_str()) =>
+            if e.error_code != "IDEMPOTENCY_CONFLICT"
+                && !matches!(state.as_str(), "ACK" | "OFFLINE_LOCAL_ACK") =>
         {
             format!("no document yet: {}", e.error_code)
         }

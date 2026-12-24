@@ -386,36 +386,9 @@ pub enum Op {
     },
 }
 
-/// The request of an [`Op::Rounded`]: one good of `goods_kop` (tax group 1), the client's
-/// `rounding_kop` (signed; `0` — none). It is paid in cash, `goods + rounding + over_kop` in all
-/// (`over_kop`: change to give), the first `split_kop` of it as a leg of its own — unless `wrong`
-/// says otherwise. The interpreter and the model each make the legs themselves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoundedReceipt {
-    pub is_return: bool,
-    pub goods_kop: i64,
-    pub rounding_kop: i64,
-    pub over_kop: i64,
-    pub split_kop: i64,
-    pub wrong: Option<WrongRounding>,
-}
-
-/// A wrong rounding request — each is wrong in this one way, everything else fits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WrongRounding {
-    /// More than 50 kopecks.
-    TooLarge,
-    /// Paid by card alone.
-    WithoutCash,
-    /// 10 kopecks by card, the rest in cash.
-    WithNonCash,
-    /// Rounded down to nothing (10 kopecks of cash handed over).
-    TotalNotPositive,
-    /// The sum to pay is not whole tens of kopecks.
-    NotTenKopecks,
-    /// A rounding on service cash-in.
-    NotSupported,
-}
+/// The request of an [`Op::Rounded`] (shared with the link lanes). The model makes its legs
+/// itself.
+pub use crate::rounded_request::{RoundedReceipt, WrongRounding};
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
 /// Documentation only: the interpreter and the model each keep their own copy of the amounts

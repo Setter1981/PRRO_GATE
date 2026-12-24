@@ -21,7 +21,7 @@
 //! - every later step: the `<M …>` rows of a receipt and of a Z are byte for byte what they were
 //!   (a re-chained document is signed again).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::SqlitePool;
 
@@ -35,8 +35,29 @@ const SUM_NAMES: [&str; 6] = ["SMI", "SMO", "SMIM", "SMIP", "SMOM", "SMOP"];
 /// What the register's documents showed at the steps before this one.
 #[derive(Debug, Default)]
 pub struct Memory {
-    /// document id → its `<M …>` rows, as signed.
-    rows: BTreeMap<String, Vec<String>>,
+    /// document id → its `<M …>` rows and all its bytes, as signed.
+    signed: BTreeMap<String, (Vec<String>, Vec<u8>)>,
+    /// The receipts that carry a rounding.
+    rounded: BTreeSet<String>,
+}
+
+/// What one look met (for the reach counters).
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// New Zs whose rows carry a rounding.
+    pub rounded_z: usize,
+    /// Rounded receipts whose bytes are other than at the last step (a re-chained one).
+    pub rounded_signed_again: usize,
+}
+
+/// The oracle's own reading of which receipts a Z and an X count: issued and not taken back. (A
+/// Z is made only when every online one is settled.)
+fn counts(state: &str, offline: bool) -> bool {
+    match state {
+        "ACK" | "OFFLINE_LOCAL_ACK" | "SENT" | "KVT1" | "KVT2" => true,
+        "SENDING" | "ERROR_RETRYABLE" => offline,
+        _ => false,
+    }
 }
 
 /// One start tag: its name, its attributes, its text. The bytes are read one to one as chars, so
@@ -282,8 +303,8 @@ pub async fn signed_xml(pool: &SqlitePool, document_id_hex: &str) -> Option<Vec<
     .expect("read the signed XML")
 }
 
-/// `(document id, lnd, type, state, shift, signed XML)`.
-type Row = (String, i64, String, String, Option<Vec<u8>>, Vec<u8>);
+/// `(document id, lnd, type, state, shift, signed XML, made offline)`.
+type Row = (String, i64, String, String, Option<Vec<u8>>, Vec<u8>, bool);
 
 async fn signed_rows(pool: &SqlitePool, fiscal_number: &str, z: bool) -> Vec<Row> {
     let types = if z {
@@ -292,7 +313,8 @@ async fn signed_rows(pool: &SqlitePool, fiscal_number: &str, z: bool) -> Vec<Row
         "'SELL','RETURN'"
     };
     sqlx::query_as(&format!(
-        "SELECT lower(hex(d.document_id)), d.lnd, d.doc_type, d.state, d.shift_id, f.content \
+        "SELECT lower(hex(d.document_id)), d.lnd, d.doc_type, d.state, d.shift_id, f.content, \
+                d.offline_fiscal_no IS NOT NULL \
          FROM fiscal_documents d \
          JOIN document_files f ON f.document_id = d.document_id AND f.kind = 'PAYLOAD_XML' \
          WHERE d.fiscal_number = ? AND d.doc_type IN ({types}) ORDER BY d.lnd"
@@ -349,50 +371,53 @@ fn z_rows(xml: &[u8]) -> Result<(BTreeMap<(String, String), Sums>, Vec<String>),
 }
 
 impl Memory {
-    /// The rows of `doc` are what they were at every step before; `true` when it is new.
-    fn unchanged(&mut self, doc: &str, rows: &[String]) -> Result<bool, String> {
-        match self.rows.get(doc) {
-            None => {
-                self.rows.insert(doc.to_string(), rows.to_vec());
-                Ok(true)
-            }
-            Some(before) if before == rows => Ok(false),
-            Some(before) => Err(format!(
+    /// Is `doc` one of the receipts that carry a rounding?
+    pub fn is_rounded(&self, doc: &str) -> bool {
+        self.rounded.contains(doc)
+    }
+
+    /// The rows of `doc` are what they were at every step before.
+    fn unchanged(&mut self, doc: &str, rows: &[String], xml: &[u8]) -> Result<Look, String> {
+        let now = (rows.to_vec(), xml.to_vec());
+        match self.signed.insert(doc.to_string(), now) {
+            None => Ok(Look::New),
+            Some((before, _)) if before != rows => Err(format!(
                 "its cash line changed after it was signed: {before:?} → {rows:?}"
             )),
+            Some((_, bytes)) if bytes != xml => Ok(Look::SignedAgain),
+            Some(_) => Ok(Look::AsItWas),
         }
     }
 
-    /// Every signed receipt and every signed Z of the register, after a step. `counted` — the
-    /// states in which a receipt counts in the Z of its shift, as the step that made the Z leaves
-    /// them.
-    pub async fn check(
-        &mut self,
-        pool: &SqlitePool,
-        fiscal_number: &str,
-        counted: &[&str],
-    ) -> Result<(), String> {
+    /// Every signed receipt and every signed Z of the register, after a step.
+    pub async fn check(&mut self, pool: &SqlitePool, fiscal_number: &str) -> Result<Seen, String> {
+        let mut seen = Seen::default();
         let mut receipts: Vec<(Row, Receipt)> = Vec::new();
         for row in signed_rows(pool, fiscal_number, false).await {
             let label = format!("P13: fn {fiscal_number} {} lnd {} [{}]", row.2, row.1, row.3);
             let r = receipt(&row.5).map_err(|e| format!("{label}: {e}"))?;
-            self.unchanged(&row.0, &r.rows)
+            let look = self
+                .unchanged(&row.0, &r.rows, &row.5)
                 .map_err(|e| format!("{label}: {e}"))?;
+            if r.rounding != 0 {
+                self.rounded.insert(row.0.clone());
+                seen.rounded_signed_again += usize::from(look == Look::SignedAgain);
+            }
             receipts.push((row, r));
         }
         for z in signed_rows(pool, fiscal_number, true).await {
             let label = format!("P13: fn {fiscal_number} {} lnd {} [{}]", z.2, z.1, z.3);
             let (forms, rows) = z_rows(&z.5).map_err(|e| format!("{label}: {e}"))?;
-            if !self
-                .unchanged(&z.0, &rows)
-                .map_err(|e| format!("{label}: {e}"))?
-            {
+            let look = self
+                .unchanged(&z.0, &rows, &z.5)
+                .map_err(|e| format!("{label}: {e}"))?;
+            if look != Look::New {
                 continue;
             }
             let own = sums(
                 receipts
                     .iter()
-                    .filter(|(d, _)| d.4 == z.4 && d.1 < z.1 && counted.contains(&d.3.as_str()))
+                    .filter(|(d, _)| d.4 == z.4 && d.1 < z.1 && counts(&d.3, d.6))
                     .map(|(d, r)| (d.2.as_str(), r)),
             );
             if forms != own {
@@ -401,9 +426,19 @@ impl Memory {
                      up to {own:?}"
                 ));
             }
+            seen.rounded_z += usize::from(own.values().any(|s| s[2..] != [0; 4]));
         }
-        Ok(())
+        Ok(seen)
     }
+}
+
+/// What the bytes of a document are beside the last step's.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    New,
+    AsItWas,
+    /// Other bytes, the same cash line.
+    SignedAgain,
 }
 
 /// The X's body (`turnover`), asked at this moment: its cash rows equal the sums over the current
@@ -412,8 +447,7 @@ pub async fn check_x(
     pool: &SqlitePool,
     fiscal_number: &str,
     turnover: &serde_json::Value,
-    counted: &[&str],
-) -> Result<Sums, String> {
+) ->Result<Sums, String> {
     let shift: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
             .bind(fiscal_number)
@@ -422,7 +456,7 @@ pub async fn check_x(
             .expect("read the current shift");
     let mut receipts = Vec::new();
     for row in signed_rows(pool, fiscal_number, false).await {
-        if row.4 == shift && counted.contains(&row.3.as_str()) {
+        if row.4 == shift && counts(&row.3, row.6) {
             let r = receipt(&row.5).map_err(|e| format!("P13: X, lnd {}: {e}", row.1))?;
             receipts.push((row.2, r));
         }

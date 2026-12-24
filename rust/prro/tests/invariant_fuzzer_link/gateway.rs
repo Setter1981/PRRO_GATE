@@ -220,6 +220,8 @@ pub struct Answer {
     pub document_id: Option<String>,
     pub fiscal_id: Option<String>,
     pub message: String,
+    /// What a success says of the money.
+    pub money: Option<crate::cash_line::Answered>,
 }
 
 impl Answer {
@@ -723,6 +725,7 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
     match resp.body {
         IngressBody::Success(cr) => Answer {
             status: resp.http_status,
+            money: Some(crate::cash_line::Answered::of(&cr)),
             code: cr.document_state,
             document_id: Some(cr.document_id),
             fiscal_id: cr.fiscal_id,
@@ -734,6 +737,7 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
             document_id: None,
             fiscal_id: None,
             message: er.error_message,
+            money: None,
         },
         IngressBody::XReport(_) => unreachable!("no X-report in this lane"),
     }

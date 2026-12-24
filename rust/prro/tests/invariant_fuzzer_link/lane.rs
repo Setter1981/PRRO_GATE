@@ -47,7 +47,11 @@
 //! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
 //!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
-//!   "read answers" lanes' too: [`terminal`].
+//!   "read answers" lanes' too: [`terminal`];
+//! - P13 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
+//!   receipt settled in cash states in its signed XML — the goods, the rounding and the money — is
+//!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
+//!   signature changes it: [`rounding`], `cash_line`.
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -90,9 +94,12 @@ use super::reads::Reads;
 pub mod codes;
 #[path = "person.rs"]
 pub mod person;
+#[path = "rounding.rs"]
+pub mod rounding;
 #[path = "terminal.rs"]
 pub mod terminal;
 
+use super::rounded_request::RoundedReceipt;
 use codes::Codes;
 use person::{Person, Press};
 
@@ -235,6 +242,16 @@ pub enum Op {
     OnCodes {
         fault: CodesFault,
         down: bool,
+    },
+    /// A sale or a return of a kopeck total settled in cash with a rounding, or a wrong such
+    /// request ([`rounding`]).
+    Rounded {
+        reg: usize,
+        receipt: RoundedReceipt,
+    },
+    /// The register's last [`Op::Rounded`] request under its key with another rounding.
+    OtherRounding {
+        reg: usize,
     },
 }
 
@@ -390,7 +407,7 @@ pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
                 total += *n;
             }
         }
-        ops
+        rounding::with_rounding(ops)
     })
 }
 
@@ -687,6 +704,13 @@ pub const REACH: &[&str] = &[
     "G4 entered",
 ];
 
+/// How many cases of this process met the reach counter `name`.
+pub fn reached(name: &str) -> usize {
+    let guard = STATS.lock().unwrap();
+    let met = guard.as_ref().and_then(|s| s.reach.get(name));
+    met.copied().unwrap_or(0)
+}
+
 /// Print the lane's statistics (how many cases ran to their end, the reach counters, the settle's
 /// rounds, the provisional list). `asked` — the new cases the harness asked for out of
 /// `fuzz_cases`; the committed regression seeds run besides them. Gives the reach counters at zero,
@@ -700,14 +724,21 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
          {fuzz_cases}; the rest: the regression seeds)"
     );
     let Some(s) = guard.as_ref() else {
-        return [REACH, codes::CODES_REACH, person::PERSON_REACH].concat();
+        return [
+            REACH,
+            codes::CODES_REACH,
+            rounding::ROUNDING_REACH,
+            person::PERSON_REACH,
+        ]
+        .concat();
     };
     // First: a log cut short keeps them.
     for (what, n) in &s.findings {
         eprintln!("TRACE   masked {n:>5}  {what}");
     }
     let mut not_reached = Vec::new();
-    for name in REACH.iter().chain(codes::CODES_REACH) {
+    let demanded = REACH.iter().chain(codes::CODES_REACH);
+    for name in demanded.chain(rounding::ROUNDING_REACH) {
         let n = s.reach.get(name).copied().unwrap_or(0);
         let mark = if n == 0 {
             not_reached.push(*name);
@@ -822,6 +853,8 @@ pub struct Case {
     person: Person,
     /// The offline codes' part.
     codes: Codes,
+    /// The rounded receipts' part.
+    rounding: rounding::Desk,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -880,6 +913,7 @@ impl Case {
             reads,
             person: Person::default(),
             codes: Codes::default(),
+            rounding: rounding::Desk::default(),
             asked: "",
             given: Vec::new(),
             unmasked: false,
@@ -1010,6 +1044,16 @@ impl Case {
     async fn request(&mut self, reg: usize, command: &'static str, payload: &str) -> Ans {
         self.seq += 1;
         let idem = format!("r{reg}-{}", self.seq);
+        self.request_under(reg, command, payload, idem).await
+    }
+
+    async fn request_under(
+        &mut self,
+        reg: usize,
+        command: &'static str,
+        payload: &str,
+        idem: String,
+    ) -> Ans {
         let body = self.lane.body(reg, command, &idem, payload);
         let ans = self.send(reg, command, &idem, &body).await;
         self.died_before_its_document(&idem);
@@ -1045,6 +1089,7 @@ impl Case {
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
+        self.p13_answer(body, answer.as_ref()).await;
         self.reads_judge(Some((reg, answer.as_ref()))).await;
         self.p12_write_down(reg, idem, answer.as_ref(), taken_before, asked_with)
             .await;
@@ -1135,6 +1180,7 @@ impl Case {
         self.steps().await;
         self.p5_comes_back().await;
         self.final_replays().await;
+        self.p13_cash_lines().await;
         self.p12_no_terminal_refusal_for_a_taken_document().await;
         self.p2_final().await;
         self.record_stats();
@@ -1164,21 +1210,43 @@ impl Case {
 
     async fn exec(&mut self, op: &Op, gaps_before: &[Gaps]) {
         match op {
-            Op::Doc { reg, kind } => {
+            Op::Rounded { reg, receipt } if receipt.wrong.is_some() => {
+                self.a_wrong_rounding(*reg, receipt).await;
+            }
+            Op::OtherRounding { reg } => self.another_rounding(*reg).await,
+            Op::Doc { reg, .. } | Op::Rounded { reg, .. } => {
                 let reg = *reg;
                 let asked_with = self.lane.link.state();
                 let down = asked_with != LinkState::Up;
                 let shift = self.w.regs[reg].shift;
                 let reissued_before = self.count_audit("SEND_NEVER_LEFT_REISSUED").await;
-                let ans = self.request(reg, kind.command(), kind.payload()).await;
-                if self.count_audit("SEND_NEVER_LEFT_REISSUED").await > reissued_before {
+                let (command, ans) = match op {
+                    Op::Rounded { receipt, .. } => {
+                        let (command, payload) = receipt.wire(false);
+                        let key = self.rounded_key(reg, receipt);
+                        let payload = payload.to_string();
+                        let ans = self.request_under(reg, command, &payload, key).await;
+                        (command, ans)
+                    }
+                    Op::Doc { kind, .. } => {
+                        let command = kind.command();
+                        (command, self.request(reg, command, kind.payload()).await)
+                    }
+                    _ => unreachable!("the arm's two"),
+                };
+                let reissued =
+                    self.count_audit("SEND_NEVER_LEFT_REISSUED").await > reissued_before;
+                if let Op::Rounded { receipt, .. } = op {
+                    self.rounded_answered(receipt, &ans, reissued);
+                }
+                if reissued {
                     self.reach
                         .insert("a never-left online sale re-issued offline");
                     if let Some(last) = self.w.reqs.last_mut() {
                         last.reissued = true;
                     }
                 }
-                if *kind == Kind::Sale
+                if command == "SELL"
                     && matches!(ans, Ans::Done { .. })
                     && gaps_before[reg].drain_hold()
                 {
@@ -1351,6 +1419,7 @@ impl Case {
         };
         let idem = self.w.reqs[idx].idem.clone();
         let ans = self.send(reg, command, &idem, &body).await;
+        self.rounded_again(&idem, &ans);
         self.p3_a_dead_request_is_refused_by_name(&idem, &ans);
         self.died_before_its_document(&idem);
         if reissued {
@@ -1546,6 +1615,7 @@ impl Case {
         }
         self.p1_ledger("after the step").await;
         self.p2_server_holds_what_was_issued().await;
+        self.p13_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;

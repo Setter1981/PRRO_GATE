@@ -1,0 +1,321 @@
+//! Cash rounding in the link lane (and the "read answers" lanes): a third of a case's sales and
+//! returns are of a kopeck total settled in cash with a rounding ([`super::Op::Rounded`]), so every
+//! trouble of the link that meets a sale meets a rounded one — online, offline, held, re-issued
+//! offline, re-chained; now and then a wrong request, whose key the next right one takes, and a
+//! request sent again with another rounding ([`super::Op::OtherRounding`]).
+//!
+//! **P13 — the cash line** (`cash_line`, shared with the main fuzzer): after every answer
+//! ([`Case::p13_answer`]) and after every step ([`Case::p13_cash_lines`]).
+
+use std::collections::BTreeMap;
+
+use super::{Ans, Case, Kind, Op};
+use crate::cash_line::{Answered, Asked, Memory};
+use crate::gateway::Answer;
+use crate::rounded_request::{self as request, Bits, RoundedReceipt};
+
+// ─── the generator ────────────────────────────────────────────────────────────────
+
+/// Make some of a drawn case's sales and returns rounded ones and put the steps that make no wire
+/// call — a wrong request, a request sent again with another rounding — between its steps. A pure
+/// function of what was drawn: a committed seed keeps drawing the same case, and a rounded receipt
+/// makes the wire calls of the plain one it stands for, so the drop and kill marks fall where they
+/// fell.
+pub fn with_rounding(ops: Vec<Op>) -> Vec<Op> {
+    let case = format!("{ops:?}");
+    let mut last_sales: BTreeMap<usize, RoundedReceipt> = BTreeMap::new();
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len() + 4);
+    for (i, op) in ops.into_iter().enumerate() {
+        let mut bits = Bits::of("cash rounding over a link", &case, i);
+        // A kill mark is for the next step only: nothing is put between.
+        let free = !matches!(out.last(), Some(Op::Kill { .. }));
+        let (reg, kind) = match &op {
+            Op::Doc { reg, kind } => (*reg, *kind),
+            _ => {
+                out.push(op);
+                continue;
+            }
+        };
+        if free && bits.below(12) == 0 {
+            let receipt = request::wrong(&mut bits);
+            out.push(Op::Rounded { reg, receipt });
+        }
+        let receipt = match kind {
+            Kind::Sale if bits.below(3) == 0 => {
+                let sale = request::sale(&mut bits);
+                last_sales.insert(reg, sale);
+                Some(sale)
+            }
+            Kind::Return if bits.below(3) != 0 => {
+                Some(request::return_of(last_sales.get(&reg).copied(), &mut bits))
+            }
+            _ => None,
+        };
+        match receipt {
+            Some(receipt) => {
+                out.push(Op::Rounded { reg, receipt });
+                if bits.below(4) == 0 {
+                    out.push(Op::OtherRounding { reg });
+                }
+            }
+            None => out.push(op),
+        }
+    }
+    out
+}
+
+// ─── what must be reached ─────────────────────────────────────────────────────────
+
+const ONLINE: &str = "rounding: a rounded receipt answered online";
+const OFFLINE: &str = "rounding: a rounded receipt answered offline";
+const RETURNED: &str = "rounding: a rounded return";
+const CHANGE: &str = "rounding: a rounded sale with change";
+const HELD: &str = "rounding: a rounded receipt held";
+const REISSUED: &str = "rounding: a rounded sale that never left, re-issued offline";
+const SIGNED_AGAIN: &str = "rounding: a rounded receipt re-chained, its cash line kept";
+const IN_A_Z: &str = "rounding: a Z over rounded receipts";
+const AGAIN: &str = "rounding: a rounded request again, the same money answered";
+const CONFLICT: &str = "rounding: another rounding under the key, a conflict";
+const FREED: &str = "rounding: a refused request's key taken by the right one";
+
+/// Demanded as the lane's [`super::REACH`].
+pub const ROUNDING_REACH: &[&str] = &[
+    ONLINE,
+    OFFLINE,
+    RETURNED,
+    CHANGE,
+    HELD,
+    REISSUED,
+    SIGNED_AGAIN,
+    IN_A_Z,
+    AGAIN,
+    CONFLICT,
+    FREED,
+    "rounding: refused CASH_ROUNDING_TOO_LARGE",
+    "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
+    "rounding: refused CASH_ROUNDING_WITH_NON_CASH",
+    "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+    "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
+    "rounding: refused CASH_ROUNDING_NOT_SUPPORTED",
+];
+
+fn refused_reach(code: &str) -> &'static str {
+    ROUNDING_REACH
+        .iter()
+        .find(|name| name.strip_prefix("rounding: refused ") == Some(code))
+        .expect("each of the six has its counter")
+}
+
+// ─── the case's part ──────────────────────────────────────────────────────────────
+
+/// What the lane keeps of the rounded receipts, per register.
+#[derive(Default)]
+pub struct Desk {
+    lines: BTreeMap<usize, Memory>,
+    /// The key of a wrong request, free for the next one.
+    free_key: BTreeMap<usize, String>,
+    /// The last rounded request: its key and what it asked.
+    last: BTreeMap<usize, (String, RoundedReceipt)>,
+}
+
+/// What a receipt's wire body asks (`None`: not a receipt settled in cash alone).
+fn asked_in(body: &str) -> Option<Asked> {
+    let cmd: serde_json::Value = serde_json::from_str(body).ok()?;
+    let is_return = match cmd["command_type"].as_str()? {
+        "SELL" => false,
+        "RETURN" => true,
+        _ => return None,
+    };
+    let payload = &cmd["payload"];
+    let side = if is_return {
+        "return_kopecks"
+    } else {
+        "sale_kopecks"
+    };
+    let legs = payload["payments"].as_array()?;
+    legs.iter()
+        .all(|leg| leg["type"] == "CASH")
+        .then(|| Asked {
+            is_return,
+            goods: payload["totals"][side].as_i64().unwrap_or(0),
+            rounding: payload["cash_rounding_kopecks"].as_i64().unwrap_or(0),
+            paid: legs.iter().filter_map(|l| l["amount_kopecks"].as_i64()).sum(),
+        })
+}
+
+const P13: &str = "P13 (the cash line)";
+
+impl Case {
+    /// The key for the register's next rounded request (a wrong one's, if one is free) — and the
+    /// request written down as the last.
+    pub(super) fn rounded_key(&mut self, reg: usize, receipt: &RoundedReceipt) -> String {
+        let key = match self.rounding.free_key.remove(&reg) {
+            Some(key) => {
+                self.reach.insert(FREED);
+                key
+            }
+            None => {
+                self.seq += 1;
+                format!("r{reg}-{}", self.seq)
+            }
+        };
+        self.rounding.last.insert(reg, (key.clone(), *receipt));
+        key
+    }
+
+    /// The counters of a right rounded request, answered; no refusal of the six is right for it.
+    pub(super) fn rounded_answered(
+        &mut self,
+        receipt: &RoundedReceipt,
+        ans: &Ans,
+        reissued: bool,
+    ) {
+        if let Ans::Refused(code) = ans {
+            if code.starts_with("CASH_ROUNDING") || code == "IDEMPOTENCY_CONFLICT" {
+                self.fail(P13, format!("{receipt:?} was refused {code}"));
+            }
+        }
+        if receipt.rounding_kop == 0 {
+            return;
+        }
+        if let Ans::Done { offline, .. } = ans {
+            self.reach.insert(if *offline { OFFLINE } else { ONLINE });
+            if receipt.is_return {
+                self.reach.insert(RETURNED);
+            }
+            if receipt.over_kop > 0 {
+                self.reach.insert(CHANGE);
+            }
+        }
+        if reissued {
+            self.reach.insert(REISSUED);
+        }
+    }
+
+    /// A wrong request: refused with its own code, whatever the link, before anything is written;
+    /// its key stays free.
+    pub(super) async fn a_wrong_rounding(&mut self, reg: usize, receipt: &RoundedReceipt) {
+        let want = receipt.wrong.expect("a wrong request").code();
+        self.seq += 1;
+        let key = format!("r{reg}-{}", self.seq);
+        let calls = self.lane.link.calls();
+        let answer = self.submit_receipt(reg, &key, receipt).await;
+        let said = answer.as_ref().map(|a| (a.status, a.code.as_str()));
+        if said != Some((422, want)) {
+            self.fail(P13, format!("{receipt:?} must be refused {want}: {answer:?}"));
+        }
+        let rows = self.inbox_rows(reg, &key).await;
+        let called = self.lane.link.calls() - calls;
+        if rows != 0 || called != 0 {
+            self.fail(
+                P13,
+                format!("{receipt:?} refused {want}, but {rows} inbox rows and {called} calls"),
+            );
+        }
+        self.reach.insert(refused_reach(want));
+        self.rounding.free_key.insert(reg, key);
+    }
+
+    /// The register's last rounded request again under its key, with another rounding: a
+    /// conflict, and nothing sent. (A key the gateway gave back is a first request's: not asked.)
+    pub(super) async fn another_rounding(&mut self, reg: usize) {
+        let Some((key, receipt)) = self.rounding.last.get(&reg).cloned() else {
+            return;
+        };
+        if self.inbox_rows(reg, &key).await == 0 {
+            return;
+        }
+        let other = receipt.otherwise();
+        let calls = self.lane.link.calls();
+        let answer = self.submit_receipt(reg, &key, &other).await;
+        let said = answer.as_ref().map(|a| (a.status, a.code.as_str()));
+        let called = self.lane.link.calls() - calls;
+        if said != Some((409, "IDEMPOTENCY_CONFLICT")) || called != 0 {
+            self.fail(
+                P13,
+                format!(
+                    "{receipt:?} sent again as {other:?} must be a conflict: {answer:?}, {called} \
+                     calls"
+                ),
+            );
+        }
+        self.reach.insert(CONFLICT);
+    }
+
+    async fn submit_receipt(
+        &mut self,
+        reg: usize,
+        key: &str,
+        receipt: &RoundedReceipt,
+    ) -> Option<Answer> {
+        let (command, payload) = receipt.wire(false);
+        let body = self.lane.body(reg, command, key, &payload.to_string());
+        self.lane.link.set_phase("pos:doc");
+        let answer = self.lane.submit(reg, &body).await;
+        self.lane.link.set_phase("idle");
+        self.note(format!("r{reg} {receipt:?} -> {answer:?}"));
+        answer
+    }
+
+    async fn inbox_rows(&self, reg: usize, key: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .bind(key)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
+    }
+
+    /// P13 — the money of an answer done is the request's, and so is the document's.
+    pub(super) async fn p13_answer(&mut self, body: &str, answer: Option<&Answer>) {
+        let Some(money) = answer.and_then(|a| a.money.as_ref()) else {
+            return;
+        };
+        let Some(asked) = asked_in(body) else {
+            return;
+        };
+        if *money != asked.answer() {
+            self.fail(P13, format!("{asked:?} was answered {money:?}"));
+        }
+        let doc = answer.and_then(|a| a.document_id.clone());
+        let doc = doc.unwrap_or_default();
+        if let Some(xml) = crate::cash_line::signed_xml(self.lane.db(), &doc).await {
+            if let Err(e) = crate::cash_line::as_asked(&xml, &asked) {
+                self.fail(P13, format!("the document of {body}: {e}"));
+            }
+        }
+    }
+
+    /// The same request sent again and answered done, its money held by [`Case::p13_answer`].
+    pub(super) fn rounded_again(&mut self, idem: &str, ans: &Ans) {
+        let rounded = |(key, r): &(String, RoundedReceipt)| key == idem && r.rounding_kop != 0;
+        if matches!(ans, Ans::Done { .. }) && self.rounding.last.values().any(rounded) {
+            self.reach.insert(AGAIN);
+        }
+    }
+
+    /// P13 — after a step: every signed receipt and Z of every register.
+    pub(super) async fn p13_cash_lines(&mut self) {
+        for reg in 0..self.lane.registers.len() {
+            let fn_id = self.lane.registers[reg].fn_id.clone();
+            let pool = self.lane.db().clone();
+            let lines = self.rounding.lines.entry(reg).or_default();
+            let seen = match lines.check(&pool, &fn_id).await {
+                Ok(seen) => seen,
+                Err(e) => self.fail(P13, e),
+            };
+            let held = super::active_hold(&pool, &fn_id).await;
+            if held.is_some_and(|h| lines.is_rounded(&h.document_id)) {
+                self.reach.insert(HELD);
+            }
+            if seen.rounded_z > 0 {
+                self.reach.insert(IN_A_Z);
+            }
+            if seen.rounded_signed_again > 0 {
+                self.reach.insert(SIGNED_AGAIN);
+            }
+        }
+    }
+}

@@ -65,6 +65,8 @@ mod stop_oracle;
 // X against sums of the oracle's own. Shared with the link lanes.
 #[path = "invariant_fuzzer/cash_line.rs"]
 mod cash_line;
+#[path = "invariant_fuzzer/rounded_request.rs"]
+mod rounded_request;
 
 use slice3::S3Op;
 
@@ -7016,8 +7018,16 @@ async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_
 async fn cash_line_check(ctx: &mut interp::FuzzCtx, after: &str) {
     let (pool, fiscal_number) = (ctx.pool.clone(), ctx.fn_id().to_string());
     let lines = &mut ctx.rounding.cash_lines;
-    if let Err(e) = Box::pin(lines.check(&pool, &fiscal_number, &interp::COUNTED)).await {
-        panic!("{e} — after {after}");
+    match Box::pin(lines.check(&pool, &fiscal_number)).await {
+        Ok(seen) => {
+            if seen.rounded_z > 0 {
+                interp::cover("rounding: a Z over rounded receipts".into());
+            }
+            if seen.rounded_signed_again > 0 {
+                interp::cover("rounding: a rounded receipt signed again".into());
+            }
+        }
+        Err(e) => panic!("{e} — after {after}"),
     }
 }
 
@@ -7911,8 +7921,7 @@ async fn harness_step(
             } = &real
             {
                 // P13 — the X's cash rows against the sums over the signed receipts.
-                let counted = &interp::COUNTED;
-                match cash_line::check_x(&ctx.pool, ctx.fn_id(), turnover_json, counted).await {
+                match cash_line::check_x(&ctx.pool, ctx.fn_id(), turnover_json).await {
                     Ok(sums) if sums[2..] != [0; 4] => {
                         interp::cover("rounding: an X over rounded receipts".into());
                     }
@@ -13571,6 +13580,11 @@ fn cash_rounding_meets_its_paths() {
         "rounding: SELL down written Offline",
         "rounding: RETURN up written Online",
         "rounding: RETURN down written Online",
+        // The National Bank's two lawful rules, and a rounding of neither: all issued.
+        "rounding: rule ten",
+        "rounding: rule fifty",
+        "rounding: rule either",
+        "rounding: rule neither",
         "rounding: a rounded sale with change",
         "rounding: a rounded sale in two notes",
         "rounding: answered with the sum to pay and the change",
@@ -13584,6 +13598,7 @@ fn cash_rounding_meets_its_paths() {
         "rounding: sent again, the same answer",
         "rounding: sent again, conflict",
         "rounding: an X over rounded receipts",
+        "rounding: a Z over rounded receipts",
     ]
     .into_iter()
     .filter(|k| met.get(*k).copied().unwrap_or(0) == 0)
