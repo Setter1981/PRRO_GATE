@@ -135,6 +135,11 @@ pub async fn ask(
         Kvt2ConfirmOutcome::SupersededHold { dps_tip_id, .. } => Verdict::NotConfirmed {
             shown: Some(dps_tip_id),
         },
+        // The answer is behind: one of our own older documents. The typed number is a person's
+        // word, and a late answer does not confirm it.
+        Kvt2ConfirmOutcome::AnswerBehind { dps_tip_id, .. } => Verdict::NotConfirmed {
+            shown: Some(dps_tip_id),
+        },
         // The tax service named no document (an empty `lastChk`), or any other drift: it does
         // not confirm the number.
         Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. }

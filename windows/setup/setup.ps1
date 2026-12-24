@@ -23,6 +23,10 @@
   WebCheck продолжает работать как раньше: прослойка передаёт ему каждый вызов без изменений
   и только дописывает строку в файл записи %ProgramData%\PrroWebCheckTee\spool.
 
+  С -FilesOnly (setup-files-only.cmd) шаги 4 и 5 не выполняются: комплект только копируется, входы
+  WebCheck остаются как есть. Так — на компьютере без WebCheck и там, где 1С сразу переводится на
+  ответы шлюза (webcheck-answer-on.cmd), без прослойки.
+
   Откат — uninstall.cmd (setup.ps1 -Uninstall: uninstall.ps1 прослойки, затем ровно те
   исключения Defender, что записаны при установке).
 
@@ -30,6 +34,9 @@
 
 .PARAMETER DryRun
   Только посмотреть: ничего не копировать и не менять. Права администратора не нужны.
+
+.PARAMETER FilesOnly
+  setup-files-only.cmd: положить комплект в постоянную папку и не ставить прослойку.
 
 .PARAMETER InstallDir
   Куда положить комплект. По умолчанию %ProgramFiles%\PrroWebCheckRig.
@@ -45,6 +52,7 @@
 [CmdletBinding()]
 param(
     [switch]$DryRun,
+    [switch]$FilesOnly,
     [string]$InstallDir = '',
     [switch]$Status,
     [switch]$Uninstall
@@ -63,14 +71,18 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 # Что входит в комплект. Без любого из этих файлов установка не начинается.
 $Files = @(
     'PrroWebCheckTee.dll',
-    'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1',
+    'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1', 'mode.ps1',
     'prro-webcheck-mirror.exe',
     'setup.ps1', 'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd',
     'prro.exe', 'rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'mapping.ps1', 'mapping.cmd',
-    'gateway-setup.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
+    'gateway-setup.cmd', 'gateway-install.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
     'gateway-service-on.cmd', 'gateway-service-off.cmd',
     'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd',
-    'rig-trust.ps1', 'README.txt'
+    'rig-trust.ps1', 'rig-mode.ps1', 'README.txt',
+    'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
+    'webcheck-answer-on.cmd', 'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd',
+    'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd', 'setup-files-only.cmd',
+    'webcheck-replacement.txt'
 )
 # Файл ответов разработчика (тестовые кассы шлюза репетиции) — копируется, если он есть в комплекте.
 $Files += @(@('gateway-answers.json') | Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })
@@ -194,7 +206,8 @@ if ($DryRun) {
     else { Write-Host '  исключений Defender не добавлять (Defender не действующий антивирус)' }
     Write-Host "  скопировать $($Files.Count) файлов в $InstallDir"
     if ($preflight.motw_count -gt 0) { Write-Host "  снять пометку «из Интернета» с файлов комплекта ($($preflight.motw_count)) в $InstallDir" }
-    $code = Invoke-Script (Join-Path $Source 'install.ps1') @('-TeeDll', "`"$(Join-Path $Source 'PrroWebCheckTee.dll')`"", '-DryRun')
+    if ($FilesOnly) { Write-Host '  прослойку не ставить: входы WebCheck остаются как есть (-FilesOnly)'; $code = 0 }
+    else { $code = Invoke-Script (Join-Path $Source 'install.ps1') @('-TeeDll', "`"$(Join-Path $Source 'PrroWebCheckTee.dll')`"", '-DryRun') }
     if ($code -ne 0) { Fail 'пробный прогон установки не прошёл (см. сообщение выше).' }
     Write-Host ''
     Write-Host 'Просмотр окончен. Ничего не изменено.' -ForegroundColor Green
@@ -225,6 +238,13 @@ if ((Resolve-Path -LiteralPath $Source).Path -ine (Resolve-Path -LiteralPath $In
 $unblock = Invoke-KitUnblock $preflight @($Files | ForEach-Object { Join-Path $InstallDir $_ }) $ops
 if ($unblock.unblocked -gt 0) { Write-Host "  снята пометка «из Интернета»: файлов $($unblock.unblocked)" }
 foreach ($warning in $unblock.warnings) { Write-Host "  ВНИМАНИЕ: $warning" -ForegroundColor Yellow }
+
+if ($FilesOnly) {
+    Write-Host ''
+    Write-Host 'Готово: комплект на месте, входы WebCheck не тронуты.' -ForegroundColor Green
+    Write-Host "Дальше всё запускается из $InstallDir (README.txt, раздел «Шлюз отвечает 1С вместо WebCheck»)."
+    exit 0
+}
 
 Step '4. Установка прослойки'
 $code = Invoke-Script (Join-Path $InstallDir 'install.ps1')

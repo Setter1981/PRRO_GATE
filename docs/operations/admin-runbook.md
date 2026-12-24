@@ -239,10 +239,12 @@ until the link is back, the service's loops interrupt the drain: the register go
 its offline session to `OPEN` again (a WARNING `OFFLINE_DRAIN_INTERRUPTED` row: the cause, the mode
 it came from, the held document if any) and the cashier SELLS OFFLINE as before the link came back —
 in the same offline session, the receipts numbered and chained after the last one issued, the 36-hour
-limit counted from the session's own start and the offline codes as always. Three causes:
+limit counted from the session's own start and the offline codes as always. Four causes:
 `lastchk_unreachable` — the drain could not ask the tax service about a document it had sent (no
-document held); `held_lastchk_unreachable` — a document is held (a send with no answer) and the
-service's question about it gets no answer, or one that says nothing; `nothing_may_be_sent` — a code
+document held); `answer_behind` — the tax service took the document but still names an older one as
+its latest (no document held, §3.6); `held_lastchk_unreachable` — a document is held (a send with no
+answer) and the service's question about it gets no answer, or one that says nothing;
+`nothing_may_be_sent` — a code
 request's answer was lost (or a document was ruled "not accepted — deliver the rest") and the drain,
 before its first send, may send nothing (the WARNING row before it says why:
 `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` or `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, §6e; no document
@@ -411,11 +413,21 @@ time it shows is that moment, NOT the time the document was sent.
 confirmed when the document is a receipt (a sale, a return, service cash, a cash advance); the page
 says so for such a document only.
 
+**On the return from offline** the same happens to a document the register is delivering: it stays
+where it is, no error is written, and the register goes back to selling offline in the same session (a
+WARNING `OFFLINE_DRAIN_INTERRUPTED` row, cause `answer_behind`, §3.5). The service asks again by itself
+at the drain back-off's pace (§5) and, once the answer is true, delivers the rest and returns the
+register to `ONLINE`. The line appears after the same 15 minutes. No action.
+
+**At the moment of the sale** (or of any other document made online) the same: the cashier's program
+is answered "in progress" (HTTP 202, `IN_PROGRESS`), not an error; the document is confirmed by the
+service, and the same request asked again is then answered with the receipt. Do not ring the sale again.
+
 **What to do**: nothing at first. The service asks the tax service every minute while the register is
-`ONLINE` (offline it does not ask; the line stays) and confirms the document by itself; the line and
-the code then go away by themselves. Longer than an hour — support: compare the document's number
-with the taxpayer's cabinet. The problem journal has one entry of the tax service's class,
-`SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
+`ONLINE` (offline it asks only about a document it is delivering, as above; the line stays) and
+confirms the document by itself; the line and the code then go away by themselves. Longer than an
+hour — support: compare the document's number with the taxpayer's cabinet. The problem journal has one
+entry of the tax service's class, `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 
 ### 3.7 The tax service did not confirm a document (`DOCUMENT_NOT_CONFIRMED`)
 
@@ -508,7 +520,7 @@ document, before the question is put; `request_reopened` says whether its reques
 | `OFFLINE_DRAIN_PARTIAL` | Info | Some docs held; finalize NotEligible per `DocsHeldAtSent`/`DocsHeldAtKvt1`/`DocsErRedriveQueued` reason |
 | `OFFLINE_DRAIN_KVT2_ADVANCED` | Info | Per-doc Envelope 1a/1b/1a-replay advance (Sent/Kvt1 → Kvt2) |
 | `STAGE_FINALIZE_ACK` | Info | Per-doc Envelope 2 (Kvt2 → Ack terminal) |
-| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain, or the drain may send nothing yet (`cause` `nothing_may_be_sent`): the register back to `OFFLINE`, where it sells; a `DRAINING` session back to `OPEN` (§3.5) |
+| `OFFLINE_DRAIN_INTERRUPTED` | Warning | The tax service cannot be asked in the middle of the drain, its answer is behind (`cause` `answer_behind`, §3.6), or the drain may send nothing yet (`cause` `nothing_may_be_sent`): the register back to `OFFLINE`, where it sells; a `DRAINING` session back to `OPEN` (§3.5) |
 | `OFFLINE_DRAIN_INTERRUPT_ENDED` | Info | The tax service answers (or an operator acts, or boot): the classic stop restored over the held document (§3.5) |
 | `OFFLINE_DRAIN_SKIPPED_HOLD_RESTS` | Info | A drain tick met an unresolved delivery reservation and sent nothing (only the hold's resolution moves the register on) |
 | `OFFLINE_TAIL_RECHAINED` | Warning | The undelivered offline documents were put onto the tax service's real chain tip and signed again before the first of them was sent (§6e). `documents` lists each with the hash PRINTED on the customer's paper (`printed_sha256`) and the one it was delivered with (`new_sha256`): this row is the only place the printed hash is kept — never delete it. No action |
@@ -516,7 +528,9 @@ document, before the question is put; `request_reopened` says whether its reques
 | `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost, or the document before the undelivered ones was ruled "not accepted — deliver the rest", and the tax service did not say what its latest check is: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
 | `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
-| `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run). No action |
+| `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run; `asked_by`: `probe`; `drain` — a document of the offline session being delivered, `SENT` or `KVT1`; `sale` — the question right after an online send, of any document). No action |
+| `INLINE_CONFIRM_EMPTY_ANSWER` | Warning | Asked about a document it had just taken online, the tax service answered that it holds no document of the register. The document is issued: the program is answered "in progress", the online pass asks again. No action, unless that answer is empty too: the document then goes to manual reconciliation — support |
+| `INLINE_CONFIRM_DRIFT` | Error | The same question answered with a number that is not ours (or not of an older accepted document): `expected`, `observed`. The document is issued and stays `SENT`; the next online pass asks again and, if the answer is the same, sends it to manual reconciliation. Seen again — support |
 | `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
 | `BOOT_SENT_LAST_CHK_MISMATCH_RM` | Error | Asked about a document already sent, the tax service named one that is not ours (`actual_id_from_dps`), or none (empty): the document is in manual reconciliation (§3.7) |
 | `SENT_NOT_FOUND_ESCALATED_MANUAL` | Critical | The same question answered "not found": the document is in manual reconciliation and the register is stopped (§3.7) |
@@ -829,6 +843,12 @@ the same automatic Z as the 24 h rule (same document, signed as the shift's owne
 | `AUTO_Z_SCHEDULED_DUE` | Info | The schedule's time came for an open shift; the Z is being issued (once per shift). |
 | `AUTO_Z_SCHEDULED_CLOSED` | Info | The scheduled Z closed the shift. |
 | `AUTO_Z_SCHEDULED_ESCALATED` | Critical | The scheduled Z did not go through — handled by the Z failure routes (retry / manual reconciliation), as for the 24 h Z. |
+| `AUTO_Z_ATTEMPTS_EXHAUSTED` | Critical | Five attempts at the shift's automatic Z ended without one (refused by the tax service, or failed here); once per shift. The gateway makes no more by itself: close the shift by hand. |
+
+While the register is not serving (`GOING_ONLINE`, `STOP_MODE`, `BLOCKED`, `CRYPTO_DEGRADED`) the
+automatic Z waits and spends no attempt: the first tick after the register is back issues it. A new
+attempt is made only when the last one can no longer produce a Z (no document, or one refused,
+aborted, cancelled or ruled out); a Z that is held or waits for a person's ruling gets none.
 
 ### 6d.3 Cash in the drawer across shifts per register
 
@@ -957,6 +977,10 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
     (the Z itself always gets its code);
   - an empty pool before the session's first document: `OFFLINE_SESSION_BEGIN_PENDING` (the code's
     name does not say "no codes"; the admin page's console words it neither — known);
+  - the session's BEGIN could not be issued (its signature failed, the service died over it): the
+    same `OFFLINE_SESSION_BEGIN_PENDING`, and the next receipt makes a new attempt at the BEGIN. After
+    five failed ones the journal gets one `OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED` (Critical) and nothing
+    more is sold offline in this session;
   - an outage with no code: the register stays ONLINE, the request gets `DPS_UNREACHABLE`, the
     journal `AUTO_GO_OFFLINE_NOT_ENTERED` with `"why": "NO_OFFLINE_CODES"`.
 - What the regime does not change: a shift still closes at 24 h (the unconditional automatic Z

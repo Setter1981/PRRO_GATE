@@ -248,11 +248,14 @@ try {
     Check 'a fresh temp folder reads as inherited, not closed' ($real.exists -and $real.readable -and -not $real.protected -and $real.entries.Count -gt 0 -and -not (Test-DirAccessMatchesSpec $real $spec))
 
     # ---- setup.ps1 itself (-DryRun, -Status), fake kit -------------------------------------
-    $files = @('PrroWebCheckTee.dll', 'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1', 'prro-webcheck-mirror.exe',
+    $files = @('PrroWebCheckTee.dll', 'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1', 'mode.ps1', 'prro-webcheck-mirror.exe',
         'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd', 'prro.exe', 'rehearsal.ps1', 'rig-mapping.ps1',
-        'rig-webcheck.ps1', 'mapping.ps1', 'mapping.cmd', 'gateway-setup.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd',
+        'rig-webcheck.ps1', 'mapping.ps1', 'mapping.cmd', 'gateway-setup.cmd', 'gateway-install.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd',
         'mirror-start.cmd', 'gateway-service-on.cmd', 'gateway-service-off.cmd', 'autostart-on.cmd', 'autostart-off.cmd',
-        'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd', 'README.txt')
+        'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd', 'README.txt',
+        'rig-mode.ps1', 'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd', 'webcheck-answer-on.cmd',
+        'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd', 'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd',
+        'setup-files-only.cmd', 'webcheck-replacement.txt')
     foreach ($name in $files) { [IO.File]::WriteAllText((Join-Path $kit $name), "exit 0`r`n") }
     foreach ($name in @('prro.exe', 'PrroWebCheckTee.dll')) { Set-Content -LiteralPath (Join-Path $kit $name) -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" }
     $env:PRRO_RIG_DATA = $rigData
@@ -280,6 +283,15 @@ try {
     Check 'exits 0 and names the three folders it would exclude' ($run.code -eq 0 -and $run.out.Contains($dryInstall) -and $run.out.Contains($rigData) -and $run.out.Contains((Join-Path $env:ProgramData 'PrroWebCheckTee'))) "exit=$($run.code)"
     Check 'never a WebCheck folder' (-not $run.out.Contains((Join-Path $env:ProgramData 'WebCheck') + '\') -and -not ($run.out -match [regex]::Escape($env:ProgramData) + '\\WebCheck(\s|$)'))
     Check 'nothing created' (-not (Test-Path -LiteralPath (Split-Path -Parent $dryInstall)))
+
+    Write-Host 'setup.ps1 -DryRun -FilesOnly'
+    # The fake kit's install.ps1 fails: the run passes only when it is not asked.
+    [IO.File]::WriteAllText((Join-Path $kit 'install.ps1'), "exit 7`r`n")
+    $run = Invoke-Kit "-DryRun -InstallDir '$dryInstall'" '{"sac": 0, "defender": null}'
+    Check 'without the switch the tee is tried' ($run.code -eq 1) "exit=$($run.code)"
+    $run = Invoke-Kit "-DryRun -FilesOnly -InstallDir '$dryInstall'" '{"sac": 0, "defender": null}'
+    Check 'with it the tee is not installed' ($run.code -eq 0 -and $run.out.Contains('-FilesOnly')) "exit=$($run.code)"
+    [IO.File]::WriteAllText((Join-Path $kit 'install.ps1'), "exit 0`r`n")
 
     Write-Host 'setup.ps1 -Status'
     Write-ExclusionRecord (Join-Path $rigData 'defender-exclusions.json') @($installDir, $rigData)

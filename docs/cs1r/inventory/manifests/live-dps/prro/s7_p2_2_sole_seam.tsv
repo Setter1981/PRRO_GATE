@@ -11,3 +11,5 @@ live-dps	prro	prro::s7_p2_2_sole_seam	scanner_detects_a_synthetic_send_chk_ufcs_
 live-dps	prro	prro::s7_p2_2_sole_seam	scanner_detects_a_synthetic_submit_authorized_call	false
 live-dps	prro	prro::s7_p2_2_sole_seam	scanner_excludes_cfg_test_call_sites	false
 live-dps	prro	prro::s7_p2_2_sole_seam	scanner_ignores_definitions_and_comments	false
+live-dps	prro	prro::s7_p2_2_sole_seam	the_move_out_of_manual_reconciliation_has_exactly_one_production_caller	false
+live-dps	prro	prro::s7_p2_2_sole_seam	the_reopening_of_a_reaped_request_has_exactly_one_production_caller	false

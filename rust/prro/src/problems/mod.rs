@@ -314,6 +314,8 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT | "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
                 C::TaxService
             }
+            // Asked about a document it had just taken, the tax service held none.
+            "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
             "SUPERVISOR_ENVIRONMENT_MISMATCH"
             | "HOT_ADD_ENVIRONMENT_MISMATCH"
             | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"
@@ -331,6 +333,10 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "SHIFT_RELEASE_REFUSED"
             | "SHIFT_FORCE_SEAM_REFUSED"
             | "OPERATOR_ORPHAN_FN"
+            // The gateway used up its attempts at a request of its own
+            // (`services::write_path::internal_attempts`): a person goes on from here.
+            | "AUTO_Z_ATTEMPTS_EXHAUSTED"
+            | "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED"
             // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
             // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
             | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"

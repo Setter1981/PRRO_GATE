@@ -25,6 +25,9 @@ $Entries = @(
 $SettingKey = 'SOFTWARE\PrroWebCheckTee'
 $Spool      = Join-Path (Join-Path $env:ProgramData 'PrroWebCheckTee') 'spool'
 
+#region Machine
+# All of this script that reads or changes the PC itself; tests/scripts-tests.ps1 puts a stand-in in
+# the place of this block and drives the rest as it is.
 # View: the name of a [Microsoft.Win32.RegistryView] (the type itself is .NET 4).
 $views = @(
     @{ Name = '64-bit'; View = 'Registry64' },
@@ -34,12 +37,14 @@ $views = @(
 if ($Clr2 -or -not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
 }
-
 function Open-Hklm($view) {
     # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
     if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
     [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
 }
+#endregion
+
+$ours = @()
 
 foreach ($entry in $Entries) {
     foreach ($v in $views) {
@@ -53,15 +58,20 @@ foreach ($entry in $Entries) {
             try { $current = [string]$key.GetValue('') } finally { $key.Close() }
 
             $real = '(none)'
+            $nothingBehind = $false
             $settings = $hklm.OpenSubKey($SettingKey)
             if ($null -ne $settings) {
                 try {
                     $value = [string]$settings.GetValue($entry.Value)
                     if (-not (Test-Blank $value)) { $real = $value }
+                    elseif ([string]$settings.GetValue('AddInNothingBehind') -eq '1') { $nothingBehind = $true }
                 } finally { $settings.Close() }
             }
 
-            if ($current -ieq $entry.TeeClsid) {
+            if ($current -ieq $entry.TeeClsid) { $ours += $entry.ProgId }
+            if (($current -ieq $entry.TeeClsid) -and $nothingBehind) {
+                Write-Host "[$($v.Name)] $($entry.ProgId) -> our class; no WebCheck behind it (install.ps1 -WithoutWebCheck)"
+            } elseif ($current -ieq $entry.TeeClsid) {
                 Write-Host "[$($v.Name)] $($entry.ProgId) -> the TEE; real WebCheck CLSID: $real"
             } else {
                 Write-Host "[$($v.Name)] $($entry.ProgId) -> $current (WebCheck directly); recorded real CLSID: $real"
@@ -94,7 +104,9 @@ $mode = $setting['AddInMode'].Trim()
 $url  = $setting['AnswerUrl'].Trim()
 if (Test-Blank $url) { $url = 'http://127.0.0.1:18090' }
 Write-Host ''
-if ((Test-Blank $mode) -or ($mode -ieq 'tee')) {
+if ($ours -notcontains 'AddIn.vk_WebCheck') {
+    Write-Host "AddIn.vk_WebCheck mode: none - the add-in is not ours (WebCheck answers it, if it is registered)."
+} elseif ((Test-Blank $mode) -or ($mode -ieq 'tee')) {
     Write-Host 'AddIn.vk_WebCheck mode: tee - WebCheck answers, the calls are recorded.'
 } elseif ($mode -ieq 'answer') {
     Write-Host "AddIn.vk_WebCheck mode: ANSWER - the gateway answers through $url; WebCheck is not used."

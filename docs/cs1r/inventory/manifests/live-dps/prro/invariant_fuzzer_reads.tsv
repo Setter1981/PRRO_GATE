@@ -1,5 +1,7 @@
+live-dps	prro	prro::invariant_fuzzer_reads	a_begin_rechecked_by_a_person_is_left_to_the_delivery_and_the_register_comes_back	false
 live-dps	prro	prro::invariant_fuzzer_reads	a_begin_the_start_was_told_nothing_new_about_lets_the_register_sell_and_come_back	false
 live-dps	prro	prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	false
+live-dps	prro	prro::invariant_fuzzer_reads	an_offline_sale_rechecked_by_a_person_is_delivered_with_its_request_untouched	false
 live-dps	prro	prro::invariant_fuzzer_reads	harness_reads_and_link	false
 live-dps	prro	prro::invariant_fuzzer_reads	harness_reads_only	false
 live-dps	prro	prro::invariant_fuzzer_reads	how_long_a_finding_lasts	false
