@@ -66,6 +66,20 @@ Re-mint: scripts/cs1r/mint_manifests.sh"
 }
 
 check_profile "test-support" list_test_support
+
+# CI only (the workflow sets the variable on the REAL gate steps, never on the gate's teeth).
+# The second profile links a second full set of test executables beside the first; together
+# they ran a 145 GB runner out of disk (2026-12-17 #565, 2026-12-23 #632, 2026-12-24 #645:
+# 109 GB free at the job's start, 51 MB at the second profile's link). Nothing after this
+# point runs the first set, so its executables go before the second is built. Libraries stay;
+# a crate whose features do not differ between the profiles is linked again, which is cheap.
+# The two profile commands above are untouched.
+if [ -n "${INVENTORY_GATE_FREE_FIRST_PROFILE:-}" ]; then
+  df -h / | tail -1 >&2
+  find "rust/target/$TARGET/debug/deps" -maxdepth 1 -type f -executable -size +20M -delete >&2 || true
+  df -h / | tail -1 >&2
+fi
+
 check_profile "live-dps" list_live_dps
 
 # ── control (3): source inventory drift + new-file-present ────────────────────
