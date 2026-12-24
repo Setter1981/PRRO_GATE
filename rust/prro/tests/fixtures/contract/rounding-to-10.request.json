@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "4000000055",
+  "command_type": "SELL",
+  "idempotency_key": "till1-000008",
+  "cashier_id": "1111111111",
+  "payload": {
+    "goods": [
+      {
+        "name": "Сир",
+        "article_code": 510,
+        "quantity_milli": 1000,
+        "price_kopecks": 5057,
+        "tax_group_1": 1,
+        "tax_group_2": 0
+      }
+    ],
+    "payments": [
+      {"type": "CASH", "amount_kopecks": 5060}
+    ],
+    "totals": {"sale_kopecks": 5057, "return_kopecks": 0},
+    "cash_rounding_kopecks": 3
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "4000000055",
+  "command_type": "SELL",
+  "idempotency_key": "till1-000010",
+  "cashier_id": "1111111111",
+  "payload": {
+    "goods": [
+      {
+        "name": "Мед",
+        "article_code": 512,
+        "quantity_milli": 1000,
+        "price_kopecks": 10037,
+        "tax_group_1": 1,
+        "tax_group_2": 0
+      }
+    ],
+    "payments": [
+      {"type": "CASHLESS_1", "amount_kopecks": 5000},
+      {"type": "CASH", "amount_kopecks": 5040}
+    ],
+    "totals": {"sale_kopecks": 10037, "return_kopecks": 0},
+    "cash_rounding_kopecks": 3
+  }
+}

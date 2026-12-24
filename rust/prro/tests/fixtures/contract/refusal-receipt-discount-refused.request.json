@@ -1,0 +1,5 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "SELL", "idempotency_key": "r-28", "cashier_id": "1111111111",
+ "payload": {"goods": [{"name": "Хліб", "article_code": 1, "quantity_milli": 1000, "price_kopecks": 5000, "tax_group_1": 1, "tax_group_2": 0}],
+             "discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 6000},
+             "payments": [{"type": "CASH", "amount_kopecks": 5000}],
+             "totals": {"sale_kopecks": 5000, "return_kopecks": 0}}}

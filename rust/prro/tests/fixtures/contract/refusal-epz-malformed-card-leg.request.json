@@ -1,0 +1,3 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "CASH_ADVANCE_EPZ", "idempotency_key": "r-40", "cashier_id": "1111111111",
+ "payload": {"payments": [{"type": "CASHLESS_1", "amount_kopecks": 10000}],
+             "totals": {"sale_kopecks": 0, "return_kopecks": 0}}}
