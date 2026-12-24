@@ -604,45 +604,34 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
 /// small): the drain's first document is sent, the question that confirms it gets no answer, and a
 /// half-open link fails the drain until its back-off is half an hour — no document is HELD, so the
 /// button is not refused; the register sells offline. The person presses "go online" with the link
-/// down, and it sells nothing until the back-off is over.
+/// down: it sold nothing until the back-off was over (fixed, `PRRO_GATE-65ft`).
 #[test]
-#[ignore = "PERSON-7 (bd PRRO_GATE-65ft): a finding, not fixed"]
-fn person_7_go_online_inside_the_drains_back_off_stops_the_sales() {
-    lane::run_case_masked(1, &go_online_inside_the_back_off(), false);
-}
-
-fn go_online_inside_the_back_off() -> [lane::Op; 11] {
+fn person_7_go_online_inside_the_drains_back_off_does_not_stop_the_sales() {
     use lane::Op;
-    [
-        Op::LinkDown(lane::Down::Refused),
-        A_SALE,
-        Op::DropAt { n: 3, took: false },
-        Op::Ticks(1),
-        Op::LinkDown(lane::Down::HalfOpen),
-        Op::Ticks(35),
-        Op::LinkDown(lane::Down::Silent),
-        A_SALE,
-        Op::Person {
-            reg: 0,
-            press: lane::person::Press::GoOnline,
-        },
-        Op::Ticks(10),
-        A_SALE,
-    ]
+    lane::run_case(
+        1,
+        &[
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::DropAt { n: 3, took: false },
+            Op::Ticks(1),
+            Op::LinkDown(lane::Down::HalfOpen),
+            Op::Ticks(35),
+            Op::LinkDown(lane::Down::Silent),
+            A_SALE,
+            Op::Person {
+                reg: 0,
+                press: lane::person::Press::GoOnline,
+            },
+            Op::Ticks(10),
+            A_SALE,
+        ],
+    );
 }
 
-/// The same as the lane judges it: the refusal inside the back-off is admitted, and the register
-/// sells again once the drain is due.
-#[test]
-fn person_7_is_admitted_while_the_drain_is_not_due() {
-    let mut ops = go_online_inside_the_back_off().to_vec();
-    ops.extend([lane::Op::Ticks(25), A_SALE]);
-    lane::run_case(1, &ops);
-}
-
-/// PERSON-7's mechanism (goes with the fix, as the mask does), measured from one moment — `OFFLINE`, selling, the drain's back-off open —
-/// with the link `then` and the button pressed or not: how many rounds until a sale is accepted.
-/// `None`: not within 40.
+/// PERSON-7, measured from one moment — `OFFLINE`, selling, the drain's back-off open — with the
+/// link `then` and the button pressed or not: how many rounds until a sale is accepted. `None`: not
+/// within 40.
 async fn rounds_until_a_sale(then: LinkState, press: bool) -> (Option<usize>, String) {
     let mut lane = Lane::new(1).await;
     let fn_id = lane.fns()[0].clone();
@@ -689,21 +678,17 @@ async fn rounds_until_a_sale(then: LinkState, press: bool) -> (Option<usize>, St
     (None, said.join("\nTRACE   "))
 }
 
-/// Without the press the register sells at once, the link down or back; with it, only when the
-/// back-off is over — the return-online probe waits for it (`supervisor::probe_tick`, `drain_due`),
-/// `admin::go_online_inner` does not ask. With the link BACK it is the same.
+/// Without the press the register sells at once, the link down or back; with it, one round later:
+/// the next drain tick runs inside the back-off, once. (Before the fix: 26 rounds, the link down or
+/// BACK.)
 #[tokio::test]
-async fn go_online_inside_the_drains_back_off_waits_it_out() {
+async fn go_online_inside_the_drains_back_off_costs_one_round() {
     for then in [LinkState::Refused, LinkState::Up] {
         // The control: the same moment, no press.
         let (rounds, story) = rounds_until_a_sale(then, false).await;
         assert_eq!(rounds, Some(0), "\nTRACE   {story}");
         let (rounds, story) = rounds_until_a_sale(then, true).await;
-        eprintln!("TRACE PERSON-7: {rounds:?} rounds\nTRACE   {story}");
-        assert!(
-            rounds.is_some_and(|n| (20..=30).contains(&n)),
-            "{rounds:?}\nTRACE   {story}"
-        );
+        assert_eq!(rounds, Some(1), "\nTRACE   {story}");
     }
 }
 
