@@ -613,6 +613,66 @@ async fn a_ruled_out_online_z_gives_its_number_back_and_the_next_z_carries_it() 
     clean(pool).await;
 }
 
+/// The gateway's own Z (`write_path::internal_attempts::never_owed` reads the same mark): an
+/// automatic Z lost online and ruled out can no longer be the shift's Z, so the next tick makes
+/// attempt 2, with the number given back, and the shift is closed. Without the mark the first
+/// attempt would stand for ever and the shift never get its automatic Z.
+#[tokio::test]
+async fn an_automatic_z_ruled_out_online_is_made_again() {
+    use prro::services::reconciliation::RuntimeView;
+    use prro::services::{time_budget::FixedClock, write_path::AutoZOutcome};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    a_day(&g).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "sell", CASH_SALE).await;
+    let due = FixedClock::new(chrono::Utc::now() + chrono::Duration::hours(24));
+    let (ctx, sign) = (signing_ctx_for(CASHIER_A), fn_sign());
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let z_tick = || async {
+        g.app
+            .auto_z_close_over_limit_for_fn(FN, &due, &view)
+            .await
+            .expect("a tick")
+    };
+    // `(which attempt, its document's state, its Z number)`, oldest first.
+    let attempts = || async {
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT substr(i.idempotency_key, instr(i.idempotency_key || '#', '#')), \
+                    fd.state, fd.z_report_number \
+             FROM ingress_inbox i JOIN fiscal_documents fd ON fd.request_id = i.request_id \
+             WHERE i.idempotency_key LIKE 'autoz-%' ORDER BY i.rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let attempt = |which: &str, state: &str| (which.to_string(), state.to_string(), 2);
+
+    g.tax.drop_send_in(0);
+    z_tick().await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "held");
+    assert_eq!(attempts().await, vec![attempt("", "SENDING")]);
+    rule(&g, "not-accepted").await;
+    assert_eq!(projection(pool).await.0, "OPENED");
+    assert_eq!(next_z(pool).await, 2, "given back");
+
+    assert_eq!(z_tick().await, AutoZOutcome::Issued);
+    assert_eq!(
+        attempts().await,
+        vec![attempt("", RMR), attempt("#2", "ACK")]
+    );
+    assert_eq!(projection(pool).await.0, "CLOSED");
+    assert_eq!(next_z(pool).await, 3);
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
 // ─── reader 8: the shift's page ──────────────────────────────────────────────
 
 /// The open shift whose online Z was ruled out shows neither a Z number nor a closing time; with an
