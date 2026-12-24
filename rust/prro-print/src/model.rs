@@ -100,9 +100,9 @@ pub struct RegisterProfile {
     pub point_name: String,
     /// Row 3: address of the point of sale. Empty → skipped.
     pub address: String,
-    /// Row 5: tax number, printed after `ІД`. Empty → skipped.
+    /// Row 5: tax number, printed after `ІД` when there is no VAT number. Empty → skipped.
     pub tax_number: String,
-    /// Row 4: VAT number, printed after `ПН` when present.
+    /// Row 4: VAT number, printed after `ПН` when present — the tax number then does not print.
     pub vat_number: Option<String>,
     /// Row 34: the register's fiscal number, after `ФН ПРРО`; also `fn` in the link.
     pub fiscal_number: String,
@@ -341,7 +341,8 @@ pub struct ReportPayment {
 /// The totals of one direction (sales, or returns) on a Z / X / period report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSection {
-    /// `ЧЕКІВ` — the number of receipts. `None` → no row (the period report has none).
+    /// `ЧЕКІВ ПРОДАЖУ` / `ЧЕКІВ ПОВЕРНЕННЯ` — the number of the direction's receipts. `None` →
+    /// no row (the period report has none).
     pub receipt_count: Option<u64>,
     /// Per payment form; the layout groups them by class and prints each class's sum.
     pub payments: Vec<ReportPayment>,
@@ -349,6 +350,9 @@ pub struct ReportSection {
     pub taxes: Vec<TaxLine>,
     /// `ОБІГ` and `ЗАГ. СУМА` — the total (the incumbent prints the same value twice).
     pub total_kop: i64,
+    /// `НЕ ОБКЛАДАЄТЬСЯ ПДВ` — the turnover of the lines that are not subject to VAT. Always
+    /// printed, 0.00 too.
+    pub not_subject_to_vat_kop: i64,
     /// `ПОДАТОК` — the total of the taxes.
     pub tax_total_kop: i64,
     /// `ЗАОК. В МЕНШИЙ БІК` when present.
@@ -396,6 +400,8 @@ pub struct PeriodReport {
     pub last: ZRef,
     pub z_count: u64,
     pub sales: ReportSection,
+    /// `ПОВЕРНЕНІ` — `None` when there were no returns; this report then prints the heading
+    /// and a zero total.
     pub returns: Option<ReportSection>,
     pub advances: Option<AdvanceTotals>,
 }

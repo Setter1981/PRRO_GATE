@@ -931,6 +931,30 @@ gateway at start with the reason. Every source sends the same payload and gets t
 name is a **label that is not stored**: neither the inbox nor the document says which source a
 request came through, and a register's idempotency keys are shared by all of them.
 
+### 6d.7 What the printed reports and the header show
+
+**The header** of every document and report: the business's name, the point's name, the address,
+then ONE tax number — «ПН» and the VAT number when the register has one, otherwise «ІД» and the tax
+number. An empty line is left out, and printing is never refused for it: the register's status says
+`HEADER_INCOMPLETE` instead (`attention` of `GET /v1/status/:fn`, the same sentence on the admin
+pages and in the diagnostics report) while the business's name, the address or both tax numbers are
+missing. The header is given when the register is added (`prro admin add-fn`, «Нова каса» — filled
+from the tax service's directory or by hand; the name and the address are not demanded there), and
+**no command or page changes it afterwards**: check it before adding the register. A document
+already issued prints under the header it was issued under.
+
+**Z, X and the period report:**
+
+- «ЧЕКІВ ПРОДАЖУ» — the sale receipts; «ЧЕКІВ ПОВЕРНЕННЯ», inside «ПОВЕРНЕНІ» — the return
+  receipts (the period report has no counts).
+- «НЕ ОБКЛАДАЄТЬСЯ ПДВ», right before «ПОДАТОК», of the sales and of the returns, 0.00 too — the
+  turnover of goods that are not subject to VAT: tax groups 8 / 9 / 10 and groups with an excise and
+  no VAT rate. Goods with a VAT rate (0 % included) are not in it, with an excise beside it or not;
+  the cash rounding is not in it either. It is computed when the report is printed, so a Z issued
+  before the line existed prints it as well.
+- «ПОВЕРНЕНІ» prints on a Z and an X only when there were returns; the period report always says
+  their total — «ЗАГ. СУМА 0.00» when there were none.
+
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
 The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,

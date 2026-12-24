@@ -106,6 +106,11 @@ pub fn attention(code: &str) -> Option<&'static str> {
             "Відповідь ДПС на запит офлайн-кодів не надійшла — запит очікує перевірки: перед \
              наступним запитом кодів служба запитає в ДПС її останній чек."
         }
+        "HEADER_INCOMPLETE" => {
+            "У шапці чеків і звітів каси бракує обов'язкового реквізиту: назви підприємства, \
+             адреси або податкового номера. Каса працює, але документи друкуються без нього — \
+             зверніться до підтримки."
+        }
         _ => return None,
     })
 }
@@ -514,6 +519,7 @@ mod tests {
             "OFFLINE_MONTH_LIMIT_REACHED",
             "AUTO_REPLENISH_STOPPED",
             "CODES_REQUEST_PENDING_CHECK",
+            "HEADER_INCOMPLETE",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }

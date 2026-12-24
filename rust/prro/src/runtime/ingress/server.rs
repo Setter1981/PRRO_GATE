@@ -893,9 +893,11 @@ pub async fn build_status_at(
 
     // The register's configured fiscal mode (test / prod) — read-only, so a client that must
     // never touch a production register can refuse one before its first command.
-    let fiscal_mode = fiscal_number_config::get(main_pool, fiscal_number)
+    let config = fiscal_number_config::get(main_pool, fiscal_number)
         .await
-        .map_err(read("fiscal_number_config"))?
+        .map_err(read("fiscal_number_config"))?;
+    let fiscal_mode = config
+        .as_ref()
         .map(|config| config.fiscal_mode.as_str().to_string());
 
     let last_server_fiscal_no = fiscal_documents::last_server_fiscal_no(main_pool, fiscal_number)
@@ -929,7 +931,7 @@ pub async fn build_status_at(
         crate::services::register_health::codes_request_pending_check(main_pool, fiscal_number)
             .await
             .map_err(read("codes_request_pending_check"))?;
-    let attention = crate::services::register_health::attention_with_codes_check(
+    let mut attention = crate::services::register_health::attention_with_codes_check(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -939,6 +941,12 @@ pub async fn build_status_at(
         held_selling_offline,
         codes_request_pending_check,
     );
+    if config
+        .as_ref()
+        .is_some_and(crate::services::register_health::header_incomplete)
+    {
+        attention.push(crate::services::register_health::HEADER_INCOMPLETE);
+    }
 
     Ok(StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),

@@ -32,6 +32,9 @@
 //!   `DTI` (the protocol leaves a zero out), an excise row (turnover `SMI`, tax `DTI`); no other
 //!   tax row; **`ПОДАТОК` = Σ over the `<TXS>` rows of `TXI + DTI`** — every VAT and every excise
 //!   row printed (the layout crate's "total of the taxes", the rule the 2026-12-15 fix states).
+//!   **`НЕ ОБКЛАДАЄТЬСЯ ПДВ`** = the goods' total before the cash rounding (Σ `<M>` `SMI` + `SMIM`
+//!   − `SMIP`) less the turnover of the `<TXS>` rows with VAT: not groups 8 / 9 / 10, not a row
+//!   whose `TXPR` is zero while its `DTPR` is not (excise only).
 //!   No printed returns section ⇒ every signed returns number is zero. Service cash = Σ `<IO>`
 //!   `SMI` / `SMO`; the advances are `<EPZ EPC EPSM>`, printed iff signed.
 //! - **X** — there is no signed X. It is held against the Z the signer would build from the body
@@ -515,6 +518,8 @@ struct SignedTxs {
 pub struct SignedReport {
     /// `(T, NM)` → `[SMI, SMO]`, in signed order.
     forms: Vec<((String, String), [i64; 2])>,
+    /// Σ `<M SMIP>` − `<M SMIM>`, Σ `<M SMOP>` − `<M SMOM>`: the cash rounding inside `forms`.
+    rounding: [i64; 2],
     taxes: Vec<SignedTxs>,
     /// `<NC NI NO>`.
     counts: Option<[u64; 2]>,
@@ -528,13 +533,17 @@ fn signed_report(els: &[El]) -> Result<SignedReport, Divergence> {
     let mut s = SignedReport::default();
     for e in els {
         match e.name.as_str() {
-            "M" => s.forms.push((
-                (
-                    e.get("T").unwrap_or_default().to_string(),
-                    e.get("NM").unwrap_or_default().to_string(),
-                ),
-                [e.int0("SMI")?, e.int0("SMO")?],
-            )),
+            "M" => {
+                s.rounding[0] += e.int0("SMIP")? - e.int0("SMIM")?;
+                s.rounding[1] += e.int0("SMOP")? - e.int0("SMOM")?;
+                s.forms.push((
+                    (
+                        e.get("T").unwrap_or_default().to_string(),
+                        e.get("NM").unwrap_or_default().to_string(),
+                    ),
+                    [e.int0("SMI")?, e.int0("SMO")?],
+                ));
+            }
             "TXS" => s.taxes.push(SignedTxs {
                 tx: e.int0("TX")?,
                 txpr: e.get("TXPR").map(str::to_string),
@@ -632,8 +641,14 @@ fn check_section(
     }
     let (mut vat, mut levy) = (Vec::new(), Vec::new());
     let mut tax_total = 0i64;
+    let mut without_vat = total - s.rounding[d];
     for t in &s.taxes {
         tax_total += t.tax[d] + t.excise[d];
+        let zero = |rate: &Option<String>| rate.as_deref().is_none_or(rate_is_zero);
+        let excise_only = zero(&t.txpr) && !zero(&t.dtpr);
+        if ![8, 9, 10].contains(&t.tx) && !excise_only {
+            without_vat -= t.sm[d];
+        }
         if t.sm[d] == 0 && t.tax[d] == 0 {
             continue;
         }
@@ -685,6 +700,16 @@ fn check_section(
                 sec.tax_total_kop,
                 if d == 0 { "I" } else { "O" },
                 if d == 0 { "I" } else { "O" },
+            ),
+        ));
+    }
+    if sec.not_subject_to_vat_kop != without_vat.max(0) {
+        return Err(fail(
+            label,
+            "НЕ ОБКЛАДАЄТЬСЯ ПДВ",
+            format!(
+                "{dir}: printed {}, signed goods' total less the <TXS> with VAT = {without_vat}",
+                sec.not_subject_to_vat_kop
             ),
         ));
     }
@@ -796,8 +821,12 @@ fn check_period(
     );
     let mut taxes: BTreeMap<Key, SignedTxs> = BTreeMap::new();
     let mut counts = [0u64; 2];
+    let mut rounding = [0i64; 2];
     let mut advances: Option<(u64, i64)> = None;
     for z in zs {
+        for (sum, r) in rounding.iter_mut().zip(z.signed.rounding) {
+            *sum += r;
+        }
         for (key, sums) in &z.signed.forms {
             let e = forms.entry(key.clone()).or_default();
             e[0] += sums[0];
@@ -837,6 +866,7 @@ fn check_period(
     }
     let summed = SignedReport {
         forms: forms.into_iter().collect(),
+        rounding,
         taxes: taxes.into_values().collect(),
         counts: Some(counts),
         service: [0, 0],
@@ -1257,6 +1287,8 @@ mod tests {
             }],
             taxes,
             total_kop: cash,
+            // «ГБ» is excise only, «Ж» without VAT: nothing in this Z is subject to VAT.
+            not_subject_to_vat_kop: cash,
             tax_total_kop: tax_total,
             rounding_down_kop: None,
             rounding_up_kop: None,
@@ -1344,6 +1376,10 @@ mod tests {
                 Box::new(|r: &mut ShiftReport| r.sales.receipt_count = Some(3)),
             ),
             (
+                "(НЕ ОБКЛАДАЄТЬСЯ ПДВ)",
+                Box::new(|r: &mut ShiftReport| r.sales.not_subject_to_vat_kop -= 1),
+            ),
+            (
                 "(returns section)",
                 Box::new(|r: &mut ShiftReport| r.returns = None),
             ),
@@ -1357,6 +1393,32 @@ mod tests {
             mutate(&mut r);
             let got = family(&r);
             assert!(got.contains(want), "{want}: {got}");
+        }
+    }
+
+    /// The turnover not subject to VAT of a signed Z with VAT goods, VAT with an excise, and a
+    /// cash rounding: only the group without VAT, the rounding in neither direction.
+    #[test]
+    fn print_oracle_takes_the_vat_groups_and_the_rounding_out_of_the_untaxed_turnover() {
+        let z = "<Z NO=\"4\"><TXS DTI=\"48\" DTPR=\"5.00\" SMI=\"1208\" SMO=\"0\" TX=\"5\" \
+            TXI=\"193\" TXO=\"0\" TXPR=\"20.00\"></TXS><TXS DTPR=\"0.00\" SMI=\"300\" SMO=\"0\" \
+            TX=\"9\" TXI=\"0\" TXO=\"0\" TXPR=\"0.00\"></TXS><M NM=\"Cash\" SMI=\"1510\" \
+            SMIM=\"3\" SMIP=\"5\" SMO=\"0\" T=\"0\"></M><NC NI=\"2\" NO=\"0\"></NC></Z>";
+        let signed = signed_report(&elements(z)).expect("the Z reads");
+        let mut sales = section(
+            2,
+            1510,
+            vec![
+                row(TaxKind::Vat, "ГБ", TaxRate::Percent("20.00".into()), 1208, 193),
+                row(TaxKind::Vat, "Ж", TaxRate::WithoutVat, 300, 0),
+                row(levy(), "ГБ", TaxRate::Percent("5.00".into()), 1208, 48),
+            ],
+            241,
+        );
+        for (printed, right) in [(300, true), (302, false), (1508, false)] {
+            sales.not_subject_to_vat_kop = printed;
+            let verdict = check_section("teeth", 0, &sales, &signed, true, &letters());
+            assert_eq!(verdict.is_ok(), right, "{printed}: {verdict:?}");
         }
     }
 

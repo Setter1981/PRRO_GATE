@@ -41,9 +41,9 @@ async fn open_shift(main: &SqlitePool) -> ShiftId {
             tax_number: "12345678".into(),
             vat_payer_inn: None,
             fiscal_mode: FiscalMode::Test,
-            org_name: None,
+            org_name: Some("ТОВ «Вигадана»".into()),
             point_name: None,
-            org_address: None,
+            org_address: Some("м. Умовне, вул. Вигадана, 1".into()),
             tsp_enabled: false,
             offline_enabled: true,
             national_check_enabled: false,
@@ -547,6 +547,65 @@ async fn a_healthy_register_reports_its_counters_and_an_empty_attention_list() {
     // What was there before is still there.
     assert_eq!(body["node_mode"], "ONLINE");
     assert_eq!(body["shift_state"], "OPENED");
+}
+
+/// `HEADER_INCOMPLETE` stands in the status while the register's current header lacks the
+/// business's name, the address or both tax numbers — absent and blank alike — and is gone as
+/// soon as the header has them; the point's own name is not asked for. Last in the list.
+#[tokio::test]
+async fn an_incomplete_header_is_said_and_goes_with_the_header() {
+    let (_dir, pool, _shift) = pool().await;
+    offline_codes(&pool, FN, 5, 0).await;
+    let key = Some(chrono::Utc::now() + chrono::Duration::days(400));
+    let (name, address, tax, vat) = (
+        Some("ТОВ «Вигадана»"),
+        Some("м. Умовне, вул. Вигадана, 1"),
+        "12345678",
+        Some("123456789012"),
+    );
+    type Header<'a> = (Option<&'a str>, Option<&'a str>, &'a str, Option<&'a str>);
+    let cases: [(Header<'_>, bool, &str); 10] = [
+        ((name, address, tax, None), false, "the tax number only"),
+        ((None, address, tax, vat), true, "no name"),
+        ((Some("  "), address, tax, vat), true, "a blank name"),
+        ((name, address, tax, vat), false, "both numbers"),
+        ((name, None, tax, vat), true, "no address"),
+        ((name, Some(""), tax, vat), true, "an empty address"),
+        ((name, address, " ", vat), false, "the VAT number only"),
+        ((name, address, " ", None), true, "no tax number at all"),
+        ((name, address, "", Some(" ")), true, "both numbers blank"),
+        ((name, address, tax, None), false, "complete again"),
+    ];
+    for ((name, address, tax, vat), incomplete, what) in cases {
+        fn_repo::update_org_metadata(&pool, FN, name, None, address)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE fiscal_number_config SET tax_number = ?, vat_payer_inn = ? \
+             WHERE fiscal_number = ?",
+        )
+        .bind(tax)
+        .bind(vat)
+        .bind(FN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let want = if incomplete {
+            json!(["HEADER_INCOMPLETE"])
+        } else {
+            json!([])
+        };
+        assert_eq!(status(&pool, key).await["attention"], want, "{what}");
+    }
+
+    // Beside other reasons it is the last one.
+    fn_repo::update_org_metadata(&pool, FN, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&pool, None).await["attention"],
+        json!(["NO_SIGNING_KEY", "HEADER_INCOMPLETE"])
+    );
 }
 
 #[tokio::test]

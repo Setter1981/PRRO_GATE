@@ -7,9 +7,9 @@
 //! Latin `I`).
 
 // ── header (ФКЧ-1 rows 1–5; reports: постанова № 199 п. 18) ──────────────────
-/// ФКЧ-1 row 4: before the VAT number.
+/// ФКЧ-1 row 4: before the VAT number (a VAT payer's header).
 pub const VAT_NUMBER: &str = "ПН";
-/// ФКЧ-1 row 5: before the tax number.
+/// ФКЧ-1 row 5: before the tax number (the header of a business that is not a VAT payer).
 pub const TAX_NUMBER: &str = "ІД";
 
 /// A reprint mark under the header (spec 5.7, decision D4). Not a legal requisite.
@@ -112,8 +112,13 @@ pub const OFFLINE_END: &str = "ЗАВЕРШЕННЯ РЕЖИМУ ОФЛАЙН";
 // ── reports (постанова № 199 п. 15, 17, 18; wording of the incumbent) ───────
 pub const Z_TITLE: &str = "Z ЗВІТ #";
 pub const X_TITLE: &str = "X ЗВІТ";
-pub const RECEIPT_COUNT: &str = "ЧЕКІВ";
+/// The number of sale receipts, in the sales section.
+pub const SALE_RECEIPT_COUNT: &str = "ЧЕКІВ ПРОДАЖУ";
+/// The number of return receipts, inside `ПОВЕРНЕНІ`.
+pub const RETURN_RECEIPT_COUNT: &str = "ЧЕКІВ ПОВЕРНЕННЯ";
 pub const TURNOVER: &str = "ОБІГ";
+/// The turnover that is not subject to VAT — always printed, 0.00 too.
+pub const NOT_SUBJECT_TO_VAT: &str = "НЕ ОБКЛАДАЄТЬСЯ ПДВ";
 pub const TAX_TOTAL: &str = "ПОДАТОК";
 pub const GRAND_TOTAL: &str = "ЗАГ. СУМА";
 pub const ROUND_DOWN: &str = "ЗАОК. В МЕНШИЙ БІК";
