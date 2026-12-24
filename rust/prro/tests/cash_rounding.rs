@@ -6,20 +6,31 @@
 //! What a receipt WITHOUT the field is — its stored payload and hash, its signed XML, its answer,
 //! the shift's X and Z — is pinned by goldens taken from the code before the field existed
 //! (`golden_…`): the field must not change a byte of them.
+//!
+//! What a rounded receipt signs is compared with the cash lines the tax service's test server
+//! took (`tests/live_dps_protocol_experiments.rs`): `SMB` — the total before rounding, `SMP` /
+//! `SMM` — rounded up / down by, unsigned, `SM` — what was handed over, `RM` — the change.
 
 mod admin_ui_common;
 mod common;
 mod console_stand;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use chrono::Utc;
+use chrono_tz::Europe::Kiev;
 use console_stand::*;
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
+use prro::db::repositories::payment_methods::{self, NewPaymentMethod};
 use prro::runtime::ingress::server::{router, IngressState};
+use prro::services::offline_sync::return_online_probe;
+use prro::services::reconciliation::runtime::RuntimeView;
+use prro::transports::dps::dto::CheckSignBlob;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -127,6 +138,30 @@ fn card(kop: u64) -> Value {
     json!({"type": "CASHLESS_1", "amount_kopecks": kop})
 }
 
+/// Any form of the register by its number.
+fn form(index: u32, kop: u64) -> Value {
+    json!({"type": "FORM", "form_index": index, "amount_kopecks": kop})
+}
+
+/// `cmd` with `cash_rounding_kopecks: kop`.
+fn rounded(mut cmd: Value, kop: i64) -> Value {
+    cmd["payload"]["cash_rounding_kopecks"] = json!(kop);
+    cmd
+}
+
+/// A sale of `price` rounded by `rounding`, paid `paid` in cash.
+fn cash_sale(idem: &str, price: u64, rounding: i64, paid: u64) -> Value {
+    rounded(receipt("SELL", idem, price, json!([cash(paid)])), rounding)
+}
+
+/// A return of `price` rounded by `rounding`, `paid` given back in cash.
+fn cash_return(idem: &str, price: u64, rounding: i64, paid: u64) -> Value {
+    rounded(
+        receipt("RETURN", idem, price, json!([cash(paid)])),
+        rounding,
+    )
+}
+
 // ── what was stored and signed ──────────────────────────────────────────────
 
 /// The document's signed XML (`document_files`, `PAYLOAD_XML`), as text.
@@ -207,7 +242,6 @@ fn answer_without_run_values(text: &str) -> String {
 }
 
 /// The attributes of every `<tag …>` element of `xml`, in document order.
-#[allow(dead_code)]
 fn elements(xml: &str, tag: &str) -> Vec<BTreeMap<String, String>> {
     let open = format!("<{tag} ");
     let mut out = Vec::new();
@@ -231,12 +265,1139 @@ fn elements(xml: &str, tag: &str) -> Vec<BTreeMap<String, String>> {
     out
 }
 
+/// An expected element: its attributes as `(name, value)` pairs.
+fn el(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The drawer: the open shift's cash on hand.
+async fn drawer(s: &Stand) -> i64 {
+    prro::services::cash_ledger::cash_on_hand_for_fn(s.db(), FN)
+        .await
+        .expect("cash on hand")
+}
+
+/// `GET <uri>` of the register's listener, which must answer 200.
+async fn get_ok(r: &Router, uri: &str) -> Value {
+    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let (status, text) = call(r, req).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+    serde_json::from_str(&text).expect("a JSON answer")
+}
+
+/// The print block's lines, each with its runs of spaces collapsed to one.
+fn print_lines(answer: &Value) -> Vec<String> {
+    answer["print"]["lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a print block: {answer}"))
+        .iter()
+        .map(|l| {
+            let words: Vec<&str> = l.as_str().unwrap().split_whitespace().collect();
+            words.join(" ")
+        })
+        .collect()
+}
+
+/// The printed lines that begin with one of `labels`, in order.
+fn printed(answer: &Value, labels: &[&str]) -> Vec<String> {
+    print_lines(answer)
+        .into_iter()
+        .filter(|l| labels.iter().any(|p| l.starts_with(p)))
+        .collect()
+}
+
+/// A receipt's money lines.
+const RECEIPT_TOTALS: &[&str] = &["СУМА ", "ЗАОКРУГЛЕННЯ", "ДО СПЛАТИ", "РЕШТА"];
+/// A report's rounding lines: the sales' (down, up), then the returns'.
+const REPORT_ROUNDING: &[&str] = &["ЗАОК."];
+
+/// One issued receipt as the ledger, the drawer and the paper see it.
+struct Issued {
+    answer: Value,
+    /// The document's stored payment legs.
+    stored: Value,
+    xml: String,
+    /// What the receipt moved the drawer by.
+    drawer_delta: i64,
+    printed: Vec<String>,
+}
+
+impl Issued {
+    fn document_id(&self) -> &str {
+        self.answer["document_id"].as_str().unwrap()
+    }
+}
+
+async fn issue(s: &Stand, r: &Router, cmd: &Value) -> Issued {
+    let before = drawer(s).await;
+    let answer = post_ok(r, "?print=1&width=40", cmd).await;
+    let document_id = answer["document_id"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(&document_payload(s, document_id).await.0).unwrap();
+    Issued {
+        stored: payload["payments"].clone(),
+        xml: stored_xml(s, document_id).await,
+        drawer_delta: drawer(s).await - before,
+        printed: printed(&answer, RECEIPT_TOTALS),
+        answer,
+    }
+}
+
+async fn assert_clean(s: &Stand) {
+    let violations = prro::db::invariant_scan::scan(s.db())
+        .await
+        .expect("the scan runs");
+    assert!(violations.is_empty(), "invariant_scan: {violations:#?}");
+}
+
+async fn count_all(s: &Stand, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+        .fetch_one(s.db())
+        .await
+        .unwrap()
+}
+
+/// `cmd` is refused with `code` (HTTP 422) before the inbox: no inbox row, no document. The
+/// refusal's text.
+async fn refused(s: &Stand, r: &Router, cmd: &Value, code: &str) -> String {
+    let before = (
+        count_all(s, "ingress_inbox").await,
+        count_all(s, "fiscal_documents").await,
+    );
+    let (status, text) = post_text(r, "", cmd).await;
+    let v: Value = serde_json::from_str(&text).expect("a JSON answer");
+    assert_eq!(
+        (status, v["error_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+        "{cmd} -> {v}"
+    );
+    let after = (
+        count_all(s, "ingress_inbox").await,
+        count_all(s, "fiscal_documents").await,
+    );
+    assert_eq!(after, before, "nothing recorded");
+    v["error_message"].as_str().unwrap().to_string()
+}
+
+/// The shift's Z as signed and stored.
+struct ZSeen {
+    answer: Value,
+    /// The Z's stored payload, as text.
+    payload: String,
+    /// The Z's `<M>` rows.
+    rows: Vec<BTreeMap<String, String>>,
+    /// The Z's one `<TXS>` row.
+    turnover: BTreeMap<String, String>,
+    /// The closed shift's cash.
+    closing_cash: i64,
+}
+
+/// Close the shift with a Z (its key: `idem`); then the ledger must scan clean.
+async fn close_shift(s: &Stand, r: &Router, idem: &str) -> ZSeen {
+    let cmd = command("Z_REPORT", idem, totals_only(0, 0));
+    let answer = post_ok(r, "?print=1&width=40", &cmd).await;
+    let id = answer["document_id"].as_str().unwrap().to_string();
+    let xml = stored_xml(s, &id).await;
+    let closing_cash = sqlx::query_scalar(
+        "SELECT cash_balance_kop FROM shifts WHERE shift_id = \
+         (SELECT shift_id FROM fiscal_documents WHERE lower(hex(document_id)) = ?) \
+         AND state = 'CLOSED'",
+    )
+    .bind(&id)
+    .fetch_one(s.db())
+    .await
+    .expect("the closed shift");
+    assert_clean(s).await;
+    let turnover = elements(&xml, "TXS");
+    assert_eq!(turnover.len(), 1, "{xml}");
+    ZSeen {
+        payload: document_payload(s, &id).await.0,
+        rows: elements(&xml, "M"),
+        turnover: turnover.into_iter().next().unwrap(),
+        closing_cash,
+        answer,
+    }
+}
+
+/// A second cash-class form, «Готівка 2» (form 5).
+async fn add_second_cash_form(s: &Stand) {
+    payment_methods::insert(
+        s.app.db_secure(),
+        &NewPaymentMethod {
+            fn_id: FN.into(),
+            pay_index: 5,
+            name: "Готівка 2".into(),
+            iscash: true,
+        },
+    )
+    .await
+    .expect("a second cash form");
+}
+
+/// Today, in Kyiv.
+fn today() -> String {
+    Utc::now()
+        .with_timezone(&Kiev)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 /// A fresh register with its shift open.
 async fn opened() -> (Stand, Router) {
     let s = stand_with(false).await;
     let r = ingress(&s);
     post_ok(&r, "", &command("SHIFT_OPEN", "open", totals_only(0, 0))).await;
     (s, r)
+}
+
+// ═══ a rounded receipt ═══════════════════════════════════════════════════════
+
+/// A sale: up and down, paid exactly and with change (which is counted from the rounded total).
+/// The cash line signed is the shape the tax service's test server took; `<E SM>`, the tax and
+/// the answer's total stay the goods' total; the drawer gains the rounded one; the paper shows
+/// the total before rounding, the rounding and the sum to pay.
+#[tokio::test]
+async fn a_rounded_sale_signs_what_the_tax_service_takes() {
+    let (s, r) = opened().await;
+
+    // Up by 0.03, paid exactly — `SM="5060" SMB="5057" SMP="3"`.
+    let up = issue(&s, &r, &cash_sale("up", 5057, 3, 5060)).await;
+    assert!(
+        up.xml
+            .contains(r#"<M N="2" NM="Готівка" SM="5060" SMB="5057" SMP="3" T="0"></M>"#),
+        "{}",
+        up.xml
+    );
+    assert_eq!(
+        up.stored,
+        json!([{"name": "Готівка", "smb": 5057, "smp": 3, "sum_kop": 5060, "type_code": "0"}])
+    );
+    assert_eq!(elements(&up.xml, "E")[0]["SM"], "5057");
+    assert_eq!(elements(&up.xml, "TX")[0]["TXSM"], "843", "50.57 / 6");
+    assert_eq!(up.answer["sale_total_kopecks"], 5057);
+    assert_eq!(up.answer["cash_rounding_kopecks"], 3);
+    assert_eq!(up.answer["to_pay_kopecks"], 5060);
+    assert!(up.answer.get("change_kopecks").is_none(), "{}", up.answer);
+    assert_eq!(up.drawer_delta, 5060);
+    assert_eq!(
+        up.printed,
+        [
+            "СУМА 50.57 грн",
+            "ЗАОКРУГЛЕННЯ 0.03",
+            "ДО СПЛАТИ 50.60 грн"
+        ]
+    );
+
+    // Down by 0.01, paid exactly — below the goods' total, and no underpayment.
+    let down = issue(&s, &r, &cash_sale("down", 5051, -1, 5050)).await;
+    assert!(
+        down.xml
+            .contains(r#"<M N="2" NM="Готівка" SM="5050" SMB="5051" SMM="1" T="0"></M>"#),
+        "{}",
+        down.xml
+    );
+    assert_eq!(
+        down.stored,
+        json!([{"name": "Готівка", "smb": 5051, "smm": 1, "sum_kop": 5050, "type_code": "0"}])
+    );
+    assert_eq!(elements(&down.xml, "E")[0]["SM"], "5051");
+    assert_eq!(down.answer["sale_total_kopecks"], 5051);
+    assert_eq!(down.answer["cash_rounding_kopecks"], -1);
+    assert_eq!(down.answer["to_pay_kopecks"], 5050);
+    assert!(down.answer.get("change_kopecks").is_none());
+    assert_eq!(down.drawer_delta, 5050);
+    assert_eq!(
+        down.printed,
+        [
+            "СУМА 50.51 грн",
+            "ЗАОКРУГЛЕННЯ -0.01",
+            "ДО СПЛАТИ 50.50 грн"
+        ]
+    );
+
+    // Up by 0.13 with change — `RM` is 240.00 less the rounded 238.50, not less 238.37.
+    let up_change = issue(&s, &r, &cash_sale("up-change", 23837, 13, 24000)).await;
+    assert!(
+        up_change.xml.contains(
+            r#"<M N="2" NM="Готівка" RM="150" SM="24000" SMB="23837" SMP="13" T="0"></M>"#
+        ),
+        "{}",
+        up_change.xml
+    );
+    assert_eq!(elements(&up_change.xml, "E")[0]["SM"], "23837");
+    assert_eq!(elements(&up_change.xml, "TX")[0]["TXSM"], "3973");
+    assert_eq!(up_change.answer["sale_total_kopecks"], 23837);
+    assert_eq!(up_change.answer["change_kopecks"], 150);
+    assert_eq!(up_change.answer["to_pay_kopecks"], 23850);
+    assert_eq!(up_change.drawer_delta, 23850);
+    assert_eq!(
+        up_change.printed,
+        [
+            "СУМА 238.37 грн",
+            "ЗАОКРУГЛЕННЯ 0.13",
+            "ДО СПЛАТИ 238.50 грн",
+            "РЕШТА 1.50 грн"
+        ]
+    );
+
+    // Down by 0.05 with change.
+    let down_change = issue(&s, &r, &cash_sale("down-change", 56555, -5, 60000)).await;
+    assert_eq!(
+        elements(&down_change.xml, "M"),
+        [el(&[
+            ("N", "2"),
+            ("NM", "Готівка"),
+            ("RM", "3450"),
+            ("SM", "60000"),
+            ("SMB", "56555"),
+            ("SMM", "5"),
+            ("T", "0"),
+        ])]
+    );
+    assert_eq!(down_change.answer["change_kopecks"], 3450);
+    assert_eq!(down_change.drawer_delta, 56550);
+    assert_clean(&s).await;
+}
+
+/// A return: the customer is given back the rounded sum, up or down, and exactly that.
+#[tokio::test]
+async fn a_rounded_return_pays_back_the_rounded_sum() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(10000)).await;
+
+    let down = issue(&s, &r, &cash_return("down", 1013, -13, 1000)).await;
+    assert!(
+        down.xml
+            .contains(r#"<M N="2" NM="Готівка" SM="1000" SMB="1013" SMM="13" T="0"></M>"#),
+        "{}",
+        down.xml
+    );
+    assert!(down.xml.contains(r#"<C T="1">"#), "{}", down.xml);
+    assert_eq!(elements(&down.xml, "E")[0]["SM"], "1013");
+    assert_eq!(down.answer["return_total_kopecks"], 1013);
+    assert_eq!(down.answer["cash_rounding_kopecks"], -13);
+    assert_eq!(down.answer["to_pay_kopecks"], 1000);
+    assert_eq!(down.drawer_delta, -1000);
+    // The return's form (ФКЧ-2) has no «ДО СПЛАТИ» row.
+    assert_eq!(down.printed, ["СУМА 10.13 грн", "ЗАОКРУГЛЕННЯ -0.13"]);
+
+    let up = issue(&s, &r, &cash_return("up", 2046, 4, 2050)).await;
+    assert!(
+        up.xml
+            .contains(r#"<M N="2" NM="Готівка" SM="2050" SMB="2046" SMP="4" T="0"></M>"#),
+        "{}",
+        up.xml
+    );
+    assert_eq!(up.drawer_delta, -2050);
+
+    // The goods' own total, or anything but the rounded one, is not what is owed back.
+    for (idem, paid) in [("goods", 1013), ("less", 990), ("more", 1010)] {
+        refused(
+            &s,
+            &r,
+            &cash_return(idem, 1013, -13, paid),
+            "RETURN_PAYMENTS_MISMATCH",
+        )
+        .await;
+    }
+    assert_clean(&s).await;
+}
+
+/// The change, the underpayment and the change that cannot be given are judged against the
+/// rounded total; the refusals say what is owed.
+#[tokio::test]
+async fn an_underpayment_is_judged_against_the_rounded_total() {
+    let (s, r) = opened().await;
+    // Up to 100.00: the goods' own 99.97 is short, 99.99 is short, 100.00 is not.
+    for (idem, paid) in [("short-3", 9997), ("short-1", 9999)] {
+        let text = refused(
+            &s,
+            &r,
+            &cash_sale(idem, 9997, 3, paid),
+            "UNDERPAYMENT_REFUSED",
+        )
+        .await;
+        assert!(text.contains("10000"), "what is owed: {text}");
+    }
+    let exact = issue(&s, &r, &cash_sale("exact", 9997, 3, 10000)).await;
+    assert!(exact.answer.get("change_kopecks").is_none());
+    // Down to 99.90: 99.90 is enough, 99.89 is not.
+    refused(
+        &s,
+        &r,
+        &cash_sale("short-down", 9993, -3, 9989),
+        "UNDERPAYMENT_REFUSED",
+    )
+    .await;
+    let exact = issue(&s, &r, &cash_sale("exact-down", 9993, -3, 9990)).await;
+    assert!(exact.answer.get("change_kopecks").is_none());
+}
+
+/// The rounding stands on the leg the change comes from: the largest cash leg, the earliest on a
+/// tie — change or not. Several cash forms are all cash.
+#[tokio::test]
+async fn the_rounding_stands_on_the_largest_cash_leg() {
+    let (s, r) = opened().await;
+    add_second_cash_form(&s).await;
+    let larger = issue(
+        &s,
+        &r,
+        &rounded(
+            receipt("SELL", "larger", 10007, json!([cash(4000), form(5, 6010)])),
+            3,
+        ),
+    )
+    .await;
+    assert_eq!(
+        larger.stored,
+        json!([
+            {"name": "Готівка", "sum_kop": 4000, "type_code": "0"},
+            {"name": "Готівка 2", "smb": 10007, "smp": 3, "sum_kop": 6010, "type_code": "0"},
+        ])
+    );
+    let tie = issue(
+        &s,
+        &r,
+        &rounded(
+            receipt("SELL", "tie", 10007, json!([cash(6000), form(5, 6000)])),
+            -7,
+        ),
+    )
+    .await;
+    assert_eq!(
+        tie.stored,
+        json!([
+            {"name": "Готівка", "rm": 2000, "smb": 10007, "smm": 7, "sum_kop": 6000,
+             "type_code": "0"},
+            {"name": "Готівка 2", "sum_kop": 6000, "type_code": "0"},
+        ])
+    );
+    let z = close_shift(&s, &r, "z").await;
+    assert_eq!(
+        z.rows,
+        [
+            el(&[
+                ("NM", "Готівка"),
+                ("SMI", "8000"),
+                ("SMIM", "7"),
+                ("SMO", "0"),
+                ("T", "0")
+            ]),
+            el(&[
+                ("NM", "Готівка 2"),
+                ("SMI", "12010"),
+                ("SMIP", "3"),
+                ("SMO", "0"),
+                ("T", "0")
+            ]),
+        ]
+    );
+}
+
+// ═══ what is refused ═════════════════════════════════════════════════════════
+
+/// Fifty kopecks either way is the most a receipt is rounded by.
+#[tokio::test]
+async fn fifty_kopecks_is_the_most() {
+    let (s, r) = opened().await;
+    issue(&s, &r, &cash_sale("up-50", 9950, 50, 10000)).await;
+    issue(&s, &r, &cash_sale("down-50", 10050, -50, 10000)).await;
+    for (idem, price, rounding) in [("up-51", 9949, 51), ("down-51", 10051, -51)] {
+        let text = refused(
+            &s,
+            &r,
+            &cash_sale(idem, price, rounding, 10000),
+            "CASH_ROUNDING_TOO_LARGE",
+        )
+        .await;
+        assert_eq!(
+            text,
+            format!("заокруглення {rounding} коп.: найбільше — 50 коп.")
+        );
+    }
+    for (idem, rounding) in [("min", i64::MIN), ("max", i64::MAX)] {
+        refused(
+            &s,
+            &r,
+            &cash_sale(idem, 10000, rounding, 10000),
+            "CASH_ROUNDING_TOO_LARGE",
+        )
+        .await;
+    }
+}
+
+/// Only cash is rounded: a receipt paid by card alone, by nothing at all, or by cash and card
+/// together is refused, a return as a sale.
+#[tokio::test]
+async fn a_rounding_without_cash_or_beside_a_card_is_refused() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(50000)).await;
+    let text = refused(
+        &s,
+        &r,
+        &rounded(receipt("SELL", "card", 9997, json!([card(10000)])), 3),
+        "CASH_ROUNDING_WITHOUT_CASH",
+    )
+    .await;
+    assert_eq!(text, "заокруглення 3 коп. без готівкової оплати");
+    refused(
+        &s,
+        &r,
+        &rounded(receipt("SELL", "nothing", 9997, json!([])), 3),
+        "CASH_ROUNDING_WITHOUT_CASH",
+    )
+    .await;
+    let text = refused(
+        &s,
+        &r,
+        &rounded(
+            receipt("SELL", "mixed", 23837, json!([cash(20013), card(3837)])),
+            13,
+        ),
+        "CASH_ROUNDING_WITH_NON_CASH",
+    )
+    .await;
+    assert_eq!(
+        text,
+        "заокруглення 13 коп. разом із безготівковою оплатою 3837 коп. не приймається"
+    );
+    refused(
+        &s,
+        &r,
+        &rounded(
+            receipt("RETURN", "mixed-ret", 23837, json!([card(3837), cash(20013)])),
+            13,
+        ),
+        "CASH_ROUNDING_WITH_NON_CASH",
+    )
+    .await;
+}
+
+/// Something must be left to pay, and in coins that exist: a rounded total of zero or below, and
+/// one that is no multiple of 10 kopecks, are refused.
+#[tokio::test]
+async fn the_rounded_total_is_positive_and_a_multiple_of_ten_kopecks() {
+    let (s, r) = opened().await;
+    let text = refused(
+        &s,
+        &r,
+        &cash_sale("zero", 20, -20, 10),
+        "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+    )
+    .await;
+    assert_eq!(
+        text,
+        "товари 20 коп., заокруглення -20 коп.: до сплати 0 коп. — має бути більше нуля"
+    );
+    refused(
+        &s,
+        &r,
+        &cash_sale("below", 20, -30, 10),
+        "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+    )
+    .await;
+    issue(&s, &r, &cash_sale("ten", 20, -10, 10)).await;
+
+    for (idem, rounding, owed) in [("9", 2, 9999), ("1", 4, 10001), ("5", -2, 9995)] {
+        let text = refused(
+            &s,
+            &r,
+            &cash_sale(idem, 9997, rounding, 20000),
+            "CASH_ROUNDING_NOT_TEN_KOPECKS",
+        )
+        .await;
+        assert_eq!(
+            text,
+            format!(
+                "товари 9997 коп., заокруглення {rounding} коп.: до сплати {owed} коп. — не \
+                 кратно 10 коп."
+            )
+        );
+    }
+}
+
+/// The refusals answer in one order: the declared total, then the rounding's own in theirs, then
+/// the cash cap and the underpayment.
+#[tokio::test]
+async fn the_refusals_of_a_rounding_answer_in_their_order() {
+    let (s, r) = opened().await;
+    let mut declared = cash_sale("declared", 9997, 51, 10000);
+    declared["payload"]["totals"]["sale_kopecks"] = json!(10000);
+    refused(&s, &r, &declared, "DECLARED_TOTAL_MISMATCH").await;
+    for (idem, price, rounding, payments, code) in [
+        // Too large before everything else a rounding is judged by.
+        ("1", 20, -51, json!([card(10)]), "CASH_ROUNDING_TOO_LARGE"),
+        // No cash before the total.
+        ("2", 20, -21, json!([card(10)]), "CASH_ROUNDING_WITHOUT_CASH"),
+        // A card beside the cash before the total.
+        (
+            "3",
+            20,
+            -21,
+            json!([card(10), cash(10)]),
+            "CASH_ROUNDING_WITH_NON_CASH",
+        ),
+        // Below zero before no multiple of ten.
+        (
+            "4",
+            20,
+            -21,
+            json!([cash(10)]),
+            "CASH_ROUNDING_TOTAL_NOT_POSITIVE",
+        ),
+        // No multiple of ten before the cash cap and the underpayment.
+        (
+            "5",
+            6_000_001,
+            1,
+            json!([cash(5_000_000)]),
+            "CASH_ROUNDING_NOT_TEN_KOPECKS",
+        ),
+        (
+            "6",
+            6_000_001,
+            -1,
+            json!([cash(5_000_000)]),
+            "CASH_CAP_EXCEEDED",
+        ),
+    ] {
+        refused(
+            &s,
+            &r,
+            &rounded(receipt("SELL", idem, price, payments), rounding),
+            code,
+        )
+        .await;
+    }
+}
+
+/// A command that is no receipt carries no rounding: one that is not zero is refused, not
+/// dropped.
+#[tokio::test]
+async fn a_rounding_on_a_command_that_is_no_receipt_is_refused() {
+    let (s, r) = opened().await;
+    refused(
+        &s,
+        &r,
+        &rounded(service_in(50000), 3),
+        "CASH_ROUNDING_NOT_SUPPORTED",
+    )
+    .await;
+    post_ok(&r, "", &rounded(service_in(50000), 0)).await;
+}
+
+/// The limit on a cash settlement and the drawer's floor count the rounded sum.
+#[tokio::test]
+async fn the_cash_cap_and_the_drawer_floor_count_the_rounded_sum() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(1000)).await;
+    // Goods of 10.06 rounded up to 10.10 are more than the 10.00 in the drawer; goods of 10.13
+    // rounded down to 10.00 are not.
+    refused(
+        &s,
+        &r,
+        &cash_return("floor-up", 1006, 4, 1010),
+        "CASH_INSUFFICIENT",
+    )
+    .await;
+    issue(&s, &r, &cash_return("floor-down", 1013, -13, 1000)).await;
+    assert_eq!(drawer(&s).await, 0);
+
+    // 49 999.95 is below the cap of 49 999.99, rounded up to 50 000.00 it is not; 50 000.10 is
+    // above it, rounded down to 49 999.90 it is not.
+    refused(
+        &s,
+        &r,
+        &cash_sale("cap-up", 4_999_995, 5, 5_000_000),
+        "CASH_CAP_EXCEEDED",
+    )
+    .await;
+    let down = issue(&s, &r, &cash_sale("cap-down", 5_000_010, -20, 5_000_000)).await;
+    assert_eq!(down.answer["change_kopecks"], 10);
+    assert_eq!(down.drawer_delta, 4_999_990);
+}
+
+// ═══ the same request ════════════════════════════════════════════════════════
+
+/// The same request answers the same, on paper too, and issues nothing; the same key with
+/// another rounding — or without one — is a conflict and issues nothing.
+#[tokio::test]
+async fn a_replay_answers_the_same_and_another_rounding_is_a_conflict() {
+    let (s, r) = opened().await;
+    let cmd = cash_sale("sale", 9990, 10, 10050);
+    let first = post_ok(&r, "?print=1&width=40", &cmd).await;
+    assert_eq!(first["change_kopecks"], 50);
+    let documents = count_all(&s, "fiscal_documents").await;
+
+    assert_eq!(post_ok(&r, "?print=1&width=40", &cmd).await, first);
+    for (what, other) in [
+        ("down", cash_sale("sale", 9990, -10, 10050)),
+        ("zero", cash_sale("sale", 9990, 0, 10050)),
+        ("absent", receipt("SELL", "sale", 9990, json!([cash(10050)]))),
+    ] {
+        let (status, text) = post_text(&r, "", &other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{what}: {text}");
+        assert!(text.contains("IDEMPOTENCY_CONFLICT"), "{what}: {text}");
+    }
+    assert_eq!(count_all(&s, "fiscal_documents").await, documents);
+    assert_eq!(post_ok(&r, "?print=1&width=40", &cmd).await, first);
+}
+
+/// A rounding of 0 is no rounding: the request is the one without the field — the same payload
+/// and hash, so either replays the other.
+#[tokio::test]
+async fn a_rounding_of_zero_is_no_rounding() {
+    let (s, r) = opened().await;
+    let zero = post_ok(&r, "", &cash_sale("sale", 9997, 0, 10000)).await;
+    assert_eq!(zero["change_kopecks"], 3);
+    for field in ["cash_rounding_kopecks", "to_pay_kopecks"] {
+        assert!(zero.get(field).is_none(), "{zero}");
+    }
+    let absent = post_ok(&r, "", &receipt("SELL", "sale", 9997, json!([cash(10000)]))).await;
+    assert_eq!(absent, zero, "one request");
+    let (payload, _) = inbox_payload(&s, "sale").await;
+    assert!(!payload.contains("smb"), "{payload}");
+}
+
+/// Whether a form is cash is a setting. A receipt issued while it was is not told, when it is
+/// asked about again after the setting changed, that it was refused: what the inbox recorded
+/// under the key decides (here a conflict — the payload names the form's class).
+#[tokio::test]
+async fn a_recorded_receipt_is_not_refused_after_its_form_stopped_being_cash() {
+    let (s, r) = opened().await;
+    let cmd = cash_sale("sale", 5057, 3, 5060);
+    post_ok(&r, "", &cmd).await;
+    payment_methods::update(s.app.db_secure(), FN, 1, "Готівка", false)
+        .await
+        .unwrap();
+    let (status, text) = post_text(&r, "", &cmd).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    refused(
+        &s,
+        &r,
+        &cash_sale("new", 5057, 3, 5060),
+        "CASH_ROUNDING_WITHOUT_CASH",
+    )
+    .await;
+}
+
+// ═══ the shift ═══════════════════════════════════════════════════════════════
+
+/// One receipt of the shift below, in kopecks.
+struct Line {
+    is_return: bool,
+    goods: i64,
+    rounding: i64,
+    /// Handed over in cash (0 — paid by card).
+    cash: i64,
+}
+
+/// A shift with sales and returns rounded both ways, with change and without, beside receipts
+/// that are not rounded: the drawer, the X, the Z — its cash row and the four rounding totals —
+/// and their print, to the kopeck, against this test's own arithmetic.
+#[tokio::test]
+async fn a_shift_adds_up_to_the_kopeck() {
+    const IN_THE_DRAWER: i64 = 100_00;
+    let line = |is_return, goods, rounding, cash| Line {
+        is_return,
+        goods,
+        rounding,
+        cash,
+    };
+    let lines = [
+        line(false, 238_37, 13, 240_00),
+        line(false, 50_51, -1, 50_50),
+        line(false, 50_57, -7, 100_00),
+        line(false, 99_90, 10, 100_00),
+        line(false, 99_97, 0, 100_00),
+        line(false, 49_97, 0, 0),
+        line(true, 10_13, -13, 10_00),
+        line(true, 20_46, 4, 20_50),
+        line(true, 5_00, 0, 5_00),
+    ];
+    let sum = |of: &dyn Fn(&Line) -> i64| lines.iter().map(of).sum::<i64>();
+    let sale = |l: &Line| i64::from(!l.is_return);
+    let paid_in_cash = |l: &Line| i64::from(l.cash != 0);
+    // What each side comes to, by hand: a cash receipt counts at what was owed after rounding.
+    let cash_in = sum(&|l| sale(l) * paid_in_cash(l) * (l.goods + l.rounding));
+    let cash_out = sum(&|l| (1 - sale(l)) * (l.goods + l.rounding));
+    let card_in = sum(&|l| (1 - paid_in_cash(l)) * l.goods);
+    let sales_down = sum(&|l| sale(l) * (-l.rounding).max(0));
+    let sales_up = sum(&|l| sale(l) * l.rounding.max(0));
+    let returns_down = sum(&|l| (1 - sale(l)) * (-l.rounding).max(0));
+    let returns_up = sum(&|l| (1 - sale(l)) * l.rounding.max(0));
+    let goods_in = sum(&|l| sale(l) * l.goods);
+    let goods_out = sum(&|l| (1 - sale(l)) * l.goods);
+    // The arithmetic above is not vacuous.
+    assert_eq!((cash_in, cash_out, card_in), (539_47, 35_50, 49_97));
+    assert_eq!(
+        (sales_down, sales_up, returns_down, returns_up),
+        (8, 23, 13, 4)
+    );
+    assert_eq!((goods_in, goods_out), (589_29, 35_59));
+    assert_eq!(cash_in + card_in, goods_in - sales_down + sales_up);
+
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(IN_THE_DRAWER as u64)).await;
+    for (i, l) in lines.iter().enumerate() {
+        let kop = |k: i64| u64::try_from(k).unwrap();
+        let payments = if l.cash == 0 {
+            json!([card(kop(l.goods))])
+        } else {
+            json!([cash(kop(l.cash))])
+        };
+        let kind = if l.is_return { "RETURN" } else { "SELL" };
+        let idem = format!("line-{i}");
+        let cmd = rounded(receipt(kind, &idem, kop(l.goods), payments), l.rounding);
+        post_ok(&r, "", &cmd).await;
+    }
+
+    let in_the_drawer = IN_THE_DRAWER + cash_in - cash_out;
+    assert_eq!(drawer(&s).await, in_the_drawer);
+
+    let x = post_ok(
+        &r,
+        "?print=1&width=40",
+        &command("X_REPORT", "x", totals_only(0, 0)),
+    )
+    .await;
+    assert_eq!(x["cash_on_hand_kop"], in_the_drawer);
+    assert_eq!(
+        x["turnover"]["payments"],
+        json!([
+            {"name": "Готівка", "sum_in_kop": cash_in, "sum_out_kop": cash_out,
+             "type_code": "0", "smim": sales_down, "smip": sales_up, "smom": returns_down,
+             "smop": returns_up},
+            {"name": "Картка", "sum_in_kop": card_in, "sum_out_kop": 0, "type_code": "1"},
+        ])
+    );
+    let on_paper = [
+        "ЗАОК. В МЕНШИЙ БІК 0.08",
+        "ЗАОК. В БІЛЬШИЙ БІК 0.23",
+        "ЗАОК. В МЕНШИЙ БІК 0.13",
+        "ЗАОК. В БІЛЬШИЙ БІК 0.04",
+    ];
+    assert_eq!(printed(&x, REPORT_ROUNDING), on_paper);
+
+    let z = close_shift(&s, &r, "z").await;
+    let n = |k: i64| k.to_string();
+    assert_eq!(
+        z.rows,
+        [
+            el(&[
+                ("NM", "Готівка"),
+                ("SMI", &n(cash_in)),
+                ("SMIM", &n(sales_down)),
+                ("SMIP", &n(sales_up)),
+                ("SMO", &n(cash_out)),
+                ("SMOM", &n(returns_down)),
+                ("SMOP", &n(returns_up)),
+                ("T", "0"),
+            ]),
+            el(&[
+                ("NM", "Картка"),
+                ("SMI", &n(card_in)),
+                ("SMO", "0"),
+                ("T", "1"),
+            ]),
+        ]
+    );
+    // The turnover the tax is taken from is the goods', before rounding.
+    assert_eq!(z.turnover["SMI"], n(goods_in));
+    assert_eq!(z.turnover["SMO"], n(goods_out));
+    assert_eq!(z.closing_cash, in_the_drawer);
+    assert_eq!(printed(&z.answer, REPORT_ROUNDING), on_paper);
+    assert_eq!(z.payload, x["turnover"].to_string(), "one aggregation");
+}
+
+/// The period report over a Z stored without rounding totals — as every Z before they existed —
+/// and one with them: the first counts as zero; the reprint of each Z shows its own.
+#[tokio::test]
+async fn the_period_report_adds_a_z_without_rounding_totals_and_one_with_them() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &receipt("SELL", "a", 10003, json!([cash(10003)]))).await;
+    let old = close_shift(&s, &r, "z-1").await;
+    for field in ["smim", "smip", "smom", "smop"] {
+        assert!(!old.payload.contains(field), "{}", old.payload);
+    }
+    post_ok(&r, "", &command("SHIFT_OPEN", "open-2", totals_only(0, 0))).await;
+    post_ok(&r, "", &cash_sale("b", 23837, 13, 23850)).await;
+    post_ok(&r, "", &cash_return("c", 1011, -11, 1000)).await;
+    let new = close_shift(&s, &r, "z-2").await;
+
+    let day = today().parse().unwrap();
+    let report = prro::services::period_report::period_report(s.db(), FN, day, day)
+        .await
+        .expect("the period report");
+    assert_eq!(report.z_count, 2);
+    assert_eq!(
+        serde_json::to_value(&report.payments).unwrap(),
+        json!([{"type_code": "0", "name": "Готівка", "sum_in_kop": 10003 + 23850,
+                "sum_out_kop": 1000, "smip": 13, "smom": 11}])
+    );
+    let period = get_ok(
+        &r,
+        &format!(
+            "/v1/print/{FN}?period_from={0}&period_to={0}&width=40",
+            today()
+        ),
+    )
+    .await;
+    let both = ["ЗАОК. В БІЛЬШИЙ БІК 0.13", "ЗАОК. В МЕНШИЙ БІК 0.11"];
+    assert_eq!(printed(&period, REPORT_ROUNDING), both);
+
+    for (z, rounding) in [(&old, &[][..]), (&new, &both[..])] {
+        let id = z.answer["document_id"].as_str().unwrap();
+        let again = get_ok(&r, &format!("/v1/print/{FN}?doc={id}&width=40")).await;
+        assert_eq!(again["print"], z.answer["print"]);
+        assert_eq!(printed(&again, REPORT_ROUNDING), rounding);
+    }
+}
+
+/// A reprint of a rounded receipt is the receipt, whatever was issued or set up since.
+#[tokio::test]
+async fn a_reprint_shows_the_rounding_the_receipt_was_signed_with() {
+    let (s, r) = opened().await;
+    let got = issue(&s, &r, &cash_sale("sale", 23837, 13, 24000)).await;
+    let id = got.document_id();
+    for query in [format!("doc={id}"), "last=1".to_string()] {
+        let again = get_ok(&r, &format!("/v1/print/{FN}?{query}&width=40")).await;
+        assert_eq!(again["print"], got.answer["print"], "{query}");
+    }
+}
+
+/// The admin pages: the receipt, its shift and the period show the rounding — and none for what
+/// was not rounded.
+#[tokio::test]
+async fn the_ledger_pages_show_the_rounding() {
+    let (s, r) = opened().await;
+    let plain = issue(&s, &r, &receipt("SELL", "plain", 5000, json!([cash(5000)]))).await;
+    let (cookie, _) = sign_in(&s.router).await;
+    let shift_page = |s: &Stand| {
+        let db = s.db().clone();
+        async move {
+            let shift: String =
+                sqlx::query_scalar("SELECT lower(hex(shift_id)) FROM shifts WHERE state = 'OPENED'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            format!("/kasa/{FN}/zmina/{shift}")
+        }
+    };
+    let page = |path: String| {
+        let (router, cookie) = (s.router.clone(), cookie.clone());
+        async move {
+            let resp = admin_ui_common::send(
+                &router,
+                admin_ui_common::get(&path, Some(cookie.as_str())),
+            )
+            .await;
+            assert_eq!(resp.status, StatusCode::OK, "{path}");
+            admin_ui_common::visible_text(&resp.body)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    let shift = shift_page(&s).await;
+    for path in [
+        format!("/kasa/{FN}/chek/{}", plain.document_id()),
+        shift.clone(),
+    ] {
+        let text = page(path).await;
+        assert!(!text.contains("аокруглення"), "{text}");
+        assert!(!text.contains("До сплати"), "{text}");
+    }
+
+    let got = issue(&s, &r, &cash_sale("sale", 5051, -1, 5050)).await;
+    let text = page(format!("/kasa/{FN}/chek/{}", got.document_id())).await;
+    assert!(
+        text.contains("Сума 50,51 грн Заокруглення -0,01 грн До сплати 50,50 грн"),
+        "{text}"
+    );
+    let totals = "Заокруглення (Готівка): продажі — у менший бік 0,01 грн, у більший бік 0,00 грн; \
+                  повернення — у менший бік 0,00 грн, у більший бік 0,00 грн";
+    let text = page(shift).await;
+    assert!(text.contains(totals), "{text}");
+    close_shift(&s, &r, "z").await;
+    let day = today();
+    let text = page(format!("/kasa/{FN}/zvit?from={day}&to={day}")).await;
+    assert!(text.contains(totals), "{text}");
+}
+
+/// A stored rounding below zero, or both ways at once, is ledger corruption: the X (and the Z,
+/// the same aggregation) refuse the shift.
+#[tokio::test]
+async fn a_corrupt_stored_rounding_fails_closed() {
+    let (s, r) = opened().await;
+    let got = issue(&s, &r, &cash_sale("sale", 5057, 3, 5060)).await;
+    let x = command("X_REPORT", "x", totals_only(0, 0));
+    post_ok(&r, "", &x).await;
+    for (from, to) in [
+        ("\"smp\":3", "\"smp\":-3"),
+        ("\"smp\":-3", "\"smm\":-3"),
+        ("\"smm\":-3", "\"smm\":1,\"smp\":3"),
+    ] {
+        let changed = sqlx::query(
+            "UPDATE fiscal_documents SET payload_json = replace(payload_json, ?, ?) \
+             WHERE lower(hex(document_id)) = ? AND instr(payload_json, ?) > 0",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(got.document_id())
+        .bind(from)
+        .execute(s.db())
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(changed, 1, "{from}");
+        let (_, text) = post_text(&r, "", &x).await;
+        assert!(text.contains("LEDGER_CORRUPTION"), "{to}: {text}");
+    }
+}
+
+// ═══ offline ═════════════════════════════════════════════════════════════════
+
+/// Offline a rounded receipt is signed, answered and printed alike, and the drain sends the
+/// signed document unchanged.
+#[tokio::test]
+async fn an_offline_rounded_sale_drains_unchanged() {
+    let (s, r) = opened().await;
+    let codes: Vec<String> = (0..20).map(|i| format!("cOde-{i:02}_x")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("offline codes");
+    prro::admin::go_offline(s.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    let got = issue(&s, &r, &cash_sale("sale", 23837, 13, 24000)).await;
+    assert_eq!(got.answer["issued_offline"], true, "{}", got.answer);
+    assert_eq!(got.answer["cash_rounding_kopecks"], 13);
+    assert_eq!(got.answer["to_pay_kopecks"], 23850);
+    assert_eq!(got.answer["change_kopecks"], 150);
+    assert_eq!(
+        elements(&got.xml, "M"),
+        [el(&[
+            ("N", "2"),
+            ("NM", "Готівка"),
+            ("RM", "150"),
+            ("SM", "24000"),
+            ("SMB", "23837"),
+            ("SMP", "13"),
+            ("T", "0"),
+        ])]
+    );
+    assert_eq!(got.drawer_delta, 23850);
+    assert_eq!(got.printed[1], "ЗАОКРУГЛЕННЯ 0.13");
+
+    // The link is back: the probe, then drain ticks until ONLINE.
+    let b = s.registry.get(FN).expect("binding");
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    return_online_probe::run_tick_for_fn(s.db(), b.dps.as_ref(), FN, &fn_sign)
+        .await
+        .expect("probe tick");
+    let view = RuntimeView {
+        dps: b.dps.as_ref(),
+        signing_ctx: &b.sign_ctx,
+        fn_sign: &fn_sign,
+    };
+    let online = "SELECT COUNT(*) FROM node_state WHERE mode = 'ONLINE' AND fiscal_number = ?";
+    for _ in 0..3 {
+        s.app
+            .drain_offline_backlog_scheduled(FN, &view)
+            .await
+            .expect("drain tick");
+        if count(s.db(), online).await == 1 {
+            break;
+        }
+    }
+    assert_eq!(count(s.db(), online).await, 1, "back online");
+    assert_eq!(stored_xml(&s, got.document_id()).await, got.xml);
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?")
+            .bind(got.document_id())
+            .fetch_one(s.db())
+            .await
+            .unwrap();
+    assert_eq!(state, "ACK");
+    let z = close_shift(&s, &r, "z").await;
+    assert_eq!(
+        z.rows,
+        [el(&[
+            ("NM", "Готівка"),
+            ("SMI", "23850"),
+            ("SMIP", "13"),
+            ("SMO", "0"),
+            ("T", "0")
+        ])]
+    );
+}
+
+// ═══ off the National Bank's table ═══════════════════════════════════════════
+
+/// The notes on roundings off the table, as audited: `(entity type, document id, severity,
+/// payload)`.
+async fn off_table_notes(s: &Stand) -> Vec<(String, String, String, Value)> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT entity_type, entity_id, severity, event_payload_json FROM audit_log \
+         WHERE event_type = 'CASH_ROUNDING_OFF_TABLE' ORDER BY audit_id",
+    )
+    .fetch_all(s.db())
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(t, id, severity, p)| (t, id, severity, serde_json::from_str(&p).unwrap()))
+        .collect()
+}
+
+/// A rounding the table does not give is issued as asked and noted once, on the document; one
+/// the table gives, one of a total the table takes to nothing, and an unrounded total that is no
+/// multiple of 10 kopecks, are not noted.
+#[tokio::test]
+async fn a_rounding_off_the_table_is_issued_and_noted_once() {
+    let (s, r) = opened().await;
+    post_ok(&r, "", &service_in(10000)).await;
+    // Not noted: by the table (up, down, to the half), 0.20 (the table gives 0.00), unrounded.
+    for (idem, price, rounding, paid) in [
+        ("table-up", 9975, 25, 10000),
+        ("table-down", 10024, -24, 10000),
+        ("table-half-up", 23837, 13, 24000),
+        ("table-half-down", 5074, -24, 5050),
+        ("to-nothing", 20, 30, 50),
+        ("unrounded", 9997, 0, 9997),
+    ] {
+        issue(&s, &r, &cash_sale(idem, price, rounding, paid)).await;
+    }
+    // Noted, one at a time: down to the half by the table, up here; nothing by the table,
+    // up here; a return.
+    let mut expected = Vec::new();
+    for (cmd, goods, rounding, table) in [
+        (cash_sale("off-1", 5057, 3, 5060), 5057, 3, -7),
+        (cash_sale("off-2", 5000, 10, 5010), 5000, 10, 0),
+        (cash_return("off-3", 1013, -3, 1010), 1013, -3, -13),
+    ] {
+        let got = issue(&s, &r, &cmd).await;
+        expected.push((
+            "fiscal_document".to_string(),
+            got.document_id().to_string(),
+            "INFO".to_string(),
+            json!({"goods_kop": goods, "rounding": rounding, "table_rounding": table}),
+        ));
+        // The note is written after the answer, detached from it.
+        for _ in 0..200 {
+            if off_table_notes(&s).await.len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(off_table_notes(&s).await, expected);
+    }
+    // A replay notes nothing more.
+    post_ok(&r, "", &cash_sale("off-1", 5057, 3, 5060)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(off_table_notes(&s).await, expected);
 }
 
 // ═══ without the field — byte for byte what it was before the field existed ══

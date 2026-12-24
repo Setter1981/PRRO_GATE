@@ -2819,6 +2819,32 @@ mod tests {
         }
     }
 
+    /// The National Bank's table by the last two digits of the total, at every edge of its rows
+    /// (resolution № 115): the rounded total is a whole or a half hryvnia, the nearest by it.
+    #[test]
+    fn the_table_rounds_by_the_last_two_digits() {
+        for (goods_kop, rounded_kop) in [
+            (100, 100),
+            (101, 100),
+            (124, 100),
+            (125, 150),
+            (149, 150),
+            (150, 150),
+            (151, 150),
+            (174, 150),
+            (175, 200),
+            (199, 200),
+            (24, 0),
+            (25, 50),
+        ] {
+            assert_eq!(
+                goods_kop + table_rounding_kop(goods_kop),
+                rounded_kop,
+                "{goods_kop}"
+            );
+        }
+    }
+
     #[test]
     fn item_sum_kop_checked_and_no_silent_floor() {
         // 150.00 * 2.000 = 300.00 → 30000 kop.

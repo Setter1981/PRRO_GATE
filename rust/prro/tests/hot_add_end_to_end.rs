@@ -219,9 +219,14 @@ struct Stand {
 /// A service "at start": `FN` with its primary cashier and a closed shift; listeners for
 /// `FN` and for `LATE_FN`, which does not exist yet.
 async fn stand() -> Stand {
+    stand_configured("").await
+}
+
+/// [`stand`], its configuration ending in `sections`.
+async fn stand_configured(sections: &str) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let (known_port, late_port) = (free_port().await, free_port().await);
-    let text = config_text(dir.path(), known_port, late_port);
+    let text = config_text(dir.path(), known_port, late_port) + sections;
     let cfg_path = dir.path().join("prro.toml");
     std::fs::write(&cfg_path, &text).unwrap();
     let app = App::boot(AppConfig::from_toml(&text).unwrap())
@@ -585,6 +590,44 @@ async fn a_register_known_at_start_is_unaffected() {
     assert!(
         seen.known_binding_kept,
         "the register known at start keeps the very binding it had"
+    );
+}
+
+/// The running service's listeners accept the sources its configuration lists (`[ingress]
+/// sources`), and only those.
+#[tokio::test]
+async fn the_running_service_accepts_the_configured_sources() {
+    let Stand {
+        dir: _dir,
+        app,
+        live,
+        publisher,
+        reloader,
+        known,
+        ..
+    } = stand_configured("\n[ingress]\nsources = [\"webcheck\", \"pos-b\"]\n").await;
+    let client = async {
+        let mut answers = Vec::new();
+        for source in ["webcheck", "pos-b", "pos-c"] {
+            answers.push(http(known, "POST", &format!("/v1/ingress/{source}"), "{not json").await);
+        }
+        answers
+    };
+    let answers = while_serving(app, live, publisher, reloader, client).await;
+    let seen: Vec<(u16, bool, bool)> = answers
+        .iter()
+        .map(|(code, body)| {
+            (
+                *code,
+                body.contains("MALFORMED_JSON"),
+                body.contains("UNKNOWN_SOURCE"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [(400, true, false), (400, true, false), (404, false, true)],
+        "{answers:?}"
     );
 }
 
