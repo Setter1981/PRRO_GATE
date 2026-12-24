@@ -74,6 +74,9 @@ pub struct Hit {
     pub reaped: bool,
     /// The untruthful "not accepted" ruling the gateway stored on the document, if one was.
     pub wrongly_ruled: Option<&'static str>,
+    /// Its own question sent it to manual reconciliation over the number of a document wrongly ruled
+    /// out: that ruling.
+    pub told_of_the_ruled_out: Option<&'static str>,
     /// Its `chain_superseded_at` is set.
     pub superseded: bool,
     /// The answers in their order; `at` — the first terminal one.
@@ -89,7 +92,8 @@ impl Hit {
         format!(
             "{} {} on r{}: the tax service took its document {} (now {} in the ledger, left so by \
              {:?}; closed by the inbox reaper: {})\nTRACE   an untruthful ruling on it: {:?}, \
-             superseded in the chain: {}; its first answer: {}\nTRACE   the terminal \
+             superseded in the chain: {}; refused over the number of a document wrongly ruled out: \
+             {:?}; its first answer: {}\nTRACE   the terminal \
              answer (number {} of {}): {}\nTRACE   its last replay: {replay}",
             self.idem,
             self.command,
@@ -100,6 +104,7 @@ impl Hit {
             self.reaped,
             self.wrongly_ruled,
             self.superseded,
+            self.told_of_the_ruled_out,
             self.given[0].text(),
             self.at + 1,
             self.given.len(),
@@ -148,6 +153,16 @@ pub const P12_KNOWN: &[Known] = &[
         condition: |hit| refused_over_manual_reconciliation(hit, "READ-3", &REPLAY_422),
     },
     Known {
+        id: "READ-3 / PRRO_GATE-3sjt (the process died, no answer)",
+        what: "the same over a request whose process died before it answered: the POS asks again, as \
+               it must, and that first answer is the refusal",
+        condition: |hit| {
+            hit.finding == Some("READ-3")
+                && hit.given[0].status.is_none()
+                && over_manual_reconciliation(hit, &REPLAY_422)
+        },
+    },
+    Known {
         id: "READ-5 / PRRO_GATE-3sjt item 5",
         what: "an offline receipt, answered 200 OFFLINE_LOCAL_ACK and printed; the drain's replay \
                confirm was told \"no document\" once and sent it to manual reconciliation \
@@ -189,6 +204,20 @@ pub const P12_KNOWN: &[Known] = &[
                 && hit.superseded
                 && hit.given[hit.at].code == DRIFT_500.1
                 && over_manual_reconciliation(hit, &[REPLAY_422[0], REPLAY_422[1], DRIFT_500])
+        },
+    },
+    Known {
+        id: "PRRO_GATE-dv7n (the document before the one ruled out)",
+        what: "a document nobody ruled on, answered 202 (taken, its confirmation lost): its own \
+               question is told the number of a document of the register wrongly ruled out after \
+               it, which no submitted row of ours carries, so the check is read as a foreign one \
+               and the document goes to manual reconciliation (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
+        condition: |hit| {
+            hit.wrongly_ruled.is_none()
+                && hit.told_of_the_ruled_out.is_some()
+                && !hit.superseded
+                && hit.given[0].status == Some(202)
+                && over_manual_reconciliation(hit, &REPLAY_422)
         },
     },
 ];
@@ -348,7 +377,20 @@ impl Case {
             .fetch_one(self.lane.db())
             .await
             .unwrap();
+            let named: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT json_extract(event_payload_json, '$.actual_id_from_dps') FROM audit_log \
+                 WHERE event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM' AND entity_id = ?",
+            )
+            .bind(&document)
+            .fetch_all(self.lane.db())
+            .await
+            .unwrap();
+            let told_of_the_ruled_out = (self.lane.link.peer(fn_id).wire_issues().into_iter())
+                .filter(|w| named.iter().flatten().any(|id| *id == w.id))
+                .filter_map(|w| w.document_id)
+                .find_map(|id| self.person.wrongly_ruled_out.get(&id).copied());
             hits.push(Hit {
+                told_of_the_ruled_out,
                 reaped,
                 reg: q.reg,
                 idem: q.idem.clone(),
@@ -380,7 +422,8 @@ impl Case {
             match known {
                 // By the code of the first terminal answer, and the ruling.
                 Some(k) if !self.unmasked => {
-                    let ruling = (hit.wrongly_ruled).map_or(String::new(), |r| format!(", {r}"));
+                    let ruling = (hit.wrongly_ruled.or(hit.told_of_the_ruled_out))
+                        .map_or(String::new(), |r| format!(", {r}"));
                     count(format!("{}: {}{ruling}", k.id, hit.given[hit.at].code), 1)
                 }
                 _ => self.fail(P12, hit.text()),

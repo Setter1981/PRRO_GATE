@@ -772,6 +772,23 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
     }
 }
 
+/// The sale before it, as the lane judges it: seen once, as its known case and no other.
+#[test]
+fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
+    let hits = lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), true);
+    let [hit] = hits.as_slice() else {
+        panic!("one request is refused though its document is taken: {hits:#?}");
+    };
+    let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
+        .filter(|k| (k.condition)(hit))
+        .map(|k| k.id)
+        .collect();
+    let id = "PRRO_GATE-dv7n (the document before the one ruled out)";
+    assert_eq!(known, [id], "{}", hit.text());
+    let ruling = Some("ruling not-accepted-offline");
+    assert_eq!(hit.told_of_the_ruled_out, ruling, "{}", hit.text());
+}
+
 /// The ledger oracle is clean.
 async fn clean(lane: &Lane, at: &str) {
     let violations = scan(lane.db()).await;

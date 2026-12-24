@@ -306,6 +306,7 @@ fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_d
 fn p12_knows_each_of_its_cases_by_name() {
     let empty = FaultKind::EmptyAnswer;
     let printed = "READ-5 / PRRO_GATE-3sjt item 5";
+    let died = "READ-3 / PRRO_GATE-3sjt (the process died, no answer)";
     let cases = [
         (
             a_sale_confirmed_with_no_document(),
@@ -320,6 +321,11 @@ fn p12_knows_each_of_its_cases_by_name() {
         (
             a_sale_in_progress_then(empty, Op::Reboot),
             "READ-3 / PRRO_GATE-3sjt",
+            "INBOX_REJECTED",
+        ),
+        (
+            a_shift_open_whose_process_died(),
+            died,
             "INBOX_REJECTED",
         ),
         (
@@ -339,7 +345,7 @@ fn p12_knows_each_of_its_cases_by_name() {
         ),
     ];
     for (case, id, code) in cases {
-        let hits = reads::run_case_masked(&case, id == printed, true);
+        let hits = reads::run_case_masked(&case, id == printed || id == died, true);
         let [hit] = hits.as_slice() else {
             panic!("{id}: one request is refused though its document is taken: {hits:#?}");
         };
