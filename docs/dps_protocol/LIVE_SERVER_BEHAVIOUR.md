@@ -286,7 +286,7 @@ checks neither a receipt's payments against its total nor a Z's forms against it
 gateway at the time also accepted the overpayment unchanged; that is being corrected on the
 gateway's side.
 
-### E31–E38 — cash rounding (prepared 2026-12-13, all run on one day)
+### E31–E38 — cash rounding (2026-12-13)
 Test register A, key 1, past the gateway: each experiment is one shift (open → the documents →
 Z), the documents built by hand, the goods with no tax group. The fields of a cash payment: `SM`
 the rounded total, `SMB` the total before rounding, `SMM` rounded down by, `SMP` rounded up by;
@@ -311,7 +311,7 @@ No read of the server's own shift totals exists on the test server (the gRPC ser
 the command API with `RNDSUM` / `NORNDSUM` is production-only). Not verified: the production
 server.
 
-### E40 — an END signed by an ordinary cashier who did not open the shift (prepared 2026-12-13)
+### E40 — an END signed by an ordinary cashier who did not open the shift (2026-12-13)
 Test register B, which had no document before; key 1 = the senior cashier who opens the shift,
 key 2 = an ordinary cashier. A codes request as the register's FIRST document, with an empty
 `<MAC>`: accepted. Shift open, online sale, offline BEGIN and offline sale by key 1: accepted. The
@@ -321,7 +321,7 @@ The server takes an END from another registered key inside a shift, but then tre
 shift's signatory: the opener's sales are refused until the Z. Not verified: the production
 server.
 
-### E41 — `delLastChk` after an accepted sale (prepared 2026-12-14)
+### E41 — `delLastChk` after an accepted sale (2026-12-14)
 Test register B, key 1; `delLastChk` is called only from the experiment's code. Shift open and
 sale S1: accepted. `delLastChk`: status 1, no id or data in the answer; `lastChk` shows the shift
 open as the tip. Sale S2 built on the shift open: accepted. `delLastChk` a second time: also OK, S2
@@ -331,7 +331,7 @@ the LAST sale and moves the tip back to the previous document; two withdrawals i
 "once" in the protocol text is per receipt, not per shift. Not known: what the taxpayer's cabinet
 shows. Not verified: the production server.
 
-### E42 — a lost answer, then offline (prepared 2026-12-14)
+### E42 — a lost answer, then offline (2026-12-14)
 Test register B, key 1. A codes request (size 3): 98 codes returned, exactly the register's
 already issued unused ones. Shift open; sale S1 accepted, its answer treated as lost. BEGIN A with
 code 1, built on the shift open: refused, `-12 ERROR_BAD_HASH_PREV`, `store` = S1's hash, `chk` =
@@ -342,7 +342,7 @@ receipt — passes on the test server. Limits of the evidence: the withdrawal ca
 the sale (longer gaps: E44); a Z is accepted with any totals (E15), so nothing follows about the
 server's own accounting of the withdrawn receipt. Not verified: the production server.
 
-### E43 — withdrawal by id (prepared 2026-12-14)
+### E43 — withdrawal by id (2026-12-14)
 Test register B, key 1. Shift open, sale S1. `delLastChkId(S1)` while S1 is the last document:
 status 1, the tip = the shift open. S2 on the shift open and S3 on S2: accepted. `delLastChkId(S2)`
 while S2 is NOT the last: refused, `-1 ERROR_VEREFY "Invalid id chk"`, the tip stays S3.
@@ -350,7 +350,7 @@ while S2 is NOT the last: refused, `-1 ERROR_VEREFY "Invalid id chk"`, the tip s
 and only while it is the last one; otherwise it is a refusal with no effect — the safe form of
 `delLastChk`. Not verified: the production server.
 
-### E44 — a withdrawal after a delay (prepared 2026-12-14; three phases over two days)
+### E44 — a withdrawal after a delay (phases 1–2 2026-12-14, phase 3 2026-12-15)
 Test register B, key 1; the shift was left open on purpose between the phases. `delLastChk` 886 s
 (about 15 minutes) after the sale: status 1, the tip back to the shift open. A new sale;
 `delLastChk` 47 427 s (about 13 h 10 min) after it, on the next calendar day: status 1, the tip back
@@ -358,7 +358,7 @@ to the shift open. Z with 0 sales: accepted. Within one shift the test server se
 a withdrawal (seen at 0.2 s in E42, 15 minutes, 13 hours, across midnight). Not verified: after the
 shift is closed; the production server.
 
-### E45 — what a codes request returns (prepared 2026-12-14)
+### E45 — what a codes request returns (2026-12-14)
 Test register B, key 1; every request of size 3. Request 1: 96 codes — the 98 of E42 minus the two
 used in accepted documents; the code of E42's REFUSED BEGIN is still in the list: a refusal does
 not spend a code. Request 2 at once: the identical 96. Shift open, BEGIN with the list's 1st code,
@@ -366,7 +366,7 @@ offline sale with the 2nd, END: accepted. Request 3: 94 codes — both used ones
 Z: accepted. A codes request returns the register's whole unused stock and gives no new codes while
 the stock is at least the size asked for. Not verified: the production server.
 
-### E46 — `delLastChk` when the last document is not a sale (prepared 2026-12-14)
+### E46 — `delLastChk` when the last document is not a sale (2026-12-14)
 Test register B, key 1. Shift open, service cash-in 1.00. `delLastChk` with the cash-in as the tip:
 refused, `-1 ERROR_VEREFY "Invalid type chk"`, the tip unchanged. A sale and its cash return:
 accepted. `delLastChk` with the RETURN as the tip: status 1, the tip = the sale. Z: accepted.
@@ -374,13 +374,13 @@ accepted. `delLastChk` with the RETURN as the tip: status 1, the tip = the sale.
 sale (the protocol text says sales only); cash-in / cash-out, shift open and Z are not. Not
 verified: the production server.
 
-### E47 — a codes request larger than the stock
+### E47 — a codes request larger than the stock (2026-12-14)
 Test register A, run with the gateway's own operator command (no test in the experiments' file);
 size 100, the stock being 96 unused codes. 100 codes received: the 96 earlier ones and 4 new.
 Together with E45: `SIZE` is the stock size wanted — the server returns the whole unused stock and
 tops it up to `SIZE`. Not verified: the production server.
 
-### E48 — an offline Z, then an offline shift open, in one session (prepared 2026-12-16)
+### E48 — an offline Z, then an offline shift open, in one session (2026-12-16)
 Test register B, key 1. Online shift open 1 and an online sale. A codes request (size 6) inside the
 open shift: 100 codes returned (the whole unused stock), and the request became the tip. Offline
 BEGIN built on the request; an offline sale of shift 1; the OFFLINE Z of shift 1; the OFFLINE shift
@@ -388,7 +388,7 @@ open 2 right after it; an offline sale of shift 2; then the session's END and sh
 accepted — nine documents besides the codes request. An offline Z followed by an offline shift open
 inside ONE offline session is accepted. Not verified: the production server.
 
-### E50 — three shifts, two cashiers, one offline session of 50 hours (prepared 2026-12-20)
+### E50 — three shifts, two cashiers, one offline session of 50 hours (2026-12-20)
 Test register B. One offline session of 50 hours, back-dated: three shifts, the second by another,
 ordinary cashier, a day between shifts. All 10 documents accepted, including an offline Z at the
 session's 48th hour. "The next shift cannot be opened on the second day of an outage" is therefore
