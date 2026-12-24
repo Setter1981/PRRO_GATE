@@ -702,12 +702,44 @@ async fn the_shift_shows_no_ruled_out_z() {
 
 /// The visible text of the admin page at `path`.
 async fn page(g: &Gateway, path: &str) -> String {
+    let (status, shown) = answer(g, path).await;
+    assert_eq!(status, 200, "{path}");
+    shown
+}
+
+/// The admin page's answer at `path`: its status and its visible text.
+async fn answer(g: &Gateway, path: &str) -> (u16, String) {
     use admin_ui_common::{get, send, visible_text};
     let router = admin_router(g, runner(g));
     let (cookie, _csrf) = operator_actions_common::sign_in(&router).await;
     let r = send(&router, get(path, Some(&cookie))).await;
-    assert_eq!(r.status.as_u16(), 200, "{path}");
-    visible_text(&r.body)
+    (r.status.as_u16(), visible_text(&r.body))
+}
+
+/// Why a document has no reply of the tax service, on its page and where the reply would be
+/// downloaded: a ruled-out one says what its badge says, only an undecided one waits for a person.
+#[tokio::test]
+async fn a_ruled_out_documents_page_waits_for_nobody() {
+    let settled = "не прийнято — рішення ухвалено, квитанції не буде";
+    let waits = "документ чекає ручної звірки — квитанції немає";
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    lose_and_rule_out_online(&g, "SELL", "dead-sell", CASH_SALE).await;
+    let receipt = format!("/kasa/{FN}/chek/{}", id_hex(pool, "dead-sell").await);
+    let reply = format!("{receipt}/kvytantsiia");
+    for (badge, says, never) in [(RULED, settled, waits), (WAITS, waits, settled)] {
+        let shown = page(&g, &receipt).await;
+        assert!(shown.contains(badge), "{shown}");
+        let (status, missing) = answer(&g, &reply).await;
+        assert_eq!(status, 404, "no reply is held: {missing}");
+        for text in [shown, missing] {
+            assert!(text.contains(says) && !text.contains(never), "{text}");
+        }
+        if badge == RULED {
+            without_the_mark(pool).await;
+        }
+    }
 }
 
 /// A ruled-out document is counted apart, raises no attention and wears the badge of a decision
