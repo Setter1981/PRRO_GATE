@@ -53,6 +53,13 @@ fn read_answer(resp: ureq::Response, cap: u64) -> Vec<u8> {
     answer
 }
 
+/// What an answer says about admission; `None` — an ordinary answer (or no JSON at all).
+fn admission_in(answer: &[u8]) -> Option<Admission> {
+    serde_json::from_slice::<AdmissionAnswer>(answer)
+        .ok()
+        .map(|a| a.admission)
+}
+
 /// POST `body` (gzipped when `gzip`) as JSON.
 pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
     post_as(target, body, gzip, ADMISSION_ORDINARY).await
@@ -94,7 +101,7 @@ async fn post_as(target: &Target, body: Vec<u8>, gzip: bool, admission: &'static
                     return Sent::Refused(status);
                 }
                 let answer = read_answer(resp, target.max_response_bytes);
-                if let Some(admission) = AdmissionAnswer::read(&answer) {
+                if let Some(admission) = admission_in(&answer) {
                     return Sent::Admission(admission);
                 }
                 let advice = serde_json::from_slice::<Advice>(&answer)
@@ -104,7 +111,7 @@ async fn post_as(target: &Target, body: Vec<u8>, gzip: bool, admission: &'static
             }
             Err(ureq::Error::Status(status, resp)) => {
                 if status == 403
-                    && AdmissionAnswer::read(&read_answer(resp, target.max_response_bytes))
+                    && admission_in(&read_answer(resp, target.max_response_bytes))
                         == Some(Admission::Refused)
                 {
                     return Sent::Admission(Admission::Refused);

@@ -341,6 +341,47 @@ async fn the_gateway_page_shows_the_consent_in_force() {
     assert_eq!(checkbox(&page, "level2"), None);
 }
 
+/// Waiting for the collector's admission, or refused by it: the "Шлюз" page says so, with the
+/// id to name to the support service — and says nothing when admitted or with sending off.
+#[tokio::test]
+async fn the_gateway_page_says_that_the_installation_waits_or_is_refused_with_its_id() {
+    use prro::telemetry::admission::{keep, Standing};
+    // The stand's configured key: a refusal lasts while it stays the same.
+    let key = Some("ENROLL-KEY-5");
+    let s = stand().await;
+    let (session, _) = sign_in(&s.router).await;
+    let queue_dir = s.queue_dir.clone().unwrap();
+    let (id, _) = prro::telemetry::install_identity(&s.main).await.unwrap();
+    consent::set_level(&s.main, 1, true, &queue_dir, "test")
+        .await
+        .unwrap();
+    let marks = ["telemetry-standing", id.as_str()];
+    let page = gateway_page(&s, &session).await;
+    assert!(marks.iter().all(|m| !page.contains(m)), "admitted: nothing");
+
+    for (standing, words) in [
+        (
+            Standing::Waiting,
+            "Очікує підтвердження службою підтримки",
+        ),
+        (
+            Standing::Refused,
+            "Служба підтримки відмовила цьому встановленню",
+        ),
+    ] {
+        keep(&s.main, standing, key).await.unwrap();
+        let page = gateway_page(&s, &session).await;
+        assert!(page.contains(words), "{standing:?}");
+        assert!(marks.iter().all(|m| page.contains(m)), "{standing:?}");
+    }
+
+    consent::set_level(&s.main, 0, true, &queue_dir, "test")
+        .await
+        .unwrap();
+    let page = gateway_page(&s, &session).await;
+    assert!(!page.contains("telemetry-standing"), "sending is off");
+}
+
 /// The journal page marks, in its register filter, the register the filter is on and no
 /// other; and it shows the "Ваші повідомлення" block only once a report has been kept.
 #[tokio::test]

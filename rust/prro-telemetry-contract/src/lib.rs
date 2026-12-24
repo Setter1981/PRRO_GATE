@@ -158,15 +158,6 @@ pub struct AdmissionAnswer {
     pub admission: Admission,
 }
 
-impl AdmissionAnswer {
-    /// The admission in an answer's body; `None` — an ordinary answer (or no JSON at all).
-    pub fn read(body: &[u8]) -> Option<Admission> {
-        serde_json::from_slice::<Self>(body)
-            .ok()
-            .map(|a| a.admission)
-    }
-}
-
 /// The answer bodies both sides must agree on: the collector's tests assert that it PRODUCES
 /// them, the gateway's that it UNDERSTANDS them.
 pub mod golden {
@@ -651,6 +642,11 @@ mod tests {
     /// (an old collector's included) carries no admission; a value of a newer collector reads.
     #[test]
     fn admission_answers_carry_the_admission_alone_and_ordinary_answers_none() {
+        let read = |body: &str| {
+            serde_json::from_str::<AdmissionAnswer>(body)
+                .ok()
+                .map(|a| a.admission)
+        };
         for (admission, body) in [
             (Admission::Waiting, golden::WAITING),
             (Admission::Admitted, golden::ADMITTED),
@@ -660,13 +656,13 @@ mod tests {
                 serde_json::to_string(&AdmissionAnswer { admission }).unwrap(),
                 body
             );
-            assert_eq!(AdmissionAnswer::read(body.as_bytes()), Some(admission));
+            assert_eq!(read(body), Some(admission));
         }
         for body in [golden::ORDINARY, golden::OLD_COLLECTOR, "{}", "ok", ""] {
-            assert_eq!(AdmissionAnswer::read(body.as_bytes()), None, "{body}");
+            assert_eq!(read(body), None, "{body}");
         }
         assert_eq!(
-            AdmissionAnswer::read(br#"{"admission":"on_holiday","x":1}"#),
+            read(r#"{"admission":"on_holiday","x":1}"#),
             Some(Admission::Unknown)
         );
         let a: Advice = serde_json::from_str(golden::ORDINARY).unwrap();
