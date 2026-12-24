@@ -704,6 +704,10 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
     let Some(s) = guard.as_ref() else {
         return [REACH, codes::CODES_REACH, person::PERSON_REACH].concat();
     };
+    // First: a log cut short keeps them.
+    for (what, n) in &s.findings {
+        eprintln!("TRACE   masked {n:>5}  {what}");
+    }
     let mut not_reached = Vec::new();
     for name in REACH.iter().chain(codes::CODES_REACH) {
         let n = s.reach.get(name).copied().unwrap_or(0);
@@ -753,9 +757,6 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
     );
     for (what, n) in &s.provisional {
         eprintln!("TRACE   PROVISIONAL {n:>5}  {what}");
-    }
-    for (what, n) in &s.findings {
-        eprintln!("TRACE   masked {n:>5}  {what}");
     }
     not_reached
 }
