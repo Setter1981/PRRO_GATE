@@ -223,14 +223,14 @@ async fn a_classic_hold_is_still_paced_by_the_back_off() {
     delivered(&g, 3).await;
 }
 
-/// 6. The press from another process: `prro::admin::go_online` over a pool of its own on the same
-/// database file, nothing of this App called. The tick reads the register's row, not the entrance.
+/// 6. The entrance does not matter: `prro::admin::go_online` (the command line's form) over a pool of
+/// its own on the same database file, nothing of this App called. The tick reads the register's row.
 #[tokio::test]
-async fn pressed_from_another_process_the_next_tick_drains_too() {
+async fn pressed_over_another_pool_the_next_tick_drains_too() {
     let g = interrupted().await;
     let other = prro::db::open_pool_no_migrate(&g.cfg.database.db_path)
         .await
-        .expect("the other process's pool");
+        .expect("the other pool");
     prro::admin::go_online(&other, FN, "from the command line")
         .await
         .expect("GO_ONLINE");

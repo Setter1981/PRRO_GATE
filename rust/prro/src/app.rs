@@ -1271,8 +1271,8 @@ impl App {
 
     /// bd `PRRO_GATE-65ft` — asked only of a scheduled drain its back-off window would skip: did
     /// our own interrupt send `fiscal_number` `OFFLINE`, and has somebody moved it to
-    /// `GOING_ONLINE` since (a person's "go online" from the page or from another process, a hold's
-    /// completion; the probe never does inside the window)? `true` uses the mark up: one drain per
+    /// `GOING_ONLINE` since (a person's "go online", a hold's completion — whoever wrote the row;
+    /// the probe never does inside the window)? `true` uses the mark up: one drain per
     /// interrupt. The mark is read BEFORE the mode: it is set after the interrupt's transaction, so
     /// a `GOING_ONLINE` read here is a move made after the interrupt, never the mode before it.
     /// One pool read, outside any transaction; none for a register without the mark.
