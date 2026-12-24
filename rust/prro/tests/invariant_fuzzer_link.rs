@@ -1133,7 +1133,10 @@ async fn a_codes_request_under(lane: &mut Lane, fault: Option<link::CodesFault>)
             lane.link.on_codes(fault);
         }
         lane.ticks(1).await;
-        if lane.link.served(CallKind::Codes) > 0 {
+        // A request that could not open its connection leaves the link `Refused` behind it.
+        let never_left = matches!(fault, Some(link::CodesFault::Refuse))
+            && lane.link.state() == LinkState::Refused;
+        if lane.link.served(CallKind::Codes) > 0 || never_left {
             return round;
         }
     }
@@ -1514,11 +1517,14 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
 
 /// The PC dies at the question a sale asks first while a lost codes answer is outstanding
 /// (`settle_before_document`): the request is in the inbox, no document of it exists. Then the start,
-/// the same request asked again, and a sale with a new key. Gives the reaper's rows and the story.
-async fn a_kill_at_the_question_before_the_document() -> (Vec<String>, Vec<String>, String) {
+/// the same request asked again, and a sale with a new key. `fault`: how the codes request was
+/// lost. Gives the reaper's rows and the story.
+async fn a_kill_at_the_question_before_the_document(
+    fault: link::CodesFault,
+) -> (Vec<String>, Vec<String>, String) {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
     let fn_id = lane.fns()[0].clone();
-    a_codes_request_under(&mut lane, Some(link::CodesFault::Drop { took: true })).await;
+    a_codes_request_under(&mut lane, Some(fault)).await;
     lane.link.set(LinkState::Up);
     let mut said = vec![describe(&lane, &fn_id).await];
     lane.link.kill_at(1, false);
@@ -1549,7 +1555,24 @@ async fn a_kill_at_the_question_before_the_document() -> (Vec<String>, Vec<Strin
 #[tokio::test]
 #[ignore = "CODES-5 (bd PRRO_GATE-dc34): a finding, not fixed"]
 async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
-    let (reaped, _, story) = a_kill_at_the_question_before_the_document().await;
+    let (reaped, _, story) =
+        a_kill_at_the_question_before_the_document(link::CodesFault::Drop { took: true }).await;
+    assert!(
+        reaped.iter().all(|r| !r.starts_with("CRITICAL")),
+        "\nTRACE   {story}"
+    );
+}
+
+/// CODES-5 by a second road (1024 cases of `harness_link_multi_fn` on ffa36242, seed c84a0de8): the
+/// codes request never LEFT — its connection could not be opened — and the gateway takes that for a
+/// lost answer as well (`offline_code_replenish`, `OFFLINE_CODES_REQUEST_AMBIGUOUS`), so the next
+/// online sale asks the question first, and the PC dies there. The lane goes red on it (P6):
+/// CODES-5's condition speaks of a request the server took or may have taken.
+#[tokio::test]
+#[ignore = "CODES-5 (bd PRRO_GATE-dc34), after a request that never left: a finding, not fixed"]
+async fn codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row() {
+    let (reaped, _, story) =
+        a_kill_at_the_question_before_the_document(link::CodesFault::Refuse).await;
     assert!(
         reaped.iter().all(|r| !r.starts_with("CRITICAL")),
         "\nTRACE   {story}"
@@ -1559,7 +1582,8 @@ async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
 /// What CODES-5 costs: the same request is refused for good, a new one sells.
 #[tokio::test]
 async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells() {
-    let (_, answers, story) = a_kill_at_the_question_before_the_document().await;
+    let (_, answers, story) =
+        a_kill_at_the_question_before_the_document(link::CodesFault::Drop { took: true }).await;
     assert_eq!(answers, ["", "INBOX_REJECTED", "ACK"], "\nTRACE   {story}");
 }
 
