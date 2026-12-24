@@ -309,9 +309,7 @@ pub async fn resolve_replay(
         // (its offline number and business time — carried by `..o`; not the
         // DPS id / KVT1 time the drain may have stamped by now), never a
         // failure — the receipt WAS issued.
-        ("DONE", Some(o)) if issued_offline_in_drain => {
-            build_accepted(&rid, &as_issued_offline(o))
-        }
+        ("DONE", Some(o)) if issued_offline_in_drain => build_accepted(&rid, &as_issued_offline(o)),
         ("DONE", found) => ReplayResolution::Failed(error(
             &rid,
             "INBOX_LEDGER_DRIFT",

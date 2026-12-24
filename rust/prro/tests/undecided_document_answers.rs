@@ -36,8 +36,7 @@ const WAITS: &str = "AWAITS_OPERATOR_RULING";
 const WAITS_TEXT: &str = "Документ очікує рішення адміністратора. Повторно не пробивайте.";
 const Z_REFUSED: &str = "Z_QUIESCENCE_PENDING";
 const MISMATCH: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
-const RECHECK_IT: &str =
-    "Натисніть «Перевірити в ДПС ще раз» на сторінці «Обслуговування».";
+const RECHECK_IT: &str = "Натисніть «Перевірити в ДПС ще раз» на сторінці «Обслуговування».";
 const ASK_THE_ADMINISTRATOR: &str = "Зверніться до адміністратора.";
 
 // ─── drivers ─────────────────────────────────────────────────────────────────
@@ -94,7 +93,11 @@ async fn assert_waits(g: &Gateway, idem: &str, (status, body): &(u16, Value)) {
         "{body}"
     );
     let number = server_number(pool, idem).await.filter(|n| !n.is_empty());
-    assert_eq!(body["server_fiscal_no"].as_str(), number.as_deref(), "{body}");
+    assert_eq!(
+        body["server_fiscal_no"].as_str(),
+        number.as_deref(),
+        "{body}"
+    );
 }
 
 fn assert_failed((status, body): &(u16, Value)) {
@@ -134,7 +137,8 @@ async fn assert_z_waits(g: &Gateway, z_idem: &str, idem: &str, action: &str) {
 async fn assert_z_carries(pool: &SqlitePool, idem: &str, sales_kop: i64) {
     let signed = stored_signed(pool, idem).await;
     let xml = prro_crypto::cms::signed_data::extract_econtent(&signed).expect("an attached CMS");
-    let xml = String::from_utf8(xml).expect("UTF-8");
+    // Windows-1251; what is read here is ASCII.
+    let xml = String::from_utf8_lossy(&xml);
     let payments: Vec<&str> = xml
         .split("<M ")
         .skip(1)
@@ -472,11 +476,13 @@ async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
         first.1
     );
     link_back(&g).await;
-    // Asked before the first send and about the session's BEGIN; not about the sale.
-    g.tax.last_chk_down_after(Some(2));
+    // It answers about the session's BEGIN, and not about the sale.
+    g.tax.last_chk_down_after(Some(1));
     drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
     assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    // (The request of the BEGIN, confirmed by now, is closed with it.)
+    sweep(pool).await;
     let id = id_of(pool, "waits").await;
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -632,6 +638,8 @@ async fn the_reaper_writes_nothing_over_a_document_that_moved_under_it() {
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
     go_offline(&g, 10).await;
     issue(&g, CASHIER_A, SELL, "moves", CASH_SALE).await;
+    // Every other open request (the session's BEGIN) is closed first.
+    sweep(pool).await;
     set_request_status(pool, "moves", "PROCESSING").await;
     let id = id_of(pool, "moves").await;
     let (was, mark) = (request_row(pool, "moves").await, audit_mark(pool).await);
