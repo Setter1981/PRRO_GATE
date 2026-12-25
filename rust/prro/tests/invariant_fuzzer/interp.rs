@@ -3275,7 +3275,7 @@ async fn paid_receipt(
 static COVERAGE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn cover(label: String) {
+pub fn cover(label: String) {
     *COVERAGE.lock().unwrap().entry(label).or_default() += 1;
 }
 

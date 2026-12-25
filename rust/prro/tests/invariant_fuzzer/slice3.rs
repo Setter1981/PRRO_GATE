@@ -289,7 +289,7 @@ fn current_shift_from(model: &RefModel) -> i64 {
 /// Fuzzer find 2026-12-13 (seed `cc e90495b2…` in `invariant_fuzzer.multi.regressions`;
 /// adjudicated: production right) — the ONLINE Z's quiescence is the CURRENT shift's.
 ///
-/// Production's Z gate (`inline::run_z_dispatch` → `z_builder::quiesce_shift_before_z` →
+/// Production's Z gate (`inline::run_z_dispatch` → `z_builder::z_gate` →
 /// `fiscal_documents::list_shift_pending_receipts_for_z_quiescence`) reads the receipts of the
 /// node's `current_shift_id` only. The frozen online-Z arm (`RefModel::has_z_quiescence_blocker`)
 /// reads every receipt of the register, so an unconfirmed sale of an EARLIER shift refused a Z
@@ -403,13 +403,13 @@ impl S3Model {
     }
 
     /// An offline `Z_REPORT` at production's Z gate (`inline::run_z_dispatch` →
-    /// `z_builder::quiesce_shift_before_z`), which runs BEFORE the BEGIN hoist and every acquire
+    /// `z_builder::z_gate`), which runs BEFORE the BEGIN hoist and every acquire
     /// guard: `None` when the Z never reaches the gate (the interpreter's offline-Z arm needs the
     /// node OFFLINE; the Z surface flag; a shift in manual reconciliation takes the senior
     /// pre-step; a CLOSED shift has no current shift — `ShiftNotOpen` first). Otherwise
     /// `Some((finalized, blocked))`: the leading contiguous KVT2 run the gate finalizes to ACK
-    /// first (pass 1), and whether anything is still pending after it (pass 2) — then the Z is
-    /// refused `Z_QUIESCENCE_PENDING`, minting nothing.
+    /// first (pass 1), and whether anything still pending after it (pass 2) holds the Z
+    /// ([`Self::z_goes_over`]) — then it is refused `Z_QUIESCENCE_PENDING`, minting nothing.
     pub fn offline_z_quiescence(&self, model: &RefModel) -> Option<(Vec<i64>, bool)> {
         if !prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
             || model.mode != NodeMode::Offline
@@ -426,8 +426,41 @@ impl S3Model {
             .take_while(|(_, st)| *st == DocState::Kvt2)
             .map(|(lnd, _)| *lnd)
             .collect();
-        let blocked = pending.len() > finalized.len();
+        let rest = &pending[finalized.len()..];
+        let blocked = !rest.is_empty() && !self.z_goes_over(model, rest);
         Some((finalized, blocked))
+    }
+
+    /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
+    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE; the shift over 24 h
+    /// (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
+    /// SHIFT_OPEN has no age); and EVERY document pending of the kind
+    /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
+    /// service, `SENT` / `KVT1` / `KVT2`.
+    fn z_goes_over(&self, model: &RefModel, rest: &[(i64, DocState)]) -> bool {
+        model.mode == NodeMode::Offline
+            && model
+                .time
+                .shift_seconds()
+                .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS)
+            && rest.iter().all(|(lnd, st)| {
+                matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+                    && !model.offline_origin_lnds.contains(lnd)
+                    && self.sfn_lnds.contains(lnd)
+            })
+    }
+
+    /// The local numbers of the documents an offline Z asked for NOW is let through over — what its
+    /// `Z_OVER_UNCONFIRMED_DOCUMENT` row names. Empty: nothing pending after the strict pass, or the
+    /// Z waits, or never reaches the gate.
+    pub fn offline_z_goes_over(&self, model: &RefModel) -> Vec<i64> {
+        match self.offline_z_quiescence(model) {
+            Some((finalized, false)) => self.z_quiescence_pending(model)[finalized.len()..]
+                .iter()
+                .map(|(lnd, _)| *lnd)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// `GoOffline` — `admin::go_offline_inner`'s FULL predicate: the surface gate (the production
@@ -941,6 +974,63 @@ pub async fn boundary_rows(ctx: &FuzzCtx) -> BoundaryRows {
     .await
     .unwrap();
     rows.into_iter().collect()
+}
+
+/// The coverage label of an offline Z issued over a document that waits only for its confirmation
+/// ([`check_z_over_rows`]).
+pub const Z_OVER_UNCONFIRMED: &str = "z: issued over an unconfirmed document";
+
+/// The register's latest Z (its document id, lower hex), and its `Z_OVER_UNCONFIRMED_DOCUMENT` rows
+/// in order: the Z's document id and the local numbers of the documents it went over.
+pub type ZOverRows = (Option<String>, Vec<(String, Vec<i64>)>);
+
+pub async fn z_over_rows(ctx: &FuzzCtx) -> ZOverRows {
+    let latest_z: Option<String> = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'Z_REPORT' ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT json_extract(a.event_payload_json, '$.z_document_id'), \
+                (SELECT json_group_array(json_extract(d.value, '$.lnd')) \
+                 FROM json_each(a.event_payload_json, '$.documents') d) \
+         FROM audit_log a JOIN shifts s ON lower(hex(s.shift_id)) = a.entity_id \
+         WHERE a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' AND s.fiscal_number = ? \
+         ORDER BY a.audit_id",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let rows = rows
+        .into_iter()
+        .map(|(z, lnds)| (z, serde_json::from_str(&lnds).expect("local numbers")))
+        .collect();
+    (latest_z, rows)
+}
+
+/// A step that minted an offline Z the gate let through over `goes_over`
+/// ([`S3Model::offline_z_goes_over`]) wrote exactly one row, naming that Z and those documents;
+/// any other step — a later guard may still refuse such a Z — wrote none.
+pub async fn check_z_over_rows(
+    ctx: &FuzzCtx,
+    goes_over: &[i64],
+    before: &ZOverRows,
+    label: &str,
+) {
+    let (latest_z, rows) = z_over_rows(ctx).await;
+    let mut expected = before.1.clone();
+    if let Some(z) = latest_z.filter(|z| !goes_over.is_empty() && Some(z) != before.0.as_ref()) {
+        expected.push((z, goes_over.to_vec()));
+        crate::interp::cover(Z_OVER_UNCONFIRMED.to_string());
+    }
+    assert_eq!(
+        rows, expected,
+        "z over unconfirmed on {label}: production's rows (left) are not the model's"
+    );
 }
 
 /// Is the BEGIN (`end = false`) / END of session `session_hex` issued (at a state production's
