@@ -464,6 +464,34 @@ fn witness_a_refused_shift_open_asked_again_is_the_newest() {
     );
 }
 
+/// P14, directed: a sale refused `503 NODE_STOP_MODE` over another sale held after a lost answer
+/// left no record — once the resolver has settled the hold, the same request is the sale.
+#[tokio::test]
+async fn p14_a_sale_refused_over_a_hold_goes_under_its_own_key_once_the_hold_is_settled() {
+    use lane::Op;
+    let ops = [
+        Op::DropAt { n: 1, took: true },
+        A_SALE,
+        A_SALE,
+        Op::LinkUp,
+        Op::Ticks(10),
+        Op::ReplayLast { reg: 0 },
+    ];
+    let mut case = lane::Case::new(1, &ops, None).await;
+    case.run().await;
+    let idem = case.w.reqs.last().expect("requests").idem.clone();
+    let given = case.answers_given(&idem);
+    // The repeat, then the end of the case asking every key once more.
+    assert_eq!(
+        given,
+        [
+            (Some(503), "NODE_STOP_MODE"),
+            (Some(200), "ACK"),
+            (Some(200), "ACK")
+        ]
+    );
+}
+
 /// The person's ruling by the truth on register 0's held document.
 const TRUTHFUL_RULING: lane::Op = lane::Op::Person {
     reg: 0,

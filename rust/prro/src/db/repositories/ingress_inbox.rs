@@ -134,6 +134,28 @@ pub async fn delete_new_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> s
     Ok(res.rows_affected() == 1)
 }
 
+/// Delete the row of a request refused in the SAME transaction that leased it
+/// ([`acquire_lease`], `NEW → PROCESSING`): a refusal "try again later" that minted nothing
+/// (`services::write_path::refused_key`). **GUARDED** twice: `status = 'PROCESSING'` (never a
+/// finished row), and no document stands under the request id — a request that ever minted one,
+/// whatever became of it, keeps its row and is answered from the ledger. Returns the deleted
+/// row's `(fiscal_number, operation_type)`; `None` — nothing deleted.
+pub async fn delete_leased_without_document_tx(
+    tx: &mut WriteTxConn<'_>,
+    request_id: &[u8; 16],
+) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as(
+        "DELETE FROM ingress_inbox \
+         WHERE request_id = ? AND status = 'PROCESSING' \
+           AND NOT EXISTS (SELECT 1 FROM fiscal_documents \
+                           WHERE fiscal_documents.request_id = ingress_inbox.request_id) \
+         RETURNING fiscal_number, operation_type",
+    )
+    .bind(&request_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 pub async fn insert(pool: &SqlitePool, n: &NewInboxEntry) -> anyhow::Result<InboxInsertOutcome> {
     let n = n.clone();
     with_immediate(pool, move |conn| {

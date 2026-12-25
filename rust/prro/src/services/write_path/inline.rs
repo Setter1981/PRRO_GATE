@@ -58,6 +58,7 @@ use crate::services::write_path::inline_map::{
 use crate::services::write_path::internal_attempts::{self, Claim, LastAttempt};
 use crate::services::write_path::key_validity;
 use crate::services::write_path::kvt2_advance::{advance_to_ack, ConfirmError};
+use crate::services::write_path::refused_key::{self, TryAgainKey};
 use crate::services::write_path::stage_acquire;
 use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
 use crate::services::write_path::stage_send::{self, StageSendOutcome};
@@ -1004,7 +1005,8 @@ async fn escalate_orphaned_pending_drain_shift(
 /// shift state → `None`, untouched. Not a senior cashier (the cached role, `cashier_roles`;
 /// an unknown role is an ordinary cashier) → refused `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER`; a
 /// failed precondition → refused with its own code. Every refusal is pre-acquire: nothing
-/// minted, the inbox row `REJECTED` with one audit row.
+/// minted, the inbox row `REJECTED` with one audit row — or, when the tax service could not be
+/// asked ("try again later") and the request is a client's, no row at all ([`refused_key`]).
 ///
 /// Runs under the caller's per-register lease (invariant #2) and outside any write
 /// transaction — the release's tax-service call is made before its own transaction
@@ -1016,7 +1018,7 @@ async fn release_for_senior_z(
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     row: &InboxRow,
-    clock: &dyn crate::services::time_budget::Clock,
+    budget_gate: TimeBudgetGate<'_>,
 ) -> Option<Result<FiscalOutcome, FiscalError>> {
     use crate::services::reconciliation::shift_release::{self, ReleaseError};
 
@@ -1071,7 +1073,7 @@ async fn release_for_senior_z(
         cashier,
         dps,
         fn_sign,
-        clock,
+        budget_gate.clock,
     )
     .await
     {
@@ -1093,7 +1095,17 @@ async fn release_for_senior_z(
                 "the senior cashier's Z did not release the shift: {}",
                 refusal.message()
             );
-            Some(refuse_pre_acquire(pool, row, "SHIFT_RELEASE_REFUSED_AT_Z", refusal.code()).await)
+            // One of these is "try again later": the tax service could not be asked.
+            Some(
+                refuse_pre_acquire_with(
+                    pool,
+                    row,
+                    "SHIFT_RELEASE_REFUSED_AT_Z",
+                    refusal.code(),
+                    budget_gate.try_again_key,
+                )
+                .await,
+            )
         }
         Err(ReleaseError::Internal(e)) => {
             tracing::error!(
@@ -1118,11 +1130,32 @@ pub(crate) async fn refuse_pre_acquire(
     event_type: &'static str,
     code: &'static str,
 ) -> Result<FiscalOutcome, FiscalError> {
+    refuse_pre_acquire_with(pool, row, event_type, code, TryAgainKey::Recorded).await
+}
+
+/// [`refuse_pre_acquire`] whose code may be a "try again later" one: `try_again_key` says what
+/// becomes of the row then ([`refused_key`]).
+async fn refuse_pre_acquire_with(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    event_type: &'static str,
+    code: &'static str,
+    try_again_key: TryAgainKey,
+) -> Result<FiscalOutcome, FiscalError> {
     let fe = FiscalError::ShiftGuardRefused {
         request_id: row.request_id,
         code,
     };
-    match terminalise_inbox_pre_acquire(pool, row, event_type, code_of(&fe)).await? {
+    match terminalise_inbox_pre_acquire_with(
+        pool,
+        row,
+        event_type,
+        code_of(&fe),
+        None,
+        try_again_key,
+    )
+    .await?
+    {
         PreAcquireTerminalise::Terminalised => Err(fe),
         PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, row.request_id).await,
     }
@@ -1143,7 +1176,8 @@ pub(crate) async fn refuse_pre_acquire(
 /// Safe by construction: the lease (`NEW → PROCESSING`) is taken in the transaction that mints
 /// the document, so a row still `NEW` proves this request minted nothing; the delete is guarded
 /// `WHERE status = 'NEW'` and never drops a `PROCESSING` / `DONE` / `REJECTED` row (a refusal
-/// that terminalised its row keeps it, and its repeat is answered from it as before). ONE short
+/// that terminalised its row keeps it, and its repeat is answered from it as before; a "try again
+/// later" one decided after the lease has already deleted it, [`refused_key`]). ONE short
 /// transaction: the guarded delete and, only if it deleted, its Info audit row
 /// `INGRESS_NEW_ROW_RELEASED` keyed by the request id, with the refusal's code and the document
 /// type — no network, no crypto (invariant #1). A failed release (a busy database) is recorded as
@@ -1264,16 +1298,23 @@ async fn terminalise_inbox_pre_acquire(
     event_type: &'static str,
     code: &'static str,
 ) -> Result<PreAcquireTerminalise, FiscalError> {
-    terminalise_inbox_pre_acquire_with(pool, row, event_type, code, None).await
+    // Always recorded: a "try again later" code goes through the `_with` door, which can free the
+    // key (`refused_key`).
+    debug_assert!(!refused_key::is_try_again(code), "{code}");
+    terminalise_inbox_pre_acquire_with(pool, row, event_type, code, None, TryAgainKey::Recorded)
+        .await
 }
 
-/// [`terminalise_inbox_pre_acquire`] whose audit payload also carries `extra`'s fields.
+/// [`terminalise_inbox_pre_acquire`] whose audit payload also carries `extra`'s fields, and which
+/// — for a "try again later" code with `try_again_key` `Freed` — deletes the row instead of
+/// recording it `REJECTED`, in the same transaction ([`refused_key`]).
 async fn terminalise_inbox_pre_acquire_with(
     pool: &SqlitePool,
     row: &InboxRow,
     event_type: &'static str,
     code: &'static str,
     extra: Option<serde_json::Map<String, serde_json::Value>>,
+    try_again_key: TryAgainKey,
 ) -> Result<PreAcquireTerminalise, FiscalError> {
     let request_id = row.request_id;
     let mut payload = serde_json::json!({
@@ -1291,14 +1332,6 @@ async fn terminalise_inbox_pre_acquire_with(
             let id_hex = hex_encode_lower(&request_id);
             match ingress_inbox::acquire_lease(tx, &request_id).await? {
                 Some(_leased) => {
-                    let marked =
-                        ingress_inbox::mark_rejected_if_processing_tx(tx, &request_id).await?;
-                    if !marked {
-                        return Err(anyhow::anyhow!(
-                            "terminalise_inbox_pre_acquire: just-leased inbox row {id_hex} \
-                             was not PROCESSING (single-writer invariant breach)"
-                        ));
-                    }
                     audit_log::append_tx(
                         tx,
                         "ingress_inbox",
@@ -1309,6 +1342,16 @@ async fn terminalise_inbox_pre_acquire_with(
                         Some(&payload),
                     )
                     .await?;
+                    let settled =
+                        refused_key::free_refused_tx(tx, try_again_key, &request_id, code).await?
+                            || ingress_inbox::mark_rejected_if_processing_tx(tx, &request_id)
+                                .await?;
+                    if !settled {
+                        return Err(anyhow::anyhow!(
+                            "terminalise_inbox_pre_acquire: just-leased inbox row {id_hex} \
+                             was not PROCESSING (single-writer invariant breach)"
+                        ));
+                    }
                     Ok::<PreAcquireTerminalise, anyhow::Error>(PreAcquireTerminalise::Terminalised)
                 }
                 // Row was not NEW — a race/replay; do NOT terminalise.
@@ -1388,7 +1431,7 @@ pub async fn run(
                 // (`shift_release`); then the normal Z below closes it.
                 if row.operation_type == "Z_REPORT" {
                     if let Some(refused) =
-                        release_for_senior_z(pool, dps, fn_sign, row, budget_gate.clock).await
+                        release_for_senior_z(pool, dps, fn_sign, row, budget_gate).await
                     {
                         return refused;
                     }
@@ -1676,6 +1719,7 @@ async fn run_staged(
             "INLINE_CASHIER_SHIFT_OPEN_ELSEWHERE",
             code_of(&fe),
             Some(extra),
+            budget_gate.try_again_key,
         )
         .await?
         {
@@ -1736,6 +1780,7 @@ async fn run_staged(
         request_id,
         command,
         beside_closing,
+        budget_gate.try_again_key,
     )
     .await
     {
@@ -1790,8 +1835,9 @@ async fn run_staged(
             return resolve_against_ledger(pool, request_id).await;
         }
         WorkerProcessResult::Rejected { reason } => {
-            // stage_acquire ALREADY terminalised the inbox (REJECTED + audit);
-            // map ONLY — do NOT re-terminalise (CORRECTION 5).
+            // stage_acquire ALREADY settled the inbox row (REJECTED + audit, or — a client's
+            // "try again later" — deleted, `refused_key`); map ONLY — do NOT re-terminalise
+            // (CORRECTION 5).
             return Err(map_rejection(&reason, request_id));
         }
     };
@@ -2363,7 +2409,7 @@ async fn reissue_never_left(
         fn_sign,
         &derived,
         command,
-        budget_gate,
+        budget_gate.for_the_gateways_own_request(),
     ))
     .await;
 
@@ -3481,7 +3527,7 @@ async fn mint_offline_session_begin(
         fn_sign,
         &synth_row,
         command,
-        budget_gate,
+        budget_gate.for_the_gateways_own_request(),
     ));
     match begin_run.await {
         Ok(outcome) if outcome.document_state == DocState::OfflineLocalAck => Ok(()),
@@ -3559,15 +3605,12 @@ async fn run_z_dispatch(
     match quiesce_shift_before_z(pool, &fiscal_number, shift_id).await {
         Ok(QuiescenceOutcome::Clear) => {}
         Ok(QuiescenceOutcome::Pending { blocking }) => {
-            // STOP-S6 ruling (B): the retryable Z-quiescence-pending is CARRIED
-            // on `OfflineRefused{Z_QUIESCENCE_PENDING}` (503) for boundary
-            // discipline — a dedicated `FiscalError::QuiescencePending` variant +
-            // a handler-aware SAME-KEY retry is a NAMED RESIDUAL (option C,
-            // co-scoped with the recovery increment).  Seam obligation:
-            // terminalise the inbox REJECTED (a same-key replay then resolves to
-            // 422 INBOX_REJECTED — NOT "shift closed with error"; no Z issued).
-            // Client contract: retry the close with a NEW idempotency key after
-            // the runtime drives the blockers issued.
+            // The retryable Z-quiescence-pending is CARRIED on
+            // `OfflineRefused{Z_QUIESCENCE_PENDING}` (503).  Nothing of this Z
+            // exists yet, so a client's request leaves no row (`refused_key`):
+            // once the receipts are settled the SAME key closes the shift, and so
+            // does a new one.  The automatic Z's own request keeps its row
+            // `REJECTED` (its attempts are counted, `internal_attempts`).
             let fe = FiscalError::OfflineRefused {
                 request_id,
                 code: codes::Z_QUIESCENCE_PENDING,
@@ -3597,11 +3640,13 @@ async fn run_z_dispatch(
                 Some(&payload),
             )
             .await;
-            return match terminalise_inbox_pre_acquire(
+            return match terminalise_inbox_pre_acquire_with(
                 pool,
                 row,
                 "INLINE_Z_QUIESCENCE_PENDING",
                 code_of(&fe),
+                None,
+                budget_gate.try_again_key,
             )
             .await?
             {

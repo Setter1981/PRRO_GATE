@@ -24,6 +24,8 @@ pub mod key_validity;
 pub use auto_z::{run_auto_z_if_over_limit, AutoZOutcome};
 pub mod kvt2_advance;
 pub mod mac_recovery;
+/// What a refusal "try again later" (HTTP 503) does with its request's inbox row.
+pub mod refused_key;
 /// CS-3 3.2 PR4 — the §4.4-gated engine mapper (`RawSendReply` + doc_type → `SendResponse`).
 pub(crate) mod shadow_map;
 /// TEMPORARY (design "a new shift during a long outage", slice 2; slice 6 removes it) — the

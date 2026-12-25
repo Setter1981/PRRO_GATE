@@ -469,12 +469,34 @@ async fn binding_node_blocked_terminalises_inbox() {
         .await
         .expect_err("blocked node → refusal");
     assert!(
-        matches!(err, FiscalError::OfflineRefused { .. }),
+        matches!(
+            err,
+            FiscalError::OfflineRefused {
+                code: "NODE_BLOCKED",
+                ..
+            }
+        ),
         "got {err:?}"
     );
     assert_eq!(
-        read_inbox_status(app.db(), &row.request_id).await,
-        "REJECTED"
+        prro::runtime::ingress::handler::http_status_for_error_code("NODE_BLOCKED"),
+        503
+    );
+    // PRRO_GATE-hxu9, item 4: a "try again later" with no document leaves the key free.
+    let (rows, documents, refusals): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM ingress_inbox WHERE request_id = ?1), \
+                (SELECT COUNT(*) FROM fiscal_documents WHERE request_id = ?1), \
+                (SELECT COUNT(*) FROM audit_log WHERE entity_id = lower(hex(?1)) \
+                    AND event_type = 'STAGE_ACQUIRE_BLOCKED_REFUSED')",
+    )
+    .bind(&row.request_id[..])
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        (rows, documents, refusals),
+        (0, 0, 1),
+        "no row, no document under the request id; the refusal's audit row is there"
     );
 }
 

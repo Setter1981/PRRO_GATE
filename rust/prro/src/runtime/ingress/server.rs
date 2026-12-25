@@ -76,7 +76,8 @@ use super::dto::{
 };
 use super::fronts::StatusNotes;
 use super::handler::{
-    handle_command, replay_answer, reserved_key_refusal, IngressBody, IngressResponse,
+    blank_key_refusal, handle_command, replay_answer, reserved_key_refusal, IngressBody,
+    IngressResponse,
 };
 use super::seam::WritePathEntry;
 
@@ -605,8 +606,9 @@ async fn status_get(
 ///   key; an X report is never recorded). No receipt was issued under it. A request still on its
 ///   way can arrive later: ask once its own connection is closed, and a moment later once more
 ///   before giving the sale up.
-/// - `400 BAD_REQUEST_KEY`: `key` missing, empty, given twice, or not percent-encoded UTF-8;
-///   `422 IDEMPOTENCY_KEY_RESERVED` as on the POST; `403 FN_FORBIDDEN`: another register's number.
+/// - `400 BAD_REQUEST_KEY`: `key` missing, empty or white space only (as on the POST), given
+///   twice, or not percent-encoded UTF-8; `422 IDEMPOTENCY_KEY_RESERVED` as on the POST;
+///   `403 FN_FORBIDDEN`: another register's number.
 ///
 /// **The key is percent-decoded only** ([`request_key`]): a space is `%20`, a plus may be sent as
 /// it is or as `%2B`. Other query parameters are ignored, as on the other routes.
@@ -632,7 +634,9 @@ async fn request_get(
         }
     };
     let asked_as = request_id_to_string(RequestId::new().as_bytes());
-    if let Some(refusal) = reserved_key_refusal(&key, &asked_as) {
+    if let Some(refusal) =
+        blank_key_refusal(&key, &asked_as).or_else(|| reserved_key_refusal(&key, &asked_as))
+    {
         return into_axum_response(refusal);
     }
     match ingress_inbox::find_by_key(&state.main_pool, &state.listener_fn, &key).await {
@@ -690,9 +694,6 @@ fn request_key(query: &str) -> Result<String, &'static str> {
         (None, _) => return Err("`key` is missing"),
         (Some(_), Some(_)) => return Err("`key` is given more than once"),
     };
-    if key.is_empty() {
-        return Err("`key` is empty");
-    }
     Ok(key)
 }
 
@@ -1303,6 +1304,96 @@ mod tests {
         let ordinary = shift_open_json().replace("\"k-1\"", "\"k-offline-reissue-1\"");
         let resp = app
             .oneshot(post("/v1/ingress/webcheck", ordinary))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    /// An idempotency key with nothing in it — empty, spaces, a tab — is refused
+    /// `400 BAD_REQUEST_KEY` by the POST and by `GET /v1/request/:fn` alike, before anything is
+    /// recorded: no inbox row, no audit row. An X report, which keeps no key, is refused too. A
+    /// key that has anything in it is taken exactly as sent, its own spaces included.
+    #[tokio::test]
+    async fn a_blank_idempotency_key_is_refused_before_the_inbox() {
+        let (_d, state) = fresh_state().await;
+        let pool = state.main_pool.clone();
+        let app = router(state);
+        let sent_with =
+            |key: &str| shift_open_json().replace("\"k-1\"", &serde_json::to_string(key).unwrap());
+        let recorded = || async {
+            let of = |table: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            };
+            (of("ingress_inbox").await, of("audit_log").await)
+        };
+        let (rows, audits) = recorded().await;
+        assert_eq!(rows, 0);
+        for (key, query) in [
+            ("", ""),
+            (" ", "%20"),
+            ("   ", "%20%20%20"),
+            ("\t", "%09"),
+            (" \t\r\n", "%20%09%0D%0A"),
+        ] {
+            let x_report = sent_with(key).replace("\"SHIFT_OPEN\"", "\"X_REPORT\"");
+            let asked = [
+                post("/v1/ingress/webcheck", sent_with(key)),
+                post("/v1/ingress/webcheck", x_report),
+                get(&format!("/v1/request/{FN}?key={query}")),
+            ];
+            let mut answers = Vec::new();
+            for request in asked {
+                let resp = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{key:?}");
+                let mut body = body_json(resp).await;
+                assert_eq!(body["error_code"], "BAD_REQUEST_KEY", "{key:?}");
+                assert_eq!(body["request_id"].as_str().unwrap().len(), 32, "{key:?}");
+                // Each answer has an id of its own; everything else is one and the same body.
+                body["request_id"] = serde_json::Value::Null;
+                answers.push(body);
+            }
+            assert_eq!(answers[0], answers[1], "{key:?}");
+            assert_eq!(
+                answers[0], answers[2],
+                "{key:?}: the POST and the GET agree"
+            );
+            assert_eq!(recorded().await, (0, audits), "{key:?}: nothing recorded");
+        }
+        // A key beside them works, and is not trimmed: `GET` finds it only as it was sent.
+        let kept = ingress_inbox::NewInboxEntry {
+            request_id: [7; 16],
+            fiscal_number: FN.to_string(),
+            protocol: Protocol::Rest,
+            operation_type: "SHIFT_OPEN".to_string(),
+            idempotency_key: " k 1 ".to_string(),
+            payload_json: "{}".to_string(),
+            payload_sha256_canonical: [0; 32],
+            correlation_id: None,
+            signed_by_cashier_id: None,
+            driver_id: None,
+            business_ts: None,
+            total_sum_kop: None,
+        };
+        ingress_inbox::insert(&pool, &kept).await.unwrap();
+        for (query, status) in [
+            ("%20k%201%20", StatusCode::ACCEPTED),
+            ("k%201", StatusCode::NOT_FOUND),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(get(&format!("/v1/request/{FN}?key={query}")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status, "{query}");
+        }
+        let resp = app
+            .oneshot(post("/v1/ingress/webcheck", sent_with(" k 2")))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);

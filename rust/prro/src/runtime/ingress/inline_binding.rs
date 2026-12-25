@@ -201,10 +201,12 @@ impl InlineWritePath {
     /// ([`inline::release_refused_request`], PRRO_GATE-91d): every `Err` of the request, the
     /// binding's own before [`inline::run`] included, releases the inbox row if it is still `NEW`
     /// (guarded; a terminalised or leased row is kept), so the same request sent again is a first
-    /// request. Inside the detached task, so a client who hung up leaves no `NEW` row behind
-    /// either. A cancelled task (the runtime shutting down) or a panic never gets here: the boot
-    /// reaper keeps that case. The release runs under the register's write lease, taken FIRST
-    /// and held across the whole request.
+    /// request. (A refusal "try again later" decided after the lease has already freed its key in
+    /// its own transaction — `write_path::refused_key` — and finds nothing to do here.) Inside the
+    /// detached task, so a client who hung up leaves no `NEW` row behind either. A cancelled task
+    /// (the runtime shutting down) or a panic never gets here: the boot reaper keeps that case.
+    /// The release runs under the register's write lease, taken FIRST and held across the whole
+    /// request.
     async fn fiscalize_attached(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
         // ONE registry for the whole request: the signer, the channel and the address all
         // come from the registry in force when the request arrived, even if another one is
@@ -284,9 +286,12 @@ impl InlineWritePath {
         // The register's keys, so a session BEGIN inside an open shift is signed with the
         // shift opener's key (E11 / E11b — `inline::begin_signer`).
         // The registers whose lost code-request answer is settled before an online document.
+        // A client's request: refused "try again later" (503) with no document, it leaves no row,
+        // so the same request sent again is carried out (`write_path::refused_key`).
         let budget_gate = budget_gate
             .with_register_keys(binding)
-            .with_unsettled_codes(self.app.unsettled_codes());
+            .with_unsettled_codes(self.app.unsettled_codes())
+            .with_try_again_key_freed();
         // Whose key signs this request (migration 022: several operators per register,
         // each with their own key). A cashier the register cannot sign for is refused
         // HERE, under the lease and before anything is acquired: nothing is minted, the
