@@ -875,11 +875,7 @@ pub(super) async fn cash_carry_post(
 /// The section «Шапка чека» of the register's settings page: the five values of the header. While
 /// a requisite is empty — what the status calls `HEADER_INCOMPLETE`, by the same predicate — the
 /// card is unfolded and names it.
-fn header_section(
-    base: &str,
-    csrf: &str,
-    register: &fiscal_number_config::FnConfig,
-) -> String {
+fn header_section(base: &str, csrf: &str, register: &fiscal_number_config::FnConfig) -> String {
     let empty: Vec<&str> = HeaderValues::from(register)
         .empty_fields()
         .into_iter()

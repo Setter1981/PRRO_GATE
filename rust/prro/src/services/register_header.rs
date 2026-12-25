@@ -110,10 +110,7 @@ pub enum HeaderRefusal {
          windows-1251 does not have",
         .field.words(), *.character as u32
     )]
-    Character {
-        field: HeaderField,
-        character: char,
-    },
+    Character { field: HeaderField, character: char },
 }
 
 #[cfg(test)]

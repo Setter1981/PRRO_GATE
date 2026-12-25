@@ -100,10 +100,7 @@ async fn refused(g: &Gateway, change: HeaderChange) -> HeaderChangeObstacle {
                 HeaderChangeObstacle::Shift { state } => assert!(text.contains(state), "{text}"),
                 HeaderChangeObstacle::Document {
                     document_id, state, ..
-                } => assert!(
-                    text.contains(document_id) && text.contains(state),
-                    "{text}"
-                ),
+                } => assert!(text.contains(document_id) && text.contains(state), "{text}"),
             }
             obstacle
         }
@@ -319,7 +316,11 @@ async fn a_tail_is_rechained_after_the_names_changed() {
     deliver(&g).await;
 
     assert_eq!(audit_rows(pool, EVENT_TAIL_RECHAINED).await.len(), 1);
-    assert_ne!(signed(pool, sale).await, bytes, "fixture: it was re-chained");
+    assert_ne!(
+        signed(pool, sale).await,
+        bytes,
+        "fixture: it was re-chained"
+    );
     for idem in ["off-a", "off-b"] {
         assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
     }
@@ -627,11 +628,10 @@ async fn a_number_is_refused_while_a_document_rests_prepared() {
                 tokio::time::timeout(Duration::from_secs(20), gate.asked.notified())
                     .await
                     .expect("a signature is asked for");
-                let resting: Vec<String> =
-                    sqlx::query_scalar("SELECT state FROM fiscal_documents")
-                        .fetch_all(pool)
-                        .await
-                        .unwrap();
+                let resting: Vec<String> = sqlx::query_scalar("SELECT state FROM fiscal_documents")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
                 assert_eq!(resting, ["PREPARED"], "fixture");
                 let obstacle = refused(&g, tax_number("87654321")).await;
                 gate.release.notify_one();

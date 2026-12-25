@@ -191,13 +191,7 @@ async fn the_writer_refuses_by_field_and_writes_once() {
         ..HeaderChange::default()
     };
     assert!(set(numbers.clone()).await.unwrap());
-    let second = row(
-        NAME,
-        "Кіоск 2",
-        ADDRESS,
-        "87654321",
-        Some("210987654321"),
-    );
+    let second = row(NAME, "Кіоск 2", ADDRESS, "87654321", Some("210987654321"));
     assert_eq!(stored(db).await, second);
     assert!(!set(numbers).await.unwrap(), "the same again");
     let no_vat = HeaderChange {
@@ -367,7 +361,8 @@ async fn the_settings_page_names_what_is_missing_and_changes_the_header() {
     assert_eq!(r.status.as_u16(), 400);
     let text = visible_text(&r.body);
     assert!(
-        text.contains("зміну каси не закрито (стан: відкрита)") && text.contains("Нічого не змінено"),
+        text.contains("зміну каси не закрито (стан: відкрита)")
+            && text.contains("Нічого не змінено"),
         "{text}"
     );
     assert_eq!(stored(s.db()).await, after);
