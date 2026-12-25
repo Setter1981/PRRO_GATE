@@ -211,6 +211,8 @@ pub async fn update_header_tx(
     Ok(res.rows_affected())
 }
 
+/// The three texts of the header, unchecked and unaudited: a fixture of the tests. The product
+/// changes a header through `admin_w4_z0::set_register_header_by`.
 pub async fn update_org_metadata(
     pool: &SqlitePool,
     fn_id: &str,

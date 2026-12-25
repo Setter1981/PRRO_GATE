@@ -372,6 +372,51 @@ async fn the_settings_page_names_what_is_missing_and_changes_the_header() {
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
 }
 
+/// The flat form of «Нова каса» demands the header by the same check: refused by the field's name,
+/// no register added; whole — added.
+#[tokio::test]
+async fn the_new_register_form_demands_the_header() {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let other = "4000000056";
+    for (name, point, address, says) in [
+        (
+            "",
+            POINT,
+            ADDRESS,
+            Some("Поле «Назва підприємства» порожнє"),
+        ),
+        (NAME, "", ADDRESS, Some("Поле «Назва точки» порожнє")),
+        (NAME, POINT, " ", Some("Поле «Адреса» порожнє")),
+        (NAME, POINT, "Київ → Львів", Some("символ «→» (U+2192)")),
+        (NAME, POINT, ADDRESS, None),
+    ] {
+        let fields = [
+            ("csrf", csrf.as_str()),
+            ("fn", other),
+            ("tax_number", "12345678"),
+            ("fiscal_mode", "test"),
+            ("org_name", name),
+            ("point_name", point),
+            ("org_address", address),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", "0"),
+            ("max_offline_codes", "0"),
+        ];
+        let r = send(&s.router, post("/nova-kasa", Some(&cookie), &fields)).await;
+        let text = visible_text(&r.body);
+        let added = fn_repo::get(s.db(), other).await.unwrap().is_some();
+        match says {
+            Some(says) => {
+                assert_eq!(r.status.as_u16(), 400, "{says}: {text}");
+                assert!(text.contains(says), "{says}: {text}");
+                assert!(!added, "{says}");
+            }
+            None => assert!(r.status.as_u16() == 200 && added, "{text}"),
+        }
+    }
+}
+
 // ── the command line ────────────────────────────────────────────────────────
 
 /// Both databases migrated, no register; the config file.
