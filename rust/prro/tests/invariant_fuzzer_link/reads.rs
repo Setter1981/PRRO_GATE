@@ -38,8 +38,9 @@
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
 //! confirmation is right. After the faults end and within the settle's bound a Z sent again with a
-//! NEW key must be accepted (the refused request is over for good: its own key answers
-//! `INBOX_REJECTED`, `inline_map::codes::Z_QUIESCENCE_PENDING`).
+//! NEW key must be accepted (the refused request left no record: its own key is asked again at the
+//! end of the case, as every key is, and is then a Z of its own or refused over the closed shift —
+//! never `INBOX_REJECTED`, the link lane's P14).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;

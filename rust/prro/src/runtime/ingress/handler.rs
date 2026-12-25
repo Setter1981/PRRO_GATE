@@ -162,6 +162,10 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
         // shift-state codes; all are client/control 422s, NOT NO_OPEN_SHIFT.
         | "SHIFT_ALREADY_OPEN"
+        // A SHIFT_OPEN that names no cashier; a Z / shift close by a cashier who neither opened
+        // the shift nor is a senior one: pre-mint, nothing issued, the request must be changed.
+        | "SHIFT_OPEN_MISSING_CASHIER"
+        | "SHIFT_CLOSE_BY_OTHER_CASHIER"
         | "SHIFT_OPEN_PENDING_DRAIN"
         | "POST_LOCAL_CLOSE_SALE_REFUSED"
         | "OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED"
@@ -223,7 +227,11 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // The declared receipt total must be what the goods are charged (pre-inbox).
         | "DECLARED_TOTAL_MISMATCH"
         | "RECEIPT_DISCOUNT_REFUSED"
-        | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
+        | "RECEIPT_DISCOUNT_NOT_SUPPORTED"
+        // The request's document was made and ended never issued. Not a 503: the same key is
+        // answered the recorded refusal for ever, a NEW key is needed.
+        | "DOC_ABORTED"
+        | "OFFLINE_CODE_POOL_EXHAUSTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" | "BAD_REQUEST_KEY" => 400,
         // Adapter-shell codes (server.rs `adapter_error`) carry their own
         // hard-coded status; listed here so the map stays TOTAL over the
@@ -242,6 +250,10 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // from the 5xx internal-fault bucket.  M1: OfflineRefused carries the
         // PRECISE node-mode code (GOING_ONLINE is retryable, BLOCKED/STOP_MODE
         // need operator action) — all 503; OFFLINE_REFUSED kept as the generic.
+        //
+        // The promise of EVERY 503 here: nothing was issued, send the SAME request (same key)
+        // again later. A refusal that minted no document leaves no recorded request
+        // (`write_path::refused_key`), so a code placed here frees its key by itself.
         "OFFLINE_REFUSED"
         // The shift release could not ask the tax service for its latest check; retry.
         | "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE"
@@ -277,24 +289,60 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SHIFT_DURATION_LIMIT_EXCEEDED"
         | "OFFLINE_SESSION_LIMIT_EXCEEDED"
         | "OFFLINE_MONTH_LIMIT_EXCEEDED"
-        // PR-Z2 (STOP-S6 ruling B) — a live Z hit C10 quiescence-pending: the
-        // shift still has in-flight receipts.  RETRYABLE 503; the operator
-        // retries the close with a NEW idempotency key after the blockers drain.
+        // An offline shift open / close with no offline session, or with no offline code for it.
+        // Nothing minted.  RETRYABLE 503.
+        | "OFFLINE_LIFECYCLE_NO_SESSION"
+        | "OFFLINE_LIFECYCLE_POOL_EMPTY"
+        // PR-Z2 — a live Z hit C10 quiescence-pending: the shift still has
+        // in-flight receipts.  RETRYABLE 503: once they are settled the same
+        // request closes the shift (and a new key does too).
         | "Z_QUIESCENCE_PENDING" => 503,
         // ledger/internal faults → 500.  SIGN_FAILED is the RS-3 sign-path
         // fault (a real crypto-operation failure, not a node-mode shift).
         // RS-3 A2 (T2/T3): `Internal{code}` carries a structural/runtime-breach
-        // code — SHIFT_MANUAL_RECON is the operator-named manual-recon one;
-        // every other Internal code (the SignError-non-Crypto / StageSendError /
-        // BuildReject / shift-invariant codes) also resolves to 500 via the
-        // `_ => 500` fallback, so the map stays total over the Internal bucket.
+        // code. EVERY code the gateway can answer is named in this map, the 500s
+        // too (`tests/every_refusal_code_has_a_status.rs`): a code nobody gave a
+        // status must fail a test, not read as "unknown, ask" to the caller.
         "INBOX_LEDGER_DRIFT"
         | "LEDGER_CORRUPTION"
         | "LEDGER_READ_FAILED"
         | "PAYMENT_LOOKUP_FAILED"
+        | "TAX_CONFIG_DRIFT"
         | "NOT_SIGNABLE"
         | "SIGN_FAILED"
         | "SHIFT_MANUAL_RECON"
+        | "SHIFT_IN_ERROR"
+        | "SHIFT_INVARIANT_VIOLATION"
+        | "MISSING_PROFILE_BINDING"
+        | "INVALID_PAYLOAD"
+        | "SIGNER_ID_MISSING"
+        | "SHIFT_MISSING_FOR_FISCAL_DOC"
+        | "SHIFT_ID_MISMATCH"
+        | "CROSS_FN_MISMATCH"
+        | "SIGN_INTERNAL"
+        | "SEND_INTERNAL"
+        | "ACQUIRE_INTERNAL"
+        | "DISPATCH_INTERNAL"
+        | "Z_DISPATCH_INTERNAL"
+        | "REPLAY_LEDGER_DRIFT"
+        | "INBOX_TERMINALISE_FAILED"
+        // The offline acknowledgement's structural refusals.
+        | "OFFLINE_NODE_ONLINE_RACE"
+        | "OFFLINE_NO_ACTIVE_SESSION"
+        | "OFFLINE_SHIFT_NOT_OPENED"
+        | "OFFLINE_DOC_STATE_CONFLICT"
+        | "OFFLINE_CROSS_FN_MISMATCH"
+        | "OFFLINE_DOC_NOT_FOUND"
+        | "OFFLINE_UNSTAMPED_BARE_MAC_ABORTED"
+        // `BuildReject`: a row that passed the ingress and cannot be built.
+        | "MISSING_DRIVER_ID"
+        | "MISSING_BUSINESS_TS"
+        | "MISSING_TOTAL_FOR_SALE"
+        | "UNSUPPORTED_OPERATION"
+        | "Z_CLASS_REQUIRES_AGGREGATION"
+        | "PAYLOAD_HASH_MISMATCH"
+        | "INVALID_IDENTITY"
+        | "INTERNAL_ERROR"
         | "INTERNAL" => 500,
         _ => 500,
     }
@@ -419,6 +467,23 @@ pub(super) fn reserved_key_refusal(
                     .to_string(),
             )
         })
+}
+
+/// The refusal of an idempotency key with nothing in it — empty, or white space only — or `None`:
+/// one check for the POST and for `GET /v1/request/:fn` (`400 BAD_REQUEST_KEY`). Every request
+/// sent with such a key would be one and the same request, so a till that forgot the key would be
+/// answered its first receipt for every later one. Any other key is taken exactly as sent.
+pub(super) fn blank_key_refusal(
+    idempotency_key: &str,
+    request_id_hex: &str,
+) -> Option<IngressResponse> {
+    idempotency_key.trim().is_empty().then(|| {
+        err(
+            request_id_hex,
+            "BAD_REQUEST_KEY",
+            "the idempotency key is empty".to_string(),
+        )
+    })
 }
 
 /// What a request already recorded (`row`) is answered now — the ONE answer of a repeated POST
@@ -954,6 +1019,11 @@ async fn handle_command_unobserved(
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let rid_hex = request_id_to_string(&request_id);
 
+    // A key with nothing in it is no key: refused before anything is read or written.
+    if let Some(refusal) = blank_key_refusal(&cmd.idempotency_key, &rid_hex) {
+        return refusal;
+    }
+
     // The idempotency keys the gateway gives its own re-issues (a send that never left,
     // `fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) are not a client's to use: refused
     // before anything is read or written.
@@ -1236,10 +1306,11 @@ async fn handle_command_unobserved(
                 // when a document's truth is unknown, left it `PROCESSING` for
                 // recovery; one that created nothing RELEASED it (the still-`NEW`
                 // row deleted with an Info audit row by the production binding,
-                // PRRO_GATE-91d — the same request sent again is a first
-                // request).  The handler therefore does NOT release the row and
-                // does NOT re-audit — it only translates the typed refusal to its
-                // HTTP envelope.
+                // PRRO_GATE-91d; a "try again later" refusal decided after the
+                // lease deletes it in its own transaction, `refused_key` — the
+                // same request sent again is a first request).  The handler
+                // therefore does NOT release the row and does NOT re-audit — it
+                // only translates the typed refusal to its HTTP envelope.
                 FiscalError::ShiftNotOpen { .. } => err(
                     &rid_hex,
                     "NO_OPEN_SHIFT",

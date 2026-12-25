@@ -551,6 +551,10 @@ pub struct TimeBudgetGate<'a> {
     /// switch of the test-only seam `write_path::shift_beside_closing`: closed by default, and
     /// in a build without `test-support` it holds nothing and the seam answers `false`.
     pub beside_closing: crate::services::write_path::shift_beside_closing::BesideClosingSwitch,
+    /// What a refusal "try again later" (503) that minted no document does with the request's
+    /// inbox row (`write_path::refused_key`). `Recorded` by default; only the ingress binding
+    /// frees the key, and the write path's own sub-runs put `Recorded` back.
+    pub try_again_key: crate::services::write_path::refused_key::TryAgainKey,
 }
 
 impl<'a> TimeBudgetGate<'a> {
@@ -563,7 +567,22 @@ impl<'a> TimeBudgetGate<'a> {
             unsettled_codes: None,
             lifted: Default::default(),
             beside_closing: Default::default(),
+            try_again_key: Default::default(),
         }
+    }
+
+    /// The same gate for a request of the ingress: a refusal "try again later" that minted no
+    /// document frees the request's key (see `try_again_key`).
+    pub fn with_try_again_key_freed(mut self) -> Self {
+        self.try_again_key = crate::services::write_path::refused_key::TryAgainKey::Freed;
+        self
+    }
+
+    /// The same gate for a request the write path makes itself inside another one (a session
+    /// BEGIN, the offline re-issue): every refusal keeps its row (see `try_again_key`).
+    pub fn for_the_gateways_own_request(mut self) -> Self {
+        self.try_again_key = crate::services::write_path::refused_key::TryAgainKey::Recorded;
+        self
     }
 
     /// The same gate with the slice-2 seam OPEN: an offline shift open beside a shift closing in

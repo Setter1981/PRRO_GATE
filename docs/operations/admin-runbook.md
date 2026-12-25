@@ -443,7 +443,9 @@ did not find any («ДПС не знайшла документ» — the regist
 manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
 service cash or a cash advance, issued online or offline, the shift's Z report is refused
 (`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
-such a document only, and the refusal itself names the document and what to do. Another receipt with a
+such a document only, and the refusal itself names the document and what to do. The refused Z is not
+recorded: once the document is settled, the same request (or one with a new key) is the Z. Another
+receipt with a
 tax-service number waiting in manual reconciliation (an offline one whose delivery was refused) holds
 the Z report the same way: the page then says «Документ № … (…) очікує рішення … Зверніться до
 адміністратора.»
@@ -1003,13 +1005,30 @@ times.
 | … `422 FISCAL_REJECTED` | Refused by the tax service, or ruled "not accepted" by a person (`error_message` ends `ruled not accepted`). No receipt stands under the key; the sale, if still wanted, goes under a new key. |
 | … `422 INBOX_REJECTED` | The request is closed and no receipt stands under it: a new key is right. As a rule nothing was ever issued; the one exception is an offline receipt cancelled together with an earlier one ruled "not accepted" — the customer has the paper, and the sale is to be issued again. |
 | … `500 INBOX_LEDGER_DRIFT` | For support. |
-| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
-| `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
+| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted, or refused "try again later" (`503`) with no document made (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
+| `400 BAD_REQUEST_KEY` | `key` is missing, empty or nothing but spaces, given twice, or not percent-encoded UTF-8. |
 | `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
 | `403 FN_FORBIDDEN` | Another register's number: each address answers for its own register. |
 | any `500`, any `503`, no answer | Unknown. NOT "no receipt": ask again (`500 INBOX_LEDGER_DRIFT` — support). |
 | `404` without the code `REQUEST_NOT_FOUND` | Unknown: this gateway does not have the route (below). |
 
+**What a refused `POST` means, by its status**, and what to do with the key:
+
+| Status | Meaning | The key |
+|---|---|---|
+| `422` | Refused, nothing issued. Among them `SHIFT_OPEN_MISSING_CASHIER` (a shift open that names no cashier), `SHIFT_CLOSE_BY_OTHER_CASHIER` (a Z by a cashier who neither opened the shift nor is a senior one), `DOC_ABORTED` (the document was made and is over) — they used to read `500`. | Put right what the code names, then a new key. |
+| `503` | Nothing issued: the register is not working, or its state does not allow it now. | **The same key**, later: once the cause is gone the repeat is carried out as a new request, once. This holds for `NODE_GOING_ONLINE`, `NODE_BLOCKED`, `NODE_STOP_MODE`, `NODE_CRYPTO_DEGRADED`, `WRITE_GATE_SIBLING_PENDING`, `Z_QUIESCENCE_PENDING`, `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE`, `OFFLINE_LIFECYCLE_NO_SESSION` (an offline register with no offline session), `OFFLINE_LIFECYCLE_POOL_EMPTY` (no offline code left for the shift's document) and the older ones (`DPS_UNREACHABLE`, the offline-code reserve, the time limits). A new key works as well — for a Z too, where this page used to ask for one. |
+| `500` | Unknown: ask here, or repeat under the same key. | The same key. |
+| `400 BAD_REQUEST_KEY` | `idempotency_key` is empty or nothing but spaces: such a key belongs to every request that forgot to fill it. Nothing is recorded. | Fill it. A key with other characters in it is taken as it is, never trimmed. |
+
+- **A `503` decided after the document was made** (the register stopped between the signature and
+  the send, or the send never left and offline is not possible) closes the request: the repeat is
+  answered `422 INBOX_REJECTED` — nothing was issued, and a new key is right. A caller that repeats a
+  `503` under its key and takes a new one on that `422` is right in every case.
+- **A freed request still leaves its trace.** Its `ingress_inbox` row is gone; the audit log keeps the
+  refusal's own row (for example `STAGE_ACQUIRE_STOP_MODE_REFUSED`, `INLINE_Z_QUIESCENCE_PENDING`)
+  and an Info row `INGRESS_NEW_ROW_RELEASED` with the register, the document type and the code,
+  both under the same request id; the problem journal counts the refusal by its code as any other.
 - **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
   than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
   and no `Content-Type`. Read that as "unknown", never as "no request".

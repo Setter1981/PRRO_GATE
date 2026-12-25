@@ -325,6 +325,21 @@ async fn submit_as(
     idem: &str,
     stub: &TaxServiceStub,
 ) -> Result<DocState, String> {
+    let gate = prro::services::time_budget::system_gate();
+    submit_gated(app, cashier, op, payload, total, idem, stub, gate).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_gated(
+    app: &App,
+    cashier: &str,
+    op: &str,
+    payload: &str,
+    total: Option<i64>,
+    idem: &str,
+    stub: &TaxServiceStub,
+    budget_gate: prro::services::time_budget::TimeBudgetGate<'_>,
+) -> Result<DocState, String> {
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let payload_sha256_canonical: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
     let now = chrono::Utc::now().to_rfc3339();
@@ -373,7 +388,7 @@ async fn submit_as(
         &fn_sign(),
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        budget_gate,
     )
     .await
     .map(|o| o.document_state)
@@ -1003,6 +1018,59 @@ async fn p9_an_unreachable_tax_service_is_not_released() {
     let stub = tax_service("SFN-1");
     stub.push_last(Err(DpsError::Transport("tcp connect error".into())));
     assert_refused(false, "", stub, "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE").await;
+}
+
+/// The same refusal of a CLIENT's request — the ingress gate, `with_try_again_key_freed` — is "try
+/// again later" (`503`): no row is left under the key, the refusal's own audit row stays, and
+/// once the tax service answers the same key releases the shift and is its Z: one Z.
+#[tokio::test]
+async fn p9_an_unreachable_tax_service_frees_a_clients_key_and_the_same_key_is_the_z() {
+    let (_dir, app) = ruled_register(false).await;
+    let pool = app.db();
+    set_role(pool, CASHIER, true).await;
+    let freed = prro::services::time_budget::system_gate().with_try_again_key_freed();
+    let z = |stub: TaxServiceStub| {
+        let app = &app;
+        async move {
+            submit_gated(app, CASHIER, "Z_REPORT", "{}", None, "idem-z-later", &stub, freed).await
+        }
+    };
+    let rows = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM ingress_inbox WHERE idempotency_key = 'idem-z-later'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot(pool).await;
+    for refusals in 1..=2 {
+        let stub = tax_service("SFN-1");
+        stub.push_last(Err(DpsError::Transport("tcp connect error".into())));
+        let refused = z(stub).await.expect_err("the release must be refused");
+        assert!(
+            refused.contains("SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE"),
+            "{refused}"
+        );
+        assert!(rows().await.is_empty(), "no row is left under the key");
+        assert_eq!(
+            (
+                audit_count(pool, "SHIFT_RELEASE_REFUSED_AT_Z").await,
+                audit_count(pool, "INGRESS_NEW_ROW_RELEASED").await
+            ),
+            (refusals, refusals)
+        );
+    }
+    assert_eq!(snapshot(pool).await, before, "a refusal changes nothing");
+    assert_eq!(z(z_accepting_tax_service()).await, Ok(DocState::Ack));
+    assert_eq!(rows().await, ["DONE"]);
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(issued, 1, "one Z");
 }
 
 /// The latest check is our OLDER document (the shift's opening one): the answer is behind — "could

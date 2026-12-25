@@ -10,6 +10,12 @@
 //! first request, refused again while the cause stands, carried out once it is gone, and answered
 //! as the replay of that document after that.
 //!
+//! The same for a refusal "try again later" (`503`) decided after the lease — the node's mode, an
+//! unsettled older document, an offline shift document with no session or no code, a Z over
+//! unsettled receipts: its row used to be recorded `REJECTED`, so the request the caller was told
+//! to repeat was answered `422 INBOX_REJECTED` for ever. It is deleted in the refusal's own
+//! transaction (`write_path::refused_key`), unless a document of the request stands.
+//!
 //! Pinned here through the REAL ingress router on a real socket, the real binding and write path,
 //! over a stub tax service and a stub connection probe; plus the release itself on a row in each
 //! inbox status. Made-up register and names; nothing leaves the machine.
@@ -300,8 +306,12 @@ fn request(body: &str) -> String {
 }
 
 async fn post_to(addr: std::net::SocketAddr, body: &str) -> Answer {
+    send_to(addr, &request(body)).await
+}
+
+async fn send_to(addr: std::net::SocketAddr, request: &str) -> Answer {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(request(body).as_bytes()).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out).await;
     Answer::of(&out)
@@ -333,6 +343,7 @@ struct Register {
     tax: Arc<TaxService>,
     probe: Arc<Probe>,
     publisher: RegistryPublisher,
+    write_path: Arc<dyn WritePathEntry>,
     addr: std::net::SocketAddr,
     shutdown: watch::Sender<bool>,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -405,7 +416,7 @@ impl Register {
             listener_fn: FN.into(),
             driver_id: DriverId::new(DRIVER).unwrap(),
             protocol: Protocol::Rest,
-            write_path,
+            write_path: write_path.clone(),
             key_valid_to: None,
             registry: None,
         };
@@ -418,6 +429,7 @@ impl Register {
             tax,
             probe,
             publisher,
+            write_path,
             addr,
             shutdown,
             server,
@@ -507,6 +519,23 @@ impl Register {
 
     async fn exec(&self, sql: &str) {
         sqlx::query(sql).execute(self.pool()).await.unwrap();
+    }
+
+    async fn set_mode(&self, mode: &str) {
+        self.exec(&format!("UPDATE node_state SET mode = '{mode}'"))
+            .await;
+    }
+
+    /// What `GET /v1/request/:fn?key=` answers about the request sent under `idem`.
+    async fn ask(&self, idem: &str) -> Answer {
+        send_to(
+            self.addr,
+            &format!(
+                "GET /v1/request/{FN}?key={idem} HTTP/1.1\r\nHost: localhost\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await
     }
 
     async fn go_offline(&self) {
@@ -952,6 +981,397 @@ async fn a_refusal_that_terminalised_its_row_keeps_it() {
     assert_eq!(reg.audit_rows(RELEASED).await, 0, "nothing released");
     reg.stop().await;
 }
+
+/// A refusal the caller must act on (`422`): a shift open that names no cashier, a Z by a cashier
+/// who neither opened the shift nor is a senior one. Refused, nothing issued — both used to read
+/// `500`, "unknown" — and recorded: the same key is answered the recorded refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_over_the_cashier_is_a_422_and_keeps_its_row() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, false).await;
+    let nobody = command_body("SHIFT_OPEN", "idem-nobody")
+        .replace(&format!("\"cashier_id\":\"{CASHIER}\""), "\"cashier_id\":null");
+    let first = reg.post(&nobody).await;
+    assert_eq!(
+        first.status_and_code(),
+        (422, "SHIFT_OPEN_MISSING_CASHIER"),
+        "{first:?}"
+    );
+    assert_eq!(reg.docs("SHIFT_OPEN").await, 0);
+
+    let open = reg.post(&command_body("SHIFT_OPEN", "idem-by-cashier")).await;
+    assert_eq!(open.status_and_code(), (200, "OK"), "{open:?}");
+    reg.exec("UPDATE shifts SET opened_by_cashier_id = 'somebody-else'")
+        .await;
+    let z = command_body("Z_REPORT", "idem-not-mine");
+    let refused = reg.post(&z).await;
+    assert_eq!(
+        refused.status_and_code(),
+        (422, "SHIFT_CLOSE_BY_OTHER_CASHIER"),
+        "{refused:?}"
+    );
+    assert_eq!(reg.docs("Z_REPORT").await, 0);
+
+    for (body, idem) in [(&nobody, "idem-nobody"), (&z, "idem-not-mine")] {
+        assert_eq!(reg.statuses_of_key(idem).await, ["REJECTED"]);
+        let again = reg.post(body).await;
+        assert_eq!(again.status_and_code(), (422, "INBOX_REJECTED"));
+    }
+    assert_eq!(reg.audit_rows(RELEASED).await, 0, "nothing released");
+    reg.stop().await;
+}
+
+// ─── "try again later" decided after the lease ───────────────────────────────
+
+/// The contract of every `503` that made no document, on ONE key: refused twice with the same
+/// answer, no row left ([`refused_twice_and_the_key_is_free`]); `GET /v1/request/:fn` says the
+/// register holds no such request; and what a support person still finds is beside the release
+/// row, under the same request id — the refusal's own row `event`, one per refusal.
+async fn refused_try_again(reg: &Register, body: &str, idem: &str, code: &str, event: &str) {
+    refused_twice_and_the_key_is_free(reg, body, idem, 503, code).await;
+    let asked = reg.ask(idem).await;
+    assert_eq!(
+        asked.status_and_code(),
+        (404, "REQUEST_NOT_FOUND"),
+        "{asked:?}"
+    );
+    let named: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT r.entity_id) FROM audit_log r JOIN audit_log a \
+           ON a.entity_type = r.entity_type AND a.entity_id = r.entity_id \
+         WHERE r.event_type = 'INGRESS_NEW_ROW_RELEASED' \
+           AND json_extract(r.event_payload_json, '$.code') = ? AND a.event_type = ?",
+    )
+    .bind(code)
+    .bind(event)
+    .fetch_one(reg.pool())
+    .await
+    .unwrap();
+    assert_eq!(named, 2, "each refusal's own audit row {event} is kept");
+}
+
+/// Each node mode that refuses a sale (`503 NODE_*`): the key is free, and once the register is
+/// back in a selling mode the same request is the sale — one document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_mode_refusal_frees_the_key_and_the_sale_goes_once_the_register_sells_again() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    for (mode, code, event) in [
+        (
+            "GOING_ONLINE",
+            "NODE_GOING_ONLINE",
+            "STAGE_ACQUIRE_GOING_ONLINE_REFUSED",
+        ),
+        ("BLOCKED", "NODE_BLOCKED", "STAGE_ACQUIRE_BLOCKED_REFUSED"),
+        (
+            "STOP_MODE",
+            "NODE_STOP_MODE",
+            "STAGE_ACQUIRE_STOP_MODE_REFUSED",
+        ),
+        (
+            "CRYPTO_DEGRADED",
+            "NODE_CRYPTO_DEGRADED",
+            "STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED",
+        ),
+    ] {
+        let idem = format!("idem-mode-{mode}");
+        reg.set_mode(mode).await;
+        refused_try_again(&reg, &sale_body(&idem), &idem, code, event).await;
+        reg.set_mode("ONLINE").await;
+        served_once_then_replayed(&reg, &sale_body(&idem), "SELL").await;
+    }
+    reg.stop().await;
+}
+
+/// An older sale of the register is not settled (`503 WRITE_GATE_SIBLING_PENDING`): the key is
+/// free, and once that sale is settled the same request is the next sale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_sibling_refusal_frees_the_key_and_the_sale_goes_once_the_sibling_is_settled() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    served_once_then_replayed(&reg, &sale_body("idem-older"), "SELL").await;
+    let number: String = sqlx::query_scalar(
+        "SELECT server_fiscal_no FROM fiscal_documents WHERE doc_type = 'SELL'",
+    )
+    .fetch_one(reg.pool())
+    .await
+    .unwrap();
+    reg.exec(
+        "UPDATE fiscal_documents SET state = 'ERROR_RETRYABLE', server_fiscal_no = NULL \
+         WHERE doc_type = 'SELL'",
+    )
+    .await;
+    refused_try_again(
+        &reg,
+        &sale_body("idem-sibling"),
+        "idem-sibling",
+        "WRITE_GATE_SIBLING_PENDING",
+        "write_gate_sibling_pending",
+    )
+    .await;
+    assert_eq!(reg.docs("SELL").await, 1, "nothing minted");
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = ? WHERE doc_type = 'SELL'",
+    )
+    .bind(number)
+    .execute(reg.pool())
+    .await
+    .unwrap();
+    served_once_then_replayed(&reg, &sale_body("idem-sibling"), "SELL").await;
+    reg.stop().await;
+}
+
+/// A shift open on an OFFLINE register that has no offline session (`503
+/// OFFLINE_LIFECYCLE_NO_SESSION`): the key is free, and once a session is open the same request
+/// opens the shift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_session_refusal_frees_the_key_and_the_shift_opens_once_a_session_is_open() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, false).await;
+    reg.seed_codes("NOSESSION", 5).await;
+    let body = command_body("SHIFT_OPEN", "idem-no-session");
+    reg.set_mode("OFFLINE").await;
+    refused_try_again(
+        &reg,
+        &body,
+        "idem-no-session",
+        "OFFLINE_LIFECYCLE_NO_SESSION",
+        "OFFLINE_LIFECYCLE_NO_ACTIVE_SESSION_REFUSED",
+    )
+    .await;
+    assert_eq!(reg.docs("SHIFT_OPEN").await, 0, "nothing minted");
+    reg.set_mode("ONLINE").await;
+    reg.go_offline().await;
+    served_once_then_replayed(&reg, &body, "SHIFT_OPEN").await;
+    reg.stop().await;
+}
+
+/// An offline Z with no offline code left for it (`503 OFFLINE_LIFECYCLE_POOL_EMPTY`): the key
+/// is free, and once codes arrive the same request is the Z.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_empty_refusal_frees_the_key_and_the_z_goes_once_codes_arrive() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    reg.go_offline().await;
+    reg.seed_codes("POOL-A", 4).await;
+    // The session's BEGIN is issued with this sale; then the free codes are gone.
+    served_once_then_replayed(&reg, &sale_body("idem-pool-sale"), "SELL").await;
+    reg.exec("DELETE FROM offline_codes WHERE consumed_at IS NULL")
+        .await;
+    let body = command_body("Z_REPORT", "idem-pool-z");
+    refused_try_again(
+        &reg,
+        &body,
+        "idem-pool-z",
+        "OFFLINE_LIFECYCLE_POOL_EMPTY",
+        "OFFLINE_LIFECYCLE_CODE_POOL_EMPTY_REFUSED",
+    )
+    .await;
+    assert_eq!(reg.docs("Z_REPORT").await, 0, "nothing minted");
+    reg.seed_codes("POOL-B", 2).await;
+    served_once_then_replayed(&reg, &body, "Z_REPORT").await;
+    reg.stop().await;
+}
+
+/// A register whose shift's sale is not settled yet, and its Z under `idem`, refused `503
+/// Z_QUIESCENCE_PENDING` twice; the sale is then settled.
+async fn a_z_refused_over_an_unsettled_sale(idem: &str) -> Register {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    served_once_then_replayed(&reg, &sale_body("idem-unsettled"), "SELL").await;
+    reg.exec("UPDATE fiscal_documents SET state = 'SENT' WHERE doc_type = 'SELL'")
+        .await;
+    refused_try_again(
+        &reg,
+        &command_body("Z_REPORT", idem),
+        idem,
+        "Z_QUIESCENCE_PENDING",
+        "INLINE_Z_QUIESCENCE_PENDING",
+    )
+    .await;
+    assert_eq!(reg.docs("Z_REPORT").await, 0, "nothing minted");
+    // Which receipt it waits for: a row of its own beside the refusal's, for each refusal.
+    let blockers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'INLINE_Z_QUIESCENCE_PENDING' \
+         AND event_payload_json LIKE '%SENT%'",
+    )
+    .fetch_one(reg.pool())
+    .await
+    .unwrap();
+    assert_eq!(blockers, 2);
+    reg.exec("UPDATE fiscal_documents SET state = 'ACK' WHERE doc_type = 'SELL'")
+        .await;
+    reg
+}
+
+/// A Z refused over an unsettled sale: the SAME key closes the shift once the sale is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiescence_refusal_frees_the_key_and_the_same_key_is_the_z_once_the_sale_settles() {
+    let reg = a_z_refused_over_an_unsettled_sale("idem-q").await;
+    served_once_then_replayed(&reg, &command_body("Z_REPORT", "idem-q"), "Z_REPORT").await;
+    assert_eq!(reg.docs("Z_REPORT").await, 1);
+    reg.stop().await;
+}
+
+/// …and so does a NEW key (what the older contract asked for): one Z. The first key, sent after
+/// it, finds no open shift — never a second Z.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_quiescence_refusal_a_new_key_is_the_z_too_and_the_first_makes_no_second() {
+    let reg = a_z_refused_over_an_unsettled_sale("idem-q-first").await;
+    served_once_then_replayed(&reg, &command_body("Z_REPORT", "idem-q-new"), "Z_REPORT").await;
+    let late = reg.post(&command_body("Z_REPORT", "idem-q-first")).await;
+    assert_eq!(late.status_and_code(), (422, "NO_OPEN_SHIFT"), "{late:?}");
+    assert_eq!(reg.docs("Z_REPORT").await, 1, "one Z");
+    reg.stop().await;
+}
+
+/// The key freed, two repeats at once: the inbox row is the one arbiter. The second, sent while
+/// the first is in the write path (parked in the connection probe), hears `202 IN_PROGRESS`; the
+/// first is the sale; ONE document. Then eight copies of another freed request at the same
+/// moment, nothing parked: one document again, every answer the sale or `202`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_repeats_of_a_freed_key_at_once_are_one_document() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    reg.set_mode("STOP_MODE").await;
+    for idem in ["idem-race", "idem-crowd"] {
+        let refused = reg.post(&sale_body(idem)).await;
+        assert_eq!(refused.status_and_code(), (503, "NODE_STOP_MODE"));
+        assert_eq!(reg.rows_of_key(idem).await, 0);
+    }
+    reg.set_mode("ONLINE").await;
+
+    reg.probe.park_next();
+    let body = sale_body("idem-race");
+    let first = {
+        let (addr, body) = (reg.addr, body.clone());
+        tokio::spawn(async move { post_to(addr, &body).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reg.probe.reached())
+        .await
+        .expect("the first repeat reached the connection probe");
+    let second = {
+        let (addr, body) = (reg.addr, body.clone());
+        tokio::spawn(async move { post_to(addr, &body).await })
+    };
+    // The second is answered while the first is parked; were it carried out too, it would wait
+    // for the register's lease instead — so it is given time, then the first goes on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reg.probe.release();
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(
+        (first.status_and_code(), second.status_and_code()),
+        ((200, "OK"), (202, "IN_PROGRESS"))
+    );
+    assert_eq!(reg.docs("SELL").await, 1, "one document for the request");
+
+    let crowd: Vec<_> = (0..8)
+        .map(|_| {
+            let (addr, body) = (reg.addr, sale_body("idem-crowd"));
+            tokio::spawn(async move { post_to(addr, &body).await })
+        })
+        .collect();
+    for one in crowd {
+        let answer = one.await.unwrap();
+        assert!(
+            [(200, "OK"), (202, "IN_PROGRESS")].contains(&answer.status_and_code()),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(reg.docs("SELL").await, 2, "one document more");
+    reg.stop().await;
+}
+
+/// A `503` decided AFTER the document was made (the register stops between the signature and the
+/// send) is not touched: the document is `ABORTED`, the row stays `REJECTED`, and the same key —
+/// the register selling again — is answered the recorded refusal; a new key is the sale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_try_again_refusal_after_the_mint_keeps_its_row() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    reg.exec(
+        "CREATE TRIGGER stop_after_the_signature AFTER UPDATE OF state ON fiscal_documents \
+         WHEN NEW.doc_type = 'SELL' AND NEW.state = 'SIGNED' \
+         BEGIN UPDATE node_state SET mode = 'STOP_MODE'; END",
+    )
+    .await;
+    let body = sale_body("idem-minted");
+    let first = reg.post(&body).await;
+    assert_eq!(first.status_and_code(), (503, "NODE_STOP_MODE"));
+    reg.exec("DROP TRIGGER stop_after_the_signature").await;
+    reg.set_mode("ONLINE").await;
+    let states: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE doc_type = 'SELL'")
+            .fetch_all(reg.pool())
+            .await
+            .unwrap();
+    assert_eq!(states, ["ABORTED"]);
+    assert_eq!(reg.statuses_of_key("idem-minted").await, ["REJECTED"]);
+    let again = reg.post(&body).await;
+    let asked = reg.ask("idem-minted").await;
+    assert_eq!(
+        (again.status_and_code(), asked.status_and_code()),
+        ((422, "INBOX_REJECTED"), (422, "INBOX_REJECTED"))
+    );
+    assert_eq!(reg.audit_rows(RELEASED).await, 0, "nothing released");
+    served_once_then_replayed(&reg, &sale_body("idem-minted-new"), "SELL").await;
+    reg.stop().await;
+}
+
+/// The guard itself: a request whose document stands is never freed, even by a refusal decided
+/// before the mint. Its row is put back to `NEW` by hand (nothing in the gateway does that) and
+/// the write path asked again on a stopped register: refused, the row `REJECTED`, not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_has_a_document_is_never_freed() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    let body = sale_body("idem-has-document");
+    served_once_then_replayed(&reg, &body, "SELL").await;
+    sqlx::query("UPDATE ingress_inbox SET status = 'NEW' WHERE idempotency_key = ?")
+        .bind("idem-has-document")
+        .execute(reg.pool())
+        .await
+        .unwrap();
+    reg.set_mode("STOP_MODE").await;
+    let row = inbox::find_by_key(reg.pool(), FN, "idem-has-document")
+        .await
+        .unwrap()
+        .expect("the request's row");
+    let refused = reg.write_path.fiscalize(&row).await;
+    assert!(
+        matches!(
+            refused,
+            Err(FiscalError::OfflineRefused {
+                code: "NODE_STOP_MODE",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(reg.statuses_of_key("idem-has-document").await, ["REJECTED"]);
+    assert_eq!(reg.audit_rows(RELEASED).await, 0);
+    reg.stop().await;
+}
+
+/// The gateway's own request inside a client's one — the session BEGIN of the first offline sale,
+/// here refused `NODE_STOP_MODE` as the register stops under it — keeps its recorded row
+/// (its attempts are counted by their rows); the client's request leaves none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateways_own_refused_request_keeps_its_row() {
+    let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
+    reg.go_offline().await;
+    reg.seed_codes("OWN", 5).await;
+    reg.exec(
+        "CREATE TRIGGER stop_under_the_begin AFTER INSERT ON ingress_inbox \
+         WHEN NEW.operation_type = 'OFFLINE_SESSION_BEGIN' \
+         BEGIN UPDATE node_state SET mode = 'STOP_MODE'; END",
+    )
+    .await;
+    let refused = reg.post(&sale_body("idem-own")).await;
+    assert_eq!(refused.status_and_code(), (503, BEGIN_PENDING));
+    let begins: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM ingress_inbox WHERE operation_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .fetch_all(reg.pool())
+    .await
+    .unwrap();
+    assert_eq!(begins, ["REJECTED"], "the BEGIN's refused attempt is kept");
+    assert_eq!(reg.audit_rows("STAGE_ACQUIRE_STOP_MODE_REFUSED").await, 1);
+    assert_eq!(reg.rows_of_key("idem-own").await, 0);
+    reg.stop().await;
+}
+
+// ─── the release itself ──────────────────────────────────────────────────────
 
 async fn inbox_row(pool: &SqlitePool, idem: &str) -> InboxRow {
     let payload = r#"{"items":[]}"#;

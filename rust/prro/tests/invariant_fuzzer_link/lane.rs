@@ -49,7 +49,10 @@
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
-//!   nothing and, for a request on record, answers what the repeat is then answered.
+//!   nothing and, for a request on record, answers what the repeat is then answered;
+//! - P14 [`Case::p14_told_later_is_never_refused_for_good`] on every repeat: a request answered
+//!   `503` with no document made is not on record. The witness reads such a repeat as the gateway
+//!   does — a new request ([`Case::key_was_free`]: its key was not on record when it was sent).
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -862,6 +865,9 @@ pub struct Case {
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
     given: Vec<terminal::Given>,
+    /// The key of the request last sent was on no record when it was sent: the gateway took it as a
+    /// new one, a repeat too.
+    key_was_free: bool,
     /// P12 judged without its masks (the directed tests').
     pub unmasked: bool,
     /// The violations P12 judged at the end of the case.
@@ -918,6 +924,7 @@ impl Case {
             codes: Codes::default(),
             asked: "",
             given: Vec::new(),
+            key_was_free: false,
             unmasked: false,
             p12_seen: Vec::new(),
         };
@@ -1080,6 +1087,8 @@ impl Case {
         let told = self.p13_ask(reg, idem).await;
         let answer = self.lane.submit(reg, body).await;
         self.p13_the_repeat_answers_what_was_told(idem, &told, answer.as_ref());
+        self.p14_told_later_is_never_refused_for_good(idem, &told, answer.as_ref());
+        self.key_was_free = told.status == 404;
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
@@ -1439,7 +1448,7 @@ impl Case {
                             && !matches!(q.ans, Ans::Refused(_))
                     });
                     let shift = self.w.regs[reg].shift;
-                    self.witness_after_answer(reg, command, &ans, false);
+                    self.witness_after_answer(reg, command, &ans, self.key_was_free);
                     if newer {
                         self.w.regs[reg].shift = shift;
                     }
@@ -1448,6 +1457,11 @@ impl Case {
                 // finish it by itself, as a fresh request's.
                 Ans::NoAnswer if taken_now => {
                     self.witness_after_answer(reg, command, &ans, false);
+                }
+                // Carried out as a new request and refused again: what a refusal leaves behind (a
+                // session's BEGIN) it leaves here too.
+                Ans::Refused(_) if self.key_was_free => {
+                    self.witness_after_answer(reg, command, &ans, true);
                 }
                 Ans::Refused(_) | Ans::NoAnswer => {}
             }
@@ -1836,6 +1850,30 @@ impl Case {
             self.fail(
                 "P13 (asking about a key issues nothing and tells the truth)",
                 format!("told about {idem}: {told:?}; its repeat was answered {answer:?}"),
+            );
+        }
+    }
+
+    /// P14 — a request last answered `503` ("try again later") that made no document
+    /// ([`terminal::Given::nothing_made`]) is not on record, and its repeat is never answered the
+    /// recorded refusal: it is carried out as a new request, or refused by what stands then.
+    fn p14_told_later_is_never_refused_for_good(
+        &self,
+        idem: &str,
+        told: &Answer,
+        answer: Option<&Answer>,
+    ) {
+        let last = self.given.iter().rev().find(|g| g.idem == idem);
+        if !last.is_some_and(|g| g.nothing_made) {
+            return;
+        }
+        if told.status != 404 || answer.is_some_and(|a| a.code == "INBOX_REJECTED") {
+            self.fail(
+                "P14 (a request told to come later is never refused for good)",
+                format!(
+                    "{idem} was answered 503 and made no document; asked about: {told:?}; its \
+                     repeat was answered {answer:?}"
+                ),
             );
         }
     }
