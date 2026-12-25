@@ -2563,6 +2563,47 @@ async fn a_register_typed_in_after_the_review_replaces_the_picked_one() {
     );
 }
 
+/// The header a register is added with must be whole. Typed in without a requisite — refused on that
+/// very screen, by the field's name, with what was typed; picked from the tax service's list, which
+/// has no address of it — refused at the review with the way out. No register is added.
+#[tokio::test]
+async fn a_register_without_a_whole_header_is_refused_where_it_can_be_filled() {
+    let answer = Answer::Objects(OBJECTS.replace("м. Київ, вул. Тестова, 1", ""));
+    let s = stand_with(CommandUrl::Stub, answer).await;
+    let before = s.registers().await;
+    let d = at_the_review(&s).await;
+    let mut fields = vec![("cashier_name", "Олена Бойова")];
+    fields.extend(REVIEW_FIELDS);
+    let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Поле «Адреса» порожнє")
+            && text.contains("Поверніться до кроку «Каса» і введіть дані каси вручну."),
+        "{text}"
+    );
+
+    for (org, point, address, says) in [
+        ("", "Кіоск", "м. Київ", "Поле «Назва підприємства» порожнє"),
+        ("ТОВ Тест", "", "м. Київ", "Поле «Назва точки» порожнє"),
+        ("ТОВ Тест", "Кіоск", " ", "Поле «Адреса» порожнє"),
+        ("ТОВ Тест", "Кіоск", "Київ → Львів", "символ «→»"),
+    ] {
+        let fields = [
+            ("fn", "4000000031"),
+            ("tax_number", "12345678"),
+            ("org_name", org),
+            ("point_name", point),
+            ("org_address", address),
+        ];
+        let r = s.form("/nova-kasa/kasa", &d, &fields).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{says}: {}", r.body);
+        assert!(visible_text(&r.body).contains(says), "{says}: {}", r.body);
+        assert!(r.body.contains("value=\"4000000031\""), "typed comes back");
+    }
+    assert_eq!(s.registers().await, before);
+}
+
 /// The review's offline box is what the register gets: ticked — it may work offline; not
 /// ticked — it may not.
 #[tokio::test]
