@@ -311,8 +311,9 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
                     the killed call was that register's latest-check question and that the request \
                     made no send; the register had earlier made a codes request that got no answer, \
-                    by either road: (1) the link lost the answer, the server took the request or may \
-                    have taken it; (2) the request never left, its connection could not be opened",
+                    by either road: (1) the link lost the answer, or the process died at the \
+                    request, the server took it or may have taken it; (2) the request never left, \
+                    its connection could not be opened",
         admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
         still_demanded: "P6 for a second such row and for any other request's; every replay of the \
                          key answers 422 INBOX_REJECTED; the next request is judged as any",
@@ -406,7 +407,8 @@ pub struct Codes {
     /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
     /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
-    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
+    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer (the
+    /// same two ways).
     maybe_taken: HashSet<usize>,
     /// CODES-5, the second road: the registers whose codes request never left.
     never_left: HashSet<usize>,
@@ -466,7 +468,9 @@ impl Case {
                 self.reach.insert(ANSWER_LOST);
                 self.codes.answer_lost.extend(c.hash);
             }
-            if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
+            if c.refused.is_none()
+                && matches!(c.fate, Fate::Unanswered | Fate::Dropped | Fate::Killed)
+            {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
             }
             if c.fate == Fate::NeverLeft {
