@@ -8,12 +8,10 @@
 //! ([`Case::p15_answer`]) and after every step ([`Case::p15_cash_lines`]).
 //!
 //! **The off-table note**: the gateway's row `CASH_ROUNDING_OFF_TABLE` for a rounding by neither
-//! lawful rule is written, once, and no other is. It is written DETACHED from the answer, so the
-//! lane settles it before it goes on ([`Case::the_off_table_note`]): what the lane does next is
-//! judged over a journal nobody is still writing to.
+//! lawful rule is written, once, and no other is. It is on record when the request is answered
+//! ([`Case::the_off_table_note`]).
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use super::{Ans, Case, Kind, Op};
 use crate::cash_line::{Asked, Memory};
@@ -189,9 +187,6 @@ fn is_off_table(body: &str) -> bool {
     request::rounding_rule(base, asked.rounding) == "neither" && !(1..=24).contains(&base)
 }
 
-/// How long the lane waits for a note: it is one row, written right after the answer.
-const NOTE_WAIT: Duration = Duration::from_secs(10);
-
 impl Case {
     /// The key for the register's next rounded request (a wrong one's, if one is free) — and the
     /// request written down as the last.
@@ -353,10 +348,10 @@ impl Case {
         }
     }
 
-    /// The off-table note of a request just answered, waited for. Due as the gateway decides it
-    /// (`handler::note_rounding_off_table`): a request taken for the first time, whose rounding is
-    /// by neither rule and which left a document, whatever the document's state; a process that
-    /// died before it answered writes none.
+    /// The off-table note of a request just answered: on record already, nothing is waited for. Due
+    /// as the gateway decides it (`inline_binding::note_rounding_off_table`): a request taken for
+    /// the first time, whose rounding is by neither rule and which left a document, whatever the
+    /// document's state; a process that died before it answered writes none.
     pub(super) async fn the_off_table_note(
         &mut self,
         reg: usize,
@@ -367,18 +362,15 @@ impl Case {
         if !answered || !before.first_time || !is_off_table(body) {
             return;
         }
+        // Read first: another read before it would give a late note its time.
+        let notes = self.off_table_notes(reg).await;
         if self.receipts(reg).await == before.receipts {
             return;
         }
         let due = self.rounding.notes.entry(reg).or_default();
         *due += 1;
-        let due = *due;
-        let until = Instant::now() + NOTE_WAIT;
-        while self.off_table_notes(reg).await < due {
-            if Instant::now() >= until {
-                self.fail(P15, format!("the off-table note was not written: {body}"));
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        if notes < *due {
+            self.fail(P15, format!("the off-table note was not written: {body}"));
         }
         self.reach.insert(NOTED);
     }
