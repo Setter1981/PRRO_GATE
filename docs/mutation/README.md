@@ -127,8 +127,10 @@ when **all** of this holds:
 - the previous round's head is an ancestor of this one (the branch was not rewritten);
 - since that head the branch changed only: `docs/**` and `CLAUDE.md` (in `survivors.txt` lines
   may only be added), and `rust/<crate>/tests/**` with lines only added, none of them in a `.rs`
-  file containing `ignore`, `cfg(`, `should_panic` or `return`. A binary file, a rename, or any
-  other path (source, a migration, `Cargo.lock`, a script, a workflow) makes the round full;
+  file containing `ignore`, `cfg(`, `should_panic`, `return`, `/*` (it comments out the tests
+  below it) or `#![` (an attribute of the whole file). These are matched as plain text, in a
+  comment or a name too. A binary file, a rename, or any other path (source, a migration,
+  `Cargo.lock`, a script, a workflow) makes the round full;
 - nobody asked for a full round.
 
 **To force a full round**: put the label `mutation-full` on the pull request *before* the push

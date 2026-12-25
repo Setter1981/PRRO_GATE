@@ -29,8 +29,10 @@ import sys
 
 SURVIVORS = "docs/mutation/baseline/survivors.txt"
 TESTS = re.compile(r"rust/[^/]+/tests/.+")
-# Text in an ADDED line of a test that can switch the test off or make it weaker.
-WEAKENING = ("ignore", "cfg(", "should_panic", "return")
+# Text in an ADDED line of a test that can switch the test off or make it weaker: `/*` comments out
+# what stands below it, `#![` is an attribute of the whole file. Plain text on purpose — a word that
+# only looks like one of these costs a full round, nothing more.
+WEAKENING = ("ignore", "cfg(", "should_panic", "return", "/*", "#![")
 FORCE_TEXT = "[mutation-full]"
 FORCE_LABEL = "mutation-full"
 KEY = re.compile(r"[0-9a-f]{64}")

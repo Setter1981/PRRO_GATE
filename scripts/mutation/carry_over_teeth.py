@@ -112,7 +112,8 @@ def decide_teeth():
     full("C7b a fixture of the tests lost one line", "deleted from a test",
          numstat="0\t1\trust/prro/tests/fixtures/x.json\n")
     for word, line in (("ignore", "#[ignore]"), ("cfg(", "#[cfg(windows)]"),
-                       ("should_panic", "#[should_panic]"), ("return", "    return;")):
+                       ("should_panic", "#[should_panic]"), ("return", "    return;"),
+                       ("/*", "/*"), ("#![", "#![allow(unused)]")):
         full(f"C8 an added {line.strip()} in a test", f"contains '{word}'",
              diff=added(TEST, "fn x() {", line))
     full("C8b ...also in an added line that looks like a diff header", "contains 'ignore'",
