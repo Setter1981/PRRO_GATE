@@ -18,6 +18,7 @@ test-support	prro	prro::auto_replenish	an_answer_that_never_came_is_ambiguous_an
 test-support	prro	prro::auto_replenish	an_answer_that_never_came_stops_the_register_and_nothing_moves	false
 test-support	prro	prro::auto_replenish	codes_that_a_sale_cannot_take_do_not_count_as_free	false
 test-support	prro	prro::auto_replenish	each_accepted_state_lifts_a_stop	false
+test-support	prro	prro::auto_replenish	no_request_when_the_dead_codes_leave_even_the_largest_one_at_the_minimum	false
 test-support	prro	prro::auto_replenish	nothing_is_asked_when_the_feature_or_the_registers_offline_work_is_off	false
 test-support	prro	prro::auto_replenish	only_an_online_register_asks	false
 test-support	prro	prro::auto_replenish	only_an_opened_shift_asks	false
