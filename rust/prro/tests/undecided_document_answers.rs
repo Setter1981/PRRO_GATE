@@ -945,3 +945,20 @@ async fn the_reaper_writes_nothing_over_a_document_that_moved_under_it() {
     assert_eq!(request_row(pool, "moves").await, was);
     assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
 }
+
+// ─── the page over a document the recheck may settle ─────────────────────────
+
+/// The Z waits for a document the recheck may settle: the maintenance page names it with its button,
+/// and does not send the person to the administrator over it.
+#[tokio::test]
+async fn a_document_the_recheck_may_settle_is_not_sent_to_the_administrator() {
+    let (g, _) = an_undecided_sale().await;
+    let number = server_number(g.app.db(), "waits").await.unwrap();
+    let page = maintenance_page(&g).await;
+    assert!(page.contains(&format!("Документ № {number} (")), "{page}");
+    assert!(page.contains("Перевірити в ДПС ще раз"), "{page}");
+    assert!(
+        !page.contains(ASK_THE_ADMINISTRATOR),
+        "the page sends the person to the administrator: {page}"
+    );
+}
