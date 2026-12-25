@@ -152,6 +152,14 @@ async fn document(pool: &SqlitePool, idem: &str) -> (String, i64, Option<String>
     .unwrap()
 }
 
+async fn request_status(pool: &SqlitePool, idem: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = ?")
+        .bind(idem)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Constructed: columns of the document of request `idem`, `set` an SQL fragment.
 async fn set_document(pool: &SqlitePool, idem: &str, set: &str) {
     let done = sqlx::query(&format!(
@@ -295,7 +303,7 @@ async fn assert_the_next_shift_works(g: &Gateway) {
 
 /// Offline, the shift 25 h old, an online sale numbered and not confirmed: the Z is issued offline,
 /// counts all three sales, and names that sale in its one Warning row; the caller gets the ordinary
-/// answer and the request is on record as a done one. The link returns: the drain delivers the Z and
+/// answer and the request is on record like any offline one. The link returns: the drain delivers the Z and
 /// closes the shift, the next one opens and sells, and the sale is then confirmed.
 #[tokio::test]
 async fn over_24h_offline_the_z_does_not_wait_and_the_sale_is_confirmed_later() {
@@ -306,16 +314,15 @@ async fn over_24h_offline_the_z_does_not_wait_and_the_sale_is_confirmed_later() 
     let over = vec![named(pool, "waits", "SENT").await];
     assert_the_z_went_over(pool, over, 3 * KOP).await;
     assert_eq!(projection(pool).await.0, CLPD);
-    let request: String =
-        sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = 'z'")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(request, "DONE", "the Z's request, as any issued one");
+    // Its request is on record like any document's issued offline: open until the drain delivers it.
+    assert_eq!(request_status(pool, "z").await, "PROCESSING");
+    assert_eq!(request_status(pool, "offline-sale").await, "PROCESSING");
     assert_clean(pool).await;
 
     deliver(&g).await;
     assert_eq!(the_z(pool).await.1, "ACK");
+    assert_eq!(request_status(pool, "z").await, "DONE");
+    assert_eq!(request_status(pool, "offline-sale").await, "DONE");
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
     issue_online(&g, CASHIER_A, SELL, "next-sale", CASH_SALE).await;
     assert_the_next_shift_works(&g).await;
