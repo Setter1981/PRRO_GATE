@@ -16,6 +16,7 @@ test-support	prro	prro::cash_rounding	a_shift_adds_up_to_the_kopeck	false
 test-support	prro	prro::cash_rounding	an_offline_rounded_sale_drains_unchanged	false
 test-support	prro	prro::cash_rounding	an_offline_split_rounded_sale_drains_unchanged	false
 test-support	prro	prro::cash_rounding	an_underpayment_is_judged_against_the_rounded_total	false
+test-support	prro	prro::cash_rounding	change_that_cannot_come_out_of_cash_is_counted_from_the_rounded_total	false
 test-support	prro	prro::cash_rounding	fifty_kopecks_is_the_most	false
 test-support	prro	prro::cash_rounding	golden_a_shift_without_rounding_is_what_it_was	false
 test-support	prro	prro::cash_rounding	the_cash_cap_and_the_drawer_floor_count_the_rounded_sum	false
