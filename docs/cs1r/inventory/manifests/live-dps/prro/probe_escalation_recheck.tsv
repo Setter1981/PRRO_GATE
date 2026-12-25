@@ -17,6 +17,7 @@ live-dps	prro	prro::probe_escalation_recheck	no_answer_leaves_it_to_the_next_sta
 live-dps	prro	prro::probe_escalation_recheck	not_confirmed_again_the_request_is_closed_again	false
 live-dps	prro	prro::probe_escalation_recheck	not_found_again_stops_the_register_again	false
 live-dps	prro	prro::probe_escalation_recheck	the_command_line_rechecks_through_the_running_service_with_its_exit_codes	false
+live-dps	prro	prro::probe_escalation_recheck	the_command_lines_refusal_says_why_in_words	false
 live-dps	prro	prro::probe_escalation_recheck	the_move_takes_only_a_document_in_manual_reconciliation_still_in_the_chain	false
 live-dps	prro	prro::probe_escalation_recheck	the_page_asks_first_and_then_says_the_answer	false
 live-dps	prro	prro::probe_escalation_recheck	the_page_says_what_the_tax_service_answered	false
@@ -25,3 +26,4 @@ live-dps	prro	prro::probe_escalation_recheck	the_reaper_leaves_the_request_of_a_
 live-dps	prro	prro::probe_escalation_recheck	the_reopening_takes_only_a_rejected_request	false
 live-dps	prro	prro::probe_escalation_recheck	the_whitelist_still_has_no_edge_out_of_manual_reconciliation	false
 live-dps	prro	prro::probe_escalation_recheck	without_the_registers_key_nothing_is_asked	false
+live-dps	prro	prro::probe_escalation_recheck	without_the_service_the_page_names_the_document_and_offers_no_recheck	false

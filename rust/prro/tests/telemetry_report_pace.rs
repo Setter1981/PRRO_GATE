@@ -285,7 +285,12 @@ async fn the_pace_is_judged_by_the_monotonic_clock() {
 #[tokio::test]
 async fn an_answer_without_the_wish_ends_the_pace_at_once() {
     // Of a report, and of a pulse; an empty answer ends it like one without the block.
-    for (config, without) in [("", PLAIN), ("pulse_seconds = 60\n", PLAIN), ("", "")] {
+    for (config, without) in [
+        ("", PLAIN),
+        ("pulse_seconds = 60\n", PLAIN),
+        ("", ""),
+        ("pulse_seconds = 60\n", ""),
+    ] {
         let s = Stub::new(&faster(30, 3600)).await;
         let mut r = Rig::new(&s.url, config).await;
         assert!(r.at(0).await.queued);

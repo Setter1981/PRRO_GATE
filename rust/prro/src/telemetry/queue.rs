@@ -4,7 +4,8 @@
 //! (gzipped at send time), in a folder beside the main database (never the database itself:
 //! the fiscal database takes no telemetry writes). Kept: at most `queue_max_reports` files and
 //! `queue_max_bytes` bytes — past either, the OLDEST is dropped and counted. `last-sent.json`
-//! holds the last report the collector accepted (the "Що надсилається" page shows it).
+//! holds the last report the collector accepted — or what an installation that waits for
+//! admission sent last, its card (the "Що надсилається" page shows it).
 //!
 //! A report the collector refused for itself ([`super::runner`]: answered 4xx three times) is
 //! SET ASIDE into [`REFUSED_DIR`] inside the queue folder — kept as it was, the newest
@@ -138,7 +139,15 @@ pub fn delivered(dir: &Path, item: &Queued) -> std::io::Result<()> {
     std::fs::rename(&item.path, dir.join(LAST_SENT))
 }
 
-/// The last report the collector accepted, exactly as sent (uncompressed).
+/// `json` left this PC without a report leaving the queue: the admission card, or a report the
+/// collector did not take because it does not know us. `last-sent.json` is the operator's
+/// record of what left, so it holds that now.
+pub fn sent_unqueued(dir: &Path, json: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(LAST_SENT), json)
+}
+
+/// The last report (or admission card) that left this PC, exactly as sent (uncompressed).
 pub fn last_sent(dir: &Path) -> Option<Vec<u8>> {
     std::fs::read(dir.join(LAST_SENT)).ok()
 }

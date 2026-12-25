@@ -133,6 +133,13 @@ pub async fn run_cli(config: &Path, new: Option<u8>) -> anyhow::Result<String> {
                 .map(crate::admin_ui::shown_address)
                 .unwrap_or_else(|| "не вказано ([telemetry] url)".to_string())
         ));
+        if now > 0 {
+            let key = cfg.telemetry.enrollment_key.as_deref();
+            let standing = super::admission::standing(&pools.main, key).await?;
+            if let Some(words) = super::admission::words(standing) {
+                out.push_str(&format!("Стан: {words}\n"));
+            }
+        }
         Ok::<String, anyhow::Error>(out)
     }
     .await;

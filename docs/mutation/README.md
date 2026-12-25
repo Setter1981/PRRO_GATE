@@ -106,6 +106,49 @@ file would select: `python3 scripts/mutation/select_tests.py targets --crate rus
 'prro/src/admin_ui/html.rs:13:5: …'` (from the repo root; a bare `prro/src/x.rs` asks for
 the whole file).
 
+### A repeat round (CI, pull requests only)
+
+A round is up to 100 legs. When it ends with one new survivor and the fix is one added test,
+the next push does not test again what already passed: **the legs that passed are carried
+over**, only the others run. A leg passed when its job concluded `success` in that round, or
+was itself carried over into it; a failed, cancelled or missing leg always runs again — also
+one that failed only on a survivor accepted since.
+
+Every round of a pull request leaves a record, the artifact `mutation-round`
+(`{"key", "head_sha", "legs", "passed"}`), after a failed or cancelled round too. The next
+round takes the newest completed run of the branch that has one, and carries legs over only
+when **all** of this holds:
+
+- the round's **key** is the same: the diff given to `--in-diff`, the mutant list in order, the
+  number of legs, `PER_SHARD`, the cargo-mutants version, every file under `scripts/mutation/`,
+  `rust/.cargo/mutants.toml`, the workflow file — and the commit of the base branch the pull
+  request is merged into. CI tests the merged tree, so **when `main` moves between two pushes
+  the round is full**: the mutants may be the same while the tests under them are not;
+- the previous round's head is an ancestor of this one (the branch was not rewritten);
+- since that head the branch changed only: `docs/**` and `CLAUDE.md` (in `survivors.txt` lines
+  may only be added), and `rust/<crate>/tests/**` with lines only added, none of them in a `.rs`
+  file containing `ignore`, `cfg(`, `should_panic`, `return`, `/*` (it comments out the tests
+  below it) or `#![` (an attribute of the whole file). These are matched as plain text, in a
+  comment or a name too. A binary file, a rename, or any other path (source, a migration,
+  `Cargo.lock`, a script, a workflow) makes the round full;
+- nobody asked for a full round.
+
+**To force a full round**: put the label `mutation-full` on the pull request *before* the push
+(a label added later is not seen by a run that has started, nor by its re-run), or write
+`[mutation-full]` in the head commit's message.
+
+**Any doubt is a full round.** When GitHub cannot be asked, or the record is missing or
+unreadable, all legs run; the plan never fails because of the carry-over.
+
+The summary of the `mutation plan` job says for every round: full, carried over, or all legs
+carried over; how many legs were carried over and how many run; the previous run and its head;
+the reason (for a full round: the condition that failed and the path); the key. Its log lists the
+key's parts, so two rounds' logs show which part differed. When every leg was carried over no
+shard job runs, and `mutation diff-gate` passes only because the plan says exactly that.
+
+The rules are in `scripts/mutation/carry_over.py` (no network, no git), what they are fed in
+`carry_over_ci.sh`, their teeth in `carry_over_teeth.py`, run by `run_teeth.sh`.
+
 ## How to run
 
 ```bash
