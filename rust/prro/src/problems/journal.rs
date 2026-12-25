@@ -21,6 +21,7 @@ use super::{
     KIND_PC_CLOCK_UNVERIFIED, KIND_UNCLEAN_STOP,
 };
 use crate::runtime::clock_check::ClockCheck;
+use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::time_budget::Clock;
 
 /// `gateway_meta` key: the last audit row the journal has read.
@@ -226,8 +227,9 @@ pub struct Journal {
     clock: Arc<dyn Clock>,
     clock_check: Option<ClockCheck>,
     ledger_check: Option<Arc<dyn LedgerCheck>>,
-    /// Woken when a NEW problem of class "our defect suspected" is recorded (the telemetry
-    /// loop reports soon after one).
+    /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of the
+    /// kind [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`] — that one kind of the tax service's, no
+    /// other (the telemetry loop reports soon after one).
     wake: Option<Arc<Notify>>,
     /// Crash records, log call sites, companions, resources (`telemetry`).
     extra: Option<Extra>,
@@ -310,6 +312,7 @@ impl Journal {
         self.watch(now, &mut found).await?;
         self.read_extra(now, &mut found).await?;
         let mut summary = TickSummary::default();
+        let mut answer_behind_is_new = false;
         for occ in merge(found) {
             let new = store::record(&self.pool, &occ, &self.version).await?;
             summary.recorded += 1;
@@ -318,9 +321,10 @@ impl Journal {
                 if occ.class() == ProblemClass::OurDefect {
                     summary.new_our_defects += 1;
                 }
+                answer_behind_is_new |= occ.kind == SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
             }
         }
-        if summary.new_our_defects > 0 {
+        if summary.new_our_defects > 0 || answer_behind_is_new {
             if let Some(wake) = &self.wake {
                 wake.notify_one();
             }
@@ -495,7 +499,10 @@ impl Journal {
     ) -> anyhow::Result<()> {
         let mut present: HashMap<WatchKey, Option<Vec<u8>>> = HashMap::new();
 
-        // Documents resting in a non-terminal state.
+        // Documents resting in a non-terminal state — but not a `SENT` one that waits for the tax
+        // service's late answer and has said so (its own Warning row, class "the tax service"):
+        // one case, one problem. Without that row it is recorded: nothing else in the journal
+        // would name it.
         let cutoff = ts(now - chrono::Duration::from_std(self.thresholds.doc_stuck)?);
         let states = NON_TERMINAL_STATES
             .iter()
@@ -504,9 +511,15 @@ impl Journal {
             .join(",");
         let stuck: Vec<(String, String, Vec<u8>)> = sqlx::query_as(&format!(
             "SELECT fiscal_number, state, document_id FROM fiscal_documents \
-             WHERE state IN ({states}) AND updated_at <= ? ORDER BY updated_at ASC, document_id ASC LIMIT 500"
+             WHERE state IN ({states}) AND updated_at <= ? \
+               AND NOT (state = 'SENT' AND EXISTS (SELECT 1 FROM audit_log a \
+                        WHERE a.entity_type = 'fiscal_document' \
+                          AND a.entity_id = lower(hex(fiscal_documents.document_id)) \
+                          AND a.event_type = ?)) \
+             ORDER BY updated_at ASC, document_id ASC LIMIT 500"
         ))
         .bind(&cutoff)
+        .bind(SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT)
         .fetch_all(&self.pool)
         .await?;
         for (fiscal_number, state, doc) in stuck {

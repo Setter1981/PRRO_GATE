@@ -36,6 +36,8 @@ pub mod tally;
 
 use sha2::{Digest, Sha256};
 
+use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
+
 /// The gateway's version as the journal and the reports name it: the package version, plus
 /// the commit when the build was given one (`PRRO_GIT_SHA` at compile time).
 pub fn gateway_version() -> String {
@@ -308,6 +310,12 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "OPERATOR_KEY_LOAD_FAILED"
             | "RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER" => C::Environment,
             "KVT2_CONFIRM_HOLD" | "KVT2_CONFIRM_PROLONGED_HOLD" => C::TaxService,
+            // The tax service names an older document of ours as its latest: it answers late.
+            SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT | "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
+                C::TaxService
+            }
+            // Asked about a document it had just taken, the tax service held none.
+            "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
             "SUPERVISOR_ENVIRONMENT_MISMATCH"
             | "HOT_ADD_ENVIRONMENT_MISMATCH"
             | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"
@@ -327,6 +335,10 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "SHIFT_RELEASE_REFUSED"
             | "SHIFT_FORCE_SEAM_REFUSED"
             | "OPERATOR_ORPHAN_FN"
+            // The gateway used up its attempts at a request of its own
+            // (`services::write_path::internal_attempts`): a person goes on from here.
+            | "AUTO_Z_ATTEMPTS_EXHAUSTED"
+            | "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED"
             // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
             // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
             | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"

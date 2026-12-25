@@ -50,7 +50,7 @@ use prro::runtime::page_listeners::{
     bind_before_the_core, CANDIDATES, NOT_SERVING_EVENT, RECOVERED_EVENT,
 };
 use prro::runtime::registry_reload::{fingerprint, Reloader};
-use prro::runtime::singleton::acquire_serving;
+use prro::runtime::singleton::{acquire_serving, acquire_without_update_gate};
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
@@ -355,6 +355,33 @@ impl Stand {
         self.dir.path().join("prro.toml")
     }
 
+    /// The gateway that ran before in this process has given its lock back. In the product a
+    /// next start is a new process, and the system frees the lock when the old one exits; here
+    /// both starts live in one process, and the last holders of the stopped gateway (its tasks,
+    /// a settings action of the page) may end a moment after the service returns — a next
+    /// `App::boot` then met "another prro process is already running" by chance (bd
+    /// `PRRO_GATE-6wrk`, twice in CI on 2026-12-25). A start waits for that moment; a lock that
+    /// is never given back fails here, by name.
+    async fn lock_given_back(&self) {
+        let db_path = &self.cfg.database.db_path;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match acquire_without_update_gate(db_path) {
+                Ok(lock) => {
+                    drop(lock);
+                    return;
+                }
+                Err(held) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the gateway that ran before keeps its lock: {held}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
     /// The gateway starts and runs while `client` does, then stops cleanly. `fronts` — those of
     /// the serving process, when the test keeps them across rounds.
     async fn serving<T, Fut: Future<Output = T>>(
@@ -363,6 +390,7 @@ impl Stand {
         fronts: Option<&Arc<ListenerFronts>>,
         client: impl FnOnce(Running) -> Fut,
     ) -> T {
+        self.lock_given_back().await;
         let app = App::boot(self.cfg.clone()).await.expect("boot");
         let _serving = acquire_serving(&self.cfg.database.db_path).expect("the service's mark");
         if let Some(fronts) = fronts {
@@ -429,6 +457,7 @@ impl Stand {
 
     /// The databases of a gateway that is not running.
     async fn at_rest<T, Fut: Future<Output = T>>(&self, work: impl FnOnce(App) -> Fut) -> T {
+        self.lock_given_back().await;
         let app = App::boot(self.cfg.clone()).await.expect("boot");
         let out = work(app.clone()).await;
         app.db().close().await;

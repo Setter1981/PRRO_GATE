@@ -43,8 +43,10 @@ use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
 };
 use crate::services::offline_sync::kvt2_confirm::{
-    classify_check_result, Kvt2ConfirmOutcome, Kvt2ConfirmSource,
+    classify_check_result, commit_answer_behind_envelope, Kvt2ConfirmOutcome, Kvt2ConfirmSource,
+    Kvt2ConfirmStructuralReason,
 };
+use crate::services::reconciliation::boot_phase::AnswerBehindRows;
 use crate::services::shift::transition as shift_transition;
 use crate::services::time_budget::{self, TimeBudgetGate};
 use crate::services::write_path::dispatch::{dispatch_post_sign, PostSignRoute};
@@ -52,6 +54,7 @@ use crate::services::write_path::inline_map::{
     classify_send_outcome, code_of, codes, map_build_reject, map_dispatcher_refusal,
     map_offline_refusal, map_rejection, map_send_error, map_sign_error, SendDisposition,
 };
+use crate::services::write_path::internal_attempts::{self, Claim, LastAttempt};
 use crate::services::write_path::key_validity;
 use crate::services::write_path::kvt2_advance::{advance_to_ack, ConfirmError};
 use crate::services::write_path::stage_acquire;
@@ -78,8 +81,8 @@ pub enum InlineConfirmOutcome {
     Hold,
     /// Structural drift — `NotFound` / `ServerFiscalIdMismatch` from a
     /// Sent-fresh online send (the server does not recognise the id we just
-    /// got from it).  The caller terminalises the inbox + returns
-    /// `FiscalError::Internal` (500).
+    /// got from it).  To the caller the same as `Hold` — the document is issued
+    /// — and recorded ([`online_confirm_on_ledger`]).
     Drift,
 }
 
@@ -90,22 +93,154 @@ pub enum InlineConfirmOutcome {
 /// **I1**: the only IO is `by_server_fiscal_no` (a `last_chk` wire call), which
 /// `assert_not_in_with_immediate`s — it MUST be called OUTSIDE every
 /// `with_immediate` envelope.  No DB writes here.
+///
+/// The answer alone, the ledger not asked: the write path calls [`online_confirm_on_ledger`].
 pub async fn online_confirm(
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     server_fiscal_no: &str,
 ) -> InlineConfirmOutcome {
+    online_confirm_observed(dps, fn_sign, server_fiscal_no)
+        .await
+        .0
+}
+
+/// [`online_confirm`] of the just-sent document `doc_id`: its receipt, or `None` — not yet.
+///
+/// The `Sending → Sent` CAS has stamped the tax service's number, so the document IS issued and the
+/// question only tries to fetch the receipt early: no answer to it refuses the request (bd
+/// `PRRO_GATE-dhll`). With `None` the document stays `SENT`, its request open, and the online
+/// convergence settles it as any other `SENT` document. An answer that does not name the document
+/// is recorded ([`online_confirm_record`]); a database fault there is logged and changes nothing.
+async fn online_confirm_on_ledger(
+    pool: &SqlitePool,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    fiscal_number: &str,
+    doc_id: DocumentId,
+    doc_lnd: i64,
+    server_fiscal_no: &str,
+) -> Option<Vec<u8>> {
+    let (confirm, drift) = online_confirm_observed(dps, fn_sign, server_fiscal_no).await;
+    if let Some(reason) = drift {
+        let recorded = online_confirm_record(
+            pool,
+            fiscal_number,
+            doc_id,
+            doc_lnd,
+            server_fiscal_no,
+            reason,
+        )
+        .await;
+        if let Err(error) = recorded {
+            tracing::error!(
+                fiscal_number,
+                document_id = %hex_encode_lower(doc_id.as_bytes()),
+                error = format!("{error:#}"),
+                "a just-sent document's lastChk did not name it, and that could not be recorded; \
+                 the document waits SENT"
+            );
+        }
+    }
+    match confirm {
+        InlineConfirmOutcome::Acked(kvt1_raw_bytes) => Some(kvt1_raw_bytes),
+        InlineConfirmOutcome::Hold | InlineConfirmOutcome::Drift => None,
+    }
+}
+
+/// What the answer that did not name the just-sent document was, on the document:
+/// - one of this register's own taken documents below `doc_lnd` — behind: the rule, the read and
+///   the rows of the SENT probe and of the drain (`kvt2_confirm::ask_lastchk_about`), `asked_by` =
+///   `sale` whatever the document's type;
+/// - no document at all (for a register's first document that IS "behind") — a Warning,
+///   `INLINE_CONFIRM_EMPTY_ANSWER`;
+/// - any other number — an Error, `INLINE_CONFIRM_DRIFT`.
+///
+/// After the wire call; the read outside any transaction.
+async fn online_confirm_record(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    doc_id: DocumentId,
+    doc_lnd: i64,
+    server_fiscal_no: &str,
+    reason: Kvt2ConfirmStructuralReason,
+) -> anyhow::Result<()> {
+    let (event, severity, payload) = match reason {
+        Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected } => {
+            let below = fiscal_documents::submitted_below_lnd_with_number(
+                pool,
+                fiscal_number,
+                doc_lnd,
+                &observed,
+            )
+            .await?;
+            if let Some(returned_lnd) = below {
+                let rows = AnswerBehindRows {
+                    fiscal_number: fiscal_number.to_string(),
+                    document_id: doc_id,
+                    held_in: DocState::Sent,
+                    attempt_no: None,
+                    actual_id: observed,
+                    doc_lnd,
+                    returned_lnd,
+                    asked_by: "sale",
+                };
+                commit_answer_behind_envelope(pool, rows, None).await?;
+                return Ok(());
+            }
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "doc_lnd": doc_lnd,
+                "expected": expected,
+                "observed": observed,
+            });
+            ("INLINE_CONFIRM_DRIFT", Severity::Error, payload)
+        }
+        // `NotFoundOutsideSentReplay`: the classifier gives no other reason after a fresh send.
+        _ => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "doc_lnd": doc_lnd,
+                "server_fiscal_no": server_fiscal_no,
+            });
+            ("INLINE_CONFIRM_EMPTY_ANSWER", Severity::Warning, payload)
+        }
+    };
+    audit_log::append(
+        pool,
+        "fiscal_document",
+        &hex_encode_lower(doc_id.as_bytes()),
+        event,
+        severity,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The question and its classification, with the reason of a [`InlineConfirmOutcome::Drift`].
+async fn online_confirm_observed(
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    server_fiscal_no: &str,
+) -> (InlineConfirmOutcome, Option<Kvt2ConfirmStructuralReason>) {
     let result = dps.by_server_fiscal_no(fn_sign, server_fiscal_no).await;
     // `superseded: false` — SEAM-B-3's superseded exception is
     // SentReplay-exclusive; the inline online-confirm path is always
     // SentFresh (the doc was just sent this call), so it can never be
     // superseded by a newer submitted doc.
-    match classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false) {
+    let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
+    let mut drift = None;
+    let confirm = match outcome {
         Kvt2ConfirmOutcome::Acked { kvt1_raw_bytes, .. } => {
             InlineConfirmOutcome::Acked(kvt1_raw_bytes)
         }
         Kvt2ConfirmOutcome::Hold { .. } => InlineConfirmOutcome::Hold,
-        Kvt2ConfirmOutcome::StructuralDrift { .. } => InlineConfirmOutcome::Drift,
+        Kvt2ConfirmOutcome::StructuralDrift { reason, .. } => {
+            drift = Some(reason);
+            InlineConfirmOutcome::Drift
+        }
         Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. } => {
             // Structurally unreachable: `classify_check_result` only emits
             // `SentNotFoundDowngrade` for the `SentReplay` source (the
@@ -126,7 +261,13 @@ pub async fn online_confirm(
                  SentFresh + superseded=false cannot produce it (routing breach)"
             )
         }
-    }
+        Kvt2ConfirmOutcome::AnswerBehind { .. } => {
+            // Structurally unreachable: only `kvt2_confirm::ask_lastchk_about` yields it (it reads
+            // the ledger); the pure classifier called here never does.
+            unreachable!("online_confirm: classify_check_result does not produce AnswerBehind")
+        }
+    };
+    (confirm, drift)
 }
 
 /// Decode a `lower(hex(document_id))` (32 lowercase hex chars — the shape
@@ -1579,6 +1720,7 @@ async fn run_staged(
         }
     };
     let doc_id = ctx.document.document_id;
+    let doc_lnd = ctx.document.lnd;
     let fiscal_number = ctx.document.fiscal_number.clone();
 
     match stage_sign::run(pool, sign_ctx, ctx).await {
@@ -1845,8 +1987,18 @@ async fn run_staged(
                         .expect("Sent disposition implies a captured Sent attempt_no");
                     // Online Sent→ACK confirm (Q1 = b): inline lastChk recovers
                     // the KVT1 evidence stage_send discarded, then advance_to_ack.
-                    match online_confirm(dps, fn_sign, &server_fiscal_no).await {
-                        InlineConfirmOutcome::Acked(kvt1_raw_bytes) => {
+                    match online_confirm_on_ledger(
+                        pool,
+                        dps,
+                        fn_sign,
+                        &fiscal_number,
+                        doc_id,
+                        doc_lnd,
+                        &server_fiscal_no,
+                    )
+                    .await
+                    {
+                        Some(kvt1_raw_bytes) => {
                             match advance_to_ack(
                                 pool,
                                 doc_id,
@@ -1970,9 +2122,10 @@ async fn run_staged(
                                 }
                             }
                         }
-                        InlineConfirmOutcome::Hold => Ok(FiscalOutcome {
+                        None => Ok(FiscalOutcome {
                             // Inline lastChk had no KVT1 evidence (transient /
-                            // empty data_sign): leave the doc at `Sent` → 202
+                            // empty data_sign / an answer that does not name
+                            // the document): leave the doc at `Sent` → 202
                             // IN_PROGRESS; drain/B1 completes the KVT2 confirm.
                             // NOT a terminal failure, NOT a fake ACK. The DPS
                             // id IS known (stamped by stage_send) — informational.
@@ -1983,18 +2136,6 @@ async fn run_staged(
                             report_xml: None,
                             offline: None,
                         }),
-                        InlineConfirmOutcome::Drift => {
-                            // Server does not recognise the id it just gave us;
-                            // the doc stays `Sent`. Terminalise inbox + 500
-                            // (audited divergence — same as the advance-drift arm).
-                            let fe = FiscalError::Internal {
-                                request_id,
-                                code: codes::REPLAY_LEDGER_DRIFT,
-                            };
-                            terminalise_inbox(pool, row, "INLINE_CONFIRM_DRIFT", code_of(&fe))
-                                .await?;
-                            Err(fe)
-                        }
                     }
                 }
             }
@@ -2299,6 +2440,15 @@ fn retarget(fe: FiscalError, request_id: [u8; 16]) -> FiscalError {
 /// without a session BEGIN (`-5 "offline id in online mode"`, 2026-12-09
 /// rehearsal).  A BEGIN minted under the old key is never read as a later
 /// session's BEGIN (different key → different `request_id`).
+///
+/// The FIRST attempt's key.  Its request id is `sha256(key)[..16]`, stamped at
+/// mint: the crash-safe idempotency anchor shared by
+/// [`session_begin_state_tx`] (every probe) and `mint_offline_session_begin`'s
+/// inbox/doc insert — all keyed on the active OPEN session, so a crashed
+/// PREPARED/SIGNED BEGIN of the CURRENT session is found (no double mint) while
+/// a previous session's BEGIN is not.  A later attempt, made only when the last
+/// one can no longer produce a BEGIN, appends its ordinal
+/// (`internal_attempts`).
 fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> String {
     format!(
         "b10-begin-{fiscal_number}-{}",
@@ -2306,24 +2456,11 @@ fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> S
     )
 }
 
-/// B10 — the DETERMINISTIC synthetic `request_id` of an offline session's
-/// BEGIN (`sha256(begin_idempotency_key)[..16]`).  Stamped at mint; the
-/// crash-safe idempotency anchor shared by `ensure_offline_session_begin`'s
-/// existence probe, `enforce_offline_close_reserve`'s BEGIN-present probe and
-/// `mint_offline_session_begin`'s inbox/doc insert — all keyed on the active
-/// OPEN session, so a crashed PREPARED/SIGNED BEGIN of the CURRENT session is
-/// found (no double mint) while a previous session's BEGIN is not.
-fn begin_request_id(fiscal_number: &str, session_id: OfflineSessionId) -> [u8; 16] {
-    let idem = begin_idempotency_key(fiscal_number, session_id);
-    let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(idem.as_bytes()).into();
-    let mut r = [0u8; 16];
-    r.copy_from_slice(&h[..16]);
-    r
-}
-
-/// B10 — the state of the active offline session's BEGIN (`None` = it has none).
+/// B10 — the state of the active offline session's BEGIN (`None` = it has none):
+/// the attempt that stands or, with none, the last dead one's
+/// ([`internal_attempts::last_attempt_tx`]).
 ///
-/// Keyed on the per-session [`begin_request_id`].  Upgrade bridge, read-only: a
+/// Keyed on the per-session [`begin_idempotency_key`].  Upgrade bridge, read-only: a
 /// BEGIN minted before per-session ids carries the former per-register id
 /// `sha256("b10-begin-<fn>")[..16]`; it is THIS session's BEGIN only when its
 /// document is stamped with this session (`offline_session_id`, set at sign) —
@@ -2335,9 +2472,16 @@ pub(crate) async fn session_begin_state_tx(
     fiscal_number: &str,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DocState>> {
-    let current = begin_request_id(fiscal_number, session_id);
-    if let Some(state) = fiscal_documents::doc_state_by_request_id_tx(tx, &current).await? {
-        return Ok(Some(state));
+    let first_key = begin_idempotency_key(fiscal_number, session_id);
+    match internal_attempts::last_attempt_tx(tx, &first_key).await? {
+        LastAttempt::Stands { state, .. }
+        | LastAttempt::Free {
+            last_state: Some(state),
+            ..
+        } => return Ok(Some(state)),
+        LastAttempt::Free {
+            last_state: None, ..
+        } => {}
     }
     let legacy: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(format!("b10-begin-{fiscal_number}").as_bytes())
@@ -2952,8 +3096,8 @@ async fn ensure_offline_session_begin(
     }
 
     // Existence + state probe keyed on the BEGIN's DETERMINISTIC `request_id`
-    // for the ACTIVE OPEN SESSION (`begin_request_id(fn, session)`, the same id
-    // `mint_offline_session_begin` stamps; a previous session's BEGIN has another
+    // for the ACTIVE OPEN SESSION (the attempts of `begin_idempotency_key(fn, session)`,
+    // whose ids `mint_offline_session_begin` stamps; a previous session's BEGIN has another
     // id and is never taken for this session's).  This is the ONLY crash-safe
     // anchor that works for EVERY first-doc type (Finding B):
     //   - `shift_id` fails when the first offline doc is a SHIFT_OPEN (the shift
@@ -2973,8 +3117,8 @@ async fn ensure_offline_session_begin(
     // offline shift-lifecycle refusal was clean pre-mint).
     // `pool_has_code` is also `false` while the register's S7-2 fence is up (an in-flight
     // delivery reservation): the BEGIN's sign would be refused its code by that very fence
-    // (`stage_sign`) and the BEGIN would rest ABORTED — a slot its session can never refill
-    // (the BEGIN's identity is per session). Same pre-mint refusal, nothing minted (S3-F2).
+    // (`stage_sign`) and the BEGIN would rest ABORTED — one of the few attempts its session has
+    // (`internal_attempts::MAX_ATTEMPTS`). Same pre-mint refusal, nothing minted (S3-F2).
     // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
     // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
     // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
@@ -3052,8 +3196,8 @@ async fn ensure_offline_session_begin(
             | DocState::Ack,
         ) => Ok(()),
         // Terminal-FAILED (a prior BEGIN attempt aborted / was rejected /
-        // escalated): the slot is free (mirrors the migration-030 partial UNIQUE
-        // `ux_fd_active_offline_boundary` which excludes these) → mint a fresh one.
+        // escalated): a new attempt, unless the document may still be the real one
+        // (`internal_attempts::claim` judges it by the ledger and refuses).
         Some(
             DocState::Aborted
             | DocState::Rejected
@@ -3161,9 +3305,9 @@ fn begin_business_ts(
 /// The command is built DIRECTLY (bypassing ingress `build_canonical`, which
 /// rejects the gateway-internal boundary op-types by design).  Idempotent: the
 /// synthetic inbox `idempotency_key` is deterministic per offline session
-/// (`b10-begin-<fn>-<session hex>`, [`begin_idempotency_key`]), so a re-drive
-/// after crash resolves to the existing row rather than a second mint; the
-/// partial UNIQUE `ux_fd_active_offline_boundary` is the fail-closed backstop.
+/// (`b10-begin-<fn>-<session hex>`, [`begin_idempotency_key`]), so a BEGIN that
+/// stands is met rather than minted twice; a new attempt is made only when the
+/// last one can no longer produce a BEGIN ([`internal_attempts::claim`]).
 /// Runs on the caller's FN gate (sequential sub-drive; no re-lock).
 #[allow(clippy::too_many_arguments)]
 async fn mint_offline_session_begin(
@@ -3203,15 +3347,15 @@ async fn mint_offline_session_begin(
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
 
     // Deterministic synthetic inbox row (idempotent per offline session) — the
-    // SAME request_id the existence probe keys on (`begin_request_id`).
-    let idem = begin_idempotency_key(fiscal_number, session_id);
-    let synth_request_id: [u8; 16] = begin_request_id(fiscal_number, session_id);
+    // SAME attempts the existence probe reads (`session_begin_state_tx`).
+    let first_key = begin_idempotency_key(fiscal_number, session_id);
     let entry = ingress_inbox::NewInboxEntry {
-        request_id: synth_request_id,
+        // The key and the id are the attempt's (`internal_attempts::claim`).
+        request_id: [0; 16],
         fiscal_number: fiscal_number.to_string(),
         protocol: crate::db::models::enums::Protocol::Internal,
         operation_type: DocType::OfflineSessionBegin.as_str().to_string(),
-        idempotency_key: idem,
+        idempotency_key: first_key.clone(),
         payload_json: payload_json.clone(),
         payload_sha256_canonical,
         correlation_id: None,
@@ -3221,17 +3365,22 @@ async fn mint_offline_session_begin(
         total_sum_kop: None,
     };
 
-    let synth_row: InboxRow = match ingress_inbox::insert(pool, &entry)
+    let purpose = internal_attempts::Purpose {
+        first_key,
+        entity_type: "offline_session",
+        entity_id: hex_encode_lower(session_id.as_bytes()),
+        exhausted_event: "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED",
+    };
+    let synth_row: Box<InboxRow> = match internal_attempts::claim(pool, purpose, entry, None)
         .await
         .map_err(|_| internal_fail(codes::ACQUIRE_INTERNAL))?
     {
-        ingress_inbox::InboxInsertOutcome::Created(r) => r,
-        // Replay/Conflict → a prior tick already minted (or is minting) the
-        // BEGIN.  The existence-probe in `ensure_offline_session_begin` should
-        // have caught an issued/pending BEGIN; a Replay here means a crash
-        // between inbox-insert and the fiscal_documents INSERT.  Fail-closed
-        // RETRYABLE so the SELL retries after the redrive resolves the BEGIN.
-        _ => {
+        Claim::New(r) => r,
+        // The last attempt stands though it did not issue a BEGIN (it waits for a
+        // person: manual reconciliation without a ruling), or the attempts are used
+        // up.  Nothing re-drives a BEGIN by itself: fail-closed RETRYABLE, the next
+        // document of the session asks again.
+        Claim::Stands(_) | Claim::Refused(_) | Claim::Exhausted | Claim::Conflict => {
             return Err(FiscalError::OfflineRefused {
                 request_id: parent_request_id,
                 code: codes::OFFLINE_SESSION_BEGIN_PENDING,

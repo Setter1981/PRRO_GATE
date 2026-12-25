@@ -72,7 +72,7 @@ the print service (`print-contract`, `print-service`), and the contract crates (
 
 **Request flow (all paths under `rust/prro/src/`):**
 ```
-runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn, GET /v1/print/:fn
+runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn, GET /v1/print/:fn, GET /v1/request/:fn
   → runtime/ingress/{preflight,convert,handler}.rs  ← validate + normalize to the canonical command
   → db/repositories/ingress_inbox.rs                ← idempotent inbox row (NEW/PROCESSING/DONE/…)
   → services/write_path/inline.rs                   ← drives the stages, single-writer per fiscal_number
@@ -219,21 +219,58 @@ the projection already holds.
 **An answer that is behind** (bd `PRRO_GATE-l78f`): when `lastChk` names one of this register's
 own taken documents BELOW the one asked about (`fiscal_documents::submitted_below_lnd_with_number`),
 the tax service's answer is behind our own proof — not a foreign check. The SENT probe
-(`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Warning
+(`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Info
 `SENT_PROBE_LAST_CHK_BEHIND` once per document per run, asked again on the next pass, counted
 toward no limit. The boot tip guard and `admin recheck-tip` read the same answer as
 `TipConsistency::AnswerBehind` (`TIP_GUARD_DEFERRED_ANSWER_BEHIND`): no block, and a standing block
 is neither lifted nor confirmed by it. A check that is not ours still escalates / blocks as before,
 and an EMPTY answer against a `SENT` document still escalates on purpose (bd `PRRO_GATE-r2vs`).
-Open: a tax service that stays behind for good leaves the document `SENT` without a bound.
+Fifteen minutes after the document's first such row (`ANSWER_BEHIND_SHOWN_AFTER_SECS`, by SQLite's
+clock; the one read is `fiscal_documents::waiting_answer_behind`) a person is shown it, in every
+node mode: the status's `TAX_ANSWER_BEHIND`, a line on the maintenance page, and — written only by
+the probe's arm — one Warning `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` per document for good. The problem
+journal classes it and `TIP_GUARD_DEFERRED_ANSWER_BEHIND` as the tax service's; a new problem of the
+first kind wakes the reporter, and the watchdog's `DOC_STUCK` skips only a `SENT` document that
+already has that row. It is a sign only: no transition, no limit (operator's decision 2026-12-23).
+The drain's confirm knows this answer too (bd `PRRO_GATE-acif`): where the classifier found a
+mismatch, `kvt2_confirm::ask_lastchk_about` reads the ledger by the same rule →
+`Kvt2ConfirmOutcome::AnswerBehind` → `ConfirmDrainOutcome::AnswerBehindHeld`: the document waits
+where it is, the same rows are written (`boot_phase::append_answer_behind_rows_tx`),
+`consecutive_holds` is NOT incremented (a late answer never walks a document to the prolonged-hold
+row or the stop), this tick's drain stops and the next one asks again. The online sale's own
+confirmation right after its send refuses nothing (bd `PRRO_GATE-dhll`): the `Sending → Sent` CAS
+has issued the document, the question only tries to fetch the receipt early, so an answer that does
+not name the document — behind, empty (`INLINE_CONFIRM_EMPTY_ANSWER`, Warning) or another number
+(`INLINE_CONFIRM_DRIFT`, Error) — is recorded and nothing more: the document stays `SENT`, its
+request open, and the online convergence settles it. Open: a person has no ruling on a document
+that waits for good (bd `PRRO_GATE-r2vs`).
+
+**The gateway's own requests** — the automatic Z of a shift (`auto_z`) and the BEGIN of an offline
+session (`inline`) — have no cash program to send them again under a new key, so each is made in
+attempts (`services/write_path/internal_attempts.rs`, bd `PRRO_GATE-3sjt` items 3–4): the purpose's
+first key, then `<key>#2`, `<key>#3`, … The ordinal is read from the ledger (the lowest with neither
+a request row nor a document), never from memory, so a crash in the middle of an attempt meets the
+same attempt again. A new attempt is made only when the previous one can no longer produce a
+document: it has none (refused, or left open by a process that died — closed in the next attempt's
+transaction, `INTERNAL_REQUEST_LEFT_OPEN_CLOSED`), or its document is never owed (`ABORTED`,
+`CANCELLED`, `REJECTED` without the tax service's number, manual reconciliation with
+`chain_superseded_at`). Otherwise the previous attempt STANDS — issued, on its way, held or not
+decided yet — and no second document may exist. The gateway makes at most five attempts of one
+purpose by itself (`MAX_ATTEMPTS`), then `AUTO_Z_ATTEMPTS_EXHAUSTED` /
+`OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED`.
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is
 no `crypto.provider` key in `config/mod.rs`; `prro_sidecar` is a separate binary, not the gateway's
 signing path.
 
-**Health endpoints:** the gateway's ingress router serves exactly three routes —
-`POST /v1/ingress/:source`, `GET /v1/status/:fn` and the read-only reprint route `GET /v1/print/:fn`
+**Health endpoints:** the gateway's ingress router serves exactly four routes —
+`POST /v1/ingress/:source`, `GET /v1/status/:fn`, the read-only reprint route `GET /v1/print/:fn`
+and the read-only `GET /v1/request/:fn?key=…` (what a repeat of the request with that idempotency
+key would be answered now, built by the same function as the POST's replay answer; `404
+REQUEST_NOT_FOUND` = no request under the key — a POST still on its way may arrive after it, so a
+caller asks once the lost connection is closed; it takes no lease, issues and writes nothing, and
+an X report is never on record)
 (`runtime/ingress/server.rs`; `?print=1` on the POST adds the print block). `/health/live` and
 `/health/ready` exist only in the **`prro_sidecar`** binary; `/health/startup` and `/metrics` are NOT
 implemented anywhere in Rust.
