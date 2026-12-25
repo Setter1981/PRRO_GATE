@@ -1546,7 +1546,10 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
     );
     assert!(
         story.contains("the lost answer settled: [\"processed by before_document\"]")
-            && story.matches("Some(Answer { status: 200, code: \"ACK\"").count() == 3,
+            && story
+                .matches("Some(Answer { status: 200, code: \"ACK\"")
+                .count()
+                == 3,
         "the sale after the death, and the two more\nTRACE   {story}"
     );
 }
