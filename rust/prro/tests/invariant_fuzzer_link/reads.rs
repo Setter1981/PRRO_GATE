@@ -315,6 +315,7 @@ fn finish(regs: usize, bare: bool, blocks: Vec<Vec<Op>>, link_too: bool) -> Read
             total += *n;
         }
     }
+    let ops = lane::rounding::with_rounding(ops);
     ReadsCase { regs, bare, ops }
 }
 

@@ -1107,6 +1107,7 @@ pub fn s3_case() -> impl Strategy<Value = (Scenario, Vec<S3Op>)> {
     (scenario(), prop::collection::vec(s3_op(), 1..=8)).prop_map(|(scenario, steps)| {
         let steps = crate::strategy::with_baskets(steps, |_, b| S3Op::Core(Op::Basket(b)));
         let steps = crate::strategy::with_time(steps, |_, op| S3Op::Core(op));
+        let steps = crate::strategy::with_rounding(steps, |_| 0, |_, op| S3Op::Core(op));
         (scenario, steps)
     })
 }
@@ -1117,6 +1118,7 @@ pub fn s3_multi_sequence() -> impl Strategy<Value = Vec<(usize, S3Op)>> {
     prop::collection::vec((0..2usize, s3_op()), 1..=10).prop_map(|steps| {
         let steps =
             crate::strategy::with_baskets(steps, |(r, _), b| (*r, S3Op::Core(Op::Basket(b))));
-        crate::strategy::with_time(steps, |(r, _), op| (*r, S3Op::Core(op)))
+        let steps = crate::strategy::with_time(steps, |(r, _), op| (*r, S3Op::Core(op)));
+        crate::strategy::with_rounding(steps, |(r, _)| *r, |(r, _), op| (*r, S3Op::Core(op)))
     })
 }

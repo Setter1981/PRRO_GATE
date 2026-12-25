@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 
 use crate::op::{
     DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
-    ReturnShape, WireResponse, DPS_RECOVERY_TIP,
+    ReturnShape, RoundedReceipt, WireResponse, WrongRounding, DPS_RECOVERY_TIP,
 };
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
 
@@ -260,6 +260,13 @@ pub struct RefModel {
     /// payment forms (`type_code`, `name`, in, out) aggregated over the shift's receipts counted
     /// at that moment.  The harness compares each with the Z the op really minted.
     pub z_forms_predicted: BTreeMap<i64, Vec<ZForm>>,
+    /// Cash rounding — what each CURRENT-shift receipt was rounded by, `(is it a return, the
+    /// signed kopecks)`, keyed by lnd; kept, counted, cleared and re-scoped exactly like
+    /// `forms_by_lnd` (a receipt that is not rounded has no entry).
+    pub rounding_by_lnd: BTreeMap<i64, (bool, i64)>,
+    /// Cash rounding — the four rounding totals of every Z the model minted, by the Z's lnd
+    /// ([`Self::predicted_z_rounding`]), next to `z_forms_predicted`.
+    pub z_rounding_predicted: BTreeMap<i64, [i64; 4]>,
 
     // ── Cross-shift cash carry (mirrors prod `shifts.cash_balance_kop`) ────
     // Prod carry semantics (operator decision 2026-07-10, `cash_ledger.rs:13-18`):
@@ -407,6 +414,8 @@ pub type ZForm = (String, String, i64, i64);
 pub struct ReceiptMoney {
     pub cash: i64,
     pub forms: Vec<ZForm>,
+    /// The cash rounding, signed (`0` — none): `cash` and `forms` count it already.
+    pub rounding: i64,
 }
 
 impl ReceiptMoney {
@@ -425,6 +434,7 @@ impl ReceiptMoney {
                 CASH_AMOUNT_KOP
             },
             forms: vec![form],
+            rounding: 0,
         }
     }
 
@@ -460,6 +470,7 @@ fn l5_valid_money() -> ReceiptMoney {
             CASH_AMOUNT_KOP,
             0,
         )],
+        rounding: 0,
     }
 }
 
@@ -521,6 +532,7 @@ fn paid_money(declared: i64, legs: &[Leg], is_return: bool) -> Result<ReceiptMon
     Ok(ReceiptMoney {
         cash: if is_return { -cash } else { cash },
         forms,
+        rounding: 0,
     })
 }
 
@@ -550,11 +562,85 @@ pub fn paid_return_money(shape: ReturnShape) -> Result<ReceiptMoney, &'static st
     paid_money(PAID_GOODS_KOP, &legs, true)
 }
 
+/// Cash rounding — what the client's rounding makes of a receipt, from the rule itself: the sum
+/// to pay is the goods total plus the rounding, and the money, the change and the drawer are all
+/// counted from THAT sum; the goods total stays what it is. `Err(code)`: the ingress refuses it
+/// under this error code, before anything is minted; `cash_on_hand` is the drawer it would read.
+///
+/// The order of the refusals is the gateway's (`convert.rs`): the command, the size, a cash leg, a
+/// sale's card above its goods; a sum to pay above zero and whole tens, both asked of what the
+/// largest cash leg is left to pay; then the payments; then — a return — the drawer.
+pub fn rounded_money(r: &RoundedReceipt, cash_on_hand: i64) -> Result<ReceiptMoney, &'static str> {
+    let owed = r.goods_kop + r.rounding_kop;
+    // What is handed over: (cash, card).
+    let (cash, card) = match r.wrong {
+        Some(WrongRounding::WithoutCash) => (0, owed),
+        Some(WrongRounding::TotalNotPositive | WrongRounding::CardAboveGoods) => (10, r.card_kop),
+        _ => (owed + r.over_kop - r.card_kop, r.card_kop),
+    };
+    // The largest cash leg carries the rounding; what it is left to pay before it is the goods less
+    // every other leg.
+    let largest = r.split_kop.max(cash - r.split_kop);
+    let base = r.goods_kop - card - (cash - largest);
+    if r.rounding_kop != 0 {
+        if r.wrong == Some(WrongRounding::NotSupported) {
+            return Err("CASH_ROUNDING_NOT_SUPPORTED");
+        }
+        if r.rounding_kop.abs() > 50 {
+            return Err("CASH_ROUNDING_TOO_LARGE");
+        }
+        if cash == 0 {
+            return Err("CASH_ROUNDING_WITHOUT_CASH");
+        }
+        // A card above the whole sale: change no cash can give, as without a rounding.
+        if !r.is_return && card > r.goods_kop.max(owed) {
+            return Err("CHANGE_EXCEEDS_CASH");
+        }
+        if base <= 0 || base + r.rounding_kop <= 0 {
+            return Err("CASH_ROUNDING_TOTAL_NOT_POSITIVE");
+        }
+        if (base + r.rounding_kop) % 10 != 0 {
+            return Err("CASH_ROUNDING_NOT_TEN_KOPECKS");
+        }
+    }
+    assert_eq!(
+        r.wrong, None,
+        "a wrong request of this family is refused: {r:?}"
+    );
+    if r.is_return && cash + card != owed {
+        return Err("RETURN_PAYMENTS_MISMATCH");
+    }
+    // What the receipt settles in cash, net of change.
+    let settled = owed - card;
+    if r.is_return && cash_on_hand < settled {
+        return Err("CASH_INSUFFICIENT");
+    }
+    // Change is given from the largest cash leg, and only up to it.
+    if cash - settled > largest {
+        return Err("CHANGE_EXCEEDS_CASH");
+    }
+    let form = |class: &str, name: &str, kop: i64| {
+        let (inn, out) = if r.is_return { (0, kop) } else { (kop, 0) };
+        (class.to_string(), name.to_string(), inn, out)
+    };
+    let mut forms = vec![form("0", CASH_FORM_NAME, settled)];
+    if card != 0 {
+        forms.push(form("1", CARD_FORM_NAME, card));
+    }
+    Ok(ReceiptMoney {
+        cash: if r.is_return { -settled } else { settled },
+        forms,
+        rounding: r.rounding_kop,
+    })
+}
+
 /// Paid receipts — the refusal the model predicts for a paid op BEFORE anything is minted (the
 /// conversion's), given the drawer `cash_on_hand` it would read: `Some(code)` names it.  `None`
 /// for any other op, and for a paid op the conversion admits (what follows is the write path's).
+/// An [`Op::Rounded`]'s is the error code the handler answers ([`rounded_money`]).
 pub fn paid_refusal(op: &Op, cash_on_hand: i64) -> Option<&'static str> {
     match op {
+        Op::Rounded(r, _) => rounded_money(r, cash_on_hand).err(),
         Op::PaidSell(shape) => paid_sell_money(*shape).err(),
         Op::PaidReturn(shape) => match paid_return_money(*shape) {
             Err(code) => Some(code),
@@ -702,6 +788,13 @@ impl RefModel {
             Op::PaidReturn(_) if paid_refusal(op, self.drawer_as_read()).is_none() => {
                 Some(DocType::Return)
             }
+            Op::Rounded(r, _) if paid_refusal(op, self.drawer_as_read()).is_none() => {
+                Some(if r.is_return {
+                    DocType::Return
+                } else {
+                    DocType::Sell
+                })
+            }
             Op::DuplicateIdemKey => self.time.replay_doc,
             _ => None,
         }
@@ -769,6 +862,8 @@ impl RefModel {
             session_from_lnd: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
+            rounding_by_lnd: BTreeMap::new(),
+            z_rounding_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -810,6 +905,8 @@ impl RefModel {
             session_from_lnd: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
+            rounding_by_lnd: BTreeMap::new(),
+            z_rounding_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -853,6 +950,8 @@ impl RefModel {
             session_from_lnd: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
+            rounding_by_lnd: BTreeMap::new(),
+            z_rounding_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -894,6 +993,8 @@ impl RefModel {
             session_from_lnd: None,
             forms_by_lnd: BTreeMap::new(),
             z_forms_predicted: BTreeMap::new(),
+            rounding_by_lnd: BTreeMap::new(),
+            z_rounding_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -1017,6 +1118,26 @@ impl RefModel {
             .filter(|(_, (inn, out))| *inn != 0 || *out != 0)
             .map(|((code, name), (inn, out))| (code, name, inn, out))
             .collect()
+    }
+
+    /// Cash rounding — `[sales down, sales up, returns down, returns up]`, each a positive sum
+    /// (`SMIM`, `SMIP`, `SMOM`, `SMOP`), over the receipts [`Self::predicted_z_forms`] counts.
+    /// All of it is on the cash form of the converted receipts ([`CASH_FORM_NAME`]).
+    pub fn predicted_z_rounding(&self) -> [i64; 4] {
+        let mut four = [0; 4];
+        for (lnd, (is_return, kop)) in &self.rounding_by_lnd {
+            if self.doc_counted_in_turnover(*lnd) {
+                four[2 * usize::from(*is_return) + usize::from(*kop > 0)] += kop.abs();
+            }
+        }
+        four
+    }
+
+    /// The Z minted at `lnd` as the model builds it now.
+    fn predict_z(&mut self, lnd: i64) {
+        self.z_forms_predicted.insert(lnd, self.predicted_z_forms());
+        self.z_rounding_predicted
+            .insert(lnd, self.predicted_z_rounding());
     }
 
     /// bd `PRRO_GATE-6hl` — the shift-aggregate half of `cash_on_hand()`: the legs of the
@@ -1211,6 +1332,13 @@ impl RefModel {
                 let money = money.expect("paid_refusal admitted the conversion");
                 self.apply_receipt(&DpsScript::ack_path(), is_return, money)
             }
+            // Cash rounding — through the ingress handler, then the write path like any receipt.
+            Op::Rounded(r, script) => match rounded_money(r, self.drawer_as_read()) {
+                Err(_) => ExpectedOutcome::NoMutation,
+                Ok(money) => self.apply_receipt(script, r.is_return, money),
+            },
+            // The same key again: answered from what is stored, or refused as a conflict.
+            Op::RoundedRepeat { .. } => ExpectedOutcome::NoMutation,
             // The advancing transition / drain ops predict a real ledger
             // mutation (PredictableMutating, NOT Fault).
             Op::GoOnline(script) => self.apply_go_online(script),
@@ -1293,6 +1421,10 @@ impl RefModel {
     fn record_receipt_money(&mut self, lnd: i64, money: &ReceiptMoney) {
         self.record_cash(lnd, money.cash);
         self.forms_by_lnd.insert(lnd, money.forms.clone());
+        if money.rounding != 0 {
+            self.rounding_by_lnd
+                .insert(lnd, (money.cash < 0, money.rounding));
+        }
     }
 
     /// The cash leg a document of `doc_type` carries — the model's mint rule keyed by KIND (the
@@ -1424,6 +1556,7 @@ impl RefModel {
     fn open_shift_cash_anchor(&mut self) {
         self.cash_by_lnd.clear();
         self.forms_by_lnd.clear();
+        self.rounding_by_lnd.clear();
         self.opening_cash_kop = if self.carries_cash {
             self.carry_cash_kop
         } else {
@@ -1790,7 +1923,7 @@ impl RefModel {
             | Op::OnlineEpz(_)
             | Op::OnlineShiftOpen(_)
             | Op::L5Probe(L5Kind::Valid) => true,
-            Op::PaidSell(_) | Op::PaidReturn(_) => {
+            Op::PaidSell(_) | Op::PaidReturn(_) | Op::Rounded(..) => {
                 paid_refusal(op, self.drawer_as_read()).is_none()
             }
             Op::OnlineZReport(_) => self.z_dispatch_passes(),
@@ -2579,7 +2712,7 @@ impl RefModel {
         self.next_lnd += 1;
         // Paid receipts — the Z is built from the receipts counted right now (whatever its own
         // landing state: a refused Z keeps the payload it was signed with).
-        self.z_forms_predicted.insert(lnd, self.predicted_z_forms());
+        self.predict_z(lnd);
 
         if Self::online_origin_advances_seed(doc_state) {
             self.seed = Some(unsigned_hash);
@@ -2675,7 +2808,7 @@ impl RefModel {
         self.seed = Some(unsigned_hash);
         // Paid receipts — the offline Z is built now, from the receipts counted now (the
         // drain later sends these very bytes).
-        self.z_forms_predicted.insert(lnd, self.predicted_z_forms());
+        self.predict_z(lnd);
         self.shift_state = ShiftState::ClosingLocalPendingDrain;
         // NOTE (fuzzer-refuted 2026-07-16): do NOT reset `cash_on_hand` here.
         // An offline Z_REPORT moves the shift to `ClosingLocalPendingDrain`,
@@ -3678,7 +3811,9 @@ impl RefModel {
         }
         // Paid receipts — the Z form rows follow the drawer legs: same scope, and a receipt
         // minted inside the fault window (always a fixture receipt — no fault op mints a paid
-        // one) gets the fixture's row.
+        // one, and none mints a rounded one) gets the fixture's row.
+        self.rounding_by_lnd
+            .retain(|lnd, _| in_scope.contains_key(lnd));
         self.forms_by_lnd
             .retain(|lnd, _| in_scope.contains_key(lnd));
         for (lnd, doc_type) in &in_scope {

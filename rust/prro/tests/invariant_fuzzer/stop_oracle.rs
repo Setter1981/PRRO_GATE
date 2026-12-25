@@ -789,6 +789,7 @@ fn kind_of_op(op: &Op, online: bool) -> (Kind, Vec<WireResponse>, Layout) {
         Op::PaidSell(_) | Op::PaidReturn(_) | Op::L5Probe(_) if online => {
             (Kind::OnlineDoc, ack, Layout::Plain)
         }
+        Op::Rounded(_, s) if online => (Kind::OnlineDoc, s.0.clone(), Layout::Plain),
         // An offline issuance on an ONLINE node is an online document: the interpreter runs it
         // through the write path with a stub it laid nothing in (`interp::offline_sell`: "the
         // offline branch never touches the wire"), so its send consumes the stub's `Internal`.

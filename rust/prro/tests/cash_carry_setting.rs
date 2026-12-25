@@ -37,6 +37,11 @@ mod oracle;
 // The fuzzer's time axis (PRRO_GATE-91b) — the model and the interpreter use it.
 #[path = "invariant_fuzzer/time_model.rs"]
 mod time_model;
+// The fuzzer's cash rounding — likewise.
+#[path = "invariant_fuzzer/cash_line.rs"]
+mod cash_line;
+#[path = "invariant_fuzzer/rounded_request.rs"]
+mod rounded_request;
 
 /// The production start entry the interpreter's `Reboot` drives — the same shim as
 /// `fuzz_finding_cash_anchor_drift.rs` (no op here reboots).

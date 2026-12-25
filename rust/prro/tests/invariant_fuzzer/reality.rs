@@ -65,7 +65,7 @@ use crate::common::scripted_dps::{
 use crate::common::DetCrypto;
 use crate::interp::FuzzCtx;
 use crate::model::{ExpectedOutcome, RefModel};
-use crate::op::{Basket, DpsScript, Op};
+use crate::op::{Basket, DpsScript, Op, RoundedReceipt};
 use crate::slice3::{self, S3Model, S3Op};
 
 /// The lane's cashiers: two senior, two ordinary. Every register knows all four (an `operators`
@@ -137,6 +137,13 @@ pub enum RKind {
     ServiceIn,
     ServiceOut,
     Z,
+    /// Cash rounding ([`Op::Rounded`]) — never drawn by [`kind`]: put in by
+    /// `strategy::with_rounding`.
+    Rounded(RoundedReceipt),
+    /// The register's last [`RKind::Rounded`] request sent again ([`Op::RoundedRepeat`]).
+    RoundedRepeat {
+        other: bool,
+    },
 }
 
 /// One step of the reality lane. `reg` is taken modulo the case's register count.
@@ -157,14 +164,17 @@ pub enum ROp {
 
 impl ROp {
     pub fn reg(&self, n: usize) -> usize {
-        let r = match self {
+        usize::from(self.drawn_reg()) % n
+    }
+
+    fn drawn_reg(&self) -> u8 {
+        match self {
             ROp::Doc { reg, .. }
             | ROp::GoOffline { reg }
             | ROp::GoOnline { reg }
             | ROp::AutoZTick { reg } => *reg,
             ROp::AdvanceClock(_) => 0,
-        };
-        usize::from(r) % n
+        }
     }
 }
 
@@ -230,6 +240,20 @@ pub fn case() -> impl Strategy<Value = RealityCase> {
                     },
                 },
             });
+            // Cash rounding: the shift's opener sells, on the register of the step it precedes.
+            let steps = crate::strategy::with_rounding(
+                steps,
+                |next: &ROp| next.drawn_reg().into(),
+                |next, op| ROp::Doc {
+                    reg: next.drawn_reg(),
+                    kind: match op {
+                        Op::Rounded(receipt, _) => RKind::Rounded(receipt),
+                        Op::RoundedRepeat { other } => RKind::RoundedRepeat { other },
+                        other => unreachable!("not a cash-rounding step: {other:?}"),
+                    },
+                    who: Who::Opener,
+                },
+            );
             (starts, steps)
         })
 }
@@ -546,6 +570,8 @@ fn core_op(kind: RKind, offline: bool) -> Op {
         (RKind::ServiceOut, true) => Op::OfflineServiceOut,
         (RKind::Z, false) => Op::OnlineZReport(ack()),
         (RKind::Z, true) => Op::OfflineZReport,
+        (RKind::Rounded(receipt), _) => Op::Rounded(receipt, ack()),
+        (RKind::RoundedRepeat { other }, _) => Op::RoundedRepeat { other },
     }
 }
 
@@ -561,6 +587,7 @@ fn refused_op(op: Op) -> Op {
         Op::OnlineServiceIn(_) => Op::OnlineServiceIn(reject()),
         Op::OnlineServiceOut(_) => Op::OnlineServiceOut(reject()),
         Op::OnlineZReport(_) => Op::OnlineZReport(reject()),
+        Op::Rounded(receipt, _) => Op::Rounded(receipt, reject()),
         other => unreachable!("reality lane: {other:?} puts nothing on the wire"),
     }
 }
@@ -649,8 +676,24 @@ fn plan_doc(
 ) -> Plan {
     let offline = model.mode == NodeMode::Offline;
     let op = core_op(kind, offline);
+    // The ingress refuses a wrong rounding request, and a cash return the drawer cannot pay,
+    // before it looks at who asks.
+    if let Some(code) = crate::model::paid_refusal(&op, model.drawer_as_read()) {
+        return Plan::Refused {
+            op,
+            code: Some(code),
+        };
+    }
     match kind {
-        RKind::Sell | RKind::Return | RKind::ServiceIn | RKind::ServiceOut => {
+        // Answered from what is stored, whoever asks: nothing is written.
+        RKind::RoundedRepeat { .. } => {
+            return Plan::Core {
+                op: S3Op::Core(op),
+                kind: None,
+                wire: None,
+            }
+        }
+        RKind::Sell | RKind::Return | RKind::ServiceIn | RKind::ServiceOut | RKind::Rounded(_) => {
             // #514 — only the shift's opener signs its sales, returns and service cash: anybody
             // else is refused pre-acquire, online and offline, before anything is minted.
             if early_signer_refusal(reg, model, who) {
