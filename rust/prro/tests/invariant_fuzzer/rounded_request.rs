@@ -1,7 +1,7 @@
 //! Cash rounding — the request of a cashier: what it asks for, how one is made up, and how it goes
 //! on the wire. Shared by the main fuzzer and the link lanes (each names this file). What the
 //! gateway must make of it is not here: the main fuzzer's model keeps its own legs and refusals,
-//! the oracle P14 (`cash_line`) its own arithmetic.
+//! the oracle P15 (`cash_line`) its own arithmetic.
 
 use serde_json::json;
 
@@ -328,7 +328,7 @@ impl RoundedReceipt {
         (command, payload)
     }
 
-    /// The request as the oracle P14 knows it (a valid one).
+    /// The request as the oracle P15 knows it (a valid one).
     pub fn asked(&self) -> Asked {
         Asked {
             is_return: self.is_return,

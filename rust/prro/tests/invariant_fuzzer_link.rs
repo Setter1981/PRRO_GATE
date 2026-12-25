@@ -21,7 +21,7 @@ mod admin_ui_common;
 mod common;
 mod drain_stop_common;
 
-// P14, the cash line, and the cashier's rounded requests: shared with the main fuzzer.
+// P15, the cash line, and the cashier's rounded requests: shared with the main fuzzer.
 #[path = "invariant_fuzzer/cash_line.rs"]
 mod cash_line;
 #[path = "invariant_fuzzer/rounded_request.rs"]
@@ -862,7 +862,7 @@ fn p12_a_sale_before_a_document_truthfully_ruled_out_is_answered() {
     assert!(hits.is_empty(), "{hits:#?}");
 }
 
-/// Cash rounding over the link, every property judged (P14 among them): each of its paths once —
+/// Cash rounding over the link, every property judged (P15 among them): each of its paths once —
 /// online with change, returned, in a Z, the same request again and with another rounding, the six
 /// wrong requests and the freed key; offline and delivered; held after a lost answer; never left and
 /// re-issued offline; signed on the old tip and re-chained after a lost codes answer. The generated

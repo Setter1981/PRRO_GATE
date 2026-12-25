@@ -3281,7 +3281,7 @@ pub struct RoundingDesk {
     /// The key of the last request refused before anything was written: still free, so the next
     /// request is sent under it.
     free_key: Option<String>,
-    /// P14 — what the register's signed documents showed so far.
+    /// P15 — what the register's signed documents showed so far.
     pub cash_lines: crate::cash_line::Memory,
 }
 
@@ -3374,7 +3374,7 @@ fn rounding_word(r: &RoundedReceipt) -> &'static str {
 
 /// Cash rounding — an [`Op::Rounded`]: the request through the real ingress handler
 /// (`handle_command`) and, once taken, the write path. Everything the answer says of the money and
-/// everything the signed document says of it is held to the request (P14); a refused request left
+/// everything the signed document says of it is held to the request (P15); a refused request left
 /// no trace of its key.
 async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScript) -> RealOutcome {
     ensure_payment_methods(ctx).await;
@@ -3411,7 +3411,7 @@ async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScri
     let Some((row, result)) = seen else {
         // Refused in the ingress: nothing is written, so the key is still free.
         let IngressBody::Error(e) = &resp.body else {
-            panic!("P14: {r:?} never reached the write path and was answered {resp:?}");
+            panic!("P15: {r:?} never reached the write path and was answered {resp:?}");
         };
         let rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
@@ -3423,7 +3423,7 @@ async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScri
         .unwrap();
         assert_eq!(
             rows, 0,
-            "P14: {r:?} refused {} left its key taken",
+            "P15: {r:?} refused {} left its key taken",
             e.error_code
         );
         cover(format!("rounding: refused {}", e.error_code));
@@ -3444,13 +3444,13 @@ async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScri
         assert_eq!(
             crate::cash_line::Answered::of(answer),
             r.asked().answer(),
-            "P14: the money of the answer (left) to {r:?}"
+            "P15: the money of the answer (left) to {r:?}"
         );
         cover("rounding: answered with the sum to pay and the change".into());
     }
     if let Some(xml) = crate::cash_line::signed_xml(&ctx.pool, &document_id).await {
         if let Err(e) = crate::cash_line::as_asked(&xml, &r.asked()) {
-            panic!("P14: the signed document of {r:?}: {e}");
+            panic!("P15: the signed document of {r:?}: {e}");
         }
     }
     cover(format!(
@@ -3521,19 +3521,19 @@ async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
         (IngressBody::Error(e), true) if e.error_code == "IDEMPOTENCY_CONFLICT" => {
             assert_eq!(
                 resp.http_status, 409,
-                "P14: a key taken by another rounding"
+                "P15: a key taken by another rounding"
             );
             "conflict".to_string()
         }
         (IngressBody::Success(answer), false) => {
             assert_eq!(
                 answer.document_id, last.document_id,
-                "P14: the repeat of {r:?}"
+                "P15: the repeat of {r:?}"
             );
             assert_eq!(
                 crate::cash_line::Answered::of(answer),
                 r.asked().answer(),
-                "P14: the money of the answer (left) to the repeat of {r:?}"
+                "P15: the money of the answer (left) to the repeat of {r:?}"
             );
             "the same answer".to_string()
         }
@@ -3545,7 +3545,7 @@ async fn rounded_repeat(ctx: &mut FuzzCtx, other: bool) -> RealOutcome {
             format!("no document yet: {}", e.error_code)
         }
         (body, _) => panic!(
-            "P14: {:?} (its document {state}) sent again as {r:?} was answered {body:?}",
+            "P15: {:?} (its document {state}) sent again as {r:?} was answered {body:?}",
             last.receipt
         ),
     };

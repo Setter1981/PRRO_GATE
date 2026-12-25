@@ -1,4 +1,4 @@
-//! **P14 — the cash line**: what a receipt settled in cash states in its SIGNED XML — the goods,
+//! **P15 — the cash line**: what a receipt settled in cash states in its SIGNED XML — the goods,
 //! the rounding and the money — is one arithmetic with what was asked, answered, and counted in
 //! the shift's Z and X, and no later signature changes it.
 //!
@@ -419,7 +419,7 @@ impl Memory {
         let mut receipts: Vec<(Row, Receipt)> = Vec::new();
         for row in signed_rows(pool, fiscal_number, false).await {
             let label = format!(
-                "P14: fn {fiscal_number} {} lnd {} [{}]",
+                "P15: fn {fiscal_number} {} lnd {} [{}]",
                 row.2, row.1, row.3
             );
             let r = receipt(&row.5).map_err(|e| format!("{label}: {e}"))?;
@@ -433,7 +433,7 @@ impl Memory {
             receipts.push((row, r));
         }
         for z in signed_rows(pool, fiscal_number, true).await {
-            let label = format!("P14: fn {fiscal_number} {} lnd {} [{}]", z.2, z.1, z.3);
+            let label = format!("P15: fn {fiscal_number} {} lnd {} [{}]", z.2, z.1, z.3);
             let (forms, rows) = z_rows(&z.5).map_err(|e| format!("{label}: {e}"))?;
             let look = self
                 .unchanged(&z.0, &rows, &z.5)
@@ -485,7 +485,7 @@ pub async fn check_x(
     let mut receipts = Vec::new();
     for row in signed_rows(pool, fiscal_number, false).await {
         if row.4 == shift && counts(&row.3, row.6) {
-            let r = receipt(&row.5).map_err(|e| format!("P14: X, lnd {}: {e}", row.1))?;
+            let r = receipt(&row.5).map_err(|e| format!("P15: X, lnd {}: {e}", row.1))?;
             receipts.push((row.2, r));
         }
     }
@@ -504,7 +504,7 @@ pub async fn check_x(
         .fold([0; 6], |acc, s| cash(acc, &s));
     if said != own {
         return Err(format!(
-            "P14: fn {fiscal_number} X: cash {SUM_NAMES:?} — the report {said:?}, the open shift's \
+            "P15: fn {fiscal_number} X: cash {SUM_NAMES:?} — the report {said:?}, the open shift's \
              receipts add up to {own:?}"
         ));
     }

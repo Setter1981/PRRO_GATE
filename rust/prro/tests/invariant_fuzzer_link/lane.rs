@@ -50,7 +50,7 @@
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
 //!   nothing and, for a request on record, answers what the repeat is then answered.
-//! - P14 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
+//! - P15 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
 //!   receipt settled in cash states in its signed XML — the goods, the rounding and the money — is
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
 //!   signature changes it: [`rounding`], `cash_line`.
@@ -1096,7 +1096,7 @@ impl Case {
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
-        self.p14_answer(body, answer.as_ref()).await;
+        self.p15_answer(body, answer.as_ref()).await;
         self.reads_judge(Some((reg, answer.as_ref()))).await;
         self.p12_write_down(reg, idem, answer.as_ref(), taken_before, asked_with)
             .await;
@@ -1187,7 +1187,7 @@ impl Case {
         self.steps().await;
         self.p5_comes_back().await;
         self.final_replays().await;
-        self.p14_cash_lines().await;
+        self.p15_cash_lines().await;
         self.p12_no_terminal_refusal_for_a_taken_document().await;
         self.p2_final().await;
         self.record_stats();
@@ -1621,7 +1621,7 @@ impl Case {
         }
         self.p1_ledger("after the step").await;
         self.p2_server_holds_what_was_issued().await;
-        self.p14_cash_lines().await;
+        self.p15_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
