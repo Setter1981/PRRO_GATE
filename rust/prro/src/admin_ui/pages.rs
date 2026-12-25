@@ -911,7 +911,8 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
 }
 
 /// The developer's collector's advice (`telemetry`): a newer version, a notice — TEXT ONLY;
-/// nothing else is done with it (the gateway takes no commands from the collector).
+/// nothing else is done with these two (what the collector can change by its answer is only how
+/// often reports are made, for a while: `telemetry::runner`).
 pub(super) async fn advice_banner(pool: &sqlx::SqlitePool) -> String {
     let Ok(Some(text)) =
         crate::problems::store::meta_get(pool, crate::telemetry::runner::META_ADVICE).await

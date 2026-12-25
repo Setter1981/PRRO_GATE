@@ -811,6 +811,20 @@ impl App {
         // foreign identity — see `runtime::ReconciliationRuntime`
         // doc-comment.
         let per_fn_view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
+        // bd `PRRO_GATE-ch3j` — a request for offline codes whose process died inside the call is
+        // recorded as one whose answer was lost, BEFORE anything below reads the tax service's tip
+        // (the recheck of a block and the tip guard, which settle it). Ledger only, under the
+        // register's write lease (after the reconcile mutex — the one lock order). The mark is
+        // brought in line at the end of this function.
+        {
+            let _lease = self.acquire_fn_gate(&fn_cfg.fiscal_number).await;
+            crate::services::offline_sync::offline_code_replenish::a_dead_request_is_a_lost_answer(
+                pool,
+                &fn_cfg.fiscal_number,
+            )
+            .await
+            .map_err(BootError::Database)?;
+        }
         // A register the boot tip guard BLOCKED on a tip MISMATCH is asked about once more at
         // every start, BEFORE its boot reconciliation (operator decision 2026-12-09: the block
         // must lift by itself on a restart when the tax service confirms our tip). Lifted →

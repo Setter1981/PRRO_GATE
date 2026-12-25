@@ -256,3 +256,11 @@ prro::invariant_fuzzer_link	p12_a_sale_before_a_document_wrongly_ruled_out_is_no
 # through the lane (`witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery`) loses
 # its `#[ignore]` too, and has no row: it is new in the same pull request, so main never held it.
 prro::invariant_fuzzer_link	a_z_refused_over_an_empty_pool_leaves_a_begin_to_deliver	prro::invariant_fuzzer_link	a_z_over_one_code_is_refused_by_name_and_leaves_nothing_to_deliver	it asserted the defect (OFFLINE_LIFECYCLE_POOL_EMPTY, the code spent, a BEGIN in delivery); the replacement asks the same Z over one free code and no BEGIN: 503 OFFLINE_CODES_TOO_FEW_TO_CLOSE, nothing minted, the code kept, the same request done once the link is back
+# 2026-12-25 — a codes request leaves its intent before the wire (bd `PRRO_GATE-ch3j`, CODES-2) and
+# asks for the dead codes on top of the usable ones (bd `PRRO_GATE-3ckw`, CODES-6). Three
+# reproductions of the link lane lose their `#[ignore]` (each replaces itself); the test that
+# asserted what CODES-2 cost goes, replaced by the reproduction of the same case.
+prro::invariant_fuzzer_link	codes_2_a_kill_at_a_taken_codes_request_blocks_the_register	prro::invariant_fuzzer_link	codes_2_a_kill_at_a_taken_codes_request_blocks_the_register	un-ignored: PRRO_GATE-ch3j is fixed (the start settles the dead request, no block); of the person's acts the Z now comes after the sale, because it closes the shift
+prro::invariant_fuzzer_link	codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail	prro::invariant_fuzzer_link	codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail	un-ignored: PRRO_GATE-ch3j is fixed (the drain re-chains the tail onto the dead request and delivers it), the test runs as written
+prro::invariant_fuzzer_link	codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good	prro::invariant_fuzzer_link	codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good	un-ignored: PRRO_GATE-3ckw is fixed (the dead codes are asked for on top), the test runs as written
+prro::invariant_fuzzer_link	a_kill_at_a_taken_codes_request_offline_costs_two_receipts	prro::invariant_fuzzer_link	codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail	it asserted the defect's price (the customer's receipt cancelled, the next sale given up); the replacement runs the same case, where the receipt is delivered

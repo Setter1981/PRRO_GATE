@@ -187,6 +187,7 @@ prro/src/telemetry/build.rs:608:23: replace * with + in build_case
 prro/src/telemetry/build.rs:608:23: replace * with / in build_case
 prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
 prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
+prro/src/telemetry/offline_sessions.rs:205:51: replace < with <= in one
 prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
@@ -209,12 +210,13 @@ prro-updater/src/scheduler/sddl.rs:19:50: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:60: replace | with ^
 prro-updater/src/scheduler/sddl.rs:19:74: replace | with ^
 prro/src/runtime/ingress/fronts.rs:406:9: replace <impl Drop for ListenerFronts>::drop with ()
+prro/src/update/controller.rs:733:70: replace < with <= in UpdateController::answer_wish
 prro/src/update/controller.rs:846:19: replace < with <= in UpdateController::as_installed
 prro/src/services/reconciliation/delivery_resume.rs:697:36: replace match guard session.as_slice() == session_id.as_bytes().as_slice() with true in closing_state
 prro/src/services/reconciliation/delivery_resume.rs:929:38: replace match guard event == DRAIN_STOP_EVENT with true in stopped_on_a_ruled_out_document
 prro/src/services/reconciliation/delivery_retry.rs:301:9: replace RetryRefused::recorded -> bool with true
 prro/src/services/reconciliation/delivery_retry.rs:467:20: replace match guard held_resolution::DRAIN_HOLD_SESSION_STATES.contains(&state.as_str()) with true in check
-prro/src/admin.rs:1674:9: replace <impl std::fmt::Display for DeliveryHeldRefusal>::fmt -> std::fmt::Result with Ok(Default::default())
+prro/src/admin.rs:1742:9: replace <impl std::fmt::Display for DeliveryHeldRefusal>::fmt -> std::fmt::Result with Ok(Default::default())
 prro/src/services/reconciliation/held_resolution.rs:919:5: replace resume_after_drain_hold with ()
 prro/src/services/offline_sync/offline_code_replenish.rs:751:31: replace < with <= in clear_locked
 prro/src/services/offline_sync/offline_code_replenish.rs:392:9: replace ClearOutcome::is_settled -> bool with false

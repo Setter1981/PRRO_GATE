@@ -1217,6 +1217,14 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   session figure says. With the 168 h limit enforced and the month used up, entering offline is
   refused — the automatic entry (`AUTO_GO_OFFLINE_NOT_ENTERED`, `MONTH_LIMIT_REACHED`) and the
   operator's `go-offline` alike (`MONTH_LIMIT_REACHED`, exit 64, nothing changed).
+- An ordered offline has a TERM: `prro admin go-offline … --for 30m` (also `90s`, `2h`; default
+  2 h; the admin page has the same field) keeps the register offline for that time though the tax
+  service answers; then the gateway asks the tax service itself and returns the register. The
+  hold ends early where offline selling would stop (the session's or the month's limit, too few
+  codes). The developer's collector can ask for the same and can end only its own hold; to
+  forbid it, set `collector_may_force = false` in the offline section of the config. A register
+  already offline by itself cannot be given a hold. Do not use `go-online` to end a hold: until
+  `PRRO_GATE-2st0` is fixed it can leave the register refusing receipts.
 - The monthly figure counts, since 2026-12-16, each offline session AND each gap between two
   sessions in which no receipt was registered online (Order 317, section V, point 10): coming
   online without an online sale does not reset it.
@@ -1261,6 +1269,14 @@ minimum — it asks again when its free codes fall to it — so size the MINIMUM
   `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
   the code. A minimum above what one request brings needs several requests while online.
+
+A code printed on a receipt that will never be delivered (ruled «not accepted», or cancelled behind
+such a one) is never used again, but the tax service keeps returning it in every answer, inside the
+number asked for. So every request, manual or automatic, asks for the usable codes wanted plus these
+dead ones, at most 2000 (`wanted`, `dead_codes` and `asked` in the request's journal rows). When even
+2000 would leave the register at or below its minimum, the service asks for nothing by itself and
+writes one warning, `OFFLINE_CODES_POOL_CANNOT_BE_FILLED`, until the numbers change — lower the
+minimum.
 
 **A code request whose answer was lost** (manual or automatic). A code request is a link of the
 tax service's chain: if it processed the request and the answer was lost, its tip is the request
@@ -1330,7 +1346,18 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   `OWN_OUTSTANDING_REQUEST`, to `GOING_ONLINE` — the drain goes on from there;
 - the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
   hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
-  version carries neither and waits for nothing.
+  version carries neither and waits for nothing;
+- the same row with `"cause": "process_died"`: the request left and its outcome never got on record —
+  the service ended inside the call (a power cut, a kill), or it lived on but the database refused
+  the write (the codes of a granted request could not be stored: they are not lost, the next request
+  brings them). Every request leaves `OFFLINE_CODES_REQUEST_INTENT` (Info) before it is sent; an
+  intent with no later row of the same `request_sha256` is such a request. The row is written by
+  whichever comes first — the next start, the next code request, or, when the service lived on, the
+  next document or a «Перевірити в ДПС» — so its time is NOT the time of the loss: that is the
+  intent's. A start writes it before its tip guard asks the latest check, so the request explains the
+  tax service's tip and the register is not blocked (the link down: the drain or the next online
+  document settles it). Nobody has to act: it is settled as any lost answer above. If the service had not ended,
+  look for why the database refused the write (disk space, the service's log).
 
 ---
 

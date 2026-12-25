@@ -170,7 +170,18 @@ pub struct UpdatesCfg {
     /// an urgent one does (at the first moment nothing is in flight, shift open or not).
     /// Default [`ESCALATE_AFTER_DAYS`]; `0` — never.
     pub escalate_after_days: u32,
+    /// The channels the developer's collector may move this gateway's updates to, by its answer
+    /// to a report (`update::channel`): names, or the one word `any`. An empty list — never. It
+    /// binds the collector only, not a person at this PC.
+    ///
+    /// Default `any` — until the mass pilots are finished, then reviewed (the operator,
+    /// 2026-12-22): tightening it is a change of [`COLLECTOR_CHANNELS`].
+    pub collector_channels: Vec<String>,
 }
+
+/// [`UpdatesCfg::collector_channels`]'s default: any channel — until the mass pilots are finished,
+/// then reviewed.
+pub const COLLECTOR_CHANNELS: &[&str] = &["any"];
 
 /// [`UpdatesCfg::escalate_after_days`]'s default: three days.
 pub const ESCALATE_AFTER_DAYS: u32 = 3;
@@ -194,6 +205,7 @@ impl Default for UpdatesCfg {
             preflight_timeout_secs: 180,
             quiet_wait_secs: 60,
             escalate_after_days: ESCALATE_AFTER_DAYS,
+            collector_channels: COLLECTOR_CHANNELS.iter().map(|c| c.to_string()).collect(),
         }
     }
 }
@@ -299,6 +311,13 @@ impl UpdatesCfg {
     /// `check_interval_secs` clamped to 60 s … 1 day.
     pub fn clamped_check_interval_secs(&self) -> u64 {
         self.check_interval_secs.clamp(60, 86_400)
+    }
+
+    /// May the collector move this gateway's updates to `channel`?
+    pub fn collector_may_choose(&self, channel: &str) -> bool {
+        self.collector_channels
+            .iter()
+            .any(|c| c == "any" || c == channel)
     }
 
     /// Refuse an update source whose address carries a user name or a password: the address
@@ -623,6 +642,15 @@ pub struct OfflineCfg {
     #[serde(default)]
     pub emergency_regime: bool,
 
+    /// May the developer's collector send a register of this gateway offline for a term, and end
+    /// that term early (`services::offline_sync::collector_wish`)? It binds the collector only,
+    /// not a person at this PC.
+    ///
+    /// Default `true` — until the mass pilots are finished, then reviewed (the operator,
+    /// 2026-12-22).
+    #[serde(default = "default_true")]
+    pub collector_may_force: bool,
+
     /// Move a register to OFFLINE by itself when the tax service cannot be reached
     /// (`services::offline_sync::auto_entry`): before a request is served, a connection
     /// to `[supervisor.dps].endpoint` is tried; if it cannot be opened
@@ -676,6 +704,7 @@ impl Default for OfflineCfg {
             enforce_offline_session_36h: None,
             enforce_offline_month_168h: None,
             emergency_regime: false,
+            collector_may_force: true,
             auto_enter_on_unreachable: false,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),

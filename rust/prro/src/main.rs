@@ -163,6 +163,18 @@ enum UpdateCmd {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Take the releases from another channel: the address in `[updates] manifest_url` with its
+    /// `/channels/<name>/` replaced. The channel's manifest is fetched and verified first —
+    /// publish, then switch; refused, nothing changes. A release staged from the old channel is
+    /// forgotten; the switch never downgrades and overrides neither `enabled` nor `auto off`. It
+    /// stays until the next switch, or until `manifest_url` itself is changed. Answered by the
+    /// running service.
+    Channel {
+        /// The channel: 1 to 32 of a-z, 0-9 and `-`.
+        name: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// The operator's way out of a REFUSED rollback (docs/operations/self-update.md):
     /// `--retry` tries the program in place again (also after its attempts are used up),
     /// `--confirm` declares it good. Audited CRITICAL. Only with the service stopped.
@@ -188,8 +200,8 @@ enum AdminCmd {
     /// Self-update (`docs/operations/self-update.md`): `status`, `check` (ask the update
     /// source now), `install` (now, if the rules allow — never over a document in flight; a
     /// normal update never over an open shift), `auto on|off` (whether the gateway installs by
-    /// itself). Answered by the RUNNING service; with the service stopped only `status` and
-    /// `auto` answer.
+    /// itself), `channel <name>` (where the releases come from). Answered by the RUNNING service;
+    /// with the service stopped only `status` and `auto` answer.
     Update {
         #[command(subcommand)]
         cmd: UpdateCmd,
@@ -417,11 +429,17 @@ enum AdminCmd {
         /// Operator-supplied non-empty description for the forensic audit trail.
         #[arg(long)]
         reason: String,
+        /// How long the register stays offline though the tax service answers: 90s, 30m, 2h.
+        /// Then the service asks the tax service again and goes online by itself; earlier — when
+        /// an offline limit or the offline codes run out, or by go-online. For a register held
+        /// offline already it replaces the term.
+        #[arg(long = "for", default_value = "2h", value_name = "TERM", value_parser = prro::services::offline_sync::offline_hold::parse_term)]
+        for_s: u32,
     },
 
     /// A′.3 PR-O1 — operator GO_ONLINE.  Flips node mode
     /// OFFLINE|GOING_OFFLINE→GOING_ONLINE; drain convergence to ONLINE follows
-    /// via the supervisor (O2).  Gated like GO_OFFLINE.
+    /// via the supervisor (O2).  Gated like GO_OFFLINE.  Ends the term of a go-offline.
     GoOnline {
         #[arg(long)]
         config: PathBuf,
@@ -1435,6 +1453,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         };
                         prro::update::controller::run_command(&config, request).await
                     }
+                    UpdateCmd::Channel { name, config } => {
+                        let request = UpdateRequest::Channel { name };
+                        prro::update::controller::run_command(&config, request).await
+                    }
                     UpdateCmd::Resolve { config, retry, .. } => {
                         use prro::update::apply::Resolution;
                         let how = if retry {
@@ -1604,12 +1626,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
                 reason,
+                for_s,
             } => {
                 ledger_action(
                     &config,
                     ActionRequest::GoOffline {
                         fiscal_number,
                         reason,
+                        for_s,
                     },
                     None,
                 )

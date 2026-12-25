@@ -119,6 +119,9 @@ impl FnWriteGate {
 /// ([`App::unsettled_codes`](crate::App::unsettled_codes)), beside the per-register gate whose
 /// holders set and clear it.
 ///
+/// Marked as well: a register whose code request left and whose outcome could not be recorded — the
+/// step makes its intent an ambiguity first.
+///
 /// A HINT, never the truth: the truth is the ledger's `outstanding_ambiguity`, which the step reads
 /// first and which this mark only saves an ordinary receipt from reading. A mark that outlived its
 /// ambiguity costs that one read; a missing mark costs what there was before the step existed. A
