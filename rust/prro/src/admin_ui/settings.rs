@@ -1578,11 +1578,11 @@ pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
          <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
          <div><label for=\"org\">Назва платника</label>\
-         <input id=\"org\" name=\"org_name\" required value=\"{}\"></div>\
+         <input id=\"org\" name=\"org_name\" value=\"{}\" required></div>\
          <div><label for=\"pt\">Назва точки</label>\
-         <input id=\"pt\" name=\"point_name\" required value=\"{}\"></div>\
+         <input id=\"pt\" name=\"point_name\" value=\"{}\" required></div>\
          <div><label for=\"adr\">Адреса</label>\
-         <input id=\"adr\" name=\"org_address\" required value=\"{}\"></div>\
+         <input id=\"adr\" name=\"org_address\" value=\"{}\" required></div>\
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\" checked> \
          Каса може працювати офлайн</label></div>\
          <div><label for=\"omin\">Мінімум вільних офлайн-кодів (0 — як у шлюзі)</label>\

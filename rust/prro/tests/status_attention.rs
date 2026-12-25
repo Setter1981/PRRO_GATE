@@ -42,7 +42,7 @@ async fn open_shift(main: &SqlitePool) -> ShiftId {
             vat_payer_inn: None,
             fiscal_mode: FiscalMode::Test,
             org_name: Some("ТОВ «Вигадана»".into()),
-            point_name: None,
+            point_name: Some("Кіоск".into()),
             org_address: Some("м. Умовне, вул. Вигадана, 1".into()),
             tsp_enabled: false,
             offline_enabled: true,

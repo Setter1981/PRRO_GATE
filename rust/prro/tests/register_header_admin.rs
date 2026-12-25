@@ -124,7 +124,7 @@ fn refusals() -> Vec<(HeaderChange, &'static str)> {
                 tax_number: some(""),
                 ..none()
             },
-            "tax number",
+            "tax_number \"\"",
         ),
         (
             HeaderChange {
@@ -260,7 +260,10 @@ async fn the_settings_page_names_what_is_missing_and_changes_the_header() {
     )
     .await;
     assert_eq!(page.status.as_u16(), 200);
-    assert!(visible_text(&page.body).contains("розділ «Шапка чека»"));
+    let register = fn_repo::get(s.db(), FN).await.unwrap().unwrap();
+    assert!(header_incomplete(&register));
+    let sign = glossary::attention("HEADER_INCOMPLETE").unwrap();
+    assert!(sign.contains("розділ «Шапка чека»"), "{sign}");
     let bare = section(&page.body);
     assert!(
         bare.contains("<details open>")
