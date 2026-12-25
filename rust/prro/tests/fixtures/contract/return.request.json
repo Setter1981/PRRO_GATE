@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "4000000055",
+  "command_type": "RETURN",
+  "idempotency_key": "till1-000006",
+  "cashier_id": "1111111111",
+  "return_check_number": "7000000003",
+  "payload": {
+    "direction": "RETURN",
+    "goods": [
+      {
+        "name": "Яблука",
+        "article_code": 303,
+        "quantity_milli": 500,
+        "price_kopecks": 4000,
+        "tax_group_1": 1,
+        "tax_group_2": 0
+      }
+    ],
+    "payments": [
+      {"type": "CASH", "amount_kopecks": 2000}
+    ],
+    "totals": {"sale_kopecks": 0, "return_kopecks": 2000}
+  }
+}

@@ -1,0 +1,2 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "Z_REPORT", "idempotency_key": "r-47", "cashier_id": "2222222222",
+ "payload": {"totals": {"sale_kopecks": 0, "return_kopecks": 0}}}

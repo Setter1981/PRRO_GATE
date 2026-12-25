@@ -1,0 +1,4 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "RETURN", "idempotency_key": "r-17", "cashier_id": "1111111111",
+ "payload": {"goods": [{"name": "Вино", "uktzed": "2204210100", "article_code": 1, "quantity_milli": 2000, "price_kopecks": 2500, "tax_group_1": 4, "tax_group_2": 0, "excise_stamps": ["ABCD123456", "ABCD123456"]}],
+             "payments": [{"type": "CASH", "amount_kopecks": 5000}],
+             "totals": {"sale_kopecks": 0, "return_kopecks": 5000}}}

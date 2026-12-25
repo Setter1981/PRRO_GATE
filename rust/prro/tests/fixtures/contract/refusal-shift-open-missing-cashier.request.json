@@ -1,0 +1,2 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "SHIFT_OPEN", "idempotency_key": "r-49",
+ "payload": {"totals": {"sale_kopecks": 0, "return_kopecks": 0}}}
