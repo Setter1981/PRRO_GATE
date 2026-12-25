@@ -182,11 +182,8 @@ impl Case {
         if let Ans::Done { offline, .. } = ans {
             self.reach.insert(if *offline { OFFLINE } else { ONLINE });
             if receipt.is_return {
-                self.reach.insert(if *offline {
-                    RETURNED_OFFLINE
-                } else {
-                    RETURNED
-                });
+                self.reach
+                    .insert(if *offline { RETURNED_OFFLINE } else { RETURNED });
             }
             if receipt.over_kop > 0 {
                 self.reach.insert(CHANGE);
