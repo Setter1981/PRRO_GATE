@@ -11,19 +11,25 @@
 //!
 //! It owns NOTHING beyond the wiring: the inbox-terminalise obligation, the
 //! lease CAS, and the fail-safe replay semantics all live in `inline::run`
-//! (audited in the A2.4 Phase-1 arm-table). The one thing it adds is WHERE the
-//! release of a refused request's still-`NEW` row runs (PRRO_GATE-91d): at the end
-//! of the detached task, for every refusal (`fiscalize_attached`).
+//! (audited in the A2.4 Phase-1 arm-table). It adds WHERE two things run, both in
+//! the detached task: the release of a refused request's still-`NEW` row
+//! (PRRO_GATE-91d), for every refusal (`fiscalize_attached`), and after it the note
+//! on a cash rounding of neither rule (PRRO_GATE-xdux, `note_rounding_off_table`).
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::app::App;
+use crate::db::models::enums::Severity;
+use crate::db::repositories::audit_log;
+use crate::db::repositories::fiscal_documents::terminal_outcome_by_request_id;
 use crate::db::repositories::ingress_inbox::InboxRow;
 use crate::runtime::bindings::{
     BindingsRegistry, OperatorKeyLoader, RegistryHandle, SignerSelectError,
 };
+use crate::runtime::ingress::convert::cash_rounding_off_table;
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::offline_sync::auto_entry::{AutoEntry, DpsReachability, TcpReachability};
@@ -174,13 +180,18 @@ impl WritePathEntry for InlineWritePath {
     /// the same key while the task runs is answered by `resolve_replay` from the inbox and the
     /// ledger, never a second write), the same answers. Graceful shutdown waits for these
     /// tasks ([`App::write_path_tasks`]).
+    ///
+    /// The note on the receipt's cash rounding is written by the same task before it hands the
+    /// outcome over (PRRO_GATE-xdux): it is on record when the request is answered, and neither a
+    /// client that left nor a stop loses it.
     async fn fiscalize(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
         let this = self.clone();
         let detached_row = row.clone();
-        let task = self
-            .app
-            .write_path_tasks()
-            .spawn(async move { this.fiscalize_attached(&detached_row).await });
+        let task = self.app.write_path_tasks().spawn(async move {
+            let outcome = this.fiscalize_attached(&detached_row).await;
+            note_rounding_off_table(&detached_row, this.app.db()).await;
+            outcome
+        });
         match task.await {
             Ok(outcome) => outcome,
             // A panic in the write path surfaces exactly as it did when it ran in place.
@@ -192,6 +203,45 @@ impl WritePathEntry for InlineWritePath {
                 code: codes::DISPATCH_INTERNAL,
             }),
         }
+    }
+}
+
+/// One INFO audit row `CASH_ROUNDING_OFF_TABLE` beside the document of a receipt whose stated
+/// cash rounding is the one of neither of the National Bank's two rules
+/// ([`cash_rounding_off_table`] over the row's converted payload): the receipt is issued as asked,
+/// the difference is kept for whoever asks later. For a request recorded for the first time — the
+/// only one the handler brings to the write path — and any document of it, whatever its state; no
+/// document (the request was refused with nothing minted) — no row. A failed read or write is
+/// logged and the note is dropped: the outcome is never touched. Pool reads and one insert, after
+/// the register's lease is released.
+async fn note_rounding_off_table(row: &InboxRow, main_pool: &SqlitePool) {
+    let Some(note) = cash_rounding_off_table(&row.payload_json) else {
+        return;
+    };
+    let document = match terminal_outcome_by_request_id(main_pool, &row.request_id).await {
+        Ok(Some(document)) => document,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(read_err = %e, "cash rounding off the table: document not read");
+            return;
+        }
+    };
+    if let Err(ae) = audit_log::append(
+        main_pool,
+        "fiscal_document",
+        &document.document_id,
+        "CASH_ROUNDING_OFF_TABLE",
+        Severity::Info,
+        None,
+        Some(&note.to_string()),
+    )
+    .await
+    {
+        tracing::warn!(
+            document_id = %document.document_id,
+            audit_err = %ae,
+            "cash rounding off the table: audit append failed; the receipt is not affected"
+        );
     }
 }
 
